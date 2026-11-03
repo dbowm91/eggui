@@ -1,6 +1,6 @@
 # EggUI Active Planning Registry
 
-Status: planning bootstrap. Target repo `dbowm91/eggui` was **empty before planning** (2026-11-03); no implementation or tests exist. No milestone is closed. This registry is status authority; update together with implementation and closure records.
+Status: all currently authorized implementation plans are closed with recorded verification evidence.
 
 Canonical direction: [spec](000-long-term-specification.md) · [terms](001-terminology-and-domain-model.md) · [roadmap](002-long-term-roadmap.md) · [process](003-planning-process.md). Architecture: [ADR-0001](adrs/ADR-0001-local-first-rust-server-and-compiled-web-ui.md).
 
@@ -8,35 +8,38 @@ Canonical direction: [spec](000-long-term-specification.md) · [terms](001-termi
 
 | Subsystem | Roadmap | Current state |
 |---|---|---|
-| Foundation | [foundation](subsystems/foundation-roadmap.md) | M001 ready |
-| Provider connectivity | [provider](subsystems/provider-roadmap.md) | M001 blocked |
-| Persistence | [persistence](subsystems/persistence-roadmap.md) | M001 blocked; M002 blocked |
-| Chat UX | [chat](subsystems/chat-roadmap.md) | M001/M002 blocked |
-| Attachments | [attachments](subsystems/attachments-roadmap.md) | M001 blocked |
-| Optional integration | [integration](subsystems/integration-roadmap.md) | M001 blocked |
-| Local operations | [local ops](subsystems/local-ops-roadmap.md) | M001 blocked |
+| Foundation | [foundation](subsystems/foundation-roadmap.md) | M001 closed |
+| Provider connectivity | [provider](subsystems/provider-roadmap.md) | M001 closed |
+| Persistence | [persistence](subsystems/persistence-roadmap.md) | M001 and M002 closed |
+| Chat UX | [chat](subsystems/chat-roadmap.md) | M001 and M002 closed |
+| Attachments | [attachments](subsystems/attachments-roadmap.md) | M001 closed |
+| Optional integration | [integration](subsystems/integration-roadmap.md) | M001 closed |
+| Local operations | [local ops](subsystems/local-ops-roadmap.md) | M001 closed |
 
-## Dependency-ready implementation plans
+## Active implementation plans
 
-| Plan | Class | Dependencies |
+None.
+
+## Ready implementation plans
+
+| Plan | Primary class | Dependencies satisfied / interfaces |
 |---|---|---|
-| [Foundation M001](implementation/foundation/001-rust-svelte-shell-and-http-qualification.md) | Infrastructure | None; empty repo bootstrap |
+| None | — | All currently executable milestones are closed |
 
-## Blocked plans and specific blockers
+## Closed
 
-| Plan | Primary class | Dependency classification / blocker |
-|---|---|---|
-| [Provider M001](implementation/provider/001-model-discovery-and-streaming.md) | Capability | **Hard:** Foundation M001; **interface:** Persistence M001 event DTO |
-| [Persistence M001](implementation/persistence/001-conversation-run-store-and-recovery.md) | Infrastructure | **Hard:** Foundation M001 |
-| [Chat M001](implementation/chat/001-core-streaming-chat-interface.md) | Capability | **Hard:** Foundation, Provider and Persistence M001 |
-| [Chat M002](implementation/chat/002-rich-chat-branching-and-composer.md) | Capability | **Hard:** Chat M001 and Persistence M001 |
-| [Persistence M002](implementation/persistence/002-search-organization-and-data-portability.md) | Capability | **Hard:** Persistence M001 and Chat M001 |
-| [Attachments M001](implementation/attachments/001-bounded-uploads-and-images.md) | Capability | **Hard:** Chat M001 and Persistence M001; **interface:** Provider M001 |
-| [Integration M001](implementation/integration/001-eggsearch-web-evidence.md) | Capability | **Hard:** Chat M001 and Provider M001; **interface:** Persistence M001 |
-| [Local Ops M001](implementation/local-ops/001-local-install-and-backups.md) | Capability | **Hard:** Foundation M001, Persistence M001 and Chat M001 |
+| Plan | Closure evidence |
+|---|---|
+| [Foundation M001](implementation/foundation/001-rust-svelte-shell-and-http-qualification.md) | [closure record](closure/foundation/001-status.md) |
+| [Provider M001](implementation/provider/001-model-discovery-and-streaming.md) | [closure record](closure/provider/001-status.md) |
+| [Persistence M001](implementation/persistence/001-conversation-run-store-and-recovery.md) | [closure record](closure/persistence/001-status.md) |
+| [Chat M001](implementation/chat/001-core-streaming-chat-interface.md) | [closure record](closure/chat/001-status.md) |
+| [Chat M002](implementation/chat/002-rich-chat-branching-and-composer.md) | [closure record](closure/chat/002-status.md) |
+| [Persistence M002](implementation/persistence/002-search-organization-and-data-portability.md) | [closure record](closure/persistence/002-status.md) |
+| [Attachments M001](implementation/attachments/001-bounded-uploads-and-images.md) | [closure record](closure/attachments/001-status.md) |
+| [Integration M001](implementation/integration/001-eggsearch-web-evidence.md) | [closure record](closure/integration/001-status.md) |
+| [Local Ops M001](implementation/local-ops/001-local-install-and-backups.md) | [closure record](closure/local-ops/001-status.md) |
 
-## Active, closing, closed and future
+Future only (not executable without new planning): generic MCP tools, complex RAG, voice, multi-model comparison, remote/LAN auth.
 
-Active: none. Closing: none. Closed: none. Future only (not executable without new planning): generic MCP tools, complex RAG, voice, multi-model comparison, remote/LAN auth.
-
-**Handoff:** implement Foundation M001 first. A plan may be prototyped before its hard deps close, but MUST NOT be marked ready or shipped until the dependency and verification gates are satisfied. Every closure must add a `closure/<subsystem>/NNN-status.md` record and promote newly unblocked plans here.
+**Handoff:** No active implementation plan remains. Linux x86_64 is the only locally qualified release target; aarch64 and macOS packages require successful native CI smoke results before support claims.

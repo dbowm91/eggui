@@ -1,8 +1,8 @@
 # Persistence Milestone 002 — Local chat search, organization and portability
 
-Status: blocked
+Status: closed
 
-Repository baseline: `9fffbe2a3e5b815922e7ce3356abb98d2ef80c7b` (planning-only bootstrap; **no EggUI runtime code** at handoff).
+Repository baseline: `fc5e5a9627e8ee591f0709adc93d44ec7c62b302` (Foundation, Provider, Persistence M001 and Chat M001/M002 implementations are present in the uncommitted worktree).
 
 Source roadmap: `plans/subsystems/persistence-roadmap.md`
 
@@ -16,13 +16,13 @@ Primary class: capability
 
 Make chat history easy to retrieve, organize and preserve: fast full-text search, titles, pin/archive/folders, usable browsing at scale, and safe local export/import without credential leakage.
 
-## 2. Why this milestone is blocked / dependencies
+## 2. Readiness and dependencies
 
-HARD: Persistence M001 and Chat M001 closure. INTERFACE: Chat M002 branch semantics if both in parallel; retain stable selected-branch search representation.
+HARD: Persistence M001 and Chat M001 are closed. INTERFACE: Chat M002 branch semantics are now closed; index immutable message IDs and preserve branch location in results.
 
 ## 3. Current implementation evidence
 
-No current implementation. SQLite FTS5 can provide deterministic local text search without a model or vector index. Backups that include files and live SQLite are reserved to Local Ops M001.
+Persistence M001 provides SQLite schema v2 and Chat M002 provides immutable branch paths. SQLite FTS5 can provide deterministic local text search without a model or vector index. Backups that include files and live SQLite are reserved to Local Ops M001.
 
 ## 4. Invariants that must not regress
 
@@ -101,4 +101,4 @@ FTS migration evidence, search/browser usability tests, round-trip diff of canon
 
 FTS/search is not RAG: do not add embeddings or vector infrastructure in this milestone.
 
-When code lands, update the source roadmap, this plan's status, `plans/registry.md`, and create `plans/closure/persistence/002-status.md` only after evidence has been gathered. Reassess the repository baseline and guard unrelated owner changes.
+Closure evidence: `plans/closure/persistence/002-status.md`. Migration, verification results and remaining format limits are recorded there.

@@ -1,6 +1,6 @@
 # Local Persistence and Conversation Model Roadmap
 
-Status: proposed; M001 blocked on Foundation M001; M002 blocked on Chat M001.
+Status: M001 and M002 closed.
 Refs: `plans/000-long-term-specification.md`, `plans/001-terminology-and-domain-model.md`, ADR-0001.
 
 ## Purpose / owner
@@ -13,12 +13,12 @@ One logical local data authority, stable IDs, immutable committed message versio
 
 ## State / dependencies
 
-No existing schema. M001 hard-depends on Foundation M001 for configuration/runtime. Its typed schema and DTOs are an interface dependency for Provider M001 and Chat M001.
+Foundation M001 and Persistence M001 are closed. Chat M002 branch semantics are now closed and define the immutable message paths used by search and export.
 
 ## Milestones
 
-- **M001 — SQLite conversation/branch/run persistence and recovery** (infrastructure; blocked until Foundation M001). Own migrations and typed CRUD; run checkpointing, replay cursor and post-crash interruption state; browser-facing read/update routes.
-- **M002 — Local search, titles, organization and exports** (capability; hard: M001 and Chat M001). SQLite FTS5, title generation opt-in with manual override, pin/folder/archive, bounded JSON/Markdown export/import, backup transaction contract and draft preservation.
+- **M001 — SQLite conversation/branch/run persistence and recovery** (infrastructure; closed). Numbered v1 migration, typed APIs, checkpointing, replay cursor and killed-process recovery. See `plans/closure/persistence/001-status.md`.
+- **M002 — Local search, titles, organization and exports** (capability; closed; hard: M001, Chat M001 and Chat M002). SQLite FTS5, deterministic initial titles with manual override, pin/folder/archive, bounded JSON export/import and draft preservation. See `plans/closure/persistence/002-status.md`. Consistent live backup and attachment export remain Local Ops/Attachments scope.
 
 ## User-visible exit / risks
 

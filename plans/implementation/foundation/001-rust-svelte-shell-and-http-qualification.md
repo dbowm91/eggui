@@ -1,8 +1,8 @@
 # Foundation Milestone 001 — Rust/Svelte shell and HTTP qualification
 
-Status: ready
+Status: closed
 
-Repository baseline: `9fffbe2a3e5b815922e7ce3356abb98d2ef80c7b` (planning-only bootstrap; **no EggUI runtime code** at handoff).
+Repository baseline: `fc5e5a9627e8ee591f0709adc93d44ec7c62b302` (planning-only bootstrap; **no EggUI runtime code** at implementation start). The handoff's `9fffbe2a3e5b815922e7ce3356abb98d2ef80c7b` did not match the repository's local HEAD.
 
 Source roadmap: `plans/subsystems/foundation-roadmap.md`
 
@@ -102,4 +102,4 @@ Commit ID and exact dependency versions; transport decision and failing/passing 
 
 Server transport is only a substrate. Keep implementation limited enough for Provider and Persistence to build on the stable API; never claim runnable chat at Foundation closure.
 
-When code lands, update the source roadmap, this plan's status, `plans/registry.md`, and create `plans/closure/foundation/001-status.md` only after evidence has been gathered. Reassess the repository baseline and guard unrelated owner changes.
+Closed in the current worktree. See `plans/closure/foundation/001-status.md`; provider and persistence are promoted after freezing `architecture/generation-event-v1.md`.

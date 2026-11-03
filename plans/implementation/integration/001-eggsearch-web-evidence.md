@@ -1,8 +1,8 @@
 # Integration Milestone 001 — Optional Eggsearch web evidence and citations
 
-Status: blocked
+Status: closed
 
-Repository baseline: `9fffbe2a3e5b815922e7ce3356abb98d2ef80c7b` (planning-only bootstrap; **no EggUI runtime code** at handoff).
+Repository baseline: `fc5e5a9627e8ee591f0709adc93d44ec7c62b302` (uncommitted runtime; Foundation, Provider, Persistence M001/M002, Chat M001/M002 and Attachments M001 closed).
 
 Source roadmap: `plans/subsystems/integration-roadmap.md`
 
@@ -16,13 +16,13 @@ Primary class: capability
 
 Offer an explicit per-conversation web-search action that retrieves bounded, citable external evidence through Eggsearch and includes appropriately marked source material in a generation, without making ordinary chat dependent on search.
 
-## 2. Why this milestone is blocked / dependencies
+## 2. Readiness and dependencies
 
-HARD: Chat M001 and Provider M001. INTERFACE: Persistence M001 evidence/run association; API path and model context assembly must be stable. Eggsearch is optional and absent by default.
+HARD: Chat M001 and Provider M001 are closed. Persistence M001 has stable run and event APIs; Attachment M001 leaves a clear boundary between untrusted external evidence and local files. Eggsearch remains optional and absent by default.
 
 ## 3. Current implementation evidence
 
-Eggsearch exposes web_search/web_fetch, evidence bundles and MCP Streamable HTTP; native Rust SDK exists in src/sdk.rs. Fetch includes untrusted-content markers, sanitization and SSRF controls. Using raw Eggfetch GET for user-supplied websites would duplicate security work.
+Eggsearch 0.4.3 exposes `web_search`/`web_fetch` over MCP Streamable HTTP. The adapter negotiates MCP 2025-03-26, validates tool capability, restricts its configured endpoint to loopback HTTP, and delegates source retrieval to Eggsearch's guarded fetcher. A real loopback smoke confirmed search and fetch against the installed Eggsearch binary.
 
 ## 4. Invariants that must not regress
 
@@ -102,3 +102,5 @@ Negative security tests, fixture source-to-citation trace, failed/offline behavi
 Embedded Rust SDK is a possible follow-up optimization, not a condition for user-facing M001 closure.
 
 When code lands, update the source roadmap, this plan's status, `plans/registry.md`, and create `plans/closure/integration/001-status.md` only after evidence has been gathered. Reassess the repository baseline and guard unrelated owner changes.
+
+Closure evidence: `plans/closure/integration/001-status.md`.

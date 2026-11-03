@@ -1,0 +1,23 @@
+[package]
+name = "eggui-integrations"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+eggfetch-core = { version = "0.3", features = ["json"] }
+eggui-core = { path = "../eggui-core" }
+futures-util = "0.3"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml = "0.8"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+reqwest.workspace = true
+sha2 = "0.10"
+
+[dev-dependencies]
+axum.workspace = true
+tempfile = "3"

@@ -1,6 +1,6 @@
 # Chat Milestone 001 — Daily-use streaming chat interface
 
-Status: blocked
+Status: closed
 
 Repository baseline: `9fffbe2a3e5b815922e7ce3356abb98d2ef80c7b` (planning-only bootstrap; **no EggUI runtime code** at handoff).
 
@@ -102,4 +102,4 @@ Desktop/mobile screenshots, browser E2E transcripts, lifecycle matrix including 
 
 Polish the high-frequency experience, not settings panels. Screen reader announcements should be summarized rather than firing per token.
 
-When code lands, update the source roadmap, this plan's status, `plans/registry.md`, and create `plans/closure/chat/001-status.md` only after evidence has been gathered. Reassess the repository baseline and guard unrelated owner changes.
+Closed in the current worktree. See `plans/closure/chat/001-status.md` for browser flow evidence, desktop/mobile captures, lifecycle coverage and measured long-stream typing responsiveness.

@@ -1,8 +1,8 @@
 # Persistence Milestone 001 — Conversation, branch and run store
 
-Status: blocked
+Status: closed
 
-Repository baseline: `9fffbe2a3e5b815922e7ce3356abb98d2ef80c7b` (planning-only bootstrap; **no EggUI runtime code** at handoff).
+Repository baseline: `fc5e5a9627e8ee591f0709adc93d44ec7c62b302` (planning-only bootstrap; **no EggUI runtime code** at original handoff); Foundation M001 is now closed in the current worktree.
 
 Source roadmap: `plans/subsystems/persistence-roadmap.md`
 
@@ -18,7 +18,7 @@ Deliver durable SQLite-backed conversations, immutable message versions, selecte
 
 ## 2. Why this milestone is blocked / dependencies
 
-HARD: Foundation M001 workspace and configuration closure. INTERFACE: Provider M001 generation events; freeze typed versioned DTO collaboratively; may prototype migrations during Foundation.
+HARD: Foundation M001 workspace and configuration closure is satisfied. INTERFACE: Provider M001 generation events are frozen as `eggui_core::GenerationEvent` in `architecture/generation-event-v1.md`; preserve the event envelope and status semantics while implementing.
 
 ## 3. Current implementation evidence
 
@@ -99,4 +99,4 @@ Schema/migration files and tested fixtures; restart/kill evidence; requirement-t
 
 Keep framework-specific request/response types out of store. Storage is local single-instance, not distributed consensus.
 
-When code lands, update the source roadmap, this plan's status, `plans/registry.md`, and create `plans/closure/persistence/001-status.md` only after evidence has been gathered. Reassess the repository baseline and guard unrelated owner changes.
+Closed in the current worktree. See `plans/closure/persistence/001-status.md` for migration, concurrency, forced-process-kill recovery, replay, API, and verification evidence.

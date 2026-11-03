@@ -1,0 +1,25 @@
+# Runtime and HTTP boundary
+
+```mermaid
+flowchart LR
+  Browser[Browser on loopback] -->|HTTP/1.1| Eggserve[eggserve-server 0.5 H1 runtime]
+  Eggserve -->|TowerToEggserve| Bridge[Axum request-body bridge]
+  Bridge --> Router[Axum router]
+  Router --> Health[Versioned health API]
+  Router --> Connections[Provider connection API]
+  Router --> Runs[Conversation and run API]
+  Router --> Embed[Compile-time embedded Svelte assets]
+  Connections --> Integrations[eggui-integrations / Eggfetch]
+  Runs --> Store[eggui-store / SQLite]
+  Runs --> Integrations
+```
+
+`eggui-server` owns process startup, loopback bind validation, routing, response security headers, static asset lookup, and shutdown. Eggserve owns the H1 wire parser, connection admission, request/body ceilings, response framing, and connection lifecycle. Axum owns application routes and the HTML/API response types. `AxumService` adapts Eggserve's streaming request body to Axum's body type without buffering.
+
+The runtime exposes versioned health, provider connection, conversation, generation, cancellation and replay routes under `/api/v1`. A chat request creates its user message and queued run in SQLite before the provider receives the request. Provider events are journaled before event replay emits them to a browser. Browser disconnect leaves the generation running; explicit cancel writes a single terminal event and drops the upstream receiver. Provider endpoints and protocol codecs live in `eggui-integrations`; domain persistence lives in `eggui-store`. API misses return a versioned JSON error; non-API GET routes return a known asset or the SPA entry point for extensionless client routes. Unknown asset paths return 404.
+
+The private SQLite database is `eggui.sqlite3` under `$EGGUI_DATA_DIR`, `$XDG_DATA_HOME/eggui`, `$HOME/.local/share/eggui`, or `.eggui-data` (in that order). Its parent directory is created with Unix mode `0700`, and the database is mode `0600`. Provider settings are stored separately under the configuration directory so keys and connection metadata do not enter conversation history.
+
+The listener accepts only loopback socket addresses. Every request must carry the exact Host authority of that listener. State-changing methods additionally require the matching same-origin HTTP Origin; requests with bodies require `application/json`. CORS is not enabled. CSP permits only same-origin scripts/styles/connections and disallows objects and framing. Provider key values stay in the server environment and are never returned to the browser.
+
+The adapter is qualified against the public `eggserve-server` 0.5 Tower feature. Upgrade and HTTP/2/3 transports are not enabled. The frontend is embedded from `web/dist` at compile time; Node is not used by the server process.

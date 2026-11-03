@@ -1,8 +1,8 @@
 # Attachments Milestone 001 — Bounded uploads and capability-gated image messages
 
-Status: blocked
+Status: closed
 
-Repository baseline: `9fffbe2a3e5b815922e7ce3356abb98d2ef80c7b` (planning-only bootstrap; **no EggUI runtime code** at handoff).
+Repository baseline: `fc5e5a9627e8ee591f0709adc93d44ec7c62b302` (uncommitted runtime; Foundation, Provider, Persistence M001/M002, Chat M001/M002 closed).
 
 Source roadmap: `plans/subsystems/attachments-roadmap.md`
 
@@ -16,13 +16,13 @@ Primary class: capability
 
 Allow users to attach local images and files to chats, preview/remove them, preserve references and send images only through confirmed model-compatible APIs.
 
-## 2. Why this milestone is blocked / dependencies
+## 2. Readiness and dependencies
 
-HARD: Chat M001 and Persistence M001. INTERFACE: Provider M001 capability and part serialization. Do not begin protocol changes before agreeing on typed message parts.
+HARD: Chat M001 and Persistence M001 are closed. Provider M001 is closed. Persistence M002 is closed; attachment bytes remain outside JSON export pending an attachment-aware portability contract.
 
 ## 3. Current implementation evidence
 
-No existing file storage. Eggserve's static server is read-only and should not be used as an upload permission system. PDF extraction in Eggsearch is optional and is not a general document pipeline.
+Upload/object storage, typed message attachment parts and model dispatch are implemented in `crates/eggui-server/src/main.rs`; SQLite migration v4 persists attachment metadata and message references. The composer supports picker and drop, progress/error feedback, removal and retained preview/download cards. Image bytes are sent only for model IDs explicitly qualified by `EGGUI_VISION_MODELS`. Eggserve static serving remains read-only. PDF extraction is outside this milestone.
 
 ## 4. Invariants that must not regress
 
@@ -101,4 +101,4 @@ Security negative test results, resource-cap metrics, crash/GC test evidence, br
 
 Prefer limited formats initially over general-purpose document ingestion.
 
-When code lands, update the source roadmap, this plan's status, `plans/registry.md`, and create `plans/closure/attachments/001-status.md` only after evidence has been gathered. Reassess the repository baseline and guard unrelated owner changes.
+Closure evidence: `plans/closure/attachments/001-status.md`. Attachment-byte backup/restore remains owned by Local Ops M001.

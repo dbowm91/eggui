@@ -1,6 +1,6 @@
 # Attachments Roadmap
 
-Status: proposed; M001 blocked on Chat M001 and Persistence M001.
+Status: M001 closed.
 Refs: `plans/000-long-term-specification.md`, `plans/001-terminology-and-domain-model.md`, ADR-0001.
 
 ## Owner / invariants
@@ -9,7 +9,7 @@ Own local file ingestion, hash-based/confined storage, MIME verification, image/
 
 ## State and milestones
 
-No code. **M001 — Bounded attachments and capability-gated image message path** (capability) is hard-blocked on Chat M001 and Persistence M001; requires Provider M001 capability interface. Upload/preview/remove images and basic files, attach to immutable message parts, support images only on qualified multimodal provider paths. Files not natively understood by a model remain downloadable local attachments, not silently injected in prompts.
+**M001 — Bounded attachments and capability-gated image message path** (capability; closed). Upload/preview/remove images and basic files, attach to immutable message parts, support images only on explicitly qualified multimodal provider paths. Files not natively understood by a model remain downloadable local attachments, not silently injected in prompts. Attachment bytes remain deferred from JSON portability until a consistent Local Ops backup contract exists. See `plans/closure/attachments/001-status.md`.
 
 ## Acceptance / risks
 

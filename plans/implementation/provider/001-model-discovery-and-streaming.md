@@ -1,8 +1,8 @@
 # Provider Milestone 001 — Model discovery and bounded chat streaming
 
-Status: blocked
+Status: closed
 
-Repository baseline: `9fffbe2a3e5b815922e7ce3356abb98d2ef80c7b` (planning-only bootstrap; **no EggUI runtime code** at handoff).
+Repository baseline: `fc5e5a9627e8ee591f0709adc93d44ec7c62b302` (planning-only bootstrap; **no EggUI runtime code** at original handoff); Foundation M001 is now closed in the current worktree.
 
 Source roadmap: `plans/subsystems/provider-roadmap.md`
 
@@ -18,7 +18,7 @@ Connect EggUI to direct OpenAI-compatible model endpoints including Eggpool, all
 
 ## 2. Why this milestone is blocked / dependencies
 
-HARD: Foundation M001 closure (HTTP API, build and task lifetime). INTERFACE: Persistence M001 run/event/usage DTO; may prototype wire decoder with test doubles in parallel. Do not promote to ready until hard closure.
+HARD: Foundation M001 closure (HTTP API, build and task lifetime) is satisfied. INTERFACE: Persistence M001 run/event/usage DTO is frozen as `eggui_core::GenerationEvent` in `architecture/generation-event-v1.md`; preserve that wire shape while implementing.
 
 ## 3. Current implementation evidence
 
@@ -100,4 +100,4 @@ Recorded versions, live or mock endpoint evidence, SSE raw fixture coverage, bro
 
 Keep transport and protocol codecs isolated from the chat domain. Do not introduce provider-specific routing logic already owned by Eggpool.
 
-When code lands, update the source roadmap, this plan's status, `plans/registry.md`, and create `plans/closure/provider/001-status.md` only after evidence has been gathered. Reassess the repository baseline and guard unrelated owner changes.
+Closed in the current worktree. See `plans/closure/provider/001-status.md` for the requirement matrix, mock/browser evidence, exact verification gate, and known compatibility limits.

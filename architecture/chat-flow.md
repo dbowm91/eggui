@@ -1,0 +1,9 @@
+# Chat flow
+
+The Svelte client talks only to the loopback EggUI API. The user chooses a connection and model, starts a conversation, and submits a message. The server commits the user message and queued run first. It then sends the conversation's visible text history to `ModelBackend`; a bounded provider event channel feeds the durable run journal.
+
+The browser opens the run event route with a sequence cursor. SSE frames are decoded incrementally and output is coalesced to animation frames. After a dropped browser connection, the client retries from the last consumed event sequence. Selecting a conversation loads its visible branch chain and latest run; an active run resumes from the persisted cursor, while an interrupted/cancelled/failed run retains partial output. Explicit Stop writes `cancelled` in the store before the server signals the provider task. Retry is a new run ID, so old output cannot be duplicated.
+
+Sent messages are stored in SQLite. The browser does not keep a second history authority. Drafts remain in the active page and are not yet preserved across navigation or reload. The renderer supports a small safe Markdown subset (emphasis and fenced/inline code) by escaping input before constructing markup; raw HTML and links are not rendered. Math is shown as source text. Copy controls are available on completed assistant messages. Usage is stored in the event journal when the provider actually returns token counts.
+
+Keyboard behavior: Enter sends from the composer, Shift+Enter inserts a newline, and all controls are native buttons, inputs, or textareas. On narrow screens, conversation navigation becomes a horizontally scrollable list above the selected conversation. No token-level screen-reader announcement is made; the message list uses a polite live region.

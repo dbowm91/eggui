@@ -1,6 +1,6 @@
 # Chat Experience Roadmap
 
-Status: proposed; first chat implementation blocked on Foundation/Provider/Persistence M001.
+Status: M001 and M002 closed.
 Refs: `plans/000-long-term-specification.md`, `plans/001-terminology-and-domain-model.md`, ADR-0001.
 
 ## Purpose / owner
@@ -13,12 +13,12 @@ UI must not mark an interrupted stream complete; stop is idempotent; latency-sen
 
 ## State / dependencies
 
-No implementation. M001 hard: Foundation M001, Provider M001, Persistence M001. M002 hard: Chat M001 and Persistence M001; interface: Provider capability flags for reasoning/attachments.
+M001 is closed against Foundation, Provider and Persistence M001. M002 hard: Chat M001 and Persistence M001; interface: Provider capability flags for reasoning/attachments.
 
 ## Milestones
 
-- **M001 — Streaming chat surface and usable conversation navigation** (capability). Responsive sidebar, composer, model picker, send/stop, in-flight/terminal state and failure UI, streamed assistant output, history view and keyboard basics.
-- **M002 — Rich messages, edits, regeneration and branch navigation** (capability). Markdown/code/math, copy, reasoning display when supported, edit prior message and regenerate into persistent alternatives, continue, draft protection and accessible interactions.
+- **M001 — Streaming chat surface and usable conversation navigation** (capability; closed). Responsive navigation, composer, model picker, run lifecycle and durable replay. See `plans/closure/chat/001-status.md`.
+- **M002 — Rich messages, edits, regeneration and branch navigation** (capability; closed). Safe GFM/code/math, typed reasoning display, immutable prompt edits and answer regeneration, persistent alternatives, selected-branch context, draft protection and accessible interactions. See `plans/closure/chat/002-status.md`.
 
 ## User-visible exit / risks
 

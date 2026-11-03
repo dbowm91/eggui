@@ -1,8 +1,8 @@
 # Chat Milestone 002 — Rich chat, non-destructive branches and composer
 
-Status: blocked
+Status: closed
 
-Repository baseline: `9fffbe2a3e5b815922e7ce3356abb98d2ef80c7b` (planning-only bootstrap; **no EggUI runtime code** at handoff).
+Repository baseline: `fc5e5a9627e8ee591f0709adc93d44ec7c62b302` (implementation and closure evidence are in the uncommitted worktree; no commits have been created).
 
 Source roadmap: `plans/subsystems/chat-roadmap.md`
 
@@ -102,4 +102,4 @@ API/data migration evidence, browser record of ancestor edit and version switch 
 
 Reasoning controls must display model-exposed reasoning only; no hallucinated thinking transcript or synthetic private reasoning.
 
-When code lands, update the source roadmap, this plan's status, `plans/registry.md`, and create `plans/closure/chat/002-status.md` only after evidence has been gathered. Reassess the repository baseline and guard unrelated owner changes.
+Closed by `plans/closure/chat/002-status.md`. Branch ancestry, context behavior, safe rich rendering and keyboard/browser evidence are recorded there.

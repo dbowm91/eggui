@@ -1,6 +1,6 @@
 # Provider Connectivity Roadmap
 
-Status: proposed; M001 blocked on Foundation M001.
+Status: M001 closed; future protocol surfaces require separate planning.
 Refs: `plans/000-long-term-specification.md`, `plans/001-terminology-and-domain-model.md`, ADR-0001.
 
 ## Purpose / owner
@@ -13,11 +13,11 @@ Credentials never enter browser or logs; connections are independent of Eggpool;
 
 ## State / dependencies
 
-No code yet. Hard: Foundation M001 for app transport/build; interface: Persistence M001 for per-run usage and model metadata. Eggpool HTTP routes are stable integration surface, not code to vendor.
+Foundation M001 is closed. Interface: Persistence M001 for per-run usage and model metadata; the shared generation event envelope is frozen in `architecture/generation-event-v1.md`. Eggpool HTTP routes are stable integration surface, not code to vendor.
 
 ## Milestones
 
-- **M001 — OpenAI-compatible model discovery and bounded chat streaming** (capability; blocked until Foundation M001 closes). Provide configurable local/remote endpoint and optional Eggpool profile, finite/streaming fixtures, model selection, typed SSE events, protocol error states and connection test.
+- **M001 — OpenAI-compatible model discovery and bounded chat streaming** (capability; closed). Configurable local/remote endpoints, model discovery/manual fallback, typed events, connection test and failure/cancel handling. See `plans/closure/provider/001-status.md`.
 
 ## User-visible exit / risks
 

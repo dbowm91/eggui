@@ -1,6 +1,6 @@
 # Foundation Roadmap
 
-Status: active; first implementation dependency-ready.
+Status: M001 closed; next foundation milestones require separate planning.
 Refs: `plans/000-long-term-specification.md`, `plans/002-long-term-roadmap.md`, `plans/adrs/ADR-0001-local-first-rust-server-and-compiled-web-ui.md`.
 
 ## Purpose / owner
@@ -17,7 +17,7 @@ Initial repository has no application code or tests. M001 has no hard dependenci
 
 ## Milestones
 
-- **M001 — Rust/Svelte skeleton and HTTP transport qualification** (infrastructure; ready). Prove Eggserve H1 + Tower/Axum + SSE, cancellation, request body/security, static SPA fallback, and fallback decision. Deliver binary with health and page but no synthetic chat claims.
+- **M001 — Rust/Svelte skeleton and HTTP transport qualification** (infrastructure; closed). Eggserve H1 + Tower/Axum + SSE, cancellation, request body/security, static SPA fallback, and loopback config are qualified. See `plans/closure/foundation/001-status.md`.
 
 ## Cross-cutting / exit
 

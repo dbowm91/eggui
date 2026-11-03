@@ -1,0 +1,2 @@
+# EggUI only accepts loopback socket addresses in this release.
+bind = "127.0.0.1:4173"

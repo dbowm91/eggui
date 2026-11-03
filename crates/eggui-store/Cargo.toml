@@ -1,0 +1,18 @@
+[package]
+name = "eggui-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+eggui-core = { path = "../eggui-core" }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde_json.workspace = true
+serde.workspace = true
+tokio.workspace = true
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"

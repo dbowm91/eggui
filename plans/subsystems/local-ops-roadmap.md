@@ -1,6 +1,6 @@
 # Local Operations and Packaging Roadmap
 
-Status: proposed; M001 blocked on Chat M001 + Persistence M001.
+Status: M001 closed.
 Refs: `plans/000-long-term-specification.md`, `plans/002-long-term-roadmap.md`, ADR-0001.
 
 ## Purpose / owner
@@ -9,7 +9,9 @@ Own CLI lifecycle, XDG/OS-specific config and data directories, static UI bundli
 
 ## Milestone
 
-- **M001 — Single-host install, migration, backup/restore and release qualification** (capability; hard: Foundation M001, Persistence M001, Chat M001; soft: Provider M001). Rust binary serves built SPA, user-friendly first-run connection setup, safe updates, database-consistent backups including attachments and config references, restore verification, documented platform support.
+- **M001 — Single-host install, migration, backup/restore and release qualification** (capability; hard: Foundation M001, Persistence M001, Chat M001; soft: Provider M001). Rust binary serves the built SPA; XDG paths and diagnostics; database-consistent backups include referenced attachments and exclude provider config/secrets; restore verification and documented qualified targets.
+
+M001 is closed with [closure evidence](../closure/local-ops/001-status.md). Linux x86_64 is locally qualified. Linux aarch64 and macOS arm64 remain CI packaging targets until their native workflows complete successfully; Windows is not supported or claimed.
 
 ## Invariants / exit
 

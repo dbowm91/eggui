@@ -1,8 +1,8 @@
 # Local Ops Milestone 001 — Local installation, safe backup/restore and release
 
-Status: blocked
+Status: closed
 
-Repository baseline: `9fffbe2a3e5b815922e7ce3356abb98d2ef80c7b` (planning-only bootstrap; **no EggUI runtime code** at handoff).
+Repository baseline: `fc5e5a9627e8ee591f0709adc93d44ec7c62b302` (Foundation, Provider, Persistence M001/M002, Chat M001/M002, Attachments M001 and Integration M001 are closed; Local Ops M001 is the active plan).
 
 Source roadmap: `plans/subsystems/local-ops-roadmap.md`
 
@@ -16,13 +16,13 @@ Primary class: capability
 
 Make EggUI a reliable personal self-hosted application: one binary with embedded frontend, discoverable private data directories, guarded startup/config, safe upgrades, consistent backups/restores and tested release packages.
 
-## 2. Why this milestone is blocked / dependencies
+## 2. Readiness and dependencies
 
-HARD: Foundation M001, Persistence M001 and Chat M001. SOFT: Provider M001 config shape finalization. OPERATIONAL: platform-specific end-to-end smoke before claiming support.
+HARD: Foundation M001, Persistence M001 and Chat M001 are closed. SOFT: Provider M001 config shape is finalized. OPERATIONAL: platform-specific end-to-end smoke must precede each platform support claim.
 
 ## 3. Current implementation evidence
 
-No current binary, CI or release pipeline. Eggserve serves built assets; Eggfetch/Eggpool/Eggsearch remain optional. A raw copy of SQLite WAL DB while app is running is not a valid verified backup strategy, and attachments must agree with the DB snapshot.
+The loopback Rust binary serves embedded compiled assets and rejects non-loopback binds. Config/data paths have XDG and environment overrides, SQLite migrations are versioned, private permissions are applied, and attachments plus optional Eggsearch evidence now persist locally. There are no CLI diagnostics, consistent archive backups, restore pipeline, release workflow, or support matrix. A raw copy of the live WAL database and object directory is not a verified backup strategy.
 
 ## 4. Invariants that must not regress
 
@@ -103,3 +103,5 @@ Artifact hashes, platform/run results, fresh install and upgrade browser smoke, 
 Release hardening should not broaden the scope into product-wide feature parity or multi-user administration.
 
 When code lands, update the source roadmap, this plan's status, `plans/registry.md`, and create `plans/closure/local-ops/001-status.md` only after evidence has been gathered. Reassess the repository baseline and guard unrelated owner changes.
+
+Closure evidence: `plans/closure/local-ops/001-status.md`. Platform support is limited to Linux x86_64 until the native aarch64 and macOS CI package smokes have passed.
