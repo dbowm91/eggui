@@ -4,7 +4,7 @@ Status: **closed**
 
 ## Implementation revision and dependencies
 
-Implementation is in the uncommitted worktree based on repository HEAD `fc5e5a9627e8ee591f0709adc93d44ec7c62b302`; no commit was created. The planning handoff referenced a different, nonexistent hash and no prior runtime database existed. `GenerationEvent` v1 is unchanged. SQLite v1 is explicit in `crates/eggui-store/migrations/0001_initial.sql` and tracked by `PRAGMA user_version`.
+Implementation commit: `7585d3026bcb443aed1ba40a5b8e83817dfbe99b`. The planning handoff referenced a different, nonexistent hash and no prior runtime database existed. `GenerationEvent` v1 is unchanged. SQLite v1 is explicit in `crates/eggui-store/migrations/0001_initial.sql` and tracked by `PRAGMA user_version`.
 
 ## Requirements and evidence
 

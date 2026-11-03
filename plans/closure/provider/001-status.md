@@ -4,7 +4,7 @@ Status: **closed**
 
 ## Implementation revision and dependencies
 
-Implementation is in the uncommitted worktree based on repository HEAD `fc5e5a9627e8ee591f0709adc93d44ec7c62b302`; no commit was created. The bootstrap plans referenced a different, nonexistent handoff hash. Foundation M001 and the frozen `GenerationEvent` v1 contract were available before this work. `eggfetch-core` 0.3.0 provides transport; `eggui-integrations::ModelBackend` isolates protocol from run orchestration.
+Implementation commit: `7585d3026bcb443aed1ba40a5b8e83817dfbe99b`. The bootstrap plans referenced a different, nonexistent handoff hash. Foundation M001 and the frozen `GenerationEvent` v1 contract were available before this work. `eggfetch-core` 0.3.0 provides transport; `eggui-integrations::ModelBackend` isolates protocol from run orchestration.
 
 ## Requirements and evidence
 

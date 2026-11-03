@@ -4,7 +4,7 @@ Status: **closed**
 
 ## Implementation revision and dependencies
 
-Implementation is in the uncommitted worktree based on repository HEAD `fc5e5a9627e8ee591f0709adc93d44ec7c62b302`; no commit was created. Chat M001, Provider M001 and Persistence M001/M002 are closed. SQLite migration v4 adds attachment metadata and message-reference tables.
+Implementation commit: `7585d3026bcb443aed1ba40a5b8e83817dfbe99b`. Chat M001, Provider M001 and Persistence M001/M002 are closed. SQLite migration v4 adds attachment metadata and message-reference tables.
 
 ## Requirements and evidence
 

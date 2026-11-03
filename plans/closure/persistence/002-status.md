@@ -4,7 +4,7 @@ Status: **closed**
 
 ## Implementation revision and dependencies
 
-Implementation is in the uncommitted worktree based on repository HEAD `fc5e5a9627e8ee591f0709adc93d44ec7c62b302`; no commit was created. Persistence M001 and Chat M001/M002 are closed. Migration v3 adds local search, organization and server-side drafts without rewriting immutable message/branch history.
+Implementation commit: `7585d3026bcb443aed1ba40a5b8e83817dfbe99b`. Persistence M001 and Chat M001/M002 are closed. Migration v3 adds local search, organization and server-side drafts without rewriting immutable message/branch history.
 
 ## Requirements and evidence
 

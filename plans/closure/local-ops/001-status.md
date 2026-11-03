@@ -4,8 +4,8 @@ Status: closed (support claim limited to the target qualified below)
 
 Plan: [Local Ops M001](../../implementation/local-ops/001-local-install-and-backups.md)  
 Roadmap: [local operations roadmap](../../subsystems/local-ops-roadmap.md)  
-Repository baseline: `fc5e5a9627e8ee591f0709adc93d44ec7c62b302` (working tree implementation; no commits were created during this execution)
-Implementation commits: none; changes remain in the shared working tree.
+Repository baseline: `fc5e5a9627e8ee591f0709adc93d44ec7c62b302`
+Implementation commit: `7585d3026bcb443aed1ba40a5b8e83817dfbe99b`.
 
 ## Delivered
 

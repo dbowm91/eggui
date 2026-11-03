@@ -4,7 +4,7 @@ Status: **closed**
 
 ## Implementation revision and dependencies
 
-Implementation is in the uncommitted worktree based on repository HEAD `fc5e5a9627e8ee591f0709adc93d44ec7c62b302`; no commit was created. Foundation, Provider and Persistence M001 are closed. Chat consumes the frozen event contract, durable run IDs, model backend and SQLite APIs without making browser state a second history authority.
+Implementation commit: `7585d3026bcb443aed1ba40a5b8e83817dfbe99b`. Foundation, Provider and Persistence M001 are closed. Chat consumes the frozen event contract, durable run IDs, model backend and SQLite APIs without making browser state a second history authority.
 
 ## Requirements and browser evidence
 

@@ -4,8 +4,8 @@ Status: closed
 
 Plan: [Integration M001](../../implementation/integration/001-eggsearch-web-evidence.md)  
 Roadmap: [integration roadmap](../../subsystems/integration-roadmap.md)  
-Repository baseline: `fc5e5a9627e8ee591f0709adc93d44ec7c62b302` (the working tree included implementation from prior closed milestones; repository HEAD was unchanged during this pass)
-Implementation commits: none; changes remain in the shared working tree.
+Repository baseline: `fc5e5a9627e8ee591f0709adc93d44ec7c62b302`
+Implementation commit: `7585d3026bcb443aed1ba40a5b8e83817dfbe99b`.
 
 ## Delivered
 

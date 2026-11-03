@@ -4,7 +4,7 @@ Status: **closed**
 
 ## Implementation revision
 
-The implementation is in the current uncommitted worktree, based on repository HEAD `fc5e5a9627e8ee591f0709adc93d44ec7c62b302`. No implementation commit has been created. The handoff's stated baseline `9fffbe2a3e5b815922e7ce3356abb98d2ef80c7b` did not match the local repository HEAD.
+Implementation commit: `7585d3026bcb443aed1ba40a5b8e83817dfbe99b`. The handoff's stated baseline `9fffbe2a3e5b815922e7ce3356abb98d2ef80c7b` did not match the local repository HEAD.
 
 ## Requirements and evidence
 
