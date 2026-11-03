@@ -42,4 +42,4 @@ None.
 
 Future only (not executable without new planning): generic MCP tools, complex RAG, voice, multi-model comparison, remote/LAN auth.
 
-**Handoff:** No active implementation plan remains. Linux x86_64 is the only locally qualified release target; aarch64 and macOS packages require successful native CI smoke results before support claims.
+**Handoff:** No active implementation plan remains. Linux x86_64, Linux aarch64 and macOS arm64 passed native release/package qualification in [workflow run 41692343329](https://github.com/dbowm91/eggui/actions/runs/41692343329). Windows remains unsupported and unclaimed.

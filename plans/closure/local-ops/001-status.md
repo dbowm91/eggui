@@ -1,6 +1,6 @@
 # Local Ops M001 closure — local installation, backup/restore, and release
 
-Status: closed (support claim limited to the target qualified below)
+Status: closed (Linux x86_64, Linux aarch64 and macOS arm64 qualified)
 
 Plan: [Local Ops M001](../../implementation/local-ops/001-local-install-and-backups.md)  
 Roadmap: [local operations roadmap](../../subsystems/local-ops-roadmap.md)  
@@ -31,7 +31,11 @@ Implementation commit: `7585d3026bcb443aed1ba40a5b8e83817dfbe99b`.
 | Manifest, archive and rollback safety | Tests reject checksum mismatch, malformed gzip archive, missing objects, and symlink data paths. Existing destination sentinel remains intact after rejected restore. Successful restore preserves the prior directory at its printed rollback path. |
 | Migration rollback and upgrades | Legacy schema v1 upgrades to current schema while retaining messages; an intentionally conflicting v2 migration rolls back all schema changes and leaves `user_version=1` with `integrity_check=ok`. |
 | Browser/packaged experience | Existing full Playwright suite: 8 tests passed, including desktop/mobile layout and embedded shell. Extracted release archive passed `scripts/package-smoke.sh`. |
-| Target qualification | Local environment: Linux x86_64. Native release binary: 13.4 MiB. Compressed package: 6.4 MiB, SHA-256 `1882172acd0adb6fca1d038f21cb557b8d8e09da3221c4ffcc7b3507e27462fd`. Idle RSS measured at 11,604 KiB about 12 seconds after startup on this host. |
+| Native release qualification | [Workflow run 41692343329](https://github.com/dbowm91/eggui/actions/runs/41692343329) passed native build, locked frontend/Rust gates, package extraction and `scripts/package-smoke.sh` on Linux x86_64, Linux aarch64 and macOS arm64. Linux x86_64 also passed all 8 Chromium E2E tests. |
+| Linux x86_64 artifact | 6,620,932 bytes; SHA-256 `83fe99234282efe30a20f9f5aee8fb0ff21d22de1e3abadd1598c0a0245c6e96`. Local release binary: 13.4 MiB; locally produced archive: 6.4 MiB, SHA-256 `1882172acd0adb6fca1d038f21cb557b8d8e09da3221c4ffcc7b3507e27462fd`. |
+| Linux aarch64 artifact | 6,319,747 bytes; SHA-256 `ff6dc44738a0b0fd95bfbd44a945272a2359a8ca76f186503e96a979f58c2c88`. |
+| macOS arm64 artifact | 6,100,102 bytes; SHA-256 `1507ea4725591d9fb9de90d898f319da8a4683407a38ff94e0ccec2d9b3217b9`. |
+| Local footprint | Linux x86_64 idle RSS measured at 11,604 KiB about 12 seconds after startup on this host. No performance claim is made for other hardware. |
 
 ## Verification
 
@@ -54,10 +58,10 @@ Implementation commit: `7585d3026bcb443aed1ba40a5b8e83817dfbe99b`.
 - Backups include Eggsearch evidence because it resides in SQLite. They include only attachment objects referenced by the database snapshot.
 - Provider settings and provider secrets are not included. Keep a separately protected copy of config if needed; environment-based keys must be provisioned independently on restore.
 - Archives are checksummed but not encrypted. Protect them with encrypted storage or encrypt before off-device transfer.
-- Linux x86_64 is the only target qualified in this environment. Linux aarch64 and macOS arm64 are native CI packaging targets and are not claimed supported until their workflow runs pass. Windows is not claimed.
+- Linux x86_64, Linux aarch64 and macOS arm64 passed native release packaging and extracted-package smoke in workflow run 41692343329. The x86_64 job also passed browser qualification. Windows is not supported or claimed.
 - Idle RSS is a single local host measurement, not a small-device benchmark. No performance claim is made for other hardware.
-- CI workflow artifact publication itself was not triggered here; tag releases will publish the native packages after all matrix package-smoke gates pass.
+- The successful workflow uploaded all three checksummed package artifacts. Version-tag pushes publish release assets after the same matrix gates pass.
 
 ## Recommendation
 
-Closed. The implementation and the locally available qualification gates are complete. The support matrix makes the limits of local target evidence explicit, and no unsupported platform is represented as qualified.
+Closed. The implementation and native qualification gates are complete for all three documented release targets. No performance claim is made beyond the recorded Linux x86_64 host measurement, and Windows is not represented as qualified.

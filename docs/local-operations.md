@@ -61,9 +61,9 @@ Keep a verified backup before upgrades. Migrations run automatically at server s
 
 | Target | Status |
 |---|---|
-| Linux x86_64 (GNU libc) | Locally built and smoke-tested in this implementation environment. |
-| Linux aarch64 (GNU libc) | CI packaging target; support claim requires a successful native runner artifact smoke. |
-| macOS arm64 | CI packaging target; support claim requires a successful native runner artifact smoke. |
+| Linux x86_64 (GNU libc) | Supported; native release build, browser qualification, extracted-package smoke and backup/restore smoke passed. |
+| Linux aarch64 (GNU libc) | Supported; native release build and extracted-package smoke passed on the native runner. |
+| macOS arm64 | Supported; native release build and extracted-package smoke passed on the native runner. |
 | Windows | Not supported or claimed. |
 
-The release workflow builds native artifacts on each target runner, runs the package smoke there, and publishes checksummed release archives on version tags. CI results must be green before a target moves from “CI packaging target” to “supported.” No public-network service or automatic installer is provided.
+The [native release qualification run](https://github.com/dbowm91/eggui/actions/runs/41692343329) passed all three matrix targets. It built each native binary, extracted and smoke-tested each package, and uploaded checksummed archives. Version-tag pushes publish release archives. No public-network service or automatic installer is provided.

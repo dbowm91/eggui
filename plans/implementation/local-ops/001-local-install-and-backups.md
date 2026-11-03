@@ -104,4 +104,4 @@ Release hardening should not broaden the scope into product-wide feature parity 
 
 When code lands, update the source roadmap, this plan's status, `plans/registry.md`, and create `plans/closure/local-ops/001-status.md` only after evidence has been gathered. Reassess the repository baseline and guard unrelated owner changes.
 
-Closure evidence: `plans/closure/local-ops/001-status.md`. Platform support is limited to Linux x86_64 until the native aarch64 and macOS CI package smokes have passed.
+Closure evidence: `plans/closure/local-ops/001-status.md`. Linux x86_64, Linux aarch64 and macOS arm64 passed native package qualification in workflow run 41692343329. Windows remains unsupported and unclaimed.

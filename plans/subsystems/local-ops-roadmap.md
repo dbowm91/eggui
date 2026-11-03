@@ -11,8 +11,8 @@ Own CLI lifecycle, XDG/OS-specific config and data directories, static UI bundli
 
 - **M001 — Single-host install, migration, backup/restore and release qualification** (capability; hard: Foundation M001, Persistence M001, Chat M001; soft: Provider M001). Rust binary serves the built SPA; XDG paths and diagnostics; database-consistent backups include referenced attachments and exclude provider config/secrets; restore verification and documented qualified targets.
 
-M001 is closed with [closure evidence](../closure/local-ops/001-status.md). Linux x86_64 is locally qualified. Linux aarch64 and macOS arm64 remain CI packaging targets until their native workflows complete successfully; Windows is not supported or claimed.
+M001 is closed with [closure evidence](../closure/local-ops/001-status.md). Linux x86_64, Linux aarch64 and macOS arm64 passed native package qualification in [release workflow run 41692343329](https://github.com/dbowm91/eggui/actions/runs/41692343329). Windows is not supported or claimed.
 
 ## Invariants / exit
 
-No Node or Python needed after installation; loopback-only; path permissions protect secrets; upgrades do not destroy prior conversation trees; interrupted backups are not published as valid. Qualify Linux x86_64/aarch64 and macOS arm64 only on actually tested targets. Windows is not a promise. Release-size, idle-memory and small-device performance are measured before claims.
+No Node or Python needed after installation; loopback-only; path permissions protect secrets; upgrades do not destroy prior conversation trees; interrupted backups are not published as valid. Qualify Linux x86_64/aarch64 and macOS arm64 only on actually tested targets. Windows is not a promise. Release-size and idle-memory measurements are local to the recorded host; no small-device performance claim is made.
