@@ -1,0 +1,43 @@
+# EggUI Planning System
+
+EggUI is a self-hosted, single-user, local-first AI chat application: **excellent chat usability is the product**. The Rust backend and a pragmatic TypeScript/Svelte frontend serve that outcome. Open WebUI is a feature reference, not a code or parity target.
+
+This directory adopts EggPool's two-horizon planning convention, adapted for a fresh repository and bounded milestones. Read `plans/003-planning-process.md` before implementation; `plans/registry.md` is the current handoff index.
+
+## Canonical planning authority
+
+1. [Long-term specification](000-long-term-specification.md): product scope, invariants, ownership, non-goals.
+2. [Terminology and domain model](001-terminology-and-domain-model.md): conversation/message/run/branch terms and statuses.
+3. [Long-term roadmap](002-long-term-roadmap.md): dependency-ordered capabilities.
+4. [Planning process](003-planning-process.md): registration, milestone sizing, verification, closure.
+
+Authority: canonical spec and terminology > accepted ADRs > subsystem roadmaps > milestone handoffs > baseline evidence. A plan is not proof of shipped functionality.
+
+## Directory layout
+
+- `adrs/ADR-NNNN-*.md`: consequential architectural decisions, with alternatives and migration implications.
+- `subsystems/*-roadmap.md`: stable responsibility boundaries and ordered milestones.
+- `implementation/<subsystem>/NNN-*.md`: scoped agent handoffs; local numbering per subsystem.
+- `closure/<subsystem>/NNN-status.md`: acceptance evidence, not merely a commit reference; create after implementation.
+- `archive/`: superseded/completed interim plans retained when no longer active.
+- `registry.md`: links, statuses, typed dependencies, blockers. Update atomically with plan/closure changes.
+
+## Initial handoff order
+
+1. Foundation M001: executable Rust/Svelte shell and validated Eggserve/Axum interop.
+2. Provider M001 + Persistence M001: streaming model backend; durable conversation/run state. Interfaces may be prototyped in parallel, integrated after Foundation.
+3. Chat M001: usable browser chat with streamed responses, graceful errors, sidebar, responsive composer.
+4. Chat M002, Persistence M002, Attachments M001: branch/edit/regenerate, organization, multimodal attachments; independently releasable once prior contracts hold.
+5. Integration M001 and Local Ops M001: Eggsearch web search/citations, single-host packaging/backup.
+6. Later proposals: MCP tool executor, side-by-side model comparison, document RAG, voice; deliberately excluded from the initial implementation contract.
+
+## Operating principles
+
+- Loopback-only and no authentication by default; any non-loopback bind requires a separate explicit security design and must fail closed until supported.
+- No Python/Node process required at runtime. A frontend build-time toolchain is acceptable.
+- No embedded model inference; use local or remote OpenAI-compatible endpoints directly or through optional Eggpool.
+- Eggserve and Eggfetch are preferred where their public contracts work; do not force integration by duplicating HTTP state machines.
+- Eggsearch is optional and must not make ordinary chat or offline use fail.
+- SQLite is the local data authority; avoid mandatory PostgreSQL, Redis, or vector stores.
+- No claims that a milestone is closed without direct tests and user-visible evidence.
+- No unrelated changes to sibling Eggstack repositories without concrete incompatibility evidence and independent planning.
