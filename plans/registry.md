@@ -1,35 +1,40 @@
 # EggUI Active Planning Registry
 
-Status: Chat M003 is closed. Provider M002 is conditionally closed pending a live OpenCode Go smoke. Earlier milestones are closed.
+Status: Chat M003 is closed. Provider M003, Chat M004, and Integration M002 are closed. Provider M002 remains conditionally closed pending a live OpenCode Go smoke. Earlier milestones are closed.
 
-Canonical direction: [spec](000-long-term-specification.md) · [terms](001-terminology-and-domain-model.md) · [roadmap](002-long-term-roadmap.md) · [process](003-planning-process.md). Architecture: [ADR-0001](adrs/ADR-0001-local-first-rust-server-and-compiled-web-ui.md).
+Canonical direction: [spec](000-long-term-specification.md) · [terms](001-terminology-and-domain-model.md) · [roadmap](002-long-term-roadmap.md) · [process](003-planning-process.md). Architecture: [ADR-0001](adrs/ADR-0001-local-first-rust-server-and-compiled-web-ui.md), [ADR-0002](adrs/ADR-0002-narrow-eggsearch-tool-loop.md).
 
 ## Subsystem roadmaps
 
 | Subsystem | Roadmap | Current state |
 |---|---|---|
 | Foundation | [foundation](subsystems/foundation-roadmap.md) | M001 closed |
-| Provider connectivity | [provider](subsystems/provider-roadmap.md) | M001 closed; M002 conditionally closed |
+| Provider connectivity | [provider](subsystems/provider-roadmap.md) | M001 closed; M002 conditionally closed; M003 closed |
 | Persistence | [persistence](subsystems/persistence-roadmap.md) | M001 and M002 closed |
-| Chat UX | [chat](subsystems/chat-roadmap.md) | M001–M003 closed |
+| Chat UX | [chat](subsystems/chat-roadmap.md) | M001–M004 closed |
 | Attachments | [attachments](subsystems/attachments-roadmap.md) | M001 closed |
-| Optional integration | [integration](subsystems/integration-roadmap.md) | M001 closed |
+| Optional integration | [integration](subsystems/integration-roadmap.md) | M001 closed; M002 closed |
 | Local operations | [local ops](subsystems/local-ops-roadmap.md) | M001 closed |
 
 ## Active implementation plans
 
 None.
 
+## Blocked implementation plans
+
+None.
+
 ## Ready implementation plans
 
-| Plan | Primary class | Dependencies satisfied / interfaces |
-|---|---|---|
-| None | — | Provider M002 is conditionally closed, not ready for more implementation, until the live smoke is recorded. |
+None.
 
 ## Closed
 
 | Plan | Closure evidence |
 |---|---|
+| [Provider M003](implementation/provider/003-chat-completions-tool-calls.md) | [closure record](closure/provider/003-status.md) |
+| [Chat M004](implementation/chat/004-conversation-instructions.md) | [closure record](closure/chat/004-status.md) |
+| [Integration M002](implementation/integration/002-model-invoked-eggsearch.md) | [closure record](closure/integration/002-status.md) |
 | [Foundation M001](implementation/foundation/001-rust-svelte-shell-and-http-qualification.md) | [closure record](closure/foundation/001-status.md) |
 | [Provider M001](implementation/provider/001-model-discovery-and-streaming.md) | [closure record](closure/provider/001-status.md) |
 | [Persistence M001](implementation/persistence/001-conversation-run-store-and-recovery.md) | [closure record](closure/persistence/001-status.md) |
@@ -42,6 +47,6 @@ None.
 | [Provider M002](implementation/provider/002-opencode-go-chat-completions.md) | [closure record](closure/provider/002-status.md) — conditionally closed; live Go smoke not run |
 | [Chat M003](implementation/chat/003-chat-first-workspace.md) | [closure record](closure/chat/003-status.md) |
 
-Future only (not executable without new planning): model-invoked web search or any other tool loop, generic MCP tools, complex RAG, voice, multi-model comparison, remote/LAN auth. A tool loop also needs a superseding ADR. Integration M001's explicit Eggsearch action stays the only authorized web search.
+Future only (not executable without new planning): generic MCP tools, complex RAG, voice, multi-model comparison, remote/LAN auth. ADR-0002 authorizes only the two-function Eggsearch loop in Integration M002. The explicit M001 search panel remains.
 
-**Handoff:** Chat opens on the conversation workspace. OpenCode Go is qualified only by loopback fixtures. Record the live smoke in `docs/local-operations.md` before calling Provider M002 fully closed. Neither milestone calls tools. Linux x86_64, Linux aarch64 and macOS arm64 passed native release/package qualification in [workflow run 41692343329](https://github.com/dbowm91/eggui/actions/runs/41692343329). Windows remains unsupported and unclaimed.
+**Handoff:** Chat M004, Provider M003, and Integration M002 are closed; see closure records above. The live OpenCode Go smoke for Provider M002 is still outstanding and is recorded in `docs/local-operations.md`; it does not gate closed milestones and must not put a key in the repository. Linux x86_64, Linux aarch64 and macOS arm64 passed native release/package qualification in [workflow run 41692343329](https://github.com/dbowm91/eggui/actions/runs/41692343329). Windows remains unsupported and unclaimed.

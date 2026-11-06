@@ -10,7 +10,7 @@ export type Connection = {
 };
 export type ConnectionInput = { name: string; base_url: string; models_url?: string; clear_models_url?: boolean; api_key_env?: string; api_key?: string; clear_credentials?: boolean; send_opencode_session?: boolean };
 export type Model = { id: string; owned_by: string | null };
-export type Conversation = { id: string; title: string; created_at_ms: number; updated_at_ms: number; selected_branch_id: string; archived: boolean; pinned: boolean; folder_id: string | null; folder_name: string | null };
+export type Conversation = { id: string; title: string; created_at_ms: number; updated_at_ms: number; selected_branch_id: string; archived: boolean; pinned: boolean; folder_id: string | null; folder_name: string | null; instructions?: string | null; model_web_search?: boolean };
 export type Message = { id: string; conversation_id: string; branch_id: string; parent_id: string | null; role: string; content_json: string; created_at_ms: number };
 export type Branch = { id: string; conversation_id: string; name: string; tip_message_id: string | null; created_at_ms: number };
 export type ConversationDetail = { conversation: Conversation; messages: Message[]; branches: Branch[] };
@@ -20,8 +20,8 @@ export type Draft = { conversation_id: string; content: string; updated_at_ms: n
 export type Attachment = { id: string; name: string; media_type: string; bytes: number; sha256: string };
 export type WebEvidence = { id: string; conversation_id: string; title: string; url: string; snippet: string; trust: string; content_snapshot: string | null; snapshot_sha256: string | null; created_at_ms: number; fetched_at_ms: number | null };
 export type PortableBundle = { format_version: number; sha256: string; data: Record<string, unknown> };
-export type Run = { id: string; conversation_id: string; branch_id: string; parent_message_id: string | null; model_connection_id: string; model_id: string; status: 'queued' | 'streaming' | 'completed' | 'cancelled' | 'failed' | 'interrupted'; last_sequence: number; partial_text: string; partial_reasoning: string; created_at_ms: number; updated_at_ms: number };
-export type GenerationEvent = { version: number; run_id: string; sequence: number; event: { type: 'text_delta'; text: string } | { type: 'reasoning_delta'; text: string } | { type: 'usage'; input_tokens: number | null; output_tokens: number | null } | { type: 'completed'; finish_reason: string | null } | { type: 'cancelled' } | { type: 'failed'; code: string; message: string } | { type: 'interrupted' } };
+export type Run = { id: string; conversation_id: string; branch_id: string; parent_message_id: string | null; model_connection_id: string; model_id: string; status: 'queued' | 'streaming' | 'completed' | 'cancelled' | 'failed' | 'interrupted'; last_sequence: number; partial_text: string; partial_reasoning: string; instructions_snapshot?: string | null; created_at_ms: number; updated_at_ms: number };
+export type GenerationEvent = { version: number; run_id: string; sequence: number; event: { type: 'text_delta'; text: string } | { type: 'reasoning_delta'; text: string } | { type: 'usage'; input_tokens: number | null; output_tokens: number | null } | { type: 'tool_calls_ready'; calls: { id: string; name: string; arguments: string }[] } | { type: 'tool_activity'; phase: string; label: string; evidence_id?: string | null } | { type: 'completed'; finish_reason: string | null } | { type: 'cancelled' } | { type: 'failed'; code: string; message: string } | { type: 'interrupted' } };
 
 export async function health(): Promise<Health> {
   const response = await fetch('/api/v1/healthz', { headers: { Accept: 'application/json' } });
@@ -78,7 +78,11 @@ export async function selectBranch(conversationId: string, branchId: string): Pr
 export async function editMessage(conversationId: string, messageId: string, content: string): Promise<Branch> { return request(`/api/v1/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}/edit`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content }) }); }
 export async function generateFromMessage(messageId: string, model_connection_id: string, model_id: string): Promise<Run> { return request(`/api/v1/messages/${encodeURIComponent(messageId)}/generate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model_connection_id, model_id }) }); }
 export async function regenerateMessage(messageId: string, model_connection_id: string, model_id: string): Promise<Run> { return request(`/api/v1/messages/${encodeURIComponent(messageId)}/regenerate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model_connection_id, model_id }) }); }
-export async function renameConversation(id: string, title: string): Promise<void> { return request(`/api/v1/conversations/${encodeURIComponent(id)}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title }) }); }
+export type PatchConversation = { title?: string; instructions?: string; model_web_search?: boolean };
+export async function patchConversation(id: string, body: PatchConversation): Promise<Conversation | undefined> {
+  return request(`/api/v1/conversations/${encodeURIComponent(id)}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+}
+export async function renameConversation(id: string, title: string): Promise<void> { await patchConversation(id, { title }); }
 export async function deleteConversation(id: string): Promise<void> { return request(`/api/v1/conversations/${encodeURIComponent(id)}`, { method: 'DELETE' }); }
 export async function latestRun(id: string): Promise<Run | null> { return request(`/api/v1/conversations/${encodeURIComponent(id)}/latest-run`); }
 export async function uploadAttachment(file: File, onProgress?: (percent: number) => void): Promise<Attachment> {

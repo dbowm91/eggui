@@ -29,9 +29,11 @@ Authority: canonical spec and terminology > accepted ADRs > subsystem roadmaps >
 3. Chat M001: usable browser chat with streamed responses, graceful errors, sidebar, responsive composer.
 4. Chat M002, Persistence M002, Attachments M001: branch/edit/regenerate, organization, multimodal attachments; independently releasable once prior contracts hold.
 5. Integration M001 and Local Ops M001: Eggsearch web search/citations, single-host packaging/backup.
-6. Later proposals: MCP tool executor, side-by-side model comparison, document RAG, voice; deliberately excluded from the initial implementation contract.
-7. Provider M002: conditionally closed. One OpenCode Go chat-completions shape is fixture-proven. The live smoke is still outstanding.
-8. Chat M003: closed. The app opens on a chat workspace and keeps explicit Eggsearch inside it. No model-called tools.
+6. Later proposals: generic MCP tool executor, side-by-side model comparison, document RAG, voice; deliberately excluded from the initial implementation contract.
+7. Provider M002: conditionally closed. One OpenCode Go chat-completions shape is fixture-proven. The live smoke is still outstanding and is not a new milestone.
+8. Chat M003: closed. The app opens on a chat workspace and keeps explicit Eggsearch inside it.
+9. Chat M004 and Provider M003: ready, in either order. Conversation instructions, then tool-call decoding with no execution.
+10. Integration M002: blocked until Provider M003 closes. ADR-0002 allows only model-invoked `web_search` and `web_fetch`.
 
 ## Operating principles
 

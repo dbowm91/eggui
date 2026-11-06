@@ -30,13 +30,13 @@ Integration M001: optional Eggsearch web search/fetch, citations and explicit ap
 
 Phase exit: deployable local package with fault-tested upgrades and no mandatory sibling services.
 
-## Next executable slice — chat-first shell and one Go chat model
+## Next executable slice — instructions, then a narrow web-search loop
 
-Chat M003 is closed: the app opens on the conversation workspace, and Eggsearch stays an explicit per-conversation action. Provider M002 is conditionally closed: the separate catalog URL and opt-in session header are fixture-proven, and the live OpenCode Go smoke is still outstanding. These plans do not add a tool loop.
+Chat M004 (ready) adds per-conversation instructions as their own system message. Provider M003 (ready) teaches the Chat Completions adapter to carry one tool-call round without executing it. Integration M002 (blocked on Provider M003) is the opt-in Eggsearch loop authorized by ADR-0002: `web_search` and `web_fetch` only. The Provider M002 live Go smoke is still outstanding and is not a hard dependency of this slice.
 
 ## Phase 4 — Future, not pre-authorized
 
-Separate planning required for model-invoked web search, generic MCP tool execution, compare-multiple-model UI, advanced token/context policies, local semantic RAG, voice/TTS, subagents or a native desktop shell. A tool loop also needs a superseding ADR. Do not pre-empt the chat-first slice to chase that breadth.
+Separate planning is still required for generic MCP tool execution, compare-multiple-model UI, advanced token/context policies, local semantic RAG, voice/TTS, subagents, or a native desktop shell. ADR-0002 does not authorize that work. Do not widen the two-function loop while implementing this slice.
 
 ## Cross-phase qualification
 

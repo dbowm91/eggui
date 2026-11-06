@@ -33,6 +33,7 @@ rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 tar = "0.4"
 flate2 = "1"
 fs2 = "0.4"
+url = "2"
 
 [features]
 test-fixtures = []

@@ -13,7 +13,7 @@ One logical local data authority, stable IDs, immutable committed message versio
 
 ## State / dependencies
 
-Foundation M001 and Persistence M001 are closed. Chat M002 branch semantics are now closed and define the immutable message paths used by search and export.
+Foundation M001 and Persistence M001 are closed. Chat M002 branch semantics are now closed and define the immutable message paths used by search and export. Chat M004 adds migration `0006` for conversation instructions and a run snapshot. Integration M002 adds the following migration for the web-search opt-in and moves export format to version 2. Neither change is a new persistence milestone.
 
 ## Milestones
 

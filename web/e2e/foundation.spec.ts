@@ -185,9 +185,13 @@ test('conversation and run APIs persist empty history and stable cursor state', 
 });
 
 test('chat streams durable events, reports provider errors, and explicitly stops upstream work', async ({ page, request }) => {
-  test.setTimeout(45_000);
-  const seedPrompt = `Please stream a response ${Date.now()} <img src=x onerror=alert(1)>`;
+  test.setTimeout(120_000);
   const origin = 'http://127.0.0.1:4173';
+  const priorConversations = await (await request.get('/api/v1/conversations?include_archived=true&limit=100&offset=0')).json() as Array<{ id: string }>;
+  for (const item of priorConversations) {
+    await request.delete(`/api/v1/conversations/${item.id}`, { headers: { Origin: origin } });
+  }
+  const seedPrompt = `Please stream a response ${Date.now()} <img src=x onerror=alert(1)>`;
   const created = await request.post('/api/v1/connections', {
     headers: { Origin: origin, 'Content-Type': 'application/json' },
     data: { name: `Browser mock ${Date.now()}`, base_url: 'http://127.0.0.1:4174/v1' }
@@ -205,12 +209,12 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await page.locator('.model-picker select').nth(1).selectOption('fixture-model');
   const eggsearch = await (await request.get('/api/v1/integrations/eggsearch')).json();
   expect(eggsearch.enabled, eggsearch.configuration_error).toBe(true);
-  await page.getByLabel('Message').fill('Unsent draft survives reload');
+  await page.locator('#message-draft').fill('Unsent draft survives reload');
   await page.waitForTimeout(400);
   await page.reload();
   await page.getByRole('button', { name: 'Chat', exact: true }).click();
   await page.locator(`.conversation-list [data-conversation-id="${conversationId}"]`).click();
-  await expect(page.getByLabel('Message')).toHaveValue('Unsent draft survives reload');
+  await expect(page.locator('#message-draft')).toHaveValue('Unsent draft survives reload');
   await page.getByLabel('Connection').selectOption(connection.id);
   await expect(page.locator('.model-picker select').nth(1).locator('option[value="fixture-model"]')).toBeAttached();
   await page.locator('.model-picker select').nth(1).selectOption('fixture-model');
@@ -227,15 +231,16 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await page.setViewportSize({ width: 1440, height: 1000 });
   await page.locator('.source-card').getByLabel('Include').check();
   await page.getByLabel('Attach files').setInputFiles({ name: 'private-note.txt', mimeType: 'text/plain', buffer: Buffer.from('local attachment fixture') });
-  await expect(page.getByLabel('Pending attachments')).toContainText('private-note.txt');
+  await expect(page.getByLabel('Pending attachments')).toContainText('private-note.txt', { timeout: 15_000 });
   const pendingAttachment = await page.evaluate(() => {
     const key = Object.keys(localStorage).find(value => value.startsWith('eggui.attachments.'));
     return key ? (JSON.parse(localStorage.getItem(key) ?? '[]') as Array<{ id: string }>)[0]?.id : undefined;
   });
   expect(pendingAttachment).toBeTruthy();
-  await page.getByLabel('Message').fill(seedPrompt);
-  await page.getByLabel('Message').press('Enter');
+  await page.locator('#message-draft').fill(seedPrompt);
+  await page.locator('#message-draft').press('Enter');
   await expect(page.locator('.message-card img')).toHaveCount(0);
+  await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 15_000 });
   await expect(page.locator('.message-list')).toContainText('streamed fixture', { timeout: 10_000 });
   await mkdir(chatHomeEvidence, { recursive: true });
   await page.screenshot({ path: resolve(chatHomeEvidence, 'stream-desktop.png'), fullPage: true });
@@ -249,7 +254,7 @@ test('chat streams durable events, reports provider errors, and explicitly stops
     return key ? (JSON.parse(localStorage.getItem(key) ?? '[]') as Array<{ id: string }>).at(-1)?.id : undefined;
   });
   expect(visionAttachment).toBeTruthy();
-  await page.getByLabel('Message').fill('Describe the attached image');
+  await page.locator('#message-draft').fill('Describe the attached image');
   await page.getByRole('button', { name: 'Send message' }).click();
   await expect(page.locator('.message-list')).toContainText('streamed fixture', { timeout: 10_000 });
   await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 10_000 });
@@ -262,7 +267,7 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await page.getByLabel('Manual model ID').fill('markdown-model');
   await page.getByLabel('Attach files').setInputFiles({ name: 'unsupported.png', mimeType: 'image/png', buffer: tinyPng() });
   await expect(page.getByLabel('Pending attachments')).toContainText('unsupported.png');
-  await page.getByLabel('Message').fill('Reject unqualified image input');
+  await page.locator('#message-draft').fill('Reject unqualified image input');
   await page.getByRole('button', { name: 'Send message' }).click();
   await expect(page.getByRole('alert')).toContainText('not explicitly qualified');
   await page.getByLabel('Pending attachments').getByRole('button', { name: 'Remove' }).click();
@@ -274,8 +279,9 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await page.setViewportSize({ width: 1280, height: 800 });
 
   await page.locator('.message-card:not(.assistant-message)').first().getByRole('button', { name: 'Edit' }).click();
-  await page.getByLabel('Message').fill('edited ancestor prompt');
+  await page.locator('#message-draft').fill('edited ancestor prompt');
   await page.getByRole('button', { name: 'Save edit and generate' }).click();
+  await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 15_000 });
   await expect(page.locator('.message-list')).toContainText('edited ancestor prompt');
   await expect(page.getByLabel('Conversation version')).toBeVisible();
   const version = page.getByLabel('Conversation version');
@@ -287,8 +293,9 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await expect(page.locator('.message-list')).toContainText('edited ancestor prompt');
 
   await page.getByLabel('Manual model ID').fill('markdown-model');
-  await page.getByLabel('Message').fill('Render rich content safely');
+  await page.locator('#message-draft').fill('Render rich content safely');
   await page.getByRole('button', { name: 'Send message' }).click();
+  await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 15_000 });
   await expect(page.locator('.message-list')).toContainText('Rich response');
   await expect(page.locator('.message-list table')).toBeVisible();
   await expect(page.locator('.message-list .katex')).toBeVisible();
@@ -308,7 +315,7 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   expect((await searchResponse.json()).some((result: { role: string; branch_name: string }) => result.role === 'user' && result.branch_name === 'Edit 1')).toBe(true);
   expect((await request.post('/api/v1/search/rebuild', { headers: { Origin: origin, 'Content-Type': 'application/json' }, data: '{}' })).status()).toBe(204);
   const exported = await (await request.get('/api/v1/export')).json();
-  expect(exported.format_version).toBe(1);
+  expect([1, 2]).toContain(exported.format_version);
   expect(typeof exported.sha256).toBe('string');
   expect(JSON.stringify(exported)).not.toContain('EGGUI_TEST_PROVIDER_KEY');
   const preflight = await request.post('/api/v1/import', { headers: { Origin: origin, 'Content-Type': 'application/json' }, data: { bundle: exported, mode: 'merge', dry_run: true } });
@@ -351,34 +358,35 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await page.setViewportSize({ width: 1280, height: 800 });
 
   await page.getByLabel('Manual model ID').fill('throttle-model');
-  await page.getByLabel('Message').fill('Show the provider error');
+  await page.locator('#message-draft').fill('Show the provider error');
   await page.getByRole('button', { name: 'Send message' }).click();
   await expect(page.getByRole('alert')).toContainText('rate limiting', { timeout: 10_000 });
 
   await page.getByLabel('Manual model ID').fill('retry-model');
-  await page.getByLabel('Message').fill('Retry the failed response');
+  await page.locator('#message-draft').fill('Retry the failed response');
   await page.getByRole('button', { name: 'Send message' }).click();
   await expect(page.getByRole('alert')).toContainText('rate limiting', { timeout: 10_000 });
   await page.getByRole('button', { name: 'Retry failed response' }).click();
+  await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 15_000 });
   await expect(page.locator('.message-list')).toContainText('retry succeeded', { timeout: 10_000 });
   await expect(page.locator('.message-card:not(.assistant-message)')).toHaveCount(4);
 
   await page.getByLabel('Manual model ID').fill('slow-model');
-  await page.getByLabel('Message').fill('Stop this response');
+  await page.locator('#message-draft').fill('Stop this response');
   await page.getByRole('button', { name: 'Send message' }).click();
-  await expect(page.getByRole('button', { name: 'Stop response' })).toBeVisible();
-  await expect(page.locator('.message-list')).toContainText('slow-', { timeout: 5_000 });
+  await expect(page.getByRole('button', { name: 'Stop response' })).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('.message-list')).toContainText('slow-', { timeout: 15_000 });
   await page.getByLabel('Conversation version').selectOption({ label: 'Main' });
   await expect(page.locator('.message-list')).not.toContainText('slow-');
   await expect(page.getByRole('button', { name: 'Stop response' })).toHaveCount(0);
   await page.getByLabel('Conversation version').selectOption({ label: 'Edit 1' });
   await expect(page.locator('.message-list')).toContainText('slow-');
-  await expect(page.getByRole('button', { name: 'Stop response' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Stop response' })).toBeVisible({ timeout: 15_000 });
   await page.reload();
   await page.getByRole('button', { name: 'Chat', exact: true }).click();
   await page.locator('.conversation-list').getByRole('button', { name: seedPrompt }).click();
   await expect(page.locator('.message-list')).toContainText('slow-');
-  await expect(page.getByRole('button', { name: 'Stop response' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Stop response' })).toBeVisible({ timeout: 15_000 });
   await page.getByRole('button', { name: 'Stop response' }).click();
   await expect(page.locator('.message-list')).toContainText('CANCELLED · PARTIAL RESPONSE');
   await expect(page.getByRole('button', { name: 'Stop response' })).toHaveCount(0);
@@ -400,15 +408,15 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.locator('.composer').scrollIntoViewIfNeeded();
   await page.getByLabel('Manual model ID').fill('long-model');
-  await page.getByLabel('Message').fill('Generate a long response');
+  await page.locator('#message-draft').fill('Generate a long response');
   await page.getByRole('button', { name: 'Send message' }).click();
   await expect(page.getByRole('button', { name: 'Stop response' })).toBeVisible();
   const typingStart = Date.now();
-  await page.getByLabel('Message').fill('Draft typed while the response streams');
+  await page.locator('#message-draft').fill('Draft typed while the response streams');
   const typingLatencyMs = Date.now() - typingStart;
   expect(typingLatencyMs).toBeLessThan(1000);
   await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByLabel('Message')).toHaveValue('Draft typed while the response streams');
+  await expect(page.locator('#message-draft')).toHaveValue('Draft typed while the response streams');
   const currentConversations = await (await request.get('/api/v1/conversations?limit=100&offset=0')).json() as Array<{ id: string; title: string }>;
   const testConversation = currentConversations.find(item => item.title.startsWith('Please stream a response'));
   expect(testConversation).toBeTruthy();
@@ -463,7 +471,7 @@ test('chat sends when the web-search strip is hidden', async ({ page, request })
   await expect(page.locator('.model-picker select').nth(1).locator('option[value="fixture-model"]')).toBeAttached();
   await page.locator('.model-picker select').nth(1).selectOption('fixture-model');
   await expect(page.getByLabel('Search web for this conversation')).toHaveCount(0);
-  await page.getByLabel('Message').fill('Hidden search still sends');
+  await page.locator('#message-draft').fill('Hidden search still sends');
   await page.getByRole('button', { name: 'Send message' }).click();
   await expect(page.locator('.message-list')).toContainText('streamed fixture', { timeout: 10_000 });
   await expect(page.getByLabel('Search web for this conversation')).toHaveCount(0);

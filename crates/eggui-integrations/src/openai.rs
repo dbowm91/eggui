@@ -1,7 +1,7 @@
-use std::env;
+use std::{collections::BTreeMap, env};
 
 use eggfetch_core::{Client, Timeout};
-use eggui_core::{GENERATION_EVENT_VERSION, GenerationEvent, GenerationEventKind};
+use eggui_core::{GENERATION_EVENT_VERSION, GenerationEvent, GenerationEventKind, ToolCallReady};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -13,6 +13,8 @@ use crate::{
 
 const MAX_CHAT_REQUEST_BYTES: usize = 1024 * 1024;
 const EVENT_CHANNEL_CAPACITY: usize = 32;
+const MAX_STREAM_TOOL_CALLS: usize = 8;
+const MAX_TOOL_ARGUMENTS_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelDescriptor {
@@ -21,9 +23,46 @@ pub struct ModelDescriptor {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolDefinition {
+    #[serde(rename = "type")]
+    pub tool_type: String,
+    pub function: ToolFunctionDefinition,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolFunctionDefinition {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolCallMessage {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub call_type: String,
+    pub function: ToolCallFunctionMessage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolCallFunctionMessage {
+    pub name: String,
+    pub arguments: String,
+}
+
+fn skip_json_null(value: &serde_json::Value) -> bool {
+    value.is_null()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ChatMessage {
     pub role: String,
+    #[serde(default, skip_serializing_if = "skip_json_null")]
     pub content: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCallMessage>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -31,6 +70,23 @@ pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
     pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<ToolDefinition>>,
+    /// When set, the provider starts its event sequence at this number (Integration M002 multi-round runs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_sequence: Option<u64>,
+}
+
+impl ChatRequest {
+    pub fn new(model: String, messages: Vec<ChatMessage>, temperature: Option<f32>) -> Self {
+        Self {
+            model,
+            messages,
+            temperature,
+            tools: None,
+            next_sequence: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +184,10 @@ struct WireChatRequest<'a> {
     stream_options: StreamOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a [ToolDefinition]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -246,6 +306,8 @@ async fn stream_chat_task(
             return;
         }
     };
+    let tools = request.tools.as_deref();
+    let tool_choice = if tools.is_some() { Some("auto") } else { None };
     let payload = WireChatRequest {
         model: &request.model,
         messages: &request.messages,
@@ -254,6 +316,8 @@ async fn stream_chat_task(
             include_usage: true,
         },
         temperature: request.temperature,
+        tools,
+        tool_choice,
     };
     let request_builder = match client.post(endpoint.as_str()) {
         Ok(builder) => builder
@@ -322,8 +386,9 @@ async fn stream_chat_task(
         }
     };
     let mut decoder = SseDecoder::default();
-    let mut sequence = 1_u64;
+    let mut sequence = request.next_sequence.unwrap_or(1).max(1);
     let mut finish_reason = None;
+    let mut pending_tools: BTreeMap<u32, PendingToolFragment> = BTreeMap::new();
     loop {
         let chunk =
             tokio::select! { _ = sender.closed() => return, result = stream.next() => result };
@@ -356,19 +421,52 @@ async fn stream_chat_task(
         };
         for frame in frames {
             if frame.data == "[DONE]" {
-                send_terminal(
-                    &sender,
-                    &run_id,
-                    sequence,
-                    GenerationEventKind::Completed { finish_reason },
-                )
-                .await;
+                if finish_reason.as_deref() == Some("tool_calls") {
+                    match finalize_tool_calls(&pending_tools) {
+                        Ok(calls) if !calls.is_empty() => {
+                            if !send_event(
+                                &sender,
+                                &run_id,
+                                &mut sequence,
+                                GenerationEventKind::ToolCallsReady { calls },
+                            )
+                            .await
+                            {
+                                return;
+                            }
+                        }
+                        _ => {
+                            send_terminal(
+                                &sender,
+                                &run_id,
+                                sequence,
+                                failed(ProviderError::MalformedResponse),
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                } else {
+                    send_terminal(
+                        &sender,
+                        &run_id,
+                        sequence,
+                        GenerationEventKind::Completed { finish_reason },
+                    )
+                    .await;
+                }
                 return;
             }
             match parse_chat_frame(&frame.data) {
                 Ok(parsed) => {
                     for event in parsed.events {
                         if !send_event(&sender, &run_id, &mut sequence, event).await {
+                            return;
+                        }
+                    }
+                    for delta in parsed.tool_deltas {
+                        if let Err(error) = merge_tool_delta(&mut pending_tools, delta) {
+                            send_terminal(&sender, &run_id, sequence, failed(error)).await;
                             return;
                         }
                     }
@@ -392,6 +490,22 @@ async fn stream_chat_task(
 struct ParsedFrame {
     events: Vec<GenerationEventKind>,
     finish_reason: Option<String>,
+    tool_deltas: Vec<ToolDelta>,
+}
+
+#[derive(Debug, Default)]
+struct ToolDelta {
+    index: u32,
+    id: Option<String>,
+    name: Option<String>,
+    arguments: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct PendingToolFragment {
+    id: String,
+    name: String,
+    arguments: String,
 }
 
 fn parse_chat_frame(data: &str) -> Result<ParsedFrame, ProviderError> {
@@ -443,9 +557,97 @@ fn parse_chat_frame(data: &str) -> Result<ParsedFrame, ProviderError> {
                     text: text.to_owned(),
                 });
             }
+            if let Some(tool_calls) = delta
+                .get("tool_calls")
+                .and_then(serde_json::Value::as_array)
+            {
+                for tool_call in tool_calls {
+                    let Some(index) = tool_call.get("index").and_then(serde_json::Value::as_u64)
+                    else {
+                        continue;
+                    };
+                    let index: u32 = index
+                        .try_into()
+                        .map_err(|_| ProviderError::MalformedResponse)?;
+                    let id = tool_call
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .map(|value| value.chars().take(128).collect());
+                    let (name, arguments) = tool_call
+                        .get("function")
+                        .map(|function| {
+                            (
+                                function
+                                    .get("name")
+                                    .and_then(serde_json::Value::as_str)
+                                    .filter(|value| !value.is_empty())
+                                    .map(|value| value.chars().take(128).collect()),
+                                function
+                                    .get("arguments")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(|value| value.to_owned()),
+                            )
+                        })
+                        .unwrap_or((None, None));
+                    parsed.tool_deltas.push(ToolDelta {
+                        index,
+                        id,
+                        name,
+                        arguments,
+                    });
+                }
+            }
         }
     }
     Ok(parsed)
+}
+
+fn merge_tool_delta(
+    pending: &mut BTreeMap<u32, PendingToolFragment>,
+    delta: ToolDelta,
+) -> Result<(), ProviderError> {
+    let entry = pending.entry(delta.index).or_default();
+    if let Some(id) = delta.id
+        && !id.is_empty()
+    {
+        entry.id = id;
+    }
+    if let Some(name) = delta.name
+        && !name.is_empty()
+    {
+        entry.name = name;
+    }
+    if let Some(chunk) = delta.arguments {
+        if entry.arguments.len().saturating_add(chunk.len()) > MAX_TOOL_ARGUMENTS_BYTES {
+            return Err(ProviderError::MalformedResponse);
+        }
+        entry.arguments.push_str(&chunk);
+    }
+    if pending.len() > MAX_STREAM_TOOL_CALLS {
+        return Err(ProviderError::MalformedResponse);
+    }
+    Ok(())
+}
+
+fn finalize_tool_calls(
+    pending: &BTreeMap<u32, PendingToolFragment>,
+) -> Result<Vec<ToolCallReady>, ProviderError> {
+    let mut calls = Vec::new();
+    for fragment in pending.values() {
+        if fragment.id.is_empty() || fragment.name.is_empty() {
+            return Err(ProviderError::MalformedResponse);
+        }
+        if fragment.arguments.len() > MAX_TOOL_ARGUMENTS_BYTES {
+            return Err(ProviderError::MalformedResponse);
+        }
+        calls.push(ToolCallReady {
+            id: fragment.id.clone(),
+            name: fragment.name.clone(),
+            arguments: fragment.arguments.clone(),
+        });
+    }
+    Ok(calls)
 }
 
 async fn send_event(
@@ -551,21 +753,98 @@ fn validate_chat_request(request: &ChatRequest) -> Result<(), ProviderError> {
         return Err(ProviderError::InvalidProfile);
     }
     if request
+        .next_sequence
+        .is_some_and(|value| value == 0 || value > u64::MAX - 10_000)
+    {
+        return Err(ProviderError::InvalidProfile);
+    }
+    if request
         .temperature
         .is_some_and(|value| !value.is_finite() || !(0.0..=2.0).contains(&value))
     {
         return Err(ProviderError::InvalidProfile);
     }
-    if request
-        .messages
-        .iter()
-        .any(|message| !matches!(message.role.as_str(), "system" | "user" | "assistant"))
-    {
-        return Err(ProviderError::InvalidProfile);
+    if let Some(tools) = &request.tools {
+        if tools.is_empty() || tools.len() > 32 {
+            return Err(ProviderError::InvalidProfile);
+        }
+        for tool in tools {
+            if tool.tool_type != "function" {
+                return Err(ProviderError::InvalidProfile);
+            }
+            if tool.function.name.trim().is_empty() || tool.function.name.len() > 128 {
+                return Err(ProviderError::InvalidProfile);
+            }
+            if tool.function.description.len() > 2048 {
+                return Err(ProviderError::InvalidProfile);
+            }
+            if !tool.function.parameters.is_object() {
+                return Err(ProviderError::InvalidProfile);
+            }
+        }
+    }
+    for message in &request.messages {
+        validate_chat_message(message)?;
     }
     let bytes = serde_json::to_vec(request).map_err(|_| ProviderError::InvalidProfile)?;
     if bytes.len() > MAX_CHAT_REQUEST_BYTES {
         return Err(ProviderError::InvalidProfile);
+    }
+    Ok(())
+}
+
+fn validate_chat_message(message: &ChatMessage) -> Result<(), ProviderError> {
+    match message.role.as_str() {
+        "system" | "user" => {
+            if message.tool_calls.is_some() || message.tool_call_id.is_some() {
+                return Err(ProviderError::InvalidProfile);
+            }
+            if message.content.is_null() {
+                return Err(ProviderError::InvalidProfile);
+            }
+        }
+        "assistant" => {
+            if message.tool_call_id.is_some() {
+                return Err(ProviderError::InvalidProfile);
+            }
+            let has_calls = message
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| !calls.is_empty());
+            if has_calls {
+                for call in message.tool_calls.as_ref().unwrap() {
+                    if call.call_type != "function" {
+                        return Err(ProviderError::InvalidProfile);
+                    }
+                    if call.id.is_empty() || call.id.len() > 128 {
+                        return Err(ProviderError::InvalidProfile);
+                    }
+                    if call.function.name.is_empty() || call.function.name.len() > 128 {
+                        return Err(ProviderError::InvalidProfile);
+                    }
+                    if call.function.arguments.len() > 256 * 1024 {
+                        return Err(ProviderError::InvalidProfile);
+                    }
+                }
+            } else if message.content.is_null() {
+                return Err(ProviderError::InvalidProfile);
+            }
+        }
+        "tool" => {
+            if message.tool_calls.is_some() {
+                return Err(ProviderError::InvalidProfile);
+            }
+            let Some(id) = message.tool_call_id.as_deref() else {
+                return Err(ProviderError::InvalidProfile);
+            };
+            if id.is_empty() || id.len() > 128 {
+                return Err(ProviderError::InvalidProfile);
+            }
+            if !message.content.is_string() {
+                return Err(ProviderError::InvalidProfile);
+            }
+        }
+        _ => return Err(ProviderError::InvalidProfile),
     }
     Ok(())
 }
@@ -705,14 +984,15 @@ mod tests {
         let mut events = provider
             .stream_chat(
                 connection,
-                ChatRequest {
-                    model: "small-model".into(),
-                    messages: vec![ChatMessage {
+                ChatRequest::new(
+                    "small-model".into(),
+                    vec![ChatMessage {
                         role: "user".into(),
                         content: serde_json::json!("say hello"),
+                        ..Default::default()
                     }],
-                    temperature: Some(0.4),
-                },
+                    Some(0.4),
+                ),
                 "run-local-1".into(),
                 "conversation-test".into(),
             )
@@ -756,14 +1036,15 @@ mod tests {
         let mut incomplete = provider
             .stream_chat(
                 truncated_connection,
-                ChatRequest {
-                    model: "truncated".into(),
-                    messages: vec![ChatMessage {
+                ChatRequest::new(
+                    "truncated".into(),
+                    vec![ChatMessage {
                         role: "user".into(),
                         content: serde_json::json!("partial"),
+                        ..Default::default()
                     }],
-                    temperature: None,
-                },
+                    None,
+                ),
                 "run-local-2".into(),
                 "conversation-test".into(),
             )
@@ -790,14 +1071,15 @@ mod tests {
                     send_opencode_session: None,
                 })
                 .unwrap(),
-                ChatRequest {
-                    model: "throttle".into(),
-                    messages: vec![ChatMessage {
+                ChatRequest::new(
+                    "throttle".into(),
+                    vec![ChatMessage {
                         role: "user".into(),
                         content: serde_json::json!("rate limit"),
+                        ..Default::default()
                     }],
-                    temperature: None,
-                },
+                    None,
+                ),
                 "run-local-3".into(),
                 "conversation-test".into(),
             )
@@ -824,14 +1106,15 @@ mod tests {
                         send_opencode_session: None,
                     })
                     .unwrap(),
-                    ChatRequest {
-                        model: model.into(),
-                        messages: vec![ChatMessage {
+                    ChatRequest::new(
+                        model.into(),
+                        vec![ChatMessage {
                             role: "user".into(),
                             content: serde_json::json!("failure"),
+                            ..Default::default()
                         }],
-                        temperature: None,
-                    },
+                        None,
+                    ),
                     format!("run-{model}"),
                     "conversation-test".into(),
                 )
@@ -857,14 +1140,15 @@ mod tests {
         let mut timed_out = provider
             .stream_chat(
                 timeout_connection,
-                ChatRequest {
-                    model: "timeout".into(),
-                    messages: vec![ChatMessage {
+                ChatRequest::new(
+                    "timeout".into(),
+                    vec![ChatMessage {
                         role: "user".into(),
                         content: serde_json::json!("timeout"),
+                        ..Default::default()
                     }],
-                    temperature: None,
-                },
+                    None,
+                ),
                 "run-timeout".into(),
                 "conversation-test".into(),
             )
@@ -901,6 +1185,7 @@ mod tests {
         chat_user_agent: String,
         include_usage: bool,
         has_tools: bool,
+        tool_choice: Option<String>,
     }
 
     async fn go_catalog(
@@ -955,6 +1240,10 @@ mod tests {
                 .as_bool()
                 .unwrap_or(false);
             probe.has_tools = body.get("tools").is_some();
+            probe.tool_choice = body
+                .get("tool_choice")
+                .and_then(|value| value.as_str())
+                .map(str::to_owned);
         }
         match body["model"].as_str().unwrap_or("") {
             "unauthorized" => Response::builder().status(401).body(Body::empty()).unwrap(),
@@ -968,7 +1257,11 @@ mod tests {
                 b"\n\n",
             ]),
             "toolish" => sse(vec![
-                br#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"secret"}}]}}]}"#,
+                br#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_fixture","type":"function","function":{"name":"web_search"}}]},"finish_reason":null}]}"#,
+                b"\n\n",
+                br#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"query\":\"example\"}"}}]}}]}"#,
+                b"\n\n",
+                br#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
                 b"\n\n",
                 b"data: [DONE]\n\n",
             ]),
@@ -1021,14 +1314,15 @@ mod tests {
         let mut events = provider
             .stream_chat(
                 enabled,
-                ChatRequest {
-                    model: "glm-5.3-flash".into(),
-                    messages: vec![ChatMessage {
+                ChatRequest::new(
+                    "glm-5.3-flash".into(),
+                    vec![ChatMessage {
                         role: "user".into(),
                         content: serde_json::json!("hello"),
+                        ..Default::default()
                     }],
-                    temperature: None,
-                },
+                    None,
+                ),
                 "run-go-1".into(),
                 "conv-go-session".into(),
             )
@@ -1069,14 +1363,15 @@ mod tests {
         let mut silent = provider
             .stream_chat(
                 disabled.clone(),
-                ChatRequest {
-                    model: "glm-5.3-flash".into(),
-                    messages: vec![ChatMessage {
+                ChatRequest::new(
+                    "glm-5.3-flash".into(),
+                    vec![ChatMessage {
                         role: "user".into(),
                         content: serde_json::json!("hello"),
+                        ..Default::default()
                     }],
-                    temperature: None,
-                },
+                    None,
+                ),
                 "run-go-2".into(),
                 "conv-should-stay-off".into(),
             )
@@ -1089,14 +1384,15 @@ mod tests {
         let mut unauthorized = provider
             .stream_chat(
                 disabled.clone(),
-                ChatRequest {
-                    model: "unauthorized".into(),
-                    messages: vec![ChatMessage {
+                ChatRequest::new(
+                    "unauthorized".into(),
+                    vec![ChatMessage {
                         role: "user".into(),
                         content: serde_json::json!("nope"),
+                        ..Default::default()
                     }],
-                    temperature: None,
-                },
+                    None,
+                ),
                 "run-go-401".into(),
                 "conv-should-not-leak".into(),
             )
@@ -1114,14 +1410,15 @@ mod tests {
         let mut plain = provider
             .stream_chat(
                 disabled.clone(),
-                ChatRequest {
-                    model: "plain".into(),
-                    messages: vec![ChatMessage {
+                ChatRequest::new(
+                    "plain".into(),
+                    vec![ChatMessage {
                         role: "user".into(),
                         content: serde_json::json!("nope"),
+                        ..Default::default()
                     }],
-                    temperature: None,
-                },
+                    None,
+                ),
                 "run-go-plain".into(),
                 "conversation-test".into(),
             )
@@ -1134,14 +1431,15 @@ mod tests {
         let mut truncated = provider
             .stream_chat(
                 disabled.clone(),
-                ChatRequest {
-                    model: "truncated".into(),
-                    messages: vec![ChatMessage {
+                ChatRequest::new(
+                    "truncated".into(),
+                    vec![ChatMessage {
                         role: "user".into(),
                         content: serde_json::json!("partial"),
+                        ..Default::default()
                     }],
-                    temperature: None,
-                },
+                    None,
+                ),
                 "run-go-truncated".into(),
                 "conversation-test".into(),
             )
@@ -1155,17 +1453,28 @@ mod tests {
             GenerationEventKind::Interrupted
         ));
 
+        let tool_request = ChatRequest {
+            model: "toolish".into(),
+            messages: vec![ChatMessage {
+                role: "user".into(),
+                content: serde_json::json!("tools"),
+                ..Default::default()
+            }],
+            temperature: None,
+            tools: Some(vec![ToolDefinition {
+                tool_type: "function".into(),
+                function: ToolFunctionDefinition {
+                    name: "web_search".into(),
+                    description: "Search the web.".into(),
+                    parameters: json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}),
+                },
+            }]),
+            next_sequence: None,
+        };
         let mut toolish = provider
             .stream_chat(
                 disabled,
-                ChatRequest {
-                    model: "toolish".into(),
-                    messages: vec![ChatMessage {
-                        role: "user".into(),
-                        content: serde_json::json!("tools"),
-                    }],
-                    temperature: None,
-                },
+                tool_request,
                 "run-go-tools".into(),
                 "conversation-test".into(),
             )
@@ -1179,10 +1488,20 @@ mod tests {
                 .iter()
                 .all(|event| !matches!(event.event, GenerationEventKind::TextDelta { .. }))
         );
-        assert!(matches!(
-            tool_events.last().unwrap().event,
-            GenerationEventKind::Completed { .. }
-        ));
+        match &tool_events.last().unwrap().event {
+            GenerationEventKind::ToolCallsReady { calls } => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].id, "call_fixture");
+                assert_eq!(calls[0].name, "web_search");
+                assert_eq!(calls[0].arguments, "{\"query\":\"example\"}");
+            }
+            other => panic!("expected tool_calls_ready, got {other:?}"),
+        }
+        {
+            let probe = probe.lock().await;
+            assert!(probe.has_tools);
+            assert_eq!(probe.tool_choice.as_deref(), Some("auto"));
+        }
         server.abort();
     }
 }

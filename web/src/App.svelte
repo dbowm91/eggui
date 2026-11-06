@@ -47,7 +47,7 @@
     searchWeb,
     conversationEvidence,
     fetchEvidence,
-    renameConversation,
+    patchConversation,
     retryRun as createRetryRun,
     startRun,
     streamRunEvents,
@@ -111,6 +111,10 @@
   let pendingAttachments = $state<Attachment[]>([]);
   let uploadProgress = $state<Record<string, number>>({});
   let eggsearchEnabled = $state(false);
+  let instructionsOpen = $state(false);
+  let instructionsDraft = $state('');
+  let instructionsSaving = $state(false);
+  let toolActivity = $state('');
   let webSearchQuery = $state('');
   let webSearchBusy = $state(false);
   let webEvidence = $state<WebEvidence[]>([]);
@@ -227,9 +231,22 @@
     if (!conversationDetail) return;
     try {
       const id = conversationDetail.conversation.id;
-      await updateOrganization(id, { archived: !conversationDetail.conversation.archived });
+      const wasArchived = conversationDetail.conversation.archived;
+      await updateOrganization(id, { archived: !wasArchived });
       conversationDetail = await fetchConversation(id);
       await loadConversationList();
+      if (!wasArchived && conversationDetail.conversation.archived && !showArchived) {
+        for (const controller of monitorControllers.values()) controller.abort();
+        monitorControllers.clear();
+        selectedConversationId = '';
+        conversationDetail = null;
+        activeRun = null;
+        liveText = '';
+        liveReasoning = '';
+        toolActivity = '';
+        webEvidence = [];
+        selectedEvidenceIds = [];
+      }
     } catch (cause) { pageError = message(cause); }
   }
 
@@ -315,6 +332,7 @@
     try { pendingAttachments = JSON.parse(localStorage.getItem(`eggui.attachments.${id}`) ?? '[]') as Attachment[]; } catch { pendingAttachments = []; }
     try {
       conversationDetail = await fetchConversation(id);
+      instructionsDraft = conversationDetail.conversation.instructions ?? '';
       webEvidence = await conversationEvidence(id).catch(() => []);
       const savedDraft = await getDraft(id);
       if (savedDraft?.content) messageDraft = savedDraft.content;
@@ -350,13 +368,41 @@
     event.preventDefault();
     if (!selectedConversationId || !titleDraft.trim()) return;
     try {
-      await renameConversation(selectedConversationId, titleDraft);
+      await patchConversation(selectedConversationId, { title: titleDraft.trim() });
       conversationDetail = await fetchConversation(selectedConversationId);
       await tick();
       scrollToLatest();
       await loadConversationList();
       editingTitle = false;
     } catch (cause) { pageError = message(cause); }
+  }
+
+  async function saveInstructions(event: SubmitEvent) {
+    event.preventDefault();
+    if (!selectedConversationId) return;
+    instructionsSaving = true;
+    pageError = '';
+    try {
+      await patchConversation(selectedConversationId, { instructions: instructionsDraft });
+      conversationDetail = await fetchConversation(selectedConversationId);
+      instructionsDraft = conversationDetail.conversation.instructions ?? '';
+      notice = 'Instructions saved.';
+    } catch (cause) {
+      pageError = message(cause);
+    } finally {
+      instructionsSaving = false;
+    }
+  }
+
+  async function toggleModelWebSearch(checked: boolean) {
+    if (!selectedConversationId || !eggsearchEnabled) return;
+    pageError = '';
+    try {
+      await patchConversation(selectedConversationId, { model_web_search: checked });
+      conversationDetail = await fetchConversation(selectedConversationId);
+    } catch (cause) {
+      pageError = message(cause);
+    }
   }
 
   async function loadModels() {
@@ -399,9 +445,8 @@
       pendingAttachments = [];
       localStorage.removeItem(`eggui.attachments.${selectedConversationId}`);
       conversationDetail = await fetchConversation(selectedConversationId);
-      await monitorRun(run);
-      conversationDetail = await fetchConversation(selectedConversationId);
-      await loadConversationList();
+      await tick();
+      void monitorRun(run);
     } catch (cause) { pageError = message(cause); }
   }
 
@@ -473,7 +518,8 @@
       liveText = '';
       liveReasoning = '';
       usage = { input: null, output: null };
-      await monitorRun(run);
+      await tick();
+      void monitorRun(run);
     } catch (cause) { pageError = message(cause); }
   }
 
@@ -493,7 +539,8 @@
       liveReasoning = '';
       usage = { input: null, output: null };
       conversationDetail = await fetchConversation(selectedConversationId);
-      await monitorRun(run);
+      await tick();
+      void monitorRun(run);
     } catch (cause) { pageError = message(cause); }
   }
 
@@ -514,6 +561,7 @@
       activeRun = null;
       liveText = '';
       liveReasoning = '';
+      toolActivity = '';
       await selectBranch(selectedConversationId, branchId);
       conversationDetail = await fetchConversation(selectedConversationId);
       const branchRun = await latestRun(selectedConversationId);
@@ -532,6 +580,7 @@
 
   async function monitorRun(run: import('./lib/api').Run) {
     if (monitorControllers.has(run.id)) return;
+    toolActivity = '';
     let cursor = run.last_sequence;
     let attempts = 0;
     while (activeRun?.id === run.id && !['completed', 'cancelled', 'failed', 'interrupted'].includes(activeRun.status)) {
@@ -547,6 +596,8 @@
           else if (item.event.type === 'failed') { flushLiveText(); activeRun = { ...activeRun!, status: 'failed', last_sequence: cursor }; pageError = item.event.message; }
           else if (item.event.type === 'interrupted') { flushLiveText(); activeRun = { ...activeRun!, status: 'interrupted', last_sequence: cursor }; }
           else if (item.event.type === 'usage') { usage = { input: item.event.input_tokens, output: item.event.output_tokens }; activeRun = { ...activeRun!, last_sequence: cursor }; }
+          else if (item.event.type === 'tool_activity') { toolActivity = item.event.label; activeRun = { ...activeRun!, last_sequence: cursor }; }
+          else if (item.event.type === 'tool_calls_ready') { activeRun = { ...activeRun!, last_sequence: cursor }; }
           else {
             if (item.event.type === 'text_delta') bufferedText += item.event.text;
             if (item.event.type === 'reasoning_delta') bufferedReasoning += item.event.text;
@@ -759,6 +810,20 @@
           <div class="chat-welcome">{#if connections.length === 0}<h1>Start a chat</h1><p>Add a model connection before sending a message.</p><button class="primary" type="button" onclick={() => view = 'connections'}>Open connections</button>{:else}<h1>Start a chat</h1><p>Open a chat, then choose a connection and model in the composer.</p><button class="primary" type="button" onclick={newConversation}>New chat</button>{/if}</div>
         {:else}
           <div class="chat-title"><div><p class="eyebrow">CONVERSATION</p>{#if editingTitle}<form class="title-form" onsubmit={saveTitle}><input bind:value={titleDraft} maxlength="160" aria-label="Conversation title" required /><button class="quiet" type="submit">Save title</button><button class="quiet" type="button" onclick={() => editingTitle = false}>Cancel</button></form>{:else}<div class="title-line"><h2>{conversationDetail?.conversation.title ?? 'Loading…'}</h2><button class="quiet" type="button" onclick={() => { titleDraft = conversationDetail?.conversation.title ?? ''; editingTitle = true; }}>Rename</button><button class="quiet" type="button" onclick={togglePinned}>{conversationDetail?.conversation.pinned ? 'Unpin' : 'Pin'}</button><button class="quiet" type="button" onclick={toggleArchived}>{conversationDetail?.conversation.archived ? 'Unarchive' : 'Archive'}</button><label class="branch-picker">Folder <select aria-label="Conversation folder" value={conversationDetail?.conversation.folder_id ?? ''} onchange={moveToFolder}><option value="">None</option>{#each folders as folder (folder.id)}<option value={folder.id}>{folder.name}</option>{/each}</select></label>{#if (conversationDetail?.branches.length ?? 0) > 1}<label class="branch-picker">Version <select aria-label="Conversation version" value={conversationDetail?.conversation.selected_branch_id} onchange={changeBranch}>{#each conversationDetail?.branches ?? [] as branch (branch.id)}<option value={branch.id}>{branch.name}</option>{/each}</select></label>{/if}</div>{/if}</div><span class="count">{conversationDetail?.messages.length.toString().padStart(2, '0') ?? '··'}</span></div>
+          <details class="instructions-disclosure" bind:open={instructionsOpen}>
+            <summary>Instructions</summary>
+            <form class="instructions-form" onsubmit={saveInstructions}>
+              <label for="instructions-body">Conversation instructions</label>
+              <p class="field-hint">Optional tone and task guidance. Stored per conversation, max 8000 characters, sent as its own system line (not merged with web sources).</p>
+              <textarea id="instructions-body" bind:value={instructionsDraft} maxlength="8000" rows="4" placeholder="Optional tone and task guidance…"></textarea>
+              <button class="quiet" type="submit" disabled={instructionsSaving || !online}>{instructionsSaving ? 'Saving…' : 'Save instructions'}</button>
+            </form>
+            <label class="model-web-search">
+              <input type="checkbox" checked={Boolean(conversationDetail?.conversation.model_web_search)} disabled={!eggsearchEnabled} onchange={(event) => void toggleModelWebSearch((event.currentTarget as HTMLInputElement).checked)} />
+              Let the model search the web
+            </label>
+            {#if !eggsearchEnabled}<p class="field-hint">Web search is not configured. Set EGGUI_EGGSEARCH_URL on the server to enable the model-invoked search option.</p>{/if}
+          </details>
           {#if eggsearchEnabled}<div class="web-strip"><form class="web-search-form" onsubmit={runWebSearch}><label for="web-search-query">Search web for this conversation</label><div><input id="web-search-query" bind:value={webSearchQuery} maxlength="512" placeholder="Search external sources only when you ask" /><button class="quiet" type="submit" disabled={webSearchBusy || !webSearchQuery.trim()}>{webSearchBusy ? 'Searching…' : 'Search web'}</button></div></form>
           {#if webWarnings.length}<p class="field-hint">{webWarnings.join(' · ')}</p>{/if}
           {#if webEvidence.length}<section class="web-evidence" aria-label="Web sources"><p class="eyebrow">EXTERNAL SOURCES · UNTRUSTED</p>{#each webEvidence as source (source.id)}<article class="source-card"><div><a href={source.url} target="_blank" rel="noopener noreferrer">{source.title}</a><small>{source.url}</small><p>{source.snippet}</p>{#if source.content_snapshot}<details><summary>Fetched source excerpt</summary><pre>{source.content_snapshot}</pre><small>Snapshot SHA-256 · {source.snapshot_sha256}</small></details>{/if}</div><div class="source-actions">{#if !source.content_snapshot}<button class="quiet" type="button" onclick={() => fetchWebSource(source.id)} disabled={webSearchBusy}>Fetch</button>{/if}<label><input type="checkbox" checked={selectedEvidenceIds.includes(source.id)} onchange={() => toggleEvidence(source.id)} /> Include</label></div></article>{/each}</section>{/if}</div>{/if}
@@ -767,7 +832,7 @@
               <article id="message-{item.id}" class:assistant-message={item.role === 'assistant'} class="message-card"><div class="message-meta"><span class="message-role">{item.role === 'assistant' ? 'EGGUI' : 'YOU'}</span>{#if item.role === 'assistant'}<button class="copy-button" type="button" onclick={() => copyMessage(messageContent(item.content_json))}>Copy</button><button class="copy-button" type="button" onclick={() => regenerate(item.id)}>Regenerate</button>{:else if item.role === 'user'}<button class="copy-button" type="button" onclick={() => editPrompt(item.id, messageContent(item.content_json))}>Edit</button>{/if}</div><div class="markdown">{@html renderMarkdown(messageContent(item.content_json))}</div>{#each messageAttachments(item.content_json) as attachment (attachment.attachment_id)}<a class="attachment-card" href="/api/v1/attachments/{encodeURIComponent(attachment.attachment_id)}">{#if attachment.media_type?.startsWith('image/')}<img src="/api/v1/attachments/{encodeURIComponent(attachment.attachment_id)}" alt={attachment.name ?? 'Attached image'} />{:else}<span>▤ {attachment.name ?? 'Attached file'} · Download</span>{/if}</a>{/each}</article>
             {/each}
             {#if activeRun && !['completed', 'cancelled', 'failed', 'interrupted'].includes(activeRun.status)}
-              <article class="message-card assistant-message"><span class="message-role">EGGUI · GENERATING</span>{#if liveReasoning}<details class="reasoning"><summary>Reasoning</summary><p>{liveReasoning}</p></details>{/if}<p>{liveText || 'Waiting for the first response…'}</p></article>
+              <article class="message-card assistant-message"><span class="message-role">EGGUI · GENERATING</span>{#if toolActivity}<p class="tool-activity" role="status">{toolActivity}</p>{/if}{#if liveReasoning}<details class="reasoning"><summary>Reasoning</summary><p>{liveReasoning}</p></details>{/if}<p>{liveText || 'Waiting for the first response…'}</p></article>
             {/if}
             {#if activeRun?.status === 'completed' && liveReasoning}<article class="message-card assistant-message"><details class="reasoning"><summary>Provider reasoning</summary><p>{liveReasoning}</p></details></article>{/if}
             {#if activeRun && activeRun.status !== 'completed' && ['cancelled', 'failed', 'interrupted'].includes(activeRun.status) && liveText}

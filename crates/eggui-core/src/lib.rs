@@ -51,6 +51,17 @@ pub enum GenerationEventKind {
         input_tokens: Option<u64>,
         output_tokens: Option<u64>,
     },
+    /// Non-terminal: assembled Chat Completions `tool_calls` after a `[DONE]` frame with `finish_reason: tool_calls`.
+    ToolCallsReady {
+        calls: Vec<ToolCallReady>,
+    },
+    /// Non-terminal: progress during model-invoked tool execution (Integration M002).
+    ToolActivity {
+        phase: String,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence_id: Option<String>,
+    },
     Completed {
         finish_reason: Option<String>,
     },
@@ -60,6 +71,13 @@ pub enum GenerationEventKind {
         message: String,
     },
     Interrupted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolCallReady {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -104,6 +122,10 @@ pub struct ConversationSummary {
     pub pinned: bool,
     pub folder_id: Option<String>,
     pub folder_name: Option<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub model_web_search: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -129,6 +151,8 @@ pub struct RunRecord {
     pub last_sequence: u64,
     pub partial_text: String,
     pub partial_reasoning: String,
+    #[serde(default)]
+    pub instructions_snapshot: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
