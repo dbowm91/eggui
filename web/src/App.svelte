@@ -64,7 +64,7 @@
   } from './lib/api';
 
   let online = $state(false);
-  let view = $state<'connections' | 'chat'>('connections');
+  let view = $state<'connections' | 'chat'>('chat');
   let pageError = $state('');
   let notice = $state('');
   let saving = $state(false);
@@ -72,6 +72,7 @@
   let modelsByConnection = $state<Record<string, Model[]>>({});
   let checkingId = $state('');
   let editingId = $state('');
+  let editingHasCredentials = $state(false);
   let defaultModel = $state('');
   let favoriteModels = $state<string[]>([]);
   let conversations = $state<Conversation[]>([]);
@@ -134,7 +135,7 @@
   }).use(texmath, { engine: katex, delimiters: 'dollars', katexOptions: { trust: false, throwOnError: false } });
   const defaultFence = markdown.renderer.rules.fence!;
   markdown.renderer.rules.fence = (tokens, index, options, env, self) => `<div class="code-block"><button type="button" class="code-copy" data-copy-code>Copy code</button>${defaultFence(tokens, index, options, env, self)}</div>`;
-  let form = $state({ name: '', base_url: 'http://127.0.0.1:11434/v1', api_key_env: '' });
+  let form = $state({ name: '', base_url: 'http://127.0.0.1:11434/v1', models_url: '', api_key_env: '', api_key: '', clear_credentials: false, send_opencode_session: false });
 
   onMount(() => {
     const onCodeClick = (event: MouseEvent) => { void copyCode(event); };
@@ -153,6 +154,7 @@
   async function loadConnections() {
     try {
       connections = await fetchConnections();
+      applySavedDefault();
       for (const connection of connections) {
         try {
           const cached = localStorage.getItem(`eggui.models.${connection.id}`);
@@ -163,6 +165,17 @@
     } catch (cause) {
       pageError = message(cause);
     }
+  }
+
+  function applySavedDefault() {
+    if (selectedConnectionId) return;
+    const separator = defaultModel.indexOf(':');
+    if (separator <= 0) return;
+    const connectionId = defaultModel.slice(0, separator);
+    const modelId = defaultModel.slice(separator + 1);
+    if (!modelId || !connections.some(item => item.id === connectionId)) return;
+    selectedConnectionId = connectionId;
+    selectedModelId = modelId;
   }
 
   async function loadConversationList() {
@@ -626,16 +639,25 @@
     saving = true;
     notice = '';
     try {
+      if (form.api_key.trim() && !window.isSecureContext) {
+        throw new Error('Use localhost or HTTPS before entering an API key. This page is using an unencrypted connection.');
+      }
       const input: ConnectionInput = {
         name: form.name.trim(),
         base_url: form.base_url.trim(),
-        ...(form.api_key_env.trim() ? { api_key_env: form.api_key_env.trim() } : {})
+        ...(form.models_url.trim() ? { models_url: form.models_url.trim() } : {}),
+        ...(editingId && !form.models_url.trim() ? { clear_models_url: true } : {}),
+        ...(form.api_key_env.trim() ? { api_key_env: form.api_key_env.trim() } : {}),
+        ...(form.api_key.trim() ? { api_key: form.api_key.trim() } : {}),
+        ...(form.clear_credentials ? { clear_credentials: true } : {}),
+        send_opencode_session: form.send_opencode_session
       };
       const saved = await saveConnection(input, editingId || undefined);
       await loadConnections();
       notice = `${saved.name} saved.`;
-      form = { name: '', base_url: 'http://127.0.0.1:11434/v1', api_key_env: '' };
+      form = { name: '', base_url: 'http://127.0.0.1:11434/v1', models_url: '', api_key_env: '', api_key: '', clear_credentials: false, send_opencode_session: false };
       editingId = '';
+      editingHasCredentials = false;
     } catch (cause) {
       notice = message(cause);
     } finally {
@@ -645,8 +667,9 @@
 
   function editConnection(connection: Connection) {
     editingId = connection.id;
-    form = { name: connection.name, base_url: connection.base_url, api_key_env: '' };
-    notice = 'Secret references are write-only. Re-enter one only if it needs to change.';
+    editingHasCredentials = connection.authentication_configured;
+    form = { name: connection.name, base_url: connection.base_url, models_url: connection.models_url ?? '', api_key_env: '', api_key: '', clear_credentials: false, send_opencode_session: connection.send_opencode_session };
+    notice = 'Saved credentials are write-only. Leave blank to keep them, enter a replacement, or remove them below.';
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
@@ -711,13 +734,6 @@
     <section class="chat-workspace" aria-label="Chat workspace">
       <aside class="chat-sidebar">
         <div class="sidebar-heading"><p class="eyebrow">YOUR HISTORY</p><button class="primary" type="button" onclick={newConversation} disabled={!online}>New chat</button></div>
-        <label class="archived-toggle"><input type="checkbox" bind:checked={showArchived} onchange={loadConversationList} /> Show archived</label>
-        <form class="history-search" onsubmit={searchHistory}><label for="history-query">Search chats</label><div><input id="history-query" bind:value={searchQuery} placeholder="Search local messages" /><button class="quiet" type="submit">Find</button></div></form>
-        <button class="quiet rebuild-search" type="button" onclick={repairSearchIndex}>Rebuild search index</button>
-        {#if searchError}<p class="error" role="alert">{searchError}</p>{/if}
-        {#if searchResults.length}<div class="search-results" aria-label="Search results"><p class="eyebrow">RESULTS</p>{#each searchResults as result (result.message_id)}<button type="button" onclick={() => openSearchResult(result)}><strong>{result.conversation_title}</strong><small>{result.branch_name} · {result.role}</small><span>{result.snippet}</span></button>{/each}{#if searchHasMore}<button class="quiet" type="button" onclick={moreSearchResults}>More results</button>{/if}</div>{/if}
-        <form class="new-folder" onsubmit={makeFolder}><label for="folder-name">New folder</label><div><input id="folder-name" bind:value={folderNameDraft} maxlength="80" placeholder="Folder name" required /><button class="quiet" type="submit">Add</button></div></form>
-        <div class="portability"><button class="quiet" type="button" onclick={downloadExport}>Export JSON</button><form onsubmit={preflightImport}><label for="import-file">Import JSON</label><input id="import-file" type="file" accept="application/json,.json" onchange={selectImportFile} /><label for="import-mode">Import mode</label><select id="import-mode" bind:value={importMode}><option value="merge">Merge, keep existing</option><option value="replace">Replace local conversations</option></select><button class="quiet" type="submit" disabled={!importFile}>Validate import</button></form>{#if importPreview}<p role="status">{importPreview}</p>{#if importBundleDraft}<button class="quiet" type="button" onclick={applyImport}>{importMode === 'replace' ? 'Apply replace import' : 'Apply merge import'}</button>{/if}{/if}</div>
         {#if conversations.length === 0}
           <div class="empty chat-empty"><span class="empty-mark">✳</span><p>No conversations yet.</p><span>Create a chat to begin.</span></div>
         {:else}
@@ -725,17 +741,27 @@
             {#each conversations as item (item.id)}
               <button data-conversation-id={item.id} class:chosen={selectedConversationId === item.id} type="button" onclick={() => selectConversation(item.id)}>{#if item.pinned}★ {/if}{item.title}{#if item.folder_name}<small> · {item.folder_name}</small>{/if}</button>
             {/each}
-          </div>
+            </div>
         {/if}
+        <details class="sidebar-more">
+          <summary>Organize and export</summary>
+          <label class="archived-toggle"><input type="checkbox" bind:checked={showArchived} onchange={loadConversationList} /> Show archived</label>
+          <form class="history-search" onsubmit={searchHistory}><label for="history-query">Search chats</label><div><input id="history-query" bind:value={searchQuery} placeholder="Search local messages" /><button class="quiet" type="submit">Find</button></div></form>
+          <button class="quiet rebuild-search" type="button" onclick={repairSearchIndex}>Rebuild search index</button>
+          {#if searchError}<p class="error" role="alert">{searchError}</p>{/if}
+          {#if searchResults.length}<div class="search-results" aria-label="Search results"><p class="eyebrow">RESULTS</p>{#each searchResults as result (result.message_id)}<button type="button" onclick={() => openSearchResult(result)}><strong>{result.conversation_title}</strong><small>{result.branch_name} · {result.role}</small><span>{result.snippet}</span></button>{/each}{#if searchHasMore}<button class="quiet" type="button" onclick={moreSearchResults}>More results</button>{/if}</div>{/if}
+          <form class="new-folder" onsubmit={makeFolder}><label for="folder-name">New folder</label><div><input id="folder-name" bind:value={folderNameDraft} maxlength="80" placeholder="Folder name" required /><button class="quiet" type="submit">Add</button></div></form>
+          <div class="portability"><button class="quiet" type="button" onclick={downloadExport}>Export JSON</button><form onsubmit={preflightImport}><label for="import-file">Import JSON</label><input id="import-file" type="file" accept="application/json,.json" onchange={selectImportFile} /><label for="import-mode">Import mode</label><select id="import-mode" bind:value={importMode}><option value="merge">Merge, keep existing</option><option value="replace">Replace local conversations</option></select><button class="quiet" type="submit" disabled={!importFile}>Validate import</button></form>{#if importPreview}<p role="status">{importPreview}</p>{#if importBundleDraft}<button class="quiet" type="button" onclick={applyImport}>{importMode === 'replace' ? 'Apply replace import' : 'Apply merge import'}</button>{/if}{/if}</div>
+        </details>
       </aside>
       <section class="chat-panel" aria-label="Conversation">
         {#if !selectedConversationId}
-          <div class="chat-welcome"><p class="eyebrow">LOCAL FIRST · PRIVATE BY DEFAULT</p><h1>What would you<br />like to explore?</h1><p>Choose a model connection and start a conversation. Your history stays in your local data directory.</p><button class="primary" type="button" onclick={newConversation}>Start a conversation</button></div>
+          <div class="chat-welcome">{#if connections.length === 0}<h1>Start a chat</h1><p>Add a model connection before sending a message.</p><button class="primary" type="button" onclick={() => view = 'connections'}>Open connections</button>{:else}<h1>Start a chat</h1><p>Open a chat, then choose a connection and model in the composer.</p><button class="primary" type="button" onclick={newConversation}>New chat</button>{/if}</div>
         {:else}
           <div class="chat-title"><div><p class="eyebrow">CONVERSATION</p>{#if editingTitle}<form class="title-form" onsubmit={saveTitle}><input bind:value={titleDraft} maxlength="160" aria-label="Conversation title" required /><button class="quiet" type="submit">Save title</button><button class="quiet" type="button" onclick={() => editingTitle = false}>Cancel</button></form>{:else}<div class="title-line"><h2>{conversationDetail?.conversation.title ?? 'Loading…'}</h2><button class="quiet" type="button" onclick={() => { titleDraft = conversationDetail?.conversation.title ?? ''; editingTitle = true; }}>Rename</button><button class="quiet" type="button" onclick={togglePinned}>{conversationDetail?.conversation.pinned ? 'Unpin' : 'Pin'}</button><button class="quiet" type="button" onclick={toggleArchived}>{conversationDetail?.conversation.archived ? 'Unarchive' : 'Archive'}</button><label class="branch-picker">Folder <select aria-label="Conversation folder" value={conversationDetail?.conversation.folder_id ?? ''} onchange={moveToFolder}><option value="">None</option>{#each folders as folder (folder.id)}<option value={folder.id}>{folder.name}</option>{/each}</select></label>{#if (conversationDetail?.branches.length ?? 0) > 1}<label class="branch-picker">Version <select aria-label="Conversation version" value={conversationDetail?.conversation.selected_branch_id} onchange={changeBranch}>{#each conversationDetail?.branches ?? [] as branch (branch.id)}<option value={branch.id}>{branch.name}</option>{/each}</select></label>{/if}</div>{/if}</div><span class="count">{conversationDetail?.messages.length.toString().padStart(2, '0') ?? '··'}</span></div>
-          {#if eggsearchEnabled}<form class="web-search-form" onsubmit={runWebSearch}><label for="web-search-query">Search web for this conversation</label><div><input id="web-search-query" bind:value={webSearchQuery} maxlength="512" placeholder="Search external sources only when you ask" /><button class="quiet" type="submit" disabled={webSearchBusy || !webSearchQuery.trim()}>{webSearchBusy ? 'Searching…' : 'Search web'}</button></div></form>{/if}
+          {#if eggsearchEnabled}<div class="web-strip"><form class="web-search-form" onsubmit={runWebSearch}><label for="web-search-query">Search web for this conversation</label><div><input id="web-search-query" bind:value={webSearchQuery} maxlength="512" placeholder="Search external sources only when you ask" /><button class="quiet" type="submit" disabled={webSearchBusy || !webSearchQuery.trim()}>{webSearchBusy ? 'Searching…' : 'Search web'}</button></div></form>
           {#if webWarnings.length}<p class="field-hint">{webWarnings.join(' · ')}</p>{/if}
-          {#if webEvidence.length}<section class="web-evidence" aria-label="Web sources"><p class="eyebrow">EXTERNAL SOURCES · UNTRUSTED</p>{#each webEvidence as source (source.id)}<article class="source-card"><div><a href={source.url} target="_blank" rel="noopener noreferrer">{source.title}</a><small>{source.url}</small><p>{source.snippet}</p>{#if source.content_snapshot}<details><summary>Fetched source excerpt</summary><pre>{source.content_snapshot}</pre><small>Snapshot SHA-256 · {source.snapshot_sha256}</small></details>{/if}</div><div class="source-actions">{#if !source.content_snapshot}<button class="quiet" type="button" onclick={() => fetchWebSource(source.id)} disabled={webSearchBusy}>Fetch</button>{/if}<label><input type="checkbox" checked={selectedEvidenceIds.includes(source.id)} onchange={() => toggleEvidence(source.id)} /> Include</label></div></article>{/each}</section>{/if}
+          {#if webEvidence.length}<section class="web-evidence" aria-label="Web sources"><p class="eyebrow">EXTERNAL SOURCES · UNTRUSTED</p>{#each webEvidence as source (source.id)}<article class="source-card"><div><a href={source.url} target="_blank" rel="noopener noreferrer">{source.title}</a><small>{source.url}</small><p>{source.snippet}</p>{#if source.content_snapshot}<details><summary>Fetched source excerpt</summary><pre>{source.content_snapshot}</pre><small>Snapshot SHA-256 · {source.snapshot_sha256}</small></details>{/if}</div><div class="source-actions">{#if !source.content_snapshot}<button class="quiet" type="button" onclick={() => fetchWebSource(source.id)} disabled={webSearchBusy}>Fetch</button>{/if}<label><input type="checkbox" checked={selectedEvidenceIds.includes(source.id)} onchange={() => toggleEvidence(source.id)} /> Include</label></div></article>{/each}</section>{/if}</div>{/if}
           <div class="message-list" bind:this={messageListElement}>
             {#each conversationDetail?.messages ?? [] as item (item.id)}
               <article id="message-{item.id}" class:assistant-message={item.role === 'assistant'} class="message-card"><div class="message-meta"><span class="message-role">{item.role === 'assistant' ? 'EGGUI' : 'YOU'}</span>{#if item.role === 'assistant'}<button class="copy-button" type="button" onclick={() => copyMessage(messageContent(item.content_json))}>Copy</button><button class="copy-button" type="button" onclick={() => regenerate(item.id)}>Regenerate</button>{:else if item.role === 'user'}<button class="copy-button" type="button" onclick={() => editPrompt(item.id, messageContent(item.content_json))}>Edit</button>{/if}</div><div class="markdown">{@html renderMarkdown(messageContent(item.content_json))}</div>{#each messageAttachments(item.content_json) as attachment (attachment.attachment_id)}<a class="attachment-card" href="/api/v1/attachments/{encodeURIComponent(attachment.attachment_id)}">{#if attachment.media_type?.startsWith('image/')}<img src="/api/v1/attachments/{encodeURIComponent(attachment.attachment_id)}" alt={attachment.name ?? 'Attached image'} />{:else}<span>▤ {attachment.name ?? 'Attached file'} · Download</span>{/if}</a>{/each}</article>
@@ -808,13 +834,26 @@
           <input bind:value={form.base_url} type="url" maxlength="2048" spellcheck="false" placeholder="http://127.0.0.1:11434/v1" required />
           <span class="field-hint">Use the provider’s OpenAI-compatible API base URL.</span>
         </label>
-        <label>API key environment variable <span class="optional">OPTIONAL</span>
-          <input bind:value={form.api_key_env} maxlength="128" spellcheck="false" autocomplete="off" placeholder="OPENAI_API_KEY" />
-          <span class="field-hint">Set the key in the environment before starting EggUI. The key itself is never sent to this page.</span>
+        <label>Model discovery URL <span class="optional">OPTIONAL</span>
+          <input bind:value={form.models_url} type="url" maxlength="2048" spellcheck="false" placeholder="https://api.example/v1/models" />
+          <span class="field-hint">Use this when the provider lists models at a different URL than the API base URL plus <code>/models</code>. Chat still uses the API base URL.</span>
         </label>
+        <label>API key <span class="optional">OPTIONAL</span>
+          <input bind:value={form.api_key} type="password" maxlength="4096" spellcheck="false" autocomplete="new-password" placeholder={editingId ? 'Leave blank to keep the saved key' : 'Paste provider API key'} oninput={() => { form.clear_credentials = false; }} />
+          <span class="field-hint">Saved in private server settings and never returned to the page. Enter keys only on localhost or over HTTPS.</span>
+        </label>
+        <label>API key environment variable <span class="optional">OPTIONAL</span>
+          <input bind:value={form.api_key_env} maxlength="128" spellcheck="false" autocomplete="off" placeholder="OPENAI_API_KEY" oninput={() => { form.clear_credentials = false; }} />
+          <span class="field-hint">Alternative to saving the key here. Set the variable before starting EggUI. Choose one credential source.</span>
+        </label>
+        <label class="credential-clear"><input type="checkbox" bind:checked={form.send_opencode_session} /> Send an OpenCode session id with chat requests</label>
+        <span class="field-hint">Uses this conversation's id as <code>x-opencode-session</code>. Turn this on for OpenCode Go. Model discovery does not send it, and it is not an API key.</span>
+        {#if editingId && editingHasCredentials}
+          <label class="credential-clear"><input type="checkbox" bind:checked={form.clear_credentials} /> Remove the saved key or environment reference</label>
+        {/if}
         <div class="form-actions">
           <button class="primary" type="submit" disabled={saving || !online}>{saving ? 'Saving…' : editingId ? 'Save changes' : 'Add connection'}</button>
-          {#if editingId}<button class="quiet" type="button" onclick={() => { editingId = ''; form = { name: '', base_url: 'http://127.0.0.1:11434/v1', api_key_env: '' }; }}>Cancel</button>{/if}
+          {#if editingId}<button class="quiet" type="button" onclick={() => { editingId = ''; editingHasCredentials = false; form = { name: '', base_url: 'http://127.0.0.1:11434/v1', models_url: '', api_key_env: '', api_key: '', clear_credentials: false, send_opencode_session: false }; }}>Cancel</button>{/if}
         </div>
       </form>
 
@@ -829,7 +868,7 @@
             <article class="connection-card">
               <div class="connection-head">
                 <div><h3>{connection.name}</h3><p class="endpoint">{connection.base_url}</p></div>
-                <span class="auth-state">{connection.authentication_configured ? 'KEY REF SET' : 'NO KEY'}</span>
+                <span class="auth-state">{connection.authentication_configured ? 'KEY SET' : 'NO KEY'}</span>
               </div>
               <div class="connection-actions">
                 <button class="quiet" type="button" onclick={() => testConnection(connection)} disabled={checkingId === connection.id}>{checkingId === connection.id ? 'Checking…' : 'Test & discover'}</button>

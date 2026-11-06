@@ -30,9 +30,13 @@ Integration M001: optional Eggsearch web search/fetch, citations and explicit ap
 
 Phase exit: deployable local package with fault-tested upgrades and no mandatory sibling services.
 
+## Next executable slice — chat-first shell and one Go chat model
+
+Chat M003 is closed: the app opens on the conversation workspace, and Eggsearch stays an explicit per-conversation action. Provider M002 is conditionally closed: the separate catalog URL and opt-in session header are fixture-proven, and the live OpenCode Go smoke is still outstanding. These plans do not add a tool loop.
+
 ## Phase 4 — Future, not pre-authorized
 
-Separate planning required for MCP tool execution, compare-multiple-model UI, advanced token/context policies, local semantic RAG, voice/TTS, subagents or a native desktop shell. Do not pre-empt the Phase 1/2 user experience to chase feature breadth.
+Separate planning required for model-invoked web search, generic MCP tool execution, compare-multiple-model UI, advanced token/context policies, local semantic RAG, voice/TTS, subagents or a native desktop shell. A tool loop also needs a superseding ADR. Do not pre-empt the chat-first slice to chase that breadth.
 
 ## Cross-phase qualification
 

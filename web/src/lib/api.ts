@@ -4,9 +4,11 @@ export type Connection = {
   id: string;
   name: string;
   base_url: string;
+  models_url: string | null;
   authentication_configured: boolean;
+  send_opencode_session: boolean;
 };
-export type ConnectionInput = { name: string; base_url: string; api_key_env?: string };
+export type ConnectionInput = { name: string; base_url: string; models_url?: string; clear_models_url?: boolean; api_key_env?: string; api_key?: string; clear_credentials?: boolean; send_opencode_session?: boolean };
 export type Model = { id: string; owned_by: string | null };
 export type Conversation = { id: string; title: string; created_at_ms: number; updated_at_ms: number; selected_branch_id: string; archived: boolean; pinned: boolean; folder_id: string | null; folder_name: string | null };
 export type Message = { id: string; conversation_id: string; branch_id: string; parent_id: string | null; role: string; content_json: string; created_at_ms: number };

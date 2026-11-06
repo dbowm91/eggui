@@ -1,6 +1,6 @@
 # Chat Experience Roadmap
 
-Status: M001 and M002 closed.
+Status: M001, M002, and M003 closed.
 Refs: `plans/000-long-term-specification.md`, `plans/001-terminology-and-domain-model.md`, ADR-0001.
 
 ## Purpose / owner
@@ -19,7 +19,8 @@ M001 is closed against Foundation, Provider and Persistence M001. M002 hard: Cha
 
 - **M001 — Streaming chat surface and usable conversation navigation** (capability; closed). Responsive navigation, composer, model picker, run lifecycle and durable replay. See `plans/closure/chat/001-status.md`.
 - **M002 — Rich messages, edits, regeneration and branch navigation** (capability; closed). Safe GFM/code/math, typed reasoning display, immutable prompt edits and answer regeneration, persistent alternatives, selected-branch context, draft protection and accessible interactions. See `plans/closure/chat/002-status.md`.
+- **M003 — Chat-first workspace** (polish; closed). Default screen is the conversation workspace. Connections are secondary. Existing explicit Eggsearch controls stay in the chat column and do not become a tool loop. See `plans/closure/chat/003-status.md`.
 
 ## User-visible exit / risks
 
-Browser-driven QA must include desktop and mobile, empty/loading/error/long-message states, keyboard navigation and interruptions. Heavy messages should not degrade typing latency; avoid DOM churn for token-by-token updates. Optional model comparison is future work.
+Browser-driven QA must include desktop and mobile, empty/loading/error/long-message states, keyboard navigation and interruptions. Heavy messages should not degrade typing latency; avoid DOM churn for token-by-token updates. M003 replaces the connections-first landing page with that chat workspace. Optional model comparison and model-invoked tools remain future work.

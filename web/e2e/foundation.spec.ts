@@ -4,6 +4,7 @@ import { deflateSync } from 'node:zlib';
 import { expect, test } from '@playwright/test';
 
 const evidence = resolve(process.cwd(), '../plans/closure/foundation/screenshots');
+const chatHomeEvidence = resolve(process.cwd(), '../plans/closure/chat/003/screenshots');
 const chatEvidence = resolve(process.cwd(), '../plans/closure/persistence/002/screenshots');
 const attachmentEvidence = resolve(process.cwd(), '../plans/closure/attachments/001/screenshots');
 const integrationEvidence = resolve(process.cwd(), '../plans/closure/integration/001/screenshots');
@@ -44,8 +45,10 @@ test('bundled workspace loads, reports local health, and fits desktop and mobile
   const consoleErrors: string[] = [];
   page.on('pageerror', error => consoleErrors.push(error.message));
   await page.goto('/');
-  await expect(page.getByRole('heading', { name: /bring your model home/i })).toBeVisible();
-  await expect(page.getByRole('status')).toContainText(/\d+ connection(s)? configured/);
+  await expect(page.getByRole('region', { name: 'Chat workspace' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Start a chat' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: /bring your model home/i })).toHaveCount(0);
+  await expect(page.getByLabel('Search web for this conversation')).toHaveCount(0);
   const health = await request.get('/api/v1/healthz');
   expect(health.status()).toBe(200);
   expect(await health.json()).toEqual({ version: 1, status: 'ok' });
@@ -58,16 +61,26 @@ test('bundled workspace loads, reports local health, and fits desktop and mobile
   expect((await request.get('/assets/not-found.js')).status()).toBe(404);
   expect((await request.get('/api')).headers()['content-type']).toContain('application/json');
   await page.goto('/local/client-route');
-  await expect(page.getByRole('heading', { name: /bring your model home/i })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Start a chat' })).toBeVisible();
+  await mkdir(chatHomeEvidence, { recursive: true });
+  await page.screenshot({ path: resolve(chatHomeEvidence, 'empty-desktop.png'), fullPage: true });
   await page.screenshot({ path: resolve(evidence, 'desktop.png'), fullPage: true });
 
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(page.getByRole('heading', { name: /bring your model home/i })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Start a chat' })).toBeVisible();
   const overflows = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
   expect(overflows).toBe(false);
+  await page.screenshot({ path: resolve(chatHomeEvidence, 'empty-mobile.png'), fullPage: true });
   await page.screenshot({ path: resolve(evidence, 'mobile.png'), fullPage: true });
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.getByRole('button', { name: 'Connections', exact: true }).click();
+  await expect(page.getByRole('heading', { name: /bring your model home/i })).toBeVisible();
+  await expect(page.getByRole('status')).toContainText(/\d+ connection(s)? configured/);
+  await expect(page.getByLabel('Model discovery URL')).toBeVisible();
+  await expect(page.getByLabel('Send an OpenCode session id with chat requests')).toBeVisible();
+  await page.screenshot({ path: resolve(chatHomeEvidence, 'connections-desktop.png'), fullPage: true });
   await page.getByLabel('Connection name').fill('Browser fixture connection');
-  await page.getByLabel('API base URL').fill('http://127.0.0.1:9988/v1');
+  await page.getByRole('textbox', { name: /^API base URL/ }).fill('http://127.0.0.1:9988/v1');
   await page.getByLabel(/API key environment variable/).fill('EGGUI_BROWSER_FIXTURE_KEY');
   await page.getByRole('button', { name: 'Add connection' }).click();
   await expect(page.getByRole('heading', { name: 'Browser fixture connection', exact: true })).toBeVisible();
@@ -182,9 +195,8 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   const connection = await created.json();
   await page.goto('/');
   await page.reload();
-  await page.getByRole('button', { name: 'Chat' }).focus();
-  await page.keyboard.press('Enter');
-  await page.getByRole('button', { name: 'Start a conversation' }).focus();
+  await expect(page.getByRole('heading', { name: 'Start a chat' })).toBeVisible();
+  await page.locator('.chat-welcome').getByRole('button', { name: 'New chat' }).focus();
   await page.keyboard.press('Enter');
   const conversationId = await page.locator('.conversation-list [data-conversation-id].chosen').getAttribute('data-conversation-id');
   expect(conversationId).toBeTruthy();
@@ -196,7 +208,7 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await page.getByLabel('Message').fill('Unsent draft survives reload');
   await page.waitForTimeout(400);
   await page.reload();
-  await page.getByRole('button', { name: 'Chat' }).click();
+  await page.getByRole('button', { name: 'Chat', exact: true }).click();
   await page.locator(`.conversation-list [data-conversation-id="${conversationId}"]`).click();
   await expect(page.getByLabel('Message')).toHaveValue('Unsent draft survives reload');
   await page.getByLabel('Connection').selectOption(connection.id);
@@ -225,6 +237,8 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await page.getByLabel('Message').press('Enter');
   await expect(page.locator('.message-card img')).toHaveCount(0);
   await expect(page.locator('.message-list')).toContainText('streamed fixture', { timeout: 10_000 });
+  await mkdir(chatHomeEvidence, { recursive: true });
+  await page.screenshot({ path: resolve(chatHomeEvidence, 'stream-desktop.png'), fullPage: true });
   await expect(page.locator('.attachment-card')).toContainText('private-note.txt');
   expect((await request.delete(`/api/v1/attachments/${pendingAttachment}`, { headers: { Origin: origin } })).status()).toBe(409);
   await expect(page.getByText('EGGUI · GENERATING')).toHaveCount(0);
@@ -302,6 +316,7 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   expect((await preflight.json()).preview.conversations).toBeGreaterThan(0);
   const corrupted = { ...exported, sha256: 'bad-checksum' };
   expect((await request.post('/api/v1/import', { headers: { Origin: origin, 'Content-Type': 'application/json' }, data: { bundle: corrupted, mode: 'replace', dry_run: false } })).status()).toBe(400);
+  await page.locator('summary', { hasText: 'Organize and export' }).click();
   const [download] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: 'Export JSON' }).click()]);
   expect(download.suggestedFilename()).toMatch(/^eggui-export-.*\.json$/);
   await page.locator('#import-file').setInputFiles({ name: 'roundtrip.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(exported)) });
@@ -360,7 +375,7 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await expect(page.locator('.message-list')).toContainText('slow-');
   await expect(page.getByRole('button', { name: 'Stop response' })).toBeVisible();
   await page.reload();
-  await page.getByRole('button', { name: 'Chat' }).click();
+  await page.getByRole('button', { name: 'Chat', exact: true }).click();
   await page.locator('.conversation-list').getByRole('button', { name: seedPrompt }).click();
   await expect(page.locator('.message-list')).toContainText('slow-');
   await expect(page.getByRole('button', { name: 'Stop response' })).toBeVisible();
@@ -371,7 +386,7 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   const state = await request.get('http://127.0.0.1:4174/__test/state');
   expect((await state.json()).cancellations).toBeGreaterThan(0);
   await page.reload();
-  await page.getByRole('button', { name: 'Chat' }).click();
+  await page.getByRole('button', { name: 'Chat', exact: true }).click();
   await page.locator('.conversation-list').getByRole('button', { name: seedPrompt }).click();
   await expect(page.locator('.message-list')).toContainText('CANCELLED · PARTIAL RESPONSE');
   await expect(page.getByRole('button', { name: 'Stop response' })).toHaveCount(0);
@@ -383,6 +398,7 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await page.screenshot({ path: resolve(chatEvidence, 'mobile.png'), fullPage: true });
 
   await page.setViewportSize({ width: 1280, height: 800 });
+  await page.locator('.composer').scrollIntoViewIfNeeded();
   await page.getByLabel('Manual model ID').fill('long-model');
   await page.getByLabel('Message').fill('Generate a long response');
   await page.getByRole('button', { name: 'Send message' }).click();
@@ -427,6 +443,30 @@ test('browser receives SSE before EOF and disconnect cancels the fixture produce
   expect(result.completed).toBe(true);
   expect(result.beforeCancel).toContain('data: first');
   expect(result.cancellationCount).toBe(2);
+});
+
+test('chat sends when the web-search strip is hidden', async ({ page, request }) => {
+  await page.route('**/api/v1/integrations/eggsearch', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({ enabled: false, configuration_error: null })
+  }));
+  const origin = 'http://127.0.0.1:4173';
+  const created = await request.post('/api/v1/connections', {
+    headers: { Origin: origin, 'Content-Type': 'application/json' },
+    data: { name: `Browser mock hidden-search ${Date.now()}`, base_url: 'http://127.0.0.1:4174/v1' }
+  });
+  const connection = await created.json();
+  await page.goto('/');
+  await page.locator('.chat-welcome').getByRole('button', { name: 'New chat' }).click();
+  await page.getByLabel('Connection').selectOption(connection.id);
+  await expect(page.locator('.model-picker select').nth(1).locator('option[value="fixture-model"]')).toBeAttached();
+  await page.locator('.model-picker select').nth(1).selectOption('fixture-model');
+  await expect(page.getByLabel('Search web for this conversation')).toHaveCount(0);
+  await page.getByLabel('Message').fill('Hidden search still sends');
+  await page.getByRole('button', { name: 'Send message' }).click();
+  await expect(page.locator('.message-list')).toContainText('streamed fixture', { timeout: 10_000 });
+  await expect(page.getByLabel('Search web for this conversation')).toHaveCount(0);
 });
 
 test('static shell gives a useful no-JavaScript message', async ({ browser }) => {

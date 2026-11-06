@@ -30,6 +30,8 @@ Authority: canonical spec and terminology > accepted ADRs > subsystem roadmaps >
 4. Chat M002, Persistence M002, Attachments M001: branch/edit/regenerate, organization, multimodal attachments; independently releasable once prior contracts hold.
 5. Integration M001 and Local Ops M001: Eggsearch web search/citations, single-host packaging/backup.
 6. Later proposals: MCP tool executor, side-by-side model comparison, document RAG, voice; deliberately excluded from the initial implementation contract.
+7. Provider M002: conditionally closed. One OpenCode Go chat-completions shape is fixture-proven. The live smoke is still outstanding.
+8. Chat M003: closed. The app opens on a chat workspace and keeps explicit Eggsearch inside it. No model-called tools.
 
 ## Operating principles
 

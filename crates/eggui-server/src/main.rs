@@ -1587,11 +1587,12 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
         messages,
         temperature: None,
     };
-    let receiver = match state
-        .providers
-        .backend
-        .stream_chat(connection, request, run.id.clone())
-    {
+    let receiver = match state.providers.backend.stream_chat(
+        connection,
+        request,
+        run.id.clone(),
+        run.conversation_id.clone(),
+    ) {
         Ok(receiver) => receiver,
         Err(error) => {
             let event = GenerationEvent {
@@ -2456,7 +2457,12 @@ mod tests {
             .create(ConnectionInput {
                 name: "Mock provider".into(),
                 base_url: format!("http://{provider_address}/v1"),
+                models_url: None,
                 api_key_env: None,
+                api_key: None,
+                clear_credentials: false,
+                clear_models_url: false,
+                send_opencode_session: None,
             })
             .await
             .unwrap();

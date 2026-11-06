@@ -23,6 +23,7 @@ pub trait ModelBackend: Send + Sync {
         connection: ProviderConnection,
         request: openai::ChatRequest,
         run_id: String,
+        conversation_id: String,
     ) -> Result<tokio::sync::mpsc::Receiver<eggui_core::GenerationEvent>, ProviderError>;
 }
 

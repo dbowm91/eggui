@@ -67,7 +67,8 @@ impl ProviderError {
         match self {
             Self::InvalidProfile => "Check the connection URL and settings.".into(),
             Self::MissingSecret => {
-                "Set the configured API key environment variable and restart EggUI.".into()
+                "Save an API key for this connection or set its configured environment variable."
+                    .into()
             }
             Self::Unauthorized => "The provider rejected the API key (401).".into(),
             Self::Forbidden => {
@@ -143,7 +144,7 @@ impl OpenAiCompatible {
             .validate()
             .map_err(|_| ProviderError::InvalidProfile)?;
         let endpoint = connection
-            .endpoint("models")
+            .models_endpoint()
             .map_err(|_| ProviderError::InvalidProfile)?;
         let mut request = self
             .client
@@ -183,6 +184,7 @@ impl OpenAiCompatible {
         connection: ProviderConnection,
         request: ChatRequest,
         run_id: String,
+        conversation_id: String,
     ) -> Result<mpsc::Receiver<GenerationEvent>, ProviderError> {
         connection
             .validate()
@@ -191,7 +193,7 @@ impl OpenAiCompatible {
         let (sender, receiver) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let client = self.client.clone();
         tokio::spawn(async move {
-            stream_chat_task(client, connection, request, run_id, sender).await;
+            stream_chat_task(client, connection, request, run_id, conversation_id, sender).await;
         });
         Ok(receiver)
     }
@@ -216,8 +218,9 @@ impl crate::ModelBackend for OpenAiCompatible {
         connection: ProviderConnection,
         request: ChatRequest,
         run_id: String,
+        conversation_id: String,
     ) -> Result<mpsc::Receiver<GenerationEvent>, ProviderError> {
-        OpenAiCompatible::stream_chat(self, connection, request, run_id)
+        OpenAiCompatible::stream_chat(self, connection, request, run_id, conversation_id)
     }
 }
 
@@ -226,6 +229,7 @@ async fn stream_chat_task(
     connection: ProviderConnection,
     request: ChatRequest,
     run_id: String,
+    conversation_id: String,
     sender: mpsc::Sender<GenerationEvent>,
 ) {
     let endpoint = match connection.endpoint("chat/completions") {
@@ -271,6 +275,11 @@ async fn stream_chat_task(
     };
     if let Some(secret) = secret_value {
         builder = builder.header("Authorization", &format!("Bearer {secret}"));
+    }
+    if connection.send_opencode_session
+        && let Some(session) = session_header_value(&conversation_id)
+    {
+        builder = builder.header("x-opencode-session", session);
     }
     let send = builder.send();
     let mut response = tokio::select! {
@@ -472,7 +481,19 @@ fn failed(error: ProviderError) -> GenerationEventKind {
     }
 }
 
+fn session_header_value(value: &str) -> Option<&str> {
+    if !value.is_empty() && value.len() <= 128 && value.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        Some(value)
+    } else {
+        None
+    }
+}
+
 fn secret(connection: &ProviderConnection) -> Result<Option<String>, ProviderError> {
+    if let Some(api_key) = &connection.api_key {
+        return Ok(Some(api_key.clone()));
+    }
     connection
         .api_key_env
         .as_ref()
@@ -664,7 +685,12 @@ mod tests {
         let connection = ProviderConnection::from_input(crate::catalog::ConnectionInput {
             name: "Mock".into(),
             base_url: format!("http://{address}/v1"),
+            models_url: None,
             api_key_env: None,
+            api_key: None,
+            clear_credentials: false,
+            clear_models_url: false,
+            send_opencode_session: None,
         })
         .unwrap();
         let provider = OpenAiCompatible::default();
@@ -688,6 +714,7 @@ mod tests {
                     temperature: Some(0.4),
                 },
                 "run-local-1".into(),
+                "conversation-test".into(),
             )
             .unwrap();
         let mut received = Vec::new();
@@ -718,7 +745,12 @@ mod tests {
             ProviderConnection::from_input(crate::catalog::ConnectionInput {
                 name: "Truncated".into(),
                 base_url: format!("http://{address}/v1"),
+                models_url: None,
                 api_key_env: None,
+                api_key: None,
+                clear_credentials: false,
+                clear_models_url: false,
+                send_opencode_session: None,
             })
             .unwrap();
         let mut incomplete = provider
@@ -733,6 +765,7 @@ mod tests {
                     temperature: None,
                 },
                 "run-local-2".into(),
+                "conversation-test".into(),
             )
             .unwrap();
         let mut incomplete_events = Vec::new();
@@ -749,7 +782,12 @@ mod tests {
                 ProviderConnection::from_input(crate::catalog::ConnectionInput {
                     name: "Throttled".into(),
                     base_url: format!("http://{address}/v1"),
+                    models_url: None,
                     api_key_env: None,
+                    api_key: None,
+                    clear_credentials: false,
+                    clear_models_url: false,
+                    send_opencode_session: None,
                 })
                 .unwrap(),
                 ChatRequest {
@@ -761,6 +799,7 @@ mod tests {
                     temperature: None,
                 },
                 "run-local-3".into(),
+                "conversation-test".into(),
             )
             .unwrap();
         assert!(
@@ -777,7 +816,12 @@ mod tests {
                     ProviderConnection::from_input(crate::catalog::ConnectionInput {
                         name: format!("Status {model}"),
                         base_url: format!("http://{address}/v1"),
+                        models_url: None,
                         api_key_env: None,
+                        api_key: None,
+                        clear_credentials: false,
+                        clear_models_url: false,
+                        send_opencode_session: None,
                     })
                     .unwrap(),
                     ChatRequest {
@@ -789,6 +833,7 @@ mod tests {
                         temperature: None,
                     },
                     format!("run-{model}"),
+                    "conversation-test".into(),
                 )
                 .unwrap();
             assert!(
@@ -800,7 +845,12 @@ mod tests {
             ProviderConnection::from_input(crate::catalog::ConnectionInput {
                 name: "Timeout".into(),
                 base_url: format!("http://{address}/v1"),
+                models_url: None,
                 api_key_env: None,
+                api_key: None,
+                clear_credentials: false,
+                clear_models_url: false,
+                send_opencode_session: None,
             })
             .unwrap();
         timeout_connection.timeout_seconds = 1;
@@ -816,6 +866,7 @@ mod tests {
                     temperature: None,
                 },
                 "run-timeout".into(),
+                "conversation-test".into(),
             )
             .unwrap();
         assert!(matches!(
@@ -826,13 +877,312 @@ mod tests {
         let missing_secret = ProviderConnection::from_input(crate::catalog::ConnectionInput {
             name: "Secret not set".into(),
             base_url: format!("http://{address}/v1"),
+            models_url: None,
             api_key_env: Some("EGGUI_TEST_KEY_SHOULD_NOT_EXIST_7C2E".into()),
+            api_key: None,
+            clear_credentials: false,
+            clear_models_url: false,
+            send_opencode_session: None,
         })
         .unwrap();
         assert_eq!(
             provider.list_models(&missing_secret).await,
             Err(ProviderError::MissingSecret)
         );
+        server.abort();
+    }
+
+    #[derive(Default)]
+    struct Probe {
+        catalog_hits: u32,
+        default_model_hits: u32,
+        catalog_session: Option<String>,
+        chat_session: Option<String>,
+        chat_user_agent: String,
+        include_usage: bool,
+        has_tools: bool,
+    }
+
+    async fn go_catalog(
+        State(probe): State<std::sync::Arc<tokio::sync::Mutex<Probe>>>,
+        headers: axum::http::HeaderMap,
+    ) -> Json<Value> {
+        let mut probe = probe.lock().await;
+        probe.catalog_hits += 1;
+        probe.catalog_session = headers
+            .get("x-opencode-session")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        Json(json!({"data":[{"id":"glm-5.3-flash"}]}))
+    }
+
+    async fn default_models(
+        State(probe): State<std::sync::Arc<tokio::sync::Mutex<Probe>>>,
+    ) -> Response {
+        probe.lock().await.default_model_hits += 1;
+        Response::builder().status(404).body(Body::empty()).unwrap()
+    }
+
+    fn sse(chunks: Vec<&'static [u8]>) -> Response {
+        let chunks = futures_util::stream::iter(
+            chunks
+                .into_iter()
+                .map(|chunk| Ok::<_, Infallible>(Bytes::from_static(chunk))),
+        );
+        Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from_stream(chunks))
+            .unwrap()
+    }
+
+    async fn go_chat(
+        State(probe): State<std::sync::Arc<tokio::sync::Mutex<Probe>>>,
+        headers: axum::http::HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Response {
+        {
+            let mut probe = probe.lock().await;
+            probe.chat_session = headers
+                .get("x-opencode-session")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            probe.chat_user_agent = headers
+                .get(header::USER_AGENT)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            probe.include_usage = body["stream_options"]["include_usage"]
+                .as_bool()
+                .unwrap_or(false);
+            probe.has_tools = body.get("tools").is_some();
+        }
+        match body["model"].as_str().unwrap_or("") {
+            "unauthorized" => Response::builder().status(401).body(Body::empty()).unwrap(),
+            "plain" => Response::builder()
+                .status(200)
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body(Body::from("not a stream"))
+                .unwrap(),
+            "truncated" => sse(vec![
+                br#"data: {"choices":[{"delta":{"content":"partial"},"finish_reason":"stop"}]}"#,
+                b"\n\n",
+            ]),
+            "toolish" => sse(vec![
+                br#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"secret"}}]}}]}"#,
+                b"\n\n",
+                b"data: [DONE]\n\n",
+            ]),
+            _ => sse(vec![
+                br#"data: {"choices":[{"delta":{"content":"hel"}}]}"#,
+                b"\n\n",
+                br#"data: {"choices":[{"delta":{"content":"lo"},"finish_reason":"stop"}]}"#,
+                b"\n\n",
+                b"data: [DONE]\n\n",
+            ]),
+        }
+    }
+
+    #[tokio::test]
+    async fn go_shaped_catalog_is_separate_from_chat_and_session_header_is_opt_in() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let probe = std::sync::Arc::new(tokio::sync::Mutex::new(Probe::default()));
+        let app = Router::new()
+            .route("/go/v1/models", get(go_catalog))
+            .route("/openai/v1/models", get(default_models))
+            .route("/openai/v1/chat/completions", post(go_chat))
+            .with_state(probe.clone());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let provider = OpenAiCompatible::default();
+        let enabled = ProviderConnection::from_input(crate::catalog::ConnectionInput {
+            name: "Go fixture".into(),
+            base_url: format!("http://{address}/openai/v1"),
+            models_url: Some(format!("http://{address}/go/v1/models")),
+            api_key_env: None,
+            api_key: Some("sk-fixture-not-a-real-go-key".into()),
+            clear_credentials: false,
+            clear_models_url: false,
+            send_opencode_session: Some(true),
+        })
+        .unwrap();
+        assert_eq!(
+            provider.list_models(&enabled).await.unwrap(),
+            vec![ModelDescriptor {
+                id: "glm-5.3-flash".into(),
+                owned_by: None
+            }]
+        );
+        assert_eq!(probe.lock().await.catalog_hits, 1);
+        assert_eq!(probe.lock().await.default_model_hits, 0);
+        assert!(probe.lock().await.catalog_session.is_none());
+
+        let mut events = provider
+            .stream_chat(
+                enabled,
+                ChatRequest {
+                    model: "glm-5.3-flash".into(),
+                    messages: vec![ChatMessage {
+                        role: "user".into(),
+                        content: serde_json::json!("hello"),
+                    }],
+                    temperature: None,
+                },
+                "run-go-1".into(),
+                "conv-go-session".into(),
+            )
+            .unwrap();
+        let mut received = Vec::new();
+        while let Some(event) = events.recv().await {
+            received.push(event);
+        }
+        assert!(
+            matches!(received[0].event, GenerationEventKind::TextDelta { ref text } if text == "hel")
+        );
+        assert!(
+            matches!(received[1].event, GenerationEventKind::TextDelta { ref text } if text == "lo")
+        );
+        assert!(matches!(
+            received.last().unwrap().event,
+            GenerationEventKind::Completed { .. }
+        ));
+        {
+            let probe = probe.lock().await;
+            assert_eq!(probe.chat_session.as_deref(), Some("conv-go-session"));
+            assert_eq!(probe.chat_user_agent, "EggUI/0.1");
+            assert!(probe.include_usage);
+            assert!(!probe.has_tools);
+        }
+
+        let disabled = ProviderConnection::from_input(crate::catalog::ConnectionInput {
+            name: "Go fixture off".into(),
+            base_url: format!("http://{address}/openai/v1"),
+            models_url: Some(format!("http://{address}/go/v1/models")),
+            api_key_env: None,
+            api_key: None,
+            clear_credentials: false,
+            clear_models_url: false,
+            send_opencode_session: Some(false),
+        })
+        .unwrap();
+        let mut silent = provider
+            .stream_chat(
+                disabled.clone(),
+                ChatRequest {
+                    model: "glm-5.3-flash".into(),
+                    messages: vec![ChatMessage {
+                        role: "user".into(),
+                        content: serde_json::json!("hello"),
+                    }],
+                    temperature: None,
+                },
+                "run-go-2".into(),
+                "conv-should-stay-off".into(),
+            )
+            .unwrap();
+        while silent.recv().await.is_some() {}
+        assert!(probe.lock().await.chat_session.is_none());
+        provider.list_models(&disabled).await.unwrap();
+        assert!(probe.lock().await.catalog_session.is_none());
+
+        let mut unauthorized = provider
+            .stream_chat(
+                disabled.clone(),
+                ChatRequest {
+                    model: "unauthorized".into(),
+                    messages: vec![ChatMessage {
+                        role: "user".into(),
+                        content: serde_json::json!("nope"),
+                    }],
+                    temperature: None,
+                },
+                "run-go-401".into(),
+                "conv-should-not-leak".into(),
+            )
+            .unwrap();
+        let failed = unauthorized.recv().await.unwrap();
+        match failed.event {
+            GenerationEventKind::Failed { code, message } => {
+                assert_eq!(code, "provider_unauthorized");
+                assert!(!message.contains("conv-should-not-leak"));
+                assert!(!message.contains("sk-fixture"));
+            }
+            other => panic!("expected unauthorized failure, got {other:?}"),
+        }
+
+        let mut plain = provider
+            .stream_chat(
+                disabled.clone(),
+                ChatRequest {
+                    model: "plain".into(),
+                    messages: vec![ChatMessage {
+                        role: "user".into(),
+                        content: serde_json::json!("nope"),
+                    }],
+                    temperature: None,
+                },
+                "run-go-plain".into(),
+                "conversation-test".into(),
+            )
+            .unwrap();
+        assert!(matches!(
+            plain.recv().await.unwrap().event,
+            GenerationEventKind::Failed { ref code, .. } if code == "provider_malformed_response"
+        ));
+
+        let mut truncated = provider
+            .stream_chat(
+                disabled.clone(),
+                ChatRequest {
+                    model: "truncated".into(),
+                    messages: vec![ChatMessage {
+                        role: "user".into(),
+                        content: serde_json::json!("partial"),
+                    }],
+                    temperature: None,
+                },
+                "run-go-truncated".into(),
+                "conversation-test".into(),
+            )
+            .unwrap();
+        let mut truncated_events = Vec::new();
+        while let Some(event) = truncated.recv().await {
+            truncated_events.push(event);
+        }
+        assert!(matches!(
+            truncated_events.last().unwrap().event,
+            GenerationEventKind::Interrupted
+        ));
+
+        let mut toolish = provider
+            .stream_chat(
+                disabled,
+                ChatRequest {
+                    model: "toolish".into(),
+                    messages: vec![ChatMessage {
+                        role: "user".into(),
+                        content: serde_json::json!("tools"),
+                    }],
+                    temperature: None,
+                },
+                "run-go-tools".into(),
+                "conversation-test".into(),
+            )
+            .unwrap();
+        let mut tool_events = Vec::new();
+        while let Some(event) = toolish.recv().await {
+            tool_events.push(event);
+        }
+        assert!(
+            tool_events
+                .iter()
+                .all(|event| !matches!(event.event, GenerationEventKind::TextDelta { .. }))
+        );
+        assert!(matches!(
+            tool_events.last().unwrap().event,
+            GenerationEventKind::Completed { .. }
+        ));
         server.abort();
     }
 }
