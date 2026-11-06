@@ -30,9 +30,9 @@ Integration M001: optional Eggsearch web search/fetch, citations and explicit ap
 
 Phase exit: deployable local package with fault-tested upgrades and no mandatory sibling services.
 
-## Next executable slice — instructions, then a narrow web-search loop
+## Modern workspace polish — closed
 
-Chat M004 (ready) adds per-conversation instructions as their own system message. Provider M003 (ready) teaches the Chat Completions adapter to carry one tool-call round without executing it. Integration M002 (blocked on Provider M003) is the opt-in Eggsearch loop authorized by ADR-0002: `web_search` and `web_fetch` only. The Provider M002 live Go smoke is still outstanding and is not a hard dependency of this slice.
+Chat M005 modernized the everyday chat workspace without changing the frontend/backend contract: readable type and contrast, a responsive shell and drawer, routed deep links, a componentized chat surface, accessible conversation and model controls, clearer feedback, and a settings/onboarding pass. Chat M004, Provider M003, and Integration M002 are closed. The Provider M002 live Go smoke is still outstanding and does not block Chat M005. No next chat implementation plan is currently selected; future work requires new planning.
 
 ## Phase 4 — Future, not pre-authorized
 

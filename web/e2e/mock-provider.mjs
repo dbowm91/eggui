@@ -27,6 +27,13 @@ const server = createServer(async (request, response) => {
     response.end(JSON.stringify({ data: ['fixture-model', 'slow-model', 'throttle-model', 'markdown-model'].map(id => ({ id, owned_by: 'eggui-e2e' })) }));
     return;
   }
+  if (request.url === '/__test/reset') {
+    cancellations = 0;
+    retryAttempts = 0;
+    lastRequest = null;
+    response.writeHead(204).end();
+    return;
+  }
   if (request.url === '/__test/state') {
     response.writeHead(200, { 'Content-Type': 'application/json' });
     response.end(JSON.stringify({ cancellations }));

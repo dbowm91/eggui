@@ -32,8 +32,9 @@ Authority: canonical spec and terminology > accepted ADRs > subsystem roadmaps >
 6. Later proposals: generic MCP tool executor, side-by-side model comparison, document RAG, voice; deliberately excluded from the initial implementation contract.
 7. Provider M002: conditionally closed. One OpenCode Go chat-completions shape is fixture-proven. The live smoke is still outstanding and is not a new milestone.
 8. Chat M003: closed. The app opens on a chat workspace and keeps explicit Eggsearch inside it.
-9. Chat M004 and Provider M003: ready, in either order. Conversation instructions, then tool-call decoding with no execution.
-10. Integration M002: blocked until Provider M003 closes. ADR-0002 allows only model-invoked `web_search` and `web_fetch`.
+9. Chat M004 and Provider M003: closed. Conversation instructions and tool-call decoding with no execution.
+10. Integration M002: closed. ADR-0002 allows only model-invoked `web_search` and `web_fetch`.
+11. Chat M005: closed. The modern responsive workspace, routed navigation, accessible controls, themes, and settings pass the browser and accessibility gates.
 
 ## Operating principles
 

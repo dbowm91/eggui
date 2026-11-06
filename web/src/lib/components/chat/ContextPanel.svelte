@@ -1,0 +1,170 @@
+<script lang="ts">
+  import { BookOpen, Globe2, Info, X } from '@lucide/svelte';
+  import { app } from '../../app-state.svelte';
+  import { formatBytes } from '../../format';
+  import Button from '../ui/Button.svelte';
+
+  const tabs = [
+    { value: 'instructions' as const, label: 'Instructions', icon: BookOpen },
+    { value: 'sources' as const, label: 'Sources', icon: Globe2 },
+    { value: 'details' as const, label: 'Details', icon: Info }
+  ];
+
+  function changeFolder(event: Event) {
+    void app.moveToFolder((event.currentTarget as HTMLSelectElement).value);
+  }
+</script>
+
+<aside class="context-panel" aria-label="Conversation context">
+  <div class="context-panel-head">
+    <div class="context-tabs" role="tablist" aria-label="Conversation context">
+      {#each tabs as tab (tab.value)}
+        <button
+          class="context-tab"
+          class:is-active={app.contextPanel === tab.value}
+          type="button"
+          role="tab"
+          aria-selected={app.contextPanel === tab.value}
+          onclick={() => (app.contextPanel = tab.value)}
+        >
+          <tab.icon class="icon-sm" aria-hidden="true" />
+          {tab.label}
+        </button>
+      {/each}
+    </div>
+    <button class="btn btn--ghost btn--icon btn--sm" type="button" aria-label="Close context panel" onclick={() => app.closeContextPanel()}>
+      <X class="icon-sm" aria-hidden="true" />
+    </button>
+  </div>
+
+  <div class="context-panel-body">
+    {#if app.contextPanel === 'instructions'}
+      <div class="context-section" role="tabpanel" aria-label="Instructions">
+        <h2>Conversation instructions</h2>
+        <p>Optional tone and task guidance. Stored per conversation and sent as a separate system message.</p>
+        <form class="context-section" onsubmit={(event) => void app.saveInstructions(event)}>
+          <label class="sr-only" for="instructions-body">Conversation instructions</label>
+          <textarea
+            id="instructions-body"
+            class="textarea"
+            bind:value={app.instructionsDraft}
+            maxlength="8000"
+            rows="7"
+            placeholder="Optional tone and task guidance…"
+          ></textarea>
+          <div class="inline-actions">
+            <Button variant="primary" type="submit" disabled={app.instructionsSaving || !app.online}>
+              {app.instructionsSaving ? 'Saving…' : 'Save instructions'}
+            </Button>
+            <span class="hint">Up to 8,000 characters</span>
+          </div>
+        </form>
+        <label class="check-row">
+          <input
+            type="checkbox"
+            checked={Boolean(app.conversationDetail?.conversation.model_web_search)}
+            disabled={!app.eggsearchEnabled}
+            onchange={(event) => void app.toggleModelWebSearch((event.currentTarget as HTMLInputElement).checked)}
+          />
+          <span>Let the model search the web for this conversation</span>
+        </label>
+        {#if !app.eggsearchEnabled}
+          <p class="hint">Web search is not configured. Set <code>EGGUI_EGGSEARCH_URL</code> on the server to enable it.</p>
+        {:else}
+          <p class="hint">Tool use is opt-in and limited to Eggsearch's search and fetch functions.</p>
+        {/if}
+      </div>
+    {:else if app.contextPanel === 'sources'}
+      <div class="context-section" role="tabpanel" aria-label="Sources">
+        <h2>Web sources</h2>
+        {#if app.eggsearchEnabled}
+          <p>External sources are untrusted. Search explicitly, then choose up to five excerpts for the next response.</p>
+          <form class="context-section" onsubmit={(event) => void app.runWebSearch(event)}>
+            <label class="sr-only" for="web-search-query">Search web for this conversation</label>
+            <input
+              id="web-search-query"
+              class="input"
+              bind:value={app.webSearchQuery}
+              maxlength="512"
+              placeholder="Search external sources…"
+            />
+            <Button variant="secondary" type="submit" disabled={app.webSearchBusy || !app.webSearchQuery.trim()}>
+              {app.webSearchBusy ? 'Searching…' : 'Search web'}
+            </Button>
+          </form>
+          {#if app.webWarnings.length}
+            <p class="hint">{app.webWarnings.join(' · ')}</p>
+          {/if}
+          {#each app.webEvidence as source (source.id)}
+            <article class="source-card">
+              <h3><a href={source.url} target="_blank" rel="noopener noreferrer">{source.title}</a></h3>
+              <span class="source-url">{source.url}</span>
+              <p>{source.snippet}</p>
+              {#if source.content_snapshot}
+                <details>
+                  <summary class="hint">Fetched excerpt</summary>
+                  <pre>{source.content_snapshot}</pre>
+                  <span class="hint">SHA-256 · {source.snapshot_sha256}</span>
+                </details>
+              {/if}
+              <div class="source-actions">
+                {#if !source.content_snapshot}
+                  <Button variant="ghost" size="sm" onclick={() => void app.fetchWebSource(source.id)} disabled={app.webSearchBusy}>
+                    Fetch excerpt
+                  </Button>
+                {/if}
+                <label class="check-row">
+                  <input
+                    type="checkbox"
+                    checked={app.selectedEvidenceIds.includes(source.id)}
+                    onchange={() => app.toggleEvidence(source.id)}
+                  />
+                  <span>Include in next response</span>
+                </label>
+              </div>
+            </article>
+          {/each}
+          {#if !app.webEvidence.length}
+            <div class="empty-state">
+              <p>No sources yet. Search above to find external evidence.</p>
+            </div>
+          {/if}
+        {:else}
+          <p>Web search is not configured on this server.</p>
+        {/if}
+      </div>
+    {:else if app.contextPanel === 'details'}
+      <div class="context-section" role="tabpanel" aria-label="Details">
+        <h2>Conversation details</h2>
+        <label class="field">
+          <span>Folder</span>
+          <select class="select" aria-label="Conversation folder" value={app.currentConversation?.folder_id ?? ''} onchange={changeFolder}>
+            <option value="">No folder</option>
+            {#each app.folders as folder (folder.id)}
+              <option value={folder.id}>{folder.name}</option>
+            {/each}
+          </select>
+        </label>
+        <dl class="context-details">
+          <div><dt>Model</dt><dd>{app.selectedModelId || 'Not selected'}</dd></div>
+          <div><dt>Connection</dt><dd>{app.selectedConnection?.name ?? 'Not selected'}</dd></div>
+          <div><dt>Messages</dt><dd>{app.conversationDetail?.messages.length ?? 0}</dd></div>
+          <div><dt>Context</dt><dd>{formatBytes(app.contextBytes)} / 900 KiB</dd></div>
+          {#if app.usage.input !== null || app.usage.output !== null}
+            <div><dt>Last usage</dt><dd>{app.usage.input ?? '—'} in / {app.usage.output ?? '—'} out</dd></div>
+          {/if}
+        </dl>
+        {#if app.conversationDetail && app.conversationDetail.branches.length > 1}
+          <label class="field">
+            <span>Version</span>
+            <select class="select" value={app.conversationDetail.conversation.selected_branch_id} onchange={(event) => void app.changeBranch(event)}>
+              {#each app.conversationDetail.branches as branch (branch.id)}
+                <option value={branch.id}>{branch.name}</option>
+              {/each}
+            </select>
+          </label>
+        {/if}
+      </div>
+    {/if}
+  </div>
+</aside>

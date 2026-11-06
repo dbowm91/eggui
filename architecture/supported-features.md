@@ -9,11 +9,18 @@
 | Bounded OpenAI-compatible text/reasoning/usage streaming | Available where the provider sends those fields |
 | Durable conversations, message history and run replay | Available; SQLite schema v3 |
 | Restart recovery, explicit cancellation and reconnect | Available; unfinished runs become interrupted |
-| Conversation rename, GFM Markdown, sanitized HTML, math, code copy and local drafts | Available |
+| Conversation rename, GFM Markdown, sanitized HTML, math, code copy and local drafts | Available; math renders as sanitized MathML-compatible output |
 | Message edit/regeneration branches and selected-branch context | Available; 900 KiB explicit request budget |
-| Local FTS search, folders, pin/archive and persisted drafts | Available |
-| Checksummed JSON export/import | Available; merge and explicit replace, 32 MiB limit |
+| Local FTS search, folders, pin/archive and persisted drafts | Available; search is available from the sidebar and command palette |
+| Checksummed JSON export/import | Available; merge and explicit replace, 32 MiB limit; managed from Settings |
 | Attachments | Available; images require an explicit `EGGUI_VISION_MODELS` qualification |
 | Chat-first workspace | Available; `/` opens the conversation workspace and Connections is secondary |
+| Routed workspaces and deep links | Available; `#/chat`, `#/chat/<id>`, `#/connections`, `#/settings` survive refresh and back/forward |
+| Responsive navigation | Desktop sidebar; focus-trapped mobile drawer; sticky composer |
+| Command palette and message search | Available; `Cmd/Ctrl+K` and local FTS dialog |
+| Contextual instructions and web sources | Available in the responsive context panel; web search remains explicit and opt-in |
+| Accessible component primitives | Bits UI dialogs, menus, combobox, tooltip, and command behavior behind local styling; keyboard and axe coverage in Playwright |
+| Appearance | System, light, and dark themes with CSP-safe early bootstrap |
+| Feedback and destructive actions | Toast notifications, inline field errors, offline banner, confirmation dialogs, retry/stop states |
 | OpenCode Go | Chat Completions only, with an optional separate model-discovery URL and an opt-in `x-opencode-session` header. Responses, Messages, and Gemini routes are not implemented. No live Go smoke is recorded in CI. |
 | Remote/LAN access | Unsupported |

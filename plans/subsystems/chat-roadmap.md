@@ -1,7 +1,7 @@
 # Chat Experience Roadmap
 
-Status: M001 through M004 closed.
-Refs: `plans/000-long-term-specification.md`, `plans/001-terminology-and-domain-model.md`, ADR-0001.
+Status: M001 through M005 closed.
+Refs: `plans/000-long-term-specification.md`, `plans/001-terminology-and-domain-model.md`, ADR-0001, ADR-0003.
 
 ## Purpose / owner
 
@@ -21,6 +21,7 @@ M001 is closed against Foundation, Provider and Persistence M001. M002 hard: Cha
 - **M002 — Rich messages, edits, regeneration and branch navigation** (capability; closed). Safe GFM/code/math, typed reasoning display, immutable prompt edits and answer regeneration, persistent alternatives, selected-branch context, draft protection and accessible interactions. See `plans/closure/chat/002-status.md`.
 - **M003 — Chat-first workspace** (polish; closed). Default screen is the conversation workspace. Connections are secondary. Existing explicit Eggsearch controls stay in the chat column. See `plans/closure/chat/003-status.md`.
 - **M004 — Per-conversation instructions** (capability; closed). One owner-written instruction field, sent as its own system message on later runs, kept separate from untrusted web evidence. See `plans/closure/chat/004-status.md`.
+- **M005 — Modern workspace overhaul** (polish; closed). Readable typography, responsive shell and drawer, routed deep links, componentized chat surface, accessible model and conversation controls, clearer feedback, and a settings/onboarding pass. No API, schema, run, or search semantics change. See `plans/closure/chat/005-status.md`.
 
 ## User-visible exit / risks
 
