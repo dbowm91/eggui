@@ -6,7 +6,7 @@ Plan: [Chat M005](../../implementation/chat/005-modern-workspace-overhaul.md)
 
 ADR: [ADR-0003](../../adrs/ADR-0003-frontend-design-system-and-accessible-primitives.md)
 
-Baseline: `55ca58ea47411397300fea276dc3e8c222f99829`. M005 was committed as `251b3a4`; the post-closure visual refresh is in the working tree.
+Baseline: `55ca58ea47411397300fea276dc3e8c222f99829`. M005 was committed as `251b3a4`; the prior post-closure visual refresh was committed as `c792c8e`; this agent-buffer refinement is in the working tree.
 
 ## Implementation summary
 
@@ -28,15 +28,20 @@ Baseline: `55ca58ea47411397300fea276dc3e8c222f99829`. M005 was committed as `251
 - Added a native reasoning disclosure: live provider thinking opens while streaming, completed thinking remains available with a one-line preview and expandable monospace body.
 - Updated the mock provider to emit typed reasoning, added light/cyber theme axe scans, and regenerated the visual evidence. Three new screenshots cover `settings-cyber-red.png`, `settings-light.png`, and `thinking-desktop.png`.
 
-## Workspace simplification refresh (2026-11-07)
+## Workspace and agent-buffer refinement (2026-11-07)
 
 - Removed the persistent desktop top bar. The only remaining bar is a mobile-only menu/brand strip below 1024px, so the chat column uses the full desktop height.
 - Removed the workspace welcome card and empty-transcript prompt. A new chat is a blank buffer with the composer; sending the first message creates the conversation.
 - Moved Settings and Connections into the round owner profile menu at the bottom of the sidebar, replacing the duplicated footer links and the "Local server connected" row. The profile menu shows connection state without repeating the word "local" elsewhere in the shell.
 - Removed the duplicate command-palette/search icon and keyboard hint that did not match the search-dialog action; New chat now owns the primary row and Search chats is the single search entry.
-- Added numbered inline citations and a transcript source bubble. Each cited source shows a locally generated domain badge, title, hostname, and matching citation number. No remote favicon service is used, so the CSP and offline behavior are unchanged.
-- Improved Markdown formatting for tables (bordered horizontal scroll container, zebra rows, mobile overflow), fenced code (language label plus copy), blockquotes, rules, images, and long-form prose. Every assistant message is `dir="auto"`.
-- Regenerated the empty/chat/rich/source screenshots and added `profile-menu-desktop.png`.
+- Replaced numbered citations with compact source-link bubbles containing a cached site favicon and a truncated source title. Each completed response ends with Copy, a read-aloud placeholder, a branch/retry overflow menu, and a Sources control that layers up to three cited-site favicons before the word "Sources".
+- Clicking the transcript Sources control opens the sources tab. The old response source list was removed; source cards now show a favicon and domain instead of a raw URL.
+- Added `POST /api/v1/messages/{id}/branch` and `Store::branch_message_to_new_conversation`. Branch in new chat copies the selected message chain into a Main branch, preserving instructions, attachments, and web evidence; Retry continues to create a same-conversation regeneration branch.
+- Added `/api/v1/favicons` and `/api/v1/images`. The loopback server fetches and caches public favicons and raster images with manual redirect validation, private/special-use address blocking, no system proxy, type sniffing, byte caps, and generated SVG monogram fallbacks. The browser still loads images only from `'self' data:`.
+- Markdown images now display through the local image proxy. The fixture provider emits a remote Markdown image and the browser test verifies the proxied/rendered result.
+- Removed all left-border rules from blockquotes, streaming responses, toasts, and the context panel; quotes use a rounded surface instead of a vertical accent line.
+- Added empty alt text to decorative favicons, preserved visible-text labels on source controls, and extended axe coverage to the live source bubble.
+- Regenerated the empty/chat/rich/source/mobile screenshots, added `rich-mobile-actions.png`, and captured the live GitHub favicon/source-bubble state as `live-source-bubble.png`.
 - Added a regression test for sending the first message from the blank composer; the route effect now uses `untrack` so it cannot clear the newly created conversation while the send is starting.
 
 Validation for this refresh:
@@ -46,14 +51,15 @@ npm --prefix web run check
   svelte-check: 0 errors, 0 warnings
 
 npm --prefix web run test
-  5 files passed, 15 tests passed
+  5 files passed, 17 tests passed
 
 npm --prefix web run build
-  passed; JS 1,067.57 kB (328.35 kB gzip), CSS 83.91 kB (16.20 kB gzip)
+  passed; JS 1,070.06 kB (328.73 kB gzip), CSS 83.37 kB (16.12 kB gzip)
 
 EGGUI_E2E_PORT=4183 npm --prefix web run test:e2e
-  16 tests passed, including blank-composer send, profile menu, source citations,
-  table/code formatting, web-search default-on, axe scans, and responsive checks
+  17 tests passed, including blank-composer send, favicon/image proxy safety,
+  inline citation bubbles, layered source bubble/tab, branch-to-new-chat,
+  table/code/image formatting, web-search default-on, axe scans, and responsive checks
 
 cargo fmt --all -- --check
   passed
@@ -62,7 +68,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
   passed
 
 cargo test --workspace --all-targets --locked -- --test-threads=1
-  eggui-core 1 passed; eggui-integrations 17 passed; eggui-server 21 passed; eggui-store 25 passed
+  eggui-core 1 passed; eggui-integrations 17 passed; eggui-server 25 passed; eggui-store 26 passed
 ```
 
 ## Requirements and evidence
@@ -101,6 +107,8 @@ cargo test --workspace --all-targets --locked -- --test-threads=1
 - `plans/closure/chat/005/screenshots/mobile-drawer.png`
 - `plans/closure/chat/005/screenshots/rich-desktop.png`
 - `plans/closure/chat/005/screenshots/rich-mobile.png`
+- `plans/closure/chat/005/screenshots/rich-mobile-actions.png`
+- `plans/closure/chat/005/screenshots/live-source-bubble.png`
 - `plans/closure/chat/005/screenshots/chat-desktop-long.png`
 - `plans/closure/chat/005/screenshots/chat-mobile.png`
 - `plans/closure/chat/005/screenshots/error-desktop.png`
@@ -118,17 +126,18 @@ npm --prefix web run check
   svelte-check: 0 errors, 0 warnings
 
 npm --prefix web run test
-  4 files passed, 10 tests passed
+  5 files passed, 17 tests passed
 
 npm --prefix web run build
-  passed; initial JS 1,065.25 kB (327.35 kB gzip), CSS 78.89 kB (15.46 kB gzip)
+  passed; initial JS 1,070.06 kB (328.73 kB gzip), CSS 83.37 kB (16.12 kB gzip)
   baseline before M005 dependencies: JS 805.13 kB (256.85 kB gzip), CSS 47.05 kB (12.94 kB gzip)
   Vite reports the >500 kB chunk advisory; route-level splitting remains a future optimization
 
-EGGUI_E2E_PORT=4183 npx playwright test
-  12 tests passed
-  Includes health/static shell, connection and attachment APIs, stream/stop/retry/branches, import/export,
-  responsive 320/390/768/1024/1440px checks, zero critical/serious axe findings, and a no-JavaScript shell check.
+EGGUI_E2E_PORT=4183 npm --prefix web run test:e2e
+  17 tests passed
+  Includes health/static shell, connection/attachment/remote-asset APIs, stream/stop/retry/branches,
+  branch-to-new-chat, rich Markdown/image rendering, import/export, responsive 320/390/768/1024/1440px checks,
+  zero critical/serious axe findings, and a no-JavaScript shell check.
 
 cargo fmt --all -- --check
   passed
@@ -137,7 +146,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
   passed
 
 cargo test --workspace --all-targets --locked -- --test-threads=1
-  eggui-core 1 passed; eggui-integrations 13 passed; eggui-server 17 passed; eggui-store 23 passed
+  eggui-core 1 passed; eggui-integrations 17 passed; eggui-server 25 passed; eggui-store 26 passed
 ```
 
 Playwright used the local mock provider and `EGGUI_E2E_PORT=4183` because port 4173 is occupied in the development environment. The default remains 4173 for CI. CSP error collection in the stream test and axe scans passed with no violations. The browser evidence was generated on macOS; strict cross-platform pixel baselines are not enabled, so the checked-in screenshots are the visual evidence rather than a platform-specific screenshot-diff gate. A screen-reader spot check remains a manual follow-up.
@@ -147,7 +156,8 @@ Playwright used the local mock provider and `EGGUI_E2E_PORT=4183` because port 4
 - `README.md`: workspace routes, command palette, themes, Settings, model picker, and test port override.
 - `architecture/chat-flow.md`: routed shell, responsive context panel, composer, streaming Markdown/MathML, toasts, accessibility, and CSP-safe theme bootstrap.
 - `architecture/supported-features.md`: modern workspace, routes, command palette, themes, feedback, and accessibility rows.
-- `architecture/runtime-and-http.md`: same-origin font files, no data-URL fonts, and CSP-safe styling.
+- `architecture/runtime-and-http.md`: same-origin font files, no data-URL fonts, CSP-safe styling, and the public-host-only favicon/image proxy.
+- `architecture/search-integration.md`: favicon/title citation bubbles, the response-ending Sources control, and proxied icon fallbacks.
 - `plans/adrs/ADR-0003-...md`: accepted design-system and primitive decision.
 - `web/public/third-party-notices.txt`: runtime/development notices, including the SIL OFL font licenses.
 
@@ -157,6 +167,7 @@ Playwright used the local mock provider and `EGGUI_E2E_PORT=4183` because port 4
 - Visual screenshot artifacts are checked in, but there is no cross-platform pixel-diff baseline because the CI browser workload is Linux-only and the evidence was generated on macOS. A platform-specific baseline can be added when the CI snapshot storage is defined.
 - The model picker deliberately keeps favorite toggles in Connections rather than nesting buttons inside the listbox options; this avoids invalid nested interactive controls while preserving the favorite/default state.
 - The e2e suite needs `EGGUI_E2E_PORT` when the developer's 4173 port is occupied. CI keeps the default.
+- Favicons and Markdown images are fetched by the local server, not the browser. The proxy blocks private, loopback, special-use, and credential-bearing URLs and revalidates redirects, but icon/image availability still depends on outbound network access; failures fall back to local monograms or a missing image.
 
 ## Recommendation
 

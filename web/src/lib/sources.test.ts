@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { citedSources, sourceDomain } from './sources';
+import { citedSources, faviconUrl, remoteImageUrl, sourceDomain, sourceLabel } from './sources';
 import type { WebEvidence } from './api';
 
 function evidence(id: string, url: string): WebEvidence {
@@ -23,11 +23,18 @@ describe('source citations', () => {
       'Two [source:src_b] then one [source:src_a] then two again [source:src_b] and unknown [source:missing]',
       [evidence('src_a', 'https://www.example.com/a'), evidence('src_b', 'https://docs.rs/tokio')]
     );
-    expect(sources.map(source => [source.number, source.evidence.id, source.domain]))
-      .toEqual([[1, 'src_b', 'docs.rs'], [2, 'src_a', 'example.com']]);
+    expect(sources.map(source => [source.evidence.id, source.domain]))
+      .toEqual([['src_b', 'docs.rs'], ['src_a', 'example.com']]);
   });
 
   it('falls back to a neutral domain for invalid URLs', () => {
     expect(sourceDomain('not a url')).toBe('source');
+    expect(sourceLabel('not a url', '')).toBe('source');
+    expect(sourceLabel('https://example.com/a', 'A title')).toBe('A title');
+  });
+
+  it('builds same-origin encoded asset URLs', () => {
+    expect(faviconUrl('https://example.com/a?b=c')).toBe('/api/v1/favicons?url=https%3A%2F%2Fexample.com%2Fa%3Fb%3Dc');
+    expect(remoteImageUrl('https://example.com/a.png')).toBe('/api/v1/images?url=https%3A%2F%2Fexample.com%2Fa.png');
   });
 });

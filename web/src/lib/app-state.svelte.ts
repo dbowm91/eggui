@@ -18,6 +18,7 @@ import {
   conversation as fetchConversation,
   createConversation,
   editMessage as createEditMessage,
+  branchMessage,
   generateFromMessage,
   regenerateMessage,
   selectBranch,
@@ -882,6 +883,20 @@ export class AppState {
     }
   }
 
+  async branchInNewChat(messageId: string) {
+    if (this.isGenerating) return;
+    this.runError = '';
+    try {
+      const created = await branchMessage(messageId);
+      this.conversations = [created, ...this.conversations.filter(item => item.id !== created.id)];
+      await this.selectConversation(created.id);
+      router.navigate(`/chat/${encodeURIComponent(created.id)}`);
+      toasts.success('Branched into a new chat.');
+    } catch (cause) {
+      this.fail(cause);
+    }
+  }
+
   async changeBranch(event: Event) {
     const branchId = (event.currentTarget as HTMLSelectElement).value;
     await this.activateBranch(branchId);
@@ -1320,6 +1335,11 @@ export class AppState {
 
   toggleContextPanel(panel: 'instructions' | 'sources' | 'details') {
     this.contextPanel = this.contextPanel === panel ? null : panel;
+  }
+
+  openSources() {
+    if (!this.selectedConversationId) return;
+    this.contextPanel = 'sources';
   }
 
   closeContextPanel() {

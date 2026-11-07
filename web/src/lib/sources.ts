@@ -4,10 +4,7 @@ const sourceToken = /\[source:([A-Za-z0-9_-]{1,128})\]/g;
 
 export type CitedSource = {
   evidence: WebEvidence;
-  number: number;
   domain: string;
-  initial: string;
-  tone: number;
 };
 
 export function citedSources(content: string, evidence: WebEvidence[]): CitedSource[] {
@@ -23,10 +20,7 @@ export function citedSources(content: string, evidence: WebEvidence[]): CitedSou
     seen.add(id);
     result.push({
       evidence: item,
-      number: result.length + 1,
-      domain: sourceDomain(item.url),
-      initial: sourceInitial(item.url),
-      tone: sourceTone(item.url)
+      domain: sourceDomain(item.url)
     });
   }
   return result;
@@ -40,13 +34,14 @@ export function sourceDomain(url: string): string {
   }
 }
 
-function sourceInitial(url: string): string {
-  const letter = sourceDomain(url).match(/[a-z0-9]/i)?.[0];
-  return (letter ?? '?').toUpperCase();
+export function sourceLabel(url: string, title: string): string {
+  return title.trim() || sourceDomain(url);
 }
 
-function sourceTone(url: string): number {
-  let hash = 0;
-  for (let index = 0; index < url.length; index += 1) hash = ((hash << 5) - hash + url.charCodeAt(index)) | 0;
-  return Math.abs(hash) % 6;
+export function faviconUrl(url: string): string {
+  return `/api/v1/favicons?url=${encodeURIComponent(url)}`;
+}
+
+export function remoteImageUrl(url: string): string {
+  return `/api/v1/images?url=${encodeURIComponent(url)}`;
 }

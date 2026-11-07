@@ -1,8 +1,10 @@
 <script lang="ts">
-  import { Copy, Download, Pencil, RotateCcw } from '@lucide/svelte';
+  import { DropdownMenu } from 'bits-ui';
+  import { Copy, Download, Ellipsis, GitBranch, Pencil, RotateCcw, Volume2 } from '@lucide/svelte';
   import type { Message } from '../../api';
   import { app } from '../../app-state.svelte';
   import { formatRelativeTime } from '../../format';
+  import { toasts } from '../../toasts.svelte';
   import MessageSources from './MessageSources.svelte';
 
   let { message }: { message: Message } = $props();
@@ -23,27 +25,17 @@
     <time class="message-time" datetime={new Date(message.created_at_ms).toISOString()}>
       {formatRelativeTime(message.created_at_ms)}
     </time>
-    <div class="message-toolbar">
-      <button class="btn btn--ghost btn--sm" type="button" onclick={() => void app.copyMessage(content)}>
-        <Copy class="icon-sm" aria-hidden="true" /> Copy
-      </button>
-      {#if isAssistant}
-        <button class="btn btn--ghost btn--sm" type="button" onclick={() => void app.regenerate(message.id)}>
-          <RotateCcw class="icon-sm" aria-hidden="true" /> Regenerate
-        </button>
-      {:else if message.role === 'user'}
+    {#if message.role === 'user'}
+      <div class="message-toolbar">
         <button class="btn btn--ghost btn--sm" type="button" onclick={() => void app.editPrompt(message.id, content)}>
           <Pencil class="icon-sm" aria-hidden="true" /> Edit
         </button>
-      {/if}
-    </div>
+      </div>
+    {/if}
   </div>
 
   <div class="message-bubble">
     <div class="markdown" dir="auto">{@html app.renderMessage(content)}</div>
-    {#if isAssistant}
-      <MessageSources {content} />
-    {/if}
     {#if attachments.length}
       <div class="message-attachments">
         {#each attachments as attachment (attachment.attachment_id)}
@@ -66,4 +58,41 @@
       </div>
     {/if}
   </div>
+
+  {#if isAssistant}
+    <div class="message-actions">
+      <button
+        class="btn btn--ghost btn--icon btn--sm"
+        type="button"
+        aria-label="Copy response"
+        title="Copy response"
+        onclick={() => void app.copyMessage(content)}
+      >
+        <Copy class="icon-sm" aria-hidden="true" />
+      </button>
+      <button
+        class="btn btn--ghost btn--icon btn--sm"
+        type="button"
+        aria-label="Read aloud (coming soon)"
+        title="Read aloud (coming soon)"
+        onclick={() => toasts.info('Text-to-speech is coming soon.')}
+      >
+        <Volume2 class="icon-sm" aria-hidden="true" />
+      </button>
+      <DropdownMenu.Root>
+        <DropdownMenu.Trigger class="btn btn--ghost btn--icon btn--sm" aria-label="Response actions" title="Response actions">
+          <Ellipsis class="icon-sm" aria-hidden="true" />
+        </DropdownMenu.Trigger>
+        <DropdownMenu.ContentStatic class="menu-content menu-content--static">
+          <DropdownMenu.Item class="menu-item" disabled={app.isGenerating} onclick={() => void app.branchInNewChat(message.id)}>
+            <GitBranch class="icon-sm" aria-hidden="true" /> Branch in new chat
+          </DropdownMenu.Item>
+          <DropdownMenu.Item class="menu-item" disabled={app.isGenerating} onclick={() => void app.regenerate(message.id)}>
+            <RotateCcw class="icon-sm" aria-hidden="true" /> Retry
+          </DropdownMenu.Item>
+        </DropdownMenu.ContentStatic>
+      </DropdownMenu.Root>
+      <MessageSources {content} />
+    </div>
+  {/if}
 </article>

@@ -27,6 +27,7 @@ use eggui_integrations::openai::{
 use eggui_integrations::{ProviderManager, catalog::ConnectionInput, openai::ProviderError};
 use eggui_store::{BeginRun, ExportBundle, ImportMode, Store, WebEvidence};
 use fs2::FileExt;
+use remote_assets::{CachedAsset, RemoteAssets};
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde::Serialize;
@@ -38,6 +39,7 @@ use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 mod local_ops;
+mod remote_assets;
 
 const MAX_CHAT_CONTEXT_BYTES: usize = 900 * 1024;
 
@@ -66,6 +68,7 @@ struct AppState {
     providers: ProviderManager,
     store: Store,
     attachments: AttachmentStore,
+    remote_assets: RemoteAssets,
     eggsearch: Option<EggsearchClient>,
     eggsearch_error: Option<String>,
     eggsearch_endpoint: Option<String>,
@@ -107,6 +110,7 @@ impl AppState {
             providers,
             store,
             attachments,
+            remote_assets: RemoteAssets::new(),
             eggsearch,
             eggsearch_error,
             eggsearch_endpoint: endpoint,
@@ -224,6 +228,8 @@ fn app(state: AppState) -> Router {
     let router = Router::new()
         .route("/api/v1/healthz", get(health))
         .route("/api/v1/integrations/eggsearch", get(eggsearch_status))
+        .route("/api/v1/favicons", get(remote_favicon))
+        .route("/api/v1/images", get(remote_image))
         .route("/api/v1/settings", get(get_settings).patch(patch_settings))
         .route("/api/v1/conversations/{id}/web-search", post(web_search))
         .route(
@@ -290,6 +296,7 @@ fn app(state: AppState) -> Router {
             post(edit_message),
         )
         .route("/api/v1/messages/{id}/generate", post(generate_from_user))
+        .route("/api/v1/messages/{id}/branch", post(branch_message))
         .route("/api/v1/messages/{id}/regenerate", post(regenerate_message))
         .route("/api/v1/runs/{id}/retry", post(retry_run))
         .route("/api/v1/runs/{id}", get(get_run))
@@ -1147,6 +1154,48 @@ async fn test_connection(
 }
 
 #[derive(Deserialize)]
+struct RemoteAssetQuery {
+    url: String,
+}
+
+async fn remote_favicon(
+    State(state): State<AppState>,
+    Query(query): Query<RemoteAssetQuery>,
+) -> Response {
+    asset_response(state.remote_assets.favicon(&query.url).await)
+}
+
+async fn remote_image(
+    State(state): State<AppState>,
+    Query(query): Query<RemoteAssetQuery>,
+) -> Response {
+    match state.remote_assets.image(&query.url).await {
+        Ok(asset) => asset_response(asset),
+        Err(_) => {
+            let mut response = StatusCode::NOT_FOUND.into_response();
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
+        }
+    }
+}
+
+fn asset_response(asset: CachedAsset) -> Response {
+    let mut response = Response::new(Body::from(asset.data));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(asset.content_type),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_str(&format!("public, max-age={}", asset.max_age))
+            .unwrap_or(HeaderValue::from_static("public, max-age=3600")),
+    );
+    response
+}
+
+#[derive(Deserialize)]
 struct ConversationQuery {
     limit: Option<usize>,
     offset: Option<usize>,
@@ -1581,6 +1630,16 @@ async fn generate_from_user(
     Json(input): Json<GenerateMessageRequest>,
 ) -> Response {
     dispatch_message_generation(state, id, input, false).await
+}
+
+async fn branch_message(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+    match state.store.branch_message_to_new_conversation(id).await {
+        Ok(conversation) => (StatusCode::CREATED, Json(conversation)).into_response(),
+        Err(error) if error.0.contains("not found") => {
+            api_error(StatusCode::NOT_FOUND, "message_not_found", &error.0)
+        }
+        Err(error) => api_error(StatusCode::BAD_REQUEST, "invalid_branch", &error.0),
+    }
 }
 
 async fn regenerate_message(

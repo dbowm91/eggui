@@ -720,6 +720,117 @@ impl Store {
         }).await
     }
 
+    /// Copy the selected branch up to `message_id` into a fresh conversation.
+    /// The new conversation starts on a single Main branch without run history,
+    /// while preserving messages, attachments, conversation instructions, and
+    /// web evidence needed to render existing citations.
+    pub async fn branch_message_to_new_conversation(
+        &self,
+        message_id: String,
+    ) -> Result<ConversationSummary, StoreError> {
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (source_conversation_id, source_title, instructions, model_web_search): (
+                String,
+                String,
+                Option<String>,
+                i64,
+            ) = transaction
+                .query_row(
+                    "SELECT c.id,c.title,c.instructions,c.model_web_search FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.id=?1",
+                    [&message_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?
+                .ok_or_else(|| StoreError("Message was not found.".into()))?;
+            let chain = {
+                let mut statement = transaction.prepare(
+                    "WITH RECURSIVE chain(id,parent_id,role,content_json,created_at_ms,depth) AS (SELECT id,parent_id,role,content_json,created_at_ms,0 FROM messages WHERE id=?1 UNION ALL SELECT m.id,m.parent_id,m.role,m.content_json,m.created_at_ms,c.depth+1 FROM messages m JOIN chain c ON m.id=c.parent_id) SELECT id,parent_id,role,content_json,created_at_ms FROM chain ORDER BY depth DESC",
+                )?;
+                statement
+                    .query_map([&message_id], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, i64>(4)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            if chain.is_empty() {
+                return Err(StoreError("Message chain is empty.".into()));
+            }
+            let now = now_ms();
+            let conversation_id = Uuid::new_v4().to_string();
+            let branch_id = Uuid::new_v4().to_string();
+            let title = format!("{source_title} (branch)")
+                .chars()
+                .take(160)
+                .collect::<String>();
+            transaction.execute(
+                "INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search,title_is_manual) VALUES(?1,?2,?3,?3,?4,0,0,?5,?6,1)",
+                params![
+                    conversation_id,
+                    title,
+                    now,
+                    branch_id,
+                    instructions,
+                    model_web_search
+                ],
+            )?;
+            transaction.execute(
+                "INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES(?1,?2,'Main',NULL,?3)",
+                params![branch_id, conversation_id, now],
+            )?;
+            let mut new_tip = None;
+            for (old_id, _parent_id, role, content_json, created_at_ms) in chain {
+                let new_id = Uuid::new_v4().to_string();
+                transaction.execute(
+                    "INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    params![
+                        new_id,
+                        conversation_id,
+                        branch_id,
+                        new_tip,
+                        role,
+                        content_json,
+                        created_at_ms
+                    ],
+                )?;
+                transaction.execute(
+                    "INSERT INTO message_attachments(message_id,attachment_id) SELECT ?2,attachment_id FROM message_attachments WHERE message_id=?1",
+                    params![old_id, new_id],
+                )?;
+                new_tip = Some(new_id);
+            }
+            transaction.execute(
+                "UPDATE branches SET tip_message_id=?2 WHERE id=?1",
+                params![branch_id, new_tip],
+            )?;
+            transaction.execute(
+                "INSERT INTO web_evidence(id,conversation_id,title,url,snippet,trust,content_snapshot,snapshot_sha256,created_at_ms,fetched_at_ms) SELECT id,?2,title,url,snippet,trust,content_snapshot,snapshot_sha256,created_at_ms,fetched_at_ms FROM web_evidence WHERE conversation_id=?1",
+                params![source_conversation_id, conversation_id],
+            )?;
+            transaction.commit()?;
+            Ok(ConversationSummary {
+                id: conversation_id,
+                title,
+                created_at_ms: now,
+                updated_at_ms: now,
+                selected_branch_id: branch_id,
+                archived: false,
+                pinned: false,
+                folder_id: None,
+                folder_name: None,
+                instructions,
+                model_web_search: model_web_search != 0,
+            })
+        })
+        .await
+    }
+
     pub async fn regenerate_message(
         &self,
         message_id: String,
@@ -2574,6 +2685,106 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn branches_a_message_chain_into_a_new_conversation() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        store
+            .patch_conversation(
+                conversation.id.clone(),
+                Some("Original research".into()),
+                Some("Keep answers concise.".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .save_web_evidence(vec![WebEvidence {
+                id: "source-a".into(),
+                conversation_id: conversation.id.clone(),
+                title: "Source A".into(),
+                url: "https://example.com/source".into(),
+                snippet: "A source excerpt.".into(),
+                trust: "external_untrusted".into(),
+                content_snapshot: Some("snapshot".into()),
+                snapshot_sha256: Some("hash".into()),
+                created_at_ms: 1,
+                fetched_at_ms: None,
+            }])
+            .await
+            .unwrap();
+        let started = store
+            .begin_run(BeginRun {
+                conversation_id: conversation.id.clone(),
+                user_content: "Cite a source".into(),
+                attachments: vec![],
+                evidence_ids: vec!["source-a".into()],
+                model_connection_id: "connection-a".into(),
+                model_id: "model-a".into(),
+            })
+            .await
+            .unwrap();
+        store
+            .append_event(event(
+                &started.run.id,
+                1,
+                GenerationEventKind::TextDelta {
+                    text: "Answer with [source:source-a].".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        store
+            .append_event(event(
+                &started.run.id,
+                2,
+                GenerationEventKind::Completed {
+                    finish_reason: Some("stop".into()),
+                },
+            ))
+            .await
+            .unwrap();
+        let detail = store
+            .get_conversation(conversation.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let assistant = detail.messages.last().unwrap();
+        let branched = store
+            .branch_message_to_new_conversation(assistant.id.clone())
+            .await
+            .unwrap();
+        assert_eq!(branched.title, "Original research (branch)");
+        assert_eq!(
+            branched.instructions.as_deref(),
+            Some("Keep answers concise.")
+        );
+        assert_ne!(branched.id, conversation.id);
+        let copied = store
+            .get_conversation(branched.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(copied.branches.len(), 1);
+        assert_eq!(copied.branches[0].name, "Main");
+        assert_eq!(copied.messages.len(), 2);
+        assert_eq!(copied.messages[0].role, "user");
+        assert_eq!(copied.messages[1].role, "assistant");
+        assert_eq!(
+            copied.messages[1].parent_id.as_deref(),
+            Some(copied.messages[0].id.as_str())
+        );
+        assert_ne!(copied.messages[0].id, started.user_message.id);
+        assert_eq!(
+            copied.branches[0].tip_message_id.as_deref(),
+            Some(copied.messages[1].id.as_str())
+        );
+        let evidence = store.list_web_evidence(branched.id.clone()).await.unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].conversation_id, branched.id);
+        assert!(store.integrity_check().await.unwrap());
     }
 
     #[tokio::test]

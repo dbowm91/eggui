@@ -2,6 +2,7 @@
   import { BookOpen, Globe2, Info, X } from '@lucide/svelte';
   import { app } from '../../app-state.svelte';
   import { formatBytes } from '../../format';
+  import { faviconUrl, sourceDomain } from '../../sources';
   import Button from '../ui/Button.svelte';
 
   const tabs = [
@@ -107,8 +108,13 @@
           {/if}
           {#each app.webEvidence as source (source.id)}
             <article class="source-card">
-              <h3><a href={source.url} target="_blank" rel="noopener noreferrer">{source.title}</a></h3>
-              <span class="source-url">{source.url}</span>
+              <div class="source-card-head">
+                <img class="source-card-favicon" src={faviconUrl(source.url)} alt="" loading="lazy" decoding="async" />
+                <div class="source-card-copy">
+                  <h3><a href={source.url} target="_blank" rel="noopener noreferrer" title={source.url}>{source.title}</a></h3>
+                  <span class="source-url">{sourceDomain(source.url)}</span>
+                </div>
+              </div>
               <p>{source.snippet}</p>
               {#if source.content_snapshot}
                 <details>

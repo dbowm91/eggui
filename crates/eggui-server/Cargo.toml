@@ -30,6 +30,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+reqwest.workspace = true
 tar = "0.4"
 flate2 = "1"
 fs2 = "0.4"
@@ -39,7 +40,6 @@ url = "2"
 test-fixtures = []
 
 [dev-dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 tempfile = "3"
 
 [[bin]]

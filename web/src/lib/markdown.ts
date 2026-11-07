@@ -12,6 +12,7 @@ import 'highlight.js/styles/github-dark.css';
 import 'katex/dist/katex.min.css';
 import 'markdown-it-texmath/css/texmath.css';
 import type { WebEvidence } from './api';
+import { faviconUrl, remoteImageUrl, sourceLabel } from './sources';
 
 hljs.registerLanguage('javascript', javascript);
 hljs.registerLanguage('js', javascript);
@@ -22,13 +23,12 @@ hljs.registerLanguage('typescript', typescript);
 
 type CitationEnv = {
   evidence: WebEvidence[];
-  citations: Map<string, number>;
 };
 
 type CitationMeta = {
-  number: number;
   href: string;
   title: string;
+  label: string;
 };
 
 const sourceToken = /^\[source:([A-Za-z0-9_-]{1,128})\]/;
@@ -46,8 +46,10 @@ markdown.renderer.rules.eggui_source = (tokens, index) => {
   const meta = tokens[index].meta as CitationMeta | undefined;
   if (!meta) return '';
   const title = markdown.utils.escapeHtml(meta.title);
+  const label = markdown.utils.escapeHtml(meta.label);
   const href = markdown.utils.escapeHtml(meta.href);
-  return `<a class="citation" href="${href}" target="_blank" rel="noopener noreferrer" title="${title}" aria-label="Source ${meta.number}: ${title}">${meta.number}</a>`;
+  const icon = markdown.utils.escapeHtml(faviconUrl(meta.href));
+  return `<a class="citation" href="${href}" target="_blank" rel="noopener noreferrer" title="${title}"><span class="citation-favicon" aria-hidden="true"><img src="${icon}" alt="" loading="lazy" decoding="async"></span><span class="citation-title">${label}</span></a>`;
 };
 
 markdown.inline.ruler.before('link', 'eggui_source', (state, silent) => {
@@ -55,15 +57,18 @@ markdown.inline.ruler.before('link', 'eggui_source', (state, silent) => {
   if (!match) return false;
   const env = state.env as CitationEnv;
   const source = env.evidence.find(item => item.id === match[1]);
-  if (!source) return false;
-  let number = env.citations.get(source.id);
-  if (!number) {
-    number = env.citations.size + 1;
-    env.citations.set(source.id, number);
+  if (!source) {
+    if (!silent) state.push('text', '', 0).content = '';
+    state.pos += match[0].length;
+    return true;
   }
   if (!silent) {
     const token = state.push('eggui_source', '', 0);
-    token.meta = { number, href: source.url, title: source.title } satisfies CitationMeta;
+    token.meta = {
+      href: source.url,
+      title: source.title,
+      label: sourceLabel(source.url, source.title).slice(0, 120)
+    } satisfies CitationMeta;
   }
   state.pos += match[0].length;
   return true;
@@ -86,6 +91,16 @@ const defaultTableClose = markdown.renderer.rules.table_close
 markdown.renderer.rules.table_close = (tokens, index, options, env, self) =>
   `${defaultTableClose(tokens, index, options, env, self)}</div>`;
 
+const defaultImage = markdown.renderer.rules.image
+  ?? ((tokens, index, options, _env, self) => self.renderToken(tokens, index, options));
+markdown.renderer.rules.image = (tokens, index, options, env, self) => {
+  const src = String(tokens[index].attrGet('src') ?? '');
+  if (/^https?:/i.test(src)) tokens[index].attrSet('src', remoteImageUrl(src));
+  tokens[index].attrSet('loading', 'lazy');
+  tokens[index].attrSet('decoding', 'async');
+  return defaultImage(tokens, index, options, env, self);
+};
+
 const defaultLinkOpen = markdown.renderer.rules.link_open
   ?? ((tokens, index, options, _env, self) => self.renderToken(tokens, index, options));
 markdown.renderer.rules.link_open = (tokens, index, options, env, self) => {
@@ -98,6 +113,6 @@ markdown.renderer.rules.link_open = (tokens, index, options, env, self) => {
 };
 
 export function renderMarkdown(source: string, evidence: WebEvidence[] = []): string {
-  const env: CitationEnv = { evidence, citations: new Map() };
+  const env: CitationEnv = { evidence };
   return DOMPurify.sanitize(markdown.render(source, env), { USE_PROFILES: { html: true, mathMl: true } });
 }

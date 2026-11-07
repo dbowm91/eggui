@@ -9,11 +9,11 @@
 | Bounded OpenAI-compatible text/reasoning/usage streaming | Available where the provider sends those fields |
 | Durable conversations, message history and run replay | Available; SQLite schema v8 |
 | Restart recovery, explicit cancellation and reconnect | Available; unfinished runs become interrupted |
-| Conversation rename, GFM Markdown, sanitized HTML, math, tables, labeled code blocks, source citation bubbles and local drafts | Available; math renders as sanitized MathML-compatible output; referenced sources use local domain badges |
-| Message edit/regeneration branches and selected-branch context | Available; 900 KiB explicit request budget |
+| Conversation rename, GFM Markdown, sanitized HTML, math, tables, labeled code blocks, images, source citation bubbles and local drafts | Available; math renders as sanitized MathML-compatible output; cited sources use cached site favicons and title bubbles; remote images and favicons load through a local public-host-only asset proxy |
+| Message edit/regeneration branches, branch-to-new-chat, and selected-branch context | Available; 900 KiB explicit request budget |
 | Local FTS search, folders, pin/archive and persisted drafts | Available; search is available from the sidebar and command palette |
 | Checksummed JSON export/import | Available; merge and explicit replace, 32 MiB limit; managed from Settings |
-| Attachments | Available; images require an explicit `EGGUI_VISION_MODELS` qualification |
+| Attachments and transcript images | Available; uploaded images require an explicit `EGGUI_VISION_MODELS` qualification; Markdown images are fetched by the local server with size, type, redirect, and private-address checks |
 | Chat-first workspace | Available; `/` opens a blank composer-first workspace and Connections is secondary |
 | Routed workspaces and deep links | Available; `#/chat`, `#/chat/<id>`, `#/connections`, `#/settings` survive refresh and back/forward |
 | Responsive navigation | Desktop sidebar with owner profile menu; compact mobile navigation bar; focus-trapped drawer; sticky composer |

@@ -9,7 +9,7 @@ const origin = `http://127.0.0.1:${port}`;
 const headers = { Origin: origin, 'Content-Type': 'application/json' };
 const milestoneEvidence = resolve(process.cwd(), '../plans/closure/chat/005/screenshots');
 
-function tinyPng() {
+function png(width: number, height: number, pixels: Buffer) {
   const crc32 = (data: Buffer) => {
     let crc = 0xffffffff;
     for (const byte of data) {
@@ -26,9 +26,38 @@ function tinyPng() {
     return Buffer.concat([header, body, checksum]);
   };
   const header = Buffer.alloc(13);
-  header.writeUInt32BE(1, 0); header.writeUInt32BE(1, 4);
+  header.writeUInt32BE(width, 0); header.writeUInt32BE(height, 4);
   header[8] = 8; header[9] = 6;
-  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', header), chunk('IDAT', deflateSync(Buffer.from([0, 255, 0, 0, 255]))), chunk('IEND', Buffer.alloc(0))]);
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', header), chunk('IDAT', deflateSync(pixels)), chunk('IEND', Buffer.alloc(0))]);
+}
+
+function tinyPng() {
+  return png(1, 1, Buffer.from([0, 255, 0, 0, 255]));
+}
+
+function fixtureImagePng() {
+  const width = 320;
+  const height = 180;
+  const pixels = Buffer.alloc((width * 4 + 1) * height);
+  let offset = 0;
+  for (let y = 0; y < height; y += 1) {
+    pixels[offset++] = 0;
+    for (let x = 0; x < width; x += 1) {
+      pixels[offset++] = 18 + Math.round((x / width) * 40);
+      pixels[offset++] = 96 + Math.round((y / height) * 82);
+      pixels[offset++] = 188;
+      pixels[offset++] = 255;
+    }
+  }
+  return png(width, height, pixels);
+}
+
+async function mockRemoteAssets(page: Page) {
+  await page.route(/\/api\/v1\/(?:favicons|images)\?/, route => route.fulfill({
+    status: 200,
+    contentType: 'image/png',
+    body: route.request().url().includes('/api/v1/images?') ? fixtureImagePng() : tinyPng()
+  }));
 }
 
 async function clearConversations(request: APIRequestContext) {
@@ -235,6 +264,19 @@ test('connection model browser discovers models and keeps favorite/default choic
   await expect(page.getByRole('heading', { name: connection.name, exact: true })).toHaveCount(0);
 });
 
+test('remote asset endpoints keep private fetches behind local fallbacks', async ({ request }) => {
+  const favicon = await request.get(`/api/v1/favicons?url=${encodeURIComponent('http://127.0.0.1:4174/private')}`);
+  expect(favicon.status()).toBe(200);
+  expect(favicon.headers()['content-type']).toContain('image/svg+xml');
+  expect(await favicon.text()).toContain('<svg');
+  expect(favicon.headers()['content-security-policy']).toContain("img-src 'self'");
+  const image = await request.get(`/api/v1/images?url=${encodeURIComponent('http://127.0.0.1:4174/private.png')}`);
+  expect(image.status()).toBe(404);
+  const fileImage = await request.get(`/api/v1/images?url=${encodeURIComponent('file:///etc/passwd')}`);
+  expect(fileImage.status()).toBe(404);
+  expect((await request.get('/api/v1/favicons')).status()).toBe(400);
+});
+
 test('attachment uploads enforce sniffed types, confined IDs, integrity and safe download headers', async ({ request }) => {
   const uploaded = await request.post('/api/v1/attachments', {
     headers: { Origin: origin, 'Content-Type': 'text/plain', 'X-Eggui-Filename': '../fixture.txt' },
@@ -289,6 +331,7 @@ test('chat streams durable events, reports provider errors, and explicitly stops
       consoleErrors.push(`CSP: ${message.text()}`);
     }
   });
+  await mockRemoteAssets(page);
   await clearConversations(request);
   const connection = await createConnection(request, `Browser mock ${Date.now()}`);
   const seedPrompt = `Please stream a response ${Date.now()} <img src=x onerror=alert(1)>`;
@@ -394,17 +437,32 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await expect(richMessage.locator('.table-wrap table')).toBeVisible();
   await expect(richMessage.locator('.katex')).toBeVisible();
   await expect(richMessage.locator('.code-language')).toHaveText('js');
-  await expect(richMessage.locator('.citation[href="https://example.com/fixture"]')).toHaveText('1');
-  await expect(richMessage.locator('.message-sources')).toContainText('Fixture source');
-  await expect(richMessage.locator('.message-sources')).toContainText('example.com');
-  await expect(richMessage.locator('.source-pill')).toHaveCount(1);
-  await expect(richMessage.locator('.source-pill-index')).toHaveText('1');
-  await expect(richMessage).toContainText('[source:invented_source]');
+  const citation = richMessage.locator('.citation[href="https://example.com/fixture"]');
+  await expect(citation.locator('.citation-favicon img')).toHaveAttribute('src', /\/api\/v1\/favicons\?url=https%3A%2F%2Fexample\.com%2Ffixture/);
+  await expect(citation.locator('.citation-title')).toHaveText('Fixture source');
+  const sourceBubble = richMessage.locator('.source-bubble');
+  await expect(sourceBubble).toContainText('Sources');
+  await expect(sourceBubble.locator('.source-bubble-icon')).toHaveCount(1);
+  await expect(richMessage.locator('.markdown img[alt="Fixture image"]')).toBeVisible();
+  await expect(richMessage).not.toContainText('[source:invented_source]');
   await expect(richMessage.locator('.markdown a', { hasText: 'invented_source' })).toHaveCount(0);
+  const actions = richMessage.locator('.message-actions');
+  await expect(actions.getByRole('button').first()).toHaveAttribute('aria-label', 'Copy response');
+  await expect(actions.getByRole('button', { name: 'Read aloud (coming soon)' })).toBeVisible();
+  await expect(actions.getByRole('button', { name: 'Response actions' })).toBeVisible();
   await page.screenshot({ path: resolve(milestoneEvidence, 'rich-desktop.png'), fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
   await page.screenshot({ path: resolve(milestoneEvidence, 'rich-mobile.png'), fullPage: true });
+  const jumpToLatest = page.getByRole('button', { name: 'Jump to latest' });
+  if (await jumpToLatest.count()) {
+    await jumpToLatest.click();
+    await expect(jumpToLatest).toHaveCount(0);
+  } else {
+    await page.locator('.message-list').evaluate(element => { element.scrollTop = element.scrollHeight; });
+  }
+  await page.waitForTimeout(500);
+  await page.screenshot({ path: resolve(milestoneEvidence, 'rich-mobile-actions.png'), fullPage: true });
   await page.setViewportSize({ width: 1440, height: 1000 });
   const reasoning = page.getByRole('article', { name: 'Provider thinking' }).locator('.reasoning-card');
   await expect(reasoning).toContainText('Show thinking');
@@ -421,7 +479,26 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await page.keyboard.press('Enter');
   await expect(page.locator('.toast')).toContainText('Copied to clipboard.');
   expect(await page.evaluate(() => navigator.clipboard.readText())).toContain("alert('safe')");
-  await expect(page.locator('.message img, .message script')).toHaveCount(0);
+  await sourceBubble.scrollIntoViewIfNeeded();
+  await sourceBubble.click();
+  await expect(page.getByRole('tabpanel', { name: 'Sources' })).toContainText('Fixture source');
+  await page.getByRole('button', { name: 'Close context panel' }).click();
+  const originalChatUrl = page.url();
+  await actions.getByRole('button', { name: 'Response actions' }).click();
+  await expect(page.getByRole('menuitem', { name: 'Branch in new chat' })).toBeVisible();
+  await expect(page.getByRole('menuitem', { name: 'Retry' })).toBeVisible();
+  await page.getByRole('menuitem', { name: 'Branch in new chat' }).click();
+  await expect(page).not.toHaveURL(originalChatUrl);
+  const branchedConversationId = new URL(page.url()).hash.split('/').pop();
+  expect(branchedConversationId).toBeTruthy();
+  await expect(page.locator('#conversation-title')).toContainText('(branch)');
+  await expect(page.locator('.message-list')).toContainText('Render rich content safely');
+  await expect(page.locator('.message-list')).toContainText('Rich response');
+  await expect(page.locator('.message-list .citation-title').last()).toHaveText('Fixture source');
+  await page.goto(originalChatUrl);
+  await expect(page.locator('.message-list')).toContainText('Rich response');
+  await expect(page.locator('.message script')).toHaveCount(0);
+  await expect(page.locator('.message img[src="x"], .message img[src^="javascript:"]')).toHaveCount(0);
   await expect(page.locator('.message-list a[href^="javascript:"]')).toHaveCount(0);
   const searchResponse = await request.get(`/api/v1/search?q=${encodeURIComponent('edited ancestor prompt')}`);
   expect((await searchResponse.json()).some((result: { role: string; branch_name: string }) => result.role === 'user' && result.branch_name === 'Edit 1')).toBe(true);
@@ -467,13 +544,14 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await page.getByRole('button', { name: 'Details' }).click();
   await page.getByLabel('Conversation folder').selectOption({ label: folderName });
   await page.getByRole('button', { name: 'Close context panel' }).click();
-  await expect(page.locator('.conversation-list')).toContainText(folderName);
+  await expect(page.getByRole('region', { name: 'Pinned conversations' })).toContainText(folderName);
   await page.getByRole('button', { name: 'Conversation actions' }).click();
   await page.getByRole('menuitem', { name: 'Archive' }).click();
   await expectBlankNewChat(page);
   await page.getByRole('button', { name: 'Show archive' }).click();
-  await expect(page.locator('.conversation-link')).toHaveCount(1);
-  await page.locator('.conversation-link').click();
+  const archived = page.getByRole('region', { name: 'Archived conversations' });
+  await expect(archived.locator('.conversation-link')).toHaveCount(1);
+  await archived.locator('.conversation-link').click();
   await page.getByRole('button', { name: 'Conversation actions' }).click();
   await page.getByRole('menuitem', { name: 'Restore' }).click();
   await page.getByRole('button', { name: 'Hide archive' }).click();
@@ -516,7 +594,7 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   expect((await state.json()).cancellations).toBeGreaterThan(0);
   await page.reload();
   await expect(page.locator('.message-list .badge--warning')).toContainText('Response stopped', { timeout: 15_000 });
-  await expect(page.locator('.conversation-link')).toHaveCount(1);
+  await expect(page.locator(`.conversation-link[data-conversation-id="${conversationId}"]`)).toHaveCount(1);
 
   await chooseCustomModel(page, connection.name, 'long-model');
   await page.locator('#message-draft').fill('Generate a long response');
@@ -539,9 +617,10 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await expectBlankNewChat(page);
 
   const currentConversations = await (await request.get('/api/v1/conversations?limit=100&offset=0')).json() as Array<{ id: string; title: string }>;
-  const testConversation = currentConversations.find(item => item.title.startsWith('Please stream a response'));
+  const testConversation = currentConversations.find(item => item.id === conversationId);
   expect(testConversation).toBeTruthy();
-  await request.delete(`/api/v1/conversations/${testConversation!.id}`, { headers: { Origin: origin } });
+  await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { Origin: origin } });
+  await request.delete(`/api/v1/conversations/${branchedConversationId}`, { headers: { Origin: origin } });
   await request.delete(`/api/v1/attachments/${pendingAttachment}`, { headers: { Origin: origin } });
   await request.delete(`/api/v1/attachments/${visionAttachment}`, { headers: { Origin: origin } });
   expect(consoleErrors).toEqual([]);
@@ -615,6 +694,7 @@ test('chat sends when the web-search strip is hidden', async ({ page, request })
 
 test('model web search runs through the framed MCP contract and keeps one clean evidence frame', async ({ page, request }) => {
   test.setTimeout(90_000);
+  await mockRemoteAssets(page);
   const connection = await createConnection(request, `Browser tool loop ${Date.now()}`);
   await page.goto('/');
   const conversationId = await newChat(page);
@@ -631,8 +711,8 @@ test('model web search runs through the framed MCP contract and keeps one clean 
   await page.getByRole('button', { name: 'Send message' }).click();
   await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 20_000 });
   await expect(page.locator('.message-list')).toContainText('Tool loop complete.');
-  await expect(page.locator('.message-list .citation[href="https://example.com/fixture"]').last()).toHaveText('1');
-  await expect(page.locator('.message-list .message-sources').last()).toContainText('Fixture source');
+  await expect(page.locator('.message-list .citation[href="https://example.com/fixture"]').last()).toContainText('Fixture source');
+  await expect(page.locator('.message-list .source-bubble').last()).toContainText('Sources');
 
   const lastRequest = await (await request.get('http://127.0.0.1:4174/__test/last-request')).json() as {
     tools?: Array<{ function: { name: string } }>;
@@ -652,7 +732,7 @@ test('model web search runs through the framed MCP contract and keeps one clean 
   expect(eventText).toContain('Fixture source');
   expect(eventText).not.toContain('EXTERNAL_UNTRUSTED');
 
-  await page.getByRole('button', { name: 'Sources' }).click();
+  await page.locator('.message-list .source-bubble').last().click();
   const sourceCard = page.locator('.source-card');
   await expect(sourceCard).toContainText('Fixture source');
   await expect(sourceCard).toContainText('A bounded fixture excerpt.');

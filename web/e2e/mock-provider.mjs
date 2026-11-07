@@ -126,7 +126,7 @@ const server = createServer(async (request, response) => {
       : body.model === 'retry-model'
         ? ['retry ', 'succeeded']
       : body.model === 'markdown-model'
-        ? ["# Rich response\n\n| Item | Value |\n| --- | --- |\n| math | $E=mc^2$ |\n\nSource citation [source:src_fixture_1]\n\nUnverified citation [source:invented_source]\n\n```js\nalert('safe')\n```\n\n<img src=x onerror=alert(1)>\n\n[unsafe](javascript:alert(1))"]
+        ? ["# Rich response\n\n| Item | Value |\n| --- | --- |\n| math | $E=mc^2$ |\n\nSource citation [source:src_fixture_1]\n\nUnverified citation [source:invented_source]\n\n![Fixture image](https://images.example/fixture.png)\n\n```js\nalert('safe')\n```\n\n<img src=x onerror=alert(1)>\n\n[unsafe](javascript:alert(1))"]
       : ['streamed ', 'fixture'];
   const reasoningPieces = body.model === 'markdown-model'
     ? ['Reviewed the fixture context. ', 'Drafting a safe, cited answer.']
