@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Tooltip } from 'bits-ui';
   import { CircleStop, Globe2, Image, Paperclip, Send, X } from '@lucide/svelte';
   import { app } from '../../app-state.svelte';
   import { formatBytes } from '../../format';
@@ -75,7 +76,7 @@
   ></textarea>
 
   {#if app.contextBytes > app.contextLimitBytes}
-    <p class="field-error composer-limit" role="alert">Context is over 900 KiB. Shorten or edit this branch before generating.</p>
+    <p class="field-error composer-limit" role="alert">Context is over the {app.contextTokenLimit.toLocaleString()}-token budget. Shorten or edit this branch before generating.</p>
   {/if}
 
   <div class="composer-toolbar">
@@ -113,16 +114,35 @@
     <ModelPicker />
     <span class="composer-toolbar-spacer"></span>
     {#if app.selectedConversationId}
-      <span class="context-meter" class:is-over={app.contextBytes > app.contextLimitBytes} title="Selected branch context">
-        <progress
-          value={Math.min(app.contextBytes, app.contextLimitBytes)}
-          max={app.contextLimitBytes}
-          aria-label="Selected branch context"
-        ></progress>
-        <span>{formatBytes(app.contextBytes)} / 900 KiB</span>
-      </span>
+      <Tooltip.Provider delayDuration={150}>
+        <Tooltip.Root>
+          <Tooltip.Trigger
+            class="context-orb {app.contextBytes > app.contextLimitBytes ? 'is-over' : ''}"
+            type="button"
+            aria-label="Context usage: {app.contextPercent}% ({app.contextTokens.toLocaleString()} of {app.contextTokenLimit.toLocaleString()} tokens)"
+          >
+            <svg class="context-orb-ring" viewBox="0 0 36 36" aria-hidden="true">
+              <circle class="context-orb-track" cx="18" cy="18" r="15.5" pathLength="100" />
+              <circle
+                class="context-orb-value-ring"
+                cx="18"
+                cy="18"
+                r="15.5"
+                pathLength="100"
+                stroke-dasharray="{app.contextPercent} 100"
+              />
+            </svg>
+            <span class="context-orb-percent">{app.contextPercent}%</span>
+          </Tooltip.Trigger>
+          <Tooltip.Portal>
+            <Tooltip.Content class="tooltip-content" role="tooltip" side="top" sideOffset={8}>
+              <span class="tooltip-label">Context usage</span>
+              <span>{app.contextTokens.toLocaleString()} / {app.contextTokenLimit.toLocaleString()} tokens</span>
+            </Tooltip.Content>
+          </Tooltip.Portal>
+        </Tooltip.Root>
+      </Tooltip.Provider>
     {/if}
-    <span class="composer-hint">Enter to send · Shift+Enter for newline</span>
     {#if app.isGenerating}
       <Button
         variant="danger"

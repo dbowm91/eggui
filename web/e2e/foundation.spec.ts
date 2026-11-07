@@ -127,6 +127,17 @@ async function conversationLink(page: Page, id: string) {
   return page.locator(`.conversation-list .conversation-link[data-conversation-id="${id}"]`);
 }
 
+async function expectMenuAligned(page: Page, trigger: ReturnType<Page['getByRole']>, menu = page.getByRole('menu')) {
+  const [triggerBox, menuBox] = await Promise.all([trigger.boundingBox(), menu.boundingBox()]);
+  expect(triggerBox).not.toBeNull();
+  expect(menuBox).not.toBeNull();
+  const triggerRight = triggerBox!.x + triggerBox!.width;
+  const menuRight = menuBox!.x + menuBox!.width;
+  expect(Math.abs(menuRight - triggerRight)).toBeLessThan(24);
+  expect(menuBox!.x).toBeGreaterThanOrEqual(0);
+  expect(menuBox!.x + menuBox!.width).toBeLessThanOrEqual(page.viewportSize()!.width);
+}
+
 test('bundled workspace loads, reports local health, and fits desktop and mobile', async ({ page, request }) => {
   await mkdir(milestoneEvidence, { recursive: true });
   const existingConnections = await (await request.get('/api/v1/connections')).json() as Array<{ id: string; name: string }>;
@@ -142,6 +153,8 @@ test('bundled workspace loads, reports local health, and fits desktop and mobile
 
   await page.goto('/');
   await expect(page.getByRole('region', { name: 'Chat workspace' })).toBeVisible();
+  await expect(page.locator('.sidebar-brand, .topbar-brand')).toHaveCount(0);
+  await expect(page.getByText('Projects', { exact: true })).toBeVisible();
   await expectBlankNewChat(page);
   await expect(page.locator('.topbar')).toBeHidden();
   await expect(page.getByText('Local', { exact: true })).toHaveCount(0);
@@ -342,6 +355,19 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   const eggsearch = await (await request.get('/api/v1/integrations/eggsearch')).json();
   expect(eggsearch.enabled, eggsearch.configuration_error).toBe(true);
 
+  await expect(page.locator('.composer-hint')).toHaveCount(0);
+  const contextOrb = page.getByRole('button', { name: /Context usage:/ });
+  await expect(contextOrb).toBeVisible();
+  await contextOrb.hover();
+  await expect(page.getByRole('tooltip')).toContainText(/tokens/);
+  await expect(page.getByRole('tooltip')).not.toContainText(/KiB/);
+  await page.mouse.move(0, 0);
+  const conversationTrigger = page.getByRole('button', { name: 'Conversation actions' });
+  await conversationTrigger.click();
+  await expectMenuAligned(page, conversationTrigger);
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('menu')).toHaveCount(0);
+
   await page.locator('#message-draft').fill('Unsent draft survives reload');
   await page.waitForTimeout(400);
   await page.reload();
@@ -349,6 +375,7 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await chooseModel(page, connection.name, 'fixture-model');
 
   await page.getByRole('button', { name: 'Instructions' }).click();
+  await expect(page.locator('.context-tabs')).toHaveCount(0);
   await page.waitForTimeout(200);
   await page.screenshot({ path: resolve(milestoneEvidence, 'instructions-desktop.png'), fullPage: true });
   await page.getByRole('button', { name: 'Sources' }).click();
@@ -484,9 +511,11 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await expect(page.getByRole('tabpanel', { name: 'Sources' })).toContainText('Fixture source');
   await page.getByRole('button', { name: 'Close context panel' }).click();
   const originalChatUrl = page.url();
-  await actions.getByRole('button', { name: 'Response actions' }).click();
+  const responseActions = actions.getByRole('button', { name: 'Response actions' });
+  await responseActions.click();
   await expect(page.getByRole('menuitem', { name: 'Branch in new chat' })).toBeVisible();
   await expect(page.getByRole('menuitem', { name: 'Retry' })).toBeVisible();
+  await expectMenuAligned(page, responseActions);
   await page.getByRole('menuitem', { name: 'Branch in new chat' }).click();
   await expect(page).not.toHaveURL(originalChatUrl);
   const branchedConversationId = new URL(page.url()).hash.split('/').pop();
@@ -534,17 +563,18 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await page.locator('.search-result').first().click();
   await expect(page.locator('.message-list')).toContainText('edited ancestor prompt');
 
-  const folderName = `Browser Research ${Date.now()}`;
-  await page.getByRole('button', { name: 'Create folder' }).click();
-  await page.getByLabel('Folder name').fill(folderName);
+  const projectName = `Browser Research ${Date.now()}`;
+  await page.getByRole('button', { name: 'Create project' }).click();
+  await page.getByLabel('Project name').fill(projectName);
   await page.getByRole('button', { name: 'Add' }).click();
+  await expect(page.getByRole('button', { name: 'All chats' })).toBeVisible();
   await page.getByRole('button', { name: 'Conversation actions' }).click();
   await page.getByRole('menuitem', { name: 'Pin' }).click();
   await expect(page.locator('section[aria-label="Pinned conversations"]')).toBeVisible();
   await page.getByRole('button', { name: 'Details' }).click();
-  await page.getByLabel('Conversation folder').selectOption({ label: folderName });
+  await page.getByLabel('Conversation project').selectOption({ label: projectName });
   await page.getByRole('button', { name: 'Close context panel' }).click();
-  await expect(page.getByRole('region', { name: 'Pinned conversations' })).toContainText(folderName);
+  await expect(page.getByRole('region', { name: 'Pinned conversations' })).toContainText(projectName);
   await page.getByRole('button', { name: 'Conversation actions' }).click();
   await page.getByRole('menuitem', { name: 'Archive' }).click();
   await expectBlankNewChat(page);
@@ -600,10 +630,15 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await page.locator('#message-draft').fill('Generate a long response');
   await page.getByRole('button', { name: 'Send message' }).click();
   await expect(page.getByRole('button', { name: 'Stop response' })).toBeVisible();
+  const generatingRow = await conversationLink(page, conversationId);
+  await expect(generatingRow.locator('.conversation-spinner')).toBeVisible();
+  const activeList = await (await request.get('/api/v1/conversations?limit=100&offset=0')).json() as Array<{ id: string; generating: boolean }>;
+  expect(activeList.find(item => item.id === conversationId)?.generating).toBe(true);
   const typingStart = Date.now();
   await page.locator('#message-draft').fill('Draft typed while the response streams');
   expect(Date.now() - typingStart).toBeLessThan(1000);
   await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 15_000 });
+  await expect(generatingRow.locator('.conversation-spinner')).toHaveCount(0);
   await expect(page.locator('#message-draft')).toHaveValue('Draft typed while the response streams');
   await page.screenshot({ path: resolve(milestoneEvidence, 'chat-desktop-long.png'), fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
@@ -884,6 +919,9 @@ test('primary routes have no critical or serious accessibility violations', asyn
   await page.screenshot({ path: resolve(milestoneEvidence, 'settings-light.png'), fullPage: true });
   await page.getByRole('button', { name: 'Dark' }).click();
   await page.waitForTimeout(200);
+  expect(await page.evaluate(() => getComputedStyle(document.body).backgroundColor)).toBe('rgb(0, 0, 0)');
+  expect(await page.evaluate(() => getComputedStyle(document.body, '::before').content)).toBe('none');
+  expect(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('scrollbar-color'))).not.toBe('auto');
   await scanAccessibility(page, 'settings dark');
   await page.screenshot({ path: resolve(milestoneEvidence, 'settings-dark.png'), fullPage: true });
   await page.reload();

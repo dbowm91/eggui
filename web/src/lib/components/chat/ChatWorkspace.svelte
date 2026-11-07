@@ -44,35 +44,37 @@
                   <DropdownMenu.Trigger class="btn btn--ghost btn--icon btn--sm" aria-label="Conversation actions">
                     <MoreHorizontal class="icon-sm" aria-hidden="true" />
                   </DropdownMenu.Trigger>
-                  <DropdownMenu.ContentStatic class="menu-content menu-content--static">
-                    <DropdownMenu.Item class="menu-item" onclick={() => app.startEditingTitle()}>
-                      <Pencil class="icon-sm" aria-hidden="true" /> Rename
-                    </DropdownMenu.Item>
-                    <DropdownMenu.Item class="menu-item" onclick={() => void app.togglePinned()}>
-                      {#if app.currentConversation?.pinned}
-                        <PinOff class="icon-sm" aria-hidden="true" /> Unpin
-                      {:else}
-                        <Pin class="icon-sm" aria-hidden="true" /> Pin
-                      {/if}
-                    </DropdownMenu.Item>
-                    <DropdownMenu.Item class="menu-item" onclick={() => void app.toggleArchived()}>
-                      {#if app.currentConversation?.archived}
-                        <ArchiveRestore class="icon-sm" aria-hidden="true" /> Restore
-                      {:else}
-                        <Archive class="icon-sm" aria-hidden="true" /> Archive
-                      {/if}
-                    </DropdownMenu.Item>
-                    <DropdownMenu.Separator class="menu-separator" />
-                    <DropdownMenu.Item
-                      class="menu-item menu-item--danger"
-                      onclick={() => {
-                        const conversation = app.currentConversation;
-                        if (conversation) void app.deleteConversation(conversation.id, conversation.title);
-                      }}
-                    >
-                      <Trash2 class="icon-sm" aria-hidden="true" /> Delete
-                    </DropdownMenu.Item>
-                  </DropdownMenu.ContentStatic>
+                  <DropdownMenu.Portal>
+                    <DropdownMenu.Content class="menu-content" sideOffset={6} align="end">
+                      <DropdownMenu.Item class="menu-item" onclick={() => app.startEditingTitle()}>
+                        <Pencil class="icon-sm" aria-hidden="true" /> Rename
+                      </DropdownMenu.Item>
+                      <DropdownMenu.Item class="menu-item" onclick={() => void app.togglePinned()}>
+                        {#if app.currentConversation?.pinned}
+                          <PinOff class="icon-sm" aria-hidden="true" /> Unpin
+                        {:else}
+                          <Pin class="icon-sm" aria-hidden="true" /> Pin
+                        {/if}
+                      </DropdownMenu.Item>
+                      <DropdownMenu.Item class="menu-item" onclick={() => void app.toggleArchived()}>
+                        {#if app.currentConversation?.archived}
+                          <ArchiveRestore class="icon-sm" aria-hidden="true" /> Restore
+                        {:else}
+                          <Archive class="icon-sm" aria-hidden="true" /> Archive
+                        {/if}
+                      </DropdownMenu.Item>
+                      <DropdownMenu.Separator class="menu-separator" />
+                      <DropdownMenu.Item
+                        class="menu-item menu-item--danger"
+                        onclick={() => {
+                          const conversation = app.currentConversation;
+                          if (conversation) void app.deleteConversation(conversation.id, conversation.title);
+                        }}
+                      >
+                        <Trash2 class="icon-sm" aria-hidden="true" /> Delete
+                      </DropdownMenu.Item>
+                    </DropdownMenu.Content>
+                  </DropdownMenu.Portal>
                 </DropdownMenu.Root>
               </div>
             {/if}

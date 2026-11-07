@@ -17,7 +17,8 @@ use axum::{
 use base64::Engine;
 use eggserve_server::{Server, config::RuntimeConfig, tower::TowerToEggserve};
 use eggui_core::{
-    API_VERSION, ApiError, GenerationEvent, GenerationEventKind, HealthResponse, ToolCallReady,
+    API_VERSION, ApiError, ConversationSummary, GenerationEvent, GenerationEventKind,
+    HealthResponse, ToolCallReady,
 };
 use eggui_integrations::eggsearch::{DEFAULT_ENDPOINT, EggsearchClient, Evidence};
 use eggui_integrations::openai::{
@@ -1395,11 +1396,18 @@ async fn clear_draft(State(state): State<AppState>, AxumPath(id): AxumPath<Strin
     }
 }
 
+#[derive(Serialize)]
+struct ConversationListEntry {
+    #[serde(flatten)]
+    conversation: ConversationSummary,
+    generating: bool,
+}
+
 async fn list_conversations(
     State(state): State<AppState>,
     Query(query): Query<ConversationQuery>,
 ) -> Response {
-    match state
+    let conversations = match state
         .store
         .list_conversations_filtered(
             query.limit.unwrap_or(50),
@@ -1408,9 +1416,21 @@ async fn list_conversations(
         )
         .await
     {
-        Ok(items) => Json(items).into_response(),
-        Err(_) => store_error(),
-    }
+        Ok(items) => items,
+        Err(_) => return store_error(),
+    };
+    let active = match state.store.active_conversation_ids().await {
+        Ok(ids) => ids,
+        Err(_) => return store_error(),
+    };
+    let entries = conversations
+        .into_iter()
+        .map(|conversation| ConversationListEntry {
+            generating: active.contains(&conversation.id),
+            conversation,
+        })
+        .collect::<Vec<_>>();
+    Json(entries).into_response()
 }
 
 async fn create_conversation(State(state): State<AppState>) -> Response {

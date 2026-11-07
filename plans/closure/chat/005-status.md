@@ -6,7 +6,7 @@ Plan: [Chat M005](../../implementation/chat/005-modern-workspace-overhaul.md)
 
 ADR: [ADR-0003](../../adrs/ADR-0003-frontend-design-system-and-accessible-primitives.md)
 
-Baseline: `55ca58ea47411397300fea276dc3e8c222f99829`. M005 was committed as `251b3a4`; the prior post-closure visual refresh was committed as `c792c8e`; this agent-buffer refinement is in the working tree.
+Baseline: `55ca58ea47411397300fea276dc3e8c222f99829`. M005 was committed as `251b3a4`; the prior post-closure visual refresh was committed as `c792c8e`; the agent-buffer refinement was committed as `2e3e1e3`; the final styling and navigation cleanup follows in the next commit.
 
 ## Implementation summary
 
@@ -23,7 +23,7 @@ Baseline: `55ca58ea47411397300fea276dc3e8c222f99829`. M005 was committed as `251
 ## Post-closure visual refresh (2026-11-06)
 
 - Densified the shell: 48px top bar, 50px chat header, one-row 920px message buffer, 14px message rhythm, and a compact composer that removes the separate metadata row.
-- Replaced the warm palette with a glassy cyber system: translucent sidebar/top bar/context panel/composer, grid and accent glow backdrop, and five palettes (Cyber Red, Cyber Green, Cyber Blue, Dark, Light).
+- Replaced the warm palette with a glassy cyber system: translucent sidebar/top bar/context panel/composer, a grid and accent glow backdrop (the grid was later removed), and five palettes (Cyber Red, Cyber Green, Cyber Blue, Dark, Light).
 - Added the theme-card picker with CSP-safe swatches and preserved the pre-mount bootstrap, including migration from the old `system` preference.
 - Added a native reasoning disclosure: live provider thinking opens while streaming, completed thinking remains available with a one-line preview and expandable monospace body.
 - Updated the mock provider to emit typed reasoning, added light/cyber theme axe scans, and regenerated the visual evidence. Three new screenshots cover `settings-cyber-red.png`, `settings-light.png`, and `thinking-desktop.png`.
@@ -69,6 +69,74 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 cargo test --workspace --all-targets --locked -- --test-threads=1
   eggui-core 1 passed; eggui-integrations 17 passed; eggui-server 25 passed; eggui-store 26 passed
+```
+
+## Final styling pass (2026-11-07)
+
+- Removed the fixed cross/grid backdrop entirely. The shell now uses the palette background plus restrained radial accent glows.
+- Retuned the Dark preset to true black with violet and cyan highlight colors; theme metadata and the swatch match.
+- Added palette-derived scrollbar track/thumb colors with a themed hover thumb.
+- Moved the conversation and response overflow menus to floating Bits UI portal content anchored to their trigger instead of the earlier static absolute positioning.
+- Replaced the composer’s linear context meter and KiB label with a circular percentage ring. Its hover/focus tooltip reports estimated context tokens (`/ 230,400 tokens`) and the Details panel uses the same units. Removed the persistent Shift+Enter hint and made Send/Stop fully round.
+- Added a `generating` flag to conversation-list responses from active run IDs in the store; sidebar rows now show a themed spinner while generating.
+
+Validation for this pass:
+
+```text
+npm --prefix web run check
+  svelte-check: 0 errors, 0 warnings
+
+npm --prefix web run test
+  5 files passed, 17 tests passed
+
+npm --prefix web run build
+  passed; JS 1,094.97 kB (334.09 kB gzip), CSS 84.34 kB (16.28 kB gzip)
+
+EGGUI_E2E_PORT=4183 npm --prefix web run test:e2e
+  17 tests passed, including trigger-aligned conversation/response menus, context-token tooltip,
+  removed shortcut hint, dark true-black/scrollbar assertions, and generating sidebar spinners.
+
+cargo fmt --all -- --check
+  passed
+
+cargo clippy --workspace --all-targets --locked -- -D warnings
+  passed
+
+cargo test --workspace --all-targets --locked -- --test-threads=1
+  eggui-core 1 passed; eggui-integrations 17 passed; eggui-server 25 passed; eggui-store 27 passed
+```
+
+## Navigation and context-panel cleanup (2026-11-07)
+
+- Removed the EGGUI brand block from the desktop sidebar and the mobile top bar. The desktop sidebar now starts directly with New chat; the drawer reserves space for its close control instead.
+- Renamed the user-facing folder concept to **Projects** across the sidebar, create/enable filters, conversation assignment, Details, drawer description, and status toasts. API and storage still use `folder` identifiers.
+- Hid the **All chats** filter chip until at least one project exists; the Projects header and create action remain available.
+- Removed the redundant Instructions/Sources/Details tab buttons from the right context rail. Those controls stay in the chat header; the rail now has a compact Context label and close button.
+
+Validation for this pass:
+
+```text
+npm --prefix web run check
+  svelte-check: 0 errors, 0 warnings
+
+npm --prefix web run test
+  5 files passed, 17 tests passed
+
+npm --prefix web run build
+  passed; JS 1,094.17 kB (333.87 kB gzip), CSS 83.32 kB (16.14 kB gzip)
+
+EGGUI_E2E_PORT=4183 npm --prefix web run test:e2e
+  17 tests passed, including no brand header, Projects/All chats behavior, project assignment,
+  and the context rail without duplicate tabs.
+
+cargo fmt --all -- --check
+  passed
+
+cargo clippy --workspace --all-targets --locked -- -D warnings
+  passed
+
+cargo test --workspace --all-targets --locked -- --test-threads=1
+  eggui-core 1 passed; eggui-integrations 17 passed; eggui-server 25 passed; eggui-store 27 passed
 ```
 
 ## Requirements and evidence

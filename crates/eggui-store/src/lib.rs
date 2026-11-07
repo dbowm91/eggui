@@ -1131,6 +1131,19 @@ impl Store {
         self.call(move |connection| load_run(connection, &id)).await
     }
 
+    pub async fn active_conversation_ids(&self) -> Result<HashSet<String>, StoreError> {
+        self.call(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT DISTINCT conversation_id FROM runs WHERE status IN ('queued','streaming')",
+            )?;
+            let ids = statement
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<HashSet<String>, _>>()?;
+            Ok(ids)
+        })
+        .await
+    }
+
     pub async fn latest_run_for_conversation(
         &self,
         conversation_id: String,
@@ -3083,6 +3096,18 @@ mod tests {
                 .0
                 .contains("already has an active generation")
         );
+    }
+
+    #[tokio::test]
+    async fn active_conversation_ids_track_live_runs() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let started = begin(&store, &conversation.id).await;
+        let active = store.active_conversation_ids().await.unwrap();
+        assert_eq!(active.len(), 1);
+        assert!(active.contains(&conversation.id));
+        store.cancel_run(started.run.id).await.unwrap();
+        assert!(store.active_conversation_ids().await.unwrap().is_empty());
     }
 
     #[tokio::test]

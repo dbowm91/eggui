@@ -8,7 +8,7 @@ The index contains no canonical data: rebuilding it does not rewrite conversatio
 
 ## Organization and drafts
 
-Pin and archive flags live on conversations. A conversation can be assigned to one local folder. Archiving filters it from normal lists and search without deleting it. Folder moves and title changes do not alter message or branch rows. The first submitted prompt supplies an initial title; an explicit rename sets `title_is_manual`, and later prompts do not replace it.
+Pin and archive flags live on conversations. A conversation can be assigned to one local folder, labelled **Project** in the interface. Archiving filters it from normal lists and search without deleting it. Folder moves and title changes do not alter message or branch rows. The first submitted prompt supplies an initial title; an explicit rename sets `title_is_manual`, and later prompts do not replace it.
 
 Unsent drafts are saved per conversation in SQLite and browser local storage. They are omitted from exports. Deleting a conversation cascades its draft and folder assignment.
 

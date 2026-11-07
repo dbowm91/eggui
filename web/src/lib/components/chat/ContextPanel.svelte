@@ -1,15 +1,8 @@
 <script lang="ts">
-  import { BookOpen, Globe2, Info, X } from '@lucide/svelte';
+  import { X } from '@lucide/svelte';
   import { app } from '../../app-state.svelte';
-  import { formatBytes } from '../../format';
   import { faviconUrl, sourceDomain } from '../../sources';
   import Button from '../ui/Button.svelte';
-
-  const tabs = [
-    { value: 'instructions' as const, label: 'Instructions', icon: BookOpen },
-    { value: 'sources' as const, label: 'Sources', icon: Globe2 },
-    { value: 'details' as const, label: 'Details', icon: Info }
-  ];
 
   function changeFolder(event: Event) {
     void app.moveToFolder((event.currentTarget as HTMLSelectElement).value);
@@ -18,21 +11,7 @@
 
 <aside class="context-panel" aria-label="Conversation context">
   <div class="context-panel-head">
-    <div class="context-tabs" role="tablist" aria-label="Conversation context">
-      {#each tabs as tab (tab.value)}
-        <button
-          class="context-tab"
-          class:is-active={app.contextPanel === tab.value}
-          type="button"
-          role="tab"
-          aria-selected={app.contextPanel === tab.value}
-          onclick={() => (app.contextPanel = tab.value)}
-        >
-          <tab.icon class="icon-sm" aria-hidden="true" />
-          {tab.label}
-        </button>
-      {/each}
-    </div>
+    <span class="context-panel-kicker">Context</span>
     <button class="btn btn--ghost btn--icon btn--sm" type="button" aria-label="Close context panel" onclick={() => app.closeContextPanel()}>
       <X class="icon-sm" aria-hidden="true" />
     </button>
@@ -159,9 +138,9 @@
       <div class="context-section" role="tabpanel" aria-label="Details">
         <h2>Conversation details</h2>
         <label class="field">
-          <span>Folder</span>
-          <select class="select" aria-label="Conversation folder" value={app.currentConversation?.folder_id ?? ''} onchange={changeFolder}>
-            <option value="">No folder</option>
+          <span>Project</span>
+          <select class="select" aria-label="Conversation project" value={app.currentConversation?.folder_id ?? ''} onchange={changeFolder}>
+            <option value="">No project</option>
             {#each app.folders as folder (folder.id)}
               <option value={folder.id}>{folder.name}</option>
             {/each}
@@ -171,7 +150,7 @@
           <div><dt>Model</dt><dd>{app.selectedModelId || 'Not selected'}</dd></div>
           <div><dt>Connection</dt><dd>{app.selectedConnection?.name ?? 'Not selected'}</dd></div>
           <div><dt>Messages</dt><dd>{app.conversationDetail?.messages.length ?? 0}</dd></div>
-          <div><dt>Context</dt><dd>{formatBytes(app.contextBytes)} / 900 KiB</dd></div>
+          <div><dt>Context</dt><dd>{app.contextTokens.toLocaleString()} / {app.contextTokenLimit.toLocaleString()} tokens</dd></div>
           {#if app.usage.input !== null || app.usage.output !== null}
             <div><dt>Last usage</dt><dd>{app.usage.input ?? '—'} in / {app.usage.output ?? '—'} out</dd></div>
           {/if}

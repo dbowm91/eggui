@@ -200,6 +200,18 @@ export class AppState {
     return 900 * 1024;
   }
 
+  get contextTokens(): number {
+    return Math.ceil(this.contextBytes / 4);
+  }
+
+  get contextTokenLimit(): number {
+    return Math.ceil(this.contextLimitBytes / 4);
+  }
+
+  get contextPercent(): number {
+    return Math.min(100, Math.round((this.contextBytes / this.contextLimitBytes) * 100));
+  }
+
   get canSend(): boolean {
     return this.online
       && Boolean(this.selectedConnectionId)
@@ -584,7 +596,7 @@ export class AppState {
       if (folderId) await assignFolder(this.selectedConversationId, folderId);
       else await unfileConversation(this.selectedConversationId);
       await Promise.all([this.refreshCurrentConversation(), this.loadConversationList()]);
-      toasts.success(folderId ? 'Conversation moved.' : 'Conversation removed from folder.');
+      toasts.success(folderId ? 'Conversation moved.' : 'Conversation removed from project.');
     } catch (cause) {
       this.fail(cause);
     }
@@ -596,7 +608,7 @@ export class AppState {
       await createFolderApi(name.trim());
       this.folderNameDraft = '';
       await this.loadFolders();
-      toasts.success('Folder created.');
+      toasts.success('Project created.');
     } catch (cause) {
       this.fail(cause);
     }
@@ -935,6 +947,7 @@ export class AppState {
   async monitorRun(run: Run) {
     if (this.monitorControllers.has(run.id)) return;
     this.toolActivity = '';
+    void this.loadConversationList();
     let cursor = run.last_sequence;
     let attempts = 0;
     while (this.activeRun?.id === run.id && this.activeRun && !terminalStatuses.includes(this.activeRun.status)) {

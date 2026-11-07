@@ -7,6 +7,7 @@
     ChevronUp,
     Folder,
     FolderPlus,
+    LoaderCircle,
     MoreHorizontal,
     Pencil,
     Pin,
@@ -32,6 +33,7 @@
 </script>
 
 {#snippet conversationRow(item: Conversation)}
+  {@const generating = item.generating === true || (app.selectedConversationId === item.id && app.isGenerating)}
   <li>
     <div class="conversation-row" class:is-selected={app.selectedConversationId === item.id}>
       <button
@@ -41,7 +43,15 @@
         aria-current={app.selectedConversationId === item.id ? 'page' : undefined}
         onclick={() => app.openConversation(item.id)}
       >
-        <span class="conversation-title">{item.title}</span>
+        <span class="conversation-title-line">
+          <span class="conversation-title">{item.title}</span>
+          {#if generating}
+            <span class="conversation-spinner" title="Generating">
+              <LoaderCircle class="icon-sm spin" aria-hidden="true" />
+              <span class="sr-only">Generating</span>
+            </span>
+          {/if}
+        </span>
         <span class="conversation-meta">
           {#if item.pinned}<Pin class="icon-sm" aria-label="Pinned" />{/if}
           {#if item.folder_name}<span>{item.folder_name}</span>{/if}
@@ -69,9 +79,9 @@
           </DropdownMenu.Item>
           <DropdownMenu.Separator class="menu-separator" />
           <DropdownMenu.Group>
-            <DropdownMenu.GroupHeading class="menu-label">Move to folder</DropdownMenu.GroupHeading>
+            <DropdownMenu.GroupHeading class="menu-label">Move to project</DropdownMenu.GroupHeading>
             <DropdownMenu.Item class="menu-item" onclick={() => void app.moveConversationToFolder(item.id, '')}>
-              <Folder class="icon-sm" aria-hidden="true" /> No folder
+              <Folder class="icon-sm" aria-hidden="true" /> No project
             </DropdownMenu.Item>
             {#each app.folders as folder (folder.id)}
               <DropdownMenu.Item class="menu-item" onclick={() => void app.moveConversationToFolder(item.id, folder.id)}>
@@ -97,13 +107,6 @@
 {/snippet}
 
 <div class="sidebar-content">
-  <div class="sidebar-head">
-    <a href="#/chat" class="sidebar-brand" onclick={() => app.closeSidebar()}>
-      <span class="brand-mark">e</span>
-      <span>EGGUI</span>
-    </a>
-  </div>
-
   <div class="sidebar-body">
     <div class="sidebar-primary">
       <Button variant="primary" onclick={() => void app.newConversation()}>
@@ -118,21 +121,23 @@
 
     <div class="sidebar-section">
       <p class="sidebar-label">
-        <span>Folders</span>
-        <button type="button" aria-label="Create folder" title="Create folder" onclick={() => folderInputOpen = !folderInputOpen}>
+        <span>Projects</span>
+        <button type="button" aria-label="Create project" title="Create project" onclick={() => folderInputOpen = !folderInputOpen}>
           <FolderPlus class="icon-sm" aria-hidden="true" />
         </button>
       </p>
       {#if folderInputOpen}
         <form class="inline-actions folder-create-form" onsubmit={createFolder}>
-          <input class="input" bind:value={folderName} maxlength="80" placeholder="Folder name" aria-label="Folder name" required />
+          <input class="input" bind:value={folderName} maxlength="80" placeholder="Project name" aria-label="Project name" required />
           <Button variant="secondary" type="submit">Add</Button>
         </form>
       {/if}
       <div class="folder-list">
-        <button class="folder-chip" class:is-active={!app.selectedFolderId} type="button" onclick={() => app.openFolderFilter(null)}>
-          All chats
-        </button>
+        {#if app.folders.length}
+          <button class="folder-chip" class:is-active={!app.selectedFolderId} type="button" onclick={() => app.openFolderFilter(null)}>
+            All chats
+          </button>
+        {/if}
         {#each app.folders as folder (folder.id)}
           <button
             class="folder-chip"

@@ -83,14 +83,16 @@
         <DropdownMenu.Trigger class="btn btn--ghost btn--icon btn--sm" aria-label="Response actions" title="Response actions">
           <Ellipsis class="icon-sm" aria-hidden="true" />
         </DropdownMenu.Trigger>
-        <DropdownMenu.ContentStatic class="menu-content menu-content--static">
-          <DropdownMenu.Item class="menu-item" disabled={app.isGenerating} onclick={() => void app.branchInNewChat(message.id)}>
-            <GitBranch class="icon-sm" aria-hidden="true" /> Branch in new chat
-          </DropdownMenu.Item>
-          <DropdownMenu.Item class="menu-item" disabled={app.isGenerating} onclick={() => void app.regenerate(message.id)}>
-            <RotateCcw class="icon-sm" aria-hidden="true" /> Retry
-          </DropdownMenu.Item>
-        </DropdownMenu.ContentStatic>
+        <DropdownMenu.Portal>
+          <DropdownMenu.Content class="menu-content" sideOffset={6} align="end">
+            <DropdownMenu.Item class="menu-item" disabled={app.isGenerating} onclick={() => void app.branchInNewChat(message.id)}>
+              <GitBranch class="icon-sm" aria-hidden="true" /> Branch in new chat
+            </DropdownMenu.Item>
+            <DropdownMenu.Item class="menu-item" disabled={app.isGenerating} onclick={() => void app.regenerate(message.id)}>
+              <RotateCcw class="icon-sm" aria-hidden="true" /> Retry
+            </DropdownMenu.Item>
+          </DropdownMenu.Content>
+        </DropdownMenu.Portal>
       </DropdownMenu.Root>
       <MessageSources {content} />
     </div>

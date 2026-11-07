@@ -22,7 +22,7 @@
       {@const contentProps = withoutStyle(props)}
       <div {...contentProps} class="drawer-content">
         <Dialog.Title class="sr-only">Workspace navigation</Dialog.Title>
-        <Dialog.Description class="sr-only">Conversations, folders, connections, and settings.</Dialog.Description>
+        <Dialog.Description class="sr-only">Conversations, projects, connections, and settings.</Dialog.Description>
         <button class="drawer-close btn btn--ghost btn--icon" type="button" aria-label="Close navigation" onclick={() => app.closeSidebar()}>
           <X class="icon" aria-hidden="true" />
         </button>

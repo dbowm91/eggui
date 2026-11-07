@@ -11,16 +11,16 @@
 | Restart recovery, explicit cancellation and reconnect | Available; unfinished runs become interrupted |
 | Conversation rename, GFM Markdown, sanitized HTML, math, tables, labeled code blocks, images, source citation bubbles and local drafts | Available; math renders as sanitized MathML-compatible output; cited sources use cached site favicons and title bubbles; remote images and favicons load through a local public-host-only asset proxy |
 | Message edit/regeneration branches, branch-to-new-chat, and selected-branch context | Available; 900 KiB explicit request budget |
-| Local FTS search, folders, pin/archive and persisted drafts | Available; search is available from the sidebar and command palette |
+| Local FTS search, projects, pin/archive and persisted drafts | Available; search is available from the sidebar and command palette; project filters hide when no projects exist |
 | Checksummed JSON export/import | Available; merge and explicit replace, 32 MiB limit; managed from Settings |
 | Attachments and transcript images | Available; uploaded images require an explicit `EGGUI_VISION_MODELS` qualification; Markdown images are fetched by the local server with size, type, redirect, and private-address checks |
-| Chat-first workspace | Available; `/` opens a blank composer-first workspace and Connections is secondary |
+| Chat-first workspace | Available; `/` opens a blank composer-first workspace and Connections is secondary; generating conversations show sidebar spinners |
 | Routed workspaces and deep links | Available; `#/chat`, `#/chat/<id>`, `#/connections`, `#/settings` survive refresh and back/forward |
 | Responsive navigation | Desktop sidebar with owner profile menu; compact mobile navigation bar; focus-trapped drawer; sticky composer |
 | Command palette and message search | Available; `Cmd/Ctrl+K` and local FTS dialog |
 | Contextual instructions and web sources | Available in the responsive context panel; Eggsearch is auto-detected locally, model web search is on by default with a global Settings opt-out and per-conversation toggle, and explicit Sources search remains available |
 | Accessible component primitives | Bits UI dialogs, menus, combobox, tooltip, and command behavior behind local styling; keyboard and axe coverage in Playwright |
-| Appearance | Light, dark, cyber red, cyber green, and cyber blue themes with CSP-safe early bootstrap |
+| Appearance | Light, dark, cyber red, cyber green, and cyber blue themes with CSP-safe early bootstrap; Dark is true black with violet/cyan highlights and scrollbars follow the palette |
 | Feedback and destructive actions | Toast notifications, inline field errors, offline banner, confirmation dialogs, retry/stop states |
 | OpenCode Go | Chat Completions only, with an optional separate model-discovery URL and an opt-in `x-opencode-session` header. Responses, Messages, and Gemini routes are not implemented. No live Go smoke is recorded in CI. |
 | Remote/LAN access | Unsupported |

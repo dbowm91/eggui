@@ -10,7 +10,7 @@ export const themes: ThemeDefinition[] = [
   { value: 'cyber-red', label: 'Cyber Red', description: 'Crimson neon' },
   { value: 'cyber-green', label: 'Cyber Green', description: 'Terminal glow' },
   { value: 'cyber-blue', label: 'Cyber Blue', description: 'Ion blue' },
-  { value: 'dark', label: 'Dark', description: 'Neutral glass' },
+  { value: 'dark', label: 'Dark', description: 'Ink and violet' },
   { value: 'light', label: 'Light', description: 'Frosted bright' }
 ];
 
@@ -18,7 +18,7 @@ export const defaultTheme: ThemeName = 'cyber-blue';
 const storageKey = 'eggui.theme';
 const themeColors: Record<ThemeName, string> = {
   light: '#eef4f8',
-  dark: '#0b0d10',
+  dark: '#000000',
   'cyber-red': '#0b0406',
   'cyber-green': '#030906',
   'cyber-blue': '#03060d'
