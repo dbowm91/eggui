@@ -1,6 +1,6 @@
 # EggUI Active Planning Registry
 
-Status: Chat M003 through M005 are closed. Provider M003 and Integration M001–M005 are closed. Integration M005 is committed and Integration M006 is active under accepted ADR-0006. Provider M002 remains conditionally closed pending a live OpenCode Go smoke. Earlier milestones are closed.
+Status: Chat M003 through M005 are closed. Provider M003 and Integration M001–M006 are closed; Integration M006 is closed with known limits recorded in its closure. M007 is not authorized. Provider M002 remains conditionally closed pending a live OpenCode Go smoke. Earlier milestones are closed.
 
 Canonical direction: [spec](000-long-term-specification.md) · [terms](001-terminology-and-domain-model.md) · [roadmap](002-long-term-roadmap.md) · [process](003-planning-process.md). Architecture: [ADR-0001](adrs/ADR-0001-local-first-rust-server-and-compiled-web-ui.md), [ADR-0002](adrs/ADR-0002-narrow-eggsearch-tool-loop.md), [ADR-0003](adrs/ADR-0003-frontend-design-system-and-accessible-primitives.md), [ADR-0004](adrs/ADR-0004-web-search-default-on.md), [ADR-0005](adrs/ADR-0005-expanded-search-budget-and-deep-research.md), [ADR-0006](adrs/ADR-0006-perspective-fanout-and-evidence-cards-for-deep-research.md).
 
@@ -13,14 +13,12 @@ Canonical direction: [spec](000-long-term-specification.md) · [terms](001-termi
 | Persistence | [persistence](subsystems/persistence-roadmap.md) | M001 and M002 closed |
 | Chat UX | [chat](subsystems/chat-roadmap.md) | M001–M005 closed |
 | Attachments | [attachments](subsystems/attachments-roadmap.md) | M001 closed |
-| Optional integration | [integration](subsystems/integration-roadmap.md) | M001–M005 closed; M006 active |
+| Optional integration | [integration](subsystems/integration-roadmap.md) | M001–M006 closed; M006 with known limits; M007 gated |
 | Local operations | [local ops](subsystems/local-ops-roadmap.md) | M001 closed |
 
 ## Active implementation plans
 
-| Plan | Status |
-|---|---|
-| [Integration M006](implementation/integration/006-perspective-fanout-deep-research.md) | Active; ADR-0006 accepted, M005 committed at `a0699aa`. |
+None.
 
 ## Blocked implementation plans
 
@@ -28,7 +26,7 @@ None.
 
 ## Ready implementation plans
 
-None.
+None. M007 remains gated on the M006 closure limits.
 
 ## Closed
 
@@ -36,6 +34,7 @@ None.
 |---|---|
 | [Provider M003](implementation/provider/003-chat-completions-tool-calls.md) | [closure record](closure/provider/003-status.md) |
 | [Chat M004](implementation/chat/004-conversation-instructions.md) | [closure record](closure/chat/004-status.md) |
+| [Integration M006](implementation/integration/006-perspective-fanout-deep-research.md) | [closure record](closure/integration/006-status.md); closed with known limits |
 | [Integration M005](implementation/integration/005-deep-research-and-tool-picker.md) | [closure record](closure/integration/005-status.md) |
 | [Integration M004](implementation/integration/004-web-search-default-on.md) | [closure record](closure/integration/004-status.md) |
 | [Integration M003](implementation/integration/003-ready-websearch-hardening.md) | [closure record](closure/integration/003-status.md) |
@@ -53,6 +52,6 @@ None.
 | [Chat M005](implementation/chat/005-modern-workspace-overhaul.md) | [closure record](closure/chat/005-status.md) |
 | [Chat M003](implementation/chat/003-chat-first-workspace.md) | [closure record](closure/chat/003-status.md) |
 
-Future only (not executable without new planning): generic MCP tools, arbitrary search backends, complex RAG, voice, multi-model comparison, remote/LAN auth. ADR-0002 authorizes the two model-callable Eggsearch functions; ADR-0004 makes model web search default-on with a global opt-out; ADR-0005 raises the finite standard budget and adds the explicit server-orchestrated deep-research profile. The explicit M001 search panel remains.
+Future only (not executable without new planning): generic MCP tools, arbitrary search backends, complex RAG, voice, multi-model comparison, remote/LAN auth. ADR-0002 authorizes the two model-callable Eggsearch functions; ADR-0004 makes model web search default-on with a global opt-out; ADR-0005 raises the finite standard budget and adds the explicit server-orchestrated deep-research profile; ADR-0006 replaces its single-call deep pass with bounded model-planned fanout and card-only context. The explicit M001 search panel remains.
 
-**Handoff:** Integration M006 is active under ADR-0006. Follow `plans/implementation/integration/006-perspective-fanout-deep-research.md`; Integration M005 is committed at `a0699aa`. Chat M005 is closed; no chat implementation plan is currently ready. Chat M004, Provider M003, and Integration M001–M005 are closed; see closure records above. Arbitrary MCP/search-backend interoperability requires a new plan and ADR. The live OpenCode Go smoke for Provider M002 is still outstanding and is recorded in `docs/local-operations.md`; it does not gate closed milestones and must not put a key in the repository. Linux x86_64, Linux aarch64 and macOS arm64 passed native release/package qualification in [workflow run 41692343329](https://github.com/dbowm91/eggui/actions/runs/41692343329). Windows remains unsupported and unclaimed.
+**Handoff:** Integration M006 is closed with known limits under ADR-0006; see `plans/closure/integration/006-status.md`. M007 exhaustive mode is not authorized until planner validity, full-preparation latency, and citation breadth improve. Integration M005 is committed at `a0699aa`; M006 implementation is committed at `449faf4`. Chat M005 is closed; no chat implementation plan is currently ready. Chat M004, Provider M003, and Integration M001–M006 are closed; see closure records above. Arbitrary MCP/search-backend interoperability requires a new plan and ADR. The live OpenCode Go smoke for Provider M002 is still outstanding and is recorded in `docs/local-operations.md`; it does not gate closed milestones and must not put a key in the repository. Linux x86_64, Linux aarch64 and macOS arm64 passed native release/package qualification in [workflow run 41692343329](https://github.com/dbowm91/eggui/actions/runs/41692343329). Windows remains unsupported and unclaimed.

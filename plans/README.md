@@ -35,6 +35,7 @@ Authority: canonical spec and terminology > accepted ADRs > subsystem roadmaps >
 9. Chat M004 and Provider M003: closed. Conversation instructions and tool-call decoding with no execution.
 10. Integration M002 is closed: ADR-0002 allows only model-invoked `web_search` and `web_fetch`. Integration M003 is closed: default loopback Eggsearch discovery, live readiness, clean 0.4.4 response normalization, and real-shape tool-loop coverage. Integration M004 is closed: model web search is on by default with a persisted global Settings opt-out and per-chat toggle (ADR-0004). Integration M005 is closed: the standard budget is 4 searches/6 fetches/8 rounds, `@deepresearch` runs a server-orchestrated multi-source pass through `research_search` and `batch_fetch`, and `+`/`@` expose a tools registry with attachments as a listed tool (ADR-0005). Arbitrary MCP/search backends remain new planning.
 11. Chat M005: closed. The modern responsive workspace, routed navigation, accessible controls, themes, and settings pass the browser and accessibility gates.
+12. Integration M006: closed with known limits. Deep research uses one bounded planner, 4–6 perspective searches with four concurrent independent MCP sessions, 16 initial reads plus up to four gap-fill reads, 24–32 evidence cards, and card-only provider context (ADR-0006). Known limits: live planner validity 18/20, full-preparation p95 23.8s, median 13 unique cited sources. M007 exhaustive mode remains gated.
 
 ## Operating principles
 
