@@ -5,11 +5,14 @@
   import { app } from '../../app-state.svelte';
   import { formatRelativeTime } from '../../format';
   import { toasts } from '../../toasts.svelte';
+  import { hasDeepResearchMention, withoutDeepResearchMention } from '../../tools';
   import MessageSources from './MessageSources.svelte';
 
   let { message }: { message: Message } = $props();
 
   const content = $derived(app.messageContent(message.content_json));
+  const deepResearch = $derived(message.role === 'user' && (app.messageTools(message.content_json).includes('deepresearch') || hasDeepResearchMention(content)));
+  const displayContent = $derived(deepResearch ? withoutDeepResearchMention(content) : content);
   const attachments = $derived(app.messageAttachments(message.content_json));
   const isAssistant = $derived(message.role === 'assistant');
   const roleLabel = $derived(message.role === 'assistant' ? 'EggUI' : message.role === 'user' ? 'You' : message.role);
@@ -22,12 +25,13 @@
 >
   <div class="message-meta">
     <span class="message-role">{roleLabel}</span>
+    {#if deepResearch}<span class="badge badge--accent">Deep research</span>{/if}
     <time class="message-time" datetime={new Date(message.created_at_ms).toISOString()}>
       {formatRelativeTime(message.created_at_ms)}
     </time>
     {#if message.role === 'user'}
       <div class="message-toolbar">
-        <button class="btn btn--ghost btn--sm" type="button" onclick={() => void app.editPrompt(message.id, content)}>
+        <button class="btn btn--ghost btn--sm" type="button" onclick={() => void app.editPrompt(message.id, deepResearch ? `@deepresearch ${displayContent}` : content)}>
           <Pencil class="icon-sm" aria-hidden="true" /> Edit
         </button>
       </div>
@@ -35,7 +39,7 @@
   </div>
 
   <div class="message-bubble">
-    <div class="markdown" dir="auto">{@html app.renderMessage(content)}</div>
+    <div class="markdown" dir="auto">{@html app.renderMessage(displayContent)}</div>
     {#if attachments.length}
       <div class="message-attachments">
         {#each attachments as attachment (attachment.attachment_id)}

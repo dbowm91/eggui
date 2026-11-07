@@ -8,6 +8,7 @@ const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
 const headers = { Origin: origin, 'Content-Type': 'application/json' };
 const milestoneEvidence = resolve(process.cwd(), '../plans/closure/chat/005/screenshots');
+const integrationEvidence = resolve(process.cwd(), '../plans/closure/integration/005/screenshots');
 
 function png(width: number, height: number, pixels: Buffer) {
   const crc32 = (data: Buffer) => {
@@ -261,8 +262,8 @@ test('connection model browser discovers models and keeps favorite/default choic
   await page.goto('/#/connections');
   const card = page.locator('.connection-card').filter({ has: page.getByRole('heading', { name: connection.name, exact: true }) });
   await card.getByRole('button', { name: 'Test & discover' }).click();
-  await expect(page.getByText(/5 models found/)).toBeVisible({ timeout: 10_000 });
-  await card.getByRole('button', { name: /Models \(5\)/ }).click();
+  await expect(page.getByText(/6 models found/)).toBeVisible({ timeout: 10_000 });
+  await card.getByRole('button', { name: /Models \(6\)/ }).click();
   await card.getByRole('button', { name: 'Add fixture-model to favorites' }).click();
   await expect(card.getByRole('button', { name: 'Remove fixture-model from favorites' })).toBeVisible();
   await card.locator('.model-row').filter({ hasText: 'fixture-model' }).getByRole('button', { name: 'Set default' }).click();
@@ -727,6 +728,79 @@ test('chat sends when the web-search strip is hidden', async ({ page, request })
 });
 
 
+test('deep research runs from the tools menu and @ filter with expanded evidence', async ({ page, request }) => {
+  test.setTimeout(90_000);
+  await request.post('http://127.0.0.1:4174/__test/reset');
+  await mkdir(integrationEvidence, { recursive: true });
+  await mockRemoteAssets(page);
+  const connection = await createConnection(request, `Browser deep research ${Date.now()}`);
+  let conversationId = '';
+  try {
+    await page.goto('/');
+    conversationId = await newChat(page);
+    await chooseModel(page, connection.name, 'fixture-model');
+
+    const toolsTrigger = page.getByRole('button', { name: 'Tools and attachments' });
+    await expect(toolsTrigger).toBeEnabled({ timeout: 15_000 });
+    await toolsTrigger.click();
+    const toolsMenu = page.getByRole('menu');
+    await expect(toolsMenu).toContainText('Deep research');
+    await expect(toolsMenu).toContainText('Attach files');
+    await expect(toolsMenu).toContainText('@deepresearch');
+    await page.screenshot({ path: resolve(integrationEvidence, 'tools-menu-desktop.png'), fullPage: true });
+    await page.keyboard.press('Escape');
+    await expect(toolsMenu).toHaveCount(0);
+
+    const composer = page.locator('#message-draft');
+    await composer.fill('Compare @dee');
+    const mentionList = page.getByRole('listbox', { name: 'Tools' });
+    await expect(mentionList).toContainText('Deep research');
+    await expect(mentionList).not.toContainText('GitHub');
+    await page.screenshot({ path: resolve(integrationEvidence, 'tool-mention-filter-desktop.png'), fullPage: true });
+    await page.keyboard.press('Enter');
+    await expect(composer).toHaveValue('Compare @deepresearch ');
+    await page.keyboard.type('fixture research query');
+    await page.getByRole('button', { name: 'Send message' }).click();
+    await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator('.message-list')).toContainText('streamed fixture');
+    await expect(page.locator('.message--user')).toContainText('Deep research');
+    await expect(page.locator('.message--user')).not.toContainText('@deepresearch');
+    await expect(page.locator('#conversation-title')).not.toContainText('@deepresearch');
+    await page.screenshot({ path: resolve(integrationEvidence, 'deep-research-desktop.png'), fullPage: true });
+
+    const detail = await (await request.get(`/api/v1/conversations/${conversationId}`)).json() as { conversation: { title: string }; messages: Array<{ role: string; content_json: string }> };
+    expect(detail.conversation.title).not.toContain('@deepresearch');
+    const userParts = JSON.parse(detail.messages.find(message => message.role === 'user')!.content_json) as Array<{ type: string; name?: string; text?: string }>;
+    expect(userParts).toContainEqual({ type: 'tool', name: 'deepresearch' });
+    expect(userParts.find(part => part.type === 'text')?.text).toBe('Compare fixture research query');
+
+    const latest = await (await request.get(`/api/v1/conversations/${conversationId}/latest-run`)).json() as { id: string };
+    const eventText = await (await request.get(`/api/v1/runs/${latest.id}/events?after=0`)).text();
+    expect(eventText).toContain('Deep research');
+    expect(eventText).toContain('reading 2 sources');
+    expect(eventText).toContain('checking coverage');
+    expect(eventText).not.toContain('EXTERNAL_UNTRUSTED');
+
+    const evidence = await (await request.get(`/api/v1/conversations/${conversationId}/evidence`)).json() as Array<{ id: string; content_snapshot?: string | null }>;
+    expect(evidence.map(item => item.id)).toEqual(expect.arrayContaining(['src_research_fixture_1', 'src_research_fixture_2']));
+    expect(evidence.filter(item => item.content_snapshot?.includes('Focused research chunk'))).toHaveLength(2);
+
+    const lastRequest = await (await request.get('http://127.0.0.1:4174/__test/last-request')).json() as {
+      messages: Array<{ role: string; content?: string }>;
+    };
+    const systemText = lastRequest.messages.filter(message => message.role === 'system').map(message => message.content ?? '').join('\n');
+    const userText = lastRequest.messages.filter(message => message.role === 'user').map(message => message.content ?? '').join('\n');
+    expect(systemText).toContain('deep-research evidence pass');
+    expect(systemText).toContain('Validation protocol');
+    expect(systemText).toContain('[source:src_research_fixture_1]');
+    expect(systemText).toContain('Focused research chunk');
+    expect(userText).not.toContain('@deepresearch');
+  } finally {
+    if (conversationId) await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { Origin: origin } });
+    await request.delete(`/api/v1/connections/${connection.id}`, { headers: { Origin: origin } });
+  }
+});
+
 test('model web search runs through the framed MCP contract and keeps one clean evidence frame', async ({ page, request }) => {
   test.setTimeout(90_000);
   await mockRemoteAssets(page);
@@ -821,6 +895,32 @@ test('unavailable web search reports the endpoint and recovers without reload', 
   await expect(toggle).toBeEnabled();
   await expect(page.getByRole('button', { name: 'Disable web search for this conversation' })).toBeVisible();
   await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { origin } });
+});
+
+test('standard search allows four focused searches before the run budget stops further calls', async ({ page, request }) => {
+  test.setTimeout(90_000);
+  await request.post('http://127.0.0.1:4174/__test/reset');
+  const connection = await createConnection(request, `Browser search budget ${Date.now()}`);
+  let conversationId = '';
+  try {
+    await page.goto('/');
+    conversationId = await newChat(page);
+    await chooseModel(page, connection.name, 'multi-search-model');
+    await page.locator('#message-draft').fill('Exercise the search budget');
+    await page.getByRole('button', { name: 'Send message' }).click();
+    await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator('.message-list')).toContainText('Search budget fixture complete.');
+    const lastRequest = await (await request.get('http://127.0.0.1:4174/__test/last-request')).json() as {
+      messages: Array<{ role: string; content?: string }>;
+    };
+    const toolMessages = lastRequest.messages.filter(message => message.role === 'tool');
+    expect(toolMessages).toHaveLength(5);
+    expect(toolMessages.slice(0, 4).every(message => !String(message.content).includes('Search budget exhausted'))).toBe(true);
+    expect(toolMessages[4].content).toContain('Search budget exhausted');
+  } finally {
+    if (conversationId) await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { Origin: origin } });
+    await request.delete(`/api/v1/connections/${connection.id}`, { headers: { Origin: origin } });
+  }
 });
 
 test('web search is on for new chats and can be disabled globally in Settings', async ({ page, request }) => {

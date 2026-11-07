@@ -39,10 +39,45 @@ use tower::ServiceExt;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
+mod deep_research;
 mod local_ops;
 mod remote_assets;
 
 const MAX_CHAT_CONTEXT_BYTES: usize = 900 * 1024;
+const DEEP_RESEARCH_MENTION: &str = "@deepresearch";
+
+#[derive(Clone, Copy)]
+struct ToolBudget {
+    searches: u32,
+    fetches: u32,
+    provider_rounds: u32,
+    max_results: usize,
+    excerpt_count: usize,
+}
+
+const STANDARD_TOOL_BUDGET: ToolBudget = ToolBudget {
+    searches: 4,
+    fetches: 6,
+    provider_rounds: 8,
+    max_results: 8,
+    excerpt_count: 2,
+};
+
+const DEEP_RESEARCH_BUDGET: ToolBudget = ToolBudget {
+    searches: 8,
+    fetches: 12,
+    provider_rounds: 12,
+    max_results: 10,
+    excerpt_count: 3,
+};
+
+struct ToolRunState {
+    search_hits: HashMap<String, Evidence>,
+    focus: String,
+    search_count: u32,
+    fetch_count: u32,
+    budget: ToolBudget,
+}
 
 pub(crate) fn is_disabled_endpoint(value: &str) -> bool {
     matches!(
@@ -935,7 +970,7 @@ async fn web_search(
         );
     }
     let (items, warnings) = match client
-        .search(query, input.max_results.unwrap_or(5).clamp(1, 10))
+        .search(query, input.max_results.unwrap_or(8).clamp(1, 10), 0)
         .await
     {
         Ok(result) => result,
@@ -1534,6 +1569,8 @@ async fn delete_conversation(
 struct StartRunRequest {
     user_content: String,
     #[serde(default)]
+    tool: Option<String>,
+    #[serde(default)]
     attachment_ids: Vec<String>,
     #[serde(default)]
     evidence_ids: Vec<String>,
@@ -1558,6 +1595,11 @@ async fn start_run(
             "That provider connection was not found.",
         );
     }
+    let (user_content, tool) =
+        match resolve_composer_tool(&input.user_content, input.tool.as_deref()) {
+            Ok(resolved) => resolved,
+            Err((code, message)) => return api_error(StatusCode::BAD_REQUEST, code, message),
+        };
     if input.attachment_ids.len() > 8 {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -1579,7 +1621,8 @@ async fn start_run(
         .store
         .begin_run(BeginRun {
             conversation_id: conversation_id.clone(),
-            user_content: input.user_content,
+            user_content,
+            tool,
             attachments: attachment_parts,
             evidence_ids: input.evidence_ids,
             model_connection_id: input.model_connection_id,
@@ -1618,6 +1661,8 @@ async fn select_branch(
 #[derive(Deserialize)]
 struct EditMessageRequest {
     content: String,
+    #[serde(default)]
+    tool: Option<String>,
 }
 
 async fn edit_message(
@@ -1625,9 +1670,13 @@ async fn edit_message(
     AxumPath((conversation_id, message_id)): AxumPath<(String, String)>,
     Json(input): Json<EditMessageRequest>,
 ) -> Response {
+    let (content, tool) = match resolve_composer_tool(&input.content, input.tool.as_deref()) {
+        Ok(resolved) => resolved,
+        Err((code, message)) => return api_error(StatusCode::BAD_REQUEST, code, message),
+    };
     match state
         .store
-        .edit_message(conversation_id, message_id, input.content)
+        .edit_message(conversation_id, message_id, content, tool)
         .await
     {
         Ok(branch) => (StatusCode::CREATED, Json(branch)).into_response(),
@@ -1752,7 +1801,7 @@ fn eggsearch_tool_definitions() -> Vec<ToolDefinition> {
             tool_type: "function".into(),
             function: ToolFunctionDefinition {
                 name: "web_search".into(),
-                description: "Search the web and return compact result cards with id, title, url, and snippet.".into(),
+                description: "Search the web and return up to eight compact source cards with id, title, url, snippet, and short excerpts. Issue focused follow-up queries when the first results are too narrow or agree only superficially.".into(),
                 parameters: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -1767,7 +1816,7 @@ fn eggsearch_tool_definitions() -> Vec<ToolDefinition> {
             tool_type: "function".into(),
             function: ToolFunctionDefinition {
                 name: "web_fetch".into(),
-                description: "Fetch full text for a URL that appeared in a prior web_search result from this run.".into(),
+                description: "Read one URL that appeared in a prior web_search result from this run. Use it to verify details, compare sources, and resolve conflicting claims.".into(),
                 parameters: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -1813,6 +1862,7 @@ async fn branch_messages_for_provider(
     state: &AppState,
     run: &eggui_core::RunRecord,
     selected_evidence: &[WebEvidence],
+    deep_brief: Option<&str>,
 ) -> Result<Vec<ChatMessage>, String> {
     let detail = state
         .store
@@ -1831,6 +1881,13 @@ async fn branch_messages_for_provider(
             ..Default::default()
         });
     }
+    if let Some(brief) = deep_brief {
+        messages.push(ChatMessage {
+            role: "system".into(),
+            content: serde_json::Value::String(brief.to_owned()),
+            ..Default::default()
+        });
+    }
     for message in &detail.messages {
         let role = message.role.as_str();
         if role != "user" && role != "assistant" {
@@ -1842,12 +1899,15 @@ async fn branch_messages_for_provider(
         let Some(parts) = value.as_array() else {
             continue;
         };
-        let content = provider_content(
+        let mut content = provider_content(
             parts,
             &state.attachments,
             vision_model_is_qualified(&run.model_connection_id, &run.model_id),
         )
         .await?;
+        if role == "user" {
+            strip_deep_research_content(&mut content);
+        }
         messages.push(ChatMessage {
             role: role.to_owned(),
             content,
@@ -1868,7 +1928,8 @@ async fn branch_messages_for_provider(
                 source.id, source.title, source.url, excerpt
             ));
         }
-        let idx = usize::from(run.instructions_snapshot.is_some());
+        let idx =
+            usize::from(run.instructions_snapshot.is_some()) + usize::from(deep_brief.is_some());
         messages.insert(
             idx,
             ChatMessage {
@@ -1881,6 +1942,30 @@ async fn branch_messages_for_provider(
     Ok(messages)
 }
 
+async fn latest_user_prompt(
+    state: &AppState,
+    run: &eggui_core::RunRecord,
+) -> Result<(String, bool), String> {
+    let detail = state
+        .store
+        .get_conversation_branch(run.conversation_id.clone(), run.branch_id.clone())
+        .await
+        .map_err(|_| "Conversation could not be loaded.".to_string())?
+        .ok_or_else(|| "Conversation was not found.".to_owned())?;
+    let last_user = detail
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "user");
+    let text = last_user
+        .map(|message| message_text(&message.content_json))
+        .unwrap_or_default();
+    let (cleaned, marker_requested) = strip_deep_research_marker(&text);
+    let tool_requested = marker_requested
+        || last_user.is_some_and(|message| message_has_tool(&message.content_json, "deepresearch"));
+    Ok((cleaned.chars().take(1_000).collect(), tool_requested))
+}
+
 fn user_message_focus_for_tools(messages: &[ChatMessage]) -> String {
     messages
         .iter()
@@ -1891,8 +1976,8 @@ fn user_message_focus_for_tools(messages: &[ChatMessage]) -> String {
         .unwrap_or_default()
 }
 
-fn tools_allowed_for_round(provider_rounds: u32) -> bool {
-    provider_rounds < 4
+fn tools_allowed_for_round(provider_rounds: u32, max_rounds: u32) -> bool {
+    provider_rounds < max_rounds
 }
 
 fn tool_label(text: &str) -> String {
@@ -1970,6 +2055,112 @@ async fn persist_and_drain_provider_events(
             return Ok(ProviderDrainOutcome::Terminal(kind));
         }
     }
+}
+
+fn strip_deep_research_marker(text: &str) -> (String, bool) {
+    let lower = text.to_ascii_lowercase();
+    let token = DEEP_RESEARCH_MENTION;
+    let mut search_from = 0;
+    while let Some(relative) = lower[search_from..].find(token) {
+        let start = search_from + relative;
+        let end = start + token.len();
+        let before_ok = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_alphanumeric() && ch != '_');
+        let after_ok = text[end..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !ch.is_alphanumeric() && ch != '_' && ch != '-');
+        if before_ok && after_ok {
+            let mut remove_start = start;
+            let mut remove_end = end;
+            if let Some(next) = text[end..].chars().next()
+                && next.is_whitespace()
+            {
+                remove_end += next.len_utf8();
+            } else if let Some(previous) = text[..start].chars().next_back()
+                && previous.is_whitespace()
+            {
+                remove_start -= previous.len_utf8();
+            }
+            let mut cleaned =
+                String::with_capacity(text.len().saturating_sub(remove_end - remove_start));
+            cleaned.push_str(&text[..remove_start]);
+            cleaned.push_str(&text[remove_end..]);
+            return (cleaned.trim().to_owned(), true);
+        }
+        search_from = end;
+    }
+    (text.to_owned(), false)
+}
+
+fn resolve_composer_tool(
+    raw_content: &str,
+    requested: Option<&str>,
+) -> Result<(String, Option<String>), (&'static str, &'static str)> {
+    let (stripped, marker_requested) = strip_deep_research_marker(raw_content);
+    let tool = match requested {
+        None if marker_requested => Some("deepresearch".to_owned()),
+        None => None,
+        Some("deepresearch") => Some("deepresearch".to_owned()),
+        Some(_) => return Err(("unsupported_tool", "That composer tool is not supported.")),
+    };
+    let content = if tool.is_some() {
+        stripped
+    } else {
+        raw_content.to_owned()
+    };
+    if tool.is_some() && content.trim().is_empty() {
+        return Err((
+            "invalid_run",
+            "A message needs text when a tool is selected.",
+        ));
+    }
+    Ok((content, tool))
+}
+
+fn strip_deep_research_content(content: &mut serde_json::Value) {
+    match content {
+        serde_json::Value::String(text) => {
+            *text = strip_deep_research_marker(text).0;
+        }
+        serde_json::Value::Array(parts) => {
+            for part in parts {
+                if part.get("type").and_then(serde_json::Value::as_str) == Some("text")
+                    && let Some(text) = part.get("text").and_then(serde_json::Value::as_str)
+                {
+                    let cleaned = strip_deep_research_marker(text).0;
+                    part["text"] = serde_json::Value::String(cleaned);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn message_text(content_json: &str) -> String {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(content_json) else {
+        return String::new();
+    };
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|part| part.get("type").and_then(serde_json::Value::as_str) == Some("text"))
+        .filter_map(|part| part.get("text").and_then(serde_json::Value::as_str))
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn message_has_tool(content_json: &str, name: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(content_json) else {
+        return false;
+    };
+    value.as_array().into_iter().flatten().any(|part| {
+        part.get("type").and_then(serde_json::Value::as_str) == Some("tool")
+            && part.get("name").and_then(serde_json::Value::as_str) == Some(name)
+    })
 }
 
 fn parse_web_search_args(raw: &str) -> Option<String> {
@@ -2053,10 +2244,7 @@ async fn execute_tool_calls(
     state: &AppState,
     run: &eggui_core::RunRecord,
     calls: Vec<ToolCallReady>,
-    search_hits: &mut HashMap<String, Evidence>,
-    focus: &str,
-    search_count: &mut u32,
-    fetch_count: &mut u32,
+    tools: &mut ToolRunState,
 ) -> Result<Vec<ChatMessage>, ()> {
     let conversation_id = run.conversation_id.clone();
     let run_id = run.id.clone();
@@ -2087,7 +2275,7 @@ async fn execute_tool_calls(
                 });
                 continue;
             }
-            if *search_count >= 2 {
+            if tools.search_count >= tools.budget.searches {
                 let msg = "Search budget exhausted for this run.";
                 let sequence = next_event_sequence(state, &run_id).await?;
                 append_run_event(
@@ -2112,7 +2300,7 @@ async fn execute_tool_calls(
                 });
                 continue;
             }
-            *search_count += 1;
+            tools.search_count += 1;
             let sequence = next_event_sequence(state, &run_id).await?;
             append_run_event(
                 state,
@@ -2129,7 +2317,10 @@ async fn execute_tool_calls(
             )
             .await?;
             let client = state.eggsearch.as_ref().unwrap();
-            match client.search(&query, 5).await {
+            match client
+                .search(&query, tools.budget.max_results, tools.budget.excerpt_count)
+                .await
+            {
                 Ok((items, warnings)) => {
                     let records: Vec<WebEvidence> = items
                         .iter()
@@ -2148,7 +2339,9 @@ async fn execute_tool_calls(
                     }
                     for ev in &items {
                         if let Ok(parsed) = url::Url::parse(&ev.url) {
-                            search_hits.insert(canonical_http_url(&parsed), ev.clone());
+                            tools
+                                .search_hits
+                                .insert(canonical_http_url(&parsed), ev.clone());
                         }
                         let _ = state
                             .store
@@ -2167,9 +2360,13 @@ async fn execute_tool_calls(
                     }
                     for ev in &items {
                         payload.push_str(&format!(
-                            "[source:{}] {}\nURL: {}\n{}\n\n",
+                            "[source:{}] {}\nURL: {}\n{}\n",
                             ev.id, ev.title, ev.url, ev.snippet
                         ));
+                        for excerpt in &ev.excerpts {
+                            payload.push_str(&format!("Excerpt: {excerpt}\n"));
+                        }
+                        payload.push('\n');
                     }
                     if !warnings.is_empty() {
                         payload.push_str(&format!("Warnings: {}\n", warnings.join(" | ")));
@@ -2215,7 +2412,8 @@ async fn execute_tool_calls(
                 });
                 continue;
             }
-            let Some(hit) = search_hits
+            let Some(hit) = tools
+                .search_hits
                 .values()
                 .find(|ev| url_matches_hit(&url, &ev.url))
                 .cloned()
@@ -2229,7 +2427,7 @@ async fn execute_tool_calls(
                 });
                 continue;
             };
-            if *fetch_count >= 2 {
+            if tools.fetch_count >= tools.budget.fetches {
                 let msg = "Fetch budget exhausted for this run.";
                 let sequence = next_event_sequence(state, &run_id).await?;
                 append_run_event(
@@ -2254,7 +2452,7 @@ async fn execute_tool_calls(
                 });
                 continue;
             }
-            *fetch_count += 1;
+            tools.fetch_count += 1;
             let sequence = next_event_sequence(state, &run_id).await?;
             append_run_event(
                 state,
@@ -2271,7 +2469,7 @@ async fn execute_tool_calls(
             )
             .await?;
             let client = state.eggsearch.as_ref().unwrap();
-            match client.fetch(&url, focus).await {
+            match client.fetch(&url, &tools.focus).await {
                 Ok((content, sha256)) => {
                     if !state
                         .store
@@ -2396,18 +2594,23 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
         .ok_or(())?;
     let model_web_search = conversation.conversation.model_web_search;
     let web_search_enabled = state.store.web_search_enabled().await.unwrap_or(false);
-    let eggsearch_ready = if model_web_search && web_search_enabled {
+    let eggsearch_tools = if model_web_search && web_search_enabled {
         match &state.eggsearch {
-            Some(client) => tokio::time::timeout(std::time::Duration::from_secs(2), client.probe())
-                .await
-                .is_ok_and(|result| result.is_ok()),
-            None => false,
+            Some(client) => {
+                match tokio::time::timeout(std::time::Duration::from_secs(2), client.probe()).await
+                {
+                    Ok(Ok(info)) => info.tools,
+                    _ => Vec::new(),
+                }
+            }
+            None => Vec::new(),
         }
     } else {
-        false
+        Vec::new()
     };
+    let eggsearch_ready = !eggsearch_tools.is_empty();
 
-    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
     state
         .cancellations
         .lock()
@@ -2418,15 +2621,60 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
         run_id: run.id.clone(),
     };
 
+    let (latest_prompt, deep_requested) =
+        latest_user_prompt(&state, &run).await.unwrap_or_default();
+    let deep_research_ready = eggsearch_tools.iter().any(|tool| tool == "research_search")
+        && eggsearch_tools.iter().any(|tool| tool == "batch_fetch");
+    let budget = if deep_requested {
+        DEEP_RESEARCH_BUDGET
+    } else {
+        STANDARD_TOOL_BUDGET
+    };
+    let mut deep_brief: Option<String> = None;
+    let mut deep_searches = 0;
+    let mut deep_fetches = 0;
+    if deep_requested {
+        if *cancel_rx.borrow() {
+            drop(removal);
+            return Ok(());
+        }
+        if eggsearch_ready && deep_research_ready {
+            let query = if latest_prompt.trim().is_empty() {
+                "Provide a multi-source research synthesis for the current conversation."
+            } else {
+                latest_prompt.as_str()
+            };
+            let outcome = tokio::select! {
+                _ = cancel_rx.changed() => {
+                    drop(removal);
+                    return Ok(());
+                }
+                outcome = deep_research::run(&state, &run, query) => outcome,
+            };
+            deep_searches = 1;
+            deep_fetches = outcome.fetched.min(budget.fetches as usize) as u32;
+            deep_brief = Some(outcome.brief);
+        } else {
+            deep_brief = Some(if eggsearch_ready {
+                deep_research::unavailable(&state, &run).await.brief
+            } else {
+                "Deep research was requested, but web search is unavailable or disabled. Answer from the conversation and state any material limitation.".into()
+            });
+        }
+    }
     let selected_evidence = state
         .store
         .run_web_evidence(run.id.clone())
         .await
         .unwrap_or_default();
     let mut extra: Vec<ChatMessage> = Vec::new();
-    let mut search_hits: HashMap<String, Evidence> = HashMap::new();
-    let mut search_count: u32 = 0;
-    let mut fetch_count: u32 = 0;
+    let mut tool_state = ToolRunState {
+        search_hits: HashMap::new(),
+        focus: String::new(),
+        search_count: deep_searches,
+        fetch_count: deep_fetches,
+        budget,
+    };
     let mut provider_rounds: u32 = 0;
     let mut allow_tools = eggsearch_ready;
 
@@ -2435,30 +2683,36 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
             drop(removal);
             return Ok(());
         }
-        let base_messages =
-            match branch_messages_for_provider(&state, &run, &selected_evidence).await {
-                Ok(base) => base,
-                Err(message) => {
-                    let run_row = run_refresh(&state, &run.id).await?;
-                    let sequence = run_row.last_sequence.saturating_add(1);
-                    append_run_event(
-                        &state,
-                        GenerationEvent {
-                            version: eggui_core::GENERATION_EVENT_VERSION,
-                            run_id: run.id.clone(),
-                            sequence,
-                            event: GenerationEventKind::Failed {
-                                code: "context_build_failed".into(),
-                                message,
-                            },
+        let base_messages = match branch_messages_for_provider(
+            &state,
+            &run,
+            &selected_evidence,
+            deep_brief.as_deref(),
+        )
+        .await
+        {
+            Ok(base) => base,
+            Err(message) => {
+                let run_row = run_refresh(&state, &run.id).await?;
+                let sequence = run_row.last_sequence.saturating_add(1);
+                append_run_event(
+                    &state,
+                    GenerationEvent {
+                        version: eggui_core::GENERATION_EVENT_VERSION,
+                        run_id: run.id.clone(),
+                        sequence,
+                        event: GenerationEventKind::Failed {
+                            code: "context_build_failed".into(),
+                            message,
                         },
-                    )
-                    .await?;
-                    drop(removal);
-                    return Ok(());
-                }
-            };
-        let focus = user_message_focus_for_tools(&base_messages);
+                    },
+                )
+                .await?;
+                drop(removal);
+                return Ok(());
+            }
+        };
+        tool_state.focus = user_message_focus_for_tools(&base_messages);
         let mut messages = base_messages;
         messages.extend(extra.iter().cloned());
         if context_exceeds_budget(&messages) {
@@ -2481,7 +2735,7 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
             return Ok(());
         }
         provider_rounds = provider_rounds.saturating_add(1);
-        if !tools_allowed_for_round(provider_rounds) {
+        if !tools_allowed_for_round(provider_rounds, budget.provider_rounds) {
             allow_tools = false;
         }
         let run_row = run_refresh(&state, &run.id).await?;
@@ -2590,23 +2844,14 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
                     tool_calls: Some(assistant_tool_calls),
                     ..Default::default()
                 });
-                let tool_messages = match execute_tool_calls(
-                    &state,
-                    &run,
-                    calls,
-                    &mut search_hits,
-                    &focus,
-                    &mut search_count,
-                    &mut fetch_count,
-                )
-                .await
-                {
-                    Ok(messages) => messages,
-                    Err(()) => {
-                        drop(removal);
-                        return Err(());
-                    }
-                };
+                let tool_messages =
+                    match execute_tool_calls(&state, &run, calls, &mut tool_state).await {
+                        Ok(messages) => messages,
+                        Err(()) => {
+                            drop(removal);
+                            return Err(());
+                        }
+                    };
                 extra.extend(tool_messages);
                 continue;
             }
@@ -3643,12 +3888,62 @@ mod tests {
     }
 
     #[test]
-    fn provider_round_cap_omits_tools_on_the_fourth_request() {
-        assert!(tools_allowed_for_round(1));
-        assert!(tools_allowed_for_round(2));
-        assert!(tools_allowed_for_round(3));
-        assert!(!tools_allowed_for_round(4));
-        assert!(!tools_allowed_for_round(5));
+    fn provider_round_caps_omit_tools_after_the_configured_budget() {
+        assert!(tools_allowed_for_round(
+            1,
+            STANDARD_TOOL_BUDGET.provider_rounds
+        ));
+        assert!(tools_allowed_for_round(
+            7,
+            STANDARD_TOOL_BUDGET.provider_rounds
+        ));
+        assert!(!tools_allowed_for_round(
+            8,
+            STANDARD_TOOL_BUDGET.provider_rounds
+        ));
+        assert!(tools_allowed_for_round(
+            11,
+            DEEP_RESEARCH_BUDGET.provider_rounds
+        ));
+        assert!(!tools_allowed_for_round(
+            12,
+            DEEP_RESEARCH_BUDGET.provider_rounds
+        ));
+    }
+
+    #[test]
+    fn deep_research_mention_is_removed_only_as_a_standalone_token() {
+        assert_eq!(
+            strip_deep_research_marker("@deepresearch Compare runtimes"),
+            ("Compare runtimes".into(), true)
+        );
+        assert_eq!(
+            strip_deep_research_marker("Compare @DeepResearch runtimes"),
+            ("Compare runtimes".into(), true)
+        );
+        assert_eq!(
+            strip_deep_research_marker("Compare runtimes @deepresearch"),
+            ("Compare runtimes".into(), true)
+        );
+        assert_eq!(
+            strip_deep_research_marker("mail@deepresearch.example"),
+            ("mail@deepresearch.example".into(), false)
+        );
+        assert_eq!(
+            strip_deep_research_marker("@deepresearch-extra"),
+            ("@deepresearch-extra".into(), false)
+        );
+    }
+
+    #[test]
+    fn deep_research_mention_is_stripped_from_provider_text_parts() {
+        let mut content = serde_json::json!([
+            {"type": "text", "text": "@deepresearch Compare sources"},
+            {"type": "attachment", "attachment_id": "a"}
+        ]);
+        strip_deep_research_content(&mut content);
+        assert_eq!(content[0]["text"], "Compare sources");
+        assert_eq!(content[1]["type"], "attachment");
     }
 
     #[test]

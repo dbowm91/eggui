@@ -1,6 +1,6 @@
 # ADR-0002 — Narrow server-owned Eggsearch tool loop
 
-Status: accepted as a planning decision (2026-11-06); the conversation-flag defaults-off clause is superseded by ADR-0004 (2026-11-07). This authorizes Integration M002 and the provider tool-call decoding in Provider M003. It does not claim the owner has run a live OpenCode Go smoke, and it does not authorize generic MCP, a plugin runtime, or model-controlled network access.
+Status: accepted as a planning decision (2026-11-06); the conversation-flag defaults-off clause is superseded by ADR-0004 (2026-11-07), and the 2-search/2-fetch/4-round caps plus server execution ceiling are superseded by ADR-0005 (2026-11-07). This authorizes Integration M002 and the provider tool-call decoding in Provider M003. It does not claim the owner has run a live OpenCode Go smoke, and it does not authorize generic MCP, a plugin runtime, or model-controlled network access.
 
 Related: `plans/000-long-term-specification.md` trust-boundary invariant, `plans/adrs/ADR-0001-local-first-rust-server-and-compiled-web-ui.md`, `plans/implementation/integration/001-eggsearch-web-evidence.md`, `architecture/search-integration.md`, `architecture/generation-event-v1.md`.
 
@@ -32,7 +32,7 @@ Execution rules:
 - Call the tool only from assembled Chat Completions `tool_calls` after a `data: [DONE]` frame with `finish_reason: tool_calls`. EOF, a partial argument buffer, or a tool name written in assistant text is not a call. An intermediate tool round is not a completed run.
 - Reject any tool name other than the two above. Return that rejection to the model as a tool error. Do not dispatch it.
 - `web_fetch` may load only an `http` or `https` URL that this same run's `web_search` results already returned. Any other URL is a tool error.
-- Bound a run to 2 searches, 2 fetches, and 4 provider requests. The last request omits `tools` so the model can answer. A further tool call after that fails the run and keeps any partial text.
+- Bound a run to finite search, fetch, and provider-request budgets. The last request omits `tools` so the model can answer. A further tool call after that fails the run and keeps any partial text. (Current numeric profiles: ADR-0005.)
 - Tool results and page text are untrusted data. They are not appended to the owner's conversation instructions. They do not grant another tool, a shell, or a provider credential.
 - Persist fetched pages through the existing evidence tables and citation rules. Replay of stored events never executes a tool again. A restart leaves the run interrupted.
 - Stop cancels the provider stream and the in-flight Eggsearch call. The run is `cancelled`.

@@ -18,7 +18,8 @@
 | Routed workspaces and deep links | Available; `#/chat`, `#/chat/<id>`, `#/connections`, `#/settings` survive refresh and back/forward |
 | Responsive navigation | Desktop sidebar with owner profile menu; compact mobile navigation bar; focus-trapped drawer; sticky composer |
 | Command palette and message search | Available; `Cmd/Ctrl+K` and local FTS dialog |
-| Contextual instructions and web sources | Available in the responsive context panel; Eggsearch is auto-detected locally, model web search is on by default with a global Settings opt-out and per-conversation toggle, and explicit Sources search remains available |
+| Contextual instructions and web sources | Available in the responsive context panel; Eggsearch is auto-detected locally, model web search is on by default with a global Settings opt-out and per-conversation toggle, explicit Sources search remains available, and standard search has a 4/6/8 search-fetch-round budget |
+| Composer tools and deep research | Available; `+` and the inline `@` filter use a data-driven tool registry, Deep research is the default research tool, Attach files moved into that list, and deep runs use Eggsearch multi-source research plus bounded batch reading with 24 cards, 8 fetched sources, and an 8/12/12 budget |
 | Accessible component primitives | Bits UI dialogs, menus, combobox, tooltip, and command behavior behind local styling; keyboard and axe coverage in Playwright |
 | Appearance | Light, dark, cyber red, cyber green, and cyber blue themes with CSP-safe early bootstrap; Dark is true black with violet/cyan highlights and scrollbars follow the palette |
 | Feedback and destructive actions | Toast notifications, inline field errors, offline banner, confirmation dialogs, retry/stop states |

@@ -735,6 +735,7 @@ mod tests {
             .unwrap();
         store.begin_run(BeginRun {
             conversation_id: conversation.id.clone(), user_content: "include file".into(),
+            tool: None,
             attachments: vec![serde_json::json!({"type":"attachment","attachment_id":id.clone(),"name":"note.txt","media_type":"text/plain","bytes":bytes.len()})],
             evidence_ids: vec![], model_connection_id: "connection".into(), model_id: "model".into(),
         }).await.unwrap();
@@ -776,6 +777,7 @@ mod tests {
             .unwrap();
         store.begin_run(BeginRun {
             conversation_id: conversation.id, user_content: "ref".into(),
+            tool: None,
             attachments: vec![serde_json::json!({"type":"attachment","attachment_id":id.clone(),"name":"x.txt","media_type":"text/plain","bytes":1})],
             evidence_ids: vec![], model_connection_id: "connection".into(), model_id: "model".into(),
         }).await.unwrap();

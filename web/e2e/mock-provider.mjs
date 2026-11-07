@@ -15,7 +15,67 @@ const server = createServer(async (request, response) => {
     const result = rpc.method === 'initialize'
       ? { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'eggsearch-fixture', version: '0.4.4' } }
       : rpc.method === 'tools/list'
-        ? { tools: [{ name: 'web_search' }, { name: 'web_fetch' }] }
+        ? { tools: [{ name: 'web_search' }, { name: 'web_fetch' }, { name: 'research_search' }, { name: 'batch_fetch' }] }
+        : rpc.method === 'tools/call' && rpc.params.name === 'research_search'
+          ? { structuredContent: {
+            query: rpc.params.arguments.query,
+            groups: [{
+              kind: 'official_docs',
+              label: 'Official Documentation',
+              results: [{
+                id: 'src_research_fixture_1',
+                stable_id: 'src_research_fixture_1',
+                title: framed('title', 'src_research_fixture_1', 'Research fixture source'),
+                url: 'https://example.com/research-fixture',
+                snippet: framed('snippet', 'src_research_fixture_1', 'A multi-source fixture excerpt.'),
+                trust_markers: { text_framed: true, text_sanitized: true, text_truncated: false, control_chars_removed: 0, injection_hits: 0 }
+              }]
+            }, {
+              kind: 'benchmarks',
+              label: 'Benchmarks',
+              results: [{
+                id: 'src_research_fixture_2',
+                stable_id: 'src_research_fixture_2',
+                title: framed('title', 'src_research_fixture_2', 'Benchmark fixture source'),
+                url: 'https://example.org/benchmark-fixture',
+                snippet: framed('snippet', 'src_research_fixture_2', 'A second independent fixture excerpt.'),
+                trust_markers: { text_framed: true, text_sanitized: true, text_truncated: false, control_chars_removed: 0, injection_hits: 0 }
+              }]
+            }],
+            claims: [{
+              id: 'claim_fixture',
+              text: 'Fixture claim corroborated by two sources',
+              confidence: 'medium',
+              supporting_source_ids: ['src_research_fixture_1', 'src_research_fixture_2'],
+              conflicting_source_ids: [],
+              missing_evidence: []
+            }],
+            evidence_gaps: [{ kind: 'no_primary_source', message: 'No counterpoint source found' }],
+            conflict_indicator: { conflict_count: 0, has_conflicts: false },
+            suggested_fetches: [
+              { url: 'https://example.com/research-fixture', source_id: 'src_research_fixture_1' },
+              { url: 'https://example.org/benchmark-fixture', source_id: 'src_research_fixture_2' }
+            ],
+            structured_warnings: [],
+            retrieval_status: { has_failures: false, has_absences: false }
+          } }
+        : rpc.method === 'tools/call' && rpc.params.name === 'batch_fetch'
+          ? { structuredContent: {
+            fetched: Array.isArray(rpc.params.arguments.items) ? rpc.params.arguments.items.length : 0,
+            failed: 0,
+            results: (rpc.params.arguments.items ?? []).map((item, index) => ({
+              index,
+              ok: true,
+              label: item.url,
+              response: {
+                fetched: true,
+                final_url: item.url,
+                text: framed('text', item.url, `Focused research text ${index + 1}`),
+                focus: { chunks: [{ text: `Focused research chunk ${index + 1}` }] },
+                trust_markers: { text_framed: true, text_sanitized: true, text_truncated: false, control_chars_removed: 0, injection_hits: 0 }
+              }
+            }))
+          } }
         : rpc.method === 'tools/call' && rpc.params.name === 'web_search'
           ? { structuredContent: {
             query: rpc.params.arguments.query,
@@ -49,7 +109,7 @@ const server = createServer(async (request, response) => {
   }
   if (request.url === '/v1/models' && request.method === 'GET') {
     response.writeHead(200, { 'Content-Type': 'application/json' });
-    response.end(JSON.stringify({ data: ['fixture-model', 'slow-model', 'throttle-model', 'markdown-model', 'tool-loop-model'].map(id => ({ id, owned_by: 'eggui-e2e' })) }));
+    response.end(JSON.stringify({ data: ['fixture-model', 'slow-model', 'throttle-model', 'markdown-model', 'tool-loop-model', 'multi-search-model'].map(id => ({ id, owned_by: 'eggui-e2e' })) }));
     return;
   }
   if (request.url === '/__test/reset') {
@@ -79,6 +139,24 @@ const server = createServer(async (request, response) => {
   lastRequest = body;
   if (body.model === 'throttle-model' || body.model === 'retry-model' && ++retryAttempts === 1) {
     response.writeHead(429).end();
+    return;
+  }
+  if (body.model === 'multi-search-model') {
+    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    response.flushHeaders();
+    if (toolMessages.length < 5) {
+      const call = { id: `call_budget_${toolMessages.length + 1}`, type: 'function', function: { name: 'web_search', arguments: JSON.stringify({ query: `budget fixture ${toolMessages.length + 1}` }) } };
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, ...call }] } }] })}\n\n`);
+      await wait(20);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+    response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Search budget fixture complete.' }, finish_reason: null }] })}\n\n`);
+    await wait(20);
+    response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+    response.end('data: [DONE]\n\n');
     return;
   }
   if (body.model === 'tool-loop-model') {

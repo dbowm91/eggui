@@ -43,6 +43,7 @@ impl From<rusqlite::Error> for StoreError {
 pub struct BeginRun {
     pub conversation_id: String,
     pub user_content: String,
+    pub tool: Option<String>,
     pub attachments: Vec<serde_json::Value>,
     pub evidence_ids: Vec<String>,
     pub model_connection_id: String,
@@ -695,8 +696,12 @@ impl Store {
         conversation_id: String,
         message_id: String,
         content: String,
+        tool: Option<String>,
     ) -> Result<BranchRecord, StoreError> {
-        if content.trim().is_empty() || content.len() > 1024 * 1024 {
+        if content.trim().is_empty()
+            || content.len() > 1024 * 1024
+            || tool.as_deref().is_some_and(|tool| tool != "deepresearch")
+        {
             return Err(StoreError(
                 "Edited message must contain 1 to 1,048,576 bytes.".into(),
             ));
@@ -711,7 +716,11 @@ impl Store {
             let name = format!("Edit {}", count);
             transaction.execute("INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms,parent_branch_id,fork_message_id) VALUES(?1,?2,?3,?4,?5,?6,?7)", params![branch_id,conversation_id,name,parent_id,now,source_branch,message_id])?;
             let new_message_id = Uuid::new_v4().to_string();
-            let content_json = serde_json::json!([{ "type":"text", "text": content }]).to_string();
+            let mut parts = vec![serde_json::json!({ "type":"text", "text": content })];
+            if let Some(tool) = tool.as_deref() {
+                parts.push(serde_json::json!({ "type":"tool", "name": tool }));
+            }
+            let content_json = serde_json::Value::Array(parts).to_string();
             transaction.execute("INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES(?1,?2,?3,?4,'user',?5,?6)", params![new_message_id,conversation_id,branch_id,parent_id,content_json,now])?;
             transaction.execute("UPDATE branches SET tip_message_id=?2 WHERE id=?1", params![branch_id,new_message_id])?;
             transaction.execute("UPDATE conversations SET selected_branch_id=?2,updated_at_ms=?3 WHERE id=?1", params![conversation_id,branch_id,now])?;
@@ -1027,6 +1036,10 @@ impl Store {
 
     pub async fn begin_run(&self, request: BeginRun) -> Result<StartedRun, StoreError> {
         if request.user_content.len() > 1024 * 1024
+            || request
+                .tool
+                .as_deref()
+                .is_some_and(|tool| tool != "deepresearch")
             || request.attachments.len() > 8
             || request.evidence_ids.len() > 5
             || request.model_id.trim().is_empty()
@@ -1049,6 +1062,9 @@ impl Store {
             let message_id = Uuid::new_v4().to_string();
             let title_candidate = first_text(&request.user_content);
             let mut parts = vec![serde_json::json!({ "type":"text", "text": request.user_content })];
+            if let Some(tool) = request.tool.as_deref() {
+                parts.push(serde_json::json!({ "type":"tool", "name": tool }));
+            }
             parts.extend(request.attachments.iter().cloned());
             let content_json = serde_json::Value::Array(parts).to_string();
             transaction.execute("INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES(?1,?2,?3,?4,'user',?5,?6)", params![message_id, request.conversation_id, branch_id, parent_message_id, content_json, now])?;
@@ -2029,6 +2045,7 @@ mod tests {
             .begin_run(BeginRun {
                 conversation_id: conversation_id.into(),
                 user_content: "Explain local storage".into(),
+                tool: None,
                 attachments: vec![],
                 evidence_ids: vec![],
                 model_connection_id: "connection-a".into(),
@@ -2123,6 +2140,7 @@ mod tests {
             .begin_run(BeginRun {
                 conversation_id: conversation.id.clone(),
                 user_content: "Summarize source".into(),
+                tool: None,
                 attachments: vec![],
                 evidence_ids: vec!["source-1".into()],
                 model_connection_id: "connection-a".into(),
@@ -2247,6 +2265,7 @@ mod tests {
             .begin_run(BeginRun {
                 conversation_id: conversation.id.clone(),
                 user_content: "café - punctuation: v1".into(),
+                tool: None,
                 attachments: vec![],
                 evidence_ids: vec![],
                 model_connection_id: "connection".into(),
@@ -2270,6 +2289,7 @@ mod tests {
                 conversation.id.clone(),
                 original_id.clone(),
                 "café edited".into(),
+                None,
             )
             .await
             .unwrap();
@@ -2419,6 +2439,7 @@ mod tests {
             .begin_run(BeginRun {
                 conversation_id: conversation.id.clone(),
                 user_content: "later prompt".into(),
+                tool: None,
                 attachments: vec![],
                 evidence_ids: vec![],
                 model_connection_id: "connection".into(),
@@ -2491,6 +2512,7 @@ mod tests {
         let started = store.begin_run(BeginRun {
             conversation_id: conversation.id.clone(),
             user_content: "describe this picture".into(),
+            tool: None,
             attachments: vec![serde_json::json!({"type":"attachment","attachment_id":attachment_id,"name":"picture.png","media_type":"image/png","bytes":12})],
             evidence_ids: vec![],
             model_connection_id: "local".into(),
@@ -2531,6 +2553,7 @@ mod tests {
             .begin_run(BeginRun {
                 conversation_id: conversation.id.clone(),
                 user_content: "searchable portfolio phrase".into(),
+                tool: None,
                 attachments: vec![],
                 evidence_ids: vec![],
                 model_connection_id: "connection-id-only".into(),
@@ -2732,6 +2755,7 @@ mod tests {
             .begin_run(BeginRun {
                 conversation_id: conversation.id.clone(),
                 user_content: "Cite a source".into(),
+                tool: None,
                 attachments: vec![],
                 evidence_ids: vec!["source-a".into()],
                 model_connection_id: "connection-a".into(),
@@ -2840,6 +2864,7 @@ mod tests {
                 conversation.id.clone(),
                 original.user_message.id.clone(),
                 "edited prompt".into(),
+                None,
             )
             .await
             .unwrap();
@@ -3080,6 +3105,7 @@ mod tests {
         let request = BeginRun {
             conversation_id: conversation.id,
             user_content: "parallel".into(),
+            tool: None,
             attachments: vec![],
             evidence_ids: vec![],
             model_connection_id: "connection-a".into(),
@@ -3122,6 +3148,7 @@ mod tests {
             .begin_run(BeginRun {
                 conversation_id: conversation.id,
                 user_content: "ninth active run".into(),
+                tool: None,
                 attachments: vec![],
                 evidence_ids: vec![],
                 model_connection_id: "connection-a".into(),

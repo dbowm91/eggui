@@ -1,14 +1,21 @@
 <script lang="ts">
-  import { Tooltip } from 'bits-ui';
-  import { CircleStop, Globe2, Image, Paperclip, Send, X } from '@lucide/svelte';
+  import { flushSync } from 'svelte';
+  import { DropdownMenu, Tooltip } from 'bits-ui';
+  import { CircleStop, Globe2, Image, Paperclip, Plus, Send, Telescope, X } from '@lucide/svelte';
   import { app } from '../../app-state.svelte';
   import { formatBytes } from '../../format';
+  import { composerTools, filterTools, mentionAt, toolMention, type ComposerTool } from '../../tools';
   import Button from '../ui/Button.svelte';
   import ModelPicker from './ModelPicker.svelte';
 
   let textarea = $state<HTMLTextAreaElement | undefined>(undefined);
+  let fileInput = $state<HTMLInputElement | undefined>(undefined);
   let dragging = $state(false);
+  let toolMenuOpen = $state(false);
+  let mention = $state<{ start: number; query: string } | null>(null);
+  let mentionIndex = $state(0);
   const webSearchOn = $derived(Boolean(app.conversationDetail?.conversation.model_web_search));
+  const mentionTools = $derived(mention ? filterTools(mention.query) : []);
 
   $effect(() => {
     app.messageDraft;
@@ -22,16 +29,152 @@
     dragging = false;
     app.dropAttachments(event);
   }
+
+  function toolStatus(tool: ComposerTool): { available: boolean; reason: string } {
+    if (tool.kind === 'research') {
+      if (!app.online) return { available: false, reason: 'The local server is offline.' };
+      if (app.isGenerating) return { available: false, reason: 'Wait for the current response.' };
+      if (!app.webSearchEnabled) return { available: false, reason: 'Web search is turned off in Settings.' };
+      if (!app.eggsearchEnabled) return { available: false, reason: app.eggsearchMessage || 'Eggsearch is unavailable.' };
+      if (!app.eggsearchTools.includes('research_search') || !app.eggsearchTools.includes('batch_fetch')) {
+        return { available: false, reason: 'This Eggsearch version does not expose multi-source research tools.' };
+      }
+      if (app.conversationDetail && !app.conversationDetail.conversation.model_web_search) {
+        return { available: false, reason: 'Web search is turned off for this chat.' };
+      }
+      return { available: true, reason: tool.description };
+    }
+    if (!app.online) return { available: false, reason: 'The local server is offline.' };
+    if (!app.selectedConversationId) return { available: false, reason: 'Start a chat before attaching files.' };
+    if (app.editingMessageId) return { available: false, reason: 'Attachments are unavailable while editing.' };
+    if (app.pendingAttachments.length >= 8) return { available: false, reason: 'Remove a file before adding more.' };
+    return { available: true, reason: tool.description };
+  }
+
+  function updateMention() {
+    if (!textarea) return;
+    const found = mentionAt(app.messageDraft, textarea.selectionStart ?? app.messageDraft.length);
+    mention = found;
+    if (found) mentionIndex = 0;
+  }
+
+  function insertTool(tool: ComposerTool) {
+    if (tool.kind === 'attachment') {
+      if (mention) removeMentionText();
+      mention = null;
+      toolMenuOpen = false;
+      fileInput?.click();
+      return;
+    }
+    const element = textarea;
+    const value = app.messageDraft;
+    const start = mention?.start ?? element?.selectionStart ?? value.length;
+    const end = mention ? (element?.selectionStart ?? start) : (element?.selectionEnd ?? start);
+    const before = value.slice(0, start);
+    const after = value.slice(end).replace(/^\s+/, '');
+    const spacer = before && !/\s$/.test(before) ? ' ' : '';
+    const next = `${before}${spacer}${toolMention(tool)}${after}`;
+    const caret = before.length + spacer.length + toolMention(tool).length;
+    flushSync(() => {
+      app.messageDraft = next;
+      mention = null;
+      toolMenuOpen = false;
+    });
+    app.saveDraftValue(next);
+    if (element) {
+      element.focus();
+      element.setSelectionRange(caret, caret);
+    }
+  }
+
+  function removeMentionText() {
+    if (!mention || !textarea) return;
+    const cursor = textarea.selectionStart ?? app.messageDraft.length;
+    const next = `${app.messageDraft.slice(0, mention.start)}${app.messageDraft.slice(cursor)}`;
+    app.messageDraft = next;
+    app.saveDraftValue(next);
+    mention = null;
+  }
+
+  function chooseMention(index: number) {
+    const tool = mentionTools[index];
+    if (!tool) return;
+    if (!toolStatus(tool).available) return;
+    insertTool(tool);
+  }
+
+  function handleKeydown(event: KeyboardEvent) {
+    if (mention) {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        mentionIndex = Math.min(mentionIndex + 1, Math.max(mentionTools.length - 1, 0));
+        return;
+      }
+      if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        mentionIndex = Math.max(mentionIndex - 1, 0);
+        return;
+      }
+      if ((event.key === 'Enter' || event.key === 'Tab') && mentionTools.length) {
+        event.preventDefault();
+        chooseMention(mentionIndex);
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        mention = null;
+        return;
+      }
+    }
+    app.composerKey(event);
+  }
 </script>
 
 <form
   class="composer"
   class:is-dragging={dragging}
-  onsubmit={(event) => void app.sendMessage(event)}
+  onsubmit={(event) => {
+    mention = null;
+    toolMenuOpen = false;
+    void app.sendMessage(event);
+  }}
   ondragover={(event) => { event.preventDefault(); dragging = true; }}
   ondragleave={() => { dragging = false; }}
   ondrop={drop}
 >
+  {#if mention}
+    <div class="composer-tool-picker" role="listbox" aria-label="Tools" id="composer-tool-list">
+      <p class="tool-picker-label">Tools</p>
+      {#each mentionTools as tool, index (tool.id)}
+        {@const status = toolStatus(tool)}
+        <button
+          class="tool-picker-item"
+          class:is-active={index === mentionIndex}
+          id="composer-tool-{tool.id}"
+          type="button"
+          role="option"
+          aria-selected={index === mentionIndex}
+          disabled={!status.available}
+          onmousedown={(event) => event.preventDefault()}
+          onclick={() => insertTool(tool)}
+          onmousemove={() => (mentionIndex = index)}
+        >
+          <span class="tool-picker-icon">
+            {#if tool.kind === 'research'}<Telescope class="icon-sm" aria-hidden="true" />{:else}<Paperclip class="icon-sm" aria-hidden="true" />{/if}
+          </span>
+          <span class="tool-picker-copy">
+            <strong>{tool.label}</strong>
+            <small>{status.available ? tool.description : status.reason}</small>
+          </span>
+          <span class="tool-picker-mention">@{tool.mention}</span>
+        </button>
+      {/each}
+      {#if !mentionTools.length}
+        <p class="hint tool-picker-empty">No tools match “{mention.query}”.</p>
+      {/if}
+    </div>
+  {/if}
+
   {#if app.editingMessageId}
     <div class="composer-edit">
       <span>Editing a previous prompt</span>
@@ -67,12 +210,18 @@
     class="composer-textarea"
     bind:this={textarea}
     bind:value={app.messageDraft}
-    oninput={(event) => app.saveDraft(event)}
-    onkeydown={(event) => app.composerKey(event)}
+    oninput={(event) => { app.saveDraft(event); updateMention(); }}
+    onkeydown={handleKeydown}
+    onclick={updateMention}
+    onkeyup={(event) => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) updateMention(); }}
     rows="1"
     maxlength="1000000"
     placeholder="Ask anything…"
     disabled={!app.online}
+    aria-autocomplete="list"
+    aria-haspopup="listbox"
+    aria-controls={mention ? 'composer-tool-list' : undefined}
+    aria-activedescendant={mention && mentionTools[mentionIndex] ? `composer-tool-${mentionTools[mentionIndex].id}` : undefined}
   ></textarea>
 
   {#if app.contextBytes > app.contextLimitBytes}
@@ -84,6 +233,7 @@
       <input
         id="attachment-input"
         class="sr-only"
+        bind:this={fileInput}
         type="file"
         multiple
         accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,text/plain,application/octet-stream"
@@ -91,11 +241,39 @@
         onchange={(event) => void app.addAttachments(event)}
         disabled={!app.online || Boolean(app.editingMessageId) || app.pendingAttachments.length >= 8}
       />
-      <label class="btn btn--ghost btn--icon btn--sm attach-button" for="attachment-input" title="Attach files">
-        <Paperclip class="icon-sm" aria-hidden="true" />
-        <span class="sr-only">Attach files</span>
-      </label>
     {/if}
+    <DropdownMenu.Root bind:open={toolMenuOpen}>
+      <DropdownMenu.Trigger
+        class="btn btn--ghost btn--icon btn--sm tool-menu-trigger"
+        aria-label="Tools and attachments"
+        title="Tools and attachments"
+        disabled={!app.online || app.isGenerating}
+      >
+        <Plus class="icon-sm" aria-hidden="true" />
+      </DropdownMenu.Trigger>
+      <DropdownMenu.Content class="menu-content tool-menu" side="top" sideOffset={8} align="start">
+        <DropdownMenu.Group>
+          <DropdownMenu.GroupHeading class="menu-label">Tools</DropdownMenu.GroupHeading>
+          {#each composerTools as tool (tool.id)}
+            {@const status = toolStatus(tool)}
+            <DropdownMenu.Item
+              class="menu-item tool-menu-item"
+              disabled={!status.available}
+              onclick={() => insertTool(tool)}
+            >
+              <span class="tool-menu-icon">
+                {#if tool.kind === 'research'}<Telescope class="icon-sm" aria-hidden="true" />{:else}<Paperclip class="icon-sm" aria-hidden="true" />{/if}
+              </span>
+              <span class="tool-menu-copy">
+                <strong>{tool.label}</strong>
+                <small>{status.available ? tool.description : status.reason}</small>
+              </span>
+              {#if tool.kind === 'research'}<kbd>@{tool.mention}</kbd>{/if}
+            </DropdownMenu.Item>
+          {/each}
+        </DropdownMenu.Group>
+      </DropdownMenu.Content>
+    </DropdownMenu.Root>
     {#if app.eggsearchEnabled && app.webSearchEnabled && app.selectedConversationId}
       <button
         class="btn btn--ghost btn--sm web-toggle"

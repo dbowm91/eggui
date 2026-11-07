@@ -60,6 +60,7 @@ import { router, type Route } from './router.svelte';
 import { theme } from './theme.svelte';
 import { renderMarkdown } from './markdown';
 import { groupConversations, type ConversationGroup } from './format';
+import { splitDeepResearchMention } from './tools';
 
 type ConnectionForm = {
   name: string;
@@ -127,6 +128,7 @@ export class AppState {
   webSearchEnabled = $state(true);
   webSearchSettingBusy = $state(false);
   eggsearchMessage = $state('');
+  eggsearchTools = $state<string[]>([]);
   eggsearchEndpoint = $state('');
   eggsearchVersion = $state('');
   webSearchQuery = $state('');
@@ -216,7 +218,7 @@ export class AppState {
     return this.online
       && Boolean(this.selectedConnectionId)
       && Boolean(this.selectedModelId)
-      && Boolean(this.messageDraft.trim())
+      && Boolean(splitDeepResearchMention(this.messageDraft).content.trim())
       && !this.isGenerating;
   }
 
@@ -302,6 +304,7 @@ export class AppState {
     this.eggsearchEnabled = status.enabled;
     this.eggsearchConfigured = status.configured;
     this.eggsearchMessage = status.message || (status.enabled ? 'Web search is ready.' : 'Web search is unavailable.');
+    this.eggsearchTools = status.tools ?? [];
     this.eggsearchEndpoint = status.endpoint ?? '';
     this.eggsearchVersion = status.server_version ?? '';
   }
@@ -313,6 +316,7 @@ export class AppState {
       this.applyEggsearchStatus(await eggsearchStatus());
     } catch (cause) {
       this.eggsearchEnabled = false;
+      this.eggsearchTools = [];
       this.eggsearchMessage = this.message(cause);
     } finally {
       this.eggsearchBusy = false;
@@ -723,6 +727,7 @@ export class AppState {
     event?.preventDefault();
     if (!this.canSend) return;
     this.runError = '';
+    const directive = splitDeepResearchMention(this.messageDraft);
     try {
       if (!this.selectedConversationId) {
         const draft = this.messageDraft;
@@ -734,13 +739,14 @@ export class AppState {
       }
       let run: Run;
       if (this.editingMessageId) {
-        const branch = await createEditMessage(this.selectedConversationId, this.editingMessageId, this.messageDraft);
+        const branch = await createEditMessage(this.selectedConversationId, this.editingMessageId, directive.content, directive.tool);
         await this.refreshCurrentConversation();
         run = await generateFromMessage(branch.tip_message_id!, this.selectedConnectionId, this.selectedModelId);
         this.editingMessageId = '';
       } else {
         run = await startRun(this.selectedConversationId, {
-          user_content: this.messageDraft,
+          user_content: directive.content,
+          tool: directive.tool,
           attachment_ids: this.pendingAttachments.map(item => item.id),
           evidence_ids: this.selectedEvidenceIds,
           model_connection_id: this.selectedConnectionId,
@@ -1058,6 +1064,16 @@ export class AppState {
     }
   }
 
+  messageTools(contentJson: string) {
+    try {
+      return (JSON.parse(contentJson) as Array<{ type?: string; name?: string }>)
+        .filter(part => part.type === 'tool' && part.name)
+        .map(part => part.name!);
+    } catch {
+      return [];
+    }
+  }
+
   messageAttachments(contentJson: string) {
     try {
       return (JSON.parse(contentJson) as Array<{ type?: string; attachment_id?: string; name?: string; media_type?: string }>)
@@ -1102,9 +1118,12 @@ export class AppState {
   }
 
   saveDraft(event: Event) {
+    this.saveDraftValue((event.currentTarget as HTMLTextAreaElement).value);
+  }
+
+  saveDraftValue(content: string) {
     if (!this.selectedConversationId) return;
     const id = this.selectedConversationId;
-    const content = (event.currentTarget as HTMLTextAreaElement).value;
     this.store(`eggui.draft.${id}`, content);
     if (this.draftSaveTimer) clearTimeout(this.draftSaveTimer);
     this.draftSaveTimer = setTimeout(() => { void saveDraftApi(id, content).catch(() => {}); }, 300);

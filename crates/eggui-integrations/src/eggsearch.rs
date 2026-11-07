@@ -11,6 +11,8 @@ use tokio::sync::Mutex;
 pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:11320/mcp";
 const MAX_RPC_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SNAPSHOT_CHARS: usize = 12_000;
+const MAX_DEEP_FETCH_CHARS: usize = 6_000;
+const MAX_DEEP_FETCH_ITEMS: usize = 8;
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-03-26", "2025-06-18"];
 const REQUIRED_TOOLS: &[&str] = &["web_search", "web_fetch"];
 
@@ -20,11 +22,45 @@ pub struct Evidence {
     pub title: String,
     pub url: String,
     pub snippet: String,
+    pub excerpts: Vec<String>,
     pub trust: String,
     pub fetched: bool,
     pub content_snapshot: Option<String>,
     pub snapshot_sha256: Option<String>,
     pub fetched_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResearchGroup {
+    pub kind: String,
+    pub label: String,
+    pub sources: Vec<Evidence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResearchClaim {
+    pub text: String,
+    pub confidence: String,
+    pub supporting_source_ids: Vec<String>,
+    pub conflicting_source_ids: Vec<String>,
+    pub missing_evidence: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResearchReport {
+    pub groups: Vec<ResearchGroup>,
+    pub claims: Vec<ResearchClaim>,
+    pub gaps: Vec<String>,
+    pub conflicts: usize,
+    pub warnings: Vec<String>,
+    pub suggested_urls: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedDocument {
+    pub url: String,
+    pub text: String,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone)]
@@ -135,11 +171,12 @@ impl EggsearchClient {
         &self,
         query: &str,
         max_results: usize,
+        excerpt_count: usize,
     ) -> Result<(Vec<Evidence>, Vec<String>), String> {
         let value = self
             .call_tool(
                 "web_search",
-                json!({"query":query,"max_results":max_results.min(10),"response_detail":"compact"}),
+                json!({"query":query,"max_results":max_results.min(10),"excerpt_count":excerpt_count.min(3),"response_detail":"compact"}),
             )
             .await?;
         let cards = value
@@ -157,48 +194,74 @@ impl EggsearchClient {
             }
             return Ok((Vec::new(), warnings));
         }
-        let mut evidence = Vec::new();
-        for card in cards.iter().take(10) {
-            let framed_id = card.get("id").and_then(Value::as_str).unwrap_or_default();
-            let stable_id = card
-                .get("stable_id")
-                .and_then(Value::as_str)
-                .filter(|id| valid_evidence_id(id))
-                .unwrap_or(framed_id);
-            let raw_title = card
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let raw_snippet = card
-                .get("snippet")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let framed = card
-                .pointer("/trust_markers/text_framed")
-                .and_then(Value::as_bool)
-                == Some(true);
-            let title = clean_framed(raw_title, "title", framed_id, framed);
-            let snippet = clean_framed(raw_snippet, "snippet", framed_id, framed);
-            let url = card.get("url").and_then(Value::as_str).unwrap_or_default();
-            if !valid_evidence_id(stable_id) || title.trim().is_empty() || !valid_source_url(url) {
-                continue;
-            }
-            evidence.push(Evidence {
-                id: stable_id.chars().take(128).collect(),
-                title: title.chars().take(500).collect(),
-                url: url.chars().take(2048).collect(),
-                snippet: snippet.chars().take(2000).collect(),
-                trust: "external_untrusted".into(),
-                fetched: false,
-                content_snapshot: None,
-                snapshot_sha256: None,
-                fetched_at_ms: None,
-            });
-        }
+        let evidence: Vec<Evidence> = cards
+            .iter()
+            .take(10)
+            .filter_map(parse_source_card)
+            .collect();
         if evidence.is_empty() && failed {
             return Err("Eggsearch search failed.".into());
         }
         Ok((evidence, warnings))
+    }
+
+    pub async fn research(&self, query: &str) -> Result<ResearchReport, String> {
+        let value = self
+            .call_tool(
+                "research_search",
+                json!({
+                    "query": query,
+                    "depth": "deep",
+                    "max_results": 24,
+                    "max_groups": 8,
+                    "max_per_group": 4,
+                    "include": ["counterpoints", "primary_sources", "recent_discussion", "security_considerations"],
+                    "response_detail": "compact"
+                }),
+            )
+            .await?;
+        parse_research_report(&value)
+    }
+
+    pub async fn batch_fetch(
+        &self,
+        urls: &[String],
+        focus: &str,
+    ) -> Result<Vec<FetchedDocument>, String> {
+        let items: Vec<Value> = urls
+            .iter()
+            .filter(|url| valid_source_url(url))
+            .take(MAX_DEEP_FETCH_ITEMS)
+            .map(|url| {
+                json!({
+                    "type": "web",
+                    "url": url,
+                    "extract_mode": "markdown",
+                    "max_chars": MAX_DEEP_FETCH_CHARS,
+                    "focus": focus.chars().take(500).collect::<String>(),
+                    "focus_max_chunks": 4,
+                    "focus_max_chars": MAX_DEEP_FETCH_CHARS
+                })
+            })
+            .collect();
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let item_count = items.len();
+        let value = self
+            .call_tool(
+                "batch_fetch",
+                json!({
+                    "items": items,
+                    "max_items": item_count,
+                    "max_chars_per_item": MAX_DEEP_FETCH_CHARS,
+                    "max_total_chars": MAX_DEEP_FETCH_CHARS * item_count,
+                    "continue_on_error": true,
+                    "response_detail": "compact"
+                }),
+            )
+            .await?;
+        Ok(parse_batch_fetch(&value))
     }
 
     pub async fn fetch(&self, url: &str, _focus: &str) -> Result<(String, String), String> {
@@ -408,6 +471,252 @@ impl EggsearchClient {
     }
 }
 
+fn parse_source_card(card: &Value) -> Option<Evidence> {
+    let framed_id = card.get("id").and_then(Value::as_str).unwrap_or_default();
+    let stable_id = card
+        .get("stable_id")
+        .and_then(Value::as_str)
+        .filter(|id| valid_evidence_id(id))
+        .unwrap_or(framed_id);
+    let raw_title = card
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let raw_snippet = card
+        .get("snippet")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let framed = card
+        .pointer("/trust_markers/text_framed")
+        .and_then(Value::as_bool)
+        == Some(true);
+    let title = clean_framed(raw_title, "title", framed_id, framed);
+    let snippet = clean_framed(raw_snippet, "snippet", framed_id, framed);
+    let excerpts = card
+        .get("excerpts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|excerpt| excerpt.get("text").and_then(Value::as_str))
+        .map(|text| clean_framed(text, "text", framed_id, framed))
+        .filter(|text| !text.trim().is_empty())
+        .take(3)
+        .map(|text| text.chars().take(500).collect())
+        .collect();
+    let url = card.get("url").and_then(Value::as_str).unwrap_or_default();
+    if !valid_evidence_id(stable_id) || title.trim().is_empty() || !valid_source_url(url) {
+        return None;
+    }
+    Some(Evidence {
+        id: stable_id.chars().take(128).collect(),
+        title: title.chars().take(500).collect(),
+        url: url.chars().take(2048).collect(),
+        snippet: snippet.chars().take(2000).collect(),
+        excerpts,
+        trust: "external_untrusted".into(),
+        fetched: false,
+        content_snapshot: None,
+        snapshot_sha256: None,
+        fetched_at_ms: None,
+    })
+}
+
+fn parse_research_report(value: &Value) -> Result<ResearchReport, String> {
+    let failed = retrieval_failed(value);
+    let warnings = search_warnings(value);
+    let groups: Vec<ResearchGroup> = value
+        .get("groups")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|group| {
+            let kind = group
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .chars()
+                .take(64)
+                .collect::<String>();
+            let label = group
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or(&kind)
+                .chars()
+                .take(120)
+                .collect::<String>();
+            let sources: Vec<Evidence> = group
+                .get("results")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(parse_source_card)
+                .take(12)
+                .collect();
+            (!sources.is_empty()).then_some(ResearchGroup {
+                kind,
+                label,
+                sources,
+            })
+        })
+        .take(8)
+        .collect();
+    if groups.is_empty() && failed {
+        return Err("Eggsearch research failed.".into());
+    }
+    let claims: Vec<ResearchClaim> = value
+        .get("claims")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|claim| {
+            let text = claim
+                .get("text")
+                .and_then(Value::as_str)?
+                .chars()
+                .take(500)
+                .collect::<String>();
+            (!text.trim().is_empty()).then_some(ResearchClaim {
+                text,
+                confidence: claim
+                    .get("confidence")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .chars()
+                    .take(32)
+                    .collect(),
+                supporting_source_ids: string_list(claim.get("supporting_source_ids"), 24),
+                conflicting_source_ids: string_list(claim.get("conflicting_source_ids"), 24),
+                missing_evidence: string_list(claim.get("missing_evidence"), 12),
+            })
+        })
+        .take(12)
+        .collect();
+    let gaps: Vec<String> = value
+        .get("evidence_gaps")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|gap| {
+            gap.get("message")
+                .and_then(Value::as_str)
+                .map(|message| message.chars().take(300).collect())
+        })
+        .take(8)
+        .collect();
+    let conflict_count = value
+        .pointer("/conflict_indicator/conflict_count")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| {
+            value
+                .get("conflicts")
+                .and_then(Value::as_array)
+                .map_or(0, |items| items.len() as u64)
+        }) as usize;
+    let has_conflicts = value
+        .pointer("/conflict_indicator/has_conflicts")
+        .and_then(Value::as_bool)
+        == Some(true);
+    let mut suggested_urls = Vec::new();
+    for fetch in value
+        .get("suggested_fetches")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let url = fetch
+            .get("url")
+            .and_then(Value::as_str)
+            .or_else(|| fetch.pointer("/batch_item/url").and_then(Value::as_str))
+            .unwrap_or_default();
+        if valid_source_url(url) && !suggested_urls.iter().any(|existing| existing == url) {
+            suggested_urls.push(url.chars().take(2048).collect::<String>());
+        }
+        if suggested_urls.len() >= 12 {
+            break;
+        }
+    }
+    Ok(ResearchReport {
+        groups,
+        claims,
+        gaps,
+        conflicts: conflict_count.max(usize::from(has_conflicts)),
+        warnings,
+        suggested_urls,
+    })
+}
+
+fn parse_batch_fetch(value: &Value) -> Vec<FetchedDocument> {
+    let mut documents = Vec::new();
+    for item in value
+        .get("results")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if item.get("ok").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        let Some(response) = item.get("response") else {
+            continue;
+        };
+        if response.get("fetched").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        let url = item
+            .get("label")
+            .and_then(Value::as_str)
+            .or_else(|| response.get("url").and_then(Value::as_str))
+            .or_else(|| response.get("final_url").and_then(Value::as_str))
+            .unwrap_or_default();
+        if !valid_source_url(url) {
+            continue;
+        }
+        let raw = focused_text(response).or_else(|| find_snapshot(response).map(str::to_owned));
+        let Some(raw) = raw else {
+            continue;
+        };
+        let framed = response
+            .pointer("/trust_markers/text_framed")
+            .and_then(Value::as_bool)
+            == Some(true);
+        let content = clean_framed(&raw, "text", url, framed)
+            .chars()
+            .take(MAX_DEEP_FETCH_CHARS)
+            .collect::<String>();
+        if content.trim().is_empty() {
+            continue;
+        }
+        let sha256 = format!("{:x}", Sha256::digest(content.as_bytes()));
+        documents.push(FetchedDocument {
+            url: url.chars().take(2048).collect(),
+            text: content,
+            sha256,
+        });
+    }
+    documents
+}
+
+fn focused_text(value: &Value) -> Option<String> {
+    let chunks = value.pointer("/focus/chunks")?.as_array()?;
+    let text = chunks
+        .iter()
+        .filter_map(|chunk| chunk.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn string_list(value: Option<&Value>, limit: usize) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .take(limit)
+        .map(|item| item.chars().take(256).collect())
+        .collect()
+}
+
 fn require_tools(tools: &[String]) -> Result<(), String> {
     for required in REQUIRED_TOOLS {
         if !tools.iter().any(|name| name == required) {
@@ -565,5 +874,90 @@ mod tests {
         });
         let warnings = search_warnings(&value);
         assert_eq!(warnings, vec!["legacy warning", "provider failed"]);
+    }
+
+    #[test]
+    fn research_reports_keep_groups_claims_gaps_and_fetch_targets() {
+        let value = json!({
+            "groups": [{
+                "kind": "official_docs",
+                "label": "Official Documentation",
+                "results": [{
+                    "id": "src_one",
+                    "stable_id": "src_one",
+                    "title": "Primary source",
+                    "url": "https://example.com/docs",
+                    "snippet": "Bounded snippet",
+                    "excerpts": [{"text": "Alternate passage"}],
+                    "trust_markers": {"text_framed": false}
+                }]
+            }],
+            "claims": [{
+                "text": "Claim supported by two sources",
+                "confidence": "medium",
+                "supporting_source_ids": ["src_one", "src_two"],
+                "conflicting_source_ids": [],
+                "missing_evidence": ["benchmark data"]
+            }],
+            "evidence_gaps": [{"message": "No benchmark source"}],
+            "conflict_indicator": {"conflict_count": 1, "has_conflicts": true},
+            "suggested_fetches": [
+                {"url": "https://example.com/docs"},
+                {"batch_item": {"url": "https://example.com/benchmark"}}
+            ],
+            "structured_warnings": [{"code": "notice", "message": "fixture warning"}]
+        });
+        let report = parse_research_report(&value).unwrap();
+        assert_eq!(report.groups.len(), 1);
+        assert_eq!(report.groups[0].sources[0].id, "src_one");
+        assert_eq!(
+            report.groups[0].sources[0].excerpts,
+            vec!["Alternate passage"]
+        );
+        assert_eq!(report.claims[0].supporting_source_ids.len(), 2);
+        assert_eq!(report.gaps, vec!["No benchmark source"]);
+        assert_eq!(report.conflicts, 1);
+        assert_eq!(
+            report.suggested_urls,
+            vec!["https://example.com/docs", "https://example.com/benchmark"]
+        );
+        assert_eq!(report.warnings, vec!["fixture warning"]);
+    }
+
+    #[test]
+    fn research_failure_without_evidence_is_not_empty_success() {
+        let value = json!({
+            "groups": [],
+            "retrieval_status": {"has_failures": true}
+        });
+        assert!(parse_research_report(&value).is_err());
+    }
+
+    #[test]
+    fn batch_fetch_prefers_focused_chunks_and_drops_failures() {
+        let value = json!({
+            "results": [{
+                "ok": true,
+                "label": "https://example.com/docs",
+                "response": {
+                    "fetched": true,
+                    "final_url": "https://example.com/docs",
+                    "text": "full text",
+                    "focus": {"chunks": [
+                        {"text": "focused one"},
+                        {"text": "focused two"}
+                    ]},
+                    "trust_markers": {"text_framed": false}
+                }
+            }, {
+                "ok": false,
+                "label": "https://example.com/failed"
+            }]
+        });
+        let documents = parse_batch_fetch(&value);
+        assert_eq!(documents.len(), 1);
+        assert_eq!(documents[0].url, "https://example.com/docs");
+        assert_eq!(documents[0].text, "focused one\n\nfocused two");
+        assert_eq!(documents[0].sha256.len(), 64);
     }
 }
