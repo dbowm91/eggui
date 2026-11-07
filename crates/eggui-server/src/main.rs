@@ -1862,7 +1862,7 @@ async fn branch_messages_for_provider(
     state: &AppState,
     run: &eggui_core::RunRecord,
     selected_evidence: &[WebEvidence],
-    deep_brief: Option<&str>,
+    deep_context: Option<&str>,
 ) -> Result<Vec<ChatMessage>, String> {
     let detail = state
         .store
@@ -1881,10 +1881,10 @@ async fn branch_messages_for_provider(
             ..Default::default()
         });
     }
-    if let Some(brief) = deep_brief {
+    if let Some(context) = deep_context {
         messages.push(ChatMessage {
             role: "system".into(),
-            content: serde_json::Value::String(brief.to_owned()),
+            content: serde_json::Value::String(context.to_owned()),
             ..Default::default()
         });
     }
@@ -1929,7 +1929,7 @@ async fn branch_messages_for_provider(
             ));
         }
         let idx =
-            usize::from(run.instructions_snapshot.is_some()) + usize::from(deep_brief.is_some());
+            usize::from(run.instructions_snapshot.is_some()) + usize::from(deep_context.is_some());
         messages.insert(
             idx,
             ChatMessage {
@@ -2630,9 +2630,8 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
     } else {
         STANDARD_TOOL_BUDGET
     };
-    let mut deep_brief: Option<String> = None;
-    let mut deep_searches = 0;
-    let mut deep_fetches = 0;
+    let mut deep_context: Option<String> = None;
+    let mut deep_cards = 0usize;
     if deep_requested {
         if *cancel_rx.borrow() {
             drop(removal);
@@ -2651,28 +2650,31 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
                 }
                 outcome = deep_research::run(&state, &run, query) => outcome,
             };
-            deep_searches = 1;
-            deep_fetches = outcome.fetched.min(budget.fetches as usize) as u32;
-            deep_brief = Some(outcome.brief);
+            deep_cards = outcome.cards;
+            deep_context = Some(outcome.context);
         } else {
-            deep_brief = Some(if eggsearch_ready {
-                deep_research::unavailable(&state, &run).await.brief
+            deep_context = Some(if eggsearch_ready {
+                deep_research::unavailable(&state, &run).await.context
             } else {
                 "Deep research was requested, but web search is unavailable or disabled. Answer from the conversation and state any material limitation.".into()
             });
         }
     }
-    let selected_evidence = state
-        .store
-        .run_web_evidence(run.id.clone())
-        .await
-        .unwrap_or_default();
+    let selected_evidence = if deep_cards > 0 {
+        Vec::new()
+    } else {
+        state
+            .store
+            .run_web_evidence(run.id.clone())
+            .await
+            .unwrap_or_default()
+    };
     let mut extra: Vec<ChatMessage> = Vec::new();
     let mut tool_state = ToolRunState {
         search_hits: HashMap::new(),
         focus: String::new(),
-        search_count: deep_searches,
-        fetch_count: deep_fetches,
+        search_count: 0,
+        fetch_count: 0,
         budget,
     };
     let mut provider_rounds: u32 = 0;
@@ -2687,7 +2689,7 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
             &state,
             &run,
             &selected_evidence,
-            deep_brief.as_deref(),
+            deep_context.as_deref(),
         )
         .await
         {

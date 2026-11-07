@@ -11,10 +11,23 @@ use tokio::sync::Mutex;
 pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:11320/mcp";
 const MAX_RPC_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SNAPSHOT_CHARS: usize = 12_000;
-const MAX_DEEP_FETCH_CHARS: usize = 6_000;
-const MAX_DEEP_FETCH_ITEMS: usize = 8;
+const MAX_DEEP_FETCH_CHARS: usize = 4_000;
+const MAX_DEEP_FETCH_ITEMS: usize = 20;
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-03-26", "2025-06-18"];
 const REQUIRED_TOOLS: &[&str] = &["web_search", "web_fetch"];
+const ALLOWED_DESIRED_SOURCE_TYPES: &[&str] = &[
+    "official_docs",
+    "reference_implementations",
+    "benchmarks",
+    "academic_or_formal_sources",
+    "design_discussions",
+    "counterpoints",
+    "security_considerations",
+    "issue_threads",
+    "release_notes",
+    "recent_news",
+    "community_discussion",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Evidence {
@@ -28,12 +41,48 @@ pub struct Evidence {
     pub content_snapshot: Option<String>,
     pub snapshot_sha256: Option<String>,
     pub fetched_at_ms: Option<i64>,
+    pub metadata: EvidenceMetadata,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EvidenceMetadata {
+    pub domain: String,
+    pub evidence_role: String,
+    pub source_kind: String,
+    pub authority: String,
+    pub confidence: String,
+    pub evidence_strength: String,
+    pub freshness: String,
+    pub relevance: String,
+    pub providers: Vec<String>,
+    pub quality_reasons: Vec<String>,
+    pub uncertainty_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupQualitySummary {
+    pub source_count: u32,
+    pub exact_evidence_count: u32,
+    pub high_confidence_count: u32,
+    pub low_confidence_count: u32,
+    pub primary_source_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResearchGapAction {
+    pub tool: String,
+    pub query: String,
+    pub priority: u8,
+    pub rationale: String,
+    pub reason_code: String,
+    pub source_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResearchGroup {
     pub kind: String,
     pub label: String,
+    pub quality_summary: GroupQualitySummary,
     pub sources: Vec<Evidence>,
 }
 
@@ -51,6 +100,7 @@ pub struct ResearchReport {
     pub groups: Vec<ResearchGroup>,
     pub claims: Vec<ResearchClaim>,
     pub gaps: Vec<String>,
+    pub gap_actions: Vec<ResearchGapAction>,
     pub conflicts: usize,
     pub warnings: Vec<String>,
     pub suggested_urls: Vec<String>,
@@ -142,6 +192,12 @@ impl EggsearchClient {
         self.endpoint.as_str()
     }
 
+    /// Creates an independent MCP session for one bounded concurrent worker.
+    /// The endpoint policy is revalidated; the original session is not shared.
+    pub fn new_session(&self) -> Result<Self, String> {
+        Self::new(self.endpoint.as_str())
+    }
+
     pub async fn probe(&self) -> Result<EggsearchInfo, String> {
         for attempt in 0..2 {
             let session = self.ensure_session().await?;
@@ -221,6 +277,43 @@ impl EggsearchClient {
             )
             .await?;
         parse_research_report(&value)
+    }
+
+    pub async fn research_perspective(
+        &self,
+        query: &str,
+        desired_source_types: &[&str],
+    ) -> Result<ResearchReport, String> {
+        let desired_source_types: Vec<&str> = desired_source_types
+            .iter()
+            .copied()
+            .filter(|kind| ALLOWED_DESIRED_SOURCE_TYPES.contains(kind))
+            .take(8)
+            .collect();
+        let value = self
+            .call_tool(
+                "research_search",
+                json!({
+                    "query": query,
+                    "depth": "deep",
+                    "max_results": 16,
+                    "max_groups": 4,
+                    "max_per_group": 4,
+                    "include": ["counterpoints", "primary_sources", "recent_discussion", "security_considerations"],
+                    "desired_source_types": desired_source_types,
+                    "response_detail": "compact"
+                }),
+            )
+            .await?;
+        parse_research_report(&value)
+    }
+
+    pub async fn research_gap(
+        &self,
+        query: &str,
+        desired_source_types: &[&str],
+    ) -> Result<ResearchReport, String> {
+        self.research_perspective(query, desired_source_types).await
     }
 
     pub async fn batch_fetch(
@@ -518,7 +611,46 @@ fn parse_source_card(card: &Value) -> Option<Evidence> {
         content_snapshot: None,
         snapshot_sha256: None,
         fetched_at_ms: None,
+        metadata: parse_source_metadata(card),
     })
+}
+
+fn parse_source_metadata(card: &Value) -> EvidenceMetadata {
+    let metadata = card.get("metadata");
+    let quality = card.get("quality");
+    let fallback_domain = Url::parse(card.get("url").and_then(Value::as_str).unwrap_or_default())
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default();
+    let bounded = |value: Option<&Value>, limit: usize| {
+        value
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .chars()
+            .take(limit)
+            .collect::<String>()
+    };
+    let domain = bounded(metadata.and_then(|value| value.get("domain")), 255).to_ascii_lowercase();
+    EvidenceMetadata {
+        domain: if domain.is_empty() {
+            fallback_domain
+        } else {
+            domain
+        },
+        evidence_role: bounded(metadata.and_then(|value| value.get("evidence_role")), 80),
+        source_kind: bounded(metadata.and_then(|value| value.get("source_kind")), 80),
+        authority: bounded(quality.and_then(|value| value.get("authority")), 40),
+        confidence: bounded(quality.and_then(|value| value.get("confidence")), 40),
+        evidence_strength: bounded(quality.and_then(|value| value.get("evidence_strength")), 60),
+        freshness: bounded(quality.and_then(|value| value.get("freshness")), 40),
+        relevance: bounded(quality.and_then(|value| value.get("relevance")), 40),
+        providers: string_list(card.get("providers"), 8),
+        quality_reasons: string_list(quality.and_then(|value| value.get("quality_reasons")), 8),
+        uncertainty_reasons: string_list(
+            quality.and_then(|value| value.get("uncertainty_reasons")),
+            8,
+        ),
+    }
 }
 
 fn parse_research_report(value: &Value) -> Result<ResearchReport, String> {
@@ -555,6 +687,7 @@ fn parse_research_report(value: &Value) -> Result<ResearchReport, String> {
             (!sources.is_empty()).then_some(ResearchGroup {
                 kind,
                 label,
+                quality_summary: parse_group_quality(group, sources.len()),
                 sources,
             })
         })
@@ -603,6 +736,60 @@ fn parse_research_report(value: &Value) -> Result<ResearchReport, String> {
         })
         .take(8)
         .collect();
+    let gap_actions: Vec<ResearchGapAction> = value
+        .get("evidence_gaps")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(|gap| {
+            gap.get("recommended_actions")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        })
+        .filter_map(|action| {
+            let query = action
+                .pointer("/input_template/query")
+                .and_then(Value::as_str)?
+                .chars()
+                .take(300)
+                .collect::<String>();
+            if query.trim().is_empty() {
+                return None;
+            }
+            Some(ResearchGapAction {
+                tool: action
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .unwrap_or("web_search")
+                    .chars()
+                    .take(40)
+                    .collect(),
+                query,
+                priority: action
+                    .get("priority")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(9) as u8,
+                rationale: action
+                    .get("rationale")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(300)
+                    .collect(),
+                reason_code: action
+                    .get("reason_code")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(80)
+                    .collect(),
+                source_ids: string_list(action.get("source_ids"), 12),
+            })
+        })
+        .take(8)
+        .collect();
     let conflict_count = value
         .pointer("/conflict_indicator/conflict_count")
         .and_then(Value::as_u64)
@@ -639,10 +826,29 @@ fn parse_research_report(value: &Value) -> Result<ResearchReport, String> {
         groups,
         claims,
         gaps,
+        gap_actions,
         conflicts: conflict_count.max(usize::from(has_conflicts)),
         warnings,
         suggested_urls,
     })
+}
+
+fn parse_group_quality(group: &Value, source_count: usize) -> GroupQualitySummary {
+    let summary = group.get("quality_summary");
+    let count = |name: &str| {
+        summary
+            .and_then(|value| value.get(name))
+            .and_then(Value::as_u64)
+            .unwrap_or_default()
+            .min(1000) as u32
+    };
+    GroupQualitySummary {
+        source_count: source_count.min(1000) as u32,
+        exact_evidence_count: count("exact_evidence_count"),
+        high_confidence_count: count("high_confidence_count"),
+        low_confidence_count: count("low_confidence_count"),
+        primary_source_count: count("primary_source_count"),
+    }
 }
 
 fn parse_batch_fetch(value: &Value) -> Vec<FetchedDocument> {
@@ -882,6 +1088,12 @@ mod tests {
             "groups": [{
                 "kind": "official_docs",
                 "label": "Official Documentation",
+                "quality_summary": {
+                    "exact_evidence_count": 1,
+                    "high_confidence_count": 1,
+                    "low_confidence_count": 0,
+                    "primary_source_count": 2
+                },
                 "results": [{
                     "id": "src_one",
                     "stable_id": "src_one",
@@ -889,6 +1101,21 @@ mod tests {
                     "url": "https://example.com/docs",
                     "snippet": "Bounded snippet",
                     "excerpts": [{"text": "Alternate passage"}],
+                    "metadata": {
+                        "domain": "example.com",
+                        "evidence_role": "official_documentation",
+                        "source_kind": "documentation"
+                    },
+                    "quality": {
+                        "authority": "high",
+                        "confidence": "medium",
+                        "evidence_strength": "exact_text",
+                        "freshness": "recent",
+                        "relevance": "strong",
+                        "quality_reasons": ["exact_path_match"],
+                        "uncertainty_reasons": ["no_timestamp"]
+                    },
+                    "providers": ["fixture"],
                     "trust_markers": {"text_framed": false}
                 }]
             }],
@@ -899,7 +1126,17 @@ mod tests {
                 "conflicting_source_ids": [],
                 "missing_evidence": ["benchmark data"]
             }],
-            "evidence_gaps": [{"message": "No benchmark source"}],
+            "evidence_gaps": [{
+                "message": "No benchmark source",
+                "recommended_actions": [{
+                    "tool": "web_search",
+                    "input_template": {"query": "official documentation"},
+                    "priority": 3,
+                    "rationale": "Find a primary source",
+                    "reason_code": "fetch_primary_source",
+                    "source_ids": ["src_one"]
+                }]
+            }],
             "conflict_indicator": {"conflict_count": 1, "has_conflicts": true},
             "suggested_fetches": [
                 {"url": "https://example.com/docs"},
@@ -914,8 +1151,19 @@ mod tests {
             report.groups[0].sources[0].excerpts,
             vec!["Alternate passage"]
         );
+        assert_eq!(
+            report.groups[0].sources[0].metadata.evidence_role,
+            "official_documentation"
+        );
+        assert_eq!(report.groups[0].sources[0].metadata.domain, "example.com");
+        assert_eq!(report.groups[0].sources[0].metadata.authority, "high");
+        assert_eq!(report.groups[0].quality_summary.source_count, 1);
+        assert_eq!(report.groups[0].quality_summary.primary_source_count, 2);
         assert_eq!(report.claims[0].supporting_source_ids.len(), 2);
         assert_eq!(report.gaps, vec!["No benchmark source"]);
+        assert_eq!(report.gap_actions.len(), 1);
+        assert_eq!(report.gap_actions[0].query, "official documentation");
+        assert_eq!(report.gap_actions[0].priority, 3);
         assert_eq!(report.conflicts, 1);
         assert_eq!(
             report.suggested_urls,

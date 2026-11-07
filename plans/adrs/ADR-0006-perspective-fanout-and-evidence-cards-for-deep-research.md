@@ -36,17 +36,17 @@ The binding constraint is query decomposition, not the single-call result cap. R
 For an explicit deep request, the server performs:
 
 1. One bounded planner request through the run's selected provider connection. The planner receives the latest user prompt, no tools, and a strict JSON contract. It returns 4–6 short, self-contained queries with a perspective label from `official`, `independent`, `counterpoint`, `recent`, or `target`.
-2. Concurrent server-owned `research_search` calls for the validated queries, each requesting 16 results, at most four groups, and four results per group. The server maps perspective labels to Eggsearch source-type hints; the planner cannot choose arbitrary tool arguments.
+2. Server-owned `research_search` calls for the validated queries, each requesting 16 results, at most four groups, and four results per group, with at most four concurrent requests and a 15-second per-call timeout. Each worker uses an independent MCP session so concurrent requests do not share a single session. The server maps perspective labels to Eggsearch source-type hints; the planner cannot choose arbitrary tool arguments.
 3. Canonical-URL and stable-ID merge, metadata-aware ranking, and selection of at most 16 sources for the first read.
 4. One `batch_fetch` of up to 20 items (16 initial plus up to four gap-fill reads), 4,000 focused characters per source, and at most two sources per registrable domain. Up to three official-documentation pages may count as one source family for independence.
 5. Deterministic evidence cards, a coverage matrix, conflicts/gaps, and one bounded gap-fill round.
 6. The existing answering model, with the existing deep follow-up budget, writes the answer from cards and a brief.
 
-Planner limits: 4–6 queries, 6–16 words each, target at most 2,000 output tokens, 16,000-character response cap, 15-second timeout, no retries, no recursion. Invalid or timed-out plans fall back to the legacy single `research_search` path with a visible warning.
+Planner limits: 4–6 queries, 6–16 words each, target at most 2,000 output tokens, 16,000-character response cap, 20-second ceiling with a 15-second p95 target, no retries, no recursion. Invalid or timed-out plans fall back to the legacy single `research_search` path with a visible warning.
 
 Fanout limits: 4–6 searches, 16 results each, 30–60 candidate sources, 16 initial reads, four gap-fill reads, 20 total. Partial failures remain visible but not fatal. Total failure falls back to the existing deep/ordinary path.
 
-Evidence limits: 24–32 cards, 700 characters per card, 16,000 characters total; brief at most 4,000 characters. Only successfully fetched sources are citable. Discovery-only sources remain local evidence but do not enter the new deep provider context.
+Evidence limits: one card per fetched source, then additional excerpts per source until 24–32 cards or the total cap. Maximum 32 cards, 700 characters per card, 16,000 characters total; brief at most 4,000 characters. Only successfully fetched sources are citable. Discovery-only sources remain local evidence but do not enter the new deep provider context.
 
 ### Provider and storage boundaries
 

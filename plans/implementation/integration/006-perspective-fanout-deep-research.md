@@ -104,7 +104,7 @@ The common pattern is discovery fanout, branch compression, a shared evidence le
 Adopt a five-stage server-owned deep pipeline:
 
 1. One bounded model-planner call producing 4–6 short, target-specific queries.
-2. Concurrent perspective searches with 16 results each.
+2. Perspective searches with 16 results each, at most four in flight.
 3. Metadata-aware merge, ranking, and 16 focused reads.
 4. Deterministic evidence cards plus one gap-fill round.
 5. Verified card-only synthesis.
@@ -138,10 +138,10 @@ ADR-0006 also records that the planner is a single one-shot provider request wit
   - `perspective` is one of `official`, `independent`, `counterpoint`, `recent`, or `target`;
   - queries are 6–16 words, self-contained, distinct, and preserve named entities;
   - server maps the perspective to known Eggsearch `desired_source_types`; the planner cannot choose arbitrary types;
-  - target at most 2,000 output tokens, with a 16,000-character response cap and 15-second timeout; observed planner runs used 1.3–1.9K output tokens.
+  - target at most 2,000 output tokens, with a 16,000-character response cap and 20-second ceiling; p95 planning latency remains gated at 15 seconds. Observed planner runs used 1.3–1.9K output tokens.
 - Validate the plan: 4–6 queries, no duplicate query text, at least one official/primary query, at least one independent query, and no query that simply repeats the full user prompt.
 - If planning fails validation or times out, skip fanout and fall back to the existing single `research_search` path with a visible warning. Do not retry recursively.
-- Run 4–6 `research_search` calls concurrently with 16 results, four groups, and four per group.
+- Run 4–6 `research_search` calls with 16 results, four groups, and four per group, with at most four concurrent workers and a 15-second per-call timeout.
 - Merge by canonical URL and stable ID; preserve the strongest metadata when duplicates appear.
 - Rank by source role, group diversity, domain diversity, accessibility, freshness, and query/group relevance.
 - Select at most 16 sources for the first read, then up to 4 additional gap-fill reads, for a total of 20.
@@ -152,7 +152,7 @@ ADR-0006 also records that the planner is a single one-shot provider request wit
 
 - Build cards deterministically from fetched focus chunks. The planner is the only additional provider request; no extraction model call is added.
 - Each card contains source ID, title, URL, domain, group, evidence role, fetched timestamp, and an exact bounded excerpt.
-- Maximum 32 cards, 700 characters per card, 16,000 characters total.
+- Build one card per fetched source, then additional excerpts per source until 24–32 cards or the 16,000-character cap. Maximum 32 cards, 700 characters per card, 16,000 characters total.
 - Cards are drawn only from successfully fetched sources. Discovery-only sources remain in local evidence but are not model-citable.
 - Add a coverage matrix over the planned perspectives and source roles, plus conflicts and remaining gaps.
 - Build a brief capped at 4,000 characters.
@@ -206,7 +206,7 @@ ADR-0006 also records that the planner is a single one-shot provider request wit
 ### WP2 — Implement the bounded research planner
 
 - Add a one-shot planner request through the run's selected provider connection.
-- Use a strict JSON schema, no tools, a 16,000-character response cap, a 15-second timeout, and cancellation handling. Drop the collector on timeout or Stop.
+- Use a strict JSON schema, no tools, a 16,000-character response cap, a 20-second ceiling, and cancellation handling. Drop the collector on timeout or Stop.
 - Validate 4–6 short queries, perspective coverage, target preservation, and non-duplication.
 - Map perspective labels to the Eggsearch source-type allowlist on the server.
 - Fall back to the existing single `research_search` path with a warning on timeout, invalid JSON, too few queries, or duplicate queries.
@@ -215,7 +215,7 @@ ADR-0006 also records that the planner is a single one-shot provider request wit
 
 ### WP3 — Implement perspective fanout and merge
 
-- Run 4–6 planner queries concurrently with 16 results, four groups, and four per group.
+- Run 4–6 planner queries with 16 results, four groups, and four per group, bounded to four concurrent workers with a 15-second per-call timeout.
 - Add canonical-URL/stable-ID dedupe and metadata-preserving merge.
 - Add partial-failure behavior, cancellation, and activity events.
 - Add tests for query ordering, dedupe, metadata merge, one-worker failure, all-worker failure, and cancellation.
@@ -333,7 +333,7 @@ Stop or re-scope if:
 
 - ADR-0006 is not accepted.
 - M005 is not committed and the working tree cannot provide a stable baseline.
-- Eggsearch 0.4.4 does not reliably support 4–6 concurrent research calls or 16-item batch fetches.
+- Eggsearch 0.4.4 does not reliably support four concurrent research calls or 16-item batch fetches.
 - The selected model cannot produce a valid bounded plan reliably, and no acceptable fallback preserves deep behavior.
 - M006 requires a schema migration, a new provider tool, or a non-loopback network path.
 - The selected sources cannot be fetched without adding a crawler or bypassing Eggsearch.

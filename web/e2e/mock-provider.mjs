@@ -5,60 +5,144 @@ let retryAttempts = 0;
 let lastRequest = null;
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+function framed(field, id, body) {
+  return `<<<EXTERNAL_UNTRUSTED field=${field} id=${id}>>>\n${body}\n<<<END>>>`;
+}
+
+function querySlug(value) {
+  const slug = String(value).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 36);
+  return slug || 'query';
+}
+
+function queryHash(value) {
+  let hash = 0;
+  for (const character of String(value)) hash = (hash * 31 + character.charCodeAt(0)) >>> 0;
+  return hash;
+}
+
+function plannerQueries(model) {
+  const allFail = model === 'deep-all-fail-model';
+  const fail = query => allFail ? `${query} fail` : query;
+  return {
+    queries: [
+      { perspective: 'official', target: 'Fixture docs', query: fail('fixture deep research official documentation source one') },
+      { perspective: 'independent', query: fail('fixture deep research independent benchmark comparison source two') },
+      { perspective: 'counterpoint', query: model === 'deep-partial-model' ? 'fixture deep research counterpoint fail limitation security' : fail('fixture deep research counterpoint limitation security source three') },
+      { perspective: 'recent', query: fail('fixture deep research recent release notes source four') },
+      { perspective: 'target', target: 'Fixture reference', query: fail('fixture deep research target reference implementation source five') }
+    ]
+  };
+}
+
+function researchFixture(query) {
+  const slug = querySlug(query);
+  const hash = queryHash(query);
+  const perspective = query.includes('official')
+    ? 'official'
+    : query.includes('independent')
+      ? 'independent'
+      : query.includes('counterpoint')
+        ? 'counterpoint'
+        : query.includes('recent')
+          ? 'recent'
+          : 'target';
+  const role = perspective === 'official'
+    ? 'official_documentation'
+    : perspective === 'independent'
+      ? 'independent_benchmark'
+      : perspective === 'counterpoint'
+        ? 'counterpoint_analysis'
+        : perspective === 'recent'
+          ? 'recent_release'
+          : 'reference_implementation';
+  const group = perspective === 'official'
+    ? { kind: 'official_docs', label: 'Official Documentation' }
+    : perspective === 'independent'
+      ? { kind: 'benchmarks', label: 'Independent Benchmarks' }
+      : perspective === 'counterpoint'
+        ? { kind: 'counterpoints', label: 'Counterpoints' }
+        : perspective === 'recent'
+          ? { kind: 'recent_news', label: 'Recent Releases' }
+          : { kind: 'reference_implementations', label: 'Reference Implementations' };
+  const results = Array.from({ length: 4 }, (_, index) => {
+    const id = `src_${slug.slice(0, 24)}_${index}`;
+    const host = `q${hash}-${index}.fixture${(hash + index) % 7}.example.com`;
+    const url = `https://${host}/research/${slug}/${index}`;
+    return {
+      id,
+      stable_id: id,
+      title: framed('title', id, `Fixture ${perspective} source ${index + 1}`),
+      url,
+      snippet: framed('snippet', id, `Fixture ${perspective} snippet ${index + 1} for ${slug}.`),
+      trust: 'external_untrusted',
+      metadata: {
+        domain: host,
+        evidence_role: role,
+        source_kind: perspective === 'official' ? 'documentation' : 'article'
+      },
+      quality: {
+        authority: perspective === 'official' ? 'high' : 'medium',
+        confidence: 'medium',
+        evidence_strength: 'exact_text',
+        freshness: perspective === 'recent' ? 'recent' : 'undated',
+        relevance: 'strong',
+        quality_reasons: ['fixture_quality'],
+        uncertainty_reasons: perspective === 'counterpoint' ? ['single_source'] : []
+      },
+      providers: ['fixture'],
+      trust_markers: { text_framed: true, text_sanitized: true, text_truncated: false, control_chars_removed: 0, injection_hits: 0 }
+    };
+  });
+  return {
+    query,
+    groups: [{
+      ...group,
+      quality_summary: { exact_evidence_count: 1, high_confidence_count: 0, low_confidence_count: 0, primary_source_count: perspective === 'official' ? 2 : 0 },
+      results
+    }],
+    claims: [{
+      id: `claim_${slug.slice(0, 24)}`,
+      text: `Fixture claim for ${perspective} evidence`,
+      confidence: 'medium',
+      supporting_source_ids: results.slice(0, 2).map(result => result.id),
+      conflicting_source_ids: [],
+      missing_evidence: []
+    }],
+    evidence_gaps: [{
+      kind: 'no_primary_source',
+      message: 'Fixture gap asks for another primary source',
+      affected_claim_ids: [`claim_${slug.slice(0, 24)}`],
+      recommended_actions: [{
+        evidence_gap: 'Fixture gap asks for another primary source',
+        input_template: { intent: 'docs', query: 'official documentation benchmark' },
+        priority: 3,
+        rationale: 'Fixture gap fill exercises the bounded second round.',
+        reason_code: 'fetch_primary_source',
+        source_ids: [],
+        tool: 'web_search'
+      }]
+    }],
+    conflict_indicator: { conflict_count: 0, has_conflicts: false },
+    suggested_fetches: results.map(result => ({ url: result.url, source_id: result.id })),
+    structured_warnings: [],
+    retrieval_status: { has_failures: false, has_absences: false }
+  };
+}
+
 const server = createServer(async (request, response) => {
   if (request.url === '/mcp' && request.method === 'POST') {
     let raw = '';
     for await (const chunk of request) raw += chunk;
     const rpc = JSON.parse(raw);
     if (rpc.method === 'notifications/initialized') { response.writeHead(202).end(); return; }
-    const framed = (field, id, body) => `<<<EXTERNAL_UNTRUSTED field=${field} id=${id}>>>\n${body}\n<<<END>>>`;
     const result = rpc.method === 'initialize'
       ? { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'eggsearch-fixture', version: '0.4.4' } }
       : rpc.method === 'tools/list'
         ? { tools: [{ name: 'web_search' }, { name: 'web_fetch' }, { name: 'research_search' }, { name: 'batch_fetch' }] }
         : rpc.method === 'tools/call' && rpc.params.name === 'research_search'
-          ? { structuredContent: {
-            query: rpc.params.arguments.query,
-            groups: [{
-              kind: 'official_docs',
-              label: 'Official Documentation',
-              results: [{
-                id: 'src_research_fixture_1',
-                stable_id: 'src_research_fixture_1',
-                title: framed('title', 'src_research_fixture_1', 'Research fixture source'),
-                url: 'https://example.com/research-fixture',
-                snippet: framed('snippet', 'src_research_fixture_1', 'A multi-source fixture excerpt.'),
-                trust_markers: { text_framed: true, text_sanitized: true, text_truncated: false, control_chars_removed: 0, injection_hits: 0 }
-              }]
-            }, {
-              kind: 'benchmarks',
-              label: 'Benchmarks',
-              results: [{
-                id: 'src_research_fixture_2',
-                stable_id: 'src_research_fixture_2',
-                title: framed('title', 'src_research_fixture_2', 'Benchmark fixture source'),
-                url: 'https://example.org/benchmark-fixture',
-                snippet: framed('snippet', 'src_research_fixture_2', 'A second independent fixture excerpt.'),
-                trust_markers: { text_framed: true, text_sanitized: true, text_truncated: false, control_chars_removed: 0, injection_hits: 0 }
-              }]
-            }],
-            claims: [{
-              id: 'claim_fixture',
-              text: 'Fixture claim corroborated by two sources',
-              confidence: 'medium',
-              supporting_source_ids: ['src_research_fixture_1', 'src_research_fixture_2'],
-              conflicting_source_ids: [],
-              missing_evidence: []
-            }],
-            evidence_gaps: [{ kind: 'no_primary_source', message: 'No counterpoint source found' }],
-            conflict_indicator: { conflict_count: 0, has_conflicts: false },
-            suggested_fetches: [
-              { url: 'https://example.com/research-fixture', source_id: 'src_research_fixture_1' },
-              { url: 'https://example.org/benchmark-fixture', source_id: 'src_research_fixture_2' }
-            ],
-            structured_warnings: [],
-            retrieval_status: { has_failures: false, has_absences: false }
-          } }
+          ? (String(rpc.params.arguments.query ?? '').includes('fail')
+            ? { isError: true, content: [{ type: 'text', text: 'fixture perspective failure' }] }
+            : { structuredContent: researchFixture(rpc.params.arguments.query ?? '') })
         : rpc.method === 'tools/call' && rpc.params.name === 'batch_fetch'
           ? { structuredContent: {
             fetched: Array.isArray(rpc.params.arguments.items) ? rpc.params.arguments.items.length : 0,
@@ -70,8 +154,8 @@ const server = createServer(async (request, response) => {
               response: {
                 fetched: true,
                 final_url: item.url,
-                text: framed('text', item.url, `Focused research text ${index + 1}`),
-                focus: { chunks: [{ text: `Focused research chunk ${index + 1}` }] },
+                text: framed('text', item.url, `${`Fixture focused research chunk ${index + 1} `.repeat(90)}`),
+                focus: { chunks: [{ text: `Fixture focused research chunk ${index + 1} ${'exact source excerpt '.repeat(60)}` }] },
                 trust_markers: { text_framed: true, text_sanitized: true, text_truncated: false, control_chars_removed: 0, injection_hits: 0 }
               }
             }))
@@ -109,7 +193,7 @@ const server = createServer(async (request, response) => {
   }
   if (request.url === '/v1/models' && request.method === 'GET') {
     response.writeHead(200, { 'Content-Type': 'application/json' });
-    response.end(JSON.stringify({ data: ['fixture-model', 'slow-model', 'throttle-model', 'markdown-model', 'tool-loop-model', 'multi-search-model'].map(id => ({ id, owned_by: 'eggui-e2e' })) }));
+    response.end(JSON.stringify({ data: ['fixture-model', 'slow-model', 'throttle-model', 'markdown-model', 'tool-loop-model', 'multi-search-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-all-fail-model'].map(id => ({ id, owned_by: 'eggui-e2e' })) }));
     return;
   }
   if (request.url === '/__test/reset') {
@@ -137,6 +221,26 @@ const server = createServer(async (request, response) => {
   for await (const chunk of request) raw += chunk;
   const body = JSON.parse(raw);
   lastRequest = body;
+  const plannerRequest = !body.tools && body.messages?.some(message => message.role === 'system' && String(message.content).includes('planning stage of a server-owned research fanout'));
+  if (plannerRequest) {
+    response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    response.flushHeaders();
+    if (body.model === 'deep-slow-planner') {
+      response.on('close', () => {
+        if (!response.writableEnded) cancellations += 1;
+      });
+      await wait(8000);
+      if (response.writableEnded || response.destroyed) return;
+    }
+    const text = body.model === 'deep-invalid-model'
+      ? 'This is not a planner JSON response.'
+      : JSON.stringify(plannerQueries(body.model));
+    response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: text }, finish_reason: null }] })}\n\n`);
+    await wait(20);
+    response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+    response.end('data: [DONE]\n\n');
+    return;
+  }
   if (body.model === 'throttle-model' || body.model === 'retry-model' && ++retryAttempts === 1) {
     response.writeHead(429).end();
     return;
