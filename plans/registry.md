@@ -1,8 +1,8 @@
 # EggUI Active Planning Registry
 
-Status: Chat M003 through M005 are closed. Provider M003 and Integration M001–M004 are closed. Provider M002 remains conditionally closed pending a live OpenCode Go smoke. Earlier milestones are closed.
+Status: Chat M003 through M005 are closed. Provider M003 and Integration M001–M005 are closed. Integration M005 is committed and Integration M006 is active under accepted ADR-0006. Provider M002 remains conditionally closed pending a live OpenCode Go smoke. Earlier milestones are closed.
 
-Canonical direction: [spec](000-long-term-specification.md) · [terms](001-terminology-and-domain-model.md) · [roadmap](002-long-term-roadmap.md) · [process](003-planning-process.md). Architecture: [ADR-0001](adrs/ADR-0001-local-first-rust-server-and-compiled-web-ui.md), [ADR-0002](adrs/ADR-0002-narrow-eggsearch-tool-loop.md), [ADR-0003](adrs/ADR-0003-frontend-design-system-and-accessible-primitives.md), [ADR-0004](adrs/ADR-0004-web-search-default-on.md).
+Canonical direction: [spec](000-long-term-specification.md) · [terms](001-terminology-and-domain-model.md) · [roadmap](002-long-term-roadmap.md) · [process](003-planning-process.md). Architecture: [ADR-0001](adrs/ADR-0001-local-first-rust-server-and-compiled-web-ui.md), [ADR-0002](adrs/ADR-0002-narrow-eggsearch-tool-loop.md), [ADR-0003](adrs/ADR-0003-frontend-design-system-and-accessible-primitives.md), [ADR-0004](adrs/ADR-0004-web-search-default-on.md), [ADR-0005](adrs/ADR-0005-expanded-search-budget-and-deep-research.md), [ADR-0006](adrs/ADR-0006-perspective-fanout-and-evidence-cards-for-deep-research.md).
 
 ## Subsystem roadmaps
 
@@ -13,12 +13,14 @@ Canonical direction: [spec](000-long-term-specification.md) · [terms](001-termi
 | Persistence | [persistence](subsystems/persistence-roadmap.md) | M001 and M002 closed |
 | Chat UX | [chat](subsystems/chat-roadmap.md) | M001–M005 closed |
 | Attachments | [attachments](subsystems/attachments-roadmap.md) | M001 closed |
-| Optional integration | [integration](subsystems/integration-roadmap.md) | M001–M004 closed |
+| Optional integration | [integration](subsystems/integration-roadmap.md) | M001–M005 closed; M006 active |
 | Local operations | [local ops](subsystems/local-ops-roadmap.md) | M001 closed |
 
 ## Active implementation plans
 
-None.
+| Plan | Status |
+|---|---|
+| [Integration M006](implementation/integration/006-perspective-fanout-deep-research.md) | Active; ADR-0006 accepted, M005 committed at `a0699aa`. |
 
 ## Blocked implementation plans
 
@@ -34,6 +36,7 @@ None.
 |---|---|
 | [Provider M003](implementation/provider/003-chat-completions-tool-calls.md) | [closure record](closure/provider/003-status.md) |
 | [Chat M004](implementation/chat/004-conversation-instructions.md) | [closure record](closure/chat/004-status.md) |
+| [Integration M005](implementation/integration/005-deep-research-and-tool-picker.md) | [closure record](closure/integration/005-status.md) |
 | [Integration M004](implementation/integration/004-web-search-default-on.md) | [closure record](closure/integration/004-status.md) |
 | [Integration M003](implementation/integration/003-ready-websearch-hardening.md) | [closure record](closure/integration/003-status.md) |
 | [Integration M002](implementation/integration/002-model-invoked-eggsearch.md) | [closure record](closure/integration/002-status.md) |
@@ -50,6 +53,6 @@ None.
 | [Chat M005](implementation/chat/005-modern-workspace-overhaul.md) | [closure record](closure/chat/005-status.md) |
 | [Chat M003](implementation/chat/003-chat-first-workspace.md) | [closure record](closure/chat/003-status.md) |
 
-Future only (not executable without new planning): generic MCP tools, arbitrary search backends, complex RAG, voice, multi-model comparison, remote/LAN auth. ADR-0002 authorizes only the two-function Eggsearch loop; ADR-0004 makes model web search default-on with a global opt-out; Integration M003 hardens that path and adds default loopback discovery. The explicit M001 search panel remains.
+Future only (not executable without new planning): generic MCP tools, arbitrary search backends, complex RAG, voice, multi-model comparison, remote/LAN auth. ADR-0002 authorizes the two model-callable Eggsearch functions; ADR-0004 makes model web search default-on with a global opt-out; ADR-0005 raises the finite standard budget and adds the explicit server-orchestrated deep-research profile. The explicit M001 search panel remains.
 
-**Handoff:** Chat M005 is closed; no chat implementation plan is currently ready. Chat M004, Provider M003, and Integration M001–M004 are closed; see closure records above. Arbitrary MCP/search-backend interoperability requires a new plan and ADR. The live OpenCode Go smoke for Provider M002 is still outstanding and is recorded in `docs/local-operations.md`; it does not gate closed milestones and must not put a key in the repository. Linux x86_64, Linux aarch64 and macOS arm64 passed native release/package qualification in [workflow run 41692343329](https://github.com/dbowm91/eggui/actions/runs/41692343329). Windows remains unsupported and unclaimed.
+**Handoff:** Integration M006 is active under ADR-0006. Follow `plans/implementation/integration/006-perspective-fanout-deep-research.md`; Integration M005 is committed at `a0699aa`. Chat M005 is closed; no chat implementation plan is currently ready. Chat M004, Provider M003, and Integration M001–M005 are closed; see closure records above. Arbitrary MCP/search-backend interoperability requires a new plan and ADR. The live OpenCode Go smoke for Provider M002 is still outstanding and is recorded in `docs/local-operations.md`; it does not gate closed milestones and must not put a key in the repository. Linux x86_64, Linux aarch64 and macOS arm64 passed native release/package qualification in [workflow run 41692343329](https://github.com/dbowm91/eggui/actions/runs/41692343329). Windows remains unsupported and unclaimed.
