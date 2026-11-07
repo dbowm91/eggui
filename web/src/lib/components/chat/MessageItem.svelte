@@ -3,6 +3,7 @@
   import type { Message } from '../../api';
   import { app } from '../../app-state.svelte';
   import { formatRelativeTime } from '../../format';
+  import MessageSources from './MessageSources.svelte';
 
   let { message }: { message: Message } = $props();
 
@@ -39,7 +40,10 @@
   </div>
 
   <div class="message-bubble">
-    <div class="markdown">{@html app.renderMessage(content)}</div>
+    <div class="markdown" dir="auto">{@html app.renderMessage(content)}</div>
+    {#if isAssistant}
+      <MessageSources {content} />
+    {/if}
     {#if attachments.length}
       <div class="message-attachments">
         {#each attachments as attachment (attachment.attachment_id)}

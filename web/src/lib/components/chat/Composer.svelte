@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { CircleStop, Image, Paperclip, Send, X } from '@lucide/svelte';
+  import { CircleStop, Globe2, Image, Paperclip, Send, X } from '@lucide/svelte';
   import { app } from '../../app-state.svelte';
   import { formatBytes } from '../../format';
   import Button from '../ui/Button.svelte';
@@ -7,12 +7,13 @@
 
   let textarea = $state<HTMLTextAreaElement | undefined>(undefined);
   let dragging = $state(false);
+  const webSearchOn = $derived(Boolean(app.conversationDetail?.conversation.model_web_search));
 
   $effect(() => {
     app.messageDraft;
     if (!textarea) return;
     textarea.style.height = 'auto';
-    textarea.style.height = `${Math.min(textarea.scrollHeight, 260)}px`;
+    textarea.style.height = `${Math.min(textarea.scrollHeight, 220)}px`;
   });
 
   function drop(event: DragEvent) {
@@ -67,56 +68,84 @@
     bind:value={app.messageDraft}
     oninput={(event) => app.saveDraft(event)}
     onkeydown={(event) => app.composerKey(event)}
-    rows="3"
+    rows="1"
     maxlength="1000000"
     placeholder="Ask anything…"
     disabled={!app.online}
   ></textarea>
 
-  <div class="composer-meta">
-    <span class="context-meter" class:is-over={app.contextBytes > app.contextLimitBytes}>
-      <progress
-        value={Math.min(app.contextBytes, app.contextLimitBytes)}
-        max={app.contextLimitBytes}
-        aria-label="Selected branch context"
-      ></progress>
-      {formatBytes(app.contextBytes)} / 900 KiB
-    </span>
-    {#if app.contextBytes > app.contextLimitBytes}
-      <span class="field-error" role="alert">Over limit; shorten or edit this branch before generating.</span>
-    {/if}
-    {#if app.usage.input !== null || app.usage.output !== null}
-      <span class="composer-usage">Usage {app.usage.input ?? '—'} in / {app.usage.output ?? '—'} out</span>
-    {/if}
-    <span class="composer-hint">Enter to send · Shift+Enter for a new line</span>
-  </div>
+  {#if app.contextBytes > app.contextLimitBytes}
+    <p class="field-error composer-limit" role="alert">Context is over 900 KiB. Shorten or edit this branch before generating.</p>
+  {/if}
 
   <div class="composer-toolbar">
-    <input
-      id="attachment-input"
-      class="sr-only"
-      type="file"
-      multiple
-      accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,text/plain,application/octet-stream"
-      aria-label="Attach files"
-      onchange={(event) => void app.addAttachments(event)}
-      disabled={!app.online || Boolean(app.editingMessageId) || app.pendingAttachments.length >= 8}
-    />
-    <label class="btn btn--ghost btn--sm" for="attachment-input">
-      <Paperclip class="icon-sm" aria-hidden="true" />
-      Attach
-    </label>
+    {#if app.selectedConversationId}
+      <input
+        id="attachment-input"
+        class="sr-only"
+        type="file"
+        multiple
+        accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,text/plain,application/octet-stream"
+        aria-label="Attach files"
+        onchange={(event) => void app.addAttachments(event)}
+        disabled={!app.online || Boolean(app.editingMessageId) || app.pendingAttachments.length >= 8}
+      />
+      <label class="btn btn--ghost btn--icon btn--sm attach-button" for="attachment-input" title="Attach files">
+        <Paperclip class="icon-sm" aria-hidden="true" />
+        <span class="sr-only">Attach files</span>
+      </label>
+    {/if}
+    {#if app.eggsearchEnabled && app.webSearchEnabled && app.selectedConversationId}
+      <button
+        class="btn btn--ghost btn--sm web-toggle"
+        class:is-active={webSearchOn}
+        type="button"
+        aria-pressed={webSearchOn}
+        aria-label={webSearchOn ? 'Disable web search for this conversation' : 'Enable web search for this conversation'}
+        title={webSearchOn ? 'Web search is on for this conversation' : 'Let the model search the web for this conversation'}
+        disabled={app.isGenerating}
+        onclick={() => void app.toggleModelWebSearch(!webSearchOn)}
+      >
+        <Globe2 class="icon-sm" aria-hidden="true" />
+        <span class="web-toggle-label">Web search</span>
+      </button>
+    {/if}
     <ModelPicker />
-    <div class="composer-toolbar-spacer"></div>
+    <span class="composer-toolbar-spacer"></span>
+    {#if app.selectedConversationId}
+      <span class="context-meter" class:is-over={app.contextBytes > app.contextLimitBytes} title="Selected branch context">
+        <progress
+          value={Math.min(app.contextBytes, app.contextLimitBytes)}
+          max={app.contextLimitBytes}
+          aria-label="Selected branch context"
+        ></progress>
+        <span>{formatBytes(app.contextBytes)} / 900 KiB</span>
+      </span>
+    {/if}
+    <span class="composer-hint">Enter to send · Shift+Enter for newline</span>
     {#if app.isGenerating}
-      <Button variant="danger" onclick={() => void app.stopGeneration()} disabled={app.stopping}>
-        <CircleStop class="icon-sm" aria-hidden="true" />
-        {app.stopping ? 'Stopping…' : 'Stop response'}
+      <Button
+        variant="danger"
+        size="icon"
+        label={app.stopping ? 'Stopping response' : 'Stop response'}
+        title={app.stopping ? 'Stopping…' : 'Stop response'}
+        class="send-button"
+        onclick={() => void app.stopGeneration()}
+        disabled={app.stopping}
+      >
+        <CircleStop class="icon" aria-hidden="true" />
       </Button>
     {:else}
-      <Button variant="primary" type="submit" disabled={!app.canSend}>
-        <Send class="icon-sm" aria-hidden="true" />
-        {app.editingMessageId ? 'Save edit and generate' : 'Send message'}
+      <Button
+        variant="primary"
+        type="submit"
+        size="icon"
+        label={app.editingMessageId ? 'Save edit and generate' : 'Send message'}
+        title={app.editingMessageId ? 'Save edit and generate' : 'Send message'}
+        class="send-button"
+        disabled={!app.canSend}
+      >
+        <Send class="icon" aria-hidden="true" />
       </Button>
     {/if}
   </div>

@@ -31,6 +31,8 @@ import {
   uploadAttachment,
   deleteAttachment,
   eggsearchStatus,
+  appSettings,
+  updateAppSettings,
   searchWeb,
   conversationEvidence,
   fetchEvidence,
@@ -40,6 +42,8 @@ import {
   streamRunEvents,
   type Conversation,
   type ConversationDetail,
+  type EggsearchStatus,
+  type AppSettings,
   type Connection,
   type Model,
   type SearchResult,
@@ -52,7 +56,7 @@ import {
 import { toasts } from './toasts.svelte';
 import { confirmDialog } from './confirm.svelte';
 import { router, type Route } from './router.svelte';
-import { theme, type ThemeMode } from './theme.svelte';
+import { theme } from './theme.svelte';
 import { renderMarkdown } from './markdown';
 import { groupConversations, type ConversationGroup } from './format';
 
@@ -117,6 +121,13 @@ export class AppState {
   uploadProgress = $state<Record<string, number>>({});
 
   eggsearchEnabled = $state(false);
+  eggsearchBusy = $state(false);
+  eggsearchConfigured = $state(false);
+  webSearchEnabled = $state(true);
+  webSearchSettingBusy = $state(false);
+  eggsearchMessage = $state('');
+  eggsearchEndpoint = $state('');
+  eggsearchVersion = $state('');
   webSearchQuery = $state('');
   webSearchBusy = $state(false);
   webEvidence = $state<WebEvidence[]>([]);
@@ -190,7 +201,6 @@ export class AppState {
 
   get canSend(): boolean {
     return this.online
-      && Boolean(this.selectedConversationId)
       && Boolean(this.selectedConnectionId)
       && Boolean(this.selectedModelId)
       && Boolean(this.messageDraft.trim())
@@ -244,12 +254,55 @@ export class AppState {
         this.loadConnections(),
         this.loadConversationList(),
         this.loadFolders(),
-        eggsearchStatus().then(status => { this.eggsearchEnabled = status.enabled; }).catch(() => {})
+        eggsearchStatus().then(status => this.applyEggsearchStatus(status)).catch(() => {
+          this.eggsearchEnabled = false;
+          this.eggsearchConfigured = false;
+          this.eggsearchMessage = 'Web search status could not be checked.';
+        }),
+        appSettings().then(settings => this.applyAppSettings(settings)).catch(() => {})
       ]);
     } catch (cause) {
       this.bootError = this.message(cause);
     } finally {
       this.booting = false;
+    }
+  }
+
+  applyAppSettings(settings: AppSettings) {
+    this.webSearchEnabled = settings.web_search_enabled;
+  }
+
+  async setWebSearchEnabled(event: Event) {
+    const enabled = (event.currentTarget as HTMLInputElement).checked;
+    this.webSearchSettingBusy = true;
+    try {
+      this.applyAppSettings(await updateAppSettings({ web_search_enabled: enabled }));
+      toasts.success(enabled ? 'Web search enabled for chats.' : 'Web search disabled for chats.');
+    } catch (cause) {
+      this.fail(cause);
+    } finally {
+      this.webSearchSettingBusy = false;
+    }
+  }
+
+  applyEggsearchStatus(status: EggsearchStatus) {
+    this.eggsearchEnabled = status.enabled;
+    this.eggsearchConfigured = status.configured;
+    this.eggsearchMessage = status.message || (status.enabled ? 'Web search is ready.' : 'Web search is unavailable.');
+    this.eggsearchEndpoint = status.endpoint ?? '';
+    this.eggsearchVersion = status.server_version ?? '';
+  }
+
+  async refreshEggsearchStatus() {
+    if (this.eggsearchBusy) return;
+    this.eggsearchBusy = true;
+    try {
+      this.applyEggsearchStatus(await eggsearchStatus());
+    } catch (cause) {
+      this.eggsearchEnabled = false;
+      this.eggsearchMessage = this.message(cause);
+    } finally {
+      this.eggsearchBusy = false;
     }
   }
 
@@ -550,7 +603,9 @@ export class AppState {
 
   async refreshCurrentConversation() {
     if (!this.selectedConversationId) return;
-    this.conversationDetail = await fetchConversation(this.selectedConversationId);
+    const id = this.selectedConversationId;
+    this.conversationDetail = await fetchConversation(id);
+    this.webEvidence = await conversationEvidence(id).catch(() => this.webEvidence);
     document.title = `${this.conversationDetail.conversation.title} · EggUI`;
   }
 
@@ -623,7 +678,7 @@ export class AppState {
   }
 
   async toggleModelWebSearch(checked: boolean) {
-    if (!this.selectedConversationId || !this.eggsearchEnabled) return;
+    if (!this.selectedConversationId || !this.eggsearchEnabled || !this.webSearchEnabled) return;
     try {
       await patchConversation(this.selectedConversationId, { model_web_search: checked });
       await this.refreshCurrentConversation();
@@ -653,9 +708,17 @@ export class AppState {
 
   async sendMessage(event?: SubmitEvent) {
     event?.preventDefault();
-    if (!this.canSend || !this.selectedConversationId) return;
+    if (!this.canSend) return;
     this.runError = '';
     try {
+      if (!this.selectedConversationId) {
+        const draft = this.messageDraft;
+        const created = await createConversation();
+        this.conversations = [created, ...this.conversations];
+        await this.selectConversation(created.id);
+        router.navigate(`/chat/${encodeURIComponent(created.id)}`);
+        this.messageDraft = draft;
+      }
       let run: Run;
       if (this.editingMessageId) {
         const branch = await createEditMessage(this.selectedConversationId, this.editingMessageId, this.messageDraft);
@@ -995,7 +1058,7 @@ export class AppState {
   async copyCode(event: MouseEvent) {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-copy-code]');
     if (!button) return;
-    const code = button.parentElement?.querySelector('pre code')?.textContent ?? '';
+    const code = button.closest('.code-block')?.querySelector('pre code')?.textContent ?? '';
     await this.copyMessage(code);
     button.textContent = 'Copied';
     setTimeout(() => { button.textContent = 'Copy code'; }, 1400);
@@ -1225,10 +1288,6 @@ export class AppState {
     void this.loadModels(connectionId);
   }
 
-  setTheme(mode: ThemeMode) {
-    theme.setMode(mode);
-  }
-
   openSidebar() {
     this.rememberFocus();
     this.sidebarOpen = true;
@@ -1278,7 +1337,7 @@ export class AppState {
   private onGlobalKeydown = (event: KeyboardEvent) => {
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
       event.preventDefault();
-      this.commandOpen = true;
+      this.openCommand();
     }
   };
 

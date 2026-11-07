@@ -32,7 +32,7 @@ Phase exit: deployable local package with fault-tested upgrades and no mandatory
 
 ## Modern workspace polish — closed
 
-Chat M005 modernized the everyday chat workspace without changing the frontend/backend contract: readable type and contrast, a responsive shell and drawer, routed deep links, a componentized chat surface, accessible conversation and model controls, clearer feedback, and a settings/onboarding pass. Chat M004, Provider M003, and Integration M002 are closed. The Provider M002 live Go smoke is still outstanding and does not block Chat M005. No next chat implementation plan is currently selected; future work requires new planning.
+Chat M005 modernized the everyday chat workspace without changing the frontend/backend contract: readable type and contrast, a responsive shell and drawer, routed deep links, a componentized chat surface, accessible conversation and model controls, clearer feedback, and a settings/onboarding pass. Chat M004, Provider M003, and Integration M001–M004 are closed. The Provider M002 live Go smoke is still outstanding and does not block Chat M005. No next chat implementation plan is currently selected; future work requires new planning.
 
 ## Phase 4 — Future, not pre-authorized
 

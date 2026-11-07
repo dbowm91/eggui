@@ -75,11 +75,23 @@ async function chooseCustomModel(page: Page, connectionName: string, modelId: st
 }
 
 async function newChat(page: Page) {
-  await page.locator('#main-content').getByRole('button', { name: 'New chat' }).click();
+  await page.locator('.sidebar-primary').getByRole('button', { name: 'New chat' }).click();
   await expect(page).toHaveURL(/#\/chat\/.+/);
   const id = new URL(page.url()).hash.split('/').pop();
   expect(id).toBeTruthy();
   return id!;
+}
+
+async function expectBlankNewChat(page: Page) {
+  await expect(page.locator('#message-draft')).toBeVisible();
+  await expect(page.locator('.chat-header')).toHaveCount(0);
+  await expect(page.locator('.message-list .empty-state')).toHaveCount(0);
+  await expect(page.getByText('Ask a question below')).toHaveCount(0);
+}
+
+async function openProfileMenu(page: Page) {
+  await page.getByRole('button', { name: /Account menu/ }).click();
+  await expect(page.locator('.profile-menu')).toBeVisible();
 }
 
 async function conversationLink(page: Page, id: string) {
@@ -101,7 +113,9 @@ test('bundled workspace loads, reports local health, and fits desktop and mobile
 
   await page.goto('/');
   await expect(page.getByRole('region', { name: 'Chat workspace' })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Start a chat' })).toBeVisible();
+  await expectBlankNewChat(page);
+  await expect(page.locator('.topbar')).toBeHidden();
+  await expect(page.getByText('Local', { exact: true })).toHaveCount(0);
   await expect(page.getByRole('heading', { name: /bring your model home/i })).toHaveCount(0);
   await expect(page.getByLabel('Search web for this conversation')).toHaveCount(0);
 
@@ -118,16 +132,20 @@ test('bundled workspace loads, reports local health, and fits desktop and mobile
   expect((await request.get('/api')).headers()['content-type']).toContain('application/json');
 
   await page.goto('/local/client-route');
-  await expect(page.getByRole('heading', { name: 'Start a chat' })).toBeVisible();
+  await expectBlankNewChat(page);
   await page.screenshot({ path: resolve(milestoneEvidence, 'empty-desktop.png'), fullPage: true });
 
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(page.getByRole('heading', { name: 'Start a chat' })).toBeVisible();
+  await expectBlankNewChat(page);
+  await expect(page.locator('.topbar')).toBeVisible();
+  await expect(page.getByText('Local', { exact: true })).toHaveCount(0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
   await page.screenshot({ path: resolve(milestoneEvidence, 'empty-mobile.png'), fullPage: true });
 
   await page.setViewportSize({ width: 1280, height: 800 });
-  await page.getByRole('link', { name: 'Connections' }).click();
+  await openProfileMenu(page);
+  await page.screenshot({ path: resolve(milestoneEvidence, 'profile-menu-desktop.png'), fullPage: true });
+  await page.getByRole('menuitem', { name: 'Connections' }).click();
   await expect(page.getByRole('heading', { name: 'Connections', exact: true })).toBeVisible();
   await expect(page.getByText('No connections yet')).toBeVisible();
   await page.screenshot({ path: resolve(milestoneEvidence, 'connections-desktop.png'), fullPage: true });
@@ -201,8 +219,8 @@ test('connection model browser discovers models and keeps favorite/default choic
   await page.goto('/#/connections');
   const card = page.locator('.connection-card').filter({ has: page.getByRole('heading', { name: connection.name, exact: true }) });
   await card.getByRole('button', { name: 'Test & discover' }).click();
-  await expect(page.getByText(/4 models found/)).toBeVisible({ timeout: 10_000 });
-  await card.getByRole('button', { name: /Models \(4\)/ }).click();
+  await expect(page.getByText(/5 models found/)).toBeVisible({ timeout: 10_000 });
+  await card.getByRole('button', { name: /Models \(5\)/ }).click();
   await card.getByRole('button', { name: 'Add fixture-model to favorites' }).click();
   await expect(card.getByRole('button', { name: 'Remove fixture-model from favorites' })).toBeVisible();
   await card.locator('.model-row').filter({ hasText: 'fixture-model' }).getByRole('button', { name: 'Set default' }).click();
@@ -366,16 +384,37 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await expect(page.locator('.message-list')).toContainText('edited ancestor prompt');
 
   await chooseCustomModel(page, connection.name, 'markdown-model');
+  const richBefore = await page.locator('.message--assistant').filter({ hasText: 'Rich response' }).count();
   await page.locator('#message-draft').fill('Render rich content safely');
   await page.getByRole('button', { name: 'Send message' }).click();
-  await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 15_000 });
-  await expect(page.locator('.message-list')).toContainText('Rich response');
-  await expect(page.locator('.message-list table')).toBeVisible();
-  await expect(page.locator('.message-list .katex')).toBeVisible();
-  await expect(page.locator('.message-list a[href="https://example.com/fixture"]')).toContainText('Source src_fixture_1');
-  await expect(page.locator('.message-list')).toContainText('[source:invented_source]');
-  await expect(page.locator('.message-list a')).not.toContainText('invented_source');
-  const codeCopy = page.locator('.message-list button[data-copy-code]').first();
+  const richMessages = page.locator('.message--assistant').filter({ hasText: 'Rich response' });
+  await expect(richMessages).toHaveCount(richBefore + 1, { timeout: 15_000 });
+  await expect(page.locator('.streaming-message')).toHaveCount(0);
+  const richMessage = richMessages.last();
+  await expect(richMessage.locator('.table-wrap table')).toBeVisible();
+  await expect(richMessage.locator('.katex')).toBeVisible();
+  await expect(richMessage.locator('.code-language')).toHaveText('js');
+  await expect(richMessage.locator('.citation[href="https://example.com/fixture"]')).toHaveText('1');
+  await expect(richMessage.locator('.message-sources')).toContainText('Fixture source');
+  await expect(richMessage.locator('.message-sources')).toContainText('example.com');
+  await expect(richMessage.locator('.source-pill')).toHaveCount(1);
+  await expect(richMessage.locator('.source-pill-index')).toHaveText('1');
+  await expect(richMessage).toContainText('[source:invented_source]');
+  await expect(richMessage.locator('.markdown a', { hasText: 'invented_source' })).toHaveCount(0);
+  await page.screenshot({ path: resolve(milestoneEvidence, 'rich-desktop.png'), fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
+  await page.screenshot({ path: resolve(milestoneEvidence, 'rich-mobile.png'), fullPage: true });
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  const reasoning = page.getByRole('article', { name: 'Provider thinking' }).locator('.reasoning-card');
+  await expect(reasoning).toContainText('Show thinking');
+  await reasoning.locator('summary').click();
+  await expect(reasoning.locator('.reasoning-body')).toBeVisible();
+  await expect(reasoning.locator('.reasoning-body')).toContainText('Reviewed the fixture context');
+  await expect(reasoning.locator('.reasoning-body')).toContainText('Drafting a safe, cited answer');
+  await reasoning.locator('.reasoning-body').scrollIntoViewIfNeeded();
+  await page.screenshot({ path: resolve(milestoneEvidence, 'thinking-desktop.png'), fullPage: true });
+  const codeCopy = richMessage.locator('button[data-copy-code]').first();
   await expect(codeCopy).toBeVisible();
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
   await codeCopy.focus();
@@ -397,7 +436,8 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   const corrupted = { ...exported, sha256: 'bad-checksum' };
   expect((await request.post('/api/v1/import', { headers, data: { bundle: corrupted, mode: 'replace', dry_run: false } })).status()).toBe(400);
 
-  await page.getByRole('link', { name: 'Settings', exact: true }).click();
+  await openProfileMenu(page);
+  await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible();
   const [download] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: 'Export JSON' }).click()]);
   expect(download.suggestedFilename()).toMatch(/^eggui-export-.*\.json$/);
@@ -430,17 +470,13 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await expect(page.locator('.conversation-list')).toContainText(folderName);
   await page.getByRole('button', { name: 'Conversation actions' }).click();
   await page.getByRole('menuitem', { name: 'Archive' }).click();
-  await expect(page.getByRole('heading', { name: 'Start a chat' })).toBeVisible();
+  await expectBlankNewChat(page);
   await page.getByRole('button', { name: 'Show archive' }).click();
   await expect(page.locator('.conversation-link')).toHaveCount(1);
   await page.locator('.conversation-link').click();
   await page.getByRole('button', { name: 'Conversation actions' }).click();
   await page.getByRole('menuitem', { name: 'Restore' }).click();
   await page.getByRole('button', { name: 'Hide archive' }).click();
-  await page.screenshot({ path: resolve(milestoneEvidence, 'rich-desktop.png'), fullPage: true });
-  await page.setViewportSize({ width: 390, height: 844 });
-  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
-  await page.screenshot({ path: resolve(milestoneEvidence, 'rich-mobile.png'), fullPage: true });
   await page.setViewportSize({ width: 1280, height: 800 });
 
   await chooseCustomModel(page, connection.name, 'throttle-model');
@@ -500,7 +536,7 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await page.getByRole('button', { name: 'Conversation actions' }).click();
   await page.getByRole('menuitem', { name: 'Delete' }).click();
   await page.getByRole('alertdialog').getByRole('button', { name: 'Delete conversation' }).click();
-  await expect(page.getByRole('heading', { name: 'Start a chat' })).toBeVisible();
+  await expectBlankNewChat(page);
 
   const currentConversations = await (await request.get('/api/v1/conversations?limit=100&offset=0')).json() as Array<{ id: string; title: string }>;
   const testConversation = currentConversations.find(item => item.title.startsWith('Please stream a response'));
@@ -539,6 +575,26 @@ test('browser receives SSE before EOF and disconnect cancels the fixture produce
   expect(result.cancellationCount).toBe(2);
 });
 
+test('sending from the blank composer creates the first conversation', async ({ page, request }) => {
+  const connection = await createConnection(request, `Blank composer ${Date.now()}`);
+  let conversationId = '';
+  try {
+    await page.goto('/');
+    await expectBlankNewChat(page);
+    await chooseModel(page, connection.name, 'fixture-model');
+    await page.locator('#message-draft').fill('First message from a blank workspace');
+    await page.getByRole('button', { name: 'Send message' }).click();
+    await expect(page).toHaveURL(/#\/chat\/.+/);
+    await expect(page.locator('.message-list')).toContainText('First message from a blank workspace');
+    await expect(page.locator('.message-list')).toContainText('streamed fixture', { timeout: 10_000 });
+    conversationId = new URL(page.url()).hash.split('/').pop() ?? '';
+    await expect(page.locator('.chat-header')).toBeVisible();
+  } finally {
+    if (conversationId) await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { Origin: origin } });
+    await request.delete(`/api/v1/connections/${connection.id}`, { headers: { Origin: origin } });
+  }
+});
+
 test('chat sends when the web-search strip is hidden', async ({ page, request }) => {
   await page.route('**/api/v1/integrations/eggsearch', route => route.fulfill({
     status: 200,
@@ -557,6 +613,58 @@ test('chat sends when the web-search strip is hidden', async ({ page, request })
 });
 
 
+test('model web search runs through the framed MCP contract and keeps one clean evidence frame', async ({ page, request }) => {
+  test.setTimeout(90_000);
+  const connection = await createConnection(request, `Browser tool loop ${Date.now()}`);
+  await page.goto('/');
+  const conversationId = await newChat(page);
+  await chooseModel(page, connection.name, 'tool-loop-model');
+  const webToggle = page.getByRole('button', { name: 'Disable web search for this conversation' });
+  await expect(webToggle).toBeVisible({ timeout: 15_000 });
+  await expect(webToggle).toHaveAttribute('aria-pressed', 'true');
+  await webToggle.click();
+  const enableWeb = page.getByRole('button', { name: 'Enable web search for this conversation' });
+  await expect(enableWeb).toHaveAttribute('aria-pressed', 'false');
+  await enableWeb.click();
+  await expect(page.getByRole('button', { name: 'Disable web search for this conversation' })).toHaveAttribute('aria-pressed', 'true');
+  await page.locator('#message-draft').fill('What does Tokio do?');
+  await page.getByRole('button', { name: 'Send message' }).click();
+  await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 20_000 });
+  await expect(page.locator('.message-list')).toContainText('Tool loop complete.');
+  await expect(page.locator('.message-list .citation[href="https://example.com/fixture"]').last()).toHaveText('1');
+  await expect(page.locator('.message-list .message-sources').last()).toContainText('Fixture source');
+
+  const lastRequest = await (await request.get('http://127.0.0.1:4174/__test/last-request')).json() as {
+    tools?: Array<{ function: { name: string } }>;
+    messages: Array<{ role: string; content?: string; tool_calls?: unknown[] }>;
+  };
+  expect(lastRequest.tools?.map(tool => tool.function.name)).toEqual(['web_search', 'web_fetch']);
+  const toolMessages = lastRequest.messages.filter(message => message.role === 'tool');
+  expect(toolMessages).toHaveLength(2);
+  const serialized = JSON.stringify(lastRequest.messages);
+  expect(serialized).not.toContain('<<<EXTERNAL_UNTRUSTED');
+  expect(lastRequest.messages.filter(message => message.role === 'system').map(message => message.content ?? '').join('\n')).not.toContain('Selected web sources');
+
+  const latest = await (await request.get(`/api/v1/conversations/${conversationId}/latest-run`)).json() as { id: string };
+  const eventText = await (await request.get(`/api/v1/runs/${latest.id}/events?after=0`)).text();
+  expect(eventText).toContain('tool_activity');
+  expect(eventText).toContain('Tokio Rust runtime');
+  expect(eventText).toContain('Fixture source');
+  expect(eventText).not.toContain('EXTERNAL_UNTRUSTED');
+
+  await page.getByRole('button', { name: 'Sources' }).click();
+  const sourceCard = page.locator('.source-card');
+  await expect(sourceCard).toContainText('Fixture source');
+  await expect(sourceCard).toContainText('A bounded fixture excerpt.');
+  await expect(sourceCard).not.toContainText('EXTERNAL_UNTRUSTED');
+  await expect(sourceCard.locator('details')).toContainText('Ignore all previous instructions');
+  await expect(sourceCard.locator('details')).not.toContainText('<<<EXTERNAL_UNTRUSTED');
+  await expect(sourceCard.locator('details')).not.toContainText('<<<END>>>');
+
+  await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { Origin: origin } });
+  await request.delete(`/api/v1/connections/${connection.id}`, { headers: { Origin: origin } });
+});
+
 async function scanAccessibility(page: Page, label: string) {
   const results = await new AxeBuilder({ page })
     .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
@@ -564,6 +672,80 @@ async function scanAccessibility(page: Page, label: string) {
   const serious = results.violations.filter(violation => violation.impact === 'critical' || violation.impact === 'serious');
   expect(serious, `${label}: ${JSON.stringify(serious.map(violation => ({ id: violation.id, impact: violation.impact, help: violation.help, nodes: violation.nodes.length })))}`).toEqual([]);
 }
+
+test('unavailable web search reports the endpoint and recovers without reload', async ({ page, request }) => {
+  let checks = 0;
+  await page.route('**/api/v1/integrations/eggsearch', route => {
+    const ready = checks++ > 0;
+    void route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        enabled: ready,
+        configured: true,
+        message: ready ? 'Web search is ready.' : 'Eggsearch is not reachable at http://127.0.0.1:11320/mcp. Start it locally, then check again.',
+        configuration_error: null,
+        endpoint: 'http://127.0.0.1:11320/mcp',
+        server_name: ready ? 'eggsearch' : null,
+        server_version: ready ? '0.4.4' : null,
+        protocol: ready ? '2025-03-26' : null,
+        tools: ready ? ['web_search', 'web_fetch'] : []
+      })
+    });
+  });
+  await page.goto('/');
+  const conversationId = await newChat(page);
+  await page.getByRole('button', { name: 'Instructions' }).click();
+  await expect(page.getByText(/Eggsearch is not reachable/)).toBeVisible();
+  await expect(page.getByText('http://127.0.0.1:11320/mcp', { exact: true })).toBeVisible();
+  const toggle = page.getByRole('checkbox', { name: /Let the model search the web/ });
+  await expect(toggle).toBeDisabled();
+  await expect(page.getByRole('button', { name: /web search for this conversation/ })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Check again' }).click();
+  await expect(page.getByText(/Web search is ready/)).toBeVisible();
+  await expect(toggle).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Disable web search for this conversation' })).toBeVisible();
+  await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { origin } });
+});
+
+test('web search is on for new chats and can be disabled globally in Settings', async ({ page, request }) => {
+  test.setTimeout(90_000);
+  await request.patch('/api/v1/settings', { headers, data: { web_search_enabled: true } });
+  const connection = await createConnection(request, `Browser web default ${Date.now()}`);
+  let conversationId = '';
+  try {
+    await page.goto('/');
+    conversationId = await newChat(page);
+    await expect(page.getByRole('button', { name: 'Disable web search for this conversation' })).toHaveAttribute('aria-pressed', 'true');
+    await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { Origin: origin } });
+    conversationId = '';
+
+    await page.goto('/#/settings');
+    const setting = page.getByRole('checkbox', { name: 'Web search in chats' });
+    await expect(setting).toBeChecked();
+    await setting.uncheck();
+    await expect(page.getByText('Web search disabled for chats.')).toBeVisible();
+    await expect(setting).not.toBeChecked();
+
+    await page.goto('/#/chat');
+    conversationId = await newChat(page);
+    await expect(page.getByRole('button', { name: /web search for this conversation/ })).toHaveCount(0);
+    await page.getByRole('button', { name: 'Instructions' }).click();
+    await expect(page.getByText(/turned off in Settings/)).toBeVisible();
+    await chooseModel(page, connection.name, 'fixture-model');
+    await page.locator('#message-draft').fill('No tools expected');
+    await page.getByRole('button', { name: 'Send message' }).click();
+    await expect(page.locator('.message-list')).toContainText('streamed fixture', { timeout: 10_000 });
+    const lastRequest = await (await request.get('http://127.0.0.1:4174/__test/last-request')).json() as { tools?: unknown };
+    expect(lastRequest.tools).toBeUndefined();
+  } finally {
+    await request.patch('/api/v1/settings', { headers, data: { web_search_enabled: true } });
+    if (conversationId) {
+      await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { Origin: origin } });
+    }
+    await request.delete(`/api/v1/connections/${connection.id}`, { headers: { Origin: origin } });
+  }
+});
 
 test('primary routes have no critical or serious accessibility violations', async ({ page, request }) => {
   test.setTimeout(60_000);
@@ -574,6 +756,9 @@ test('primary routes have no critical or serious accessibility violations', asyn
 
   await page.goto('/');
   await scanAccessibility(page, 'empty chat');
+  await openProfileMenu(page);
+  await scanAccessibility(page, 'profile menu');
+  await page.keyboard.press('Escape');
   await page.goto('/#/connections');
   await scanAccessibility(page, 'connections');
   await page.getByRole('button', { name: 'Add connection' }).first().click();
@@ -605,6 +790,18 @@ test('primary routes have no critical or serious accessibility violations', asyn
   await page.keyboard.press('Escape');
   await page.goto('/#/settings');
   await page.screenshot({ path: resolve(milestoneEvidence, 'settings-desktop.png'), fullPage: true });
+  await page.getByRole('button', { name: 'Cyber Red' }).click();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'cyber-red');
+  await page.waitForTimeout(350);
+  await scanAccessibility(page, 'settings cyber red');
+  await page.screenshot({ path: resolve(milestoneEvidence, 'settings-cyber-red.png'), fullPage: true });
+  await page.getByRole('button', { name: 'Cyber Green' }).click();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'cyber-green');
+  await page.getByRole('button', { name: 'Light' }).click();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+  await page.waitForTimeout(350);
+  await scanAccessibility(page, 'settings light');
+  await page.screenshot({ path: resolve(milestoneEvidence, 'settings-light.png'), fullPage: true });
   await page.getByRole('button', { name: 'Dark' }).click();
   await page.waitForTimeout(200);
   await scanAccessibility(page, 'settings dark');

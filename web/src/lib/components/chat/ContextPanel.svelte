@@ -62,16 +62,26 @@
         <label class="check-row">
           <input
             type="checkbox"
-            checked={Boolean(app.conversationDetail?.conversation.model_web_search)}
-            disabled={!app.eggsearchEnabled}
+            checked={app.webSearchEnabled && Boolean(app.conversationDetail?.conversation.model_web_search)}
+            disabled={!app.eggsearchEnabled || !app.webSearchEnabled}
             onchange={(event) => void app.toggleModelWebSearch((event.currentTarget as HTMLInputElement).checked)}
           />
           <span>Let the model search the web for this conversation</span>
         </label>
-        {#if !app.eggsearchEnabled}
-          <p class="hint">Web search is not configured. Set <code>EGGUI_EGGSEARCH_URL</code> on the server to enable it.</p>
+        {#if !app.webSearchEnabled}
+          <p class="hint">Model web search is turned off in <a href="#/settings">Settings</a>.</p>
+        {:else if !app.eggsearchEnabled}
+          <p class="hint">{app.eggsearchMessage}</p>
+          {#if app.eggsearchConfigured && app.eggsearchEndpoint}
+            <p class="hint">Endpoint: <code>{app.eggsearchEndpoint}</code></p>
+            <Button variant="ghost" size="sm" onclick={() => void app.refreshEggsearchStatus()} disabled={app.eggsearchBusy}>
+              {app.eggsearchBusy ? 'Checking…' : 'Check again'}
+            </Button>
+          {/if}
         {:else}
-          <p class="hint">Tool use is opt-in and limited to Eggsearch's search and fetch functions.</p>
+          <p class="hint">
+            Web search is ready{app.eggsearchVersion ? ` (Eggsearch ${app.eggsearchVersion})` : ''}. Tool use is opt-in and limited to search and fetch.
+          </p>
         {/if}
       </div>
     {:else if app.contextPanel === 'sources'}
@@ -130,7 +140,13 @@
             </div>
           {/if}
         {:else}
-          <p>Web search is not configured on this server.</p>
+          <p>{app.eggsearchMessage}</p>
+          {#if app.eggsearchConfigured && app.eggsearchEndpoint}
+            <p class="hint">Endpoint: <code>{app.eggsearchEndpoint}</code></p>
+            <Button variant="ghost" size="sm" onclick={() => void app.refreshEggsearchStatus()} disabled={app.eggsearchBusy}>
+              {app.eggsearchBusy ? 'Checking…' : 'Check again'}
+            </Button>
+          {/if}
         {/if}
       </div>
     {:else if app.contextPanel === 'details'}

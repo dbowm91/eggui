@@ -19,6 +19,8 @@ export type Folder = { id: string; name: string; created_at_ms: number };
 export type Draft = { conversation_id: string; content: string; updated_at_ms: number };
 export type Attachment = { id: string; name: string; media_type: string; bytes: number; sha256: string };
 export type WebEvidence = { id: string; conversation_id: string; title: string; url: string; snippet: string; trust: string; content_snapshot: string | null; snapshot_sha256: string | null; created_at_ms: number; fetched_at_ms: number | null };
+export type EggsearchStatus = { enabled: boolean; configured: boolean; message: string; configuration_error: string | null; endpoint: string | null; server_name: string | null; server_version: string | null; protocol: string | null; tools: string[] };
+export type AppSettings = { web_search_enabled: boolean };
 export type PortableBundle = { format_version: number; sha256: string; data: Record<string, unknown> };
 export type Run = { id: string; conversation_id: string; branch_id: string; parent_message_id: string | null; model_connection_id: string; model_id: string; status: 'queued' | 'streaming' | 'completed' | 'cancelled' | 'failed' | 'interrupted'; last_sequence: number; partial_text: string; partial_reasoning: string; instructions_snapshot?: string | null; created_at_ms: number; updated_at_ms: number };
 export type GenerationEvent = { version: number; run_id: string; sequence: number; event: { type: 'text_delta'; text: string } | { type: 'reasoning_delta'; text: string } | { type: 'usage'; input_tokens: number | null; output_tokens: number | null } | { type: 'tool_calls_ready'; calls: { id: string; name: string; arguments: string }[] } | { type: 'tool_activity'; phase: string; label: string; evidence_id?: string | null } | { type: 'completed'; finish_reason: string | null } | { type: 'cancelled' } | { type: 'failed'; code: string; message: string } | { type: 'interrupted' } };
@@ -101,7 +103,9 @@ export async function uploadAttachment(file: File, onProgress?: (percent: number
   });
 }
 export async function deleteAttachment(id: string): Promise<void> { await request(`/api/v1/attachments/${encodeURIComponent(id)}`, { method: 'DELETE' }); }
-export async function eggsearchStatus(): Promise<{ enabled: boolean; configuration_error: string | null }> { return request('/api/v1/integrations/eggsearch'); }
+export async function eggsearchStatus(): Promise<EggsearchStatus> { return request('/api/v1/integrations/eggsearch'); }
+export async function appSettings(): Promise<AppSettings> { return request('/api/v1/settings'); }
+export async function updateAppSettings(input: Partial<AppSettings>): Promise<AppSettings> { return request('/api/v1/settings', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) }); }
 export async function searchWeb(id: string, query: string): Promise<{ results: WebEvidence[]; warnings: string[] }> { return request(`/api/v1/conversations/${encodeURIComponent(id)}/web-search`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ query, max_results: 5 }) }); }
 export async function conversationEvidence(id: string): Promise<WebEvidence[]> { return request(`/api/v1/conversations/${encodeURIComponent(id)}/evidence`); }
 export async function fetchEvidence(id: string, evidenceId: string): Promise<WebEvidence> { return request(`/api/v1/conversations/${encodeURIComponent(id)}/evidence/${encodeURIComponent(evidenceId)}/fetch`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }); }

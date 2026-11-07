@@ -1,6 +1,6 @@
 # Optional Eggsearch Integrations Roadmap
 
-Status: M001 closed. M002 closed.
+Status: M001–M004 closed.
 Refs: `plans/000-long-term-specification.md`, `plans/002-long-term-roadmap.md`, ADR-0001, ADR-0002.
 
 ## Purpose and boundaries
@@ -10,8 +10,10 @@ Own optional search/MCP/tool integrations; preserve independently usable core ch
 ## Milestones
 
 - **M001 — Eggsearch-powered web retrieval and citations** (closed; hard: Chat M001 and Provider M001; interface: Persistence M001 for evidence references). Explicit search action, bounded fetch, persisted run provenance, trust-marked context, citation resolution, and optional failure handling are implemented. Verification: `plans/closure/integration/001-status.md`.
-- **M002 — Model-invoked Eggsearch** (closed; hard: Provider M003; interface: Chat M004 instructions message). ADR-0002 authorizes an opt-in loop for `web_search` and `web_fetch` only. See `plans/closure/integration/002-status.md`.
-- **Later, not implementation-authorized**: generic MCP tool execution, tool schema discovery, and any tool besides the two named functions. Do not start that work from M002.
+- **M002 — Model-invoked Eggsearch** (closed; hard: Provider M003; interface: Chat M004 instructions message). ADR-0002 authorizes the loop for `web_search` and `web_fetch` only; M004/ADR-0004 supersede its default-off clause. See `plans/closure/integration/002-status.md`.
+- **M003 — Ready-to-use Eggsearch web search** (closed; hard: Integration M001/M002, Provider M003, Chat M004). Default loopback discovery, live capability status, Eggsearch 0.4.4 response normalization, clean tool context, URL/round hardening, and real-shape fixture coverage. Verification: `plans/closure/integration/003-status.md`.
+- **M004 — Web search on by default** (closed; hard: Integration M001–M003). New/existing conversations default on, persisted global Settings opt-out, live-probe gating, and composer/Instructions controls. Verification: `plans/closure/integration/004-status.md`; ADR-0004.
+- **Later, not implementation-authorized**: generic MCP tool execution, arbitrary search backends, tool schema discovery, and any tool besides the two named functions.
 
 ## Invariants and risks
 

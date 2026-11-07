@@ -1,14 +1,24 @@
 (function () {
-  var mode = 'system';
+  var themes = {
+    light: '#eef4f8',
+    dark: '#0b0d10',
+    'cyber-red': '#0b0406',
+    'cyber-green': '#030906',
+    'cyber-blue': '#03060d'
+  };
+  var name = 'cyber-blue';
   try {
     var stored = localStorage.getItem('eggui.theme');
-    if (stored === 'light' || stored === 'dark' || stored === 'system') mode = stored;
+    if (stored === 'system') {
+      name = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    } else if (stored && Object.prototype.hasOwnProperty.call(themes, stored)) {
+      name = stored;
+    }
   } catch (error) {
-    mode = 'system';
+    name = 'cyber-blue';
   }
-  var dark = mode === 'dark' || (mode === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
-  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-  document.documentElement.dataset.themeMode = mode;
+  document.documentElement.dataset.theme = name;
+  document.documentElement.dataset.themeMode = name;
   var meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', dark ? '#12110F' : '#FAF8F3');
+  if (meta) meta.setAttribute('content', themes[name]);
 })();

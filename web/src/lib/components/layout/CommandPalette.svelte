@@ -50,10 +50,11 @@
     },
     {
       key: 'theme',
-      label: 'Toggle appearance',
-      keywords: 'appearance theme light dark',
+      label: 'Cycle theme',
+      keywords: 'appearance theme cyber red green blue dark light',
+      context: theme.label,
       icon: SunMoon,
-      action: () => theme.setMode(theme.resolved === 'dark' ? 'light' : 'dark')
+      action: () => theme.cycle()
     }
   ]);
 

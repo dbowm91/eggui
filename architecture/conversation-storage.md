@@ -1,6 +1,6 @@
 # Conversation storage and recovery
 
-`eggui-store` owns the private SQLite database. Monotonic SQL migrations live in `crates/eggui-store/migrations`; `PRAGMA user_version` is the migration inventory. Version 1 established conversations, branches, immutable messages, runs and events. Version 2 adds branch ancestry and fork references. Version 3 adds FTS5, folders, manual-title state, and persisted drafts. `Store::open` enables WAL, `synchronous=FULL`, foreign keys, secure deletion, and a five-second busy timeout. A database newer than the binary or a malformed database prevents startup rather than being overwritten.
+`eggui-store` owns the private SQLite database. Monotonic SQL migrations live in `crates/eggui-store/migrations`; `PRAGMA user_version` is the migration inventory. Version 1 established conversations, branches, immutable messages, runs and events. Version 2 adds branch ancestry and fork references. Version 3 adds FTS5, folders, manual-title state, and persisted drafts. Version 4 adds attachments, version 5 web evidence and run provenance, version 6 conversation instructions and the web-search flag, version 7 the run instructions snapshot, and version 8 app settings plus default-on web search. `Store::open` enables WAL, `synchronous=FULL`, foreign keys, secure deletion, and a five-second busy timeout. A database newer than the binary or a malformed database prevents startup rather than being overwritten.
 
 ## Data model
 

@@ -1,6 +1,6 @@
 # ADR-0002 — Narrow server-owned Eggsearch tool loop
 
-Status: accepted as a planning decision (2026-11-06). This authorizes Integration M002 and the provider tool-call decoding in Provider M003. It does not claim the owner has run a live OpenCode Go smoke, and it does not authorize generic MCP, a plugin runtime, or model-controlled network access.
+Status: accepted as a planning decision (2026-11-06); the conversation-flag defaults-off clause is superseded by ADR-0004 (2026-11-07). This authorizes Integration M002 and the provider tool-call decoding in Provider M003. It does not claim the owner has run a live OpenCode Go smoke, and it does not authorize generic MCP, a plugin runtime, or model-controlled network access.
 
 Related: `plans/000-long-term-specification.md` trust-boundary invariant, `plans/adrs/ADR-0001-local-first-rust-server-and-compiled-web-ui.md`, `plans/implementation/integration/001-eggsearch-web-evidence.md`, `architecture/search-integration.md`, `architecture/generation-event-v1.md`.
 
@@ -10,7 +10,7 @@ Integration M001 retrieves web evidence only after an explicit search, fetch, an
 
 OpenCode Go's chat-completions path, including `glm-5.3-flash`, accepts OpenAI-style function tools. A public Go adapter note records a live Chat Completions tool round on that model returning HTTP 200, while the Responses route for the same model was unavailable. EggUI therefore does not need a second provider protocol before it can offer web search on the model already chosen for normal use. GLM's own function-calling guide is the wire shape: `tools` with `type: function`, `finish_reason: tool_calls`, then a follow-up that repeats the assistant `tool_calls` and a `role: tool` result. The model does not execute the function.
 
-Eggsearch 0.4.3 already exposes only `web_search` and `web_fetch` over MCP Streamable HTTP on a loopback endpoint. The client caps search results, snapshot length, redirects, and URL shape. Those controls are the execution boundary. A general tool runtime would throw them away.
+Eggsearch 0.4.4 exposes `web_search` and `web_fetch` over MCP Streamable HTTP on a loopback endpoint. The client caps search results, snapshot length, redirects, and URL shape. Those controls are the execution boundary. A general tool runtime would throw them away.
 
 Integration M001 forbids executing tool calls that exist only as model-written prose. This ADR supersedes that prohibition for one case: structured tool-call deltas on an OpenAI Chat Completions stream, for two named Eggsearch tools, when the conversation has opted in.
 

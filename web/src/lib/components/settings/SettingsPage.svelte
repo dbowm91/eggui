@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Download, Upload } from '@lucide/svelte';
+  import { Download, Globe2, Upload } from '@lucide/svelte';
   import { app } from '../../app-state.svelte';
   import { theme } from '../../theme.svelte';
   import Button from '../ui/Button.svelte';
@@ -19,14 +19,42 @@
     <div class="settings-grid">
       <section class="card settings-section" aria-labelledby="appearance-title">
         <h2 id="appearance-title">Appearance</h2>
-        <p>Choose how EggUI looks. System follows your operating system preference.</p>
+        <p>Choose a cyber palette. Each theme is saved in this browser.</p>
         <div class="settings-row">
           <div class="settings-row-label">
             <h3>Theme</h3>
-            <p>Saved locally in this browser. The current page is using {theme.resolved}.</p>
+            <p>Saved locally in this browser. The current page is using {theme.label}.</p>
           </div>
           <ThemeControl />
         </div>
+      </section>
+
+      <section class="card settings-section" aria-labelledby="tools-title">
+        <h2 id="tools-title">Tools</h2>
+        <p>Model capabilities available across conversations.</p>
+        <div class="settings-row">
+          <div class="settings-row-label">
+            <h3>Web search in chats</h3>
+            <p>On by default. Models receive Eggsearch's <code>web_search</code> and <code>web_fetch</code> tools when Eggsearch is ready. Turn this off to withdraw those tools from every chat; the Sources panel still offers explicit search and fetch.</p>
+          </div>
+          <label class="check-row">
+            <input
+              type="checkbox"
+              aria-label="Web search in chats"
+              checked={app.webSearchEnabled}
+              disabled={app.webSearchSettingBusy}
+              onchange={(event) => void app.setWebSearchEnabled(event)}
+            />
+            <span>{app.webSearchEnabled ? 'On' : 'Off'}</span>
+          </label>
+        </div>
+        <p class="hint"><Globe2 class="icon-sm" aria-hidden="true" /> {app.eggsearchMessage}</p>
+        {#if !app.eggsearchEnabled && app.eggsearchConfigured && app.eggsearchEndpoint}
+          <p class="hint">Endpoint: <code>{app.eggsearchEndpoint}</code></p>
+          <Button variant="ghost" size="sm" onclick={() => void app.refreshEggsearchStatus()} disabled={app.eggsearchBusy}>
+            {app.eggsearchBusy ? 'Checking…' : 'Check again'}
+          </Button>
+        {/if}
       </section>
 
       <section class="card settings-section" aria-labelledby="data-title">

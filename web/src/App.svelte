@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { app } from './lib/app-state.svelte';
   import { router } from './lib/router.svelte';
   import ChatWorkspace from './lib/components/chat/ChatWorkspace.svelte';
@@ -26,7 +26,7 @@
   $effect(() => {
     const route = router.route;
     if (app.booting || !app.online) return;
-    void app.onRouteChange(route);
+    untrack(() => void app.onRouteChange(route));
   });
 
   onMount(() => {

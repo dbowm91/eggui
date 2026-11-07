@@ -40,6 +40,16 @@ This check is manual. It is not part of CI, and it needs an owner-supplied key t
 
 Record the model id, whether `[DONE]` arrived, the terminal run state, and that the key was not copied into the note. If `stream_options.include_usage` is rejected with HTTP 400, stop and file a follow-up. Do not drop that field for every provider.
 
+## Optional web search
+
+EggUI auto-detects Eggsearch at `http://127.0.0.1:11320/mcp`. Start Eggsearch first:
+
+```sh
+eggsearch mcp serve --bind 127.0.0.1:11320 --path /mcp
+```
+
+For a persistent user service, use the Eggsearch installer's `eggsearch startup install` instructions. The default endpoint is loopback-only. To point EggUI at another loopback endpoint, set `EGGUI_EGGSEARCH_URL=http://127.0.0.1:PORT/mcp` before starting EggUI. Set `EGGUI_EGGSEARCH_URL=off` to disable web search explicitly. EggUI does not bundle, install, or auto-start Eggsearch; chat remains available when it is stopped, and the Sources panel's **Check again** action detects it after startup. Model web search is on by default for chats when Eggsearch is ready. Use the composer toggle to opt out per conversation, or **Settings → Tools → Web search in chats** to disable model web search globally. A failed capability probe omits tools for that run rather than failing chat.
+
 ## Diagnostics
 
 Run:
@@ -48,7 +58,7 @@ Run:
 eggui doctor
 ```
 
-`doctor` checks data/config directory type and permissions, embedded web assets, SQLite integrity, referenced attachment objects and checksums, provider TOML/mode, missing provider-key environment variables, and optional Eggsearch endpoint configuration. It does not make network calls or change data. A first-run installation with no database or provider settings is healthy.
+`doctor` checks data/config directory type and permissions, embedded web assets, SQLite integrity, referenced attachment objects and checksums, provider TOML/mode, missing provider-key environment variables, and the resolved Eggsearch endpoint. It validates the endpoint shape but does not make network calls or change data. A first-run installation with no database or provider settings is healthy. The live web-search capability check runs in the app and is exposed at `GET /api/v1/integrations/eggsearch`.
 
 ## Backup
 

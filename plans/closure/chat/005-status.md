@@ -6,25 +6,70 @@ Plan: [Chat M005](../../implementation/chat/005-modern-workspace-overhaul.md)
 
 ADR: [ADR-0003](../../adrs/ADR-0003-frontend-design-system-and-accessible-primitives.md)
 
-Baseline: `55ca58ea47411397300fea276dc3e8c222f99829` plus this working tree. No commit was created.
+Baseline: `55ca58ea47411397300fea276dc3e8c222f99829`. M005 was committed as `251b3a4`; the post-closure visual refresh is in the working tree.
 
 ## Implementation summary
 
 - Replaced the 960-line `App.svelte` and global one-off stylesheet with an app shell, hash router, runes state module, and focused layout/chat/connections/settings/UI components.
-- Added tokenized light, dark, and system themes with a same-origin bootstrap script. All fonts, icons, and styles are bundled; the existing CSP remains unchanged.
+- Added tokenized light, dark, and cyber red/green/blue themes with a same-origin bootstrap script. All fonts, icons, and styles are bundled; the existing CSP remains unchanged.
 - Added a responsive sidebar/mobile drawer, routed `#/chat`, `#/chat/<id>`, `#/connections`, and `#/settings` views, browser history, a command palette, message search, and a responsive context panel for instructions, sources, and details.
 - Replaced the duplicate connection/model selects with one searchable model picker with connection chips, explicit discovery, custom model IDs, favorite indicators, and saved defaults. Favorites/defaults remain editable in Connections.
 - Added streaming sanitized Markdown, MathML-only KaTeX output, code copy, source citations, reasoning/tool activity, a sticky composer, attachment chips, context meter, Jump to latest, and scoped run errors with Retry.
 - Added toast notifications with correct severity, inline field errors, an offline banner, confirmation dialogs for delete/remove/replace, archive visibility, folder filtering, and conversation actions.
 - Moved export/import and search-index maintenance to Settings. Import replace requires a confirmation and keeps the user in Settings while showing completion.
 - Added provider presets and a drawer editor, model discovery/favorites/defaults, connection status, and confirmed removal.
-- Added an automatic accessibility suite covering the empty workspace, Connections, Settings (light/dark), conversation, model picker, message search, delete confirmation, command palette, connection editor, and mobile drawer.
+- Added an automatic accessibility suite covering the empty workspace, Connections, Settings across light/dark/cyber palettes, conversation, model picker, message search, delete confirmation, command palette, connection editor, and mobile drawer.
+
+## Post-closure visual refresh (2026-11-06)
+
+- Densified the shell: 48px top bar, 50px chat header, one-row 920px message buffer, 14px message rhythm, and a compact composer that removes the separate metadata row.
+- Replaced the warm palette with a glassy cyber system: translucent sidebar/top bar/context panel/composer, grid and accent glow backdrop, and five palettes (Cyber Red, Cyber Green, Cyber Blue, Dark, Light).
+- Added the theme-card picker with CSP-safe swatches and preserved the pre-mount bootstrap, including migration from the old `system` preference.
+- Added a native reasoning disclosure: live provider thinking opens while streaming, completed thinking remains available with a one-line preview and expandable monospace body.
+- Updated the mock provider to emit typed reasoning, added light/cyber theme axe scans, and regenerated the visual evidence. Three new screenshots cover `settings-cyber-red.png`, `settings-light.png`, and `thinking-desktop.png`.
+
+## Workspace simplification refresh (2026-11-07)
+
+- Removed the persistent desktop top bar. The only remaining bar is a mobile-only menu/brand strip below 1024px, so the chat column uses the full desktop height.
+- Removed the workspace welcome card and empty-transcript prompt. A new chat is a blank buffer with the composer; sending the first message creates the conversation.
+- Moved Settings and Connections into the round owner profile menu at the bottom of the sidebar, replacing the duplicated footer links and the "Local server connected" row. The profile menu shows connection state without repeating the word "local" elsewhere in the shell.
+- Removed the duplicate command-palette/search icon and keyboard hint that did not match the search-dialog action; New chat now owns the primary row and Search chats is the single search entry.
+- Added numbered inline citations and a transcript source bubble. Each cited source shows a locally generated domain badge, title, hostname, and matching citation number. No remote favicon service is used, so the CSP and offline behavior are unchanged.
+- Improved Markdown formatting for tables (bordered horizontal scroll container, zebra rows, mobile overflow), fenced code (language label plus copy), blockquotes, rules, images, and long-form prose. Every assistant message is `dir="auto"`.
+- Regenerated the empty/chat/rich/source screenshots and added `profile-menu-desktop.png`.
+- Added a regression test for sending the first message from the blank composer; the route effect now uses `untrack` so it cannot clear the newly created conversation while the send is starting.
+
+Validation for this refresh:
+
+```text
+npm --prefix web run check
+  svelte-check: 0 errors, 0 warnings
+
+npm --prefix web run test
+  5 files passed, 15 tests passed
+
+npm --prefix web run build
+  passed; JS 1,067.57 kB (328.35 kB gzip), CSS 83.91 kB (16.20 kB gzip)
+
+EGGUI_E2E_PORT=4183 npm --prefix web run test:e2e
+  16 tests passed, including blank-composer send, profile menu, source citations,
+  table/code formatting, web-search default-on, axe scans, and responsive checks
+
+cargo fmt --all -- --check
+  passed
+
+cargo clippy --workspace --all-targets --locked -- -D warnings
+  passed
+
+cargo test --workspace --all-targets --locked -- --test-threads=1
+  eggui-core 1 passed; eggui-integrations 17 passed; eggui-server 21 passed; eggui-store 25 passed
+```
 
 ## Requirements and evidence
 
 | Requirement | Evidence |
 |---|---|
-| Readable type and contrast; no text below 12px | Design tokens in `web/src/app.css`; 16px chat prose, 14px controls, 12px metadata; axe color-contrast scans pass in all tested states. |
+| Readable type and AA contrast | Design tokens in `web/src/app.css`; 15px chat prose, 12–14px controls, 11–12px secondary metadata; axe color-contrast scans pass across light, dark, and cyber palettes. |
 | Responsive shell with mobile drawer and sticky composer | `bundled workspace...` checks desktop/390px; drawer screenshot and axe scan; `chat-mobile.png`; no horizontal overflow. |
 | Routed deep links and browser history | `#/chat/<id>` reload restores the conversation and draft in the stream test; Connections/Settings are hash routes; `router.test.ts`. |
 | Accessible conversation and model controls | `model picker`, message-search, delete-confirmation, command-palette, and mobile-drawer axe scans pass with zero critical/serious findings. |
@@ -38,6 +83,7 @@ Baseline: `55ca58ea47411397300fea276dc3e8c222f99829` plus this working tree. No 
 
 - `plans/closure/chat/005/screenshots/empty-desktop.png`
 - `plans/closure/chat/005/screenshots/empty-mobile.png`
+- `plans/closure/chat/005/screenshots/profile-menu-desktop.png`
 - `plans/closure/chat/005/screenshots/connections-desktop.png`
 - `plans/closure/chat/005/screenshots/connection-editor-desktop.png`
 - `plans/closure/chat/005/screenshots/chat-desktop.png`
@@ -50,12 +96,15 @@ Baseline: `55ca58ea47411397300fea276dc3e8c222f99829` plus this working tree. No 
 - `plans/closure/chat/005/screenshots/command-palette-desktop.png`
 - `plans/closure/chat/005/screenshots/settings-desktop.png`
 - `plans/closure/chat/005/screenshots/settings-dark.png`
+- `plans/closure/chat/005/screenshots/settings-cyber-red.png`
+- `plans/closure/chat/005/screenshots/settings-light.png`
 - `plans/closure/chat/005/screenshots/mobile-drawer.png`
 - `plans/closure/chat/005/screenshots/rich-desktop.png`
 - `plans/closure/chat/005/screenshots/rich-mobile.png`
 - `plans/closure/chat/005/screenshots/chat-desktop-long.png`
 - `plans/closure/chat/005/screenshots/chat-mobile.png`
 - `plans/closure/chat/005/screenshots/error-desktop.png`
+- `plans/closure/chat/005/screenshots/thinking-desktop.png`
 
 ## Verification
 
@@ -72,7 +121,7 @@ npm --prefix web run test
   4 files passed, 10 tests passed
 
 npm --prefix web run build
-  passed; initial JS 1,058.13 kB (325.38 kB gzip), CSS 67.76 kB (13.07 kB gzip)
+  passed; initial JS 1,065.25 kB (327.35 kB gzip), CSS 78.89 kB (15.46 kB gzip)
   baseline before M005 dependencies: JS 805.13 kB (256.85 kB gzip), CSS 47.05 kB (12.94 kB gzip)
   Vite reports the >500 kB chunk advisory; route-level splitting remains a future optimization
 

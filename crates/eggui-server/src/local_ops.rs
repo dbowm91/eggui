@@ -327,13 +327,17 @@ pub fn doctor(data_dir: &Path, config_dir: &Path, bundled_assets: bool) -> Resul
     } else {
         println!("ok  no provider configuration; add connections in the UI");
     }
-    if let Ok(endpoint) = std::env::var("EGGUI_EGGSEARCH_URL") {
+    let endpoint = std::env::var("EGGUI_EGGSEARCH_URL").ok();
+    if endpoint.as_deref().is_some_and(crate::is_disabled_endpoint) {
+        println!("ok  optional Eggsearch integration is disabled");
+    } else {
+        let endpoint = crate::resolve_eggsearch_endpoint(endpoint.as_deref());
         match eggui_integrations::eggsearch::EggsearchClient::new(&endpoint) {
-            Ok(_) => println!("ok  optional Eggsearch endpoint has a valid loopback configuration"),
+            Ok(_) => println!(
+                "ok  optional Eggsearch endpoint has a valid loopback configuration ({endpoint})"
+            ),
             Err(error) => failures.push(format!("Eggsearch configuration: {error}")),
         }
-    } else {
-        println!("ok  optional Eggsearch integration is disabled");
     }
     if failures.is_empty() {
         println!("EggUI doctor: all checks passed");

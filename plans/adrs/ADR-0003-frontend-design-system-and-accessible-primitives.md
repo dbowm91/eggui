@@ -30,7 +30,7 @@ Keep Svelte 5 and Vite. Introduce a local design system in `web/` with the follo
 
 ### Styling
 
-- Use semantic CSS custom properties for color, typography, spacing, radius, elevation, focus, and motion. Keep light, dark, and system appearance in one token layer.
+- Use semantic CSS custom properties for color, typography, spacing, radius, elevation, focus, and motion. Keep light, dark, and cyber red/green/blue appearance in one token layer.
 - Use component-scoped Svelte styles and data attributes for variants and states. Remove `web/src/style.css` as the global dumping ground; retain only token, reset, and base rules in a small global stylesheet.
 - Do not introduce Tailwind, UnoCSS, shadcn-svelte, or a utility-class framework in M005. Styling should remain readable as CSS and portable if the component library changes later.
 - Use `rem` with a 16px root. No visible text below 12px. Chat prose is 16px.
@@ -79,7 +79,7 @@ Direct CSSOM property assignment such as `element.style.overflow = 'hidden'` is 
 
 ## Consequences
 
-Positive: a small, auditable styling layer; accessible interaction primitives; a coherent light/dark system; no CDN or runtime Node; reusable components for the M005 shell, chat, connections, and settings; an explicit path to remove any primitive that violates CSP or accessibility requirements.
+Positive: a small, auditable styling layer; accessible interaction primitives; a coherent multi-palette system; no CDN or runtime Node; reusable components for the M005 shell, chat, connections, and settings; an explicit path to remove any primitive that violates CSP or accessibility requirements.
 
 Negative: Bits UI adds a runtime dependency and a small amount of JavaScript; CSS primitives still need local design work; Fontsource adds font assets; the team must maintain a local token layer instead of relying on a framework's defaults; the chosen stack is intentionally narrower than a full design-system package.
 

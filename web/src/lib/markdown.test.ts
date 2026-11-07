@@ -1,5 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import { renderMarkdown } from './markdown';
+import type { WebEvidence } from './api';
+
+function evidence(): WebEvidence {
+  return {
+    id: 'src_fixture_1',
+    conversation_id: 'conversation',
+    title: 'Fixture source',
+    url: 'https://example.com/fixture',
+    snippet: '',
+    trust: 'external_untrusted',
+    content_snapshot: null,
+    snapshot_sha256: null,
+    created_at_ms: 1,
+    fetched_at_ms: null
+  };
+}
 
 describe('markdown rendering', () => {
   it('renders headings, code copy controls, and MathML', () => {
@@ -7,6 +23,26 @@ describe('markdown rendering', () => {
     expect(html).toContain('<h1>Heading</h1>');
     expect(html).toContain('data-copy-code');
     expect(html).toContain('<math');
+  });
+
+  it('renders fenced code with a language header', () => {
+    const html = renderMarkdown('```rust\nfn main() {}\n```');
+    expect(html).toContain('class="code-block-head"');
+    expect(html).toContain('>rust</span>');
+  });
+
+  it('wraps tables for horizontal scrolling', () => {
+    const html = renderMarkdown('| Item | Value |\n| --- | --- |\n| one | two |');
+    expect(html).toContain('<div class="table-wrap"><table>');
+    expect(html).toMatch(/<\/table>\s*<\/div>/);
+  });
+
+  it('renders ordered citation pills for known evidence only', () => {
+    const html = renderMarkdown('[source:src_fixture_1] and [source:invented_source]', [evidence()]);
+    expect(html).toContain('class="citation"');
+    expect(html).toContain('href="https://example.com/fixture"');
+    expect(html).toContain('aria-label="Source 1: Fixture source"');
+    expect(html).toContain('[source:invented_source]');
   });
 
   it('removes executable HTML and javascript links', () => {

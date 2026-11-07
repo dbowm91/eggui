@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use tokio::task;
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 64 * 1024;
@@ -204,16 +204,41 @@ impl Store {
         .await
     }
 
+    pub async fn web_search_enabled(&self) -> Result<bool, StoreError> {
+        self.call(|connection| {
+            let value: Option<String> = connection
+                .query_row(
+                    "SELECT value FROM app_settings WHERE key='web_search_enabled'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(value.as_deref() != Some("0"))
+        })
+        .await
+    }
+
+    pub async fn set_web_search_enabled(&self, enabled: bool) -> Result<(), StoreError> {
+        self.call(move |connection| {
+            connection.execute(
+                "INSERT INTO app_settings(key,value) VALUES('web_search_enabled',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [if enabled { "1" } else { "0" }],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn create_conversation(&self) -> Result<ConversationSummary, StoreError> {
         self.call(|connection| {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = now_ms();
             let conversation_id = Uuid::new_v4().to_string();
             let branch_id = Uuid::new_v4().to_string();
-            transaction.execute("INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search) VALUES(?1,'New conversation',?2,?2,?3,0,0,NULL,0)", params![conversation_id, now, branch_id])?;
+            transaction.execute("INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search) VALUES(?1,'New conversation',?2,?2,?3,0,0,NULL,1)", params![conversation_id, now, branch_id])?;
             transaction.execute("INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES(?1,?2,'Main',NULL,?3)", params![branch_id, conversation_id, now])?;
             transaction.commit()?;
-            Ok(ConversationSummary { id: conversation_id, title: "New conversation".into(), created_at_ms: now, updated_at_ms: now, selected_branch_id: branch_id, archived: false, pinned: false, folder_id:None, folder_name:None, instructions:None, model_web_search:false })
+            Ok(ConversationSummary { id: conversation_id, title: "New conversation".into(), created_at_ms: now, updated_at_ms: now, selected_branch_id: branch_id, archived: false, pinned: false, folder_id:None, folder_name:None, instructions:None, model_web_search:true })
         }).await
     }
 
@@ -1142,6 +1167,11 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
             ))?;
             migrated = 7;
         }
+        if migrated == 7 {
+            transaction
+                .execute_batch(include_str!("../migrations/0008_web_search_defaults.sql"))?;
+            migrated = 8;
+        }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
                 "No migration path exists for this database schema.".into(),
@@ -1919,6 +1949,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn web_search_is_on_by_default_and_the_global_setting_persists() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("conversations.sqlite3");
+        let store = Store::open(path.clone()).await.unwrap();
+        assert!(store.web_search_enabled().await.unwrap());
+        let conversation = store.create_conversation().await.unwrap();
+        assert!(conversation.model_web_search);
+        store.set_web_search_enabled(false).await.unwrap();
+        assert!(!store.web_search_enabled().await.unwrap());
+        drop(store);
+        let reopened = Store::open(path).await.unwrap();
+        assert!(!reopened.web_search_enabled().await.unwrap());
+        let conversation = reopened.create_conversation().await.unwrap();
+        assert!(conversation.model_web_search);
+    }
+
+    #[tokio::test]
     async fn web_evidence_snapshots_and_run_provenance_survive_store_reads() {
         let (_directory, store) = new_store().await;
         let conversation = store.create_conversation().await.unwrap();
@@ -2001,6 +2048,38 @@ mod tests {
         assert_eq!(detail.messages.len(), 1);
         assert!(detail.messages[0].content_json.contains("preserve me"));
         assert_eq!(detail.branches.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn schema_seven_conversations_upgrade_to_default_on_web_search() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v7.sqlite3");
+        let connection = open_connection(&path).unwrap();
+        for migration in [
+            include_str!("../migrations/0001_initial.sql"),
+            include_str!("../migrations/0002_message_branches.sql"),
+            include_str!("../migrations/0003_search_organization_drafts.sql"),
+            include_str!("../migrations/0004_attachments.sql"),
+            include_str!("../migrations/0005_web_evidence.sql"),
+            include_str!("../migrations/0006_conversation_instructions.sql"),
+            include_str!("../migrations/0007_run_instructions_snapshot.sql"),
+        ] {
+            connection.execute_batch(migration).unwrap();
+        }
+        let now = now_ms();
+        connection.execute_batch("BEGIN").unwrap();
+        connection.execute("INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search) VALUES('legacy','legacy chat',?1,?1,'legacy-branch',0,0,NULL,0)", [now]).unwrap();
+        connection.execute("INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES('legacy-branch','legacy','Main',NULL,?1)", [now]).unwrap();
+        connection.execute_batch("COMMIT").unwrap();
+        drop(connection);
+        let store = Store::open(path).await.unwrap();
+        assert!(store.web_search_enabled().await.unwrap());
+        let conversation = store
+            .get_conversation("legacy".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(conversation.conversation.model_web_search);
     }
 
     #[tokio::test]

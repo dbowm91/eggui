@@ -1,23 +1,25 @@
 <script lang="ts">
-  import { Monitor, Moon, Sun } from '@lucide/svelte';
-  import { theme, type ThemeMode } from '../../theme.svelte';
-
-  const modes: Array<{ value: ThemeMode; label: string; icon: typeof Sun }> = [
-    { value: 'system', label: 'System', icon: Monitor },
-    { value: 'light', label: 'Light', icon: Sun },
-    { value: 'dark', label: 'Dark', icon: Moon }
-  ];
+  import { theme, themes } from '../../theme.svelte';
 </script>
 
-<div class="segmented" role="group" aria-label="Appearance">
-  {#each modes as mode (mode.value)}
+<div class="theme-grid" role="group" aria-label="Appearance theme">
+  {#each themes as item (item.value)}
     <button
       type="button"
-      aria-pressed={theme.mode === mode.value}
-      onclick={() => theme.setMode(mode.value)}
+      class="theme-option"
+      class:is-active={theme.mode === item.value}
+      aria-pressed={theme.mode === item.value}
+      title={item.description}
+      onclick={() => theme.setMode(item.value)}
     >
-      <mode.icon class="icon-sm" aria-hidden="true" />
-      {mode.label}
+      <span class="theme-swatch theme-swatch--{item.value}" aria-hidden="true">
+        <span></span>
+        <span></span>
+      </span>
+      <span class="theme-option-copy">
+        <strong>{item.label}</strong>
+        <small>{item.description}</small>
+      </span>
     </button>
   {/each}
 </div>

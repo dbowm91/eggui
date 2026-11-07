@@ -27,3 +27,8 @@ Work package C (refusals, stop-during-tool, etc.) is not exhaustively covered by
 ## Recommendation
 
 **Closed** for the scoped loop, budgets, persistence, and UI activity. Treat optional hardening tests as follow-up if product requires them.
+
+
+## Post-closure hardening
+
+Integration M003 hardened this path against real Eggsearch 0.4.4 responses: normalized upstream trust frames, removed duplicated tool evidence from the system message, added live capability status and default loopback discovery, fixed the fetch URL allowlist and provider-round cap, and added an actual Playwright model tool-loop test. The earlier statement that the streaming browser test proved the loop was inaccurate; see [M003 closure](003-status.md).

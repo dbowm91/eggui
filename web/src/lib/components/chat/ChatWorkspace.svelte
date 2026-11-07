@@ -1,6 +1,6 @@
 <script lang="ts">
   import { DropdownMenu } from 'bits-ui';
-  import { Archive, ArchiveRestore, BookOpen, Globe2, Info, MoreHorizontal, Pencil, Pin, PinOff, Plus, Trash2 } from '@lucide/svelte';
+  import { Archive, ArchiveRestore, BookOpen, Globe2, Info, MoreHorizontal, Pencil, Pin, PinOff, Trash2 } from '@lucide/svelte';
   import { app } from '../../app-state.svelte';
   import Button from '../ui/Button.svelte';
   import Composer from './Composer.svelte';
@@ -24,45 +24,27 @@
 </script>
 
 <div class="chat-workspace" role="region" aria-label="Chat workspace">
-{#if !app.selectedConversationId}
-  <div class="chat-welcome">
-    <div class="chat-welcome-inner">
-      <p class="eyebrow">Local workspace</p>
-      <h1>Start a chat</h1>
-      {#if !app.connections.length}
-        <p>Connect a local or OpenAI-compatible model before sending your first message. Your provider key stays on this machine.</p>
-        <Button variant="primary" onclick={() => { window.location.hash = '/connections'; }}>
-          <Plus class="icon" aria-hidden="true" /> Open connections
-        </Button>
-      {:else}
-        <p>Start a new conversation, or choose one from your history. Pick a model in the composer when you are ready.</p>
-        <Button variant="primary" onclick={() => void app.newConversation()}>
-          <Plus class="icon" aria-hidden="true" /> New chat
-        </Button>
-      {/if}
-    </div>
-  </div>
-{:else}
-  <div class="chat-shell" class:has-context={app.contextPanel}>
-    <section class="chat-panel" aria-labelledby="conversation-title">
-      <header class="chat-header">
-        <div class="chat-header-main">
-          {#if app.editingTitle}
-            <form class="title-form" onsubmit={(event) => void app.saveTitle(event)}>
-              <label class="sr-only" for="conversation-title-input">Conversation title</label>
-              <input id="conversation-title-input" class="input" bind:value={app.titleDraft} maxlength="160" required />
-              <Button variant="primary" size="sm" type="submit">Save</Button>
-              <Button variant="ghost" size="sm" onclick={() => (app.editingTitle = false)}>Cancel</Button>
-            </form>
-          {:else}
-            <div class="chat-title-row">
-              <h1 id="conversation-title">{app.currentConversation?.title ?? 'Loading…'}</h1>
-              {#if app.currentConversation?.pinned}<Pin class="icon-sm" aria-label="Pinned" />{/if}
-              <DropdownMenu.Root>
-                <DropdownMenu.Trigger class="btn btn--ghost btn--icon btn--sm" aria-label="Conversation actions">
-                  <MoreHorizontal class="icon-sm" aria-hidden="true" />
-                </DropdownMenu.Trigger>
-                <DropdownMenu.ContentStatic class="menu-content menu-content--static">
+  <div class="chat-shell" class:has-context={Boolean(app.selectedConversationId && app.contextPanel)}>
+    <section class="chat-panel" aria-labelledby={app.selectedConversationId ? 'conversation-title' : undefined}>
+      {#if app.selectedConversationId}
+        <header class="chat-header">
+          <div class="chat-header-main">
+            {#if app.editingTitle}
+              <form class="title-form" onsubmit={(event) => void app.saveTitle(event)}>
+                <label class="sr-only" for="conversation-title-input">Conversation title</label>
+                <input id="conversation-title-input" class="input" bind:value={app.titleDraft} maxlength="160" required />
+                <Button variant="primary" size="sm" type="submit">Save</Button>
+                <Button variant="ghost" size="sm" onclick={() => (app.editingTitle = false)}>Cancel</Button>
+              </form>
+            {:else}
+              <div class="chat-title-row">
+                <h1 id="conversation-title">{app.currentConversation?.title ?? 'Loading…'}</h1>
+                {#if app.currentConversation?.pinned}<Pin class="icon-sm" aria-label="Pinned" />{/if}
+                <DropdownMenu.Root>
+                  <DropdownMenu.Trigger class="btn btn--ghost btn--icon btn--sm" aria-label="Conversation actions">
+                    <MoreHorizontal class="icon-sm" aria-hidden="true" />
+                  </DropdownMenu.Trigger>
+                  <DropdownMenu.ContentStatic class="menu-content menu-content--static">
                     <DropdownMenu.Item class="menu-item" onclick={() => app.startEditingTitle()}>
                       <Pencil class="icon-sm" aria-hidden="true" /> Rename
                     </DropdownMenu.Item>
@@ -90,59 +72,66 @@
                     >
                       <Trash2 class="icon-sm" aria-hidden="true" /> Delete
                     </DropdownMenu.Item>
-                </DropdownMenu.ContentStatic>
-              </DropdownMenu.Root>
-            </div>
-          {/if}
-          <div class="chat-subtitle">
-            <span>{messageCount} message{messageCount === 1 ? '' : 's'}</span>
-            {#if app.selectedConnection?.name}<span>·</span><span>{app.selectedConnection.name}</span>{/if}
-            {#if app.selectedModelId}<span>·</span><span>{app.selectedModelId}</span>{/if}
-            {#if branchCount > 1}
-              <label class="branch-select">
-                <span>Version</span>
-                <select
-                  class="select"
-                  aria-label="Conversation version"
-                  value={app.conversationDetail?.conversation.selected_branch_id}
-                  onchange={(event) => void app.changeBranch(event)}
-                >
-                  {#each app.conversationDetail?.branches ?? [] as branch (branch.id)}
-                    <option value={branch.id}>{branch.name}</option>
-                  {/each}
-                </select>
-              </label>
+                  </DropdownMenu.ContentStatic>
+                </DropdownMenu.Root>
+              </div>
             {/if}
+            <div class="chat-subtitle">
+              <span>{messageCount} message{messageCount === 1 ? '' : 's'}</span>
+              {#if app.selectedConnection?.name}<span>·</span><span>{app.selectedConnection.name}</span>{/if}
+              {#if app.selectedModelId}<span>·</span><span>{app.selectedModelId}</span>{/if}
+              {#if branchCount > 1}
+                <label class="branch-select">
+                  <span>Version</span>
+                  <select
+                    class="select"
+                    aria-label="Conversation version"
+                    value={app.conversationDetail?.conversation.selected_branch_id}
+                    onchange={(event) => void app.changeBranch(event)}
+                  >
+                    {#each app.conversationDetail?.branches ?? [] as branch (branch.id)}
+                      <option value={branch.id}>{branch.name}</option>
+                    {/each}
+                  </select>
+                </label>
+              {/if}
+            </div>
           </div>
-        </div>
-        <div class="chat-actions">
-          <Button
-            variant="ghost"
-            size="sm"
-            class="context-toggle {app.contextPanel === 'instructions' ? 'is-active' : ''}"
-            onclick={() => app.toggleContextPanel('instructions')}
-          >
-            <BookOpen class="icon-sm" aria-hidden="true" /> Instructions
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            class="context-toggle {app.contextPanel === 'sources' ? 'is-active' : ''}"
-            onclick={() => app.toggleContextPanel('sources')}
-          >
-            <Globe2 class="icon-sm" aria-hidden="true" /> Sources
-            {#if app.webEvidence.length}<span class="badge">{app.webEvidence.length}</span>{/if}
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            class="context-toggle {app.contextPanel === 'details' ? 'is-active' : ''}"
-            onclick={() => app.toggleContextPanel('details')}
-          >
-            <Info class="icon-sm" aria-hidden="true" /> Details
-          </Button>
-        </div>
-      </header>
+          <div class="chat-actions">
+            <Button
+              variant="ghost"
+              size="sm"
+              label="Instructions"
+              title="Conversation instructions"
+              class="context-toggle {app.contextPanel === 'instructions' ? 'is-active' : ''}"
+              onclick={() => app.toggleContextPanel('instructions')}
+            >
+              <BookOpen class="icon-sm" aria-hidden="true" /><span class="context-label">Instructions</span>
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              label={app.webEvidence.length ? `Sources ${app.webEvidence.length}` : 'Sources'}
+              title="Web sources"
+              class="context-toggle {app.contextPanel === 'sources' ? 'is-active' : ''}"
+              onclick={() => app.toggleContextPanel('sources')}
+            >
+              <Globe2 class="icon-sm" aria-hidden="true" /><span class="context-label">Sources</span>
+              {#if app.webEvidence.length}<span class="badge">{app.webEvidence.length}</span>{/if}
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              label="Details"
+              title="Conversation details"
+              class="context-toggle {app.contextPanel === 'details' ? 'is-active' : ''}"
+              onclick={() => app.toggleContextPanel('details')}
+            >
+              <Info class="icon-sm" aria-hidden="true" /><span class="context-label">Details</span>
+            </Button>
+          </div>
+        </header>
+      {/if}
 
       <div class="chat-messages-wrap">
         <MessageList />
@@ -161,9 +150,8 @@
       <p class="sr-only" role="status" aria-live="polite">{liveStatus}</p>
     </section>
 
-    {#if app.contextPanel}
+    {#if app.selectedConversationId && app.contextPanel}
       <ContextPanel />
     {/if}
   </div>
-{/if}
 </div>

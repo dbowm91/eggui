@@ -2,6 +2,8 @@
   import { AlertCircle, RotateCcw } from '@lucide/svelte';
   import { app } from '../../app-state.svelte';
   import MessageItem from './MessageItem.svelte';
+  import MessageSources from './MessageSources.svelte';
+  import ReasoningPanel from './ReasoningPanel.svelte';
 
   function terminalLabel(status: string): string {
     if (status === 'cancelled') return 'Response stopped';
@@ -15,6 +17,7 @@
   class="message-list"
   bind:this={app.messageListElement}
   onscroll={() => app.handleMessageScroll()}
+  role="region"
   aria-label="Conversation messages"
   aria-busy={app.isGenerating}
 >
@@ -39,25 +42,20 @@
           <p class="hint" role="status">{app.toolActivity}</p>
         {/if}
         {#if app.liveReasoning}
-          <details class="message-reasoning">
-            <summary>Reasoning</summary>
-            <p>{app.liveReasoning}</p>
-          </details>
+          <ReasoningPanel text={app.liveReasoning} streaming />
         {/if}
         {#if app.liveText}
-          <div class="markdown">{@html app.liveMarkdown}</div>
+          <div class="markdown" dir="auto">{@html app.liveMarkdown}</div>
+          <MessageSources content={app.liveText} />
         {:else}
           <p class="hint">Waiting for the first response…</p>
         {/if}
       </article>
     {/if}
 
-    {#if !app.isGenerating && app.activeRun?.status === 'completed' && app.liveReasoning}
-      <article class="message message--assistant" aria-label="Provider reasoning">
-        <details class="message-reasoning">
-          <summary>Provider reasoning</summary>
-          <p>{app.liveReasoning}</p>
-        </details>
+    {#if !app.isGenerating && app.liveReasoning}
+      <article class="message message--assistant reasoning-message" aria-label="Provider thinking">
+        <ReasoningPanel text={app.liveReasoning} />
       </article>
     {/if}
 
@@ -67,7 +65,8 @@
           <span class="message-role">EggUI</span>
           <span class="badge badge--warning">{terminalLabel(app.activeRun.status)}</span>
         </div>
-        <div class="markdown">{@html app.liveMarkdown}</div>
+        <div class="markdown" dir="auto">{@html app.liveMarkdown}</div>
+        <MessageSources content={app.liveText} />
       </article>
     {/if}
 
@@ -82,13 +81,6 @@
             </button>
           {/if}
         </div>
-      </div>
-    {/if}
-
-    {#if !app.isGenerating && !app.conversationDetail?.messages.length && !app.runError}
-      <div class="empty-state message-empty">
-        <h2>Start the conversation</h2>
-        <p>Ask a question below. Your provider key stays on this machine.</p>
       </div>
     {/if}
   </div>

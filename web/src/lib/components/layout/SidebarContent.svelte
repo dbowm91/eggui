@@ -4,6 +4,7 @@
     Archive,
     ArchiveRestore,
     Cable,
+    ChevronUp,
     Folder,
     FolderPlus,
     MoreHorizontal,
@@ -16,7 +17,6 @@
     Trash2
   } from '@lucide/svelte';
   import { app } from '../../app-state.svelte';
-  import { router } from '../../router.svelte';
   import type { Conversation } from '../../api';
   import Button from '../ui/Button.svelte';
 
@@ -102,7 +102,6 @@
       <span class="brand-mark">e</span>
       <span>EGGUI</span>
     </a>
-    <span class="badge" class:badge--success={app.online}>{app.online ? 'Local' : 'Offline'}</span>
   </div>
 
   <div class="sidebar-body">
@@ -110,15 +109,11 @@
       <Button variant="primary" onclick={() => void app.newConversation()}>
         <Plus class="icon" aria-hidden="true" /> New chat
       </Button>
-      <Button variant="secondary" size="icon" label="Command palette" title="Command palette" onclick={() => app.openCommand()}>
-        <Search class="icon" aria-hidden="true" />
-      </Button>
     </div>
 
     <button class="btn sidebar-search" type="button" onclick={() => app.openSearchDialog()}>
       <Search class="icon" aria-hidden="true" />
       Search chats
-      <kbd class="kbd">⌘K</kbd>
     </button>
 
     <div class="sidebar-section">
@@ -185,10 +180,7 @@
     {/if}
 
     {#if !app.conversations.length}
-      <div class="empty-state sidebar-empty">
-        <p>No conversations yet.</p>
-        <Button variant="secondary" size="sm" onclick={() => void app.newConversation()}>Start a chat</Button>
-      </div>
+      <p class="sidebar-empty-hint">No conversations yet.</p>
     {/if}
   </div>
 
@@ -200,17 +192,33 @@
         <Archive class="icon-sm" aria-hidden="true" /> Show archive
       {/if}
     </button>
-    <a href="#/connections" class="nav-row" class:is-current={router.route.name === 'connections'} aria-current={router.route.name === 'connections' ? 'page' : undefined} onclick={() => app.closeSidebar()}>
-      <Cable class="icon-sm" aria-hidden="true" /> Connections
-    </a>
-    <a href="#/settings" class="nav-row" class:is-current={router.route.name === 'settings'} aria-current={router.route.name === 'settings' ? 'page' : undefined} onclick={() => app.closeSidebar()}>
-      <Settings class="icon-sm" aria-hidden="true" /> Settings
-    </a>
-    <div class="sidebar-footer-row">
-      <span class="topbar-status">
-        <span class="status-dot" class:ready={app.online}></span>
-        {app.online ? 'Local server connected' : 'Connecting…'}
-      </span>
-    </div>
+    <DropdownMenu.Root>
+      <DropdownMenu.Trigger class="profile-trigger">
+        <span class="profile-avatar" aria-hidden="true">Y<span class="profile-status-dot" class:ready={app.online}></span></span>
+        <span class="profile-copy">
+          <span class="profile-name">You</span>
+          <span class="profile-meta">{app.online ? 'Connected' : app.booting ? 'Connecting…' : 'Offline'}</span>
+        </span>
+        <span class="sr-only">Account menu</span>
+        <ChevronUp class="icon-sm profile-chevron" aria-hidden="true" />
+      </DropdownMenu.Trigger>
+      <DropdownMenu.ContentStatic class="menu-content menu-content--static profile-menu">
+        <div class="profile-menu-head">
+          <span class="profile-avatar profile-avatar--large" aria-hidden="true">Y</span>
+          <span>
+            <strong>You</strong>
+            <small>Personal workspace</small>
+          </span>
+        </div>
+        <DropdownMenu.Separator class="menu-separator" />
+        <DropdownMenu.Item class="menu-item" onclick={() => { app.closeSidebar(); window.location.hash = '/settings'; }}>
+          <Settings class="icon-sm" aria-hidden="true" /> Settings
+        </DropdownMenu.Item>
+        <DropdownMenu.Item class="menu-item" onclick={() => { app.closeSidebar(); window.location.hash = '/connections'; }}>
+          <Cable class="icon-sm" aria-hidden="true" /> Connections
+          {#if app.connections.length}<span class="menu-meta">{app.connections.length}</span>{/if}
+        </DropdownMenu.Item>
+      </DropdownMenu.ContentStatic>
+    </DropdownMenu.Root>
   </div>
 </div>

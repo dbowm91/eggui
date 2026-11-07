@@ -20,18 +20,71 @@ hljs.registerLanguage('python', python);
 hljs.registerLanguage('rust', rust);
 hljs.registerLanguage('typescript', typescript);
 
+type CitationEnv = {
+  evidence: WebEvidence[];
+  citations: Map<string, number>;
+};
+
+type CitationMeta = {
+  number: number;
+  href: string;
+  title: string;
+};
+
+const sourceToken = /^\[source:([A-Za-z0-9_-]{1,128})\]/;
+
 const markdown = new MarkdownIt({
   html: false,
-  linkify: false,
+  linkify: true,
   breaks: true,
   highlight: (code, language) => language && hljs.getLanguage(language)
     ? hljs.highlight(code, { language, ignoreIllegals: true }).value
     : hljs.highlightAuto(code).value
 }).use(texmath, { engine: katex, delimiters: 'dollars', katexOptions: { trust: false, throwOnError: false, output: 'mathml' } });
 
+markdown.renderer.rules.eggui_source = (tokens, index) => {
+  const meta = tokens[index].meta as CitationMeta | undefined;
+  if (!meta) return '';
+  const title = markdown.utils.escapeHtml(meta.title);
+  const href = markdown.utils.escapeHtml(meta.href);
+  return `<a class="citation" href="${href}" target="_blank" rel="noopener noreferrer" title="${title}" aria-label="Source ${meta.number}: ${title}">${meta.number}</a>`;
+};
+
+markdown.inline.ruler.before('link', 'eggui_source', (state, silent) => {
+  const match = state.src.slice(state.pos).match(sourceToken);
+  if (!match) return false;
+  const env = state.env as CitationEnv;
+  const source = env.evidence.find(item => item.id === match[1]);
+  if (!source) return false;
+  let number = env.citations.get(source.id);
+  if (!number) {
+    number = env.citations.size + 1;
+    env.citations.set(source.id, number);
+  }
+  if (!silent) {
+    const token = state.push('eggui_source', '', 0);
+    token.meta = { number, href: source.url, title: source.title } satisfies CitationMeta;
+  }
+  state.pos += match[0].length;
+  return true;
+});
+
 const defaultFence = markdown.renderer.rules.fence!;
-markdown.renderer.rules.fence = (tokens, index, options, env, self) =>
-  `<div class="code-block"><button type="button" class="code-copy" data-copy-code>Copy code</button>${defaultFence(tokens, index, options, env, self)}</div>`;
+markdown.renderer.rules.fence = (tokens, index, options, env, self) => {
+  const language = tokens[index].info.trim().split(/\s+/)[0] || 'code';
+  const label = markdown.utils.escapeHtml(language);
+  return `<div class="code-block"><div class="code-block-head"><span class="code-language">${label}</span><button type="button" class="code-copy" data-copy-code>Copy code</button></div>${defaultFence(tokens, index, options, env, self)}</div>`;
+};
+
+const defaultTableOpen = markdown.renderer.rules.table_open
+  ?? ((tokens, index, options, _env, self) => self.renderToken(tokens, index, options));
+markdown.renderer.rules.table_open = (tokens, index, options, env, self) =>
+  `<div class="table-wrap">${defaultTableOpen(tokens, index, options, env, self)}`;
+
+const defaultTableClose = markdown.renderer.rules.table_close
+  ?? ((tokens, index, options, _env, self) => self.renderToken(tokens, index, options));
+markdown.renderer.rules.table_close = (tokens, index, options, env, self) =>
+  `${defaultTableClose(tokens, index, options, env, self)}</div>`;
 
 const defaultLinkOpen = markdown.renderer.rules.link_open
   ?? ((tokens, index, options, _env, self) => self.renderToken(tokens, index, options));
@@ -45,12 +98,6 @@ markdown.renderer.rules.link_open = (tokens, index, options, env, self) => {
 };
 
 export function renderMarkdown(source: string, evidence: WebEvidence[] = []): string {
-  const linked = source.replace(
-    /\[source:([A-Za-z0-9_-]{1,128})\]/g,
-    (token, id: string) => {
-      const sourceItem = evidence.find(item => item.id === id);
-      return sourceItem ? `[Source ${id}](${sourceItem.url})` : token;
-    }
-  );
-  return DOMPurify.sanitize(markdown.render(linked), { USE_PROFILES: { html: true, mathMl: true } });
+  const env: CitationEnv = { evidence, citations: new Map() };
+  return DOMPurify.sanitize(markdown.render(source, env), { USE_PROFILES: { html: true, mathMl: true } });
 }
