@@ -126,9 +126,8 @@
   {/if}
 
   <p class="hint" role="note">
-    Memory-off chats stay in your history, search, exports, and backups. Tools, attachments, and deep-research
-    artifacts still persist. Only memory reads, writes, and automatic capture are turned off. This is different
-    from <a href="#/incognito">Incognito chat</a>, which keeps no local transcript at all.
+    Incognito chats stay in your history, search, exports, and backups. Tools, attachments, and deep-research
+    artifacts still work. Only memory reads, writes, and automatic capture are turned off.
   </p>
 
   <div class="settings-subsection" aria-labelledby="memory-capture-title">
@@ -416,8 +415,8 @@
           ? 'Clear the search or filters to see other memories.'
           : app.memoryEnabled
             ? app.memoryAutoCapture
-              ? 'Add a memory here, use “Remember this” on one of your chat messages, or let automatic capture learn from an eligible chat.'
-              : 'Add a memory here, or use “Remember this” on one of your chat messages.'
+              ? 'Add a memory here, or let automatic capture learn from an eligible chat.'
+              : 'Add a memory here, or turn automatic capture on so eligible chats can contribute.'
             : 'Resume memory before adding items.'}
       </p>
       {#if filtering}

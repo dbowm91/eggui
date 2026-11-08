@@ -1660,7 +1660,6 @@ html {
 }
 
 .message--user {
-  flex-direction: row-reverse;
   align-items: flex-end;
   gap: 4px;
 }
@@ -2565,7 +2564,6 @@ html {
 }
 
 .message-actions--user {
-  flex: 0 0 auto;
   min-height: 28px;
   margin-top: 0;
   opacity: 0;
@@ -5235,15 +5233,18 @@ textarea.widget-input {
   }
 }
 
-/* Incognito */
-.memory-toggle {
+/* Incognito toggle: memory off for one chat, everything else unchanged. */
+.incognito-toggle {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  min-height: 44px;
-  padding: 0 8px;
-  border-radius: var(--radius-sm);
+  min-height: 30px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-full);
+  background: transparent;
   color: var(--muted);
+  font: inherit;
   font-size: 12px;
   font-weight: 600;
   line-height: 1.3;
@@ -5251,110 +5252,20 @@ textarea.widget-input {
   user-select: none;
 }
 
-.memory-toggle:hover {
+.incognito-toggle:hover {
   background: var(--surface-raised);
   color: var(--text);
 }
 
-.memory-toggle input {
-  width: 16px;
-  height: 16px;
-  margin: 0;
-  accent-color: var(--accent);
+.incognito-toggle[aria-pressed='true'] {
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--glass-border));
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent-text);
 }
 
-.memory-toggle input:disabled {
+.incognito-toggle:disabled {
   opacity: 0.48;
   cursor: not-allowed;
-}
-
-.incognito-banner {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 8px var(--space-5);
-  border-bottom: 1px solid color-mix(in srgb, var(--warning) 34%, var(--glass-border));
-  background: color-mix(in srgb, var(--warning-weak) 72%, transparent);
-  color: var(--warning);
-  font-size: 12px;
-  line-height: 1.5;
-}
-
-.incognito-banner p {
-  margin: 0;
-}
-
-.incognito-banner .icon-sm {
-  flex: 0 0 auto;
-  margin-top: 1px;
-}
-
-.incognito-message-list {
-  padding-inline: var(--space-5);
-}
-
-.incognito-empty {
-  margin: 8px 0;
-}
-
-.incognito-empty .hint {
-  max-width: 520px;
-}
-
-.incognito-status-note {
-  margin: 0 0 4px;
-}
-
-.incognito-notice {
-  margin: 8px 0;
-}
-
-.incognito-notice p {
-  margin: 0 0 8px;
-}
-
-.incognito-composer .composer-textarea {
-  min-height: 44px;
-}
-
-.incognito-composer .send-button {
-  width: 44px;
-  min-width: 44px;
-  min-height: 44px;
-}
-
-.incognito-composer .hint {
-  margin: 6px 4px 0;
-}
-
-@media (max-width: 720px) {
-  .incognito-banner {
-    padding: 8px var(--space-3);
-  }
-
-  .incognito-header {
-    align-items: flex-start;
-    padding-inline: var(--space-3);
-  }
-
-  .incognito-header .chat-actions {
-    flex: 0 0 auto;
-  }
-
-  .incognito-message-list {
-    padding-inline: var(--space-3);
-  }
-
-  .incognito-composer .composer-toolbar {
-    gap: 4px;
-  }
-
-  .incognito-composer .model-picker-trigger {
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
 }
 
 /* M004 — MCP Apps plugin widgets. The plugin document is only ever framed on

@@ -2,11 +2,12 @@
 
 Memory M001 adds durable, owner-controlled reference notes with two scopes:
 **global** and **project**; M002 adds asynchronous extraction, derived summaries,
-project memory modes and a read-only memory-search tool; M003 adds memory-off
-saved chats and a true ephemeral incognito session. Global memory has no folder and is visible only to
-global chats. Project memory belongs to one project (stored as a `folder`) and
-is visible only to chats in that project. A project chat never reads global
-memory in M001, and no chat can cross into another project.
+project memory modes and a read-only memory-search tool; M003 adds the
+per-conversation incognito switch, which turns memory off for a saved chat.
+Global memory has no folder and is visible only to global chats. Project memory
+belongs to one project (stored as a `folder`) and is visible only to chats in
+that project. A project chat never reads global memory in M001, and no chat can
+cross into another project.
 
 Memory is reference data, never an instruction channel. It cannot grant tools,
 credentials, or permission to ignore the current user request, conversation
@@ -81,8 +82,8 @@ history. Deep-research runs receive no memory block and no memory-search tool.
 Normal chat additionally exposes the local read-only `memory_search` tool (four
 calls per run, 8 KiB per call) when memory is eligible. It searches only allowed
 scopes, returns title/content/validity/scope/source, cannot write, and is absent
-when memory is paused, the conversation is memory-off, the project mode is
-`off`, or the run is deep research.
+when memory is paused, the conversation is in incognito (memory off), the project
+mode is `off`, or the run is deep research.
 
 ## Transparency
 
@@ -135,14 +136,11 @@ future write scope; existing items keep their original scope.
 - `GET /api/v1/memories/status` reports pause/capture settings, item counts and
   job counts for diagnostics.
 - `PATCH /api/v1/folders/{id}` sets `memory_mode`.
-- Conversation `PATCH` sets `memory_enabled` for a saved chat.
-- `POST /api/v1/incognito/sessions`, `POST /api/v1/incognito/sessions/{id}/runs`,
-  `GET /api/v1/incognito/sessions/{id}/events`, `POST .../cancel` and
-  `DELETE /api/v1/incognito/sessions/{id}` manage ephemeral incognito sessions.
+- Conversation `PATCH` sets `memory_enabled` for a saved chat; `false` is the
+  incognito state. There is no separate incognito session API.
 - `GET/PATCH /api/v1/settings` includes `memory_enabled`,
   `memory_auto_capture` and `memory_sensitive_auto_capture`.
-- Conversation `PATCH` accepts `memory_enabled`; conversation deletion accepts
-  `delete_derived_memories`.
+- Conversation deletion accepts `delete_derived_memories`.
 
 Credential-like content (key prefixes, bearer tokens, private-key blocks, and
 secret/password assignments with a value) is refused. Sensitive items are stored
@@ -161,30 +159,21 @@ or an owner-initiated export/backup.
 M002 has no embeddings, vector store, graph memory, external memory service,
 memory in deep research, or model-writable memory.
 
-## Privacy modes (M003)
+## Privacy mode (M003)
 
-**Memory-off saved chat.** `conversations.memory_enabled = 0` keeps an ordinary
-durable transcript that remains in the sidebar, FTS, exports and backups. It
-injects no memory block, exposes no `memory_search`, creates no extraction or
-summary job, and skips a job that was queued before the toggle. Historical
-memory-source metadata stays readable. Re-enabling affects future runs only.
-Tools, attachments and deep research keep their normal policies, and their
-artifacts still persist; the UI copy says so.
+**Incognito.** `conversations.memory_enabled = 0` is the per-conversation
+incognito state. It keeps an ordinary durable transcript that remains in the
+sidebar, FTS, exports and backups. It injects no memory block, emits no memory
+sources, exposes no `memory_search`, creates no extraction or summary job, and
+skips a job that was queued before the toggle. Historical memory-source metadata
+stays readable. Re-enabling affects future runs only and does not learn from
+earlier turns. All ordinary tools, attachments, web search and deep research keep
+their normal policies, and their artifacts still persist; the UI copy says so.
 
-**Incognito chat.** A separate in-memory session with no conversation, message,
-run, event, draft, attachment, FTS, memory, summary, job, export or backup
-record. It reads no memory and no project instructions, has no tools, web/deep
-research, attachments or generated artifacts, and is text only. The session ID is
-a bearer-like secret held only in the browser's memory; it is never put in the
-URL, local storage, IndexedDB or logs. Closing, refreshing, navigating away, TTL
-expiry (30 minutes idle, 4 hours absolute), deletion or a server crash discards
-it with no recovery. Provider egress remains: incognito is a local-retention
-boundary, not anonymity.
-
-Server limits: eight sessions, four active incognito runs, one active run per
-session, 1 MiB input, 2 MiB aggregate assistant output, 128 KiB per event, 2,000
-events per run and 64 KiB of rendered context. Quota failures are bounded
-`409`/`429` responses and create no partial durable state.
+There is no zero-trace chat mode. The ephemeral text-only incognito workspace,
+its five `/api/v1/incognito/sessions` routes and their session, TTL and event
+quotas were removed on 2026-11-08 under ADR-0011. Provider egress is unchanged:
+the configured provider receives conversation content as it does for any chat.
 
 M004 semantic retrieval is not authorized.
 

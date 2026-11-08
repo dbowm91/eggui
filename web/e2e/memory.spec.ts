@@ -76,7 +76,7 @@ test.beforeEach(async ({ request }) => {
   await clearMemory(request);
 });
 
-test('scoped memory can be taught, used, edited, remembered and deleted', async ({ page, request }) => {
+test('scoped memory can be taught, used, edited, and deleted', async ({ page, request }) => {
   test.setTimeout(120_000);
   const connection = await createConnection(request, `Memory browser ${Date.now()}`);
   const folder = await (await request.post('/api/v1/folders', {
@@ -129,15 +129,6 @@ test('scoped memory can be taught, used, edited, remembered and deleted', async 
   await expect(disclosure).toContainText('Concise browser preference');
   await expect(disclosure.locator('summary')).toContainText('Inherited global');
   await page.screenshot({ path: resolve(memoryEvidence, 'memory-disclosure-desktop.png'), fullPage: true });
-
-  // Remember this from the project conversation stays in the project.
-  await page.getByRole('button', { name: 'Remember this' }).first().click();
-  const rememberEditor = page.getByRole('dialog');
-  await expect(rememberEditor.getByText('Add memory')).toBeVisible();
-  await expect(rememberEditor).toContainText('Project');
-  await rememberEditor.getByLabel('Title').fill('Remembered browser evidence');
-  await rememberEditor.getByRole('button', { name: 'Save memory' }).click();
-  await expect(page.getByText('Memory saved.')).toBeVisible({ timeout: 10_000 });
 
   // A global chat never sees the project item.
   await page.goto('/#/chat');
@@ -195,7 +186,7 @@ test('memory settings survive a mobile viewport and expose project policy', asyn
   await page.screenshot({ path: resolve(memoryEvidence, 'memory-settings-mobile.png'), fullPage: true });
 });
 
-test('memory-off saved chat stays durable and sends no memory block', async ({ page, request }) => {
+test('incognito turns memory off without changing anything else', async ({ page, request }) => {
   test.setTimeout(120_000);
   const connection = await createConnection(request, `Memory off browser ${Date.now()}`);
   const folder = await (await request.post('/api/v1/folders', {
@@ -217,64 +208,35 @@ test('memory-off saved chat stays durable and sends no memory block', async ({ p
 
   await page.goto(`/#/chat/${conversation.id}`);
   await chooseModel(page, connection.name, 'fixture-model');
-  const toggle = page.getByLabel('Use memory for this conversation').first();
-  await expect(toggle).toBeChecked();
-  await toggle.uncheck();
-  await expect(page.locator('.chat-header').getByText('Memory off', { exact: true })).toBeVisible();
+  const incognito = page.getByRole('button', { name: 'Incognito', exact: true });
+  await expect(incognito).toHaveAttribute('aria-pressed', 'false');
+  await incognito.click();
+  await expect(incognito).toHaveAttribute('aria-pressed', 'true');
+
+  // Every ordinary tool and control stays available; only memory changes.
+  await expect(page.getByRole('button', { name: 'Tools and attachments' })).toBeVisible();
+  await expect(page.locator('#message-draft')).toBeEnabled();
+
   await send(page, 'durable evidence PostgreSQL');
   await expect(page.locator('.memory-disclosure')).toHaveCount(0);
 
   const stored = await (await request.get(`/api/v1/conversations/${conversation.id}`)).json() as { conversation: { memory_enabled: boolean } };
   expect(stored.conversation.memory_enabled).toBe(false);
-  await page.reload();
-  await expect(page.getByLabel('Use memory for this conversation').first()).not.toBeChecked();
-  await expect(page.locator('.message-list')).toContainText('streamed fixture');
 
-  await page.getByLabel('Use memory for this conversation').first().check();
+  // The chat is still an ordinary saved chat: reload, sidebar, and search keep it.
+  await page.reload();
+  await expect(page.getByRole('button', { name: 'Incognito', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('.message-list')).toContainText('streamed fixture');
+  await expect(page.locator('.sidebar-content')).toContainText('PostgreSQL');
+  const found = await (await request.get('/api/v1/search?q=durable%20evidence&limit=20&offset=0')).json() as unknown[];
+  expect(found.length).toBeGreaterThan(0);
+
+  await page.getByRole('button', { name: 'Incognito', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Incognito', exact: true })).toHaveAttribute('aria-pressed', 'false');
   await send(page, 'durable evidence PostgreSQL');
   await expect(page.locator('.memory-disclosure')).toContainText('Memory off project fact');
-  await page.screenshot({ path: resolve(privacyEvidence, 'memory-off-reenabled-desktop.png'), fullPage: true });
+  await page.screenshot({ path: resolve(privacyEvidence, 'incognito-memory-off-desktop.png'), fullPage: true });
 
   await request.delete(`/api/v1/conversations/${conversation.id}`, { headers: { Origin: origin } });
-  await request.delete(`/api/v1/connections/${connection.id}`, { headers: { Origin: origin } });
-});
-
-test('incognito chat streams and leaves no local or sidebar trace', async ({ page, request }) => {
-  test.setTimeout(120_000);
-  const connection = await createConnection(request, `Incognito browser ${Date.now()}`);
-  const before = await (await request.get('/api/v1/conversations?include_archived=true')).json() as Array<{ id: string }>;
-
-  await page.goto('/#/chat');
-  await page.getByRole('button', { name: 'More new chat options' }).click();
-  await page.getByRole('menuitem', { name: 'Incognito chat' }).click();
-  await expect(page).toHaveURL(/#\/incognito/);
-  await expect(page.locator('#incognito-title')).toBeVisible();
-  await expect(page.getByText('Not saved locally · not searchable or exportable · the provider still receives this content · memory, tools, attachments and deep research are off.')).toBeVisible();
-  await chooseModel(page, connection.name, 'fixture-model');
-
-  const prompt = `private incognito prompt ${Date.now()}`;
-  await page.locator('#incognito-draft').fill(prompt);
-  await page.locator('#incognito-draft').press('Enter');
-  await expect(page.getByRole('region', { name: 'Incognito messages' })).toContainText('streamed fixture', { timeout: 15_000 });
-  await page.screenshot({ path: resolve(privacyEvidence, 'incognito-desktop.png'), fullPage: true });
-
-  const after = await (await request.get('/api/v1/conversations?include_archived=true')).json() as Array<{ id: string }>;
-  expect(after.length).toBe(before.length);
-  const storage = await page.evaluate(() => JSON.stringify({ ...localStorage }));
-  expect(storage).not.toContain('incognito');
-  expect(storage).not.toContain('private incognito prompt');
-  const search = await (await request.get('/api/v1/search?q=private%20incognito%20prompt&limit=20&offset=0')).json() as unknown[];
-  expect(search).toEqual([]);
-
-  await page.reload();
-  await expect(page.locator('#incognito-title')).toBeVisible();
-  await expect(page.getByRole('region', { name: 'Incognito messages' })).not.toContainText('streamed fixture');
-  await expect(page.getByText('Nothing was saved.')).toHaveCount(0);
-
-  const results = await new AxeBuilder({ page }).analyze();
-  expect(results.violations.filter(violation => ['critical', 'serious'].includes(violation.impact ?? ''))).toEqual([]);
-
-  await page.getByRole('button', { name: 'Leave incognito chat' }).click();
-  await expect(page).toHaveURL(/#\/chat/);
   await request.delete(`/api/v1/connections/${connection.id}`, { headers: { Origin: origin } });
 });

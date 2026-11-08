@@ -239,15 +239,6 @@ export type MemoryRebuildResult = { rebuilt: boolean };
 export type PortableBundle = { format_version: number; sha256: string; data: Record<string, unknown> };
 export type Run = { id: string; conversation_id: string; branch_id: string; parent_message_id: string | null; model_connection_id: string; model_id: string; status: 'queued' | 'streaming' | 'completed' | 'cancelled' | 'failed' | 'interrupted'; last_sequence: number; partial_text: string; partial_reasoning: string; instructions_snapshot?: string | null; created_at_ms: number; updated_at_ms: number };
 export type GenerationEvent = { version: number; run_id: string; sequence: number; event: { type: 'text_delta'; text: string } | { type: 'reasoning_delta'; text: string } | { type: 'usage'; input_tokens: number | null; output_tokens: number | null } | { type: 'tool_calls_ready'; calls: { id: string; name: string; arguments: string }[] } | { type: 'tool_activity'; phase: string; label: string; evidence_id?: string | null; aspect_id?: string | null } | { type: 'widget_ready'; widget_id: string; plugin_id: string; resource_uri: string; tool_call_id: string; tool_name: string; input: Record<string, unknown>; content_text: string; structured_content: unknown; meta: Record<string, unknown>; ui_meta: { prefers_border?: boolean; domain?: string; csp?: unknown } } | { type: 'completed'; finish_reason: string | null; final_text?: string; research_paper?: ResearchPaper; gaps?: string[] } | { type: 'cancelled' } | { type: 'failed'; code: string; message: string } | { type: 'interrupted' } };
-export type IncognitoLimits = {
-  max_sessions: number;
-  max_input_bytes: number;
-  max_output_bytes: number;
-  idle_ttl_ms: number;
-  absolute_ttl_ms: number;
-};
-export type IncognitoSession = { session_id: string; expires_at_ms: number; limits: IncognitoLimits };
-export type IncognitoRunStart = { run_id: string; sequence: number };
 
 export class ApiRequestError extends Error {
   readonly status: number;
@@ -448,38 +439,8 @@ export async function retryRun(id: string): Promise<Run> {
   return request(`/api/v1/runs/${encodeURIComponent(id)}/retry`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
 }
 
-export async function createIncognitoSession(): Promise<IncognitoSession> {
-  return request('/api/v1/incognito/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-}
-export async function startIncognitoRun(sessionId: string, body: { prompt: string; model_connection_id: string; model_id: string }): Promise<IncognitoRunStart> {
-  return request(`/api/v1/incognito/sessions/${encodeURIComponent(sessionId)}/runs`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body)
-  });
-}
-export async function cancelIncognitoRun(sessionId: string): Promise<{ cancelled: boolean }> {
-  return request(`/api/v1/incognito/sessions/${encodeURIComponent(sessionId)}/cancel`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: '{}'
-  });
-}
-export async function deleteIncognitoSession(sessionId: string, keepalive = false): Promise<void> {
-  await request(`/api/v1/incognito/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE', keepalive });
-}
-
 export async function streamRunEvents(id: string, after: number, signal: AbortSignal, onEvent: (event: GenerationEvent) => void): Promise<number> {
   return streamGenerationEvents(`/api/v1/runs/${encodeURIComponent(id)}/events?after=${after}`, signal, onEvent, 'Run');
-}
-
-export async function streamIncognitoEvents(sessionId: string, after: number, signal: AbortSignal, onEvent: (event: GenerationEvent) => void): Promise<number> {
-  return streamGenerationEvents(
-    `/api/v1/incognito/sessions/${encodeURIComponent(sessionId)}/events?after=${after}`,
-    signal,
-    onEvent,
-    'Incognito'
-  );
 }
 
 async function streamGenerationEvents(url: string, signal: AbortSignal, onEvent: (event: GenerationEvent) => void, label: string): Promise<number> {

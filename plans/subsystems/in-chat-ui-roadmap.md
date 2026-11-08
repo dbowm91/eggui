@@ -40,7 +40,7 @@ Residual risks:
 - **Browser coverage is Chromium only.** Firefox and Safari were not run, including the per-widget `frame-src`/`srcdoc` gate and the sandbox proxy behavior.
 - **Fullscreen focus.** Plugin fullscreen is a CSS overlay with dialog semantics and Escape handling but no complete focus trap.
 - **A2UI `Chart` does not snapshot.** A query chart inside an A2UI surface computes locally but does not write `message_widget_snapshots`; the standalone chart segment does.
-- **Incognito stays Markdown-only.** Chart and widget fences are not rendered in incognito chat.
+- **Charts and widgets render in every chat.** The former ephemeral incognito workspace was removed by [ADR-0011](../adrs/ADR-0011-incognito-means-memory-off.md); the per-conversation incognito (memory-off) switch does not change rendering.
 - **Third-party plugin review.** Plugin widgets are arbitrary code. The first release is loopback-only, credential-free, and fixture-first; remote/stdio plugins need a new ADR.
 - **Data fidelity.** A wrong transform can produce a wrong chart. The source label, query disclosure, and snapshot are present; a missing snapshot falls back to the attachment or a visible data-unavailable note.
 - **Scope drift.** The catalog is closed and versioned; additions require a catalog revision.

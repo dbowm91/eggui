@@ -48,7 +48,6 @@ use uuid::Uuid;
 
 mod bounded_generation;
 mod deep_research;
-mod incognito;
 mod local_ops;
 mod memory;
 #[cfg(test)]
@@ -239,7 +238,6 @@ struct AppState {
     eggsearch_error: Option<String>,
     eggsearch_endpoint: Option<String>,
     eggsearch_disabled: bool,
-    incognito: incognito::IncognitoRegistry,
     cancellations: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
     /// M011: process-wide and per-run search-worker concurrency.
     workers: WorkerRegistry,
@@ -294,7 +292,6 @@ impl AppState {
             eggsearch_error,
             eggsearch_endpoint: endpoint,
             eggsearch_disabled: disabled,
-            incognito: incognito::IncognitoRegistry::new(),
             cancellations: Arc::new(Mutex::new(HashMap::new())),
             workers: WorkerRegistry::new(10, 3),
             plugins: plugins::PluginHost::disabled(),
@@ -424,7 +421,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     memory_worker::spawn(store.clone(), providers.clone());
     let state = AppState::new(allowed_host, providers, store).attach_plugins(plugins);
-    incognito::spawn_cleanup(state.incognito.clone());
     let app = app(state);
     tracing::info!(%bound, "EggUI listening");
     let runtime = RuntimeConfig::builder()
@@ -483,23 +479,6 @@ fn app(state: AppState) -> Router {
         .route("/api/v1/settings", get(get_settings).patch(patch_settings))
         .route("/api/v1/memories", get(list_memories).post(create_memory))
         .route("/api/v1/memories/status", get(memory_status))
-        .route("/api/v1/incognito/sessions", post(create_incognito_session))
-        .route(
-            "/api/v1/incognito/sessions/{id}/runs",
-            post(start_incognito_run),
-        )
-        .route(
-            "/api/v1/incognito/sessions/{id}/events",
-            get(incognito_events),
-        )
-        .route(
-            "/api/v1/incognito/sessions/{id}/cancel",
-            post(cancel_incognito_run),
-        )
-        .route(
-            "/api/v1/incognito/sessions/{id}",
-            axum::routing::delete(delete_incognito_session),
-        )
         .route("/api/v1/memories/clear", post(clear_memories))
         .route("/api/v1/memories/rebuild", post(rebuild_memory_index))
         .route(
@@ -7566,151 +7545,6 @@ async fn cancel_run(State(state): State<AppState>, AxumPath(id): AxumPath<String
     }
 }
 
-#[derive(Serialize)]
-struct IncognitoLimitsResponse {
-    max_sessions: usize,
-    max_input_bytes: usize,
-    max_output_bytes: usize,
-    idle_ttl_ms: i64,
-    absolute_ttl_ms: i64,
-}
-
-async fn create_incognito_session(State(state): State<AppState>) -> Response {
-    match state.incognito.create() {
-        Ok(session) => Json(serde_json::json!({
-            "session_id": session.id,
-            "expires_at_ms": session.expires_at_ms,
-            "limits": IncognitoLimitsResponse {
-                max_sessions: incognito::LIMITS.max_sessions,
-                max_input_bytes: incognito::LIMITS.max_input_bytes,
-                max_output_bytes: incognito::LIMITS.max_output_bytes,
-                idle_ttl_ms: incognito::LIMITS.idle_ttl_ms,
-                absolute_ttl_ms: incognito::LIMITS.absolute_ttl_ms,
-            }
-        }))
-        .into_response(),
-        Err("too_many_sessions") => api_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "incognito_session_limit",
-            "Close an incognito chat before starting another.",
-        ),
-        Err(_) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "incognito_unavailable",
-            "Incognito chat is unavailable.",
-        ),
-    }
-}
-
-#[derive(Deserialize)]
-struct StartIncognitoRun {
-    prompt: String,
-    model_connection_id: String,
-    model_id: String,
-}
-
-async fn start_incognito_run(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-    Json(input): Json<StartIncognitoRun>,
-) -> Response {
-    let too_large = input.prompt.len() > incognito::LIMITS.max_input_bytes;
-    match state
-        .incognito
-        .start_run(
-            state.providers.clone(),
-            &id,
-            input.prompt,
-            input.model_connection_id,
-            input.model_id,
-        )
-        .await
-    {
-        Ok(run) => Json(serde_json::json!({"run_id": run.run_id, "sequence": 0})).into_response(),
-        Err("session_not_found") => api_error(
-            StatusCode::NOT_FOUND,
-            "incognito_session_not_found",
-            "That incognito session is no longer available.",
-        ),
-        Err("run_in_progress") => api_error(
-            StatusCode::CONFLICT,
-            "incognito_run_in_progress",
-            "Wait for the current incognito response to finish or stop it first.",
-        ),
-        Err("too_many_runs") => api_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "incognito_run_limit",
-            "EggUI has reached its active incognito run limit.",
-        ),
-        Err("invalid_prompt") if too_large => api_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "incognito_prompt_too_large",
-            "Incognito prompts are limited to 1 MiB.",
-        ),
-        Err("invalid_prompt") => api_error(
-            StatusCode::BAD_REQUEST,
-            "incognito_prompt_invalid",
-            "Enter a non-empty incognito prompt.",
-        ),
-        Err(_) => api_error(
-            StatusCode::BAD_REQUEST,
-            "incognito_model_invalid",
-            "Select a valid incognito model.",
-        ),
-    }
-}
-
-async fn incognito_events(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-    Query(query): Query<EventsQuery>,
-) -> Response {
-    if !state.incognito.exists(&id) {
-        return api_error(
-            StatusCode::NOT_FOUND,
-            "incognito_session_not_found",
-            "That incognito session is no longer available.",
-        );
-    }
-    let stream = incognito::sse_stream(state.incognito.clone(), id, query.after.unwrap_or(0));
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/event-stream")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .body(Body::from_stream(stream))
-        .unwrap()
-}
-
-async fn cancel_incognito_run(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
-    if state.incognito.cancel(&id) {
-        Json(serde_json::json!({"cancelled": true})).into_response()
-    } else {
-        api_error(
-            StatusCode::NOT_FOUND,
-            "incognito_run_not_found",
-            "There is no active incognito response to stop.",
-        )
-    }
-}
-
-async fn delete_incognito_session(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
-    if state.incognito.delete(&id) {
-        StatusCode::NO_CONTENT.into_response()
-    } else {
-        api_error(
-            StatusCode::NOT_FOUND,
-            "incognito_session_not_found",
-            "That incognito session is no longer available.",
-        )
-    }
-}
-
 fn store_error() -> Response {
     api_error(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -11524,143 +11358,6 @@ mod tests {
         assert!(!csp.contains("unsafe-eval"));
     }
 
-    #[tokio::test]
-    async fn incognito_chat_streams_and_leaves_no_local_trace() {
-        let provider_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let provider_address = provider_listener.local_addr().unwrap();
-        let provider_task = tokio::spawn(async move {
-            let provider_app = Router::new()
-                .route("/v1/models", get(mock_models))
-                .route("/v1/chat/completions", post(mock_chat));
-            let _ = axum::serve(provider_listener, provider_app).await;
-        });
-        let directory = tempfile::tempdir().unwrap();
-        let providers = ProviderManager::open(directory.path().join("providers.toml"))
-            .await
-            .unwrap();
-        let connection = providers
-            .create(ConnectionInput {
-                name: "Mock provider".into(),
-                base_url: format!("http://{provider_address}/v1"),
-                models_url: None,
-                api_key_env: None,
-                api_key: None,
-                clear_credentials: false,
-                clear_models_url: false,
-                send_opencode_session: None,
-            })
-            .await
-            .unwrap();
-        let store = Store::open(directory.path().join("eggui.sqlite3"))
-            .await
-            .unwrap();
-        let before_counts = store.table_counts().await.unwrap();
-        let before_export = store.export_bundle().await.unwrap().sha256;
-        let attachment_dir = directory.path().join("attachments");
-        let before_attachments = std::fs::read_dir(&attachment_dir)
-            .map(|entries| entries.count())
-            .unwrap_or(0);
-        let router = app(AppState::new("127.0.0.1:1", providers, store.clone()));
-
-        let response = router
-            .clone()
-            .oneshot(memory_http(
-                Method::POST,
-                "/api/v1/incognito/sessions".into(),
-                Some(serde_json::json!({})),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let created = response_json(response).await;
-        let session_id = created["session_id"].as_str().unwrap().to_owned();
-        assert_eq!(created["limits"]["max_sessions"], 8);
-
-        let response = router
-            .clone()
-            .oneshot(memory_http(
-                Method::POST,
-                format!("/api/v1/incognito/sessions/{session_id}/runs"),
-                Some(serde_json::json!({
-                    "prompt": "private incognito prompt",
-                    "model_connection_id": connection.id,
-                    "model_id": "fixture-model"
-                })),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let started = response_json(response).await;
-        assert!(started["run_id"].as_str().is_some());
-
-        let response = router
-            .clone()
-            .oneshot(memory_http(
-                Method::GET,
-                format!("/api/v1/incognito/sessions/{session_id}/events?after=0"),
-                None,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(
-            response.headers()[header::CONTENT_TYPE],
-            "text/event-stream"
-        );
-        let replay = String::from_utf8(
-            axum::body::to_bytes(response.into_body(), 64 * 1024)
-                .await
-                .unwrap()
-                .to_vec(),
-        )
-        .unwrap();
-        assert!(replay.contains("durable hello"));
-        assert!(replay.contains("completed"));
-
-        let response = router
-            .clone()
-            .oneshot(memory_http(
-                Method::DELETE,
-                format!("/api/v1/incognito/sessions/{session_id}"),
-                None,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        let response = router
-            .oneshot(memory_http(
-                Method::GET,
-                format!("/api/v1/incognito/sessions/{session_id}/events?after=0"),
-                None,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-
-        let after_counts = store.table_counts().await.unwrap();
-        assert_eq!(
-            before_counts, after_counts,
-            "incognito must not write any table"
-        );
-        assert_eq!(
-            before_attachments,
-            std::fs::read_dir(&attachment_dir)
-                .map(|entries| entries.count())
-                .unwrap_or(0),
-            "incognito must not write attachment objects"
-        );
-        assert_eq!(
-            before_export,
-            store.export_bundle().await.unwrap().sha256,
-            "incognito must not enter exports"
-        );
-        assert_eq!(
-            store.list_conversations(20, 0).await.unwrap().len(),
-            0,
-            "incognito must not create a conversation"
-        );
-        provider_task.abort();
-    }
-
     #[test]
     fn research_tool_is_available_only_for_enabled_regular_web_search() {
         let enabled = run_tool_definitions(true, false, true, false).unwrap();
@@ -12187,99 +11884,6 @@ mod tests {
                 "expected an ApiError body: {value}"
             );
         }
-    }
-
-    struct IncognitoCaptureBackend {
-        requests: Arc<Mutex<Vec<ChatRequest>>>,
-    }
-
-    impl eggui_integrations::ModelBackend for IncognitoCaptureBackend {
-        fn list_models<'a>(
-            &'a self,
-            _connection: &'a eggui_integrations::catalog::ProviderConnection,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = Result<
-                            Vec<eggui_integrations::openai::ModelDescriptor>,
-                            ProviderError,
-                        >,
-                    > + Send
-                    + 'a,
-            >,
-        > {
-            Box::pin(async { Ok(Vec::new()) })
-        }
-
-        fn stream_chat(
-            &self,
-            _connection: eggui_integrations::catalog::ProviderConnection,
-            request: ChatRequest,
-            run_id: String,
-            _conversation_id: String,
-        ) -> Result<tokio::sync::mpsc::Receiver<GenerationEvent>, ProviderError> {
-            self.requests.lock().unwrap().push(request);
-            let (sender, receiver) = tokio::sync::mpsc::channel(4);
-            let _ = sender.try_send(GenerationEvent {
-                version: eggui_core::GENERATION_EVENT_VERSION,
-                run_id,
-                sequence: 1,
-                event: GenerationEventKind::TextDelta {
-                    text: "ephemeral".into(),
-                },
-            });
-            Ok(receiver)
-        }
-    }
-
-    #[tokio::test]
-    async fn incognito_never_receives_tool_definitions() {
-        let directory = tempfile::tempdir().unwrap();
-        let providers = ProviderManager::open(directory.path().join("providers.toml"))
-            .await
-            .unwrap();
-        let connection = providers
-            .create(ConnectionInput {
-                name: "Mock".into(),
-                base_url: "http://127.0.0.1:1/v1".into(),
-                models_url: None,
-                api_key_env: None,
-                api_key: None,
-                clear_credentials: false,
-                clear_models_url: false,
-                send_opencode_session: None,
-            })
-            .await
-            .unwrap();
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let providers = ProviderManager {
-            catalog: providers.catalog,
-            backend: Arc::new(IncognitoCaptureBackend {
-                requests: requests.clone(),
-            }),
-        };
-        let registry = incognito::IncognitoRegistry::new();
-        let session = registry.create().unwrap();
-        registry
-            .start_run(
-                providers,
-                &session.id,
-                "private prompt".into(),
-                connection.id,
-                "fixture-model".into(),
-            )
-            .await
-            .unwrap();
-        for _ in 0..100 {
-            if !requests.lock().unwrap().is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let captured = requests.lock().unwrap();
-        let request = captured.last().expect("incognito provider request");
-        assert!(request.tools.is_none());
-        assert!(request.tool_choice.is_none());
     }
 
     fn worker_tool_state(budget: ResearchBudget, research_allowed: bool) -> ToolRunState {

@@ -45,7 +45,7 @@ M001 added no generation event, message part, provider transport, run-state, or 
 | CSP unchanged; no inline style or script exception | App CSP is `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`; the chart Playwright test asserts zero CSP console errors |
 | Accessibility | Chart Playwright test asserts `figure`, accessible plot label, table headers/rows and runs axe; `chart-view.test.ts` covers keyboard navigation, reduced-motion/forced-colors behavior at the component level |
 | Run truthfulness and branch behavior | A chart is text; no run/event/branch state changes. Existing chat, branch, export and search suites remain green. |
-| Incognito is unchanged | Incognito keeps the Markdown-only renderer; no chart surface is added there (recorded as a known limit). |
+| Incognito is unchanged | At closure, the ephemeral incognito workspace kept the Markdown-only renderer and no chart surface was added there. Superseded 2026-11-08: ADR-0011 removed that workspace, and charts render in every chat. |
 
 ## Verification
 
@@ -99,7 +99,7 @@ The passing workspace and web suites include the parser limits, segment splittin
 - **Real-provider smoke passed (2026-11-08).** The live `muse-spark-1.3-contributor` run `c6e8f10c-f118-4f75-80e5-0c678206a7a7` on conversation `df64aa3c-a469-48d7-b505-f87002dbbaf8` completed and produced a valid `bar` chart fence with four inline rows, a title, x key, and one series. The provider key stayed server-side; no key was copied. The fixture provider remains the automated path.
 - Browser evidence is Chromium only. No Firefox or Safari run was performed.
 - Axe scans ran at desktop light and dark; the 390px view was checked visually and for horizontal overflow, not with axe.
-- Incognito chat keeps the Markdown-only renderer, so chart fences are not rendered there.
+- At closure, the ephemeral incognito workspace kept the Markdown-only renderer, so chart fences were not rendered there. Superseded 2026-11-08: ADR-0011 removed that workspace, and charts render in every chat.
 - The hand-written SVG renderer is a deliberate replacement for LayerChart; advanced chart types (heatmap, treemap, sankey, graph, geo, 3d) remain unsupported and reserved.
 - The chart renderer does not add a separate lazy chunk; chart code contributes to the main bundle.
 

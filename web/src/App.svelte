@@ -3,7 +3,6 @@
   import { app } from './lib/app-state.svelte';
   import { router } from './lib/router.svelte';
   import ChatWorkspace from './lib/components/chat/ChatWorkspace.svelte';
-  import IncognitoWorkspace from './lib/components/chat/IncognitoWorkspace.svelte';
   import ConnectionsPage from './lib/components/connections/ConnectionsPage.svelte';
   import CommandPalette from './lib/components/layout/CommandPalette.svelte';
   import SearchDialog from './lib/components/layout/SearchDialog.svelte';
@@ -20,8 +19,6 @@
       ? 'Connections · EggUI'
       : router.route.name === 'settings'
         ? 'Settings · EggUI'
-        : router.route.name === 'incognito'
-          ? 'Incognito chat · EggUI'
           : app.currentConversation?.title
             ? `${app.currentConversation.title} · EggUI`
             : 'EggUI'
@@ -64,8 +61,6 @@
         <ConnectionsPage />
       {:else if router.route.name === 'settings'}
         <SettingsPage />
-      {:else if router.route.name === 'incognito'}
-        <IncognitoWorkspace />
       {:else}
         <ChatWorkspace />
       {/if}

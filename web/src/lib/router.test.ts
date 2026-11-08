@@ -14,13 +14,6 @@ describe('hash router', () => {
     expect(parseHash('#/settings')).toEqual({ name: 'settings' });
   });
 
-  it('parses the incognito route without a session identifier', () => {
-    expect(parseHash('#/incognito')).toEqual({ name: 'incognito' });
-    expect(parseHash('#/incognito/secret-session-id')).toEqual({ name: 'incognito' });
-    expect(routePath({ name: 'incognito' })).toBe('/incognito');
-    expect(routePath({ name: 'incognito' })).not.toContain('secret');
-  });
-
   it('round-trips conversation ids through the path helper', () => {
     const route = { name: 'chat' as const, conversationId: 'a b/c' };
     expect(parseHash(`#${routePath(route)}`)).toEqual(route);

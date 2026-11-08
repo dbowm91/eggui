@@ -1,6 +1,6 @@
 <script lang="ts">
   import { DropdownMenu } from 'bits-ui';
-  import { Archive, ArchiveRestore, BookOpen, Globe2, Info, MoreHorizontal, Pencil, Pin, PinOff, Trash2 } from '@lucide/svelte';
+  import { Archive, ArchiveRestore, BookOpen, EyeOff, Globe2, Info, MoreHorizontal, Pencil, Pin, PinOff, Trash2 } from '@lucide/svelte';
   import { app } from '../../app-state.svelte';
   import { memoryModeExplanations, memoryModeLabels } from '../../memory';
   import Button from '../ui/Button.svelte';
@@ -44,9 +44,6 @@
               <div class="chat-title-row">
                 <h1 id="conversation-title">{app.currentConversation?.title ?? 'Loading…'}</h1>
                 {#if app.currentConversation?.pinned}<Pin class="icon-sm" aria-label="Pinned" />{/if}
-                {#if app.currentConversation?.memory_enabled === false}
-                  <span class="badge badge--warning" title="Memory is off for this conversation.">Memory off</span>
-                {/if}
                 <DropdownMenu.Root>
                   <DropdownMenu.Trigger class="btn btn--ghost btn--icon btn--sm" aria-label="Conversation actions">
                     <MoreHorizontal class="icon-sm" aria-hidden="true" />
@@ -125,21 +122,20 @@
             </div>
           </div>
           <div class="chat-actions">
-            <label
-              class="memory-toggle"
+            <button
+              class="incognito-toggle"
+              type="button"
+              aria-label="Incognito"
+              aria-pressed={!conversationMemoryOn}
               title={conversationMemoryOn
-                ? 'Memory is on for this conversation. Turn it off to stop memory reads and writes for future runs.'
-                : 'Memory is off for this conversation. This chat stays saved and searchable.'}
+                ? 'Turn on incognito: memory is off for this chat; tools, attachments, and deep research keep working.'
+                : 'Turn off incognito: future runs may use memory again.'}
+              disabled={app.isGenerating || app.memoryToggleBusy}
+              onclick={() => void app.setConversationMemoryEnabled(!conversationMemoryOn)}
             >
-              <input
-                type="checkbox"
-                aria-label="Use memory for this conversation"
-                checked={conversationMemoryOn}
-                disabled={app.isGenerating || app.memoryToggleBusy}
-                onchange={(event) => void app.setConversationMemoryEnabled((event.currentTarget as HTMLInputElement).checked)}
-              />
-              <span>{app.memoryToggleBusy ? 'Saving…' : `Memory ${conversationMemoryOn ? 'on' : 'off'}`}</span>
-            </label>
+              <EyeOff class="icon-sm" aria-hidden="true" />
+              <span>{app.memoryToggleBusy ? 'Saving…' : 'Incognito'}</span>
+            </button>
             <Button
               variant="ghost"
               size="sm"

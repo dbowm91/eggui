@@ -6,7 +6,6 @@
   import Button from '../ui/Button.svelte';
 
   const projectFolder = $derived(app.currentFolder);
-  const conversationMemoryOn = $derived(app.currentConversation?.memory_enabled !== false);
 
   function changeFolder(event: Event) {
     void app.moveToFolder((event.currentTarget as HTMLSelectElement).value);
@@ -193,52 +192,6 @@
             {/each}
           </select>
         </label>
-        <div class="context-memory-policy">
-          <h3>Conversation memory</h3>
-          <label class="check-row">
-            <input
-              type="checkbox"
-              aria-label="Use memory for this conversation"
-              aria-describedby="conversation-memory-help"
-              checked={conversationMemoryOn}
-              disabled={app.isGenerating || app.memoryToggleBusy}
-              onchange={(event) => void app.setConversationMemoryEnabled((event.currentTarget as HTMLInputElement).checked)}
-            />
-            <span>Use memory for this conversation</span>
-          </label>
-          <div class="inline-actions">
-            {#if app.memoryToggleBusy}
-              <span class="hint">Saving…</span>
-            {:else if conversationMemoryOn}
-              <span class="badge">Memory on</span>
-            {:else}
-              <span class="badge badge--warning">Memory off</span>
-            {/if}
-          </div>
-          <p class="hint" id="conversation-memory-help">
-            {#if conversationMemoryOn}
-              Eligible memories may be retrieved for future responses. Changes apply to future runs only.
-            {:else}
-              No memory block, memory search, or automatic capture for future runs. This chat stays saved,
-              searchable, and exportable; tools, attachments, and deep-research artifacts still persist.
-              Changes apply to future runs only, and re-enabling does not learn from earlier turns.
-            {/if}
-          </p>
-          {#if !conversationMemoryOn}
-            <p class="hint">
-              This is different from <a href="#/incognito">Incognito chat</a>, which keeps no local transcript at all.
-            </p>
-          {/if}
-          {#if conversationMemoryOn && projectFolder?.memory_mode === 'off'}
-            <p class="hint">This project also turns memory off for its chats.</p>
-          {/if}
-          {#if conversationMemoryOn && !app.memoryEnabled}
-            <p class="hint">Global memory is paused in Settings. Project memory is unaffected.</p>
-          {/if}
-          {#if app.isGenerating}
-            <p class="hint">Wait for the current response to finish before changing memory for this chat.</p>
-          {/if}
-        </div>
         {#if projectFolder}
           <div class="context-memory-policy">
             <h3>Project memory</h3>
@@ -275,18 +228,20 @@
           <div><dt>Connection</dt><dd>{app.selectedConnection?.name ?? 'Not selected'}</dd></div>
           <div><dt>Messages</dt><dd>{app.conversationDetail?.messages.length ?? 0}</dd></div>
           <div><dt>Context</dt><dd>{app.contextTokens.toLocaleString()} / {app.contextTokenLimit.toLocaleString()} tokens</dd></div>
-          {#if app.currentConversation?.memory_enabled === false}
-            <div>
-              <dt>Memory</dt>
-              <dd><span class="badge badge--warning">Memory off</span></dd>
-            </div>
-          {:else}
-            <div><dt>Memory</dt><dd>On for this conversation</dd></div>
-          {/if}
+          <div>
+            <dt>Memory</dt>
+            <dd>{app.currentConversation?.memory_enabled === false ? 'Off (incognito)' : 'On'}</dd>
+          </div>
           {#if app.usage.input !== null || app.usage.output !== null}
             <div><dt>Last usage</dt><dd>{app.usage.input ?? '—'} in / {app.usage.output ?? '—'} out</dd></div>
           {/if}
         </dl>
+        {#if app.currentConversation?.memory_enabled === false}
+          <p class="hint">
+            Incognito is on: nothing is retrieved from memory and nothing new is saved. Tools, attachments,
+            deep research, search, and export keep working.
+          </p>
+        {/if}
         {#if app.conversationDetail && app.conversationDetail.branches.length > 1}
           <label class="field">
             <span>Version</span>

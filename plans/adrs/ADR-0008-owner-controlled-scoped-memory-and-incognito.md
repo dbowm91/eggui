@@ -2,6 +2,8 @@
 
 Status: accepted (2026-11-08). Authorizes the Memory M001–M003 planning line. Does not authorize external memory services, mandatory vector stores, automatic prompt rewriting, cross-instance sync, or memory in incognito chats.
 
+Amended 2026-11-08: [ADR-0011](ADR-0011-incognito-means-memory-off.md) supersedes the ephemeral-incognito part of this decision. Incognito is now the per-conversation memory-off state on a saved chat, and the separate ephemeral workspace is removed. The memory decision and every other part of this ADR remain in force.
+
 Related: `plans/000-long-term-specification.md`, `plans/001-terminology-and-domain-model.md`, `plans/002-long-term-roadmap.md`, `plans/subsystems/memory-roadmap.md`, `plans/implementation/memory/001-scoped-memory-foundation.md`, `plans/implementation/memory/002-automatic-memory-and-project-policy.md`, `plans/implementation/memory/003-memory-off-and-incognito.md`.
 
 ## Context
@@ -13,7 +15,7 @@ The requested product behavior is materially different from conversation search:
 - Remember durable information about the owner across chats.
 - Remember project-specific context without leaking it into other projects or global chats.
 - Let the owner inspect, correct, delete and pause memory.
-- Provide an incognito mode that neither reads nor creates memory and leaves no local conversation trace.
+- Provide an incognito mode that neither reads nor creates memory. (ADR-0011 later narrowed this to a per-conversation memory-off state on a saved chat; no no-local-trace mode shipped.)
 - Keep chat working when memory is unavailable or slow.
 - Remain local, portable and free of mandatory external memory infrastructure.
 
@@ -27,7 +29,7 @@ Research on production and open-source systems shows four useful patterns: edita
 4. Store only conversation summaries. Rejected: summaries lose detail, are hard to correct item by item, and cannot provide reliable provenance or temporal updates.
 5. Auto-remember everything from user, assistant, tool and web content. Rejected: creates false memories and a persistent prompt-injection path.
 6. Implement incognito as a hidden SQLite conversation that is deleted on close. Rejected: content still reaches the WAL, FTS, drafts, backups and possibly exports before deletion. That is not incognito.
-7. Use a local layered memory store with explicit and inferred items, background extraction, temporal supersession, scoped retrieval and a separate ephemeral incognito path. Chosen.
+7. Use a local layered memory store with explicit and inferred items, background extraction, temporal supersession, scoped retrieval and a separate ephemeral incognito path. Chosen. (ADR-0011 supersedes the ephemeral path; Incognito is now per-conversation memory-off.)
 
 ## Decision
 
@@ -51,7 +53,7 @@ Conversation instructions and project instructions remain explicit user-authored
 
 ### Write policy
 
-- Explicit owner actions write immediately and at high confidence. Examples are a "Remember this" action and a manual memory editor.
+- Explicit owner actions write immediately and at high confidence. The example is the manual memory editor in Settings → Memory; the per-message "Remember this" action was removed on 2026-11-08.
 - Inferred memory is written by a background extraction job after a completed run. It must not delay or fail the assistant response.
 - Extraction uses completed, selected-branch text. It must not extract from reasoning traces, work activity, web evidence, tool output, attached file bodies, or unknown imported data unless the owner explicitly asks to remember that material.
 - Credentials and secrets are never eligible for automatic memory. Health, financial, relationship and belief topics are excluded from automatic capture by default and require an explicit opt-in.
@@ -71,6 +73,8 @@ Conversation instructions and project instructions remain explicit user-authored
 
 ### Privacy modes
 
+> **Superseded in part (2026-11-08).** [ADR-0011](ADR-0011-incognito-means-memory-off.md) merges these two modes: Incognito is the per-conversation memory-off state on a saved chat, and the separate ephemeral session is removed. The text below is the original decision and is retained for history.
+
 - **Memory-off saved chat**: the conversation remains a normal durable, searchable and exportable chat, but it reads no memory and creates no memory, summaries or extraction jobs.
 - **Incognito chat**: a separate ephemeral session. It reads no memory, writes no memory, and persists no conversation, message, run, event, draft, attachment, FTS row, summary or extraction job locally. It does not appear in history, search, exports or backups. Closing or refreshing the session discards it. A process crash discards it.
 - Incognito still sends the prompt to the configured model provider. The UI must disclose that provider egress is not removed by local incognito. The first incognito slice is text chat only; model tools, attachments and deep research require separate review because their evidence/artifact paths persist by default.
@@ -80,7 +84,7 @@ Conversation instructions and project instructions remain explicit user-authored
 
 - Add a versioned migration for memory items, entities, FTS, scope metadata, project policy, conversation memory flags and run memory snapshots. The schema version and migration ladder must be bumped; existing migrations are never edited.
 - Global memory has a null project reference. Project memory has a non-null folder foreign key with cascade delete. A check constraint must prevent invalid mixed scope.
-- Memory is included in portable export with source references and remapped on merge import. Replace import must explicitly clear global and project memory. Incognito is never exportable.
+- Memory is included in portable export with source references and remapped on merge import. Replace import must explicitly clear global and project memory. Incognito chats are ordinary saved chats and are exported like any other (ADR-0011).
 - Memory is untrusted reference data. Source isolation, write authorization, provenance, validated content bounds and user-visible deletion are required. Prompt hardening alone is not a sufficient defense.
 - No external memory service, network telemetry, model training path, cross-instance sync or mandatory vector database is introduced.
 
@@ -94,9 +98,11 @@ Conversation instructions and project instructions remain explicit user-authored
 
 ## Consequences
 
-Positive: the owner gets durable person and project context without a new runtime dependency; project memory is isolated by construction; inferred memory is auditable and reversible; incognito has a real no-local-trace boundary; and export/backup remain coherent.
+Positive: the owner gets durable person and project context without a new runtime dependency; project memory is isolated by construction; inferred memory is auditable and reversible; incognito has a real no-local-trace boundary (superseded by ADR-0011); and export/backup remain coherent.
 
 Negative: memory adds schema, model cost and a new background worker; automatic extraction can still produce wrong or stale facts; project-only defaults may make some cross-project personalization unavailable unless `inherit_global` is chosen; strict incognito requires bypassing the current durable run path; and the first incognito slice is narrower than normal chat.
+
+Amended 2026-11-08: [ADR-0011](ADR-0011-incognito-means-memory-off.md) removes the ephemeral incognito workspace, so the no-local-trace boundary and the narrower first slice no longer apply. The memory consequences above are unchanged.
 
 ## Verification
 

@@ -4,6 +4,10 @@ Status: **closed** — all acceptance gates pass. Implementation commit
 `293ec07` on `feat/auto-20261108-d00a2f2b`; browser evidence is recorded under
 `plans/closure/memory/001/`.
 
+Note (2026-11-08): the per-message "Remember this" action described below was
+removed; memory is written only by automatic capture after a completed run, or
+explicitly in Settings → Memory. The rest of this record is historical.
+
 ## Implementation scope
 
 Implementation commit `293ec07` (implementation) and the follow-up closure
