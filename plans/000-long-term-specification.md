@@ -45,7 +45,7 @@ Names are suggested ownership boundaries, not a command to split into more crate
 
 ## Non-goals
 
-No multi-tenant SaaS, mandatory account system, OAuth/SSO, team collaboration, distributed deployment, mandatory vector RAG, built-in inference engine, arbitrary shell execution, broad agent harness, tool marketplace, cloud sync or exact Open WebUI parity. Advanced tools, document RAG, voice, and model comparisons are future separate tracks. No copying Open WebUI branded assets or current licensed implementation.
+No multi-tenant SaaS, mandatory account system, OAuth/SSO, team collaboration, distributed deployment, mandatory vector RAG, built-in inference engine, arbitrary shell execution, broad agent harness, public tool marketplace, cloud sync or exact Open WebUI parity. A local, explicitly enabled in-chat widget and MCP Apps plugin host is scoped by ADR-0004; it is not a marketplace and does not authorize remote/stdio plugins or general code execution. Advanced tools, document RAG, voice, and model comparisons are future separate tracks. No copying Open WebUI branded assets or current licensed implementation.
 
 ## Completion standard
 
