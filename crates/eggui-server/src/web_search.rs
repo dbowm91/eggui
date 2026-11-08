@@ -1187,6 +1187,17 @@ fn normalize_repository_url(value: &str) -> Option<String> {
 /// Parses the registry body and returns a validated repository/homepage URL.
 /// Surrounding prose is tolerated by slicing the first `{` to the last `}`.
 fn parse_registry_repository(kind: RegistryKind, body: &str) -> Option<String> {
+    if let Some(repository) = parse_registry_json(kind, body) {
+        return Some(repository);
+    }
+    // The 4,000-character batch-fetch projection can truncate the registry
+    // JSON before its outer brace. The repository/homepage fields are near the
+    // start, so fall back to a bounded field scan rather than losing the
+    // deterministic target entirely.
+    fallback_registry_repository(kind, body)
+}
+
+fn parse_registry_json(kind: RegistryKind, body: &str) -> Option<String> {
     let value = json_body(body)?;
     let candidates: Vec<&str> = match kind {
         RegistryKind::CratesIo => {
@@ -1236,6 +1247,60 @@ fn parse_registry_repository(kind: RegistryKind, body: &str) -> Option<String> {
         }
     };
     candidates.into_iter().find_map(normalize_repository_url)
+}
+
+fn fallback_registry_repository(kind: RegistryKind, body: &str) -> Option<String> {
+    match kind {
+        RegistryKind::CratesIo => extract_json_string(body, "repository")
+            .or_else(|| extract_json_string(body, "homepage")),
+        RegistryKind::PyPi => extract_json_string(body, "home_page")
+            .or_else(|| extract_json_string(body, "Source"))
+            .or_else(|| extract_json_string(body, "Repository"))
+            .or_else(|| extract_json_string(body, "Homepage"))
+            .or_else(|| first_http_url(body)),
+        RegistryKind::Npm => extract_nested_json_string(body, "repository", "url")
+            .or_else(|| extract_json_string(body, "homepage")),
+    }
+}
+
+/// Finds the first quoted string value for a JSON key. Tolerates truncated
+/// surrounding JSON and returns the raw value; URL validation happens later.
+fn extract_json_string(body: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = body.find(&needle)? + needle.len();
+    let rest = &body[start..];
+    let colon = rest.find(':')?;
+    let rest = &rest[colon + 1..];
+    let quote = rest.find('"')?;
+    let mut value = String::new();
+    let mut chars = rest[quote + 1..].chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(value),
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    value.push(next);
+                }
+            }
+            _ => value.push(ch),
+        }
+    }
+    None
+}
+
+fn extract_nested_json_string(body: &str, outer: &str, inner: &str) -> Option<String> {
+    let needle = format!("\"{outer}\"");
+    let start = body.find(&needle)?;
+    extract_json_string(&body[start..], inner)
+}
+
+fn first_http_url(body: &str) -> Option<String> {
+    let start = body.find("https://").or_else(|| body.find("http://"))?;
+    let rest = &body[start..];
+    let end = rest
+        .find(|ch: char| ch == '"' || ch == '\\' || ch.is_whitespace())
+        .unwrap_or(rest.len());
+    Some(rest[..end].to_owned())
 }
 
 fn evidence_id(url: &str) -> String {
@@ -2222,6 +2287,26 @@ mod tests {
             None
         );
         assert_eq!(parse_registry_repository(RegistryKind::Npm, "{}"), None);
+    }
+
+    #[test]
+    fn truncated_registry_json_still_yields_the_repository_url() {
+        let crates = r#"{"crate":{"id":"cargo-cleanme","repository":"https://github.com/dbowm91/cargo-cleanme","homepage":"https://github.com/dbowm91/cargo-cleanme"},"versions":[{"id":1"#;
+        assert_eq!(
+            parse_registry_repository(RegistryKind::CratesIo, crates).as_deref(),
+            Some("https://github.com/dbowm91/cargo-cleanme")
+        );
+        let pypi = r#"{"info":{"home_page":"https://example.com/project","project_urls":{"Source":"https://github.com/example/project"},"name":"x"#;
+        assert_eq!(
+            parse_registry_repository(RegistryKind::PyPi, pypi).as_deref(),
+            Some("https://example.com/project")
+        );
+        let npm =
+            r#"{"repository":{"type":"git","url":"https://github.com/example/project"},"name":"x"#;
+        assert_eq!(
+            parse_registry_repository(RegistryKind::Npm, npm).as_deref(),
+            Some("https://github.com/example/project")
+        );
     }
 
     #[test]
