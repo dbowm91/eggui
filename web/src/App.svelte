@@ -3,12 +3,14 @@
   import { app } from './lib/app-state.svelte';
   import { router } from './lib/router.svelte';
   import ChatWorkspace from './lib/components/chat/ChatWorkspace.svelte';
+  import IncognitoWorkspace from './lib/components/chat/IncognitoWorkspace.svelte';
   import ConnectionsPage from './lib/components/connections/ConnectionsPage.svelte';
   import CommandPalette from './lib/components/layout/CommandPalette.svelte';
   import SearchDialog from './lib/components/layout/SearchDialog.svelte';
   import Sidebar from './lib/components/layout/Sidebar.svelte';
   import TopBar from './lib/components/layout/TopBar.svelte';
   import SettingsPage from './lib/components/settings/SettingsPage.svelte';
+  import MemoryEditor from './lib/components/settings/MemoryEditor.svelte';
   import ConfirmDialog from './lib/components/ui/ConfirmDialog.svelte';
   import ToastRegion from './lib/components/ui/ToastRegion.svelte';
   import { AlertCircle } from '@lucide/svelte';
@@ -18,9 +20,11 @@
       ? 'Connections · EggUI'
       : router.route.name === 'settings'
         ? 'Settings · EggUI'
-        : app.currentConversation?.title
-          ? `${app.currentConversation.title} · EggUI`
-          : 'EggUI'
+        : router.route.name === 'incognito'
+          ? 'Incognito chat · EggUI'
+          : app.currentConversation?.title
+            ? `${app.currentConversation.title} · EggUI`
+            : 'EggUI'
   );
 
   $effect(() => {
@@ -60,6 +64,8 @@
         <ConnectionsPage />
       {:else if router.route.name === 'settings'}
         <SettingsPage />
+      {:else if router.route.name === 'incognito'}
+        <IncognitoWorkspace />
       {:else}
         <ChatWorkspace />
       {/if}
@@ -70,4 +76,5 @@
 <CommandPalette />
 <SearchDialog />
 <ToastRegion />
+<MemoryEditor />
 <ConfirmDialog />

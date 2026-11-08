@@ -22,6 +22,7 @@ EggUI is a fast, comfortable, self-hostable **single-person** AI chat applicatio
 10. **Deployable footprint.** Rust server serves compiled static UI; Node and Python are build/test-time only. SQLite is canonical for standalone storage; vector DBs, hosted services and Python runtimes are not required.
 11. **Explicit compat.** Persisted schemas and event formats are versioned. Upstream-specific reasoning, tool, or multimodal semantics are capability-negotiated, not silently discarded or falsely displayed.
 12. **Controlled scope.** Do not modify sibling Eggstack repos merely to accommodate an EggUI implementation preference; document evidence and open a separate upstream task if a hard incompatibility is demonstrated.
+13. **Owner-controlled memory.** Long-term memory is local, inspectable, correctable and deletable. Global and project scopes are isolated; project memory cannot leak into global chats or other projects. Incognito never reads or creates memory and leaves no local transcript, while a memory-off saved chat remains an ordinary durable transcript. Memory is reference data, never an instruction channel, and memory writes must not be sourced from untrusted web/tool content without explicit owner intent.
 
 ## Initial end-user capabilities
 
@@ -31,6 +32,7 @@ EggUI is a fast, comfortable, self-hostable **single-person** AI chat applicatio
 - Durable conversations and history; search, titles, pins/folders, import/export, drafts; edit/regenerate/branch with retained history.
 - Basic image/file attachments with verified modality support and constrained local file management.
 - Optional Eggsearch-backed web search with source citations.
+- Optional owner-controlled long-term memory, scoped globally or per project, with inspectable/editable/deleteable items, bounded automatic capture and a true incognito mode that neither reads nor creates memory.
 
 ## Ownership boundaries
 
@@ -45,8 +47,8 @@ Names are suggested ownership boundaries, not a command to split into more crate
 
 ## Non-goals
 
-No multi-tenant SaaS, mandatory account system, OAuth/SSO, team collaboration, distributed deployment, mandatory vector RAG, built-in inference engine, arbitrary shell execution, broad agent harness, tool marketplace, cloud sync or exact Open WebUI parity. Advanced tools, document RAG, voice, and model comparisons are future separate tracks. No copying Open WebUI branded assets or current licensed implementation.
+No multi-tenant SaaS, mandatory account system, OAuth/SSO, team collaboration, distributed deployment, mandatory vector RAG, built-in inference engine, arbitrary shell execution, broad agent harness, tool marketplace, cloud sync or exact Open WebUI parity. Advanced tools, document RAG, voice, and model comparisons are future separate tracks. Optional memory may use lexical search first; semantic embeddings, graph memory and a vector store are separate decisions and never mandatory. No copying Open WebUI branded assets or current licensed implementation.
 
 ## Completion standard
 
-A local user can install, configure a model, converse with streaming feedback, recover reliably from provider failure, organize/search/export history, and update the binary without losing data or secrets. Every claimed capability needs human-relevant browser acceptance and deterministic protocol/storage verification; a successful build is not completion.
+A local user can install, configure a model, converse with streaming feedback, recover reliably from provider failure, organize/search/export history, inspect and control any long-term memory, and update the binary without losing data or secrets. Every claimed capability needs human-relevant browser acceptance and deterministic protocol/storage verification; a successful build is not completion.

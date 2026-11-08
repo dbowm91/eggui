@@ -4,6 +4,13 @@ export type ConfirmOptions = {
   confirmLabel?: string;
   cancelLabel?: string;
   danger?: boolean;
+  optionLabel?: string;
+  optionHelp?: string;
+};
+
+export type ConfirmResult = {
+  confirmed: boolean;
+  option: boolean;
 };
 
 class ConfirmController {
@@ -13,17 +20,27 @@ class ConfirmController {
   confirmLabel = $state('Confirm');
   cancelLabel = $state('Cancel');
   danger = $state(false);
-  private resolver: ((value: boolean) => void) | null = null;
+  optionLabel = $state('');
+  optionHelp = $state('');
+  optionChecked = $state(false);
+  private resolver: ((value: ConfirmResult) => void) | null = null;
   private focusReturn: HTMLElement | null = null;
 
   ask(options: ConfirmOptions): Promise<boolean> {
-    if (this.resolver) this.resolver(false);
+    return this.askWithOption(options).then(result => result.confirmed);
+  }
+
+  askWithOption(options: ConfirmOptions): Promise<ConfirmResult> {
+    if (this.resolver) this.resolver({ confirmed: false, option: false });
     this.focusReturn = typeof document !== 'undefined' && document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.title = options.title;
     this.message = options.message;
     this.confirmLabel = options.confirmLabel ?? 'Confirm';
     this.cancelLabel = options.cancelLabel ?? 'Cancel';
     this.danger = options.danger ?? false;
+    this.optionLabel = options.optionLabel ?? '';
+    this.optionHelp = options.optionHelp ?? '';
+    this.optionChecked = false;
     this.open = true;
     return new Promise(resolve => {
       this.resolver = resolve;
@@ -32,10 +49,11 @@ class ConfirmController {
 
   accept() {
     const resolver = this.resolver;
+    const option = this.optionLabel ? this.optionChecked : false;
     this.resolver = null;
     this.open = false;
     this.restoreFocus();
-    resolver?.(true);
+    resolver?.({ confirmed: true, option });
   }
 
   cancel() {
@@ -43,7 +61,7 @@ class ConfirmController {
     this.resolver = null;
     this.open = false;
     this.restoreFocus();
-    resolver?.(false);
+    resolver?.({ confirmed: false, option: false });
   }
 
   private restoreFocus() {

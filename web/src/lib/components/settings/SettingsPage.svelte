@@ -4,6 +4,7 @@
   import { theme } from '../../theme.svelte';
   import Button from '../ui/Button.svelte';
   import ThemeControl from '../ui/ThemeControl.svelte';
+  import MemoryManager from './MemoryManager.svelte';
 </script>
 
 <div class="page-scroll">
@@ -12,7 +13,7 @@
       <div>
         <p class="eyebrow">Workspace</p>
         <h1>Settings</h1>
-        <p>Appearance, local data, and keyboard shortcuts for this EggUI workspace.</p>
+        <p>Appearance, memory, local data, and keyboard shortcuts for this EggUI workspace.</p>
       </div>
     </header>
 
@@ -56,6 +57,8 @@
           </Button>
         {/if}
       </section>
+
+      <MemoryManager />
 
       <section class="card settings-section" aria-labelledby="data-title">
         <h2 id="data-title">Local data</h2>

@@ -1,11 +1,12 @@
 <script lang="ts">
   import { DropdownMenu } from 'bits-ui';
-  import { Copy, Download, Ellipsis, GitBranch, Pencil, RotateCcw, Volume2 } from '@lucide/svelte';
+  import { Brain, Copy, Download, Ellipsis, GitBranch, Pencil, RotateCcw, Volume2 } from '@lucide/svelte';
   import type { Message } from '../../api';
   import { app } from '../../app-state.svelte';
   import { formatRelativeTime } from '../../format';
   import { toasts } from '../../toasts.svelte';
   import { hasDeepResearchMention, withoutDeepResearchMention } from '../../tools';
+  import MemorySources from './MemorySources.svelte';
   import MessageSources from './MessageSources.svelte';
 
   let { message }: { message: Message } = $props();
@@ -14,6 +15,7 @@
   const deepResearch = $derived(message.role === 'user' && (app.messageTools(message.content_json).includes('deepresearch') || hasDeepResearchMention(content)));
   const displayContent = $derived(deepResearch ? withoutDeepResearchMention(content) : content);
   const attachments = $derived(app.messageAttachments(message.content_json));
+  const memorySources = $derived(app.messageMemories(message.content_json));
   const isAssistant = $derived(message.role === 'assistant');
   const roleLabel = $derived(message.role === 'assistant' ? 'EggUI' : message.role === 'user' ? 'You' : message.role);
 </script>
@@ -33,6 +35,15 @@
       <div class="message-toolbar">
         <button class="btn btn--ghost btn--sm" type="button" onclick={() => void app.editPrompt(message.id, deepResearch ? `@deepresearch ${displayContent}` : content)}>
           <Pencil class="icon-sm" aria-hidden="true" /> Edit
+        </button>
+        <button
+          class="btn btn--ghost btn--sm"
+          type="button"
+          title={app.memoryEnabled ? 'Save a memory from this message' : 'Memory is paused in Settings'}
+          disabled={!app.memoryEnabled}
+          onclick={() => app.rememberMessage(message.id)}
+        >
+          <Brain class="icon-sm" aria-hidden="true" /> Remember this
         </button>
       </div>
     {/if}
@@ -60,6 +71,9 @@
           </a>
         {/each}
       </div>
+    {/if}
+    {#if isAssistant}
+      <MemorySources items={memorySources} projectChat={Boolean(app.currentConversation?.folder_id)} />
     {/if}
   </div>
 

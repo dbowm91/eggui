@@ -271,7 +271,41 @@ pub fn doctor(data_dir: &Path, config_dir: &Path, bundled_assets: bool) -> Resul
                     Ok(_) => {}
                     Err(_) => failures.push("database schema version could not be read".into()),
                 }
-                if version.is_ok_and(|version| (4..=SCHEMA_VERSION).contains(&version)) {
+                if version
+                    .as_ref()
+                    .is_ok_and(|version| (10..=SCHEMA_VERSION).contains(version))
+                {
+                    let memories: i64 = connection
+                        .query_row("SELECT count(*) FROM memories", [], |row| row.get(0))
+                        .unwrap_or(-1);
+                    let jobs: i64 = connection
+                        .query_row(
+                            "SELECT count(*) FROM memory_jobs WHERE state IN ('queued','running','failed')",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap_or(-1);
+                    let indexed: i64 = connection
+                        .query_row("SELECT count(*) FROM memory_fts", [], |row| row.get(0))
+                        .unwrap_or(-1);
+                    if memories < 0 || jobs < 0 {
+                        failures.push("memory diagnostics could not be read".into());
+                    } else {
+                        println!(
+                            "ok  {memories} memory item(s); {jobs} pending or failed extraction job(s)"
+                        );
+                        if memories != indexed {
+                            failures.push(
+                                "memory index is out of sync; rebuild it from Settings → Memory"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+                if version
+                    .as_ref()
+                    .is_ok_and(|version| (4..=SCHEMA_VERSION).contains(version))
+                {
                     match referenced_ids(&connection) {
                         Ok(ids) => {
                             for id in ids {

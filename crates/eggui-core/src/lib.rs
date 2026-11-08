@@ -126,6 +126,12 @@ pub struct ConversationSummary {
     pub instructions: Option<String>,
     #[serde(default)]
     pub model_web_search: bool,
+    #[serde(default = "default_true")]
+    pub memory_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -153,6 +159,8 @@ pub struct RunRecord {
     pub partial_reasoning: String,
     #[serde(default)]
     pub instructions_snapshot: Option<String>,
+    #[serde(default)]
+    pub memory_snapshot: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }

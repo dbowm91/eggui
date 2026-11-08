@@ -1,0 +1,28 @@
+import { expect, test } from '@playwright/test';
+
+const port = process.env.EGGUI_E2E_PORT ?? '4173';
+const origin = `http://127.0.0.1:${port}`;
+const headers = { Origin: origin, 'Content-Type': 'application/json' };
+
+test('disable background memory extraction for deterministic browser fixtures', async ({ request }) => {
+  const response = await request.patch('/api/v1/settings', {
+    headers,
+    data: {
+      web_search_enabled: true,
+      memory_enabled: true,
+      memory_auto_capture: false,
+      memory_sensitive_auto_capture: false
+    }
+  });
+  expect(response.ok()).toBe(true);
+  const settings = await response.json() as { memory_auto_capture: boolean };
+  expect(settings.memory_auto_capture).toBe(false);
+
+  // Clearing conversations cascades any queued extraction jobs from earlier runs.
+  const prior = await (await request.get('/api/v1/conversations?include_archived=true&limit=100&offset=0')).json() as Array<{ id: string }>;
+  for (const item of prior) {
+    await request.delete(`/api/v1/conversations/${item.id}`, { headers: { Origin: origin } });
+  }
+  // Let a job recovered from a prior run finish before scripted provider fixtures start.
+  await new Promise(resolve => setTimeout(resolve, 2_500));
+});

@@ -30,6 +30,22 @@ When Eggsearch is ready, the composer exposes a per-conversation **Web search** 
 
 Conversation instructions are owner-authored context, stored per conversation and sent as their own system message. They remain separate from untrusted source text. Sources and instructions are only sent when selected/saved.
 
+## Memory
+
+Settings → Memory is the owner's memory manager: pause/resume the global memory setting, add, search, filter, pin, edit, delete, clear and rebuild the local index. Each item has one scope (Global or a project), a kind, title, bounded content, retrieval keys, entities, importance, confidence, pin state, sensitivity and provenance. M001 is manual/explicit only; it does not capture memory automatically, and the copy says so.
+
+User messages expose a **Remember this** action that opens a prefilled editor. Inside a project chat the action defaults to that project and cannot create global memory; a global chat creates global memory. Sensitive items require an explicit warning confirmation, and credential-like content is refused.
+
+At dispatch the server resolves the eligible scope and injects one bounded, explicitly labelled reference block after conversation instructions and deep-research context, before history. A paused global setting, a memory-off conversation, a project mode of `off`, no matches, or a retrieval failure sends no block; failures never fail chat. Project mode `inherit_global` adds global profile/topic memory after project items; `project_only` and `off` never inherit. Bounded conversation and project summaries may appear in the same block. Temporal wording can retrieve superseded items with an explicit historical label, while current items rank first. Each run stores a policy/item/render/summary snapshot. On completion the assistant message receives a display-only memory-sources part, rendered as an accessible **Used N memories** disclosure with a stale-data warning. Memory parts never return to the provider as memory text and never enter ordinary message search. Deleting a conversation keeps derived memory by default but offers an explicit option to delete it.
+
+After a completed response, a durable background job may extract grounded memory and refresh summaries without delaying chat. Settings → Memory shows automatic-capture, sensitive-capture, job-status and per-project mode controls; a failed job is a diagnostics state, not a chat failure. Normal chat exposes a local read-only `memory_search` tool when memory is eligible; it cannot write and is absent for deep research and memory-off chats. Deep research never receives memory.
+
+## Privacy modes
+
+A saved conversation can be switched to **Memory off** from its context panel. It remains a normal durable, searchable and exportable chat, but sends no memory block, offers no memory-search tool and queues no extraction or summary job. Re-enabling affects future runs only. Tools, attachments and deep-research artifacts still persist in this mode.
+
+**Incognito chat** is a separate in-memory workspace reached from New chat. It shows a persistent banner: nothing is saved locally, it is not searchable/exportable, the configured provider still receives the content, and memory, tools, attachments and deep research are unavailable. The page keeps messages and the bearer-like session id only in component memory; refreshing or leaving discards them without a recovery prompt. Text streams through the incognito event route and Stop aborts the provider request. TTL expiry, deletion or a server restart returns to a clean incognito state. No local draft, attachment, sidebar, search or export surface is touched.
+
 ## Feedback, accessibility, and appearance
 
 Transient success, warning, and error feedback uses dismissible toasts with live-region semantics. Errors never use success styling. Field errors stay attached to their field. Destructive actions use a confirmation dialog. Loading states use skeletons or bounded placeholders. An offline server shows a persistent banner while existing history remains readable.

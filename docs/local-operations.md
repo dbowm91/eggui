@@ -58,7 +58,7 @@ Run:
 eggui doctor
 ```
 
-`doctor` checks data/config directory type and permissions, embedded web assets, SQLite integrity, referenced attachment objects and checksums, provider TOML/mode, missing provider-key environment variables, and the resolved Eggsearch endpoint. It validates the endpoint shape but does not make network calls or change data. A first-run installation with no database or provider settings is healthy. The live web-search capability check runs in the app and is exposed at `GET /api/v1/integrations/eggsearch`.
+`doctor` checks data/config directory type and permissions, embedded web assets, SQLite integrity, referenced attachment objects and checksums, scoped-memory item/job counts and memory-index synchronization (rebuild from Settings → Memory if it reports drift), provider TOML/mode, missing provider-key environment variables, and the resolved Eggsearch endpoint. It validates the endpoint shape but does not make network calls or change data. A first-run installation with no database or provider settings is healthy. The live web-search capability check runs in the app and is exposed at `GET /api/v1/integrations/eggsearch`.
 
 ## Backup
 

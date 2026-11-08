@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Dialog } from 'bits-ui';
-  import { Cable, MessageSquare, Plus, Search, Settings, SunMoon } from '@lucide/svelte';
+  import { Cable, EyeOff, MessageSquare, Plus, Search, Settings, SunMoon } from '@lucide/svelte';
   import { app } from '../../app-state.svelte';
   import { theme } from '../../theme.svelte';
   import { withoutStyle } from '../ui/props';
@@ -25,6 +25,13 @@
       keywords: 'new chat conversation',
       icon: Plus,
       action: () => void app.newConversation()
+    },
+    {
+      key: 'incognito-chat',
+      label: 'Incognito chat',
+      keywords: 'incognito private ephemeral not saved no history',
+      icon: EyeOff,
+      action: () => void app.startIncognito()
     },
     {
       key: 'search',

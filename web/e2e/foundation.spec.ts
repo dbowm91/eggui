@@ -105,7 +105,7 @@ async function chooseCustomModel(page: Page, connectionName: string, modelId: st
 }
 
 async function newChat(page: Page) {
-  await page.locator('.sidebar-primary').getByRole('button', { name: 'New chat' }).click();
+  await page.locator('.sidebar-primary').getByRole('button', { name: 'New chat', exact: true }).click();
   await expect(page).toHaveURL(/#\/chat\/.+/);
   const id = new URL(page.url()).hash.split('/').pop();
   expect(id).toBeTruthy();
@@ -534,7 +534,7 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   expect((await searchResponse.json()).some((result: { role: string; branch_name: string }) => result.role === 'user' && result.branch_name === 'Edit 1')).toBe(true);
   expect((await request.post('/api/v1/search/rebuild', { headers, data: '{}' })).status()).toBe(204);
   const exported = await (await request.get('/api/v1/export')).json();
-  expect([1, 2]).toContain(exported.format_version);
+  expect([1, 2, 3]).toContain(exported.format_version);
   expect(typeof exported.sha256).toBe('string');
   expect(JSON.stringify(exported)).not.toContain('EGGUI_TEST_PROVIDER_KEY');
   const preflight = await request.post('/api/v1/import', { headers, data: { bundle: exported, mode: 'merge', dry_run: true } });
@@ -646,7 +646,7 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await page.screenshot({ path: resolve(milestoneEvidence, 'chat-mobile.png'), fullPage: true });
   await page.setViewportSize({ width: 1440, height: 1000 });
 
-  await page.locator('.sidebar-primary').getByRole('button', { name: 'New chat' }).click();
+  await page.locator('.sidebar-primary').getByRole('button', { name: 'New chat', exact: true }).click();
   await page.getByRole('button', { name: 'Conversation actions' }).click();
   await page.getByRole('menuitem', { name: 'Delete' }).click();
   await page.getByRole('alertdialog').getByRole('button', { name: 'Delete conversation' }).click();
@@ -957,7 +957,7 @@ test('model web search runs through the framed MCP contract and keeps one clean 
     tools?: Array<{ function: { name: string } }>;
     messages: Array<{ role: string; content?: string; tool_calls?: unknown[] }>;
   };
-  expect(lastRequest.tools?.map(tool => tool.function.name)).toEqual(['web_search', 'web_fetch']);
+  expect(lastRequest.tools?.map(tool => tool.function.name)).toEqual(['web_search', 'web_fetch', 'memory_search']);
   const toolMessages = lastRequest.messages.filter(message => message.role === 'tool');
   expect(toolMessages).toHaveLength(2);
   const serialized = JSON.stringify(lastRequest.messages);
@@ -1081,8 +1081,11 @@ test('web search is on for new chats and can be disabled globally in Settings', 
     await page.locator('#message-draft').fill('No tools expected');
     await page.getByRole('button', { name: 'Send message' }).click();
     await expect(page.locator('.message-list')).toContainText('streamed fixture', { timeout: 10_000 });
-    const lastRequest = await (await request.get('http://127.0.0.1:4174/__test/last-request')).json() as { tools?: unknown };
-    expect(lastRequest.tools).toBeUndefined();
+    const lastRequest = await (await request.get('http://127.0.0.1:4174/__test/last-request')).json() as { tools?: Array<{ function: { name: string } }> };
+    const toolNames = lastRequest.tools?.map(tool => tool.function.name) ?? [];
+    expect(toolNames).not.toContain('web_search');
+    expect(toolNames).not.toContain('web_fetch');
+    expect(toolNames).toContain('memory_search');
   } finally {
     await request.patch('/api/v1/settings', { headers, data: { web_search_enabled: true } });
     if (conversationId) {

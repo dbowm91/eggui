@@ -16,6 +16,16 @@ Status: normative terms for planning and implementation.
 - **Attachment**: locally confined stored object with content hash, MIME verified by sniffing, byte length and owner; referenced from immutable message parts.
 - **Search citation**: link between retrieved evidence and the assistant content/run that used it; provenance is kept separate from model-authored text.
 - **Context window policy**: app-level rules for selecting historical messages/summaries; not equivalent to Eggpool router context accounting.
+- **Project**: a self-contained workspace that groups conversations and owns project-specific instructions and memory. It is stored as a `folder` in the current schema; "project" is the user-facing term.
+- **Memory item**: a durable, owner-controlled reference note about a person, preference, decision, relationship, goal, constraint or project fact. It has one scope, provenance, confidence/importance, validity and an editable/deleteable lifecycle. It is reference data, not an instruction.
+- **Memory scope**: the isolation boundary for memory items. `global` applies to global chats; `project` applies only to one project. Project memory never becomes global memory.
+- **Profile memory**: small, pinned/high-importance memory normally injected first, typically stable identity or communication preferences.
+- **Topic memory**: an individual semantic memory item suitable for retrieval and item-by-item editing.
+- **Episodic summary**: a bounded derived summary of a conversation branch or project used for continuity; it is not the canonical memory record.
+- **Memory source**: provenance linking a memory item or response to a source conversation/message/run, manual action or import. Sources may become unavailable but must not be fabricated.
+- **Memory extraction job**: bounded background work that proposes memory items and summaries after a completed run. It never runs on the response hot path and must be idempotent.
+- **Memory-off chat**: a durable saved conversation that neither reads nor creates memory, summaries or extraction jobs.
+- **Incognito session**: an ephemeral chat that neither reads nor creates memory and writes no local conversation, run, event, draft, attachment, search, summary or extraction record. It is not recoverable after close, expiry or process crash.
 
 ## Run states
 

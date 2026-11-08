@@ -7,7 +7,7 @@
 | Versioned health endpoint | Available |
 | OpenAI-compatible connections and model discovery | Available |
 | Bounded OpenAI-compatible text/reasoning/usage streaming | Available where the provider sends those fields |
-| Durable conversations, message history and run replay | Available; SQLite schema v8 |
+| Durable conversations, message history and run replay | Available; SQLite schema v10 |
 | Restart recovery, explicit cancellation and reconnect | Available; unfinished runs become interrupted |
 | Conversation rename, GFM Markdown, sanitized HTML, math, tables, labeled code blocks, images, source citation bubbles and local drafts | Available; math renders as sanitized MathML-compatible output; cited sources use cached site favicons and title bubbles; remote images and favicons load through a local public-host-only asset proxy |
 | Message edit/regeneration branches, branch-to-new-chat, and selected-branch context | Available; 900 KiB explicit request budget |
@@ -20,6 +20,8 @@
 | Command palette and message search | Available; `Cmd/Ctrl+K` and local FTS dialog |
 | Contextual instructions and web sources | Available in the responsive context panel; Eggsearch is auto-detected locally, model web search is on by default with a global Settings opt-out and per-conversation toggle, explicit Sources search remains available, and standard search has a 4/6/8 search-fetch-round budget |
 | Composer tools and deep research | Available; `+` and the inline `@` filter use a data-driven tool registry, Deep research is the default research tool, Attach files moved into that list, and deep runs use one bounded planner, 4–6 perspective searches, 16 initial reads plus up to four gap-fill reads, 24–32 evidence cards, and an 8/12/12 model budget |
+| Scoped memory | Available; manual/explicit and asynchronous automatic global/project memory with FTS retrieval, temporal supersession, project modes (`project_only`, `inherit_global`, `off`), derived summaries, a bounded labelled prompt block, run snapshots, assistant memory disclosure, owner-edit protection, pause/resume/capture controls, read-only `memory_search`, edit/delete/clear and export format 3. No embeddings or external memory service. |
+| Privacy modes | Available; memory-off saved chats remain durable/searchable without memory reads or writes, and incognito is an ephemeral text-only session with no local conversation, run, event, draft, attachment, FTS, memory, summary, job, export or backup trace. Provider egress remains. |
 | Accessible component primitives | Bits UI dialogs, menus, combobox, tooltip, and command behavior behind local styling; keyboard and axe coverage in Playwright |
 | Appearance | Light, dark, cyber red, cyber green, and cyber blue themes with CSP-safe early bootstrap; Dark is true black with violet/cyan highlights and scrollbars follow the palette |
 | Feedback and destructive actions | Toast notifications, inline field errors, offline banner, confirmation dialogs, retry/stop states |

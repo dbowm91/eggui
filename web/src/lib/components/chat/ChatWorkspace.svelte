@@ -2,10 +2,13 @@
   import { DropdownMenu } from 'bits-ui';
   import { Archive, ArchiveRestore, BookOpen, Globe2, Info, MoreHorizontal, Pencil, Pin, PinOff, Trash2 } from '@lucide/svelte';
   import { app } from '../../app-state.svelte';
+  import { memoryModeExplanations, memoryModeLabels } from '../../memory';
   import Button from '../ui/Button.svelte';
   import Composer from './Composer.svelte';
   import ContextPanel from './ContextPanel.svelte';
   import MessageList from './MessageList.svelte';
+
+  const projectFolder = $derived(app.currentFolder);
 
   const liveStatus = $derived(
     app.isGenerating
@@ -21,6 +24,7 @@
 
   const messageCount = $derived(app.conversationDetail?.messages.length ?? 0);
   const branchCount = $derived(app.conversationDetail?.branches.length ?? 0);
+  const conversationMemoryOn = $derived(app.currentConversation?.memory_enabled !== false);
 </script>
 
 <div class="chat-workspace" role="region" aria-label="Chat workspace">
@@ -40,6 +44,9 @@
               <div class="chat-title-row">
                 <h1 id="conversation-title">{app.currentConversation?.title ?? 'Loading…'}</h1>
                 {#if app.currentConversation?.pinned}<Pin class="icon-sm" aria-label="Pinned" />{/if}
+                {#if app.currentConversation?.memory_enabled === false}
+                  <span class="badge badge--warning" title="Memory is off for this conversation.">Memory off</span>
+                {/if}
                 <DropdownMenu.Root>
                   <DropdownMenu.Trigger class="btn btn--ghost btn--icon btn--sm" aria-label="Conversation actions">
                     <MoreHorizontal class="icon-sm" aria-hidden="true" />
@@ -82,6 +89,24 @@
               <span>{messageCount} message{messageCount === 1 ? '' : 's'}</span>
               {#if app.selectedConnection?.name}<span>·</span><span>{app.selectedConnection.name}</span>{/if}
               {#if app.selectedModelId}<span>·</span><span>{app.selectedModelId}</span>{/if}
+              {#if projectFolder}
+                <span>·</span>
+                <span class="memory-mode-indicator">
+                  <span class="badge" title={memoryModeExplanations[projectFolder.memory_mode]}>
+                    Memory: {memoryModeLabels[projectFolder.memory_mode]}
+                  </span>
+                  {#if projectFolder.memory_mode === 'inherit_global'}
+                    <span class="badge badge--accent">Inherited global</span>
+                  {/if}
+                  <button
+                    class="link-button"
+                    type="button"
+                    onclick={() => void app.openMemorySettings(projectFolder.id)}
+                  >
+                    Project memory settings
+                  </button>
+                </span>
+              {/if}
               {#if branchCount > 1}
                 <label class="branch-select">
                   <span>Version</span>
@@ -100,6 +125,21 @@
             </div>
           </div>
           <div class="chat-actions">
+            <label
+              class="memory-toggle"
+              title={conversationMemoryOn
+                ? 'Memory is on for this conversation. Turn it off to stop memory reads and writes for future runs.'
+                : 'Memory is off for this conversation. This chat stays saved and searchable.'}
+            >
+              <input
+                type="checkbox"
+                aria-label="Use memory for this conversation"
+                checked={conversationMemoryOn}
+                disabled={app.isGenerating || app.memoryToggleBusy}
+                onchange={(event) => void app.setConversationMemoryEnabled((event.currentTarget as HTMLInputElement).checked)}
+              />
+              <span>{app.memoryToggleBusy ? 'Saving…' : `Memory ${conversationMemoryOn ? 'on' : 'off'}`}</span>
+            </label>
             <Button
               variant="ghost"
               size="sm"

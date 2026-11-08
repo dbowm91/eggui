@@ -17,12 +17,20 @@ use sha2::{Digest, Sha256};
 use tokio::task;
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 10;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 64 * 1024;
 const MAX_GENERATED_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ACTIVE_RUNS: i64 = 8;
+const MAX_MEMORY_TITLE_BYTES: usize = 200;
+const MAX_MEMORY_CONTENT_BYTES: usize = 4096;
+const MAX_MEMORY_KEYS_BYTES: usize = 1024;
+const MAX_MEMORY_ENTITIES: usize = 16;
+const MAX_MEMORY_ENTITY_BYTES: usize = 200;
+const MAX_MEMORY_SOURCES_BYTES: usize = 16 * 1024;
+const MAX_MEMORY_SOURCES_ITEMS: usize = 16;
+pub const MEMORY_RETRIEVAL_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreError(pub String);
@@ -91,6 +99,177 @@ pub struct FolderRecord {
     pub id: String,
     pub name: String,
     pub created_at_ms: i64,
+    #[serde(default = "default_project_only")]
+    pub memory_mode: String,
+}
+
+fn default_project_only() -> String {
+    "project_only".into()
+}
+
+pub const MEMORY_SCOPES: [&str; 2] = ["global", "project"];
+pub const MEMORY_KINDS: [&str; 8] = [
+    "profile",
+    "preference",
+    "fact",
+    "relationship",
+    "goal",
+    "decision",
+    "constraint",
+    "other",
+];
+pub const MEMORY_SENSITIVITIES: [&str; 2] = ["normal", "sensitive"];
+pub const MEMORY_STATUSES: [&str; 2] = ["active", "superseded"];
+pub const MEMORY_ORIGINS: [&str; 4] = ["manual", "explicit", "import", "inferred"];
+pub const FOLDER_MEMORY_MODES: [&str; 3] = ["project_only", "inherit_global", "off"];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MemoryItem {
+    pub id: String,
+    pub scope: String,
+    pub folder_id: Option<String>,
+    pub kind: String,
+    pub title: String,
+    pub content: String,
+    pub retrieval_keys: String,
+    pub confidence: f64,
+    pub importance: i64,
+    pub sensitivity: String,
+    pub pinned: bool,
+    pub origin: String,
+    pub status: String,
+    pub valid_from_ms: i64,
+    pub valid_to_ms: Option<i64>,
+    pub superseded_by: Option<String>,
+    pub source_conversation_id: Option<String>,
+    pub source_message_id: Option<String>,
+    pub source_run_id: Option<String>,
+    pub source_label: Option<String>,
+    pub source_excerpt: Option<String>,
+    pub entities: Vec<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub last_used_at_ms: Option<i64>,
+    pub use_count: i64,
+    #[serde(default)]
+    pub user_edited: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content_hash: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NewMemory {
+    pub scope: String,
+    #[serde(default)]
+    pub folder_id: Option<String>,
+    pub kind: String,
+    pub title: String,
+    pub content: String,
+    #[serde(default)]
+    pub retrieval_keys: Option<String>,
+    #[serde(default)]
+    pub confidence: Option<f64>,
+    #[serde(default)]
+    pub importance: Option<i64>,
+    #[serde(default)]
+    pub sensitivity: Option<String>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    #[serde(default)]
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub entities: Vec<String>,
+    #[serde(default)]
+    pub source_conversation_id: Option<String>,
+    #[serde(default)]
+    pub source_message_id: Option<String>,
+    #[serde(default)]
+    pub source_run_id: Option<String>,
+    #[serde(default)]
+    pub source_label: Option<String>,
+    #[serde(default)]
+    pub source_excerpt: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MemoryPatch {
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub retrieval_keys: Option<String>,
+    #[serde(default)]
+    pub confidence: Option<f64>,
+    #[serde(default)]
+    pub importance: Option<i64>,
+    #[serde(default)]
+    pub sensitivity: Option<String>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    #[serde(default)]
+    pub entities: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MemoryQuery {
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub folder_id: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MemoryScore {
+    pub item: MemoryItem,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemorySource {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub scope: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MemorySnapshot {
+    pub status: String,
+    #[serde(default)]
+    pub policy: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub inherited_global: bool,
+    #[serde(default)]
+    pub retrieval_version: u32,
+    #[serde(default)]
+    pub item_ids: Vec<String>,
+    #[serde(default)]
+    pub items: Vec<MemorySource>,
+    #[serde(default)]
+    pub scores: Vec<f64>,
+    #[serde(default)]
+    pub rendered_bytes: usize,
+    #[serde(default)]
+    pub rendered: String,
+    #[serde(default)]
+    pub conversation_summary_version: Option<i64>,
+    #[serde(default)]
+    pub project_summary_version: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -126,6 +305,60 @@ pub struct FolderAssignment {
     pub folder_id: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConversationSummaryRecord {
+    pub conversation_id: String,
+    pub branch_id: String,
+    pub through_message_id: Option<String>,
+    pub summary: String,
+    pub version: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectSummaryRecord {
+    pub folder_id: String,
+    pub summary: String,
+    pub source_version: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemoryJob {
+    pub id: String,
+    pub conversation_id: String,
+    pub branch_id: String,
+    pub through_message_id: String,
+    pub run_id: Option<String>,
+    pub model_connection_id: String,
+    pub model_id: String,
+    pub state: String,
+    pub attempts: i64,
+    pub idempotency_key: String,
+    pub next_attempt_at_ms: i64,
+    pub first_queued_at_ms: i64,
+    pub last_error: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NewMemoryJob {
+    pub conversation_id: String,
+    pub branch_id: String,
+    pub through_message_id: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    pub model_connection_id: String,
+    pub model_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MemoryCandidate {
+    pub memory: NewMemory,
+    pub supersede_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportData {
     pub format_version: u32,
@@ -136,6 +369,8 @@ pub struct ExportData {
     pub events: Vec<GenerationEvent>,
     pub folders: Vec<FolderRecord>,
     pub folder_assignments: Vec<FolderAssignment>,
+    #[serde(default)]
+    pub memories: Vec<MemoryItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,6 +392,7 @@ pub struct ImportPreview {
     pub branches: usize,
     pub messages: usize,
     pub runs: usize,
+    pub memories: usize,
     pub existing_id_conflicts: usize,
 }
 
@@ -239,7 +475,7 @@ impl Store {
             transaction.execute("INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search) VALUES(?1,'New conversation',?2,?2,?3,0,0,NULL,1)", params![conversation_id, now, branch_id])?;
             transaction.execute("INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES(?1,?2,'Main',NULL,?3)", params![branch_id, conversation_id, now])?;
             transaction.commit()?;
-            Ok(ConversationSummary { id: conversation_id, title: "New conversation".into(), created_at_ms: now, updated_at_ms: now, selected_branch_id: branch_id, archived: false, pinned: false, folder_id:None, folder_name:None, instructions:None, model_web_search:true })
+            Ok(ConversationSummary { id: conversation_id, title: "New conversation".into(), created_at_ms: now, updated_at_ms: now, selected_branch_id: branch_id, archived: false, pinned: false, folder_id:None, folder_name:None, instructions:None, model_web_search:true, memory_enabled:true })
         }).await
     }
 
@@ -260,7 +496,7 @@ impl Store {
         let limit = limit.clamp(1, 100) as i64;
         let offset = offset.min(1_000_000) as i64;
         self.call(move |connection| {
-            let mut statement = connection.prepare("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search FROM conversations WHERE (?1 OR archived=0) ORDER BY pinned DESC,updated_at_ms DESC LIMIT ?2 OFFSET ?3")?;
+            let mut statement = connection.prepare("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled FROM conversations WHERE (?1 OR archived=0) ORDER BY pinned DESC,updated_at_ms DESC LIMIT ?2 OFFSET ?3")?;
             let rows = statement.query_map(params![include_archived,limit,offset], row_conversation)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
         }).await
@@ -298,6 +534,974 @@ impl Store {
         }).await
     }
 
+    pub async fn memory_enabled(&self) -> Result<bool, StoreError> {
+        self.call(|connection| {
+            let value: Option<String> = connection
+                .query_row(
+                    "SELECT value FROM app_settings WHERE key='memory_enabled'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(value.as_deref() != Some("0"))
+        })
+        .await
+    }
+
+    pub async fn set_memory_enabled(&self, enabled: bool) -> Result<(), StoreError> {
+        self.call(move |connection| {
+            connection.execute(
+                "INSERT INTO app_settings(key,value) VALUES('memory_enabled',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [if enabled { "1" } else { "0" }],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn list_memories(&self, query: MemoryQuery) -> Result<Vec<MemoryItem>, StoreError> {
+        if query.q.as_ref().is_some_and(|value| value.len() > 512) {
+            return Err(StoreError("Memory query must be at most 512 bytes.".into()));
+        }
+        if query
+            .status
+            .as_ref()
+            .is_some_and(|value| !MEMORY_STATUSES.contains(&value.as_str()))
+        {
+            return Err(StoreError("Unsupported memory status.".into()));
+        }
+        if query.pinned.is_some() && query.scope.is_none() && query.folder_id.is_some() {
+            return Err(StoreError(
+                "A project filter requires the project scope.".into(),
+            ));
+        }
+        let limit = query.limit.unwrap_or(50).clamp(1, 100) as i64;
+        let offset = query.offset.unwrap_or(0).min(1_000_000) as i64;
+        let fts = query.q.as_deref().and_then(memory_fts_query);
+        let scope = query.scope;
+        let folder_id = query.folder_id;
+        let status = query.status;
+        let pinned = query.pinned.map(i64::from);
+        self.call(move |connection| {
+            let ids = if let Some(fts) = fts {
+                let mut statement = connection.prepare("SELECT m.id FROM memory_fts f JOIN memories m ON m.id=f.memory_id WHERE memory_fts MATCH ?1 AND (?2 IS NULL OR m.scope=?2) AND (?3 IS NULL OR m.folder_id=?3) AND (?4 IS NULL OR m.status=?4) AND (?5 IS NULL OR m.pinned=?5) ORDER BY m.pinned DESC, m.importance DESC, bm25(memory_fts), m.updated_at_ms DESC LIMIT ?6 OFFSET ?7")?;
+                statement
+                    .query_map(
+                        params![fts, scope, folder_id, status, pinned, limit, offset],
+                        |row| row.get::<_, String>(0),
+                    )?
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                let mut statement = connection.prepare("SELECT m.id FROM memories m WHERE (?1 IS NULL OR m.scope=?1) AND (?2 IS NULL OR m.folder_id=?2) AND (?3 IS NULL OR m.status=?3) AND (?4 IS NULL OR m.pinned=?4) ORDER BY m.pinned DESC, m.importance DESC, m.updated_at_ms DESC, m.id LIMIT ?5 OFFSET ?6")?;
+                statement
+                    .query_map(params![scope, folder_id, status, pinned, limit, offset], |row| {
+                        row.get::<_, String>(0)
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            ids.iter()
+                .map(|id| {
+                    load_memory(connection, id)?
+                        .ok_or_else(|| StoreError("Stored memory disappeared.".into()))
+                })
+                .collect()
+        })
+        .await
+    }
+
+    pub async fn create_memory(&self, input: NewMemory) -> Result<MemoryItem, StoreError> {
+        validate_new_memory(&input)?;
+        let scope = input.scope;
+        let folder_id = input.folder_id.filter(|value| !value.trim().is_empty());
+        let kind = input.kind;
+        let title = input.title.trim().to_owned();
+        let content = input.content.trim().to_owned();
+        let retrieval_keys = input.retrieval_keys.unwrap_or_default().trim().to_owned();
+        let confidence = input.confidence.unwrap_or(0.9).clamp(0.0, 1.0);
+        let importance = input.importance.unwrap_or(3).clamp(1, 5);
+        let sensitivity = input.sensitivity.unwrap_or_else(|| "normal".into());
+        let pinned = input.pinned.unwrap_or(kind == "profile");
+        let origin = input.origin.unwrap_or_else(|| "manual".into());
+        let entities = normalize_memory_entities(&input.entities)?;
+        let source_conversation_id = bounded_optional(input.source_conversation_id, 128)?;
+        let source_message_id = bounded_optional(input.source_message_id, 128)?;
+        let source_run_id = bounded_optional(input.source_run_id, 128)?;
+        let source_label =
+            bounded_optional(input.source_label.map(|value| value.trim().to_owned()), 300)?;
+        let source_excerpt = bounded_optional(
+            input.source_excerpt.map(|value| value.trim().to_owned()),
+            512,
+        )?;
+        let content_hash = memory_content_hash(&title, &content);
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if scope == "project" {
+                let exists: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM folders WHERE id=?1)",
+                    params![folder_id],
+                    |row| row.get(0),
+                )?;
+                if !exists {
+                    return Err(StoreError("The memory project was not found.".into()));
+                }
+            }
+            let id = Uuid::new_v4().to_string();
+            let now = now_ms();
+            transaction.execute("INSERT INTO memories(id,scope,folder_id,kind,title,content,retrieval_keys,confidence,importance,sensitivity,pinned,origin,status,valid_from_ms,valid_to_ms,superseded_by,source_conversation_id,source_message_id,source_run_id,source_label,source_excerpt,created_at_ms,updated_at_ms,last_used_at_ms,use_count,user_edited,content_hash) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'active',?13,NULL,NULL,?14,?15,?16,?17,?18,?13,?13,NULL,0,0,?19)", params![id, scope, folder_id, kind, title, content, retrieval_keys, confidence, importance, sensitivity, i64::from(pinned), origin, now, source_conversation_id, source_message_id, source_run_id, source_label, source_excerpt, content_hash])?;
+            insert_memory_entities(&transaction, &id, &entities)?;
+            let item = load_memory_tx(&transaction, &id)?
+                .ok_or_else(|| StoreError("Stored memory disappeared.".into()))?;
+            transaction.commit()?;
+            Ok(item)
+        })
+        .await
+    }
+
+    pub async fn update_memory(
+        &self,
+        id: String,
+        patch: MemoryPatch,
+    ) -> Result<Option<MemoryItem>, StoreError> {
+        for (value, allowed) in [
+            (patch.kind.as_deref(), &MEMORY_KINDS as &[&str]),
+            (
+                patch.sensitivity.as_deref(),
+                &MEMORY_SENSITIVITIES as &[&str],
+            ),
+        ] {
+            if value.is_some_and(|value| !allowed.contains(&value)) {
+                return Err(StoreError("Unsupported memory value.".into()));
+            }
+        }
+        if patch
+            .confidence
+            .is_some_and(|confidence| !(0.0..=1.0).contains(&confidence))
+        {
+            return Err(StoreError(
+                "Memory confidence must be between 0 and 1.".into(),
+            ));
+        }
+        if patch
+            .importance
+            .is_some_and(|importance| !(1..=5).contains(&importance))
+        {
+            return Err(StoreError(
+                "Memory importance must be between 1 and 5.".into(),
+            ));
+        }
+        if let Some(entities) = patch.entities.as_deref() {
+            let _ = normalize_memory_entities(entities)?;
+        }
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some(existing) = load_memory_tx(&transaction, &id)? else {
+                transaction.commit()?;
+                return Ok(None);
+            };
+            let kind = patch.kind.unwrap_or(existing.kind);
+            let title = patch
+                .title
+                .map(|value| value.trim().to_owned())
+                .unwrap_or(existing.title);
+            let content = patch
+                .content
+                .map(|value| value.trim().to_owned())
+                .unwrap_or(existing.content);
+            let retrieval_keys = patch
+                .retrieval_keys
+                .map(|value| value.trim().to_owned())
+                .unwrap_or(existing.retrieval_keys);
+            let confidence = patch.confidence.unwrap_or(existing.confidence);
+            let importance = patch.importance.unwrap_or(existing.importance);
+            let sensitivity = patch.sensitivity.unwrap_or(existing.sensitivity);
+            let pinned = patch.pinned.unwrap_or(existing.pinned);
+            validate_memory_fields(
+                &kind,
+                &title,
+                &content,
+                &retrieval_keys,
+                confidence,
+                importance,
+                &sensitivity,
+            )?;
+            if credential_like(&title)
+                || credential_like(&content)
+                || credential_like(&retrieval_keys)
+            {
+                return Err(StoreError(
+                    "Credential-like content cannot be stored as memory.".into(),
+                ));
+            }
+            let content_hash = memory_content_hash(&title, &content);
+            transaction.execute("UPDATE memories SET kind=?2,title=?3,content=?4,retrieval_keys=?5,confidence=?6,importance=?7,sensitivity=?8,pinned=?9,updated_at_ms=?10,user_edited=1,content_hash=?11 WHERE id=?1", params![id, kind, title, content, retrieval_keys, confidence, importance, sensitivity, i64::from(pinned), now_ms(), content_hash])?;
+            if let Some(entities) = patch.entities {
+                let entities = normalize_memory_entities(&entities)?;
+                transaction.execute("DELETE FROM memory_entities WHERE memory_id=?1", [&id])?;
+                insert_memory_entities(&transaction, &id, &entities)?;
+            }
+            let item = load_memory_tx(&transaction, &id)?
+                .ok_or_else(|| StoreError("Stored memory disappeared.".into()))?;
+            transaction.commit()?;
+            Ok(Some(item))
+        })
+        .await
+    }
+
+    pub async fn delete_memory(&self, id: String) -> Result<bool, StoreError> {
+        self.call(move |connection| {
+            Ok(connection.execute("DELETE FROM memories WHERE id=?1", [&id])? == 1)
+        })
+        .await
+    }
+
+    pub async fn clear_memories(
+        &self,
+        scope: String,
+        folder_id: Option<String>,
+    ) -> Result<usize, StoreError> {
+        match scope.as_str() {
+            "global" if folder_id.is_some() => {
+                return Err(StoreError(
+                    "Global memory clear cannot name a project.".into(),
+                ));
+            }
+            "project" if folder_id.as_deref().is_none_or(str::is_empty) => {
+                return Err(StoreError(
+                    "Project memory clear requires a project.".into(),
+                ));
+            }
+            "global" | "project" => {}
+            _ => return Err(StoreError("Unsupported memory scope.".into())),
+        }
+        self.call(move |connection| {
+            let changed = if scope == "global" {
+                connection.execute("DELETE FROM memories WHERE scope='global'", [])?
+            } else {
+                connection.execute(
+                    "DELETE FROM memories WHERE scope='project' AND folder_id=?1",
+                    params![folder_id],
+                )?
+            };
+            Ok(changed)
+        })
+        .await
+    }
+
+    pub async fn retrieve_memories(
+        &self,
+        folder_id: Option<String>,
+        query: String,
+        limit: usize,
+    ) -> Result<Vec<MemoryScore>, StoreError> {
+        self.retrieve_memories_with_policy(folder_id, false, query, limit)
+            .await
+    }
+
+    /// Retrieve memory under an explicit project policy. Global chats always
+    /// read only global memory. Project chats read their project; `inherit_global`
+    /// additionally reads global items at a small priority disadvantage.
+    pub async fn retrieve_memories_with_policy(
+        &self,
+        folder_id: Option<String>,
+        inherit_global: bool,
+        query: String,
+        limit: usize,
+    ) -> Result<Vec<MemoryScore>, StoreError> {
+        let limit = limit.clamp(1, 32);
+        let terms = memory_terms(&query);
+        let fts = memory_fts_query(&query);
+        let temporal = is_temporal_query(&query);
+        let folder_id = folder_id.filter(|value| !value.trim().is_empty());
+        self.call(move |connection| {
+            let now = now_ms();
+            let mut scored = Vec::new();
+            if let Some(folder_id) = folder_id.as_deref() {
+                scored.extend(collect_memory_scores(
+                    connection,
+                    Some(folder_id),
+                    fts.as_deref(),
+                    &terms,
+                    now,
+                    5.0,
+                    temporal,
+                )?);
+                if inherit_global {
+                    scored.extend(collect_memory_scores(
+                        connection,
+                        None,
+                        fts.as_deref(),
+                        &terms,
+                        now,
+                        0.0,
+                        temporal,
+                    )?);
+                }
+            } else {
+                scored.extend(collect_memory_scores(
+                    connection,
+                    None,
+                    fts.as_deref(),
+                    &terms,
+                    now,
+                    0.0,
+                    temporal,
+                )?);
+            }
+            scored.sort_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.item.pinned.cmp(&a.item.pinned))
+                    .then_with(|| b.item.updated_at_ms.cmp(&a.item.updated_at_ms))
+                    .then_with(|| a.item.id.cmp(&b.item.id))
+            });
+            scored.truncate(limit);
+            Ok(scored)
+        })
+        .await
+    }
+
+    pub async fn set_run_memory_snapshot(
+        &self,
+        run_id: String,
+        snapshot: Option<MemorySnapshot>,
+    ) -> Result<bool, StoreError> {
+        let encoded = match snapshot {
+            Some(snapshot) => {
+                let encoded = serde_json::to_string(&snapshot)
+                    .map_err(|_| StoreError("Cannot encode memory snapshot.".into()))?;
+                if encoded.len() > 64 * 1024 {
+                    return Err(StoreError(
+                        "Memory snapshot exceeded its size limit.".into(),
+                    ));
+                }
+                Some(encoded)
+            }
+            None => None,
+        };
+        self.call(move |connection| {
+            Ok(connection.execute(
+                "UPDATE runs SET memory_snapshot_json=?2 WHERE id=?1",
+                params![run_id, encoded],
+            )? == 1)
+        })
+        .await
+    }
+
+    pub async fn memory_snapshot_for_run(
+        &self,
+        run_id: String,
+    ) -> Result<Option<MemorySnapshot>, StoreError> {
+        self.call(move |connection| {
+            let encoded: Option<Option<String>> = connection
+                .query_row(
+                    "SELECT memory_snapshot_json FROM runs WHERE id=?1",
+                    [&run_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(encoded) = encoded else {
+                return Err(StoreError("Generation run was not found.".into()));
+            };
+            encoded
+                .map(|value| {
+                    serde_json::from_str::<MemorySnapshot>(&value)
+                        .map_err(|_| StoreError("Stored memory snapshot is invalid.".into()))
+                })
+                .transpose()
+        })
+        .await
+    }
+
+    pub async fn rebuild_memory_index(&self) -> Result<(), StoreError> {
+        self.call(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            rebuild_memory_fts(&transaction)?;
+            transaction.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn delete_memories_from_conversation(
+        &self,
+        conversation_id: String,
+    ) -> Result<usize, StoreError> {
+        self.call(move |connection| {
+            Ok(connection.execute(
+                "DELETE FROM memories WHERE source_conversation_id=?1",
+                [&conversation_id],
+            )?)
+        })
+        .await
+    }
+
+    pub async fn set_folder_memory_mode(
+        &self,
+        folder_id: String,
+        mode: String,
+    ) -> Result<Option<FolderRecord>, StoreError> {
+        if !FOLDER_MEMORY_MODES.contains(&mode.as_str()) {
+            return Err(StoreError("Unsupported project memory mode.".into()));
+        }
+        self.call(move |connection| {
+            let changed = connection.execute(
+                "UPDATE folders SET memory_mode=?2 WHERE id=?1",
+                params![folder_id, mode],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            Ok(connection
+                .query_row(
+                    "SELECT id,name,created_at_ms,memory_mode FROM folders WHERE id=?1",
+                    [&folder_id],
+                    |row| {
+                        Ok(FolderRecord {
+                            id: row.get(0)?,
+                            name: row.get(1)?,
+                            created_at_ms: row.get(2)?,
+                            memory_mode: row.get(3)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    pub async fn folder_memory_mode(
+        &self,
+        folder_id: String,
+    ) -> Result<Option<String>, StoreError> {
+        self.call(move |connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT memory_mode FROM folders WHERE id=?1",
+                    [&folder_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    pub async fn conversation_memory_enabled(
+        &self,
+        conversation_id: String,
+    ) -> Result<Option<bool>, StoreError> {
+        self.call(move |connection| {
+            let flag: Option<i64> = connection
+                .query_row(
+                    "SELECT memory_enabled FROM conversations WHERE id=?1",
+                    [&conversation_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(flag.map(|value| value != 0))
+        })
+        .await
+    }
+
+    pub async fn branch_tip_message(
+        &self,
+        conversation_id: String,
+        branch_id: String,
+    ) -> Result<Option<String>, StoreError> {
+        self.call(move |connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT tip_message_id FROM branches WHERE id=?1 AND conversation_id=?2",
+                    params![branch_id, conversation_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten())
+        })
+        .await
+    }
+
+    /// Bounded row counts for diagnostics and zero-trace privacy tests.
+    pub async fn table_counts(&self) -> Result<std::collections::HashMap<String, i64>, StoreError> {
+        self.call(|connection| {
+            let mut counts = std::collections::HashMap::new();
+            for table in [
+                "conversations",
+                "branches",
+                "messages",
+                "runs",
+                "run_events",
+                "folders",
+                "conversation_folders",
+                "conversation_drafts",
+                "attachments",
+                "message_attachments",
+                "web_evidence",
+                "run_evidence",
+                "memories",
+                "memory_entities",
+                "conversation_summaries",
+                "project_summaries",
+                "memory_jobs",
+                "message_fts",
+                "memory_fts",
+            ] {
+                let count: i64 =
+                    connection.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })?;
+                counts.insert(table.to_owned(), count);
+            }
+            Ok(counts)
+        })
+        .await
+    }
+
+    pub async fn memory_counts(&self) -> Result<(i64, i64), StoreError> {
+        self.call(|connection| {
+            Ok(connection.query_row(
+                "SELECT (SELECT count(*) FROM memories WHERE scope='global'),(SELECT count(*) FROM memories WHERE scope='project')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .await
+    }
+
+    pub async fn conversation_summary(
+        &self,
+        conversation_id: String,
+        branch_id: String,
+    ) -> Result<Option<ConversationSummaryRecord>, StoreError> {
+        self.call(move |connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT conversation_id,branch_id,through_message_id,summary,version,updated_at_ms FROM conversation_summaries WHERE conversation_id=?1 AND branch_id=?2",
+                    params![conversation_id, branch_id],
+                    |row| {
+                        Ok(ConversationSummaryRecord {
+                            conversation_id: row.get(0)?,
+                            branch_id: row.get(1)?,
+                            through_message_id: row.get(2)?,
+                            summary: row.get(3)?,
+                            version: row.get(4)?,
+                            updated_at_ms: row.get(5)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    pub async fn upsert_conversation_summary(
+        &self,
+        conversation_id: String,
+        branch_id: String,
+        through_message_id: Option<String>,
+        summary: String,
+    ) -> Result<ConversationSummaryRecord, StoreError> {
+        let summary = summary.trim().to_owned();
+        if summary.is_empty() || summary.len() > 4096 {
+            return Err(StoreError(
+                "Conversation summary must contain 1 to 4096 bytes.".into(),
+            ));
+        }
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let now = now_ms();
+            transaction.execute("INSERT INTO conversation_summaries(conversation_id,branch_id,through_message_id,summary,version,updated_at_ms) VALUES(?1,?2,?3,?4,1,?5) ON CONFLICT(conversation_id,branch_id) DO UPDATE SET through_message_id=excluded.through_message_id,summary=excluded.summary,version=conversation_summaries.version+1,updated_at_ms=excluded.updated_at_ms", params![conversation_id, branch_id, through_message_id, summary, now])?;
+            let record = transaction.query_row(
+                "SELECT conversation_id,branch_id,through_message_id,summary,version,updated_at_ms FROM conversation_summaries WHERE conversation_id=?1 AND branch_id=?2",
+                params![conversation_id, branch_id],
+                |row| {
+                    Ok(ConversationSummaryRecord {
+                        conversation_id: row.get(0)?,
+                        branch_id: row.get(1)?,
+                        through_message_id: row.get(2)?,
+                        summary: row.get(3)?,
+                        version: row.get(4)?,
+                        updated_at_ms: row.get(5)?,
+                    })
+                },
+            )?;
+            transaction.commit()?;
+            Ok(record)
+        })
+        .await
+    }
+
+    pub async fn project_summary(
+        &self,
+        folder_id: String,
+    ) -> Result<Option<ProjectSummaryRecord>, StoreError> {
+        self.call(move |connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT folder_id,summary,source_version,updated_at_ms FROM project_summaries WHERE folder_id=?1",
+                    [&folder_id],
+                    |row| {
+                        Ok(ProjectSummaryRecord {
+                            folder_id: row.get(0)?,
+                            summary: row.get(1)?,
+                            source_version: row.get(2)?,
+                            updated_at_ms: row.get(3)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    pub async fn upsert_project_summary(
+        &self,
+        folder_id: String,
+        summary: String,
+    ) -> Result<ProjectSummaryRecord, StoreError> {
+        let summary = summary.trim().to_owned();
+        if summary.is_empty() || summary.len() > 6144 {
+            return Err(StoreError(
+                "Project summary must contain 1 to 6144 bytes.".into(),
+            ));
+        }
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let now = now_ms();
+            transaction.execute("INSERT INTO project_summaries(folder_id,summary,source_version,updated_at_ms) VALUES(?1,?2,1,?3) ON CONFLICT(folder_id) DO UPDATE SET summary=excluded.summary,source_version=project_summaries.source_version+1,updated_at_ms=excluded.updated_at_ms", params![folder_id, summary, now])?;
+            let record = transaction.query_row(
+                "SELECT folder_id,summary,source_version,updated_at_ms FROM project_summaries WHERE folder_id=?1",
+                [&folder_id],
+                |row| {
+                    Ok(ProjectSummaryRecord {
+                        folder_id: row.get(0)?,
+                        summary: row.get(1)?,
+                        source_version: row.get(2)?,
+                        updated_at_ms: row.get(3)?,
+                    })
+                },
+            )?;
+            transaction.commit()?;
+            Ok(record)
+        })
+        .await
+    }
+
+    pub async fn memory_auto_capture(&self) -> Result<bool, StoreError> {
+        self.setting_flag("memory_auto_capture", true).await
+    }
+
+    pub async fn set_memory_auto_capture(&self, enabled: bool) -> Result<(), StoreError> {
+        self.set_setting_flag("memory_auto_capture", enabled).await
+    }
+
+    pub async fn memory_sensitive_auto_capture(&self) -> Result<bool, StoreError> {
+        self.setting_flag("memory_sensitive_auto_capture", false)
+            .await
+    }
+
+    pub async fn set_memory_sensitive_auto_capture(&self, enabled: bool) -> Result<(), StoreError> {
+        self.set_setting_flag("memory_sensitive_auto_capture", enabled)
+            .await
+    }
+
+    async fn setting_flag(&self, key: &'static str, fallback: bool) -> Result<bool, StoreError> {
+        self.call(move |connection| {
+            let value: Option<String> = connection
+                .query_row(
+                    "SELECT value FROM app_settings WHERE key=?1",
+                    [key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(match value.as_deref() {
+                Some("1") => true,
+                Some("0") => false,
+                _ => fallback,
+            })
+        })
+        .await
+    }
+
+    async fn set_setting_flag(&self, key: &'static str, enabled: bool) -> Result<(), StoreError> {
+        self.call(move |connection| {
+            connection.execute(
+                "INSERT INTO app_settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![key, if enabled { "1" } else { "0" }],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn enqueue_memory_job(&self, input: NewMemoryJob) -> Result<MemoryJob, StoreError> {
+        if input.conversation_id.is_empty()
+            || input.branch_id.is_empty()
+            || input.through_message_id.is_empty()
+            || input.model_connection_id.is_empty()
+            || input.model_id.is_empty()
+        {
+            return Err(StoreError("Invalid memory extraction job.".into()));
+        }
+        let idempotency_key = memory_content_hash(
+            &input.conversation_id,
+            &format!("{}|{}", input.branch_id, input.through_message_id),
+        );
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(existing) = transaction
+                .query_row(
+                    "SELECT id FROM memory_jobs WHERE idempotency_key=?1",
+                    [&idempotency_key],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                let job = load_memory_job(&transaction, &existing)?
+                    .ok_or_else(|| StoreError("Memory job disappeared.".into()))?;
+                transaction.commit()?;
+                return Ok(job);
+            }
+            let now = now_ms();
+            let coalesced: Option<String> = transaction
+                .query_row(
+                    "SELECT id FROM memory_jobs WHERE conversation_id=?1 AND state IN ('queued','running') ORDER BY created_at_ms LIMIT 1",
+                    [&input.conversation_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(existing) = coalesced {
+                let next_attempt = (now + 90_000).min(
+                    transaction.query_row(
+                        "SELECT first_queued_at_ms + 600000 FROM memory_jobs WHERE id=?1",
+                        [&existing],
+                        |row| row.get::<_, i64>(0),
+                    )?,
+                );
+                transaction.execute(
+                    "UPDATE memory_jobs SET branch_id=?2,through_message_id=?3,run_id=?4,model_connection_id=?5,model_id=?6,next_attempt_at_ms=?7,updated_at_ms=?8,idempotency_key=?9 WHERE id=?1",
+                    params![existing, input.branch_id, input.through_message_id, input.run_id, input.model_connection_id, input.model_id, next_attempt, now, idempotency_key],
+                )?;
+                let job = load_memory_job(&transaction, &existing)?
+                    .ok_or_else(|| StoreError("Memory job disappeared.".into()))?;
+                transaction.commit()?;
+                return Ok(job);
+            }
+            transaction.execute(
+                "INSERT INTO memory_jobs(id,conversation_id,branch_id,through_message_id,run_id,model_connection_id,model_id,state,attempts,idempotency_key,next_attempt_at_ms,first_queued_at_ms,last_error,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,'queued',0,?8,?9,?9,NULL,?9,?9)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    input.conversation_id,
+                    input.branch_id,
+                    input.through_message_id,
+                    input.run_id,
+                    input.model_connection_id,
+                    input.model_id,
+                    idempotency_key,
+                    now + 90_000
+                ],
+            )?;
+            let id: String = transaction.query_row(
+                "SELECT id FROM memory_jobs WHERE idempotency_key=?1",
+                [&idempotency_key],
+                |row| row.get(0),
+            )?;
+            let job = load_memory_job(&transaction, &id)?
+                .ok_or_else(|| StoreError("Memory job disappeared.".into()))?;
+            transaction.commit()?;
+            Ok(job)
+        })
+        .await
+    }
+
+    pub async fn due_memory_jobs(&self, limit: usize) -> Result<Vec<MemoryJob>, StoreError> {
+        let limit = limit.clamp(1, 8) as i64;
+        self.call(move |connection| {
+            let now = now_ms();
+            let mut statement = connection.prepare("SELECT id,conversation_id,branch_id,through_message_id,run_id,model_connection_id,model_id,state,attempts,idempotency_key,next_attempt_at_ms,first_queued_at_ms,last_error,created_at_ms,updated_at_ms FROM memory_jobs WHERE state='queued' AND next_attempt_at_ms<=?1 ORDER BY next_attempt_at_ms,created_at_ms LIMIT ?2")?;
+            Ok(statement
+                .query_map(params![now, limit], row_memory_job)?
+                .collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
+    pub async fn claim_memory_job(&self, id: String) -> Result<Option<MemoryJob>, StoreError> {
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let changed = transaction.execute(
+                "UPDATE memory_jobs SET state='running',attempts=attempts+1,updated_at_ms=?2 WHERE id=?1 AND state='queued'",
+                params![id, now_ms()],
+            )?;
+            let job = if changed == 1 {
+                load_memory_job(&transaction, &id)?
+            } else {
+                None
+            };
+            transaction.commit()?;
+            Ok(job)
+        })
+        .await
+    }
+
+    pub async fn finish_memory_job(
+        &self,
+        id: String,
+        state: String,
+        error: Option<String>,
+    ) -> Result<(), StoreError> {
+        if !matches!(state.as_str(), "done" | "failed" | "cancelled") {
+            return Err(StoreError("Invalid terminal memory job state.".into()));
+        }
+        let error = bounded_optional(error, 500)?;
+        self.call(move |connection| {
+            connection.execute(
+                "UPDATE memory_jobs SET state=?2,last_error=?3,updated_at_ms=?4 WHERE id=?1",
+                params![id, state, error, now_ms()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn retry_memory_job(
+        &self,
+        id: String,
+        error: Option<String>,
+    ) -> Result<(), StoreError> {
+        let error = bounded_optional(error, 500)?;
+        self.call(move |connection| {
+            let attempts: i64 = connection.query_row(
+                "SELECT attempts FROM memory_jobs WHERE id=?1",
+                [&id],
+                |row| row.get(0),
+            )?;
+            let now = now_ms();
+            if attempts >= 3 {
+                connection.execute(
+                    "UPDATE memory_jobs SET state='failed',last_error=?2,updated_at_ms=?3 WHERE id=?1",
+                    params![id, error, now],
+                )?;
+            } else {
+                let backoff = 30_000_i64 << (attempts.max(1) as u32);
+                connection.execute(
+                    "UPDATE memory_jobs SET state='queued',last_error=?2,next_attempt_at_ms=?3,updated_at_ms=?4 WHERE id=?1",
+                    params![id, error, now + backoff.min(300_000), now],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn recover_memory_jobs(&self) -> Result<(), StoreError> {
+        self.call(|connection| {
+            let now = now_ms();
+            connection.execute(
+                "UPDATE memory_jobs SET state=CASE WHEN attempts>=3 THEN 'failed' ELSE 'queued' END,next_attempt_at_ms=?1,updated_at_ms=?1 WHERE state='running'",
+                [now],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn cancel_memory_jobs_for_conversation(
+        &self,
+        conversation_id: String,
+    ) -> Result<usize, StoreError> {
+        self.call(move |connection| {
+            Ok(connection.execute(
+                "UPDATE memory_jobs SET state='cancelled',updated_at_ms=?2 WHERE conversation_id=?1 AND state IN ('queued','running')",
+                params![conversation_id, now_ms()],
+            )?)
+        })
+        .await
+    }
+
+    pub async fn memory_job_counts(
+        &self,
+    ) -> Result<std::collections::HashMap<String, i64>, StoreError> {
+        self.call(|connection| {
+            let mut statement =
+                connection.prepare("SELECT state,count(*) FROM memory_jobs GROUP BY state")?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            Ok(rows.collect::<Result<std::collections::HashMap<_, _>, _>>()?)
+        })
+        .await
+    }
+
+    pub async fn apply_memory_candidates(
+        &self,
+        scope: String,
+        folder_id: Option<String>,
+        candidates: Vec<MemoryCandidate>,
+    ) -> Result<(Vec<MemoryItem>, Vec<String>), StoreError> {
+        if !MEMORY_SCOPES.contains(&scope.as_str())
+            || (scope == "global" && folder_id.is_some())
+            || (scope == "project" && folder_id.as_deref().is_none_or(str::is_empty))
+        {
+            return Err(StoreError("Invalid memory candidate scope.".into()));
+        }
+        for candidate in &candidates {
+            validate_new_memory(&candidate.memory)?;
+            if candidate.memory.scope != scope {
+                return Err(StoreError(
+                    "Memory candidate scope did not match its batch.".into(),
+                ));
+            }
+        }
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let now = now_ms();
+            let mut created = Vec::new();
+            let mut superseded = Vec::new();
+            for candidate in candidates {
+                let input = candidate.memory;
+                let title = input.title.trim().to_owned();
+                let content = input.content.trim().to_owned();
+                let content_hash = memory_content_hash(&title, &content);
+                let duplicate: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM memories WHERE scope=?1 AND ((folder_id IS NULL AND ?2 IS NULL) OR folder_id=?2) AND content_hash=?3 AND status='active')",
+                    params![scope, folder_id, content_hash],
+                    |row| row.get(0),
+                )?;
+                if duplicate {
+                    continue;
+                }
+                let entities = normalize_memory_entities(&input.entities)?;
+                let id = Uuid::new_v4().to_string();
+                transaction.execute("INSERT INTO memories(id,scope,folder_id,kind,title,content,retrieval_keys,confidence,importance,sensitivity,pinned,origin,status,valid_from_ms,valid_to_ms,superseded_by,source_conversation_id,source_message_id,source_run_id,source_label,source_excerpt,created_at_ms,updated_at_ms,last_used_at_ms,use_count,user_edited,content_hash) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'active',?13,NULL,NULL,?14,?15,?16,?17,?18,?13,?13,NULL,0,0,?19)", params![id, scope, folder_id, input.kind, title, content, input.retrieval_keys.unwrap_or_default().trim().to_owned(), input.confidence.unwrap_or(0.8).clamp(0.0,1.0), input.importance.unwrap_or(3).clamp(1,5), input.sensitivity.unwrap_or_else(|| "normal".into()), i64::from(input.pinned.unwrap_or(false)), input.origin.unwrap_or_else(|| "inferred".into()), now, input.source_conversation_id, input.source_message_id, input.source_run_id, input.source_label, input.source_excerpt, content_hash])?;
+                insert_memory_entities(&transaction, &id, &entities)?;
+                if let Some(target) = candidate.supersede_id {
+                    let protect: Option<i64> = transaction
+                        .query_row(
+                            "SELECT user_edited FROM memories WHERE id=?1 AND status='active' AND scope=?2 AND ((folder_id IS NULL AND ?3 IS NULL) OR folder_id=?3)",
+                            params![target, scope, folder_id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if protect == Some(0) {
+                        transaction.execute(
+                            "UPDATE memories SET status='superseded',valid_to_ms=?2,superseded_by=?3,updated_at_ms=?2 WHERE id=?1",
+                            params![target, now, id],
+                        )?;
+                        superseded.push(target);
+                    }
+                }
+                if let Some(item) = load_memory_tx(&transaction, &id)? {
+                    created.push(item);
+                }
+            }
+            transaction.commit()?;
+            Ok((created, superseded))
+        })
+        .await
+    }
+
     pub async fn update_conversation_organization(
         &self,
         id: String,
@@ -325,7 +1529,7 @@ impl Store {
     pub async fn list_folders(&self) -> Result<Vec<FolderRecord>, StoreError> {
         self.call(|connection| {
             let mut statement = connection.prepare(
-                "SELECT id,name,created_at_ms FROM folders ORDER BY name COLLATE NOCASE,id",
+                "SELECT id,name,created_at_ms,memory_mode FROM folders ORDER BY name COLLATE NOCASE,id",
             )?;
             statement
                 .query_map([], |row| {
@@ -333,6 +1537,7 @@ impl Store {
                         id: row.get(0)?,
                         name: row.get(1)?,
                         created_at_ms: row.get(2)?,
+                        memory_mode: row.get(3)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()
@@ -351,6 +1556,7 @@ impl Store {
                 id: Uuid::new_v4().to_string(),
                 name,
                 created_at_ms: now_ms(),
+                memory_mode: "project_only".into(),
             };
             connection
                 .execute(
@@ -399,8 +1605,8 @@ impl Store {
     pub async fn export_bundle(&self) -> Result<ExportBundle, StoreError> {
         self.call(|connection| {
             let transaction = connection.unchecked_transaction()?;
-            let mut conversations_stmt = transaction.prepare("SELECT c.id,c.title,c.created_at_ms,c.updated_at_ms,c.selected_branch_id,c.archived,c.pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=c.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=c.id),c.instructions,c.model_web_search,c.title_is_manual FROM conversations c ORDER BY c.created_at_ms,c.id")?;
-            let conversations = conversations_stmt.query_map([], |row| Ok(PortableConversation { conversation:row_conversation(row)?,title_is_manual:row.get::<_,i64>(11)? != 0 }))?.collect::<Result<Vec<_>,_>>()?;
+            let mut conversations_stmt = transaction.prepare("SELECT c.id,c.title,c.created_at_ms,c.updated_at_ms,c.selected_branch_id,c.archived,c.pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=c.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=c.id),c.instructions,c.model_web_search,c.memory_enabled,c.title_is_manual FROM conversations c ORDER BY c.created_at_ms,c.id")?;
+            let conversations = conversations_stmt.query_map([], |row| Ok(PortableConversation { conversation:row_conversation(row)?,title_is_manual:row.get::<_,i64>(12)? != 0 }))?.collect::<Result<Vec<_>,_>>()?;
             drop(conversations_stmt);
             let mut branches_stmt = transaction.prepare("SELECT id,conversation_id,name,tip_message_id,created_at_ms,parent_branch_id,fork_message_id FROM branches ORDER BY created_at_ms,id")?;
             let branches = branches_stmt.query_map([], row_branch)?.collect::<Result<Vec<_>,_>>()?;
@@ -416,25 +1622,16 @@ impl Store {
             let mut events_stmt = transaction.prepare("SELECT event_json FROM run_events ORDER BY run_id,sequence")?;
             let events = events_stmt.query_map([], |row| row.get::<_,String>(0))?.map(|row| serde_json::from_str(&row?).map_err(|_| rusqlite::Error::InvalidQuery)).collect::<Result<Vec<GenerationEvent>,_>>()?;
             drop(events_stmt);
-            let mut folders_stmt = transaction.prepare("SELECT id,name,created_at_ms FROM folders ORDER BY name,id")?;
-            let folders = folders_stmt.query_map([], |row| Ok(FolderRecord { id:row.get(0)?,name:row.get(1)?,created_at_ms:row.get(2)? }))?.collect::<Result<Vec<_>,_>>()?;
+            let mut folders_stmt = transaction.prepare("SELECT id,name,created_at_ms,memory_mode FROM folders ORDER BY name,id")?;
+            let folders = folders_stmt.query_map([], |row| Ok(FolderRecord { id:row.get(0)?,name:row.get(1)?,created_at_ms:row.get(2)?,memory_mode:row.get(3)? }))?.collect::<Result<Vec<_>,_>>()?;
             drop(folders_stmt);
             let mut assignments_stmt = transaction.prepare("SELECT conversation_id,folder_id FROM conversation_folders ORDER BY conversation_id")?;
             let folder_assignments = assignments_stmt.query_map([], |row| Ok(FolderAssignment { conversation_id:row.get(0)?,folder_id:row.get(1)? }))?.collect::<Result<Vec<_>,_>>()?;
             drop(assignments_stmt);
+            let memories = load_all_memories(&transaction)?;
             transaction.commit()?;
-            let format_version = if events.iter().any(|event| {
-                matches!(
-                    event.event,
-                    GenerationEventKind::ToolCallsReady { .. }
-                        | GenerationEventKind::ToolActivity { .. }
-                )
-            }) {
-                2
-            } else {
-                1
-            };
-            let data = ExportData { format_version,conversations,branches,messages,runs,events,folders,folder_assignments };
+            let format_version = 3;
+            let data = ExportData { format_version,conversations,branches,messages,runs,events,folders,folder_assignments,memories };
             let sha256 = checksum(&data)?;
             Ok(ExportBundle { format_version,sha256,data })
         }).await
@@ -480,6 +1677,7 @@ impl Store {
             if mode==ImportMode::Replace {
                 let active:i64=transaction.query_row("SELECT count(*) FROM runs WHERE status IN ('queued','streaming')",[],|row|row.get(0))?;
                 if active>0 { return Err(StoreError("Stop active generations before replacing local conversations.".into())); }
+                transaction.execute("DELETE FROM memories",[])?;
                 transaction.execute("DELETE FROM conversations",[])?;
                 transaction.execute("DELETE FROM folders",[])?;
             }
@@ -491,7 +1689,7 @@ impl Store {
                 folder_ids.insert(id.clone());
                 folder_map.insert(folder.id.clone(),id.clone());
                 if transaction.query_row::<String,_,_>("SELECT name FROM folders WHERE id=?1",[&id],|row|row.get(0)).optional()?.is_none() {
-                    transaction.execute("INSERT INTO folders(id,name,created_at_ms) VALUES(?1,?2,?3)",params![id,folder.name,folder.created_at_ms])?;
+                    transaction.execute("INSERT INTO folders(id,name,created_at_ms,memory_mode) VALUES(?1,?2,?3,?4)",params![id,folder.name,folder.created_at_ms,folder.memory_mode])?;
                 }
             }
             let mut conversation_ids=read_id_set(&transaction,"conversations")?;
@@ -512,7 +1710,8 @@ impl Store {
                 let selected=&branch_map[&c.selected_branch_id];
                 let instructions = c.instructions.as_deref().filter(|value| !value.is_empty());
                 let model_web_search = i64::from(c.model_web_search);
-                transaction.execute("INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search,title_is_manual) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![id,c.title,c.created_at_ms,c.updated_at_ms,selected,c.archived,c.pinned,instructions,model_web_search,portable.title_is_manual])?;
+                let memory_enabled = i64::from(c.memory_enabled);
+                transaction.execute("INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search,memory_enabled,title_is_manual) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![id,c.title,c.created_at_ms,c.updated_at_ms,selected,c.archived,c.pinned,instructions,model_web_search,memory_enabled,portable.title_is_manual])?;
             }
             let mut pending_branches=data.branches.clone();
             let mut inserted_branches=HashSet::new();
@@ -554,7 +1753,8 @@ impl Store {
                 let status=match &run.status { RunStatus::Queued|RunStatus::Streaming=>"interrupted",status=>status.as_str() };
                 let last_sequence=run.last_sequence+u64::from(matches!(run.status,RunStatus::Queued|RunStatus::Streaming));
                 let instructions_snapshot = run.instructions_snapshot.as_deref();
-                transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",params![run_map[&run.id],conversation_map[&run.conversation_id],branch_map[&run.branch_id],run.parent_message_id.as_ref().map(|id|message_map[id].clone()),run.model_connection_id,run.model_id,status,last_sequence as i64,run.partial_text,run.partial_reasoning,last_sequence as i64,instructions_snapshot,run.created_at_ms,run.updated_at_ms])?;
+                let memory_snapshot = run.memory_snapshot.as_deref();
+                transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,memory_snapshot_json,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",params![run_map[&run.id],conversation_map[&run.conversation_id],branch_map[&run.branch_id],run.parent_message_id.as_ref().map(|id|message_map[id].clone()),run.model_connection_id,run.model_id,status,last_sequence as i64,run.partial_text,run.partial_reasoning,last_sequence as i64,instructions_snapshot,memory_snapshot,run.created_at_ms,run.updated_at_ms])?;
             }
             let mut imported_events=data.events.clone();
             for run in &data.runs { if matches!(run.status,RunStatus::Queued|RunStatus::Streaming) { imported_events.push(GenerationEvent { version:GENERATION_EVENT_VERSION,run_id:run.id.clone(),sequence:run.last_sequence+1,event:GenerationEventKind::Interrupted }); } }
@@ -565,6 +1765,24 @@ impl Store {
                 transaction.execute("INSERT INTO run_events(run_id,sequence,version,event_json,terminal,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6)",params![run_id,event.sequence as i64,event.version,encoded,terminal,now_ms()])?;
             }
             for assignment in &data.folder_assignments { transaction.execute("INSERT OR REPLACE INTO conversation_folders(conversation_id,folder_id) VALUES(?1,?2)",params![conversation_map[&assignment.conversation_id],folder_map[&assignment.folder_id]])?; }
+            let mut memory_ids=read_id_set(&transaction,"memories")?;
+            let mut memory_map=HashMap::new();
+            for memory in &data.memories { memory_map.insert(memory.id.clone(),remap_id(&memory.id,&mut memory_ids)); }
+            for memory in &data.memories {
+                let folder_id = memory.folder_id.as_ref().and_then(|id| folder_map.get(id)).cloned();
+                let source_conversation_id = memory.source_conversation_id.as_ref().and_then(|id| conversation_map.get(id)).cloned();
+                let source_message_id = memory.source_message_id.as_ref().and_then(|id| message_map.get(id)).cloned();
+                let source_run_id = memory.source_run_id.as_ref().and_then(|id| run_map.get(id)).cloned();
+                let content_hash = memory_content_hash(&memory.title, &memory.content);
+                transaction.execute("INSERT INTO memories(id,scope,folder_id,kind,title,content,retrieval_keys,confidence,importance,sensitivity,pinned,origin,status,valid_from_ms,valid_to_ms,superseded_by,source_conversation_id,source_message_id,source_run_id,source_label,source_excerpt,created_at_ms,updated_at_ms,last_used_at_ms,use_count,user_edited,content_hash) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,NULL,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",params![memory_map[&memory.id],memory.scope,folder_id,memory.kind,memory.title,memory.content,memory.retrieval_keys,memory.confidence,memory.importance,memory.sensitivity,i64::from(memory.pinned),memory.origin,memory.status,memory.valid_from_ms,memory.valid_to_ms,source_conversation_id,source_message_id,source_run_id,memory.source_label,memory.source_excerpt,memory.created_at_ms,memory.updated_at_ms,memory.last_used_at_ms,memory.use_count,i64::from(memory.user_edited),content_hash])?;
+                insert_memory_entities(&transaction,&memory_map[&memory.id],&memory.entities)?;
+            }
+            for memory in &data.memories {
+                if let Some(target) = memory.superseded_by.as_ref().and_then(|id| memory_map.get(id)) {
+                    transaction.execute("UPDATE memories SET superseded_by=?2 WHERE id=?1",params![memory_map[&memory.id],target])?;
+                }
+            }
+            rebuild_memory_fts(&transaction)?;
             transaction.commit()?;
             Ok(preview)
         }).await
@@ -575,7 +1793,7 @@ impl Store {
         id: String,
     ) -> Result<Option<ConversationDetail>, StoreError> {
         self.call(move |connection| {
-            let conversation = connection.query_row("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search FROM conversations WHERE id=?1", [&id], row_conversation).optional()?;
+            let conversation = connection.query_row("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled FROM conversations WHERE id=?1", [&id], row_conversation).optional()?;
             let Some(conversation) = conversation else { return Ok(None) };
             let mut statement = connection.prepare("WITH RECURSIVE chain(id,parent_id,conversation_id,branch_id,role,content_json,created_at_ms,depth) AS (SELECT id,parent_id,conversation_id,branch_id,role,content_json,created_at_ms,0 FROM messages WHERE id=(SELECT tip_message_id FROM branches WHERE id=?1) UNION ALL SELECT m.id,m.parent_id,m.conversation_id,m.branch_id,m.role,m.content_json,m.created_at_ms,c.depth+1 FROM messages m JOIN chain c ON m.id=c.parent_id) SELECT id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms FROM chain ORDER BY depth DESC")?;
             let rows = statement.query_map([&conversation.selected_branch_id], row_message)?;
@@ -594,7 +1812,7 @@ impl Store {
         branch_id: String,
     ) -> Result<Option<ConversationDetail>, StoreError> {
         self.call(move |connection| {
-            let mut conversation = connection.query_row("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search FROM conversations WHERE id=?1 AND EXISTS(SELECT 1 FROM branches WHERE id=?2 AND conversation_id=?1)", params![id,branch_id], row_conversation).optional()?;
+            let mut conversation = connection.query_row("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled FROM conversations WHERE id=?1 AND EXISTS(SELECT 1 FROM branches WHERE id=?2 AND conversation_id=?1)", params![id,branch_id], row_conversation).optional()?;
             let Some(mut summary) = conversation.take() else { return Ok(None) };
             summary.selected_branch_id = branch_id.clone();
             let mut statement = connection.prepare("WITH RECURSIVE chain(id,parent_id,conversation_id,branch_id,role,content_json,created_at_ms,depth) AS (SELECT id,parent_id,conversation_id,branch_id,role,content_json,created_at_ms,0 FROM messages WHERE id=(SELECT tip_message_id FROM branches WHERE id=?1) UNION ALL SELECT m.id,m.parent_id,m.conversation_id,m.branch_id,m.role,m.content_json,m.created_at_ms,c.depth+1 FROM messages m JOIN chain c ON m.id=c.parent_id) SELECT id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms FROM chain ORDER BY depth DESC")?;
@@ -626,6 +1844,7 @@ impl Store {
         title: Option<String>,
         instructions: Option<String>,
         model_web_search: Option<bool>,
+        memory_enabled: Option<bool>,
     ) -> Result<Option<ConversationSummary>, StoreError> {
         if title
             .as_ref()
@@ -675,7 +1894,13 @@ impl Store {
                     params![id, i64::from(flag), now],
                 )?;
             }
-            let conversation = connection.query_row("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search FROM conversations WHERE id=?1", [&id], row_conversation)?;
+            if let Some(flag) = memory_enabled {
+                connection.execute(
+                    "UPDATE conversations SET memory_enabled=?2,updated_at_ms=?3 WHERE id=?1",
+                    params![id, i64::from(flag), now],
+                )?;
+            }
+            let conversation = connection.query_row("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled FROM conversations WHERE id=?1", [&id], row_conversation)?;
             Ok(Some(conversation))
         })
         .await
@@ -739,16 +1964,17 @@ impl Store {
     ) -> Result<ConversationSummary, StoreError> {
         self.call(move |connection| {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let (source_conversation_id, source_title, instructions, model_web_search): (
+            let (source_conversation_id, source_title, instructions, model_web_search, memory_enabled): (
                 String,
                 String,
                 Option<String>,
                 i64,
+                i64,
             ) = transaction
                 .query_row(
-                    "SELECT c.id,c.title,c.instructions,c.model_web_search FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.id=?1",
+                    "SELECT c.id,c.title,c.instructions,c.model_web_search,c.memory_enabled FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.id=?1",
                     [&message_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
                 )
                 .optional()?
                 .ok_or_else(|| StoreError("Message was not found.".into()))?;
@@ -779,14 +2005,15 @@ impl Store {
                 .take(160)
                 .collect::<String>();
             transaction.execute(
-                "INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search,title_is_manual) VALUES(?1,?2,?3,?3,?4,0,0,?5,?6,1)",
+                "INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search,memory_enabled,title_is_manual) VALUES(?1,?2,?3,?3,?4,0,0,?5,?6,?7,1)",
                 params![
                     conversation_id,
                     title,
                     now,
                     branch_id,
                     instructions,
-                    model_web_search
+                    model_web_search,
+                    memory_enabled
                 ],
             )?;
             transaction.execute(
@@ -835,6 +2062,7 @@ impl Store {
                 folder_name: None,
                 instructions,
                 model_web_search: model_web_search != 0,
+                memory_enabled: memory_enabled != 0,
             })
         })
         .await
@@ -876,7 +2104,7 @@ impl Store {
             transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?8)", params![run_id,conversation_id,branch_id,prompt_id,model_connection_id,model_id,instructions_snapshot,now])?;
             transaction.execute("UPDATE conversations SET selected_branch_id=?2,updated_at_ms=?3 WHERE id=?1", params![conversation_id,branch_id,now])?;
             transaction.commit()?;
-            Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id:Some(prompt_id),model_connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,created_at_ms:now,updated_at_ms:now })
+            Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id:Some(prompt_id),model_connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,memory_snapshot:None,created_at_ms:now,updated_at_ms:now })
         }).await
     }
 
@@ -910,13 +2138,47 @@ impl Store {
                 });
             transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?8)", params![run_id,conversation_id,branch_id,message_id,model_connection_id,model_id,instructions_snapshot,now])?;
             transaction.commit()?;
-            Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id:Some(message_id),model_connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,created_at_ms:now,updated_at_ms:now })
+            Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id:Some(message_id),model_connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,memory_snapshot:None,created_at_ms:now,updated_at_ms:now })
         }).await
     }
 
     pub async fn delete_conversation(&self, id: String) -> Result<bool, StoreError> {
+        self.delete_conversation_with_memory(id, false).await
+    }
+
+    /// Delete a conversation, retaining memory provenance by default. When
+    /// `delete_derived_memories` is set, memory items learned from this chat are
+    /// removed as well.
+    pub async fn delete_conversation_with_memory(
+        &self,
+        id: String,
+        delete_derived_memories: bool,
+    ) -> Result<bool, StoreError> {
         self.call(move |connection| {
-            Ok(connection.execute("DELETE FROM conversations WHERE id=?1", [&id])? == 1)
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM conversations WHERE id=?1)",
+                [&id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                transaction.commit()?;
+                return Ok(false);
+            }
+            if delete_derived_memories {
+                transaction.execute(
+                    "DELETE FROM memories WHERE source_conversation_id=?1",
+                    [&id],
+                )?;
+            } else {
+                transaction.execute(
+                    "UPDATE memories SET source_conversation_id=NULL,source_message_id=NULL,source_run_id=NULL WHERE source_conversation_id=?1",
+                    [&id],
+                )?;
+            }
+            transaction.execute("DELETE FROM conversations WHERE id=?1", [&id])?;
+            transaction.commit()?;
+            Ok(true)
         })
         .await
     }
@@ -1096,7 +2358,7 @@ impl Store {
             transaction.execute("UPDATE conversations SET updated_at_ms=?2 WHERE id=?1", params![request.conversation_id, now])?;
             transaction.commit()?;
             let user_message = MessageRecord { id: message_id, conversation_id: request.conversation_id.clone(), branch_id: branch_id.clone(), parent_id: parent_message_id, role: "user".into(), content_json, created_at_ms: now };
-            let run = RunRecord { id: run_id, conversation_id: request.conversation_id, branch_id, parent_message_id: Some(user_message.id.clone()), model_connection_id: request.model_connection_id, model_id: request.model_id, status: RunStatus::Queued, last_sequence: 0, partial_text: String::new(), partial_reasoning: String::new(), instructions_snapshot, created_at_ms: now, updated_at_ms: now };
+            let run = RunRecord { id: run_id, conversation_id: request.conversation_id, branch_id, parent_message_id: Some(user_message.id.clone()), model_connection_id: request.model_connection_id, model_id: request.model_id, status: RunStatus::Queued, last_sequence: 0, partial_text: String::new(), partial_reasoning: String::new(), instructions_snapshot, memory_snapshot: None, created_at_ms: now, updated_at_ms: now };
             Ok(StartedRun { user_message, run })
         }).await
     }
@@ -1208,7 +2470,7 @@ impl Store {
             transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?8)", params![run_id,conversation_id,branch_id,parent_message_id,connection_id,model_id,instructions_snapshot,now])?;
             transaction.execute("UPDATE conversations SET updated_at_ms=?2 WHERE id=?1", params![conversation_id,now])?;
             transaction.commit()?;
-            Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id,model_connection_id:connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,created_at_ms:now,updated_at_ms:now })
+            Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id,model_connection_id:connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,memory_snapshot:None,created_at_ms:now,updated_at_ms:now })
         }).await
     }
 
@@ -1311,6 +2573,14 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
             transaction
                 .execute_batch(include_str!("../migrations/0008_web_search_defaults.sql"))?;
             migrated = 8;
+        }
+        if migrated == 8 {
+            transaction.execute_batch(include_str!("../migrations/0009_scoped_memory.sql"))?;
+            migrated = 9;
+        }
+        if migrated == 9 {
+            transaction.execute_batch(include_str!("../migrations/0010_memory_extraction.sql"))?;
+            migrated = 10;
         }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
@@ -1549,14 +2819,52 @@ fn commit_assistant_message(
     run_id: &str,
     content: &str,
 ) -> Result<(), StoreError> {
-    let (conversation_id, branch_id, parent_id): (String, String, String) = transaction.query_row(
-        "SELECT conversation_id,branch_id,parent_message_id FROM runs WHERE id=?1",
+    let (conversation_id, branch_id, parent_id, memory_snapshot): (
+        String,
+        String,
+        String,
+        Option<String>,
+    ) = transaction.query_row(
+        "SELECT conversation_id,branch_id,parent_message_id,memory_snapshot_json FROM runs WHERE id=?1",
         [run_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
     let message_id = Uuid::new_v4().to_string();
-    let content_json = serde_json::json!([{ "type":"text", "text": content }]).to_string();
     let now = now_ms();
+    let mut parts = vec![serde_json::json!({ "type":"text", "text": content })];
+    if let Some(encoded) = memory_snapshot
+        && let Ok(snapshot) = serde_json::from_str::<MemorySnapshot>(&encoded)
+        && snapshot.status == "ok"
+        && !snapshot.items.is_empty()
+    {
+        let items = snapshot
+            .items
+            .iter()
+            .take(MAX_MEMORY_SOURCES_ITEMS)
+            .map(|item| {
+                serde_json::json!({
+                    "id": item.id,
+                    "title": item.title,
+                    "kind": item.kind,
+                    "scope": item.scope,
+                })
+            })
+            .collect::<Vec<_>>();
+        let part = serde_json::json!({ "type":"memory_sources", "items": items });
+        if serde_json::to_string(&part)
+            .map(|value| value.len() <= MAX_MEMORY_SOURCES_BYTES)
+            .unwrap_or(false)
+        {
+            parts.push(part);
+            for item_id in snapshot.item_ids.iter().take(64) {
+                transaction.execute(
+                    "UPDATE memories SET last_used_at_ms=?2,use_count=use_count+1 WHERE id=?1",
+                    params![item_id, now],
+                )?;
+            }
+        }
+    }
+    let content_json = serde_json::Value::Array(parts).to_string();
     transaction.execute("INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES(?1,?2,?3,?4,'assistant',?5,?6)", params![message_id, conversation_id, branch_id, parent_id, content_json, now])?;
     transaction.execute(
         "UPDATE branches SET tip_message_id=?2 WHERE id=?1",
@@ -1587,6 +2895,546 @@ fn escape_fts_query(query: &str) -> Option<String> {
         .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
         .collect();
     (!terms.is_empty()).then(|| terms.join(" AND "))
+}
+
+fn memory_terms(query: &str) -> Vec<String> {
+    const STOPWORDS: [&str; 56] = [
+        "the", "and", "for", "with", "that", "this", "from", "what", "when", "where", "which",
+        "who", "how", "does", "did", "was", "were", "are", "is", "be", "been", "being", "owner",
+        "project", "chat", "memory", "now", "use", "uses", "used", "using", "about", "into",
+        "over", "under", "have", "has", "had", "can", "could", "should", "would", "will", "your",
+        "you", "their", "there", "here", "they", "them", "then", "than", "also", "just", "very",
+        "some",
+    ];
+    let mut terms = Vec::new();
+    for term in query
+        .split(|character: char| !character.is_alphanumeric())
+        .map(|term| term.trim().to_lowercase())
+        .filter(|term| term.chars().count() >= 3 && !STOPWORDS.contains(&term.as_str()))
+    {
+        if !terms.contains(&term) {
+            terms.push(term);
+        }
+        if terms.len() >= 12 {
+            break;
+        }
+    }
+    terms
+}
+
+fn memory_fts_query(query: &str) -> Option<String> {
+    let terms = memory_terms(query);
+    (!terms.is_empty()).then(|| {
+        terms
+            .iter()
+            .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" OR ")
+    })
+}
+
+fn is_temporal_query(query: &str) -> bool {
+    let lower = query.to_lowercase();
+    [
+        "used to",
+        "previously",
+        "formerly",
+        "last year",
+        "last month",
+        "in the past",
+        "before",
+        "history of",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+        || lower
+            .split(|character: char| !character.is_alphanumeric())
+            .any(|token| token.len() == 4 && token.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn bounded_optional(value: Option<String>, limit: usize) -> Result<Option<String>, StoreError> {
+    match value {
+        Some(value) if value.is_empty() => Ok(None),
+        Some(value) if value.len() > limit => Err(StoreError(
+            "A memory metadata field exceeded its size limit.".into(),
+        )),
+        other => Ok(other),
+    }
+}
+
+fn normalize_memory_entities(entities: &[String]) -> Result<Vec<String>, StoreError> {
+    if entities.len() > MAX_MEMORY_ENTITIES {
+        return Err(StoreError(format!(
+            "Memory may reference at most {MAX_MEMORY_ENTITIES} entities."
+        )));
+    }
+    let mut normalized = Vec::new();
+    let mut seen = HashSet::new();
+    for entity in entities {
+        let display = entity.split_whitespace().collect::<Vec<_>>().join(" ");
+        if display.is_empty() {
+            continue;
+        }
+        if display.len() > MAX_MEMORY_ENTITY_BYTES {
+            return Err(StoreError(
+                "A memory entity exceeded its size limit.".into(),
+            ));
+        }
+        let key = display.to_lowercase();
+        if seen.insert(key) {
+            normalized.push(display);
+        }
+    }
+    Ok(normalized)
+}
+
+fn validate_memory_fields(
+    kind: &str,
+    title: &str,
+    content: &str,
+    retrieval_keys: &str,
+    confidence: f64,
+    importance: i64,
+    sensitivity: &str,
+) -> Result<(), StoreError> {
+    if !MEMORY_KINDS.contains(&kind) {
+        return Err(StoreError("Unsupported memory kind.".into()));
+    }
+    if title.is_empty() || title.len() > MAX_MEMORY_TITLE_BYTES {
+        return Err(StoreError(format!(
+            "Memory title must contain 1 to {MAX_MEMORY_TITLE_BYTES} bytes."
+        )));
+    }
+    if content.is_empty() || content.len() > MAX_MEMORY_CONTENT_BYTES {
+        return Err(StoreError(format!(
+            "Memory content must contain 1 to {MAX_MEMORY_CONTENT_BYTES} bytes."
+        )));
+    }
+    if retrieval_keys.len() > MAX_MEMORY_KEYS_BYTES {
+        return Err(StoreError(
+            "Memory retrieval keys exceeded their size limit.".into(),
+        ));
+    }
+    if !(0.0..=1.0).contains(&confidence) {
+        return Err(StoreError(
+            "Memory confidence must be between 0 and 1.".into(),
+        ));
+    }
+    if !(1..=5).contains(&importance) {
+        return Err(StoreError(
+            "Memory importance must be between 1 and 5.".into(),
+        ));
+    }
+    if !MEMORY_SENSITIVITIES.contains(&sensitivity) {
+        return Err(StoreError("Unsupported memory sensitivity.".into()));
+    }
+    Ok(())
+}
+
+fn memory_content_hash(title: &str, content: &str) -> String {
+    let normalized = format!(
+        "{}\n{}",
+        title.trim().to_lowercase(),
+        content.trim().to_lowercase()
+    );
+    Sha256::digest(normalized.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn validate_new_memory(input: &NewMemory) -> Result<(), StoreError> {
+    match input.scope.as_str() {
+        "global"
+            if input
+                .folder_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty()) =>
+        {
+            return Err(StoreError(
+                "Global memory cannot be assigned to a project.".into(),
+            ));
+        }
+        "project"
+            if input
+                .folder_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty()) =>
+        {
+            return Err(StoreError("Project memory requires a project.".into()));
+        }
+        "global" | "project" => {}
+        _ => return Err(StoreError("Unsupported memory scope.".into())),
+    }
+    let title = input.title.trim();
+    let content = input.content.trim();
+    let keys = input.retrieval_keys.as_deref().unwrap_or_default().trim();
+    validate_memory_fields(
+        &input.kind,
+        title,
+        content,
+        keys,
+        input.confidence.unwrap_or(0.9),
+        input.importance.unwrap_or(3),
+        input.sensitivity.as_deref().unwrap_or("normal"),
+    )?;
+    if input
+        .origin
+        .as_deref()
+        .is_some_and(|origin| !MEMORY_ORIGINS.contains(&origin))
+    {
+        return Err(StoreError("Unsupported memory origin.".into()));
+    }
+    let _ = normalize_memory_entities(&input.entities)?;
+    for value in [
+        input.source_label.as_deref(),
+        input.source_excerpt.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if value.len() > 512 {
+            return Err(StoreError(
+                "Memory provenance exceeded its size limit.".into(),
+            ));
+        }
+    }
+    if credential_like(title) || credential_like(content) || credential_like(keys) {
+        return Err(StoreError(
+            "Credential-like content cannot be stored as memory.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_memory_record(memory: &MemoryItem) -> Result<(), StoreError> {
+    validate_memory_fields(
+        &memory.kind,
+        &memory.title,
+        &memory.content,
+        &memory.retrieval_keys,
+        memory.confidence,
+        memory.importance,
+        &memory.sensitivity,
+    )?;
+    if !MEMORY_SCOPES.contains(&memory.scope.as_str())
+        || !MEMORY_STATUSES.contains(&memory.status.as_str())
+        || !MEMORY_ORIGINS.contains(&memory.origin.as_str())
+    {
+        return Err(StoreError(
+            "Export contains an invalid memory record.".into(),
+        ));
+    }
+    if memory
+        .valid_to_ms
+        .is_some_and(|end| end <= memory.valid_from_ms)
+        || (memory.status == "superseded" && memory.valid_to_ms.is_none())
+        || memory.entities.len() > MAX_MEMORY_ENTITIES
+        || memory
+            .entities
+            .iter()
+            .any(|entity| entity.is_empty() || entity.len() > MAX_MEMORY_ENTITY_BYTES)
+        || memory
+            .source_label
+            .as_ref()
+            .is_some_and(|value| value.len() > 300)
+        || memory
+            .source_excerpt
+            .as_ref()
+            .is_some_and(|value| value.len() > 512)
+    {
+        return Err(StoreError(
+            "Export contains an invalid memory record.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse accidental storage of secrets. This deliberately looks for value
+/// shapes (prefixes, bearer tokens, `name: value` assignments) instead of
+/// rejecting ordinary prose that merely mentions "password".
+fn credential_like(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    if lower.contains("-----begin ") && lower.contains("private key-----") {
+        return true;
+    }
+    for prefix in [
+        "sk-",
+        "ghp_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "AKIA",
+        "eyJ",
+    ] {
+        let needle = prefix.to_lowercase();
+        let mut start = 0;
+        while let Some(found) = lower[start..].find(&needle) {
+            let index = start + found + needle.len();
+            let token_len = lower[index..]
+                .chars()
+                .take_while(|character| {
+                    character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | '=')
+                })
+                .count();
+            if token_len >= 16 {
+                return true;
+            }
+            start = index;
+            if start >= lower.len() {
+                break;
+            }
+        }
+    }
+    for keyword in [
+        "api_key",
+        "apikey",
+        "api key",
+        "password",
+        "passwd",
+        "secret",
+        "access token",
+    ] {
+        let mut start = 0;
+        while let Some(found) = lower[start..].find(keyword) {
+            let index = start + found + keyword.len();
+            let rest = lower[index..].trim_start();
+            let Some(rest) = rest.strip_prefix([':', '=']) else {
+                start = index;
+                continue;
+            };
+            let value = rest.trim_start();
+            let value_len = value
+                .chars()
+                .take_while(|character| !character.is_whitespace())
+                .count();
+            if value_len >= 8 {
+                return true;
+            }
+            start = index;
+            if start >= lower.len() {
+                break;
+            }
+        }
+    }
+    false
+}
+
+/// Public boundary check used by automatic extraction before a batch is
+/// accepted. The canonical store still refuses credential-like content.
+pub fn memory_content_looks_secret(text: &str) -> bool {
+    credential_like(text)
+}
+
+const MEMORY_COLUMNS: &str = "id,scope,folder_id,kind,title,content,retrieval_keys,confidence,importance,sensitivity,pinned,origin,status,valid_from_ms,valid_to_ms,superseded_by,source_conversation_id,source_message_id,source_run_id,source_label,source_excerpt,created_at_ms,updated_at_ms,last_used_at_ms,use_count,user_edited,content_hash";
+
+fn row_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryItem> {
+    Ok(MemoryItem {
+        id: row.get(0)?,
+        scope: row.get(1)?,
+        folder_id: row.get(2)?,
+        kind: row.get(3)?,
+        title: row.get(4)?,
+        content: row.get(5)?,
+        retrieval_keys: row.get(6)?,
+        confidence: row.get(7)?,
+        importance: row.get(8)?,
+        sensitivity: row.get(9)?,
+        pinned: row.get::<_, i64>(10)? != 0,
+        origin: row.get(11)?,
+        status: row.get(12)?,
+        valid_from_ms: row.get(13)?,
+        valid_to_ms: row.get(14)?,
+        superseded_by: row.get(15)?,
+        source_conversation_id: row.get(16)?,
+        source_message_id: row.get(17)?,
+        source_run_id: row.get(18)?,
+        source_label: row.get(19)?,
+        source_excerpt: row.get(20)?,
+        entities: Vec::new(),
+        created_at_ms: row.get(21)?,
+        updated_at_ms: row.get(22)?,
+        last_used_at_ms: row.get(23)?,
+        use_count: row.get(24)?,
+        user_edited: row.get::<_, i64>(25)? != 0,
+        content_hash: row.get(26)?,
+    })
+}
+
+fn load_memory_entities(
+    connection: &Connection,
+    memory_id: &str,
+) -> Result<Vec<String>, StoreError> {
+    let mut statement = connection
+        .prepare("SELECT display FROM memory_entities WHERE memory_id=?1 ORDER BY entity")?;
+    Ok(statement
+        .query_map([memory_id], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+fn load_memory(connection: &Connection, memory_id: &str) -> Result<Option<MemoryItem>, StoreError> {
+    let mut memory = connection
+        .query_row(
+            &format!("SELECT {MEMORY_COLUMNS} FROM memories WHERE id=?1"),
+            [memory_id],
+            row_memory,
+        )
+        .optional()?;
+    if let Some(item) = memory.as_mut() {
+        item.entities = load_memory_entities(connection, memory_id)?;
+    }
+    Ok(memory)
+}
+
+fn load_memory_tx(
+    transaction: &rusqlite::Transaction<'_>,
+    memory_id: &str,
+) -> Result<Option<MemoryItem>, StoreError> {
+    load_memory(transaction, memory_id)
+}
+
+fn row_memory_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryJob> {
+    Ok(MemoryJob {
+        id: row.get(0)?,
+        conversation_id: row.get(1)?,
+        branch_id: row.get(2)?,
+        through_message_id: row.get(3)?,
+        run_id: row.get(4)?,
+        model_connection_id: row.get(5)?,
+        model_id: row.get(6)?,
+        state: row.get(7)?,
+        attempts: row.get(8)?,
+        idempotency_key: row.get(9)?,
+        next_attempt_at_ms: row.get(10)?,
+        first_queued_at_ms: row.get(11)?,
+        last_error: row.get(12)?,
+        created_at_ms: row.get(13)?,
+        updated_at_ms: row.get(14)?,
+    })
+}
+
+fn load_memory_job(connection: &Connection, id: &str) -> Result<Option<MemoryJob>, StoreError> {
+    Ok(connection
+        .query_row(
+            "SELECT id,conversation_id,branch_id,through_message_id,run_id,model_connection_id,model_id,state,attempts,idempotency_key,next_attempt_at_ms,first_queued_at_ms,last_error,created_at_ms,updated_at_ms FROM memory_jobs WHERE id=?1",
+            [id],
+            row_memory_job,
+        )
+        .optional()?)
+}
+
+fn collect_memory_scores(
+    connection: &Connection,
+    folder_id: Option<&str>,
+    fts: Option<&str>,
+    terms: &[String],
+    now: i64,
+    boost: f64,
+    temporal: bool,
+) -> Result<Vec<MemoryScore>, StoreError> {
+    let scope = if folder_id.is_some() {
+        "project"
+    } else {
+        "global"
+    };
+    let folder = folder_id.map(str::to_owned);
+    let mut ids: Vec<String> = Vec::new();
+    if let Some(fts) = fts {
+        let mut statement = connection.prepare("SELECT m.id FROM memory_fts f JOIN memories m ON m.id=f.memory_id WHERE memory_fts MATCH ?1 AND m.scope=?2 AND ((?3 IS NULL AND m.folder_id IS NULL) OR (?3 IS NOT NULL AND m.folder_id=?3)) AND ((?5 AND ((m.status='active' AND m.valid_from_ms<=?4 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?4)) OR (m.status='superseded' AND m.valid_from_ms<=?4))) OR (NOT ?5 AND m.status='active' AND m.valid_from_ms<=?4 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?4))) ORDER BY bm25(memory_fts), m.importance DESC, m.updated_at_ms DESC LIMIT 24")?;
+        let rows = statement.query_map(params![fts, scope, folder, now, temporal], |row| {
+            row.get::<_, String>(0)
+        })?;
+        for row in rows {
+            let id = row?;
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    let mut statement = connection.prepare("SELECT m.id FROM memories m WHERE m.scope=?1 AND ((?2 IS NULL AND m.folder_id IS NULL) OR (?2 IS NOT NULL AND m.folder_id=?2)) AND ((?4 AND ((m.status='active' AND m.valid_from_ms<=?3 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?3)) OR (m.status='superseded' AND m.valid_from_ms<=?3))) OR (NOT ?4 AND m.status='active' AND m.valid_from_ms<=?3 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?3))) AND (m.pinned=1 OR m.kind='profile') ORDER BY m.pinned DESC, (m.kind='profile') DESC, m.importance DESC, m.updated_at_ms DESC LIMIT 8")?;
+    let rows = statement.query_map(params![scope, folder, now, temporal], |row| {
+        row.get::<_, String>(0)
+    })?;
+    for row in rows {
+        let id = row?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    let mut scored = Vec::new();
+    for id in ids {
+        let Some(item) = load_memory(connection, &id)? else {
+            continue;
+        };
+        let mut score = if item.pinned || item.kind == "profile" {
+            500.0 + item.importance as f64 * 10.0
+        } else {
+            100.0 + item.importance as f64 * 2.0
+        };
+        let overlap = terms
+            .iter()
+            .filter(|term| {
+                item.entities
+                    .iter()
+                    .any(|entity| entity.to_lowercase().contains(term.as_str()))
+                    || item.retrieval_keys.to_lowercase().contains(term.as_str())
+            })
+            .count();
+        score += (overlap as f64 * 3.0).min(12.0);
+        let age_days = (now - item.updated_at_ms).max(0) as f64 / 86_400_000.0;
+        score += 3.0 / (1.0 + age_days / 30.0);
+        if item.pinned {
+            score += 50.0;
+        }
+        if item.status == "superseded" {
+            score -= 80.0;
+        }
+        scored.push(MemoryScore {
+            item,
+            score: score + boost,
+        });
+    }
+    Ok(scored)
+}
+
+fn load_all_memories(connection: &Connection) -> Result<Vec<MemoryItem>, StoreError> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {MEMORY_COLUMNS} FROM memories ORDER BY created_at_ms,id"
+    ))?;
+    let ids = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    ids.iter()
+        .map(|id| {
+            load_memory(connection, id)?
+                .ok_or_else(|| StoreError("Stored memory disappeared.".into()))
+        })
+        .collect()
+}
+
+fn insert_memory_entities(
+    connection: &Connection,
+    memory_id: &str,
+    entities: &[String],
+) -> Result<(), StoreError> {
+    for entity in entities {
+        let display = entity.split_whitespace().collect::<Vec<_>>().join(" ");
+        if display.is_empty() {
+            continue;
+        }
+        let key = display.to_lowercase();
+        connection.execute(
+            "INSERT OR IGNORE INTO memory_entities(memory_id,entity,display) VALUES(?1,?2,?3)",
+            params![memory_id, key, display],
+        )?;
+    }
+    Ok(())
+}
+
+fn rebuild_memory_fts(connection: &Connection) -> Result<(), StoreError> {
+    connection.execute("DELETE FROM memory_fts", [])?;
+    connection.execute("INSERT INTO memory_fts(memory_id,title,content,retrieval_keys,entities) SELECT m.id,m.title,m.content,m.retrieval_keys,coalesce((SELECT group_concat(entity,' ') FROM memory_entities WHERE memory_id=m.id),'') FROM memories m", [])?;
+    Ok(())
 }
 
 fn checksum(data: &ExportData) -> Result<String, StoreError> {
@@ -1634,7 +3482,7 @@ fn validate_attachment_availability(
 }
 
 fn validate_export(bundle: &ExportBundle) -> Result<ImportPreview, StoreError> {
-    if !matches!(bundle.format_version, 1 | 2)
+    if !matches!(bundle.format_version, 1..=3)
         || bundle.data.format_version != bundle.format_version
     {
         return Err(StoreError("Unsupported export format version.".into()));
@@ -1649,6 +3497,7 @@ fn validate_export(bundle: &ExportBundle) -> Result<ImportPreview, StoreError> {
         branches: bundle.data.branches.len(),
         messages: bundle.data.messages.len(),
         runs: bundle.data.runs.len(),
+        memories: bundle.data.memories.len(),
         existing_id_conflicts: 0,
     };
     if preview.conversations > 10_000
@@ -1657,6 +3506,7 @@ fn validate_export(bundle: &ExportBundle) -> Result<ImportPreview, StoreError> {
         || preview.runs > 100_000
         || bundle.data.events.len() > 1_000_000
         || bundle.data.folders.len() > 10_000
+        || bundle.data.memories.len() > 20_000
     {
         return Err(StoreError(
             "Export exceeds the supported record limits.".into(),
@@ -1692,6 +3542,12 @@ fn validate_export(bundle: &ExportBundle) -> Result<ImportPreview, StoreError> {
         .iter()
         .map(|item| item.id.as_str())
         .collect();
+    let memory_ids: HashSet<&str> = bundle
+        .data
+        .memories
+        .iter()
+        .map(|item| item.id.as_str())
+        .collect();
     let branches_by_id: HashMap<&str, &BranchRecord> = bundle
         .data
         .branches
@@ -1711,6 +3567,7 @@ fn validate_export(bundle: &ExportBundle) -> Result<ImportPreview, StoreError> {
         || message_ids.len() != preview.messages
         || run_ids.len() != preview.runs
         || folder_ids.len() != bundle.data.folders.len()
+        || memory_ids.len() != bundle.data.memories.len()
     {
         return Err(StoreError(
             "Export contains duplicate record identifiers.".into(),
@@ -1746,6 +3603,16 @@ fn validate_export(bundle: &ExportBundle) -> Result<ImportPreview, StoreError> {
                 "Export contains an invalid conversation folder.".into(),
             ));
         }
+    }
+    if bundle
+        .data
+        .folders
+        .iter()
+        .any(|folder| !FOLDER_MEMORY_MODES.contains(&folder.memory_mode.as_str()))
+    {
+        return Err(StoreError(
+            "Export contains an invalid project memory mode.".into(),
+        ));
     }
     for branch in &bundle.data.branches {
         if !conversation_ids.contains(branch.conversation_id.as_str())
@@ -1805,9 +3672,35 @@ fn validate_export(bundle: &ExportBundle) -> Result<ImportPreview, StoreError> {
                 .instructions_snapshot
                 .as_ref()
                 .is_some_and(|text| text.is_empty() || text.len() > 8000)
+            || run.memory_snapshot.as_ref().is_some_and(|text| {
+                text.len() > 64 * 1024 || serde_json::from_str::<MemorySnapshot>(text).is_err()
+            })
         {
             return Err(StoreError("Export contains an invalid run record.".into()));
         }
+    }
+    for memory in &bundle.data.memories {
+        if validate_memory_record(memory).is_err()
+            || memory
+                .folder_id
+                .as_ref()
+                .is_some_and(|id| !folder_ids.contains(id.as_str()))
+            || memory
+                .superseded_by
+                .as_ref()
+                .is_some_and(|id| !memory_ids.contains(id.as_str()))
+            || (memory.scope == "global" && memory.folder_id.is_some())
+            || (memory.scope == "project" && memory.folder_id.is_none())
+        {
+            return Err(StoreError(
+                "Export contains an invalid memory record.".into(),
+            ));
+        }
+    }
+    if bundle.format_version < 3 && !bundle.data.memories.is_empty() {
+        return Err(StoreError(
+            "Export format does not support memory records.".into(),
+        ));
     }
     if bundle.data.events.iter().any(|event| {
         !run_ids.contains(event.run_id.as_str())
@@ -1839,7 +3732,7 @@ fn validate_export(bundle: &ExportBundle) -> Result<ImportPreview, StoreError> {
 fn read_id_set(connection: &Connection, table: &str) -> Result<HashSet<String>, StoreError> {
     if !matches!(
         table,
-        "folders" | "conversations" | "branches" | "messages" | "runs"
+        "folders" | "conversations" | "branches" | "messages" | "runs" | "memories"
     ) {
         return Err(StoreError("Invalid import table.".into()));
     }
@@ -1862,7 +3755,7 @@ fn remap_id(id: &str, used: &mut HashSet<String>) -> String {
 }
 
 fn load_run(connection: &Connection, id: &str) -> Result<Option<RunRecord>, StoreError> {
-    let mut run = connection.query_row("SELECT id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,instructions_snapshot,created_at_ms,updated_at_ms FROM runs WHERE id=?1", [id], row_run).optional()?;
+    let mut run = connection.query_row("SELECT id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,instructions_snapshot,memory_snapshot_json,created_at_ms,updated_at_ms FROM runs WHERE id=?1", [id], row_run).optional()?;
     if let Some(record) = run.as_mut() {
         let (text, reasoning) = reconstruct_content_connection(connection, id)?;
         record.partial_text = text;
@@ -1875,7 +3768,7 @@ fn load_run_tx(
     transaction: &rusqlite::Transaction<'_>,
     id: &str,
 ) -> Result<Option<RunRecord>, StoreError> {
-    let mut run = transaction.query_row("SELECT id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,instructions_snapshot,created_at_ms,updated_at_ms FROM runs WHERE id=?1", [id], row_run).optional()?;
+    let mut run = transaction.query_row("SELECT id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,instructions_snapshot,memory_snapshot_json,created_at_ms,updated_at_ms FROM runs WHERE id=?1", [id], row_run).optional()?;
     if let Some(record) = run.as_mut() {
         let (text, reasoning) = reconstruct_content_tx(transaction, id)?;
         record.partial_text = text;
@@ -1935,6 +3828,7 @@ fn row_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationSum
         folder_name: row.get(8)?,
         instructions: row.get(9)?,
         model_web_search: row.get::<_, i64>(10)? != 0,
+        memory_enabled: row.get::<_, i64>(11)? != 0,
     })
 }
 
@@ -1985,8 +3879,9 @@ fn row_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         partial_text: row.get(8)?,
         partial_reasoning: row.get(9)?,
         instructions_snapshot: row.get(10)?,
-        created_at_ms: row.get(11)?,
-        updated_at_ms: row.get(12)?,
+        memory_snapshot: row.get(11)?,
+        created_at_ms: row.get(12)?,
+        updated_at_ms: row.get(13)?,
     })
 }
 
@@ -2733,6 +4628,7 @@ mod tests {
                 Some("Original research".into()),
                 Some("Keep answers concise.".into()),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -3397,5 +5293,976 @@ mod tests {
                 GenerationEventKind::Interrupted
             ));
         });
+    }
+
+    fn memory_input(
+        scope: &str,
+        folder_id: Option<&str>,
+        kind: &str,
+        title: &str,
+        content: &str,
+        pinned: bool,
+    ) -> NewMemory {
+        NewMemory {
+            scope: scope.into(),
+            folder_id: folder_id.map(str::to_owned),
+            kind: kind.into(),
+            title: title.into(),
+            content: content.into(),
+            retrieval_keys: String::new().into(),
+            confidence: Some(0.9),
+            importance: Some(3),
+            sensitivity: None,
+            pinned: Some(pinned),
+            origin: None,
+            entities: Vec::new(),
+            source_conversation_id: None,
+            source_message_id: None,
+            source_run_id: None,
+            source_label: None,
+            source_excerpt: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn schema_eight_upgrades_to_scoped_memory_defaults_without_data_loss() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v8.sqlite3");
+        let connection = open_connection(&path).unwrap();
+        for migration in [
+            include_str!("../migrations/0001_initial.sql"),
+            include_str!("../migrations/0002_message_branches.sql"),
+            include_str!("../migrations/0003_search_organization_drafts.sql"),
+            include_str!("../migrations/0004_attachments.sql"),
+            include_str!("../migrations/0005_web_evidence.sql"),
+            include_str!("../migrations/0006_conversation_instructions.sql"),
+            include_str!("../migrations/0007_run_instructions_snapshot.sql"),
+            include_str!("../migrations/0008_web_search_defaults.sql"),
+        ] {
+            connection.execute_batch(migration).unwrap();
+        }
+        let now = now_ms();
+        connection.execute_batch("BEGIN").unwrap();
+        connection.execute("INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search) VALUES('legacy','legacy chat',?1,?1,'legacy-branch',0,0,NULL,0)", [now]).unwrap();
+        connection.execute("INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES('legacy-branch','legacy','Main',NULL,?1)", [now]).unwrap();
+        connection.execute("INSERT INTO folders(id,name,created_at_ms) VALUES('legacy-folder','Legacy project',?1)", [now]).unwrap();
+        connection.execute_batch("COMMIT").unwrap();
+        drop(connection);
+        let store = Store::open(path).await.unwrap();
+        assert!(store.integrity_check().await.unwrap());
+        assert!(store.memory_enabled().await.unwrap());
+        let conversation = store
+            .get_conversation("legacy".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(conversation.conversation.memory_enabled);
+        let folders = store.list_folders().await.unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].memory_mode, "project_only");
+        assert!(
+            store
+                .list_memories(MemoryQuery::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .retrieve_memories(None, "anything".into(), 8)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_scope_crud_fts_retrieval_and_cascade_are_enforced() {
+        let (_directory, store) = new_store().await;
+        let folder = store.create_folder("Work".into()).await.unwrap();
+        let global = store
+            .create_memory(memory_input(
+                "global",
+                None,
+                "preference",
+                "Concise answers",
+                "The owner prefers concise answers.",
+                false,
+            ))
+            .await
+            .unwrap();
+        let project = store
+            .create_memory(memory_input(
+                "project",
+                Some(&folder.id),
+                "decision",
+                "Postgres database",
+                "This project uses PostgreSQL 16 with WAL archiving.",
+                false,
+            ))
+            .await
+            .unwrap();
+
+        assert!(
+            store
+                .create_memory(memory_input(
+                    "global",
+                    Some(&folder.id),
+                    "fact",
+                    "Invalid",
+                    "Global memory cannot name a project.",
+                    false,
+                ))
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .create_memory(memory_input(
+                    "project",
+                    None,
+                    "fact",
+                    "Invalid",
+                    "Project memory requires a project.",
+                    false,
+                ))
+                .await
+                .is_err()
+        );
+        let mut credential = memory_input(
+            "global",
+            None,
+            "other",
+            "Provider key",
+            "api_key = sk-abcdefghijklmnopqrstuvwxyz",
+            false,
+        );
+        credential.sensitivity = Some("sensitive".into());
+        assert!(store.create_memory(credential).await.is_err());
+
+        let global_hits = store
+            .retrieve_memories(None, "concise postgres".into(), 8)
+            .await
+            .unwrap();
+        assert_eq!(global_hits.len(), 1);
+        assert_eq!(global_hits[0].item.id, global.id);
+        let project_hits = store
+            .retrieve_memories(Some(folder.id.clone()), "concise postgres".into(), 8)
+            .await
+            .unwrap();
+        assert_eq!(project_hits.len(), 1);
+        assert_eq!(project_hits[0].item.id, project.id);
+
+        let patch = MemoryPatch {
+            title: Some("Terse answers".into()),
+            pinned: Some(true),
+            entities: Some(vec!["Answer style".into()]),
+            ..Default::default()
+        };
+        let updated = store
+            .update_memory(global.id.clone(), patch)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.title, "Terse answers");
+        assert!(updated.pinned);
+        assert_eq!(updated.entities, vec!["Answer style".to_owned()]);
+
+        let searched = store
+            .list_memories(MemoryQuery {
+                q: Some("postgres".into()),
+                scope: Some("project".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(searched.len(), 1);
+        assert_eq!(searched[0].id, project.id);
+
+        assert!(store.delete_memory(global.id.clone()).await.unwrap());
+        assert!(
+            store
+                .list_memories(MemoryQuery {
+                    q: Some("terse".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Project deletion cascades project memory but leaves global memory.
+        let survivor = store
+            .create_memory(memory_input(
+                "global",
+                None,
+                "fact",
+                "Global survivor",
+                "Global memory survives project deletion.",
+                false,
+            ))
+            .await
+            .unwrap();
+        let connection = open_connection(store.path()).unwrap();
+        connection
+            .execute("DELETE FROM folders WHERE id=?1", [&folder.id])
+            .unwrap();
+        drop(connection);
+        let remaining = store.list_memories(MemoryQuery::default()).await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, survivor.id);
+        assert!(
+            store
+                .retrieve_memories(Some(folder.id.clone()), "postgres".into(), 8)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_pause_flag_and_conversation_scope_stay_honest() {
+        let (_directory, store) = new_store().await;
+        assert!(store.memory_enabled().await.unwrap());
+        store.set_memory_enabled(false).await.unwrap();
+        assert!(!store.memory_enabled().await.unwrap());
+        store.set_memory_enabled(true).await.unwrap();
+
+        let folder = store.create_folder("Alpha".into()).await.unwrap();
+        let conversation = store.create_conversation().await.unwrap();
+        let updated = store
+            .patch_conversation(conversation.id.clone(), None, None, None, Some(false))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!updated.memory_enabled);
+        assert_eq!(
+            store
+                .conversation_memory_enabled(conversation.id.clone())
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        let moved = store
+            .set_folder_memory_mode(folder.id.clone(), "inherit_global".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.memory_mode, "inherit_global");
+        assert!(
+            store
+                .set_folder_memory_mode(folder.id.clone(), "sometimes".into())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_snapshot_backs_assistant_sources_and_usage_without_entering_fts() {
+        let (_directory, store) = new_store().await;
+        let memory = store
+            .create_memory(memory_input(
+                "global",
+                None,
+                "profile",
+                "Name preference",
+                "The owner is called David.",
+                true,
+            ))
+            .await
+            .unwrap();
+        let conversation = store.create_conversation().await.unwrap();
+        let started = begin(&store, &conversation.id).await;
+        let snapshot = MemorySnapshot {
+            status: "ok".into(),
+            policy: Some("global".into()),
+            scope: Some("global".into()),
+            inherited_global: false,
+            retrieval_version: MEMORY_RETRIEVAL_VERSION,
+            item_ids: vec![memory.id.clone()],
+            items: vec![MemorySource {
+                id: memory.id.clone(),
+                title: memory.title.clone(),
+                kind: memory.kind.clone(),
+                scope: memory.scope.clone(),
+            }],
+            scores: vec![123.0],
+            rendered_bytes: 42,
+            rendered: "render".into(),
+            conversation_summary_version: None,
+            project_summary_version: None,
+        };
+        assert!(
+            store
+                .set_run_memory_snapshot(started.run.id.clone(), Some(snapshot.clone()))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .memory_snapshot_for_run(started.run.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "ok"
+        );
+        store
+            .append_event(event(
+                &started.run.id,
+                1,
+                GenerationEventKind::TextDelta {
+                    text: "Hello David.".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        store
+            .append_event(event(
+                &started.run.id,
+                2,
+                GenerationEventKind::Completed {
+                    finish_reason: None,
+                },
+            ))
+            .await
+            .unwrap();
+        let detail = store
+            .get_conversation(conversation.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let assistant = detail
+            .messages
+            .iter()
+            .find(|message| message.role == "assistant")
+            .unwrap();
+        assert!(assistant.content_json.contains("memory_sources"));
+        assert!(assistant.content_json.contains(&memory.id));
+        let stored = store
+            .list_memories(MemoryQuery {
+                q: Some(memory.title.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored[0].use_count, 1);
+        assert!(stored[0].last_used_at_ms.is_some());
+        assert!(
+            store
+                .search_messages("preference".into(), 10, 0, false)
+                .await
+                .unwrap()
+                .is_empty(),
+            "memory metadata must not enter ordinary message search"
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_export_import_round_trips_scope_provenance_and_snapshots() {
+        let (_directory, store) = new_store().await;
+        let folder = store.create_folder("Portal".into()).await.unwrap();
+        let conversation = store.create_conversation().await.unwrap();
+        let started = begin(&store, &conversation.id).await;
+        store
+            .create_memory(memory_input(
+                "global",
+                None,
+                "preference",
+                "Short replies",
+                "The owner likes short replies.",
+                false,
+            ))
+            .await
+            .unwrap();
+        let mut project_input = memory_input(
+            "project",
+            Some(&folder.id),
+            "decision",
+            "Use Rust",
+            "The portal server uses Rust.",
+            true,
+        );
+        project_input.source_conversation_id = Some(conversation.id.clone());
+        project_input.source_message_id = Some(started.user_message.id.clone());
+        project_input.source_run_id = Some(started.run.id.clone());
+        project_input.source_label = Some("Portal kickoff".into());
+        project_input.source_excerpt = Some("We agreed to use Rust.".into());
+        let project = store.create_memory(project_input).await.unwrap();
+        store
+            .set_run_memory_snapshot(
+                started.run.id.clone(),
+                Some(MemorySnapshot {
+                    status: "ok".into(),
+                    item_ids: vec![project.id.clone()],
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let bundle = store.export_bundle().await.unwrap();
+        assert_eq!(bundle.format_version, 3);
+        assert_eq!(bundle.data.memories.len(), 2);
+        assert!(bundle.data.runs[0].memory_snapshot.is_some());
+
+        let (_second_directory, second) = new_store().await;
+        let preview = second
+            .import_bundle(bundle.clone(), ImportMode::Merge, false)
+            .await
+            .unwrap();
+        assert_eq!(preview.memories, 2);
+        let imported = second.list_memories(MemoryQuery::default()).await.unwrap();
+        assert_eq!(imported.len(), 2);
+        let imported_project = imported
+            .iter()
+            .find(|item| item.scope == "project")
+            .unwrap();
+        assert_eq!(
+            imported_project.folder_id.as_deref(),
+            Some(folder.id.as_str())
+        );
+        assert!(imported_project.source_conversation_id.is_some());
+        assert_eq!(
+            imported_project.source_label.as_deref(),
+            Some("Portal kickoff")
+        );
+        let imported_global = second
+            .list_memories(MemoryQuery {
+                scope: Some("global".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(imported_global.len(), 1);
+
+        // A replace import clears every memory, including global memory.
+        let (_third_directory, third) = new_store().await;
+        third
+            .create_memory(memory_input(
+                "global",
+                None,
+                "fact",
+                "Stale memory",
+                "This must be removed by a replace import.",
+                false,
+            ))
+            .await
+            .unwrap();
+        third
+            .import_bundle(bundle, ImportMode::Replace, false)
+            .await
+            .unwrap();
+        let after_replace = third.list_memories(MemoryQuery::default()).await.unwrap();
+        assert_eq!(after_replace.len(), 2);
+        assert!(
+            !after_replace
+                .iter()
+                .any(|item| item.title == "Stale memory")
+        );
+
+        // Format 2 imports remain supported.
+        let (_fourth_directory, fourth) = new_store().await;
+        let mut legacy = store.export_bundle().await.unwrap();
+        legacy.data.memories.clear();
+        legacy.data.format_version = 2;
+        legacy.format_version = 2;
+        legacy.sha256 = checksum(&legacy.data).unwrap();
+        fourth
+            .import_bundle(legacy, ImportMode::Merge, false)
+            .await
+            .unwrap();
+        assert!(
+            fourth
+                .list_memories(MemoryQuery::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn conversation_deletion_retains_memory_provenance_unless_requested() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let started = begin(&store, &conversation.id).await;
+        let mut input = memory_input(
+            "global",
+            None,
+            "fact",
+            "Derived fact",
+            "A fact learned from a chat.",
+            false,
+        );
+        input.source_conversation_id = Some(conversation.id.clone());
+        input.source_message_id = Some(started.user_message.id);
+        input.source_run_id = Some(started.run.id);
+        let memory = store.create_memory(input).await.unwrap();
+        assert!(
+            store
+                .delete_conversation(conversation.id.clone())
+                .await
+                .unwrap()
+        );
+        let retained = store.list_memories(MemoryQuery::default()).await.unwrap();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].id, memory.id);
+        assert!(retained[0].source_conversation_id.is_none());
+        assert!(retained[0].source_message_id.is_none());
+
+        let second_conversation = store.create_conversation().await.unwrap();
+        let second_run = begin(&store, &second_conversation.id).await;
+        let mut input = memory_input(
+            "global",
+            None,
+            "fact",
+            "Deleted fact",
+            "A fact the owner chose to delete with its chat.",
+            false,
+        );
+        input.source_conversation_id = Some(second_conversation.id.clone());
+        input.source_run_id = Some(second_run.run.id);
+        store.create_memory(input).await.unwrap();
+        assert!(
+            store
+                .delete_conversation_with_memory(second_conversation.id.clone(), true)
+                .await
+                .unwrap()
+        );
+        let remaining = store.list_memories(MemoryQuery::default()).await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, memory.id);
+    }
+
+    #[tokio::test]
+    async fn memory_index_rebuilds_and_empty_queries_are_safe() {
+        let (_directory, store) = new_store().await;
+        store
+            .create_memory(memory_input(
+                "global",
+                None,
+                "fact",
+                "Quoted punctuation",
+                "Uses \"quotes\" and Ünïcode labels.",
+                false,
+            ))
+            .await
+            .unwrap();
+        let connection = open_connection(store.path()).unwrap();
+        connection.execute("DELETE FROM memory_fts", []).unwrap();
+        drop(connection);
+        store.rebuild_memory_index().await.unwrap();
+        assert_eq!(
+            store
+                .list_memories(MemoryQuery {
+                    q: Some("Ünïcode".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            store
+                .list_memories(MemoryQuery {
+                    q: Some("   ".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .len()
+                == 1
+        );
+        assert!(
+            store
+                .retrieve_memories(None, "\"unterminated (".into(), 8)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn schema_nine_upgrades_to_extraction_schema_and_preserves_memory() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v9.sqlite3");
+        let connection = open_connection(&path).unwrap();
+        for migration in [
+            include_str!("../migrations/0001_initial.sql"),
+            include_str!("../migrations/0002_message_branches.sql"),
+            include_str!("../migrations/0003_search_organization_drafts.sql"),
+            include_str!("../migrations/0004_attachments.sql"),
+            include_str!("../migrations/0005_web_evidence.sql"),
+            include_str!("../migrations/0006_conversation_instructions.sql"),
+            include_str!("../migrations/0007_run_instructions_snapshot.sql"),
+            include_str!("../migrations/0008_web_search_defaults.sql"),
+            include_str!("../migrations/0009_scoped_memory.sql"),
+        ] {
+            connection.execute_batch(migration).unwrap();
+        }
+        let now = now_ms();
+        connection.execute_batch("BEGIN").unwrap();
+        connection.execute("INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search) VALUES('c','chat',?1,?1,'b',0,0,NULL,0)", [now]).unwrap();
+        connection.execute("INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES('b','c','Main',NULL,?1)", [now]).unwrap();
+        connection
+            .execute(
+                "INSERT INTO folders(id,name,created_at_ms) VALUES('f','Project',?1)",
+                [now],
+            )
+            .unwrap();
+        connection.execute("INSERT INTO memories(id,scope,folder_id,kind,title,content,retrieval_keys,confidence,importance,sensitivity,pinned,origin,status,valid_from_ms,created_at_ms,updated_at_ms) VALUES('m2','project','f','fact','Replacement','Current content','key',0.8,3,'normal',1,'manual','active',?1,?1,?1)", [now]).unwrap();
+        connection.execute("INSERT INTO memories(id,scope,folder_id,kind,title,content,retrieval_keys,confidence,importance,sensitivity,pinned,origin,status,valid_from_ms,valid_to_ms,superseded_by,created_at_ms,updated_at_ms) VALUES('m','project','f','fact','Title','Content','key',0.8,3,'normal',1,'manual','superseded',?1,?1,'m2',?1,?1)", [now]).unwrap();
+        connection.execute("INSERT INTO memory_entities(memory_id,entity,display) VALUES('m','postgres','PostgreSQL')", []).unwrap();
+        connection.execute_batch("COMMIT").unwrap();
+        drop(connection);
+        let store = Store::open(path).await.unwrap();
+        assert!(store.integrity_check().await.unwrap());
+        assert!(store.memory_auto_capture().await.unwrap());
+        assert!(!store.memory_sensitive_auto_capture().await.unwrap());
+        let memories = store.list_memories(MemoryQuery::default()).await.unwrap();
+        assert_eq!(memories.len(), 2);
+        let superseded = memories.iter().find(|memory| memory.id == "m").unwrap();
+        assert_eq!(superseded.status, "superseded");
+        assert_eq!(superseded.superseded_by.as_deref(), Some("m2"));
+        assert_eq!(superseded.entities, vec!["PostgreSQL".to_owned()]);
+        assert!(!superseded.user_edited);
+        assert!(
+            store
+                .list_memories(MemoryQuery {
+                    q: Some("postgres".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .len()
+                == 1
+        );
+        assert!(
+            store
+                .apply_memory_candidates(
+                    "project".into(),
+                    Some("f".into()),
+                    vec![MemoryCandidate {
+                        memory: memory_input(
+                            "project",
+                            Some("f"),
+                            "fact",
+                            "Inferred",
+                            "An inferred project fact.",
+                            false
+                        ),
+                        supersede_id: None,
+                    }],
+                )
+                .await
+                .unwrap()
+                .0
+                .len()
+                == 1
+        );
+    }
+
+    #[tokio::test]
+    async fn summaries_jobs_and_candidate_batches_are_durable_and_idempotent() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let started = begin(&store, &conversation.id).await;
+        assert!(store.memory_auto_capture().await.unwrap());
+        assert!(!store.memory_sensitive_auto_capture().await.unwrap());
+        store.set_memory_auto_capture(false).await.unwrap();
+        assert!(!store.memory_auto_capture().await.unwrap());
+        store.set_memory_sensitive_auto_capture(true).await.unwrap();
+        assert!(store.memory_sensitive_auto_capture().await.unwrap());
+
+        let first = store
+            .upsert_conversation_summary(
+                conversation.id.clone(),
+                started.run.branch_id.clone(),
+                Some(started.user_message.id.clone()),
+                "First bounded summary.".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.version, 1);
+        let second = store
+            .upsert_conversation_summary(
+                conversation.id.clone(),
+                started.run.branch_id.clone(),
+                Some(started.user_message.id.clone()),
+                "Second bounded summary.".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.version, 2);
+        assert_eq!(second.summary, "Second bounded summary.");
+
+        let folder = store.create_folder("Project".into()).await.unwrap();
+        let project_summary = store
+            .upsert_project_summary(folder.id.clone(), "Project context.".into())
+            .await
+            .unwrap();
+        assert_eq!(project_summary.source_version, 1);
+        assert_eq!(
+            store
+                .project_summary(folder.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .summary,
+            "Project context."
+        );
+
+        let input = NewMemoryJob {
+            conversation_id: conversation.id.clone(),
+            branch_id: started.run.branch_id.clone(),
+            through_message_id: started.user_message.id.clone(),
+            run_id: Some(started.run.id.clone()),
+            model_connection_id: "connection".into(),
+            model_id: "model".into(),
+        };
+        let job = store.enqueue_memory_job(input.clone()).await.unwrap();
+        assert_eq!(job.state, "queued");
+        assert!(job.next_attempt_at_ms > now_ms());
+        let duplicate = store.enqueue_memory_job(input.clone()).await.unwrap();
+        assert_eq!(duplicate.id, job.id);
+        let mut newer = input.clone();
+        newer.through_message_id = "newer-message".into();
+        let coalesced = store.enqueue_memory_job(newer.clone()).await.unwrap();
+        assert_eq!(coalesced.id, job.id);
+        assert_eq!(coalesced.through_message_id, "newer-message");
+
+        assert!(store.due_memory_jobs(4).await.unwrap().is_empty());
+        let claimed = store
+            .claim_memory_job(job.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.state, "running");
+        assert_eq!(claimed.attempts, 1);
+        assert!(
+            store
+                .claim_memory_job(job.id.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store
+            .finish_memory_job(job.id.clone(), "done".into(), None)
+            .await
+            .unwrap();
+        let done = store.enqueue_memory_job(newer).await.unwrap();
+        assert_eq!(done.state, "done");
+        assert_eq!(
+            store.memory_job_counts().await.unwrap().get("done"),
+            Some(&1)
+        );
+
+        let failing = store
+            .enqueue_memory_job(NewMemoryJob {
+                conversation_id: conversation.id.clone(),
+                branch_id: started.run.branch_id.clone(),
+                through_message_id: "another-message".into(),
+                run_id: None,
+                model_connection_id: "connection".into(),
+                model_id: "model".into(),
+            })
+            .await
+            .unwrap();
+        let claimed = store
+            .claim_memory_job(failing.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.state, "running");
+        store
+            .retry_memory_job(failing.id.clone(), Some("timeout".into()))
+            .await
+            .unwrap();
+        let retried = store.memory_job_counts().await.unwrap();
+        assert_eq!(retried.get("queued"), Some(&1));
+        store.claim_memory_job(failing.id.clone()).await.unwrap();
+        store.recover_memory_jobs().await.unwrap();
+        assert!(
+            store
+                .cancel_memory_jobs_for_conversation(conversation.id.clone())
+                .await
+                .unwrap()
+                >= 1
+        );
+        assert!(
+            store
+                .delete_conversation(conversation.id.clone())
+                .await
+                .unwrap()
+        );
+        assert!(store.memory_job_counts().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn automatic_candidates_dedupe_supersede_and_respect_owner_edits() {
+        let (_directory, store) = new_store().await;
+        let folder = store.create_folder("Project".into()).await.unwrap();
+        let mut first = memory_input(
+            "project",
+            Some(&folder.id),
+            "decision",
+            "Database",
+            "The project uses PostgreSQL.",
+            false,
+        );
+        first.origin = Some("inferred".into());
+        let (created, superseded) = store
+            .apply_memory_candidates(
+                "project".into(),
+                Some(folder.id.clone()),
+                vec![MemoryCandidate {
+                    memory: first.clone(),
+                    supersede_id: None,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.len(), 1);
+        assert!(superseded.is_empty());
+        assert_eq!(created[0].origin, "inferred");
+        assert!(!created[0].user_edited);
+        let original_id = created[0].id.clone();
+
+        // Exact normalized duplicates are skipped.
+        let (duplicate_created, _) = store
+            .apply_memory_candidates(
+                "project".into(),
+                Some(folder.id.clone()),
+                vec![MemoryCandidate {
+                    memory: first,
+                    supersede_id: None,
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(duplicate_created.is_empty());
+
+        // A contradiction creates a new item and marks the prior one superseded.
+        let mut replacement = memory_input(
+            "project",
+            Some(&folder.id),
+            "decision",
+            "Database",
+            "The project now uses SQLite.",
+            false,
+        );
+        replacement.origin = Some("inferred".into());
+        let (created, superseded) = store
+            .apply_memory_candidates(
+                "project".into(),
+                Some(folder.id.clone()),
+                vec![MemoryCandidate {
+                    memory: replacement,
+                    supersede_id: Some(original_id.clone()),
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.len(), 1);
+        assert_eq!(superseded, vec![original_id.clone()]);
+        let all = store.list_memories(MemoryQuery::default()).await.unwrap();
+        let old = all.iter().find(|item| item.id == original_id).unwrap();
+        assert_eq!(old.status, "superseded");
+        assert!(old.valid_to_ms.is_some());
+        assert_eq!(old.superseded_by.as_deref(), Some(created[0].id.as_str()));
+
+        // Owner-edited active items are protected from automatic supersession.
+        let protected = store
+            .create_memory(memory_input(
+                "project",
+                Some(&folder.id),
+                "decision",
+                "Owner decision",
+                "The owner decided to keep release notes short.",
+                false,
+            ))
+            .await
+            .unwrap();
+        let edit = MemoryPatch {
+            content: Some("The owner decided to keep release notes short and dated.".into()),
+            ..Default::default()
+        };
+        let edited = store
+            .update_memory(protected.id.clone(), edit)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(edited.user_edited);
+        let mut third = memory_input(
+            "project",
+            Some(&folder.id),
+            "decision",
+            "Owner decision",
+            "An inferred contradictory decision.",
+            false,
+        );
+        third.origin = Some("inferred".into());
+        let (created, superseded) = store
+            .apply_memory_candidates(
+                "project".into(),
+                Some(folder.id.clone()),
+                vec![MemoryCandidate {
+                    memory: third,
+                    supersede_id: Some(protected.id.clone()),
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.len(), 1);
+        assert!(superseded.is_empty());
+        let stored = store.list_memories(MemoryQuery::default()).await.unwrap();
+        let protected_now = stored.iter().find(|item| item.id == protected.id).unwrap();
+        assert_eq!(protected_now.status, "active");
+        assert!(protected_now.user_edited);
+    }
+
+    #[tokio::test]
+    async fn inherited_global_retrieval_keeps_project_priority_and_isolation() {
+        let (_directory, store) = new_store().await;
+        let folder = store.create_folder("Alpha".into()).await.unwrap();
+        let global = store
+            .create_memory(memory_input(
+                "global",
+                None,
+                "preference",
+                "Concise",
+                "The owner prefers concise answers.",
+                false,
+            ))
+            .await
+            .unwrap();
+        let project = store
+            .create_memory(memory_input(
+                "project",
+                Some(&folder.id),
+                "decision",
+                "Concise project",
+                "Alpha uses concise release notes.",
+                false,
+            ))
+            .await
+            .unwrap();
+        let project_only = store
+            .retrieve_memories_with_policy(Some(folder.id.clone()), false, "concise".into(), 8)
+            .await
+            .unwrap();
+        assert_eq!(project_only.len(), 1);
+        assert_eq!(project_only[0].item.id, project.id);
+        let inherited = store
+            .retrieve_memories_with_policy(Some(folder.id.clone()), true, "concise".into(), 8)
+            .await
+            .unwrap();
+        assert_eq!(inherited.len(), 2);
+        assert_eq!(inherited[0].item.id, project.id);
+        let global_only = store
+            .retrieve_memories_with_policy(None, true, "concise".into(), 8)
+            .await
+            .unwrap();
+        assert_eq!(global_only.len(), 1);
+        assert_eq!(global_only[0].item.id, global.id);
     }
 }

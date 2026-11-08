@@ -10,20 +10,132 @@ export type Connection = {
 };
 export type ConnectionInput = { name: string; base_url: string; models_url?: string; clear_models_url?: boolean; api_key_env?: string; api_key?: string; clear_credentials?: boolean; send_opencode_session?: boolean };
 export type Model = { id: string; owned_by: string | null };
-export type Conversation = { id: string; title: string; created_at_ms: number; updated_at_ms: number; selected_branch_id: string; archived: boolean; pinned: boolean; folder_id: string | null; folder_name: string | null; instructions?: string | null; model_web_search?: boolean; generating?: boolean };
+export type Conversation = { id: string; title: string; created_at_ms: number; updated_at_ms: number; selected_branch_id: string; archived: boolean; pinned: boolean; folder_id: string | null; folder_name: string | null; instructions?: string | null; model_web_search?: boolean; memory_enabled?: boolean; generating?: boolean };
 export type Message = { id: string; conversation_id: string; branch_id: string; parent_id: string | null; role: string; content_json: string; created_at_ms: number };
 export type Branch = { id: string; conversation_id: string; name: string; tip_message_id: string | null; created_at_ms: number };
 export type ConversationDetail = { conversation: Conversation; messages: Message[]; branches: Branch[] };
 export type SearchResult = { message_id: string; conversation_id: string; conversation_title: string; branch_id: string; branch_name: string; role: string; snippet: string; created_at_ms: number };
-export type Folder = { id: string; name: string; created_at_ms: number };
+export type MemoryMode = 'project_only' | 'inherit_global' | 'off';
+export type Folder = { id: string; name: string; created_at_ms: number; memory_mode: MemoryMode };
 export type Draft = { conversation_id: string; content: string; updated_at_ms: number };
 export type Attachment = { id: string; name: string; media_type: string; bytes: number; sha256: string };
 export type WebEvidence = { id: string; conversation_id: string; title: string; url: string; snippet: string; trust: string; content_snapshot: string | null; snapshot_sha256: string | null; created_at_ms: number; fetched_at_ms: number | null };
 export type EggsearchStatus = { enabled: boolean; configured: boolean; message: string; configuration_error: string | null; endpoint: string | null; server_name: string | null; server_version: string | null; protocol: string | null; tools: string[] };
-export type AppSettings = { web_search_enabled: boolean };
+export type AppSettings = { web_search_enabled: boolean; memory_enabled: boolean; memory_auto_capture: boolean; memory_sensitive_auto_capture: boolean };
+export type MemoryScope = 'global' | 'project';
+export type MemoryKind = 'profile' | 'preference' | 'fact' | 'relationship' | 'goal' | 'decision' | 'constraint' | 'other';
+export type MemorySensitivity = 'normal' | 'sensitive';
+export type MemoryOrigin = 'manual' | 'explicit' | 'import' | 'inferred';
+export type MemoryStatus = 'active' | 'superseded';
+export type MemoryJobState = 'queued' | 'running' | 'failed' | 'done' | 'cancelled';
+export type MemoryJobCounts = Partial<Record<MemoryJobState, number>>;
+export type MemoryStatusOverview = {
+  memory_enabled: boolean;
+  auto_capture: boolean;
+  sensitive_auto_capture: boolean;
+  global_items: number;
+  project_items: number;
+  jobs: MemoryJobCounts;
+};
+export type MemoryItem = {
+  id: string;
+  scope: MemoryScope;
+  folder_id: string | null;
+  kind: MemoryKind;
+  title: string;
+  content: string;
+  retrieval_keys: string;
+  confidence: number;
+  importance: number;
+  sensitivity: MemorySensitivity;
+  pinned: boolean;
+  origin: MemoryOrigin;
+  status: MemoryStatus;
+  valid_from_ms: number;
+  valid_to_ms: number | null;
+  superseded_by: string | null;
+  source_conversation_id: string | null;
+  source_message_id: string | null;
+  source_run_id: string | null;
+  source_label: string | null;
+  source_excerpt: string | null;
+  entities: string[];
+  created_at_ms: number;
+  updated_at_ms: number;
+  last_used_at_ms: number | null;
+  use_count: number;
+  user_edited: boolean;
+};
+export type MemorySourceKind = MemoryKind | 'summary';
+export type MemorySourceScope = MemoryScope | 'conversation';
+export type MemorySourceRef =
+  | { id: string; title: string; kind: MemoryKind; scope: MemoryScope }
+  | { id: string; title: string; kind: 'summary'; scope: 'conversation' | 'project' };
+export type MemoryInput = {
+  scope: MemoryScope;
+  folder_id?: string | null;
+  kind: MemoryKind;
+  title: string;
+  content: string;
+  retrieval_keys?: string;
+  confidence?: number;
+  importance?: number;
+  sensitivity?: MemorySensitivity;
+  pinned?: boolean;
+  origin?: MemoryOrigin;
+  entities?: string[];
+  source_conversation_id?: string | null;
+  source_message_id?: string | null;
+  source_run_id?: string | null;
+  source_label?: string | null;
+  source_excerpt?: string | null;
+};
+export type MemoryPatch = {
+  kind?: MemoryKind;
+  title?: string;
+  content?: string;
+  retrieval_keys?: string;
+  confidence?: number;
+  importance?: number;
+  sensitivity?: MemorySensitivity;
+  pinned?: boolean;
+  entities?: string[];
+};
+export type MemoryListQuery = {
+  q?: string;
+  scope?: MemoryScope;
+  folder_id?: string;
+  status?: MemoryStatus;
+  pinned?: boolean;
+  limit?: number;
+  offset?: number;
+};
+export type MemoryClearResult = { cleared: number };
+export type MemoryRebuildResult = { rebuilt: boolean };
 export type PortableBundle = { format_version: number; sha256: string; data: Record<string, unknown> };
 export type Run = { id: string; conversation_id: string; branch_id: string; parent_message_id: string | null; model_connection_id: string; model_id: string; status: 'queued' | 'streaming' | 'completed' | 'cancelled' | 'failed' | 'interrupted'; last_sequence: number; partial_text: string; partial_reasoning: string; instructions_snapshot?: string | null; created_at_ms: number; updated_at_ms: number };
 export type GenerationEvent = { version: number; run_id: string; sequence: number; event: { type: 'text_delta'; text: string } | { type: 'reasoning_delta'; text: string } | { type: 'usage'; input_tokens: number | null; output_tokens: number | null } | { type: 'tool_calls_ready'; calls: { id: string; name: string; arguments: string }[] } | { type: 'tool_activity'; phase: string; label: string; evidence_id?: string | null } | { type: 'completed'; finish_reason: string | null } | { type: 'cancelled' } | { type: 'failed'; code: string; message: string } | { type: 'interrupted' } };
+export type IncognitoLimits = {
+  max_sessions: number;
+  max_input_bytes: number;
+  max_output_bytes: number;
+  idle_ttl_ms: number;
+  absolute_ttl_ms: number;
+};
+export type IncognitoSession = { session_id: string; expires_at_ms: number; limits: IncognitoLimits };
+export type IncognitoRunStart = { run_id: string; sequence: number };
+
+export class ApiRequestError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = status;
+    this.code = code;
+  }
+}
 
 export async function health(): Promise<Health> {
   const response = await fetch('/api/v1/healthz', { headers: { Accept: 'application/json' } });
@@ -62,6 +174,9 @@ export async function searchMessages(q: string, offset = 0, includeArchived = fa
 export async function rebuildSearchIndex(): Promise<void> { await request('/api/v1/search/rebuild', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }); }
 export async function folders(): Promise<Folder[]> { return request('/api/v1/folders'); }
 export async function createFolder(name: string): Promise<Folder> { return request('/api/v1/folders', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) }); }
+export async function updateFolder(id: string, input: { memory_mode: MemoryMode }): Promise<Folder> {
+  return request(`/api/v1/folders/${encodeURIComponent(id)}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) });
+}
 export async function updateOrganization(id: string, body: { pinned?: boolean; archived?: boolean }): Promise<void> { await request(`/api/v1/conversations/${encodeURIComponent(id)}/organization`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); }
 export async function assignFolder(id: string, folder_id: string): Promise<void> { await request(`/api/v1/conversations/${encodeURIComponent(id)}/folder`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ folder_id }) }); }
 export async function unfileConversation(id: string): Promise<void> { await request(`/api/v1/conversations/${encodeURIComponent(id)}/folder`, { method: 'DELETE' }); }
@@ -81,13 +196,47 @@ export async function editMessage(conversationId: string, messageId: string, con
 export async function generateFromMessage(messageId: string, model_connection_id: string, model_id: string): Promise<Run> { return request(`/api/v1/messages/${encodeURIComponent(messageId)}/generate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model_connection_id, model_id }) }); }
 export async function branchMessage(messageId: string): Promise<Conversation> { return request(`/api/v1/messages/${encodeURIComponent(messageId)}/branch`, { method: 'POST' }); }
 export async function regenerateMessage(messageId: string, model_connection_id: string, model_id: string): Promise<Run> { return request(`/api/v1/messages/${encodeURIComponent(messageId)}/regenerate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model_connection_id, model_id }) }); }
-export type PatchConversation = { title?: string; instructions?: string; model_web_search?: boolean };
+export type PatchConversation = { title?: string; instructions?: string; model_web_search?: boolean; memory_enabled?: boolean };
 export async function patchConversation(id: string, body: PatchConversation): Promise<Conversation | undefined> {
   return request(`/api/v1/conversations/${encodeURIComponent(id)}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 }
 export async function renameConversation(id: string, title: string): Promise<void> { await patchConversation(id, { title }); }
-export async function deleteConversation(id: string): Promise<void> { return request(`/api/v1/conversations/${encodeURIComponent(id)}`, { method: 'DELETE' }); }
+export async function deleteConversation(id: string, deleteDerivedMemories = false): Promise<void> {
+  const query = `?delete_derived_memories=${deleteDerivedMemories ? 'true' : 'false'}`;
+  return request(`/api/v1/conversations/${encodeURIComponent(id)}${query}`, { method: 'DELETE' });
+}
 export async function latestRun(id: string): Promise<Run | null> { return request(`/api/v1/conversations/${encodeURIComponent(id)}/latest-run`); }
+export async function memories(query: MemoryListQuery = {}): Promise<MemoryItem[]> {
+  const params = new URLSearchParams();
+  if (query.q?.trim()) params.set('q', query.q.trim());
+  if (query.scope) params.set('scope', query.scope);
+  if (query.folder_id) params.set('folder_id', query.folder_id);
+  if (query.status) params.set('status', query.status);
+  if (query.pinned !== undefined) params.set('pinned', query.pinned ? 'true' : 'false');
+  if (query.limit !== undefined) params.set('limit', String(query.limit));
+  if (query.offset !== undefined) params.set('offset', String(query.offset));
+  const suffix = params.toString();
+  return request(`/api/v1/memories${suffix ? `?${suffix}` : ''}`);
+}
+export async function memoryStatus(): Promise<MemoryStatusOverview> {
+  return request('/api/v1/memories/status');
+}
+export async function createMemory(input: MemoryInput): Promise<MemoryItem> {
+  return request('/api/v1/memories', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) });
+}
+export async function updateMemory(id: string, patch: MemoryPatch): Promise<MemoryItem> {
+  return request(`/api/v1/memories/${encodeURIComponent(id)}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch) });
+}
+export async function deleteMemory(id: string): Promise<void> {
+  await request(`/api/v1/memories/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+export async function clearMemories(scope: MemoryScope, folderId?: string): Promise<MemoryClearResult> {
+  const body = scope === 'project' ? { scope, folder_id: folderId } : { scope };
+  return request('/api/v1/memories/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+}
+export async function rebuildMemoryIndex(): Promise<MemoryRebuildResult> {
+  return request('/api/v1/memories/rebuild', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+}
 export async function uploadAttachment(file: File, onProgress?: (percent: number) => void): Promise<Attachment> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -120,9 +269,44 @@ export async function retryRun(id: string): Promise<Run> {
   return request(`/api/v1/runs/${encodeURIComponent(id)}/retry`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
 }
 
+export async function createIncognitoSession(): Promise<IncognitoSession> {
+  return request('/api/v1/incognito/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+}
+export async function startIncognitoRun(sessionId: string, body: { prompt: string; model_connection_id: string; model_id: string }): Promise<IncognitoRunStart> {
+  return request(`/api/v1/incognito/sessions/${encodeURIComponent(sessionId)}/runs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+}
+export async function cancelIncognitoRun(sessionId: string): Promise<{ cancelled: boolean }> {
+  return request(`/api/v1/incognito/sessions/${encodeURIComponent(sessionId)}/cancel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}'
+  });
+}
+export async function deleteIncognitoSession(sessionId: string, keepalive = false): Promise<void> {
+  await request(`/api/v1/incognito/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE', keepalive });
+}
+
 export async function streamRunEvents(id: string, after: number, signal: AbortSignal, onEvent: (event: GenerationEvent) => void): Promise<number> {
-  const response = await fetch(`/api/v1/runs/${encodeURIComponent(id)}/events?after=${after}`, { signal, headers: { Accept: 'text/event-stream' } });
-  if (!response.ok || !response.body) throw new Error(`Run stream failed (${response.status}).`);
+  return streamGenerationEvents(`/api/v1/runs/${encodeURIComponent(id)}/events?after=${after}`, signal, onEvent, 'Run');
+}
+
+export async function streamIncognitoEvents(sessionId: string, after: number, signal: AbortSignal, onEvent: (event: GenerationEvent) => void): Promise<number> {
+  return streamGenerationEvents(
+    `/api/v1/incognito/sessions/${encodeURIComponent(sessionId)}/events?after=${after}`,
+    signal,
+    onEvent,
+    'Incognito'
+  );
+}
+
+async function streamGenerationEvents(url: string, signal: AbortSignal, onEvent: (event: GenerationEvent) => void, label: string): Promise<number> {
+  const response = await fetch(url, { signal, headers: { Accept: 'text/event-stream' } });
+  if (!response.ok) throw await apiErrorFromResponse(response, `${label} stream failed (${response.status}).`);
+  if (!response.body) throw new ApiRequestError(response.status, 'stream_unavailable', `${label} stream failed (${response.status}).`);
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
@@ -145,13 +329,17 @@ export async function streamRunEvents(id: string, after: number, signal: AbortSi
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, { ...init, headers: { Accept: 'application/json', ...init?.headers } });
   if (response.status === 204) return undefined as T;
-  if (!response.ok) {
-    let message = `Local server request failed (${response.status}).`;
-    try {
-      const error = await response.json() as ApiError;
-      if (error.message) message = error.message;
-    } catch { /* Keep the bounded generic status message. */ }
-    throw new Error(message);
-  }
+  if (!response.ok) throw await apiErrorFromResponse(response, `Local server request failed (${response.status}).`);
   return response.json() as Promise<T>;
+}
+
+async function apiErrorFromResponse(response: Response, fallback: string): Promise<ApiRequestError> {
+  let code = 'request_failed';
+  let message = fallback;
+  try {
+    const error = await response.json() as ApiError;
+    if (error.code) code = error.code;
+    if (error.message) message = error.message;
+  } catch { /* Keep the bounded generic status message. */ }
+  return new ApiRequestError(response.status, code, message);
 }

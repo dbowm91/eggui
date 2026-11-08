@@ -20,6 +20,15 @@
         </div>
         <div class="dialog-body">
           <AlertDialog.Description class="dialog-description">{confirmDialog.message}</AlertDialog.Description>
+          {#if confirmDialog.optionLabel}
+            <label class="check-row dialog-option">
+              <input type="checkbox" bind:checked={confirmDialog.optionChecked} />
+              <span>
+                {confirmDialog.optionLabel}
+                {#if confirmDialog.optionHelp}<span class="hint dialog-option-help">{confirmDialog.optionHelp}</span>{/if}
+              </span>
+            </label>
+          {/if}
         </div>
         <div class="dialog-footer">
           <AlertDialog.Cancel class="btn btn--secondary" onclick={() => confirmDialog.cancel()}>

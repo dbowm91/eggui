@@ -1,12 +1,15 @@
 import { tick } from 'svelte';
 import {
   checkConnection,
+  clearMemories as clearMemoriesApi,
   connections as fetchConnections,
   conversations as fetchConversations,
   searchMessages,
   rebuildSearchIndex,
+  rebuildMemoryIndex as rebuildMemoryIndexApi,
   folders as fetchFolders,
   createFolder as createFolderApi,
+  updateFolder as updateFolderApi,
   updateOrganization,
   assignFolder,
   unfileConversation,
@@ -17,6 +20,11 @@ import {
   importBundle,
   conversation as fetchConversation,
   createConversation,
+  createIncognitoSession,
+  startIncognitoRun,
+  streamIncognitoEvents,
+  cancelIncognitoRun,
+  deleteIncognitoSession,
   editMessage as createEditMessage,
   branchMessage,
   generateFromMessage,
@@ -25,6 +33,11 @@ import {
   cancelRun,
   deleteConnection,
   deleteConversation,
+  deleteMemory as deleteMemoryApi,
+  createMemory as createMemoryApi,
+  updateMemory as updateMemoryApi,
+  memories as fetchMemories,
+  memoryStatus as fetchMemoryStatus,
   health,
   latestRun,
   models as fetchModels,
@@ -41,18 +54,29 @@ import {
   retryRun as createRetryRun,
   startRun,
   streamRunEvents,
+  ApiRequestError,
   type Conversation,
   type ConversationDetail,
   type EggsearchStatus,
   type AppSettings,
   type Connection,
+  type GenerationEvent,
+  type IncognitoLimits,
   type Model,
   type SearchResult,
   type Folder,
   type PortableBundle,
   type Attachment,
   type WebEvidence,
-  type Run
+  type Run,
+  type MemoryInput,
+  type MemoryItem,
+  type MemoryListQuery,
+  type MemoryMode,
+  type MemoryPatch,
+  type MemoryScope,
+  type MemorySourceRef,
+  type MemoryStatusOverview
 } from './api';
 import { toasts } from './toasts.svelte';
 import { confirmDialog } from './confirm.svelte';
@@ -60,7 +84,38 @@ import { router, type Route } from './router.svelte';
 import { theme } from './theme.svelte';
 import { renderMarkdown } from './markdown';
 import { groupConversations, type ConversationGroup } from './format';
-import { splitDeepResearchMention } from './tools';
+import { hasDeepResearchMention, splitDeepResearchMention, withoutDeepResearchMention } from './tools';
+import {
+  appendIncognitoMessage,
+  buildIncognitoAssistantMessage,
+  createIncognitoMessage,
+  emptyIncognitoLive,
+  incognitoHttpMessage,
+  incognitoPromptLimitMessage,
+  incognitoRunStatusToMessageStatus,
+  incognitoSessionEndedNotice,
+  reduceIncognitoEvents,
+  type IncognitoLiveState,
+  type IncognitoMessage,
+  type IncognitoMessageStatus,
+  type IncognitoRunStatus,
+  type IncognitoUsage
+} from './incognito';
+import {
+  countProjectMemories,
+  emptyMemoryDraft,
+  memoryDraftErrorMessages,
+  memoryListLimit,
+  memoryModeLabels,
+  memoryScopeForConversation,
+  memorySourceExcerptLimitBytes,
+  memorySourceLabelLimitBytes,
+  parseMemorySources,
+  titleFromMessage,
+  truncateUtf8,
+  type MemoryDraft,
+  type ProjectMemoryCount
+} from './memory';
 
 type ConnectionForm = {
   name: string;
@@ -137,9 +192,58 @@ export class AppState {
   selectedEvidenceIds = $state<string[]>([]);
   webWarnings = $state<string[]>([]);
 
+  memoryEnabled = $state(true);
+  memorySettingBusy = $state(false);
+  memoryAutoCapture = $state(true);
+  memorySensitiveAutoCapture = $state(false);
+  memoryAutoCaptureBusy = $state(false);
+  memorySensitiveAutoCaptureBusy = $state(false);
+  memoryStatus = $state<MemoryStatusOverview | null>(null);
+  memoryStatusLoading = $state(false);
+  memoryStatusError = $state('');
+  folderMemoryModeBusy = $state('');
+  memories = $state<MemoryItem[]>([]);
+  memoryQuery = $state('');
+  memoryScopeFilter = $state<'all' | MemoryScope>('all');
+  memoryStatusFilter = $state<'active' | 'superseded' | 'all'>('active');
+  memoryLoading = $state(false);
+  memoryError = $state('');
+  memoryRebuilding = $state(false);
+  memoryClearTarget = $state('global');
+  memoryClearBusy = $state(false);
+  memoryEditorOpen = $state(false);
+  memoryDraft = $state<MemoryDraft>(emptyMemoryDraft());
+  memoryEditorError = $state('');
+  memoryEditorSaving = $state(false);
+
   instructionsDraft = $state('');
   instructionsSaving = $state(false);
   contextPanel = $state<'instructions' | 'sources' | 'details' | null>(null);
+  memoryToggleBusy = $state(false);
+
+  incognitoActive = $state(false);
+  /**
+   * Bearer-like secret. In-memory only: never render it, put it in the URL or
+   * history, or persist it to localStorage/sessionStorage/IndexedDB.
+   */
+  incognitoSessionId = $state('');
+  incognitoMessages = $state<IncognitoMessage[]>([]);
+  incognitoLiveText = $state('');
+  incognitoLiveReasoning = $state('');
+  incognitoLiveStatus = $state<IncognitoRunStatus>('idle');
+  incognitoLiveSequence = $state(0);
+  incognitoUsage = $state<IncognitoUsage>({ input: null, output: null });
+  incognitoRunId = $state('');
+  incognitoBusy = $state(false);
+  incognitoStopping = $state(false);
+  incognitoStarting = $state(false);
+  incognitoError = $state('');
+  incognitoNotice = $state('');
+  incognitoExpiresAt = $state(0);
+  incognitoLimits = $state<IncognitoLimits | null>(null);
+  incognitoDraft = $state('');
+  incognitoLastStatus = $state<IncognitoMessageStatus | ''>('');
+  incognitoMessageListElement = $state<HTMLDivElement | undefined>(undefined);
 
   searchQuery = $state('');
   searchResults = $state<SearchResult[]>([]);
@@ -172,6 +276,14 @@ export class AppState {
   private renderScheduled = false;
   private draftSaveTimer: ReturnType<typeof setTimeout> | undefined;
   private monitorControllers = new Map<string, AbortController>();
+  private incognitoController: AbortController | null = null;
+  private incognitoPendingEvents: GenerationEvent[] = [];
+  private incognitoRenderScheduled = false;
+  private incognitoMessageSequence = 0;
+  private incognitoStartToken = 0;
+  private incognitoBeforeUnloadBound = false;
+  private memoryLoadToken = 0;
+  private memoryStatusToken = 0;
   private started = false;
   private focusReturn: HTMLElement | null = null;
 
@@ -222,6 +334,21 @@ export class AppState {
       && !this.isGenerating;
   }
 
+  get canSendIncognito(): boolean {
+    return this.online
+      && this.incognitoActive
+      && Boolean(this.incognitoSessionId)
+      && Boolean(this.selectedConnectionId)
+      && Boolean(this.selectedModelId)
+      && Boolean(this.incognitoDraft.trim())
+      && !this.incognitoBusy
+      && !this.incognitoStarting;
+  }
+
+  get conversationMemoryOn(): boolean {
+    return this.currentConversation?.memory_enabled !== false;
+  }
+
   get activeConversations(): Conversation[] {
     return this.conversations.filter(item =>
       !item.archived && (!this.selectedFolderId || item.folder_id === this.selectedFolderId)
@@ -244,6 +371,43 @@ export class AppState {
     return this.conversationDetail?.conversation ?? null;
   }
 
+  get currentFolder(): Folder | null {
+    const folderId = this.currentConversation?.folder_id;
+    if (!folderId) return null;
+    return this.folders.find(folder => folder.id === folderId) ?? null;
+  }
+
+  get currentMemoryMode(): MemoryMode | null {
+    return this.currentFolder?.memory_mode ?? null;
+  }
+
+  get inheritsGlobalMemory(): boolean {
+    return this.currentMemoryMode === 'inherit_global';
+  }
+
+  get memoryCounts(): { total: number; active: number; superseded: number; pinned: number; global: number; project: number } {
+    const items = this.memories;
+    return {
+      total: items.length,
+      active: items.filter(item => item.status === 'active').length,
+      superseded: items.filter(item => item.status === 'superseded').length,
+      pinned: items.filter(item => item.pinned).length,
+      global: items.filter(item => item.scope === 'global').length,
+      project: items.filter(item => item.scope === 'project').length
+    };
+  }
+
+  get memoryListCapped(): boolean {
+    return this.memories.length >= memoryListLimit;
+  }
+
+  get memoryClearTargets(): Array<{ value: string; label: string }> {
+    return [
+      { value: 'global', label: 'Global memory' },
+      ...this.folders.map(folder => ({ value: folder.id, label: `Project: ${folder.name}` }))
+    ];
+  }
+
   get modelDisplay(): string {
     return this.selectedModelId || 'Choose model';
   }
@@ -255,6 +419,8 @@ export class AppState {
     router.init();
     document.addEventListener('click', this.onDocumentClick);
     document.addEventListener('keydown', this.onGlobalKeydown);
+    window.addEventListener('pagehide', this.onIncognitoPageHide);
+    window.addEventListener('pageshow', this.onIncognitoPageShow);
     this.defaultModel = this.readStorage('eggui.defaultModel') ?? '';
     try {
       const storedFavorites = this.readStorage('eggui.favoriteModels');
@@ -285,6 +451,16 @@ export class AppState {
 
   applyAppSettings(settings: AppSettings) {
     this.webSearchEnabled = settings.web_search_enabled;
+    this.memoryEnabled = settings.memory_enabled ?? true;
+    this.memoryAutoCapture = settings.memory_auto_capture ?? true;
+    this.memorySensitiveAutoCapture = settings.memory_sensitive_auto_capture ?? false;
+  }
+
+  applyMemoryStatus(status: MemoryStatusOverview) {
+    this.memoryStatus = status;
+    this.memoryEnabled = status.memory_enabled;
+    this.memoryAutoCapture = status.auto_capture;
+    this.memorySensitiveAutoCapture = status.sensitive_auto_capture;
   }
 
   async setWebSearchEnabled(event: Event) {
@@ -298,6 +474,767 @@ export class AppState {
     } finally {
       this.webSearchSettingBusy = false;
     }
+  }
+
+  async setMemoryEnabled(event: Event) {
+    const enabled = (event.currentTarget as HTMLInputElement).checked;
+    this.memorySettingBusy = true;
+    try {
+      this.applyAppSettings(await updateAppSettings({ memory_enabled: enabled }));
+      toasts.success(enabled ? 'Memory resumed.' : 'Memory paused. No memories will be retrieved or added.');
+      void this.loadMemoryStatus();
+    } catch (cause) {
+      this.fail(cause);
+    } finally {
+      this.memorySettingBusy = false;
+    }
+  }
+
+  async setMemoryAutoCapture(event: Event) {
+    const enabled = (event.currentTarget as HTMLInputElement).checked;
+    this.memoryAutoCaptureBusy = true;
+    try {
+      this.applyAppSettings(await updateAppSettings({ memory_auto_capture: enabled }));
+      toasts.success(enabled
+        ? 'Automatic capture enabled. New chats may add memories after they go idle.'
+        : 'Automatic capture disabled. No new memories will be learned from chats.');
+      void this.loadMemoryStatus();
+    } catch (cause) {
+      this.fail(cause);
+    } finally {
+      this.memoryAutoCaptureBusy = false;
+    }
+  }
+
+  async setMemorySensitiveAutoCapture(event: Event) {
+    const enabled = (event.currentTarget as HTMLInputElement).checked;
+    this.memorySensitiveAutoCaptureBusy = true;
+    try {
+      this.applyAppSettings(await updateAppSettings({ memory_sensitive_auto_capture: enabled }));
+      toasts.success(enabled
+        ? 'Sensitive-topic automatic capture enabled.'
+        : 'Sensitive-topic automatic capture disabled.');
+      void this.loadMemoryStatus();
+    } catch (cause) {
+      this.fail(cause);
+    } finally {
+      this.memorySensitiveAutoCaptureBusy = false;
+    }
+  }
+
+  async loadMemoryStatus() {
+    const token = ++this.memoryStatusToken;
+    this.memoryStatusLoading = true;
+    this.memoryStatusError = '';
+    try {
+      const status = await fetchMemoryStatus();
+      if (token === this.memoryStatusToken) this.applyMemoryStatus(status);
+    } catch (cause) {
+      if (token === this.memoryStatusToken) this.memoryStatusError = this.message(cause);
+    } finally {
+      if (token === this.memoryStatusToken) this.memoryStatusLoading = false;
+    }
+  }
+
+  async refreshMemoryStatus() {
+    await Promise.all([this.loadMemories(), this.loadMemoryStatus()]);
+    if (this.memoryStatusError || this.memoryError) {
+      toasts.error(this.memoryStatusError || this.memoryError);
+    } else {
+      toasts.success('Memory status refreshed.');
+    }
+  }
+
+  async updateFolderMemoryMode(folderId: string, mode: MemoryMode) {
+    const folder = this.folders.find(item => item.id === folderId);
+    if (!folder || folder.memory_mode === mode) return;
+    if (this.folderMemoryModeBusy) return;
+    const previous = folder.memory_mode;
+    this.folderMemoryModeBusy = folderId;
+    this.folders = this.folders.map(item => item.id === folderId ? { ...item, memory_mode: mode } : item);
+    try {
+      const updated = await updateFolderApi(folderId, { memory_mode: mode });
+      this.folders = this.folders.map(item => item.id === updated.id ? updated : item);
+      await Promise.all([this.loadMemoryStatus(), this.loadMemories()]);
+      toasts.success(`“${folder.name}” memory mode set to ${memoryModeLabels[updated.memory_mode]}. Existing memories were kept.`);
+    } catch (cause) {
+      this.folders = this.folders.map(item => item.id === folderId ? { ...item, memory_mode: previous } : item);
+      this.fail(cause);
+    } finally {
+      this.folderMemoryModeBusy = '';
+    }
+  }
+
+  projectMemoryCount(folderId: string): ProjectMemoryCount {
+    return countProjectMemories(this.memories, folderId);
+  }
+
+  async openMemorySettings(folderId = '') {
+    this.contextPanel = null;
+    router.navigate('/settings');
+    await tick();
+    const reveal = (attempts: number) => {
+      const target = document.getElementById(folderId ? `memory-project-${folderId}` : 'memory-projects-heading');
+      if (!target) {
+        if (attempts < 10) requestAnimationFrame(() => reveal(attempts + 1));
+        return;
+      }
+      target.scrollIntoView({ block: 'start' });
+      target.focus();
+    };
+    requestAnimationFrame(() => reveal(0));
+  }
+
+  async loadMemories() {
+    const token = ++this.memoryLoadToken;
+    this.memoryLoading = true;
+    this.memoryError = '';
+    try {
+      const query: MemoryListQuery = { limit: memoryListLimit };
+      if (this.memoryQuery.trim()) query.q = this.memoryQuery.trim();
+      if (this.memoryScopeFilter !== 'all') query.scope = this.memoryScopeFilter;
+      if (this.memoryStatusFilter !== 'all') query.status = this.memoryStatusFilter;
+      const items = await fetchMemories(query);
+      if (token === this.memoryLoadToken) this.memories = items;
+    } catch (cause) {
+      if (token === this.memoryLoadToken) this.memoryError = this.message(cause);
+    } finally {
+      if (token === this.memoryLoadToken) this.memoryLoading = false;
+    }
+  }
+
+  resetMemoryFilters() {
+    this.memoryQuery = '';
+    this.memoryScopeFilter = 'all';
+    this.memoryStatusFilter = 'active';
+    void this.loadMemories();
+  }
+
+  openMemoryEditor(item?: MemoryItem) {
+    if (!this.memoryEnabled) {
+      toasts.warning('Memory is paused. Resume memory in Settings before adding or editing.');
+      return;
+    }
+    this.memoryDraft = item
+      ? {
+          id: item.id,
+          scope: item.scope,
+          folderId: item.folder_id ?? '',
+          scopeLocked: true,
+          kind: item.kind,
+          title: item.title,
+          content: item.content,
+          retrievalKeys: item.retrieval_keys,
+          confidence: item.confidence,
+          importance: item.importance,
+          sensitivity: item.sensitivity,
+          pinned: item.pinned,
+          entities: item.entities.join(', '),
+          sensitiveConfirmed: false,
+          origin: item.origin,
+          userEdited: item.user_edited,
+          sourceConversationId: item.source_conversation_id,
+          sourceMessageId: item.source_message_id,
+          sourceRunId: item.source_run_id,
+          sourceLabel: item.source_label,
+          sourceExcerpt: item.source_excerpt
+        }
+      : emptyMemoryDraft('global', '');
+    this.memoryEditorError = '';
+    this.memoryEditorSaving = false;
+    this.memoryEditorOpen = true;
+  }
+
+  rememberMessage(messageId: string) {
+    if (!this.memoryEnabled) {
+      toasts.warning('Memory is paused. Resume memory in Settings before remembering this message.');
+      return;
+    }
+    const detail = this.conversationDetail;
+    const message = detail?.messages.find(item => item.id === messageId);
+    if (!detail || !message || message.role !== 'user') return;
+    const rawContent = this.messageContent(message.content_json);
+    const tools = this.messageTools(message.content_json);
+    const content = tools.includes('deepresearch') || hasDeepResearchMention(rawContent)
+      ? withoutDeepResearchMention(rawContent)
+      : rawContent;
+    const conversation = detail.conversation;
+    const defaults = memoryScopeForConversation(conversation);
+    this.memoryDraft = {
+      ...emptyMemoryDraft(defaults.scope, defaults.folderId),
+      scopeLocked: true,
+      title: titleFromMessage(content),
+      content,
+      origin: 'explicit',
+      sourceConversationId: conversation.id,
+      sourceMessageId: message.id,
+      sourceLabel: truncateUtf8(conversation.title, memorySourceLabelLimitBytes).trim() || null,
+      sourceExcerpt: truncateUtf8(content.trim(), memorySourceExcerptLimitBytes).trim() || null
+    };
+    this.memoryEditorError = '';
+    this.memoryEditorSaving = false;
+    this.memoryEditorOpen = true;
+  }
+
+  closeMemoryEditor() {
+    this.memoryEditorOpen = false;
+    this.memoryEditorError = '';
+    this.memoryEditorSaving = false;
+  }
+
+  async createMemory(input: MemoryInput): Promise<MemoryItem> {
+    const created = await createMemoryApi(input);
+    this.memories = [created, ...this.memories.filter(item => item.id !== created.id)].slice(0, memoryListLimit);
+    void this.loadMemoryStatus();
+    return created;
+  }
+
+  async updateMemory(id: string, patch: MemoryPatch): Promise<MemoryItem> {
+    const updated = await updateMemoryApi(id, patch);
+    this.memories = this.memories.map(item => item.id === updated.id ? updated : item);
+    void this.loadMemoryStatus();
+    return updated;
+  }
+
+  async saveMemory() {
+    if (this.memoryEditorSaving) return;
+    if (!this.memoryEnabled) {
+      this.memoryEditorError = 'Memory is paused. Resume memory in Settings before saving.';
+      return;
+    }
+    const draft = this.memoryDraft;
+    const errors = memoryDraftErrorMessages(draft);
+    if (errors.length) {
+      this.memoryEditorError = errors.join(' ');
+      return;
+    }
+    this.memoryEditorSaving = true;
+    this.memoryEditorError = '';
+    try {
+      if (draft.id) {
+        const patch: MemoryPatch = {
+          kind: draft.kind,
+          title: draft.title.trim(),
+          content: draft.content.trim(),
+          retrieval_keys: draft.retrievalKeys.trim(),
+          confidence: draft.confidence,
+          importance: draft.importance,
+          sensitivity: draft.sensitivity,
+          pinned: draft.pinned,
+          entities: this.entityList(draft.entities)
+        };
+        await this.updateMemory(draft.id, patch);
+        toasts.success('Memory updated.');
+      } else {
+        const input: MemoryInput = {
+          scope: draft.scope,
+          folder_id: draft.scope === 'project' ? draft.folderId : null,
+          kind: draft.kind,
+          title: draft.title.trim(),
+          content: draft.content.trim(),
+          retrieval_keys: draft.retrievalKeys.trim(),
+          confidence: draft.confidence,
+          importance: draft.importance,
+          sensitivity: draft.sensitivity,
+          pinned: draft.pinned,
+          origin: draft.origin,
+          entities: this.entityList(draft.entities),
+          source_conversation_id: draft.sourceConversationId,
+          source_message_id: draft.sourceMessageId,
+          source_run_id: draft.sourceRunId,
+          source_label: draft.sourceLabel,
+          source_excerpt: draft.sourceExcerpt
+        };
+        await this.createMemory(input);
+        toasts.success('Memory saved.');
+      }
+      this.memoryEditorOpen = false;
+      await this.loadMemories();
+    } catch (cause) {
+      const message = this.message(cause);
+      this.memoryEditorError = message.startsWith('Memory') ? message : `Memory was not saved. ${message}`;
+    } finally {
+      this.memoryEditorSaving = false;
+    }
+  }
+
+  async toggleMemoryPinned(item: MemoryItem) {
+    if (!this.memoryEnabled) {
+      toasts.warning('Memory is paused. Resume memory in Settings before changing items.');
+      return;
+    }
+    try {
+      const updated = await this.updateMemory(item.id, { pinned: !item.pinned });
+      toasts.success(updated.pinned ? 'Memory pinned.' : 'Memory unpinned.');
+    } catch (cause) {
+      this.fail(cause);
+    }
+  }
+
+  async deleteMemory(id: string, title = 'this memory') {
+    const yes = await confirmDialog.ask({
+      title: 'Delete memory?',
+      message: `“${title}” will be removed permanently. This cannot be undone.`,
+      confirmLabel: 'Delete memory',
+      danger: true
+    });
+    if (!yes) return;
+    try {
+      await deleteMemoryApi(id);
+      this.memories = this.memories.filter(item => item.id !== id);
+      void this.loadMemoryStatus();
+      toasts.success('Memory deleted.');
+    } catch (cause) {
+      this.fail(cause);
+    }
+  }
+
+  async clearMemories(scope: MemoryScope, folderId?: string) {
+    if (scope === 'project' && !folderId) {
+      toasts.error('Choose a project before clearing project memory.');
+      return;
+    }
+    if (this.memoryClearBusy) return;
+    const label = scope === 'global' ? 'global memory' : `memory in “${this.memoryFolderName(folderId)}”`;
+    const yes = await confirmDialog.ask({
+      title: 'Clear memories?',
+      message: `Delete all ${label}? This permanently removes every item in that scope. This cannot be undone.`,
+      confirmLabel: 'Clear memories',
+      danger: true
+    });
+    if (!yes) return;
+    this.memoryClearBusy = true;
+    try {
+      const result = await clearMemoriesApi(scope, folderId);
+      await this.loadMemories();
+      void this.loadMemoryStatus();
+      toasts.success(result.cleared === 1 ? 'Cleared 1 memory.' : `Cleared ${result.cleared} memories.`);
+    } catch (cause) {
+      this.fail(cause);
+    } finally {
+      this.memoryClearBusy = false;
+    }
+  }
+
+  async clearMemoryTarget() {
+    const target = this.memoryClearTarget;
+    if (target === 'global') await this.clearMemories('global');
+    else await this.clearMemories('project', target);
+  }
+
+  async rebuildMemoryIndex() {
+    if (this.memoryRebuilding) return;
+    this.memoryRebuilding = true;
+    try {
+      const result = await rebuildMemoryIndexApi();
+      toasts.success(result.rebuilt ? 'Memory index rebuilt.' : 'Memory index rebuild finished.');
+      await this.loadMemories();
+    } catch (cause) {
+      this.fail(cause);
+    } finally {
+      this.memoryRebuilding = false;
+    }
+  }
+
+  memoryFolderName(folderId: string | null | undefined): string {
+    return this.folders.find(folder => folder.id === folderId)?.name ?? 'Project';
+  }
+
+  async setConversationMemoryEnabled(enabled: boolean) {
+    const conversation = this.currentConversation;
+    if (!conversation || this.memoryToggleBusy) return;
+    if (this.isGenerating) {
+      toasts.warning('Wait for the current response to finish before changing memory for this chat.');
+      return;
+    }
+    const previous = conversation.memory_enabled;
+    this.memoryToggleBusy = true;
+    if (this.conversationDetail) {
+      this.conversationDetail = {
+        ...this.conversationDetail,
+        conversation: { ...conversation, memory_enabled: enabled }
+      };
+    }
+    try {
+      const updated = await patchConversation(conversation.id, { memory_enabled: enabled });
+      if (updated && this.conversationDetail) {
+        this.conversationDetail = { ...this.conversationDetail, conversation: updated };
+      }
+    } catch (cause) {
+      if (this.conversationDetail && this.conversationDetail.conversation.id === conversation.id) {
+        this.conversationDetail = {
+          ...this.conversationDetail,
+          conversation: { ...this.conversationDetail.conversation, memory_enabled: previous }
+        };
+      }
+      this.memoryToggleBusy = false;
+      this.fail(cause);
+      return;
+    }
+    try {
+      await Promise.all([this.refreshCurrentConversation(), this.loadConversationList()]);
+      toasts.success(enabled
+        ? 'Memory is on for this conversation. New responses may use eligible memories.'
+        : 'Memory is off for this conversation. Future responses will not use or create memory; this chat stays saved and searchable.');
+    } catch (cause) {
+      this.fail(cause);
+    } finally {
+      this.memoryToggleBusy = false;
+    }
+  }
+
+  async startIncognito() {
+    if (this.incognitoStarting) return;
+    const token = ++this.incognitoStartToken;
+    const onIncognitoRoute = router.route.name === 'incognito';
+    this.incognitoStarting = true;
+    if (onIncognitoRoute) this.incognitoActive = true;
+    this.incognitoError = '';
+    this.incognitoNotice = '';
+    try {
+      if (this.incognitoSessionId) {
+        await this.discardIncognitoSession(onIncognitoRoute);
+        if (token !== this.incognitoStartToken) return;
+      }
+      const session = await createIncognitoSession();
+      if (token !== this.incognitoStartToken) {
+        void deleteIncognitoSession(session.session_id).catch(() => {});
+        return;
+      }
+      this.incognitoSessionId = session.session_id;
+      this.incognitoExpiresAt = session.expires_at_ms;
+      this.incognitoLimits = session.limits;
+      this.incognitoActive = true;
+      this.incognitoMessages = [];
+      this.incognitoDraft = '';
+      this.incognitoRunId = '';
+      this.incognitoBusy = false;
+      this.incognitoStopping = false;
+      this.incognitoLastStatus = '';
+      this.incognitoMessageSequence = 0;
+      this.incognitoError = '';
+      this.incognitoNotice = '';
+      this.resetIncognitoLive();
+      this.syncIncognitoUnloadGuard();
+      if (router.route.name !== 'incognito') router.navigate('/incognito');
+    } catch (cause) {
+      if (token !== this.incognitoStartToken) return;
+      const status = cause instanceof ApiRequestError ? cause.status : 0;
+      const message = incognitoHttpMessage(status, this.message(cause));
+      this.incognitoError = message;
+      this.incognitoActive = onIncognitoRoute;
+      toasts.error(message);
+    } finally {
+      if (token === this.incognitoStartToken) this.incognitoStarting = false;
+    }
+  }
+
+  async sendIncognito(event?: SubmitEvent) {
+    event?.preventDefault();
+    if (this.incognitoBusy || this.incognitoStarting) return;
+    if (!this.incognitoSessionId) {
+      this.incognitoError = incognitoSessionEndedNotice;
+      return;
+    }
+    if (!this.selectedConnectionId || !this.selectedModelId) {
+      this.incognitoError = 'Choose a connection and model before sending an incognito message.';
+      return;
+    }
+    const prompt = this.incognitoDraft;
+    if (!prompt.trim()) return;
+    const inputLimit = this.incognitoLimits?.max_input_bytes;
+    if (inputLimit && new TextEncoder().encode(prompt).length > inputLimit) {
+      this.incognitoError = incognitoPromptLimitMessage;
+      return;
+    }
+    const sessionId = this.incognitoSessionId;
+    this.incognitoError = '';
+    this.incognitoNotice = '';
+    this.incognitoLastStatus = '';
+    this.resetIncognitoLive();
+    const userMessage = createIncognitoMessage('user', prompt, Date.now(), ++this.incognitoMessageSequence);
+    this.incognitoMessages = appendIncognitoMessage(this.incognitoMessages, userMessage);
+    this.incognitoDraft = '';
+    this.syncIncognitoUnloadGuard();
+    this.incognitoBusy = true;
+    this.incognitoStopping = false;
+    try {
+      const run = await startIncognitoRun(sessionId, {
+        prompt,
+        model_connection_id: this.selectedConnectionId,
+        model_id: this.selectedModelId
+      });
+      if (this.incognitoSessionId !== sessionId) return;
+      this.incognitoRunId = run.run_id;
+      await tick();
+      this.scrollIncognitoLatest();
+      void this.monitorIncognito(run.run_id);
+    } catch (cause) {
+      if (this.incognitoSessionId !== sessionId) return;
+      this.incognitoBusy = false;
+      this.incognitoRunId = '';
+      this.incognitoMessages = this.incognitoMessages.filter(item => item.id !== userMessage.id);
+      this.syncIncognitoUnloadGuard();
+      if (!this.incognitoDraft) this.incognitoDraft = prompt;
+      this.handleIncognitoFailure(cause);
+    }
+  }
+
+  async stopIncognito() {
+    const sessionId = this.incognitoSessionId;
+    const runId = this.incognitoRunId;
+    if (!sessionId || !runId || this.incognitoStopping) return;
+    this.incognitoStopping = true;
+    try {
+      await cancelIncognitoRun(sessionId);
+    } catch (cause) {
+      if (this.incognitoSessionId !== sessionId) return;
+      this.incognitoStopping = false;
+      if (cause instanceof ApiRequestError && cause.status === 404) {
+        if (cause.code === 'incognito_session_not_found') this.endIncognitoSession();
+        return;
+      }
+      const status = cause instanceof ApiRequestError ? cause.status : 0;
+      this.incognitoError = incognitoHttpMessage(status, this.message(cause));
+    }
+  }
+
+  leaveIncognito() {
+    this.incognitoStartToken += 1;
+    this.incognitoStarting = false;
+    void this.discardIncognitoSession(false);
+  }
+
+  discardIncognito() {
+    this.incognitoStartToken += 1;
+    this.incognitoStarting = false;
+    void this.discardIncognitoSession(false);
+  }
+
+  scrollIncognitoLatest() {
+    const element = this.incognitoMessageListElement;
+    if (!element) return;
+    element.scrollTop = element.scrollHeight;
+  }
+
+  private async discardIncognitoSession(keepActive: boolean): Promise<void> {
+    const sessionId = this.incognitoSessionId;
+    this.clearIncognitoState(keepActive);
+    if (!sessionId) return;
+    try { await deleteIncognitoSession(sessionId); }
+    catch { /* Best effort: the server expires the session on its own. */ }
+  }
+
+  private clearIncognitoState(keepActive: boolean) {
+    this.incognitoController?.abort();
+    this.incognitoController = null;
+    this.incognitoSessionId = '';
+    this.incognitoActive = keepActive;
+    this.incognitoMessages = [];
+    this.incognitoDraft = '';
+    this.incognitoRunId = '';
+    this.incognitoBusy = false;
+    this.incognitoStopping = false;
+    this.incognitoError = '';
+    this.incognitoNotice = '';
+    this.incognitoExpiresAt = 0;
+    this.incognitoLimits = null;
+    this.incognitoLastStatus = '';
+    this.incognitoPendingEvents = [];
+    this.incognitoRenderScheduled = false;
+    this.resetIncognitoLive();
+    this.syncIncognitoUnloadGuard();
+  }
+
+  private resetIncognitoLive() {
+    const live = emptyIncognitoLive();
+    this.incognitoLiveText = live.text;
+    this.incognitoLiveReasoning = live.reasoning;
+    this.incognitoLiveStatus = live.status;
+    this.incognitoLiveSequence = live.lastSequence;
+    this.incognitoUsage = live.usage;
+  }
+
+  private async monitorIncognito(runId: string) {
+    const sessionId = this.incognitoSessionId;
+    if (!sessionId) return;
+    let cursor = 0;
+    let attempts = 0;
+    while (
+      this.incognitoActive
+      && this.incognitoSessionId === sessionId
+      && this.incognitoRunId === runId
+      && this.incognitoBusy
+    ) {
+      const controller = new AbortController();
+      this.incognitoController = controller;
+      try {
+        attempts = 0;
+        const received = await streamIncognitoEvents(sessionId, cursor, controller.signal, event => {
+          if (this.incognitoSessionId !== sessionId || this.incognitoRunId !== runId) return;
+          cursor = event.sequence;
+          this.queueIncognitoEvent(event);
+        });
+        if (!received) await this.delay(150);
+      } catch (cause) {
+        if (controller.signal.aborted) return;
+        if (this.isIncognitoSessionGone(cause)) {
+          this.endIncognitoSession();
+          return;
+        }
+        attempts += 1;
+        if (attempts > 3) {
+          void cancelIncognitoRun(sessionId).catch(() => {});
+          this.flushIncognitoEvents();
+          this.incognitoLiveStatus = 'interrupted';
+          this.incognitoError = 'The incognito stream was interrupted. The session may have ended.';
+          this.finishIncognitoRun('interrupted');
+          return;
+        }
+        await this.delay(400);
+      } finally {
+        if (this.incognitoController === controller) this.incognitoController = null;
+      }
+    }
+  }
+
+  private queueIncognitoEvent(event: GenerationEvent) {
+    this.incognitoPendingEvents = [...this.incognitoPendingEvents, event];
+    const terminal = event.event.type === 'completed'
+      || event.event.type === 'cancelled'
+      || event.event.type === 'failed'
+      || event.event.type === 'interrupted';
+    if (terminal) {
+      this.flushIncognitoEvents();
+      const status = incognitoRunStatusToMessageStatus(this.incognitoLiveStatus);
+      if (status) this.finishIncognitoRun(status);
+      return;
+    }
+    this.scheduleIncognitoFlush();
+  }
+
+  private scheduleIncognitoFlush() {
+    if (this.incognitoRenderScheduled) return;
+    this.incognitoRenderScheduled = true;
+    requestAnimationFrame(() => this.flushIncognitoEvents());
+  }
+
+  private flushIncognitoEvents() {
+    this.incognitoRenderScheduled = false;
+    if (!this.incognitoPendingEvents.length) return;
+    const events = this.incognitoPendingEvents;
+    this.incognitoPendingEvents = [];
+    const next = reduceIncognitoEvents(this.incognitoLiveSnapshot(), events);
+    this.incognitoLiveText = next.text;
+    this.incognitoLiveReasoning = next.reasoning;
+    this.incognitoLiveStatus = next.status;
+    this.incognitoLiveSequence = next.lastSequence;
+    this.incognitoUsage = next.usage;
+    if (next.error) this.incognitoError = next.error;
+    if (this.incognitoBusy) {
+      const element = this.incognitoMessageListElement;
+      if (element && element.scrollHeight - element.scrollTop - element.clientHeight < 80) {
+        requestAnimationFrame(() => this.scrollIncognitoLatest());
+      }
+    }
+  }
+
+  private incognitoLiveSnapshot(): IncognitoLiveState {
+    return {
+      text: this.incognitoLiveText,
+      reasoning: this.incognitoLiveReasoning,
+      status: this.incognitoLiveStatus,
+      error: this.incognitoError,
+      lastSequence: this.incognitoLiveSequence,
+      usage: this.incognitoUsage
+    };
+  }
+
+  private finishIncognitoRun(status: IncognitoMessageStatus) {
+    this.flushIncognitoEvents();
+    const message = buildIncognitoAssistantMessage(this.incognitoLiveSnapshot(), ++this.incognitoMessageSequence, Date.now());
+    if (message) this.incognitoMessages = appendIncognitoMessage(this.incognitoMessages, message);
+    this.incognitoLastStatus = status;
+    this.incognitoBusy = false;
+    this.incognitoStopping = false;
+    this.incognitoRunId = '';
+    this.incognitoController = null;
+    this.incognitoPendingEvents = [];
+    this.incognitoRenderScheduled = false;
+    this.resetIncognitoLive();
+    this.syncIncognitoUnloadGuard();
+    void tick().then(() => this.scrollIncognitoLatest());
+  }
+
+  private endIncognitoSession() {
+    this.incognitoController?.abort();
+    this.incognitoController = null;
+    this.incognitoSessionId = '';
+    this.incognitoRunId = '';
+    this.incognitoBusy = false;
+    this.incognitoStopping = false;
+    this.incognitoMessages = [];
+    this.incognitoDraft = '';
+    this.incognitoExpiresAt = 0;
+    this.incognitoLimits = null;
+    this.incognitoError = '';
+    this.incognitoNotice = incognitoSessionEndedNotice;
+    this.incognitoLastStatus = '';
+    this.incognitoPendingEvents = [];
+    this.incognitoRenderScheduled = false;
+    this.resetIncognitoLive();
+    if (router.route.name !== 'incognito') this.incognitoActive = false;
+    this.syncIncognitoUnloadGuard();
+  }
+
+  private handleIncognitoFailure(cause: unknown) {
+    if (this.isIncognitoSessionGone(cause)) {
+      this.endIncognitoSession();
+      return;
+    }
+    const status = cause instanceof ApiRequestError ? cause.status : 0;
+    this.incognitoError = incognitoHttpMessage(status, this.message(cause));
+    this.incognitoStopping = false;
+  }
+
+  private isIncognitoSessionGone(cause: unknown): boolean {
+    return cause instanceof ApiRequestError
+      && cause.status === 404
+      && (cause.code === 'incognito_session_not_found' || cause.code === 'request_failed' || cause.code === 'stream_unavailable');
+  }
+
+  private syncIncognitoUnloadGuard() {
+    if (typeof window === 'undefined') return;
+    const shouldGuard = this.incognitoActive && this.incognitoMessages.length > 0;
+    if (shouldGuard && !this.incognitoBeforeUnloadBound) {
+      window.addEventListener('beforeunload', this.onIncognitoBeforeUnload);
+      this.incognitoBeforeUnloadBound = true;
+    } else if (!shouldGuard && this.incognitoBeforeUnloadBound) {
+      window.removeEventListener('beforeunload', this.onIncognitoBeforeUnload);
+      this.incognitoBeforeUnloadBound = false;
+    }
+  }
+
+  private onIncognitoBeforeUnload = (event: BeforeUnloadEvent) => {
+    event.preventDefault();
+    event.returnValue = '';
+  };
+
+  private onIncognitoPageHide = () => {
+    const sessionId = this.incognitoSessionId;
+    if (sessionId) void deleteIncognitoSession(sessionId, true).catch(() => {});
+  };
+
+  private onIncognitoPageShow = (event: PageTransitionEvent) => {
+    if (!event.persisted || !this.incognitoActive) return;
+    this.incognitoStartToken += 1;
+    this.incognitoStarting = false;
+    this.clearIncognitoState(false);
+    if (router.route.name === 'incognito') void this.startIncognito();
+  };
+
+  private delay(ms: number): Promise<void> {
+    return new Promise(resolve => setTimeout(resolve, ms));
   }
 
   applyEggsearchStatus(status: EggsearchStatus) {
@@ -326,6 +1263,13 @@ export class AppState {
   dispose() {
     document.removeEventListener('click', this.onDocumentClick);
     document.removeEventListener('keydown', this.onGlobalKeydown);
+    window.removeEventListener('pagehide', this.onIncognitoPageHide);
+    window.removeEventListener('pageshow', this.onIncognitoPageShow);
+    this.incognitoStartToken += 1;
+    this.incognitoStarting = false;
+    const incognitoId = this.incognitoSessionId;
+    this.clearIncognitoState(false);
+    if (incognitoId) void deleteIncognitoSession(incognitoId, true).catch(() => {});
     theme.dispose();
     router.dispose();
     for (const controller of this.monitorControllers.values()) controller.abort();
@@ -334,6 +1278,20 @@ export class AppState {
 
   async onRouteChange(route: Route) {
     this.sidebarOpen = false;
+    if (route.name !== 'incognito' && (this.incognitoActive || this.incognitoSessionId)) {
+      this.leaveIncognito();
+    }
+    if (route.name === 'incognito') {
+      if (this.selectedConversationId || this.conversationDetail) this.clearConversation();
+      this.webEvidence = [];
+      this.selectedEvidenceIds = [];
+      this.webWarnings = [];
+      this.toolActivity = '';
+      this.contextPanel = null;
+      document.title = 'Incognito chat · EggUI';
+      if (!this.incognitoActive && !this.incognitoStarting) void this.startIncognito();
+      return;
+    }
     if (route.name === 'connections') {
       document.title = 'Connections · EggUI';
       return;
@@ -473,21 +1431,25 @@ export class AppState {
   }
 
   async deleteConversation(id: string, title: string) {
-    const yes = await confirmDialog.ask({
+    const result = await confirmDialog.askWithOption({
       title: 'Delete conversation?',
       message: `“${title}” and all of its branches, drafts, and attachments will be removed. This cannot be undone.`,
       confirmLabel: 'Delete conversation',
-      danger: true
+      danger: true,
+      optionLabel: 'Also delete memories learned from this chat',
+      optionHelp: 'Off by default. Memories are kept with their source label when possible. Turning this on permanently deletes memories whose source is this chat.'
     });
-    if (!yes) return;
+    if (!result.confirmed) return;
     try {
-      await deleteConversation(id);
+      await deleteConversation(id, result.option);
       this.conversations = this.conversations.filter(item => item.id !== id);
+      if (result.option) void this.loadMemories();
+      void this.loadMemoryStatus();
       if (this.selectedConversationId === id) {
         router.navigate('/chat');
         this.clearConversation();
       }
-      toasts.success('Conversation deleted.');
+      toasts.success(result.option ? 'Conversation and its memories deleted.' : 'Conversation deleted.');
     } catch (cause) {
       this.fail(cause);
     }
@@ -1064,6 +2026,10 @@ export class AppState {
     }
   }
 
+  messageMemories(contentJson: string): MemorySourceRef[] {
+    return parseMemorySources(contentJson);
+  }
+
   messageTools(contentJson: string) {
     try {
       return (JSON.parse(contentJson) as Array<{ type?: string; name?: string }>)
@@ -1189,6 +2155,8 @@ export class AppState {
         document.title = 'Settings · EggUI';
       }
       await Promise.all([this.loadConversationList(), this.loadFolders()]);
+      void this.loadMemories();
+      void this.loadMemoryStatus();
       toasts.success('Import complete.');
     } catch (cause) {
       this.fail(cause);
@@ -1403,6 +2371,12 @@ export class AppState {
     const target = this.focusReturn;
     this.focusReturn = null;
     if (target) requestAnimationFrame(() => target.focus());
+  }
+
+  private entityList(value: string): string[] {
+    return Array.from(new Set(
+      value.split(/[,\n]/).map(item => item.trim()).filter(Boolean)
+    )).slice(0, 32);
   }
 
   private fail(cause: unknown) {
