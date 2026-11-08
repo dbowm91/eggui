@@ -1,7 +1,7 @@
 # Memory M002 — closure record
 
-Status: conditionally closed — implementation and deterministic evaluation pass;
-the working tree is not committed because the owner did not request a commit.
+Status: **closed** — implementation and deterministic evaluation pass.
+Implementation commit `293ec07` on `feat/auto-20261108-d00a2f2b`.
 
 ## Implementation scope
 
@@ -111,4 +111,3 @@ EGGUI_E2E_PORT=<free> npm --prefix web run test:e2e -> 28 passed (Chromium, one 
   prior summary intact.
 - Project-count labels in the web manager are based on the loaded list (capped
   at 100) and are labelled as such.
-- Working tree is not committed.

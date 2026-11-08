@@ -1,8 +1,7 @@
 # Memory M003 — closure record
 
-Status: conditionally closed — server/privacy evidence passes; browser evidence
-is recorded under `plans/closure/memory/003/`. The working tree is not committed
-because the owner did not request a commit.
+Status: **closed** — server/privacy and browser evidence pass. Implementation
+commit `293ec07` on `feat/auto-20261108-d00a2f2b`.
 
 ## Implementation scope
 
@@ -112,4 +111,3 @@ EGGUI_E2E_PORT=<free> npm --prefix web run test:e2e -> 28 passed (Chromium, one 
 - Process crash discards the session with no recovery, by design.
 - No live-provider incognito smoke was run; stream/cancel/error fixtures and the
   browser mock exercise the path.
-- Working tree is not committed.

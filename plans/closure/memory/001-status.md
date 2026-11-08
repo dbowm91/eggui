@@ -1,13 +1,13 @@
 # Memory M001 — closure record
 
-Status: conditionally closed — all automated acceptance evidence passes; the
-implementation is in the working tree of `feat/auto-20261108-d00a2f2b` and no
-commit has been created because the owner did not request one. Browser evidence
-is recorded under `plans/closure/memory/001/`.
+Status: **closed** — all acceptance gates pass. Implementation commit
+`293ec07` on `feat/auto-20261108-d00a2f2b`; browser evidence is recorded under
+`plans/closure/memory/001/`.
 
 ## Implementation scope
 
-- Store: migration `0009_scoped_memory.sql`, schema v9, canonical memory items,
+Implementation commit `293ec07` (implementation) and the follow-up closure
+commit. Store: migration `0009_scoped_memory.sql`, schema v9, canonical memory items,
   entities, FTS triggers and rebuild, global/project scope constraints, folder
   `memory_mode`, conversation `memory_enabled`, run memory snapshots, CRUD,
   clear, retrieval, provenance-nulling deletion and export format 3.
@@ -88,5 +88,3 @@ Playwright (Chromium) covers the full memory path:
 
 - No live provider memory-quality smoke was run; retrieval quality is measured
   lexically by the deterministic M002 corpus, not by a live model.
-- Implementation commit is pending owner action.
-- Memory settings copy is manual-only in M001; M002 adds automatic capture.

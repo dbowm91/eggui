@@ -1,6 +1,6 @@
 # Memory and Privacy Roadmap
 
-Status: M001–M003 conditionally closed (all acceptance gates pass; implementation commit pending owner action). Optional semantic retrieval (M004) is not authorized.
+Status: M001–M003 closed at implementation commit `293ec07`. All acceptance gates pass. Optional semantic retrieval (M004) is not authorized.
 Refs: `plans/000-long-term-specification.md`, `plans/001-terminology-and-domain-model.md`, `plans/002-long-term-roadmap.md`, ADR-0008.
 
 ## Purpose / owner
@@ -22,9 +22,9 @@ This subsystem does not own conversation branching, provider transport, search i
 
 ## State / dependencies
 
-- **M001 — Scoped memory foundation and explicit memories** (capability; conditionally closed). Hard: ADR-0008 accepted, Persistence M002 and Chat M005 closed. Closure: `plans/closure/memory/001-status.md`.
-- **M002 — Automatic extraction, summaries and project memory policy** (capability; conditionally closed). Hard: M001 closed. Interface: the M001 memory item, run-snapshot and source contracts. Closure: `plans/closure/memory/002-status.md`.
-- **M003 — Memory-off chats and true incognito** (capability/privacy; conditionally closed). Hard: M001 closed. Interface: M002 extraction-job skip contract. Closure: `plans/closure/memory/003-status.md`.
+- **M001 — Scoped memory foundation and explicit memories** (capability; closed). Hard: ADR-0008 accepted, Persistence M002 and Chat M005 closed. Closure: `plans/closure/memory/001-status.md`.
+- **M002 — Automatic extraction, summaries and project memory policy** (capability; closed). Hard: M001 closed. Interface: the M001 memory item, run-snapshot and source contracts. Closure: `plans/closure/memory/002-status.md`.
+- **M003 — Memory-off chats and true incognito** (capability/privacy; closed). Hard: M001 closed. Interface: M002 extraction-job skip contract. Closure: `plans/closure/memory/003-status.md`.
 - **M004 — Optional hybrid semantic retrieval and quality tuning** (not authorized). Requires a new ADR/plan after M002 evaluation demonstrates a lexical recall gap and the owner accepts embedding egress or local model cost.
 
 ## Milestones
