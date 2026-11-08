@@ -105,7 +105,7 @@ The passing suites include the profile parsers and caps, branch/newest-first sel
 - No browser test deletes an attachment and reopens the chart. The missing-source and stale-snapshot fallbacks are component-tested.
 - No captured provider-request transcript was recorded for this closure. The profile path is unit-tested, and the profile is never stored as a message part, exported, or indexed; the full attachment is not added to provider context.
 - Export/import format 4 is store-tested; no browser export/import test was run for this line.
-- Incognito chat keeps the Markdown-only renderer; query charts are not rendered there.
+- At closure, the ephemeral incognito workspace kept the Markdown-only renderer and query charts were not rendered there. Superseded 2026-11-08: ADR-0011 removed that workspace, and query charts render in every chat.
 - The 768 KiB attachment cap is unchanged; larger inputs are out of scope. There is no general code execution, SQL, join, or remote data path.
 
 ## Recommendation

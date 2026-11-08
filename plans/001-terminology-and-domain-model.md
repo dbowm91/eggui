@@ -25,8 +25,7 @@ Status: normative terms for planning and implementation.
 - **Episodic summary**: a bounded derived summary of a conversation branch or project used for continuity; it is not the canonical memory record.
 - **Memory source**: provenance linking a memory item or response to a source conversation/message/run, manual action or import. Sources may become unavailable but must not be fabricated.
 - **Memory extraction job**: bounded background work that proposes memory items and summaries after a completed run. It never runs on the response hot path and must be idempotent.
-- **Memory-off chat**: a durable saved conversation that neither reads nor creates memory, summaries or extraction jobs.
-- **Incognito session**: an ephemeral chat that neither reads nor creates memory and writes no local conversation, run, event, draft, attachment, search, summary or extraction record. It is not recoverable after close, expiry or process crash.
+- **Incognito (memory-off) chat**: a durable saved conversation whose per-conversation incognito switch is on. It neither reads nor creates memory, memory sources, summaries or extraction jobs; every other capability keeps its normal policy. The former ephemeral incognito session, its `#/incognito` route and its API were removed on 2026-11-08 under [ADR-0011](adrs/ADR-0011-incognito-means-memory-off.md); no zero-trace chat mode exists.
 
 ## Run states
 

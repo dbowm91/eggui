@@ -1,5 +1,12 @@
 # Memory M003 — Memory-off chats and true incognito
 
+> **Superseded in part (2026-11-08).** [ADR-0011](../../adrs/ADR-0011-incognito-means-memory-off.md)
+> removed the ephemeral-incognito half of this plan: the in-memory workspace, its
+> five API routes and the `#/incognito` web route are gone, and Incognito now names
+> the per-conversation memory-off state on a saved chat. The saved-chat memory-off
+> work described here shipped and remains. The body below is the historical plan
+> and is not rewritten; see `plans/closure/memory/003-status.md` for what closed.
+
 Status: **blocked** — hard dependency Memory M001 is not closed; interface dependency on M002's extraction skip contract.
 Primary class: capability with privacy invariants.
 Refs: ADR-0008, `plans/subsystems/memory-roadmap.md`, `plans/implementation/memory/001-scoped-memory-foundation.md`, `plans/implementation/memory/002-automatic-memory-and-project-policy.md`.

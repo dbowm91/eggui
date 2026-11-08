@@ -96,7 +96,7 @@ The passing suites include the A2UI envelope and caps, JSON Pointer behavior, ca
 - Axe scans ran at desktop light and dark; the 390px view was checked visually and for horizontal overflow, not with axe.
 - `TextField` pattern checks are not implemented. The accepted checks are `required`, `email`, `minLength`, and `maxLength`; a model-emitted pattern check is rejected by the validator rather than evaluated.
 - Widget state is intentionally local and is lost on reload; there is no server-side widget-state persistence.
-- Incognito chat keeps the Markdown-only renderer, so `ui` fences are not rendered there.
+- At closure, the ephemeral incognito workspace kept the Markdown-only renderer, so `ui` fences were not rendered there. Superseded 2026-11-08: ADR-0011 removed that workspace, and widgets render in every chat.
 - A `Chart` component inside an A2UI surface renders from inline values or computes a `data.query` chart, but it does not write a snapshot (recorded again in the M003 closure).
 
 ## Recommendation

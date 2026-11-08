@@ -3,13 +3,10 @@ import {
   ApiRequestError,
   addPlugin,
   callPluginTool,
-  cancelIncognitoRun,
   clearMemories,
-  createIncognitoSession,
   createMemory,
   createPluginUiSession,
   deleteConversation,
-  deleteIncognitoSession,
   deletePlugin,
   health,
   memories,
@@ -21,8 +18,6 @@ import {
   plugins,
   releasePluginUiSession,
   saveConnection,
-  startIncognitoRun,
-  streamIncognitoEvents,
   testPlugin,
   updateAppSettings,
   updateFolder,
@@ -247,108 +242,6 @@ describe('conversation memory-off patch', () => {
     expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/conversations/conversation%2F1');
     expect(fetchMock.mock.calls[0][1].method).toBe('PATCH');
     expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({ memory_enabled: false });
-  });
-});
-
-describe('incognito API', () => {
-  const limits = {
-    max_sessions: 8,
-    max_input_bytes: 1048576,
-    max_output_bytes: 2097152,
-    idle_ttl_ms: 1800000,
-    absolute_ttl_ms: 14400000
-  };
-
-  it('creates a session and returns its limits', async () => {
-    const session = { session_id: 'session-1', expires_at_ms: 10_000, limits };
-    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(session)));
-    vi.stubGlobal('fetch', fetchMock);
-    await expect(createIncognitoSession()).resolves.toEqual(session);
-    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/incognito/sessions');
-    expect(fetchMock.mock.calls[0][1].method).toBe('POST');
-    expect(fetchMock.mock.calls[0][1].body).toBe('{}');
-  });
-
-  it('starts a run with the selected model and encodes the session id', async () => {
-    const run = { run_id: 'run-1', sequence: 0 };
-    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(run)));
-    vi.stubGlobal('fetch', fetchMock);
-    await expect(startIncognitoRun('session/1', {
-      prompt: 'hello',
-      model_connection_id: 'connection-1',
-      model_id: 'model-1'
-    })).resolves.toEqual(run);
-    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/incognito/sessions/session%2F1/runs');
-    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({
-      prompt: 'hello',
-      model_connection_id: 'connection-1',
-      model_id: 'model-1'
-    });
-  });
-
-  it('cancels and deletes a session', async () => {
-    const fetchMock = vi.fn()
-      .mockResolvedValueOnce(new Response(JSON.stringify({ cancelled: true })))
-      .mockResolvedValueOnce(new Response(null, { status: 204 }));
-    vi.stubGlobal('fetch', fetchMock);
-    await expect(cancelIncognitoRun('session-1')).resolves.toEqual({ cancelled: true });
-    await expect(deleteIncognitoSession('session-1')).resolves.toBeUndefined();
-    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/incognito/sessions/session-1/cancel');
-    expect(fetchMock.mock.calls[0][1].method).toBe('POST');
-    expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/incognito/sessions/session-1');
-    expect(fetchMock.mock.calls[1][1].method).toBe('DELETE');
-  });
-
-  it('streams incognito events from a cursor', async () => {
-    const first = { version: 1, run_id: 'run-1', sequence: 1, event: { type: 'text_delta', text: 'hi' } };
-    const second = { version: 1, run_id: 'run-1', sequence: 2, event: { type: 'completed', finish_reason: 'stop' } };
-    const frames = `id: 1\ndata: ${JSON.stringify(first)}\n\nid: 2\ndata: ${JSON.stringify(second)}\n\n`;
-    const body = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(new TextEncoder().encode(frames));
-        controller.close();
-      }
-    });
-    const fetchMock = vi.fn().mockResolvedValue(new Response(body, { status: 200 }));
-    vi.stubGlobal('fetch', fetchMock);
-    const received: unknown[] = [];
-    await expect(streamIncognitoEvents('session-1', 0, new AbortController().signal, event => received.push(event)))
-      .resolves.toBe(2);
-    expect(received).toEqual([first, second]);
-    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/incognito/sessions/session-1/events?after=0');
-    expect(fetchMock.mock.calls[0][1].headers.Accept).toBe('text/event-stream');
-  });
-
-  it('surfaces a gone session without leaking the session id', async () => {
-    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
-      version: 1,
-      code: 'incognito_session_not_found',
-      message: 'That incognito session is no longer available.'
-    }), { status: 404 }));
-    vi.stubGlobal('fetch', fetchMock);
-    let thrown: unknown;
-    try {
-      await streamIncognitoEvents('secret-session-id', 0, new AbortController().signal, () => {});
-    } catch (cause) {
-      thrown = cause;
-    }
-    expect(thrown).toBeInstanceOf(ApiRequestError);
-    expect((thrown as ApiRequestError).status).toBe(404);
-    expect((thrown as ApiRequestError).code).toBe('incognito_session_not_found');
-    expect((thrown as Error).message).not.toContain('secret-session-id');
-  });
-
-  it('surfaces the bounded session limit error', async () => {
-    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
-      version: 1,
-      code: 'incognito_session_limit',
-      message: 'Close an incognito chat before starting another.'
-    }), { status: 429 }));
-    vi.stubGlobal('fetch', fetchMock);
-    await expect(createIncognitoSession()).rejects.toMatchObject({
-      status: 429,
-      code: 'incognito_session_limit'
-    });
   });
 });
 

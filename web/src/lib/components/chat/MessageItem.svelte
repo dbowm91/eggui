@@ -1,6 +1,6 @@
 <script lang="ts">
   import { DropdownMenu } from 'bits-ui';
-  import { Brain, Copy, Download, Ellipsis, GitBranch, Info, Pencil, RotateCcw, Volume2 } from '@lucide/svelte';
+  import { Copy, Download, Ellipsis, GitBranch, Info, Pencil, RotateCcw, Volume2 } from '@lucide/svelte';
   import type { Message } from '../../api';
   import { app } from '../../app-state.svelte';
   import { formatAbsoluteTimestamp } from '../../format';
@@ -50,23 +50,6 @@
       events={work.events}
       eventsTruncated={work.events_truncated}
     />
-  {/if}
-
-  {#if message.role === 'user'}
-    <div class="message-toolbar message-toolbar--user">
-      <button class="btn btn--ghost btn--sm" type="button" onclick={() => void app.editPrompt(message.id, deepResearch ? `@deepresearch ${displayContent}` : content)}>
-        <Pencil class="icon-sm" aria-hidden="true" /> Edit
-      </button>
-      <button
-        class="btn btn--ghost btn--sm"
-        type="button"
-        title={app.memoryEnabled ? 'Save a memory from this message' : 'Memory is paused in Settings'}
-        disabled={!app.memoryEnabled}
-        onclick={() => app.rememberMessage(message.id)}
-      >
-        <Brain class="icon-sm" aria-hidden="true" /> Remember this
-      </button>
-    </div>
   {/if}
 
   <div class="message-bubble">
@@ -186,6 +169,15 @@
     </div>
   {:else if message.role === 'user'}
     <div class="message-actions message-actions--user">
+      <button
+        class="btn btn--ghost btn--icon btn--sm"
+        type="button"
+        aria-label="Copy message"
+        title="Copy message"
+        onclick={() => void app.copyMessage(app.messageCopyText(displayContent, branchAttachments))}
+      >
+        <Copy class="icon-sm" aria-hidden="true" />
+      </button>
       <button
         class="btn btn--ghost btn--icon btn--sm"
         type="button"

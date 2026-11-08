@@ -4,6 +4,8 @@ Status: **closed** (2026-11-08) — hard dependency Integration M009 closed; clo
 Primary class: capability with context-isolation, citation, and provider-cost invariants.
 Refs: `plans/000-long-term-specification.md`, `plans/002-long-term-roadmap.md`, `plans/adrs/ADR-0009-adaptive-web-search-budgets-and-search-subagent.md`, ADR-0002, ADR-0005, `plans/implementation/integration/009-adaptive-web-search-budgets.md`, `plans/subsystems/integration-roadmap.md`, `architecture/search-integration.md`.
 
+Note (2026-11-08): this plan required `research` to be unavailable in the ephemeral incognito workspace. [ADR-0011](../../adrs/ADR-0011-incognito-means-memory-off.md) removed that workspace; Incognito is now per-conversation memory-off on a saved chat, and ordinary tools including `research` remain. The incognito statements below are historical.
+
 ## 1. Repository baseline
 
 Starts from the closed M009 result. At plan time the expected baseline is:

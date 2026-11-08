@@ -32,11 +32,6 @@ import {
   createPluginUiSession,
   releasePluginUiSession as releasePluginUiSessionApi,
   createConversation,
-  createIncognitoSession,
-  startIncognitoRun,
-  streamIncognitoEvents,
-  cancelIncognitoRun,
-  deleteIncognitoSession,
   editMessage as createEditMessage,
   branchMessage,
   generateFromMessage,
@@ -73,7 +68,6 @@ import {
   type AppSettings,
   type Connection,
   type GenerationEvent,
-  type IncognitoLimits,
   type Model,
   type SearchResult,
   type Folder,
@@ -110,35 +104,14 @@ import { router, type Route } from './router.svelte';
 import { theme } from './theme.svelte';
 import { renderMarkdown } from './markdown';
 import { groupConversations, type ConversationGroup } from './format';
-import { hasDeepResearchMention, splitDeepResearchMention, withoutDeepResearchMention } from './tools';
-import {
-  appendIncognitoMessage,
-  buildIncognitoAssistantMessage,
-  createIncognitoMessage,
-  emptyIncognitoLive,
-  incognitoHttpMessage,
-  incognitoPromptLimitMessage,
-  incognitoRunStatusToMessageStatus,
-  incognitoSessionEndedNotice,
-  reduceIncognitoEvents,
-  type IncognitoLiveState,
-  type IncognitoMessage,
-  type IncognitoMessageStatus,
-  type IncognitoRunStatus,
-  type IncognitoUsage
-} from './incognito';
+import { splitDeepResearchMention } from './tools';
 import {
   countProjectMemories,
   emptyMemoryDraft,
   memoryDraftErrorMessages,
   memoryListLimit,
   memoryModeLabels,
-  memoryScopeForConversation,
-  memorySourceExcerptLimitBytes,
-  memorySourceLabelLimitBytes,
   parseMemorySources,
-  titleFromMessage,
-  truncateUtf8,
   type MemoryDraft,
   type ProjectMemoryCount
 } from './memory';
@@ -353,30 +326,6 @@ export class AppState {
   pluginBusyId = $state('');
   pluginsLoaded = $state(false);
 
-  incognitoActive = $state(false);
-  /**
-   * Bearer-like secret. In-memory only: never render it, put it in the URL or
-   * history, or persist it to localStorage/sessionStorage/IndexedDB.
-   */
-  incognitoSessionId = $state('');
-  incognitoMessages = $state<IncognitoMessage[]>([]);
-  incognitoLiveText = $state('');
-  incognitoLiveReasoning = $state('');
-  incognitoLiveStatus = $state<IncognitoRunStatus>('idle');
-  incognitoLiveSequence = $state(0);
-  incognitoUsage = $state<IncognitoUsage>({ input: null, output: null });
-  incognitoRunId = $state('');
-  incognitoBusy = $state(false);
-  incognitoStopping = $state(false);
-  incognitoStarting = $state(false);
-  incognitoError = $state('');
-  incognitoNotice = $state('');
-  incognitoExpiresAt = $state(0);
-  incognitoLimits = $state<IncognitoLimits | null>(null);
-  incognitoDraft = $state('');
-  incognitoLastStatus = $state<IncognitoMessageStatus | ''>('');
-  incognitoMessageListElement = $state<HTMLDivElement | undefined>(undefined);
-
   searchQuery = $state('');
   searchResults = $state<SearchResult[]>([]);
   searchOffset = $state(0);
@@ -411,12 +360,6 @@ export class AppState {
   private generationPollTimer: ReturnType<typeof setInterval> | undefined;
   private monitorControllers = new Map<string, AbortController>();
   private snapshotWrites = new Set<string>();
-  private incognitoController: AbortController | null = null;
-  private incognitoPendingEvents: GenerationEvent[] = [];
-  private incognitoRenderScheduled = false;
-  private incognitoMessageSequence = 0;
-  private incognitoStartToken = 0;
-  private incognitoBeforeUnloadBound = false;
   private memoryLoadToken = 0;
   private memoryStatusToken = 0;
   private started = false;
@@ -479,17 +422,6 @@ export class AppState {
       && Boolean(this.selectedModelId)
       && Boolean(splitDeepResearchMention(this.messageDraft).content.trim())
       && !this.isGenerating;
-  }
-
-  get canSendIncognito(): boolean {
-    return this.online
-      && this.incognitoActive
-      && Boolean(this.incognitoSessionId)
-      && Boolean(this.selectedConnectionId)
-      && Boolean(this.selectedModelId)
-      && Boolean(this.incognitoDraft.trim())
-      && !this.incognitoBusy
-      && !this.incognitoStarting;
   }
 
   get conversationMemoryOn(): boolean {
@@ -566,8 +498,6 @@ export class AppState {
     router.init();
     document.addEventListener('click', this.onDocumentClick);
     document.addEventListener('keydown', this.onGlobalKeydown);
-    window.addEventListener('pagehide', this.onIncognitoPageHide);
-    window.addEventListener('pageshow', this.onIncognitoPageShow);
     this.defaultModel = this.readStorage('eggui.defaultModel') ?? '';
     try {
       const storedFavorites = this.readStorage('eggui.favoriteModels');
@@ -936,37 +866,6 @@ export class AppState {
     this.memoryEditorOpen = true;
   }
 
-  rememberMessage(messageId: string) {
-    if (!this.memoryEnabled) {
-      toasts.warning('Memory is paused. Resume memory in Settings before remembering this message.');
-      return;
-    }
-    const detail = this.conversationDetail;
-    const message = detail?.messages.find(item => item.id === messageId);
-    if (!detail || !message || message.role !== 'user') return;
-    const rawContent = this.messageContent(message.content_json);
-    const tools = this.messageTools(message.content_json);
-    const content = tools.includes('deepresearch') || hasDeepResearchMention(rawContent)
-      ? withoutDeepResearchMention(rawContent)
-      : rawContent;
-    const conversation = detail.conversation;
-    const defaults = memoryScopeForConversation(conversation);
-    this.memoryDraft = {
-      ...emptyMemoryDraft(defaults.scope, defaults.folderId),
-      scopeLocked: true,
-      title: titleFromMessage(content),
-      content,
-      origin: 'explicit',
-      sourceConversationId: conversation.id,
-      sourceMessageId: message.id,
-      sourceLabel: truncateUtf8(conversation.title, memorySourceLabelLimitBytes).trim() || null,
-      sourceExcerpt: truncateUtf8(content.trim(), memorySourceExcerptLimitBytes).trim() || null
-    };
-    this.memoryEditorError = '';
-    this.memoryEditorSaving = false;
-    this.memoryEditorOpen = true;
-  }
-
   closeMemoryEditor() {
     this.memoryEditorOpen = false;
     this.memoryEditorError = '';
@@ -1135,7 +1034,7 @@ export class AppState {
     const conversation = this.currentConversation;
     if (!conversation || this.memoryToggleBusy) return;
     if (this.isGenerating) {
-      toasts.warning('Wait for the current response to finish before changing memory for this chat.');
+      toasts.warning('Wait for the current response to finish before changing incognito for this chat.');
       return;
     }
     const previous = conversation.memory_enabled;
@@ -1165,367 +1064,13 @@ export class AppState {
     try {
       await Promise.all([this.refreshCurrentConversation(), this.loadConversationList()]);
       toasts.success(enabled
-        ? 'Memory is on for this conversation. New responses may use eligible memories.'
-        : 'Memory is off for this conversation. Future responses will not use or create memory; this chat stays saved and searchable.');
+        ? 'Incognito is off. New responses may use eligible memories.'
+        : 'Incognito is on. Future responses will not use or create memory; this chat stays saved and searchable.');
     } catch (cause) {
       this.fail(cause);
     } finally {
       this.memoryToggleBusy = false;
     }
-  }
-
-  async startIncognito() {
-    if (this.incognitoStarting) return;
-    const token = ++this.incognitoStartToken;
-    const onIncognitoRoute = router.route.name === 'incognito';
-    this.incognitoStarting = true;
-    if (onIncognitoRoute) this.incognitoActive = true;
-    this.incognitoError = '';
-    this.incognitoNotice = '';
-    try {
-      if (this.incognitoSessionId) {
-        await this.discardIncognitoSession(onIncognitoRoute);
-        if (token !== this.incognitoStartToken) return;
-      }
-      const session = await createIncognitoSession();
-      if (token !== this.incognitoStartToken) {
-        void deleteIncognitoSession(session.session_id).catch(() => {});
-        return;
-      }
-      this.incognitoSessionId = session.session_id;
-      this.incognitoExpiresAt = session.expires_at_ms;
-      this.incognitoLimits = session.limits;
-      this.incognitoActive = true;
-      this.incognitoMessages = [];
-      this.incognitoDraft = '';
-      this.incognitoRunId = '';
-      this.incognitoBusy = false;
-      this.incognitoStopping = false;
-      this.incognitoLastStatus = '';
-      this.incognitoMessageSequence = 0;
-      this.incognitoError = '';
-      this.incognitoNotice = '';
-      this.resetIncognitoLive();
-      this.syncIncognitoUnloadGuard();
-      if (router.route.name !== 'incognito') router.navigate('/incognito');
-    } catch (cause) {
-      if (token !== this.incognitoStartToken) return;
-      const status = cause instanceof ApiRequestError ? cause.status : 0;
-      const message = incognitoHttpMessage(status, this.message(cause));
-      this.incognitoError = message;
-      this.incognitoActive = onIncognitoRoute;
-      toasts.error(message);
-    } finally {
-      if (token === this.incognitoStartToken) this.incognitoStarting = false;
-    }
-  }
-
-  async sendIncognito(event?: SubmitEvent) {
-    event?.preventDefault();
-    if (this.incognitoBusy || this.incognitoStarting) return;
-    if (!this.incognitoSessionId) {
-      this.incognitoError = incognitoSessionEndedNotice;
-      return;
-    }
-    if (!this.selectedConnectionId || !this.selectedModelId) {
-      this.incognitoError = 'Choose a connection and model before sending an incognito message.';
-      return;
-    }
-    const prompt = this.incognitoDraft;
-    if (!prompt.trim()) return;
-    const inputLimit = this.incognitoLimits?.max_input_bytes;
-    if (inputLimit && new TextEncoder().encode(prompt).length > inputLimit) {
-      this.incognitoError = incognitoPromptLimitMessage;
-      return;
-    }
-    const sessionId = this.incognitoSessionId;
-    this.incognitoError = '';
-    this.incognitoNotice = '';
-    this.incognitoLastStatus = '';
-    this.resetIncognitoLive();
-    const userMessage = createIncognitoMessage('user', prompt, Date.now(), ++this.incognitoMessageSequence);
-    this.incognitoMessages = appendIncognitoMessage(this.incognitoMessages, userMessage);
-    this.incognitoDraft = '';
-    this.syncIncognitoUnloadGuard();
-    this.incognitoBusy = true;
-    this.incognitoStopping = false;
-    try {
-      const run = await startIncognitoRun(sessionId, {
-        prompt,
-        model_connection_id: this.selectedConnectionId,
-        model_id: this.selectedModelId
-      });
-      if (this.incognitoSessionId !== sessionId) return;
-      this.incognitoRunId = run.run_id;
-      await tick();
-      this.scrollIncognitoLatest();
-      void this.monitorIncognito(run.run_id);
-    } catch (cause) {
-      if (this.incognitoSessionId !== sessionId) return;
-      this.incognitoBusy = false;
-      this.incognitoRunId = '';
-      this.incognitoMessages = this.incognitoMessages.filter(item => item.id !== userMessage.id);
-      this.syncIncognitoUnloadGuard();
-      if (!this.incognitoDraft) this.incognitoDraft = prompt;
-      this.handleIncognitoFailure(cause);
-    }
-  }
-
-  async stopIncognito() {
-    const sessionId = this.incognitoSessionId;
-    const runId = this.incognitoRunId;
-    if (!sessionId || !runId || this.incognitoStopping) return;
-    this.incognitoStopping = true;
-    try {
-      await cancelIncognitoRun(sessionId);
-    } catch (cause) {
-      if (this.incognitoSessionId !== sessionId) return;
-      this.incognitoStopping = false;
-      if (cause instanceof ApiRequestError && cause.status === 404) {
-        if (cause.code === 'incognito_session_not_found') this.endIncognitoSession();
-        return;
-      }
-      const status = cause instanceof ApiRequestError ? cause.status : 0;
-      this.incognitoError = incognitoHttpMessage(status, this.message(cause));
-    }
-  }
-
-  leaveIncognito() {
-    this.incognitoStartToken += 1;
-    this.incognitoStarting = false;
-    void this.discardIncognitoSession(false);
-  }
-
-  discardIncognito() {
-    this.incognitoStartToken += 1;
-    this.incognitoStarting = false;
-    void this.discardIncognitoSession(false);
-  }
-
-  scrollIncognitoLatest() {
-    const element = this.incognitoMessageListElement;
-    if (!element) return;
-    element.scrollTop = element.scrollHeight;
-  }
-
-  private async discardIncognitoSession(keepActive: boolean): Promise<void> {
-    const sessionId = this.incognitoSessionId;
-    this.clearIncognitoState(keepActive);
-    if (!sessionId) return;
-    try { await deleteIncognitoSession(sessionId); }
-    catch { /* Best effort: the server expires the session on its own. */ }
-  }
-
-  private clearIncognitoState(keepActive: boolean) {
-    this.incognitoController?.abort();
-    this.incognitoController = null;
-    this.incognitoSessionId = '';
-    this.incognitoActive = keepActive;
-    this.incognitoMessages = [];
-    this.incognitoDraft = '';
-    this.incognitoRunId = '';
-    this.incognitoBusy = false;
-    this.incognitoStopping = false;
-    this.incognitoError = '';
-    this.incognitoNotice = '';
-    this.incognitoExpiresAt = 0;
-    this.incognitoLimits = null;
-    this.incognitoLastStatus = '';
-    this.incognitoPendingEvents = [];
-    this.incognitoRenderScheduled = false;
-    this.resetIncognitoLive();
-    this.syncIncognitoUnloadGuard();
-  }
-
-  private resetIncognitoLive() {
-    const live = emptyIncognitoLive();
-    this.incognitoLiveText = live.text;
-    this.incognitoLiveReasoning = live.reasoning;
-    this.incognitoLiveStatus = live.status;
-    this.incognitoLiveSequence = live.lastSequence;
-    this.incognitoUsage = live.usage;
-  }
-
-  private async monitorIncognito(runId: string) {
-    const sessionId = this.incognitoSessionId;
-    if (!sessionId) return;
-    let cursor = 0;
-    let attempts = 0;
-    while (
-      this.incognitoActive
-      && this.incognitoSessionId === sessionId
-      && this.incognitoRunId === runId
-      && this.incognitoBusy
-    ) {
-      const controller = new AbortController();
-      this.incognitoController = controller;
-      try {
-        attempts = 0;
-        const received = await streamIncognitoEvents(sessionId, cursor, controller.signal, event => {
-          if (this.incognitoSessionId !== sessionId || this.incognitoRunId !== runId) return;
-          cursor = event.sequence;
-          this.queueIncognitoEvent(event);
-        });
-        if (!received) await this.delay(150);
-      } catch (cause) {
-        if (controller.signal.aborted) return;
-        if (this.isIncognitoSessionGone(cause)) {
-          this.endIncognitoSession();
-          return;
-        }
-        attempts += 1;
-        if (attempts > 3) {
-          void cancelIncognitoRun(sessionId).catch(() => {});
-          this.flushIncognitoEvents();
-          this.incognitoLiveStatus = 'interrupted';
-          this.incognitoError = 'The incognito stream was interrupted. The session may have ended.';
-          this.finishIncognitoRun('interrupted');
-          return;
-        }
-        await this.delay(400);
-      } finally {
-        if (this.incognitoController === controller) this.incognitoController = null;
-      }
-    }
-  }
-
-  private queueIncognitoEvent(event: GenerationEvent) {
-    this.incognitoPendingEvents = [...this.incognitoPendingEvents, event];
-    const terminal = event.event.type === 'completed'
-      || event.event.type === 'cancelled'
-      || event.event.type === 'failed'
-      || event.event.type === 'interrupted';
-    if (terminal) {
-      this.flushIncognitoEvents();
-      const status = incognitoRunStatusToMessageStatus(this.incognitoLiveStatus);
-      if (status) this.finishIncognitoRun(status);
-      return;
-    }
-    this.scheduleIncognitoFlush();
-  }
-
-  private scheduleIncognitoFlush() {
-    if (this.incognitoRenderScheduled) return;
-    this.incognitoRenderScheduled = true;
-    requestAnimationFrame(() => this.flushIncognitoEvents());
-  }
-
-  private flushIncognitoEvents() {
-    this.incognitoRenderScheduled = false;
-    if (!this.incognitoPendingEvents.length) return;
-    const events = this.incognitoPendingEvents;
-    this.incognitoPendingEvents = [];
-    const next = reduceIncognitoEvents(this.incognitoLiveSnapshot(), events);
-    this.incognitoLiveText = next.text;
-    this.incognitoLiveReasoning = next.reasoning;
-    this.incognitoLiveStatus = next.status;
-    this.incognitoLiveSequence = next.lastSequence;
-    this.incognitoUsage = next.usage;
-    if (next.error) this.incognitoError = next.error;
-    if (this.incognitoBusy) {
-      const element = this.incognitoMessageListElement;
-      if (element && element.scrollHeight - element.scrollTop - element.clientHeight < 80) {
-        requestAnimationFrame(() => this.scrollIncognitoLatest());
-      }
-    }
-  }
-
-  private incognitoLiveSnapshot(): IncognitoLiveState {
-    return {
-      text: this.incognitoLiveText,
-      reasoning: this.incognitoLiveReasoning,
-      status: this.incognitoLiveStatus,
-      error: this.incognitoError,
-      lastSequence: this.incognitoLiveSequence,
-      usage: this.incognitoUsage
-    };
-  }
-
-  private finishIncognitoRun(status: IncognitoMessageStatus) {
-    this.flushIncognitoEvents();
-    const message = buildIncognitoAssistantMessage(this.incognitoLiveSnapshot(), ++this.incognitoMessageSequence, Date.now());
-    if (message) this.incognitoMessages = appendIncognitoMessage(this.incognitoMessages, message);
-    this.incognitoLastStatus = status;
-    this.incognitoBusy = false;
-    this.incognitoStopping = false;
-    this.incognitoRunId = '';
-    this.incognitoController = null;
-    this.incognitoPendingEvents = [];
-    this.incognitoRenderScheduled = false;
-    this.resetIncognitoLive();
-    this.syncIncognitoUnloadGuard();
-    void tick().then(() => this.scrollIncognitoLatest());
-  }
-
-  private endIncognitoSession() {
-    this.incognitoController?.abort();
-    this.incognitoController = null;
-    this.incognitoSessionId = '';
-    this.incognitoRunId = '';
-    this.incognitoBusy = false;
-    this.incognitoStopping = false;
-    this.incognitoMessages = [];
-    this.incognitoDraft = '';
-    this.incognitoExpiresAt = 0;
-    this.incognitoLimits = null;
-    this.incognitoError = '';
-    this.incognitoNotice = incognitoSessionEndedNotice;
-    this.incognitoLastStatus = '';
-    this.incognitoPendingEvents = [];
-    this.incognitoRenderScheduled = false;
-    this.resetIncognitoLive();
-    if (router.route.name !== 'incognito') this.incognitoActive = false;
-    this.syncIncognitoUnloadGuard();
-  }
-
-  private handleIncognitoFailure(cause: unknown) {
-    if (this.isIncognitoSessionGone(cause)) {
-      this.endIncognitoSession();
-      return;
-    }
-    const status = cause instanceof ApiRequestError ? cause.status : 0;
-    this.incognitoError = incognitoHttpMessage(status, this.message(cause));
-    this.incognitoStopping = false;
-  }
-
-  private isIncognitoSessionGone(cause: unknown): boolean {
-    return cause instanceof ApiRequestError
-      && cause.status === 404
-      && (cause.code === 'incognito_session_not_found' || cause.code === 'request_failed' || cause.code === 'stream_unavailable');
-  }
-
-  private syncIncognitoUnloadGuard() {
-    if (typeof window === 'undefined') return;
-    const shouldGuard = this.incognitoActive && this.incognitoMessages.length > 0;
-    if (shouldGuard && !this.incognitoBeforeUnloadBound) {
-      window.addEventListener('beforeunload', this.onIncognitoBeforeUnload);
-      this.incognitoBeforeUnloadBound = true;
-    } else if (!shouldGuard && this.incognitoBeforeUnloadBound) {
-      window.removeEventListener('beforeunload', this.onIncognitoBeforeUnload);
-      this.incognitoBeforeUnloadBound = false;
-    }
-  }
-
-  private onIncognitoBeforeUnload = (event: BeforeUnloadEvent) => {
-    event.preventDefault();
-    event.returnValue = '';
-  };
-
-  private onIncognitoPageHide = () => {
-    const sessionId = this.incognitoSessionId;
-    if (sessionId) void deleteIncognitoSession(sessionId, true).catch(() => {});
-  };
-
-  private onIncognitoPageShow = (event: PageTransitionEvent) => {
-    if (!event.persisted || !this.incognitoActive) return;
-    this.incognitoStartToken += 1;
-    this.incognitoStarting = false;
-    this.clearIncognitoState(false);
-    if (router.route.name === 'incognito') void this.startIncognito();
-  };
-
-  private delay(ms: number): Promise<void> {
-    return new Promise(resolve => setTimeout(resolve, ms));
   }
 
   applyEggsearchStatus(status: EggsearchStatus) {
@@ -1554,13 +1099,6 @@ export class AppState {
   dispose() {
     document.removeEventListener('click', this.onDocumentClick);
     document.removeEventListener('keydown', this.onGlobalKeydown);
-    window.removeEventListener('pagehide', this.onIncognitoPageHide);
-    window.removeEventListener('pageshow', this.onIncognitoPageShow);
-    this.incognitoStartToken += 1;
-    this.incognitoStarting = false;
-    const incognitoId = this.incognitoSessionId;
-    this.clearIncognitoState(false);
-    if (incognitoId) void deleteIncognitoSession(incognitoId, true).catch(() => {});
     theme.dispose();
     router.dispose();
     if (this.generationPollTimer) clearInterval(this.generationPollTimer);
@@ -1570,20 +1108,6 @@ export class AppState {
 
   async onRouteChange(route: Route) {
     this.sidebarOpen = false;
-    if (route.name !== 'incognito' && (this.incognitoActive || this.incognitoSessionId)) {
-      this.leaveIncognito();
-    }
-    if (route.name === 'incognito') {
-      if (this.selectedConversationId || this.conversationDetail) this.clearConversation();
-      this.webEvidence = [];
-      this.selectedEvidenceIds = [];
-      this.webWarnings = [];
-      this.toolActivity = '';
-      this.contextPanel = null;
-      document.title = 'Incognito chat · EggUI';
-      if (!this.incognitoActive && !this.incognitoStarting) void this.startIncognito();
-      return;
-    }
     if (route.name === 'connections') {
       document.title = 'Connections · EggUI';
       return;

@@ -21,7 +21,7 @@ Refs: ADR-0008, `plans/subsystems/memory-roadmap.md`, `plans/000-long-term-speci
 
 Deliver the first user-visible memory slice: durable, owner-controlled memory items scoped globally or to a project; manual creation, editing, deletion and clearing; local lexical retrieval; automatic prompt injection as bounded reference context; visible memory sources; and portable export/import.
 
-This milestone proves the storage, scope, prompt and transparency contracts before adding automatic extraction. A user must be able to say “remember this” from a chat, see the item in Memory settings, start another eligible chat and observe that the remembered fact informed the response, without any project or global leakage.
+This milestone proves the storage, scope, prompt and transparency contracts before adding automatic extraction. A user must be able to say “remember this” from a chat, see the item in Memory settings, start another eligible chat and observe that the remembered fact informed the response, without any project or global leakage. (The per-message action was removed on 2026-11-08; the manual editor and automatic capture remain.)
 
 ## 3. Readiness and typed dependencies
 
@@ -132,7 +132,7 @@ Add canonical memory storage and scope metadata. The implementation may choose e
 
 - Add memory routes and typed frontend API methods.
 - Add a Memory card in Settings with pause/resume, list/search/filter, add, edit, delete and clear.
-- Add a “Remember this” action to user messages. It opens a prefilled editor; scope defaults to the current project for project chats and global otherwise. Project chats cannot create global memory from the action.
+- Add a “Remember this” action to user messages. It opens a prefilled editor; scope defaults to the current project for project chats and global otherwise. Project chats cannot create global memory from the action. (Removed 2026-11-08; memory is written by automatic capture or Settings → Memory.)
 - Warn when an explicit item is marked sensitive and refuse credential-like secrets; manual sensitive storage remains an intentional owner action.
 - Add a memory-used disclosure under assistant responses, with accessible item labels and an explanation that memories may be stale.
 - Add empty, loading, error, over-limit and deleted-source states.

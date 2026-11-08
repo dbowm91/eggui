@@ -4,13 +4,10 @@
     Archive,
     ArchiveRestore,
     Cable,
-    ChevronDown,
     ChevronUp,
-    EyeOff,
     Folder,
     FolderPlus,
     LoaderCircle,
-    MessageSquare,
     MoreHorizontal,
     Pencil,
     Pin,
@@ -118,23 +115,6 @@
       <Button variant="primary" onclick={() => void app.newConversation()}>
         <Plus class="icon" aria-hidden="true" /> New chat
       </Button>
-      <DropdownMenu.Root>
-        <DropdownMenu.Trigger
-          class="btn btn--primary btn--icon sidebar-new-chat-menu"
-          aria-label="More new chat options"
-          title="More new chat options"
-        >
-          <ChevronDown class="icon-sm" aria-hidden="true" />
-        </DropdownMenu.Trigger>
-        <DropdownMenu.ContentStatic class="menu-content menu-content--static">
-          <DropdownMenu.Item class="menu-item" onclick={() => void app.newConversation()}>
-            <MessageSquare class="icon-sm" aria-hidden="true" /> New chat
-          </DropdownMenu.Item>
-          <DropdownMenu.Item class="menu-item" onclick={() => void app.startIncognito()}>
-            <EyeOff class="icon-sm" aria-hidden="true" /> Incognito chat
-          </DropdownMenu.Item>
-        </DropdownMenu.ContentStatic>
-      </DropdownMenu.Root>
     </div>
 
     <button class="btn sidebar-search" type="button" onclick={() => app.openSearchDialog()}>

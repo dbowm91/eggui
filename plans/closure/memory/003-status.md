@@ -1,5 +1,12 @@
 # Memory M003 — closure record
 
+> **Superseded in part (2026-11-08).** [ADR-0011](../../adrs/ADR-0011-incognito-means-memory-off.md)
+> removed the ephemeral incognito workspace described below:
+> `crates/eggui-server/src/incognito.rs`, its five routes and the `#/incognito` web
+> route are gone, and Incognito now names the per-conversation memory-off state on a
+> saved chat. The saved-chat memory-off evidence below still describes shipped
+> behavior. The body is retained as a historical record and is not rewritten.
+
 Status: **closed** — server/privacy and browser evidence pass. Implementation
 commit `293ec07` on `feat/auto-20261108-d00a2f2b`.
 
