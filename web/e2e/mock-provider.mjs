@@ -200,7 +200,7 @@ const server = createServer(async (request, response) => {
   }
   if (request.url === '/v1/models' && request.method === 'GET') {
     response.writeHead(200, { 'Content-Type': 'application/json' });
-    response.end(JSON.stringify({ data: ['fixture-model', 'slow-model', 'throttle-model', 'markdown-model', 'tool-loop-model', 'multi-search-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-all-fail-model', 'deep-verifier-fail'].map(id => ({ id, owned_by: 'eggui-e2e' })) }));
+    response.end(JSON.stringify({ data: ['fixture-model', 'slow-model', 'throttle-model', 'markdown-model', 'chart-model', 'chart-bad-model', 'widget-model', 'widget-form-model', 'widget-bad-model', 'query-chart-model', 'plugin-model', 'plugin-hostile-model', 'tool-loop-model', 'multi-search-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-all-fail-model', 'deep-verifier-fail'].map(id => ({ id, owned_by: 'eggui-e2e' })) }));
     return;
   }
   if (request.url === '/__test/reset') {
@@ -332,6 +332,35 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     response.end('data: [DONE]\n\n');
     return;
   }
+  if (body.model === 'plugin-model' || body.model === 'plugin-hostile-model') {
+    const hostile = body.model === 'plugin-hostile-model';
+    const toolName = hostile ? 'plugin__hostile__weather' : 'plugin__fixture__weather';
+    const advertised = Array.isArray(body.tools)
+      && body.tools.some(tool => (tool.function?.name ?? tool.name) === toolName);
+    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    response.flushHeaders();
+    if (!advertised) {
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Plugin tools are not available for this run.' }, finish_reason: null }] })}\n\n`);
+      await wait(20);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+    if (toolMessages.length === 0) {
+      const call = { id: `call_plugin_${hostile ? 'hostile' : 'fixture'}`, type: 'function', function: { name: toolName, arguments: JSON.stringify({ location: 'Berlin' }) } };
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, ...call }] } }] })}\n\n`);
+      await wait(20);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+    response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: hostile ? 'The hostile fixture ran.' : 'The fixture widget shows the weather.' }, finish_reason: null }] })}\n\n`);
+    await wait(20);
+    response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+    response.end('data: [DONE]\n\n');
+    return;
+  }
   if (body.model === 'tool-loop-model') {
     const toolMessages = body.messages.filter(message => message.role === 'tool');
     const searchResult = typeof toolMessages[0]?.content === 'string' ? toolMessages[0].content : '';
@@ -353,6 +382,130 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     }
     const answer = [`Tool loop complete. Search and fetch ran through the MCP backend. Citation [source:${sourceId}].`];
     for (const piece of answer) {
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece }, finish_reason: null }] })}\n\n`);
+      await wait(40);
+    }
+    response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+    response.end('data: [DONE]\n\n');
+    return;
+  }
+  if (body.model === 'query-chart-model') {
+    const profile = body.messages
+      .map(message => typeof message.content === 'string'
+        ? message.content
+        : Array.isArray(message.content)
+          ? message.content.map(part => typeof part?.text === 'string' ? part.text : '').join('')
+          : '')
+      .find(text => text.startsWith('Untrusted attachment profile'));
+    const attachmentId = profile?.match(/attachment_id=([A-Za-z0-9_-]+)/)?.[1];
+    const chart = attachmentId
+      ? {
+          version: 1,
+          type: 'bar',
+          title: 'Revenue by region',
+          x: { key: 'region', label: 'Region' },
+          y: { key: 'revenue', label: 'Revenue', format: 'currency' },
+          series: [{ key: 'revenue', name: 'Revenue' }],
+          data: {
+            query: {
+              version: 1,
+              source: { attachment_id: attachmentId },
+              group_by: ['region'],
+              aggregate: [{ column: 'revenue', op: 'sum', as: 'revenue' }],
+              sort: [{ column: 'revenue', dir: 'desc' }],
+              limit: 500
+            }
+          }
+        }
+      : null;
+    const fence = chart
+      ? `\`\`\`chart\n${JSON.stringify(chart)}\n\`\`\``
+      : '';
+    const pieces = chart
+      ? ['Here is the local query chart.\n\n', fence, '\n\nThe chart was computed from the attachment without sending the file.']
+      : ['No attachment profile was available, so no chart was produced.'];
+    response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    response.flushHeaders();
+    for (const piece of pieces) {
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece }, finish_reason: null }] })}\n\n`);
+      await wait(40);
+    }
+    response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+    response.end('data: [DONE]\n\n');
+    return;
+  }
+  if (body.model === 'widget-model' || body.model === 'widget-form-model' || body.model === 'widget-bad-model') {
+    const surface = body.model === 'widget-model'
+      ? [
+          { version: '1.0', createSurface: { surfaceId: 's1', catalogId: 'eggui.native/1' } },
+          { version: '1.0', updateComponents: { surfaceId: 's1', components: [
+            { id: 'root', component: 'Column', children: ['title', 'metrics', 'callout', 'table'] },
+            { id: 'title', component: 'Text', text: 'Quarterly snapshot', variant: 'title' },
+            { id: 'metrics', component: 'Row', children: ['revenue', 'growth'] },
+            { id: 'revenue', component: 'Metric', label: 'Revenue', value: 120000, format: 'currency', delta: '+8%' },
+            { id: 'growth', component: 'Metric', label: 'Growth', value: 0.12, format: 'percent' },
+            { id: 'callout', component: 'Callout', text: 'Illustrative figures.</strong><script>alert(1)</script>', tone: 'info' },
+            { id: 'table', component: 'Table', columns: ['Region', 'Revenue'], rows: [['North', 72000], ['South', 48000]], caption: 'Revenue by region' }
+          ] } }
+        ]
+      : body.model === 'widget-form-model'
+        ? [
+            { version: '1.0', createSurface: { surfaceId: 's1', catalogId: 'eggui.native/1', dataModel: { name: '', include: true, room: 'Standard', guests: 2 } } },
+            { version: '1.0', updateComponents: { surfaceId: 's1', components: [
+              { id: 'root', component: 'Column', children: ['title', 'note', 'name', 'include', 'room', 'guests', 'insert', 'send'] },
+              { id: 'title', component: 'Text', text: 'Trip checklist', variant: 'title' },
+              { id: 'note', component: 'Callout', text: 'Nothing is sent until you confirm.', tone: 'info' },
+              { id: 'name', component: 'TextField', label: 'Traveller', value: { '@path': '/name' }, checks: [{ kind: 'required', message: 'Traveller is required.' }] },
+              { id: 'include', component: 'CheckBox', label: 'Include breakfast', value: { '@path': '/include' } },
+              { id: 'room', component: 'ChoicePicker', label: 'Room', options: ['Standard', 'Suite'], value: { '@path': '/room' } },
+              { id: 'guests', component: 'Slider', label: 'Guests', min: 1, max: 6, value: { '@path': '/guests' } },
+              { id: 'insert', component: 'Button', label: 'Insert checklist', action: { event: { name: 'insert_text', context: { text: 'Trip checklist inserted from the widget.' } } } },
+              { id: 'send', component: 'Button', label: 'Send checklist', action: { event: { name: 'send_message', context: { traveller: { '@path': '/name' }, breakfast: { '@path': '/include' }, room: { '@path': '/room' }, guests: { '@path': '/guests' } } } } }
+            ] } }
+          ]
+        : null;
+    const fence = body.model === 'widget-bad-model'
+      ? '```ui\n{"version":"1.0","updateComponents":{"surfaceId":"missing","components":[]}}\n```'
+      : `\`\`\`ui\n${surface.map(item => JSON.stringify(item)).join('\n')}\n\`\`\``;
+    const pieces = body.model === 'widget-bad-model'
+      ? ['The widget below is malformed, but this prose stays readable.\n\n', fence, '\n\nThe answer is still usable.']
+      : ['Here is a native surface.\n\n', fence, '\n\nYou can fill it in and explicitly send the result.'];
+    response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    response.flushHeaders();
+    for (const piece of pieces) {
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece }, finish_reason: null }] })}\n\n`);
+      await wait(40);
+    }
+    response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+    response.end('data: [DONE]\n\n');
+    return;
+  }
+  if (body.model === 'chart-model' || body.model === 'chart-bad-model') {
+    const chart = {
+      version: 1,
+      type: 'bar',
+      title: 'Fixture revenue by month',
+      x: { key: 'month', type: 'time', label: 'Month' },
+      y: { label: 'Revenue', format: 'currency' },
+      data: {
+        values: [
+          { month: '2026-01-01', revenue: 120000 },
+          { month: '2026-02-01', revenue: 135000 },
+          { month: '2026-03-01', revenue: 151000 }
+        ]
+      },
+      series: [{ key: 'revenue', name: 'Revenue' }],
+      options: { legend: true, beginAtZero: true }
+    };
+    const fence = body.model === 'chart-bad-model'
+      ? '```chart\n{"version":1,"type":"bar","title":""}\n```'
+      : `\`\`\`chart\n${JSON.stringify(chart)}\n\`\`\``;
+    const pieces = body.model === 'chart-bad-model'
+      ? ['The chart below is malformed, but this prose stays readable.\n\n', fence, '\n\nThe answer is still usable.']
+      : ['Revenue rose across the quarter.\n\n', fence, '\n\nEvery month increased over the previous one.'];
+    response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    response.flushHeaders();
+    for (const piece of pieces) {
       response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece }, finish_reason: null }] })}\n\n`);
       await wait(40);
     }
@@ -398,4 +551,4 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
   }
 });
 
-server.listen(4174, '127.0.0.1');
+server.listen(Number(process.env.EGGUI_MOCK_PROVIDER_PORT ?? '4174'), '127.0.0.1');

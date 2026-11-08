@@ -10,6 +10,7 @@ use eggui_core::{
     ConversationSummary, GENERATION_EVENT_VERSION, GenerationEvent, GenerationEventKind,
     MessageRecord, ResearchBundle, ResearchPaperArtifact, RunRecord, RunStatus,
 };
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use serde::Serialize;
@@ -17,10 +18,15 @@ use sha2::{Digest, Sha256};
 use tokio::task;
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 14;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
+/// A `widget_ready` event carries the tool input, `structuredContent`, and
+/// `_meta`, so it gets the M004 256 KiB cap instead of the general 128 KiB.
+const MAX_WIDGET_EVENT_BYTES: usize = 256 * 1024;
+const MAX_WIDGET_PART_BYTES: usize = 256 * 1024;
+const MAX_WIDGETS_PER_MESSAGE: usize = 4;
 const MAX_GENERATED_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WORK_REASONING_CHARS: usize = 32_000;
 const MAX_WORK_EVENTS: usize = 64;
@@ -39,6 +45,11 @@ const MAX_RESEARCH_BUNDLE_ID_BYTES: usize = 128;
 const MAX_RESEARCH_BUNDLE_QUESTION_BYTES: usize = 2_000;
 const MAX_RESEARCH_BUNDLE_JSON_BYTES: usize = 48 * 1024;
 const MAX_RESEARCH_BUNDLE_PART_BYTES: usize = 8_000;
+const MAX_WIDGET_SNAPSHOT_BYTES: usize = 256 * 1024;
+const MAX_WIDGET_SNAPSHOT_ROWS: usize = 2_000;
+const MAX_WIDGET_SNAPSHOT_COLUMNS: usize = 64;
+const MAX_WIDGET_SNAPSHOT_ROW_COUNT: i64 = 10_000_000;
+const MAX_EXPORT_WIDGET_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SUBAGENT_MODEL_CHARS: usize = 300;
 const MAX_RESOLVER_DOMAIN_HOSTS: usize = 32;
 const MAX_RESOLVER_DOMAIN_HOST_CHARS: usize = 253;
@@ -391,6 +402,29 @@ pub struct MemoryCandidate {
     pub supersede_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WidgetSnapshot {
+    pub message_id: String,
+    pub widget_id: String,
+    pub spec_sha256: String,
+    pub columns: serde_json::Value,
+    pub rows: serde_json::Value,
+    pub row_count: i64,
+    pub truncated: bool,
+    pub computed_at_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewWidgetSnapshot {
+    pub message_id: String,
+    pub widget_id: String,
+    pub spec_sha256: String,
+    pub columns: serde_json::Value,
+    pub rows: serde_json::Value,
+    pub row_count: i64,
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportData {
     pub format_version: u32,
@@ -403,6 +437,8 @@ pub struct ExportData {
     pub folder_assignments: Vec<FolderAssignment>,
     #[serde(default)]
     pub memories: Vec<MemoryItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub widget_snapshots: Vec<WidgetSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -425,6 +461,10 @@ pub struct ImportPreview {
     pub messages: usize,
     pub runs: usize,
     pub memories: usize,
+    pub widget_snapshots: usize,
+    pub dropped_widget_snapshots: usize,
+    /// Malformed or unsupported Tier 3 widget parts/events dropped on import.
+    pub dropped_widgets: usize,
     pub existing_id_conflicts: usize,
 }
 
@@ -607,7 +647,7 @@ impl Store {
             transaction.execute("INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search) VALUES(?1,'New conversation',?2,?2,?3,0,0,NULL,1)", params![conversation_id, now, branch_id])?;
             transaction.execute("INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES(?1,?2,'Main',NULL,?3)", params![branch_id, conversation_id, now])?;
             transaction.commit()?;
-            Ok(ConversationSummary { id: conversation_id, title: "New conversation".into(), created_at_ms: now, updated_at_ms: now, selected_branch_id: branch_id, archived: false, pinned: false, folder_id:None, folder_name:None, instructions:None, model_web_search:true, memory_enabled:true })
+            Ok(ConversationSummary { id: conversation_id, title: "New conversation".into(), created_at_ms: now, updated_at_ms: now, selected_branch_id: branch_id, archived: false, pinned: false, folder_id:None, folder_name:None, instructions:None, model_web_search:true, memory_enabled:true, model_ui:true, model_plugins:false })
         }).await
     }
 
@@ -628,7 +668,7 @@ impl Store {
         let limit = limit.clamp(1, 100) as i64;
         let offset = offset.min(1_000_000) as i64;
         self.call(move |connection| {
-            let mut statement = connection.prepare("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled FROM conversations WHERE (?1 OR archived=0) ORDER BY pinned DESC,updated_at_ms DESC LIMIT ?2 OFFSET ?3")?;
+            let mut statement = connection.prepare("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled,model_ui,model_plugins FROM conversations WHERE (?1 OR archived=0) ORDER BY pinned DESC,updated_at_ms DESC LIMIT ?2 OFFSET ?3")?;
             let rows = statement.query_map(params![include_archived,limit,offset], row_conversation)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
         }).await
@@ -660,7 +700,7 @@ impl Store {
         self.call(|connection| {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             transaction.execute("DELETE FROM message_fts", [])?;
-            transaction.execute("INSERT INTO message_fts(message_id,conversation_id,branch_id,role,title,content) SELECT m.id,m.conversation_id,m.branch_id,m.role,CASE WHEN m.id=(SELECT first_message.id FROM messages first_message WHERE first_message.conversation_id=m.conversation_id ORDER BY first_message.created_at_ms,first_message.id LIMIT 1) THEN c.title ELSE '' END,coalesce((SELECT group_concat(json_extract(j.value,'$.text'),' ') FROM json_each(m.content_json) j),'') FROM messages m JOIN conversations c ON c.id=m.conversation_id", [])?;
+            transaction.execute("INSERT INTO message_fts(message_id,conversation_id,branch_id,role,title,content) SELECT m.id,m.conversation_id,m.branch_id,m.role,CASE WHEN m.id=(SELECT first_message.id FROM messages first_message WHERE first_message.conversation_id=m.conversation_id ORDER BY first_message.created_at_ms,first_message.id LIMIT 1) THEN c.title ELSE '' END,coalesce((SELECT group_concat(strip_widget_fences(json_extract(j.value,'$.text')),' ') FROM json_each(m.content_json) j),'') FROM messages m JOIN conversations c ON c.id=m.conversation_id", [])?;
             transaction.commit()?;
             Ok(())
         }).await
@@ -1795,8 +1835,8 @@ impl Store {
     pub async fn export_bundle(&self) -> Result<ExportBundle, StoreError> {
         self.call(|connection| {
             let transaction = connection.unchecked_transaction()?;
-            let mut conversations_stmt = transaction.prepare("SELECT c.id,c.title,c.created_at_ms,c.updated_at_ms,c.selected_branch_id,c.archived,c.pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=c.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=c.id),c.instructions,c.model_web_search,c.memory_enabled,c.title_is_manual FROM conversations c ORDER BY c.created_at_ms,c.id")?;
-            let conversations = conversations_stmt.query_map([], |row| Ok(PortableConversation { conversation:row_conversation(row)?,title_is_manual:row.get::<_,i64>(12)? != 0 }))?.collect::<Result<Vec<_>,_>>()?;
+            let mut conversations_stmt = transaction.prepare("SELECT c.id,c.title,c.created_at_ms,c.updated_at_ms,c.selected_branch_id,c.archived,c.pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=c.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=c.id),c.instructions,c.model_web_search,c.memory_enabled,c.model_ui,c.model_plugins,c.title_is_manual FROM conversations c ORDER BY c.created_at_ms,c.id")?;
+            let conversations = conversations_stmt.query_map([], |row| Ok(PortableConversation { conversation:row_conversation(row)?,title_is_manual:row.get::<_,i64>(14)? != 0 }))?.collect::<Result<Vec<_>,_>>()?;
             drop(conversations_stmt);
             let mut branches_stmt = transaction.prepare("SELECT id,conversation_id,name,tip_message_id,created_at_ms,parent_branch_id,fork_message_id FROM branches ORDER BY created_at_ms,id")?;
             let branches = branches_stmt.query_map([], row_branch)?.collect::<Result<Vec<_>,_>>()?;
@@ -1819,9 +1859,29 @@ impl Store {
             let folder_assignments = assignments_stmt.query_map([], |row| Ok(FolderAssignment { conversation_id:row.get(0)?,folder_id:row.get(1)? }))?.collect::<Result<Vec<_>,_>>()?;
             drop(assignments_stmt);
             let memories = load_all_memories(&transaction)?;
+            let mut snapshots_stmt = transaction.prepare("SELECT message_id,widget_id,spec_sha256,columns_json,rows_json,row_count,truncated,computed_at_ms FROM message_widget_snapshots ORDER BY message_id,widget_id")?;
+            let widget_snapshots = snapshots_stmt
+                .query_map([], row_widget_snapshot)?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(snapshots_stmt);
             transaction.commit()?;
-            let format_version = 3;
-            let data = ExportData { format_version,conversations,branches,messages,runs,events,folders,folder_assignments,memories };
+            // 5 is the Tier 3 format: `widget_ready` events and `widget` parts
+            // travel in the existing event/message records, so the version is
+            // the only envelope change. Older exports stay at 3/4.
+            let has_widget_data = events
+                .iter()
+                .any(|event| matches!(event.event, GenerationEventKind::WidgetReady { .. }))
+                || messages
+                    .iter()
+                    .any(|message| content_has_widget_part(&message.content_json));
+            let format_version = if has_widget_data {
+                5
+            } else if widget_snapshots.is_empty() {
+                3
+            } else {
+                4
+            };
+            let data = ExportData { format_version,conversations,branches,messages,runs,events,folders,folder_assignments,memories,widget_snapshots };
             let sha256 = checksum(&data)?;
             Ok(ExportBundle { format_version,sha256,data })
         }).await
@@ -1839,6 +1899,7 @@ impl Store {
         if encoded.len() > 32 * 1024 * 1024 {
             return Err(StoreError("Import exceeds the 32 MiB limit.".into()));
         }
+        let format_version = bundle.format_version;
         let data = bundle.data;
         if dry_run {
             preview.existing_id_conflicts = self
@@ -1901,7 +1962,9 @@ impl Store {
                 let instructions = c.instructions.as_deref().filter(|value| !value.is_empty());
                 let model_web_search = i64::from(c.model_web_search);
                 let memory_enabled = i64::from(c.memory_enabled);
-                transaction.execute("INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search,memory_enabled,title_is_manual) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![id,c.title,c.created_at_ms,c.updated_at_ms,selected,c.archived,c.pinned,instructions,model_web_search,memory_enabled,portable.title_is_manual])?;
+                let model_ui = i64::from(c.model_ui);
+                let model_plugins = i64::from(c.model_plugins);
+                transaction.execute("INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search,memory_enabled,model_ui,title_is_manual,model_plugins) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",params![id,c.title,c.created_at_ms,c.updated_at_ms,selected,c.archived,c.pinned,instructions,model_web_search,memory_enabled,model_ui,portable.title_is_manual,model_plugins])?;
             }
             let mut pending_branches=data.branches.clone();
             let mut inserted_branches=HashSet::new();
@@ -1925,7 +1988,8 @@ impl Store {
                 for message in pending_messages {
                     if message.parent_id.as_ref().is_some_and(|id| !inserted_messages.contains(id)) { remain.push(message); continue; }
                     let id=&message_map[&message.id];
-                    transaction.execute("INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![id,conversation_map[&message.conversation_id],branch_map[&message.branch_id],message.parent_id.as_ref().map(|value|message_map[value].clone()),message.role,message.content_json,message.created_at_ms])?;
+                    let (content_json, _) = sanitize_widget_parts(&message.content_json, format_version);
+                    transaction.execute("INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![id,conversation_map[&message.conversation_id],branch_map[&message.branch_id],message.parent_id.as_ref().map(|value|message_map[value].clone()),message.role,content_json,message.created_at_ms])?;
                     for attachment_id in message_attachment_ids(&message.content_json)? {
                         transaction.execute("INSERT INTO message_attachments(message_id,attachment_id) VALUES(?1,?2)", params![id, attachment_id])?;
                     }
@@ -1946,7 +2010,15 @@ impl Store {
                 let memory_snapshot = run.memory_snapshot.as_deref();
                 transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,memory_snapshot_json,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",params![run_map[&run.id],conversation_map[&run.conversation_id],branch_map[&run.branch_id],run.parent_message_id.as_ref().map(|id|message_map[id].clone()),run.model_connection_id,run.model_id,status,last_sequence as i64,run.partial_text,run.partial_reasoning,last_sequence as i64,instructions_snapshot,memory_snapshot,run.created_at_ms,run.updated_at_ms])?;
             }
-            let mut imported_events=data.events.clone();
+            let mut imported_events = data
+                .events
+                .iter()
+                .filter(|event| {
+                    !matches!(event.event, GenerationEventKind::WidgetReady { .. })
+                        || importable_widget_event(event, format_version)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
             for run in &data.runs { if matches!(run.status,RunStatus::Queued|RunStatus::Streaming) { imported_events.push(GenerationEvent { version:GENERATION_EVENT_VERSION,run_id:run.id.clone(),sequence:run.last_sequence+1,event:GenerationEventKind::Interrupted }); } }
             for event in imported_events {
                 let run_id=&run_map[&event.run_id];
@@ -1972,6 +2044,22 @@ impl Store {
                     transaction.execute("UPDATE memories SET superseded_by=?2 WHERE id=?1",params![memory_map[&memory.id],target])?;
                 }
             }
+            for snapshot in &data.widget_snapshots {
+                let Some(message_id) = message_map.get(&snapshot.message_id) else {
+                    continue;
+                };
+                let (columns_json, rows_json) = validate_widget_snapshot_parts(
+                    &snapshot.widget_id,
+                    &snapshot.spec_sha256,
+                    &snapshot.columns,
+                    &snapshot.rows,
+                    snapshot.row_count,
+                    snapshot.truncated,
+                )?;
+                transaction.execute("INSERT INTO message_widget_snapshots(message_id,widget_id,spec_sha256,columns_json,rows_json,row_count,truncated,computed_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(message_id,widget_id) DO UPDATE SET spec_sha256=excluded.spec_sha256,columns_json=excluded.columns_json,rows_json=excluded.rows_json,row_count=excluded.row_count,truncated=excluded.truncated,computed_at_ms=excluded.computed_at_ms",
+                    params![message_id, snapshot.widget_id, snapshot.spec_sha256, columns_json, rows_json, snapshot.row_count, i64::from(snapshot.truncated), snapshot.computed_at_ms],
+                )?;
+            }
             rebuild_memory_fts(&transaction)?;
             transaction.commit()?;
             Ok(preview)
@@ -1983,7 +2071,7 @@ impl Store {
         id: String,
     ) -> Result<Option<ConversationDetail>, StoreError> {
         self.call(move |connection| {
-            let conversation = connection.query_row("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled FROM conversations WHERE id=?1", [&id], row_conversation).optional()?;
+            let conversation = connection.query_row("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled,model_ui,model_plugins FROM conversations WHERE id=?1", [&id], row_conversation).optional()?;
             let Some(conversation) = conversation else { return Ok(None) };
             let mut statement = connection.prepare("WITH RECURSIVE chain(id,parent_id,conversation_id,branch_id,role,content_json,created_at_ms,depth) AS (SELECT id,parent_id,conversation_id,branch_id,role,content_json,created_at_ms,0 FROM messages WHERE id=(SELECT tip_message_id FROM branches WHERE id=?1) UNION ALL SELECT m.id,m.parent_id,m.conversation_id,m.branch_id,m.role,m.content_json,m.created_at_ms,c.depth+1 FROM messages m JOIN chain c ON m.id=c.parent_id) SELECT id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms FROM chain ORDER BY depth DESC")?;
             let rows = statement.query_map([&conversation.selected_branch_id], row_message)?;
@@ -2002,7 +2090,7 @@ impl Store {
         branch_id: String,
     ) -> Result<Option<ConversationDetail>, StoreError> {
         self.call(move |connection| {
-            let mut conversation = connection.query_row("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled FROM conversations WHERE id=?1 AND EXISTS(SELECT 1 FROM branches WHERE id=?2 AND conversation_id=?1)", params![id,branch_id], row_conversation).optional()?;
+            let mut conversation = connection.query_row("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled,model_ui,model_plugins FROM conversations WHERE id=?1 AND EXISTS(SELECT 1 FROM branches WHERE id=?2 AND conversation_id=?1)", params![id,branch_id], row_conversation).optional()?;
             let Some(mut summary) = conversation.take() else { return Ok(None) };
             summary.selected_branch_id = branch_id.clone();
             let mut statement = connection.prepare("WITH RECURSIVE chain(id,parent_id,conversation_id,branch_id,role,content_json,created_at_ms,depth) AS (SELECT id,parent_id,conversation_id,branch_id,role,content_json,created_at_ms,0 FROM messages WHERE id=(SELECT tip_message_id FROM branches WHERE id=?1) UNION ALL SELECT m.id,m.parent_id,m.conversation_id,m.branch_id,m.role,m.content_json,m.created_at_ms,c.depth+1 FROM messages m JOIN chain c ON m.id=c.parent_id) SELECT id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms FROM chain ORDER BY depth DESC")?;
@@ -2011,6 +2099,84 @@ impl Store {
             let branches = branches_stmt.query_map([&id], row_branch)?.collect::<Result<Vec<_>, _>>()?;
             Ok(Some(ConversationDetail { conversation:summary, messages, branches }))
         }).await
+    }
+
+    pub async fn get_message(&self, id: String) -> Result<Option<MessageRecord>, StoreError> {
+        self.call(move |connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms FROM messages WHERE id=?1",
+                    [&id],
+                    row_message,
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    /// Upsert a derived computation for one widget. Snapshots are never
+    /// provider context, search text, or assistant content.
+    pub async fn upsert_widget_snapshot(
+        &self,
+        input: NewWidgetSnapshot,
+    ) -> Result<WidgetSnapshot, StoreError> {
+        let (columns_json, rows_json) = validate_widget_snapshot_parts(
+            &input.widget_id,
+            &input.spec_sha256,
+            &input.columns,
+            &input.rows,
+            input.row_count,
+            input.truncated,
+        )?;
+        if input.message_id.is_empty() || input.message_id.len() > 128 {
+            return Err(StoreError("Invalid snapshot message identifier.".into()));
+        }
+        let computed_at_ms = now_ms();
+        self.call(move |connection| {
+            connection.execute(
+                "INSERT INTO message_widget_snapshots(message_id,widget_id,spec_sha256,columns_json,rows_json,row_count,truncated,computed_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(message_id,widget_id) DO UPDATE SET spec_sha256=excluded.spec_sha256,columns_json=excluded.columns_json,rows_json=excluded.rows_json,row_count=excluded.row_count,truncated=excluded.truncated,computed_at_ms=excluded.computed_at_ms",
+                params![input.message_id, input.widget_id, input.spec_sha256, columns_json, rows_json, input.row_count, i64::from(input.truncated), computed_at_ms],
+            )?;
+            Ok(WidgetSnapshot {
+                message_id: input.message_id,
+                widget_id: input.widget_id,
+                spec_sha256: input.spec_sha256,
+                columns: input.columns,
+                rows: input.rows,
+                row_count: input.row_count,
+                truncated: input.truncated,
+                computed_at_ms,
+            })
+        })
+        .await
+    }
+
+    pub async fn message_widget_snapshots(
+        &self,
+        message_id: String,
+    ) -> Result<Vec<WidgetSnapshot>, StoreError> {
+        self.call(move |connection| {
+            let mut statement = connection.prepare("SELECT message_id,widget_id,spec_sha256,columns_json,rows_json,row_count,truncated,computed_at_ms FROM message_widget_snapshots WHERE message_id=?1 ORDER BY widget_id")?;
+            statement
+                .query_map([&message_id], row_widget_snapshot)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
+        .await
+    }
+
+    pub async fn list_conversation_widget_snapshots(
+        &self,
+        conversation_id: String,
+    ) -> Result<Vec<WidgetSnapshot>, StoreError> {
+        self.call(move |connection| {
+            let mut statement = connection.prepare("SELECT s.message_id,s.widget_id,s.spec_sha256,s.columns_json,s.rows_json,s.row_count,s.truncated,s.computed_at_ms FROM message_widget_snapshots s JOIN messages m ON m.id=s.message_id WHERE m.conversation_id=?1 ORDER BY s.computed_at_ms,s.message_id,s.widget_id")?;
+            statement
+                .query_map([&conversation_id], row_widget_snapshot)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
+        .await
     }
 
     pub async fn rename_conversation(&self, id: String, title: String) -> Result<bool, StoreError> {
@@ -2028,6 +2194,7 @@ impl Store {
 
     /// Patch conversation metadata. `instructions: Some(s)` applies after trim; empty clears the column.
     /// `None` for a field means leave it unchanged.
+    #[allow(clippy::too_many_arguments)]
     pub async fn patch_conversation(
         &self,
         id: String,
@@ -2035,6 +2202,8 @@ impl Store {
         instructions: Option<String>,
         model_web_search: Option<bool>,
         memory_enabled: Option<bool>,
+        model_ui: Option<bool>,
+        model_plugins: Option<bool>,
     ) -> Result<Option<ConversationSummary>, StoreError> {
         if title
             .as_ref()
@@ -2090,7 +2259,19 @@ impl Store {
                     params![id, i64::from(flag), now],
                 )?;
             }
-            let conversation = connection.query_row("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled FROM conversations WHERE id=?1", [&id], row_conversation)?;
+            if let Some(flag) = model_ui {
+                connection.execute(
+                    "UPDATE conversations SET model_ui=?2,updated_at_ms=?3 WHERE id=?1",
+                    params![id, i64::from(flag), now],
+                )?;
+            }
+            if let Some(flag) = model_plugins {
+                connection.execute(
+                    "UPDATE conversations SET model_plugins=?2,updated_at_ms=?3 WHERE id=?1",
+                    params![id, i64::from(flag), now],
+                )?;
+            }
+            let conversation = connection.query_row("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled,model_ui,model_plugins FROM conversations WHERE id=?1", [&id], row_conversation)?;
             Ok(Some(conversation))
         })
         .await
@@ -2154,17 +2335,19 @@ impl Store {
     ) -> Result<ConversationSummary, StoreError> {
         self.call(move |connection| {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let (source_conversation_id, source_title, instructions, model_web_search, memory_enabled): (
+            let (source_conversation_id, source_title, instructions, model_web_search, memory_enabled, model_ui, model_plugins): (
                 String,
                 String,
                 Option<String>,
                 i64,
                 i64,
+                i64,
+                i64,
             ) = transaction
                 .query_row(
-                    "SELECT c.id,c.title,c.instructions,c.model_web_search,c.memory_enabled FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.id=?1",
+                    "SELECT c.id,c.title,c.instructions,c.model_web_search,c.memory_enabled,c.model_ui,c.model_plugins FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.id=?1",
                     [&message_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
                 )
                 .optional()?
                 .ok_or_else(|| StoreError("Message was not found.".into()))?;
@@ -2195,7 +2378,7 @@ impl Store {
                 .take(160)
                 .collect::<String>();
             transaction.execute(
-                "INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search,memory_enabled,title_is_manual) VALUES(?1,?2,?3,?3,?4,0,0,?5,?6,?7,1)",
+                "INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search,memory_enabled,model_ui,title_is_manual,model_plugins) VALUES(?1,?2,?3,?3,?4,0,0,?5,?6,?7,?8,1,?9)",
                 params![
                     conversation_id,
                     title,
@@ -2203,7 +2386,9 @@ impl Store {
                     branch_id,
                     instructions,
                     model_web_search,
-                    memory_enabled
+                    memory_enabled,
+                    model_ui,
+                    model_plugins
                 ],
             )?;
             transaction.execute(
@@ -2253,6 +2438,8 @@ impl Store {
                 instructions,
                 model_web_search: model_web_search != 0,
                 memory_enabled: memory_enabled != 0,
+                model_ui: model_ui != 0,
+                model_plugins: model_plugins != 0,
             })
         })
         .await
@@ -2917,6 +3104,21 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
             transaction.execute_batch(include_str!("../migrations/0011_research_bundles.sql"))?;
             migrated = 11;
         }
+        if migrated == 11 {
+            transaction
+                .execute_batch(include_str!("../migrations/0012_conversation_model_ui.sql"))?;
+            migrated = 12;
+        }
+        if migrated == 12 {
+            transaction.execute_batch(include_str!("../migrations/0013_widget_snapshots.sql"))?;
+            migrated = 13;
+        }
+        if migrated == 13 {
+            transaction.execute_batch(include_str!(
+                "../migrations/0014_conversation_model_plugins.sql"
+            ))?;
+            migrated = 14;
+        }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
                 "No migration path exists for this database schema.".into(),
@@ -2927,12 +3129,168 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Recognizes any fenced-code opening line and returns its marker, fence
+/// length, and info string. A widget fence is a code fence whose first info
+/// token is `chart` or `ui`.
+fn code_fence_open(line: &str) -> Option<(char, usize, &str)> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    let marker = rest.chars().next()?;
+    if marker != '`' && marker != '~' {
+        return None;
+    }
+    let ticks = rest
+        .chars()
+        .take_while(|character| *character == marker)
+        .count();
+    if ticks < 3 {
+        return None;
+    }
+    let info = rest[ticks..].trim();
+    if marker == '`' && info.contains('`') {
+        return None;
+    }
+    Some((marker, ticks, info))
+}
+
+fn code_fence_close(line: &str, marker: char, opening_ticks: usize) -> bool {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 {
+        return false;
+    }
+    let rest = &line[indent..];
+    let ticks = rest
+        .chars()
+        .take_while(|character| *character == marker)
+        .count();
+    ticks >= opening_ticks && rest[ticks..].trim().is_empty()
+}
+
+/// Replaces a chart fence with a bounded one-line summary that carries the
+/// visible title but none of the JSON keys or values. Anything that cannot be
+/// read as a chart object becomes an omission marker.
+fn chart_index_summary(body: &str) -> String {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
+        return "[chart omitted]".into();
+    };
+    let Some(object) = value.as_object() else {
+        return "[chart omitted]".into();
+    };
+    let Some(title) = object
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+    else {
+        return "[chart omitted]".into();
+    };
+    let chart_type: String = object
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("chart")
+        .chars()
+        .take(40)
+        .collect();
+    let points = object
+        .get("data")
+        .and_then(|data| data.get("values"))
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len);
+    let title: String = title
+        .chars()
+        .take(120)
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    format!(
+        "[chart: {chart_type}, \"{}\", {points} points]",
+        title.trim()
+    )
+}
+
+/// Strips widget fences from text before it enters the full-text index. Chart
+/// fences collapse to their visible title summary; future `ui` fences are
+/// removed entirely. The stored message content is never modified.
+fn strip_widget_fences(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut lines = text.split_inclusive('\n');
+    while let Some(line) = lines.next() {
+        let Some((marker, ticks, info)) = code_fence_open(line) else {
+            output.push_str(line);
+            continue;
+        };
+        let language = info
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !matches!(language.as_str(), "chart" | "ui") {
+            // An ordinary code fence may contain a line that looks like a
+            // widget fence; copy the whole block unchanged.
+            output.push_str(line);
+            for inner in lines.by_ref() {
+                output.push_str(inner);
+                if code_fence_close(inner, marker, ticks) {
+                    break;
+                }
+            }
+            continue;
+        }
+        let mut body = String::new();
+        let mut closed = false;
+        for inner in lines.by_ref() {
+            if code_fence_close(inner, marker, ticks) {
+                closed = true;
+                break;
+            }
+            body.push_str(inner);
+        }
+        output.push('\n');
+        if closed && language == "chart" {
+            output.push_str(&chart_index_summary(&body));
+        } else if !closed && language == "chart" {
+            output.push_str("[chart omitted]");
+        }
+        output.push('\n');
+    }
+    output
+}
+
 fn open_connection(path: &Path) -> Result<Connection, StoreError> {
     let connection = Connection::open(path)?;
     connection.busy_timeout(std::time::Duration::from_secs(5))?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
     connection.pragma_update(None, "secure_delete", "ON")?;
+    // Widget fences carry JSON that must never become search terms. The
+    // migration and insert triggers call this deterministic function, so it
+    // has to exist on every connection that can write messages.
+    connection.create_scalar_function(
+        "strip_widget_fences",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |context| {
+            let text = context.get::<Option<String>>(0)?;
+            Ok(text.map(|text| strip_widget_fences(&text)))
+        },
+    )?;
     Ok(connection)
+}
+
+fn max_event_bytes(event: &GenerationEventKind) -> usize {
+    match event {
+        GenerationEventKind::WidgetReady { .. } => MAX_WIDGET_EVENT_BYTES,
+        _ => MAX_EVENT_BYTES,
+    }
 }
 
 fn append_event_tx(
@@ -2944,7 +3302,7 @@ fn append_event_tx(
     }
     let encoded = serde_json::to_string(&event)
         .map_err(|_| StoreError("Cannot encode generation event.".into()))?;
-    if encoded.len() > MAX_EVENT_BYTES {
+    if encoded.len() > max_event_bytes(&event.event) {
         return Err(StoreError(
             "Generation event exceeded its size limit.".into(),
         ));
@@ -3136,7 +3494,7 @@ fn insert_event(
 ) -> Result<(), StoreError> {
     let json = serde_json::to_string(event)
         .map_err(|_| StoreError("Cannot encode generation event.".into()))?;
-    if json.len() > MAX_EVENT_BYTES {
+    if json.len() > max_event_bytes(&event.event) {
         return Err(StoreError(
             "Generation event exceeded its size limit.".into(),
         ));
@@ -3194,6 +3552,60 @@ fn content_since_checkpoint(
     Ok((text, reasoning))
 }
 
+/// One `widget` part per persisted `widget_ready` event, in sequence order.
+/// The event payload is the only source; replay never calls the plugin.
+fn widget_parts_for_run(
+    transaction: &rusqlite::Transaction<'_>,
+    run_id: &str,
+    now: i64,
+) -> Result<Vec<serde_json::Value>, StoreError> {
+    let mut statement = transaction
+        .prepare("SELECT event_json FROM run_events WHERE run_id=?1 ORDER BY sequence")?;
+    let rows = statement.query_map([run_id], |row| row.get::<_, String>(0))?;
+    let mut parts = Vec::new();
+    for row in rows {
+        let Ok(event) = serde_json::from_str::<GenerationEvent>(&row?) else {
+            continue;
+        };
+        let GenerationEventKind::WidgetReady {
+            widget_id,
+            plugin_id,
+            resource_uri,
+            tool_call_id,
+            tool_name,
+            input,
+            content_text,
+            structured_content,
+            meta,
+            ui_meta,
+        } = event.event
+        else {
+            continue;
+        };
+        let part = serde_json::json!({
+            "type": "widget",
+            "widget_id": widget_id,
+            "plugin_id": plugin_id,
+            "resource_uri": resource_uri,
+            "tool_call_id": tool_call_id,
+            "tool_name": tool_name,
+            "input": input,
+            "content_text": content_text,
+            "structured_content": structured_content,
+            "meta": meta,
+            "ui_meta": ui_meta,
+            "created_at_ms": now,
+        });
+        if serde_json::to_vec(&part).is_ok_and(|encoded| encoded.len() <= MAX_WIDGET_PART_BYTES) {
+            parts.push(part);
+            if parts.len() >= MAX_WIDGETS_PER_MESSAGE {
+                break;
+            }
+        }
+    }
+    Ok(parts)
+}
+
 fn commit_assistant_message(
     transaction: &rusqlite::Transaction<'_>,
     run_id: &str,
@@ -3216,7 +3628,13 @@ fn commit_assistant_message(
     )?;
     let message_id = Uuid::new_v4().to_string();
     let now = now_ms();
+    let widget_parts = widget_parts_for_run(transaction, run_id, now)?;
     let mut parts = vec![serde_json::json!({ "type":"text", "text": content })];
+    // Widget parts sit immediately after the text part so the rendered answer
+    // keeps prose first and the widget cards follow.
+    for (offset, part) in widget_parts.into_iter().enumerate() {
+        parts.insert(1 + offset, part);
+    }
     let mut memory_part = None;
     if let Some(encoded) = memory_snapshot
         && let Ok(snapshot) = serde_json::from_str::<MemorySnapshot>(&encoded)
@@ -4013,8 +4431,128 @@ fn validate_attachment_availability(
     Ok(())
 }
 
+fn content_has_widget_part(content_json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(content_json)
+        .ok()
+        .and_then(|value| value.as_array().cloned())
+        .is_some_and(|parts| {
+            parts
+                .iter()
+                .any(|part| part.get("type").and_then(serde_json::Value::as_str) == Some("widget"))
+        })
+}
+
+fn is_valid_plugin_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
+        })
+}
+
+fn is_valid_widget_resource_uri(uri: &str) -> bool {
+    uri.len() <= 1024
+        && uri.starts_with("ui://")
+        && !uri
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+}
+
+/// Structural validation for a persisted `widget` part. Any failure drops the
+/// part with a counted warning; it never fails the import.
+fn widget_part_is_valid(part: &serde_json::Value) -> bool {
+    let string_field = |name: &str, max: usize| {
+        part.get(name)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| !value.is_empty() && value.len() <= max)
+    };
+    let object_field = |name: &str| {
+        part.get(name)
+            .is_none_or(|value| value.is_null() || value.is_object())
+    };
+    string_field("widget_id", 256)
+        && string_field("tool_call_id", 256)
+        && string_field("tool_name", 128)
+        && part
+            .get("plugin_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(is_valid_plugin_id)
+        && part
+            .get("resource_uri")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(is_valid_widget_resource_uri)
+        && part
+            .get("content_text")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|text| text.len() <= 64 * 1024)
+        && part.get("input").is_none_or(serde_json::Value::is_object)
+        && object_field("structured_content")
+        && object_field("meta")
+        && object_field("ui_meta")
+        && serde_json::to_vec(part).is_ok_and(|encoded| encoded.len() <= MAX_WIDGET_PART_BYTES)
+}
+
+fn widget_event_is_valid(kind: &GenerationEventKind) -> bool {
+    let GenerationEventKind::WidgetReady {
+        widget_id,
+        plugin_id,
+        resource_uri,
+        tool_call_id,
+        tool_name,
+        input,
+        content_text,
+        structured_content,
+        meta,
+        ..
+    } = kind
+    else {
+        return true;
+    };
+    !widget_id.is_empty()
+        && widget_id.len() <= 256
+        && is_valid_plugin_id(plugin_id)
+        && is_valid_widget_resource_uri(resource_uri)
+        && !tool_call_id.is_empty()
+        && tool_call_id.len() <= 256
+        && !tool_name.is_empty()
+        && tool_name.len() <= 128
+        && input.is_object()
+        && content_text.len() <= 64 * 1024
+        && (structured_content.is_null() || structured_content.is_object())
+        && (meta.is_null() || meta.is_object())
+}
+
+fn importable_widget_event(event: &GenerationEvent, format_version: u32) -> bool {
+    format_version >= 5
+        && widget_event_is_valid(&event.event)
+        && serde_json::to_vec(event).is_ok_and(|encoded| encoded.len() <= MAX_WIDGET_EVENT_BYTES)
+}
+
+/// Remove malformed (or pre-format-5) widget parts from one message, returning
+/// the rewritten `content_json` and the number of parts dropped.
+fn sanitize_widget_parts(content_json: &str, format_version: u32) -> (String, usize) {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(content_json) else {
+        return (content_json.to_owned(), 0);
+    };
+    let Some(parts) = value.as_array_mut() else {
+        return (content_json.to_owned(), 0);
+    };
+    let before = parts.len();
+    parts.retain(|part| {
+        if part.get("type").and_then(serde_json::Value::as_str) != Some("widget") {
+            return true;
+        }
+        format_version >= 5 && widget_part_is_valid(part)
+    });
+    let dropped = before.saturating_sub(parts.len());
+    if dropped == 0 {
+        return (content_json.to_owned(), 0);
+    }
+    (value.to_string(), dropped)
+}
+
 fn validate_export(bundle: &ExportBundle) -> Result<ImportPreview, StoreError> {
-    if !matches!(bundle.format_version, 1..=3)
+    if !matches!(bundle.format_version, 1..=5)
         || bundle.data.format_version != bundle.format_version
     {
         return Err(StoreError("Unsupported export format version.".into()));
@@ -4024,12 +4562,15 @@ fn validate_export(bundle: &ExportBundle) -> Result<ImportPreview, StoreError> {
             "Export checksum does not match its contents.".into(),
         ));
     }
-    let preview = ImportPreview {
+    let mut preview = ImportPreview {
         conversations: bundle.data.conversations.len(),
         branches: bundle.data.branches.len(),
         messages: bundle.data.messages.len(),
         runs: bundle.data.runs.len(),
         memories: bundle.data.memories.len(),
+        widget_snapshots: 0,
+        dropped_widget_snapshots: 0,
+        dropped_widgets: 0,
         existing_id_conflicts: 0,
     };
     if preview.conversations > 10_000
@@ -4187,6 +4728,8 @@ fn validate_export(bundle: &ExportBundle) -> Result<ImportPreview, StoreError> {
                 "Export contains an invalid message record.".into(),
             ));
         }
+        preview.dropped_widgets +=
+            sanitize_widget_parts(&message.content_json, bundle.format_version).1;
     }
     for run in &bundle.data.runs {
         if !conversation_ids.contains(run.conversation_id.as_str())
@@ -4234,11 +4777,47 @@ fn validate_export(bundle: &ExportBundle) -> Result<ImportPreview, StoreError> {
             "Export format does not support memory records.".into(),
         ));
     }
-    if bundle.data.events.iter().any(|event| {
-        !run_ids.contains(event.run_id.as_str())
+    if bundle.format_version < 4 && !bundle.data.widget_snapshots.is_empty() {
+        return Err(StoreError(
+            "Export format does not support widget snapshots.".into(),
+        ));
+    }
+    let mut snapshot_keys = HashSet::new();
+    let mut snapshot_bytes = 0usize;
+    for snapshot in &bundle.data.widget_snapshots {
+        if !message_ids.contains(snapshot.message_id.as_str()) {
+            preview.dropped_widget_snapshots += 1;
+            continue;
+        }
+        if snapshot.computed_at_ms < 0
+            || !snapshot_keys.insert((&snapshot.message_id, &snapshot.widget_id))
+        {
+            return Err(StoreError(
+                "Export contains an invalid widget snapshot.".into(),
+            ));
+        }
+        let (columns_json, rows_json) = validate_widget_snapshot_parts(
+            &snapshot.widget_id,
+            &snapshot.spec_sha256,
+            &snapshot.columns,
+            &snapshot.rows,
+            snapshot.row_count,
+            snapshot.truncated,
+        )
+        .map_err(|_| StoreError("Export contains an invalid widget snapshot.".into()))?;
+        snapshot_bytes =
+            snapshot_bytes.saturating_add(columns_json.len().saturating_add(rows_json.len()));
+        if snapshot_bytes > MAX_EXPORT_WIDGET_SNAPSHOT_BYTES {
+            return Err(StoreError(
+                "Export exceeds the widget snapshot size limit.".into(),
+            ));
+        }
+        preview.widget_snapshots += 1;
+    }
+    for event in &bundle.data.events {
+        if !run_ids.contains(event.run_id.as_str())
             || event.sequence == 0
             || event.version != GENERATION_EVENT_VERSION
-            || serde_json::to_vec(event).map_or(true, |encoded| encoded.len() > MAX_EVENT_BYTES)
             || !event_sequences.insert((event.run_id.as_str(), event.sequence))
             || (bundle.format_version == 1
                 && matches!(
@@ -4246,8 +4825,17 @@ fn validate_export(bundle: &ExportBundle) -> Result<ImportPreview, StoreError> {
                     GenerationEventKind::ToolCallsReady { .. }
                         | GenerationEventKind::ToolActivity { .. }
                 ))
-    }) {
-        return Err(StoreError("Export contains an invalid run event.".into()));
+        {
+            return Err(StoreError("Export contains an invalid run event.".into()));
+        }
+        if matches!(event.event, GenerationEventKind::WidgetReady { .. }) {
+            if !importable_widget_event(event, bundle.format_version) {
+                preview.dropped_widgets += 1;
+            }
+        } else if serde_json::to_vec(event).map_or(true, |encoded| encoded.len() > MAX_EVENT_BYTES)
+        {
+            return Err(StoreError("Export contains an invalid run event.".into()));
+        }
     }
     if bundle.data.folder_assignments.iter().any(|item| {
         !conversation_ids.contains(item.conversation_id.as_str())
@@ -4365,6 +4953,8 @@ fn row_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationSum
         instructions: row.get(9)?,
         model_web_search: row.get::<_, i64>(10)? != 0,
         memory_enabled: row.get::<_, i64>(11)? != 0,
+        model_ui: row.get::<_, i64>(12)? != 0,
+        model_plugins: row.get::<_, i64>(13)? != 0,
     })
 }
 
@@ -4390,6 +4980,116 @@ fn row_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRecord> {
         content_json: row.get(5)?,
         created_at_ms: row.get(6)?,
     })
+}
+
+fn row_widget_snapshot(row: &rusqlite::Row<'_>) -> rusqlite::Result<WidgetSnapshot> {
+    Ok(WidgetSnapshot {
+        message_id: row.get(0)?,
+        widget_id: row.get(1)?,
+        spec_sha256: row.get(2)?,
+        columns: serde_json::from_str::<serde_json::Value>(&row.get::<_, String>(3)?)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        rows: serde_json::from_str::<serde_json::Value>(&row.get::<_, String>(4)?)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        row_count: row.get(5)?,
+        truncated: row.get::<_, i64>(6)? != 0,
+        computed_at_ms: row.get(7)?,
+    })
+}
+
+fn valid_widget_id(widget_id: &str) -> bool {
+    let Some(suffix) = widget_id.strip_prefix("chart-") else {
+        return false;
+    };
+    suffix.len() == 16
+        && suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+/// Validates a snapshot payload and returns the exact JSON text stored in the
+/// database. The same checks apply to a local write and an import.
+fn validate_widget_snapshot_parts(
+    widget_id: &str,
+    spec_sha256: &str,
+    columns: &serde_json::Value,
+    rows: &serde_json::Value,
+    row_count: i64,
+    truncated: bool,
+) -> Result<(String, String), StoreError> {
+    if !valid_widget_id(widget_id) || !valid_sha256(spec_sha256) {
+        return Err(StoreError("Invalid widget snapshot identity.".into()));
+    }
+    let Some(columns) = columns.as_array() else {
+        return Err(StoreError(
+            "Widget snapshot columns must be an array.".into(),
+        ));
+    };
+    if columns.len() > MAX_WIDGET_SNAPSHOT_COLUMNS {
+        return Err(StoreError(
+            "Widget snapshot cannot exceed 64 columns.".into(),
+        ));
+    }
+    let column_names: Vec<&str> = columns
+        .iter()
+        .map(|column| {
+            column
+                .as_str()
+                .filter(|name| !name.is_empty() && name.len() <= 128)
+                .ok_or_else(|| StoreError("Invalid widget snapshot column.".into()))
+        })
+        .collect::<Result<_, _>>()?;
+    let Some(rows) = rows.as_array() else {
+        return Err(StoreError("Widget snapshot rows must be an array.".into()));
+    };
+    if rows.len() > MAX_WIDGET_SNAPSHOT_ROWS {
+        return Err(StoreError(
+            "Widget snapshot exceeds the 2,000 row limit.".into(),
+        ));
+    }
+    for row in rows {
+        let Some(object) = row.as_object() else {
+            return Err(StoreError(
+                "Widget snapshot rows must be JSON objects.".into(),
+            ));
+        };
+        for (key, value) in object {
+            if !column_names.contains(&key.as_str())
+                || !matches!(
+                    value,
+                    serde_json::Value::Null
+                        | serde_json::Value::Bool(_)
+                        | serde_json::Value::Number(_)
+                        | serde_json::Value::String(_)
+                )
+            {
+                return Err(StoreError("Invalid widget snapshot row value.".into()));
+            }
+        }
+    }
+    if !(0..=MAX_WIDGET_SNAPSHOT_ROW_COUNT).contains(&row_count)
+        || (row_count as usize) < rows.len()
+        || (!truncated && row_count as usize != rows.len())
+    {
+        return Err(StoreError("Invalid widget snapshot row count.".into()));
+    }
+    let columns_json = serde_json::to_string(columns)
+        .map_err(|_| StoreError("Cannot encode widget snapshot columns.".into()))?;
+    let rows_json = serde_json::to_string(rows)
+        .map_err(|_| StoreError("Cannot encode widget snapshot rows.".into()))?;
+    if columns_json.len().saturating_add(rows_json.len()) > MAX_WIDGET_SNAPSHOT_BYTES {
+        return Err(StoreError(
+            "Widget snapshot exceeds the 256 KiB limit.".into(),
+        ));
+    }
+    Ok((columns_json, rows_json))
 }
 
 fn row_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
@@ -4487,6 +5187,46 @@ mod tests {
             .unwrap()
     }
 
+    async fn completed_assistant(store: &Store, conversation_id: &str, text: &str) -> String {
+        let started = begin(store, conversation_id).await;
+        store
+            .append_event(event(
+                &started.run.id,
+                1,
+                GenerationEventKind::Completed {
+                    finish_reason: Some("stop".into()),
+                    final_text: Some(text.into()),
+                    research_paper: None,
+                    gaps: vec![],
+                },
+            ))
+            .await
+            .unwrap();
+        store
+            .get_conversation(conversation_id.into())
+            .await
+            .unwrap()
+            .unwrap()
+            .messages
+            .into_iter()
+            .rev()
+            .find(|message| message.role == "assistant")
+            .unwrap()
+            .id
+    }
+
+    fn widget_snapshot_fixture(message_id: &str, widget_id: &str) -> NewWidgetSnapshot {
+        NewWidgetSnapshot {
+            message_id: message_id.into(),
+            widget_id: widget_id.into(),
+            spec_sha256: "a".repeat(64),
+            columns: serde_json::json!(["month", "revenue"]),
+            rows: serde_json::json!([{"month": "Jan", "revenue": 12}]),
+            row_count: 1,
+            truncated: false,
+        }
+    }
+
     fn bundle_fixture(id: &str) -> ResearchBundle {
         ResearchBundle {
             id: id.into(),
@@ -4534,7 +5274,7 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 14);
         assert_eq!(version, SCHEMA_VERSION);
         #[cfg(unix)]
         {
@@ -4839,7 +5579,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn schema_ten_upgrades_to_research_bundles_and_reports_eleven() {
+    async fn schema_ten_upgrades_to_research_bundles_and_current_schema() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("v10.sqlite3");
         let connection = open_connection(&path).unwrap();
@@ -4869,7 +5609,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 14);
         let table_exists: bool = connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_bundles')",
@@ -4886,6 +5626,806 @@ mod tests {
             )
             .unwrap();
         assert_eq!(index_count, 2);
+    }
+
+    #[tokio::test]
+    async fn schema_eleven_adds_default_on_model_ui_without_touching_existing_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v11.sqlite3");
+        let connection = open_connection(&path).unwrap();
+        for migration in [
+            include_str!("../migrations/0001_initial.sql"),
+            include_str!("../migrations/0002_message_branches.sql"),
+            include_str!("../migrations/0003_search_organization_drafts.sql"),
+            include_str!("../migrations/0004_attachments.sql"),
+            include_str!("../migrations/0005_web_evidence.sql"),
+            include_str!("../migrations/0006_conversation_instructions.sql"),
+            include_str!("../migrations/0007_run_instructions_snapshot.sql"),
+            include_str!("../migrations/0008_web_search_defaults.sql"),
+            include_str!("../migrations/0009_scoped_memory.sql"),
+            include_str!("../migrations/0010_memory_extraction.sql"),
+            include_str!("../migrations/0011_research_bundles.sql"),
+        ] {
+            connection.execute_batch(migration).unwrap();
+        }
+        let before: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(before, 11);
+        let now = now_ms();
+        connection.execute_batch("BEGIN").unwrap();
+        connection.execute("INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search) VALUES('legacy','legacy chat',?1,?1,'legacy-branch',0,0,'Keep it short.',0)", [now]).unwrap();
+        connection.execute("INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES('legacy-branch','legacy','Main',NULL,?1)", [now]).unwrap();
+        let legacy_content = serde_json::json!([{
+            "type": "text",
+            "text": "Legacy prose.\n```chart\n{\"version\":1,\"type\":\"bar\",\"title\":\"Legacy revenue\",\"internalnote\":\"zebramonth\",\"data\":{\"values\":[{\"m\":1}]},\"series\":[{\"key\":\"m\"}]}\n```"
+        }])
+        .to_string();
+        connection
+            .execute(
+                "INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES('legacy-message','legacy','legacy-branch',NULL,'assistant',?2,?1)",
+                params![now, legacy_content],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE branches SET tip_message_id='legacy-message' WHERE id='legacy-branch'",
+                [],
+            )
+            .unwrap();
+        connection.execute_batch("COMMIT").unwrap();
+        drop(connection);
+
+        let store = Store::open(path).await.unwrap();
+        let detail = store
+            .get_conversation("legacy".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(detail.conversation.model_ui);
+        assert_eq!(
+            detail.conversation.instructions.as_deref(),
+            Some("Keep it short.")
+        );
+        assert!(!detail.conversation.model_web_search);
+        let indexed = store
+            .search_messages("Legacy revenue".into(), 10, 0, false)
+            .await
+            .unwrap();
+        assert_eq!(indexed.len(), 1);
+        assert!(
+            store
+                .search_messages("zebramonth".into(), 10, 0, false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let created = store.create_conversation().await.unwrap();
+        assert!(created.model_ui);
+        let listed = store.list_conversations(10, 0).await.unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|conversation| conversation.model_ui));
+        let connection = open_connection(store.path()).unwrap();
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 14);
+        let column_default: String = connection
+            .query_row(
+                "SELECT dflt_value FROM pragma_table_info('conversations') WHERE name='model_ui'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(column_default, "1");
+    }
+
+    #[tokio::test]
+    async fn conversation_model_ui_patch_preserves_instructions_and_web_search() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let updated = store
+            .patch_conversation(
+                conversation.id.clone(),
+                None,
+                Some("Stay concise.".into()),
+                Some(false),
+                None,
+                Some(false),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!updated.model_ui);
+        assert!(!updated.model_web_search);
+        assert_eq!(updated.instructions.as_deref(), Some("Stay concise."));
+        let detail = store
+            .get_conversation(conversation.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!detail.conversation.model_ui);
+        assert!(!detail.conversation.model_web_search);
+        assert_eq!(
+            detail.conversation.instructions.as_deref(),
+            Some("Stay concise.")
+        );
+        let enabled = store
+            .patch_conversation(
+                conversation.id.clone(),
+                None,
+                None,
+                None,
+                None,
+                Some(true),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(enabled.model_ui);
+        assert!(!enabled.model_web_search);
+        assert_eq!(enabled.instructions.as_deref(), Some("Stay concise."));
+    }
+
+    #[tokio::test]
+    async fn model_ui_round_trips_through_export_and_older_bundles_default_on() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        store
+            .patch_conversation(
+                conversation.id.clone(),
+                None,
+                None,
+                None,
+                None,
+                Some(false),
+                None,
+            )
+            .await
+            .unwrap();
+        let bundle = store.export_bundle().await.unwrap();
+        assert!(!bundle.data.conversations[0].conversation.model_ui);
+
+        let (_second_directory, second) = new_store().await;
+        second
+            .import_bundle(bundle, ImportMode::Merge, false)
+            .await
+            .unwrap();
+        let imported = second
+            .get_conversation(conversation.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!imported.conversation.model_ui);
+
+        // A format-2 bundle written before this field existed must stay on.
+        let mut value = serde_json::to_value(store.export_bundle().await.unwrap().data).unwrap();
+        value["format_version"] = serde_json::json!(2);
+        for portable in value["conversations"].as_array_mut().unwrap() {
+            portable["conversation"]
+                .as_object_mut()
+                .unwrap()
+                .remove("model_ui");
+        }
+        let data: ExportData = serde_json::from_value(value).unwrap();
+        assert!(data.conversations[0].conversation.model_ui);
+        let legacy = ExportBundle {
+            format_version: 2,
+            sha256: checksum(&data).unwrap(),
+            data,
+        };
+        let (_third_directory, third) = new_store().await;
+        third
+            .import_bundle(legacy, ImportMode::Merge, false)
+            .await
+            .unwrap();
+        let imported = third
+            .get_conversation(conversation.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(imported.conversation.model_ui);
+    }
+
+    fn widget_ready_event(run_id: &str, sequence: u64) -> GenerationEvent {
+        event(
+            run_id,
+            sequence,
+            GenerationEventKind::WidgetReady {
+                widget_id: "call-weather".into(),
+                plugin_id: "local-weather".into(),
+                resource_uri: "ui://weather/current".into(),
+                tool_call_id: "call-weather".into(),
+                tool_name: "get_weather".into(),
+                input: serde_json::json!({"location": "Berlin"}),
+                content_text: "18 C and cloudy in Berlin.".into(),
+                structured_content: serde_json::json!({"temperature": 18}),
+                meta: serde_json::json!({"source": "weather-api"}),
+                ui_meta: eggui_core::WidgetUiMeta {
+                    prefers_border: Some(true),
+                    domain: None,
+                    csp: Some(eggui_core::WidgetCspDomains {
+                        connect_domains: vec!["https://api.example.com".into()],
+                        resource_domains: Vec::new(),
+                        frame_domains: Vec::new(),
+                    }),
+                },
+            },
+        )
+    }
+
+    async fn store_with_widget() -> (tempfile::TempDir, Store, String, String) {
+        let (directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let started = store
+            .begin_run(BeginRun {
+                conversation_id: conversation.id.clone(),
+                user_content: "What is the weather in Berlin?".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: "connection".into(),
+                model_id: "model".into(),
+            })
+            .await
+            .unwrap();
+        store
+            .append_event(widget_ready_event(&started.run.id, 1))
+            .await
+            .unwrap();
+        store
+            .append_event(event(
+                &started.run.id,
+                2,
+                GenerationEventKind::Completed {
+                    finish_reason: Some("stop".into()),
+                    final_text: None,
+                    research_paper: None,
+                    gaps: vec![],
+                },
+            ))
+            .await
+            .unwrap();
+        let assistant_id = store
+            .get_conversation(conversation.id.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .messages
+            .into_iter()
+            .rev()
+            .find(|message| message.role == "assistant")
+            .unwrap()
+            .id;
+        (directory, store, conversation.id, assistant_id)
+    }
+
+    #[tokio::test]
+    async fn widget_events_and_parts_export_at_format_five_and_round_trip() {
+        let (_directory, store, conversation_id, _assistant_id) = store_with_widget().await;
+        let bundle = store.export_bundle().await.unwrap();
+        assert_eq!(bundle.format_version, 5);
+        assert!(
+            bundle
+                .data
+                .events
+                .iter()
+                .any(|event| matches!(event.event, GenerationEventKind::WidgetReady { .. }))
+        );
+
+        let (_second_directory, second) = new_store().await;
+        let preview = second
+            .import_bundle(bundle, ImportMode::Merge, false)
+            .await
+            .unwrap();
+        assert_eq!(preview.dropped_widgets, 0);
+        let imported = second
+            .get_conversation(conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let assistant = imported
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "assistant")
+            .unwrap();
+        assert!(assistant.content_json.contains("\"type\":\"widget\""));
+        assert!(assistant.content_json.contains("ui://weather/current"));
+        assert!(!assistant.content_json.contains("<html"));
+
+        // Format 5 -> 5 keeps the widget part and event.
+        let again = second.export_bundle().await.unwrap();
+        assert_eq!(again.format_version, 5);
+        let (_third_directory, third) = new_store().await;
+        let preview = third
+            .import_bundle(again, ImportMode::Merge, false)
+            .await
+            .unwrap();
+        assert_eq!(preview.dropped_widgets, 0);
+    }
+
+    #[tokio::test]
+    async fn format_four_bundles_drop_widget_data_with_a_counted_warning() {
+        let (_directory, store, conversation_id, _assistant_id) = store_with_widget().await;
+        let mut bundle = store.export_bundle().await.unwrap();
+        bundle.format_version = 4;
+        bundle.data.format_version = 4;
+        bundle.sha256 = checksum(&bundle.data).unwrap();
+
+        let (_second_directory, second) = new_store().await;
+        let preview = second
+            .import_bundle(bundle, ImportMode::Merge, false)
+            .await
+            .unwrap();
+        // One widget part and one widget event were dropped.
+        assert_eq!(preview.dropped_widgets, 2);
+        let imported = second
+            .get_conversation(conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let assistant = imported
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "assistant")
+            .unwrap();
+        assert!(!assistant.content_json.contains("\"type\":\"widget\""));
+        let connection = open_connection(second.path()).unwrap();
+        let run_id: String = connection
+            .query_row(
+                "SELECT id FROM runs WHERE conversation_id=?1",
+                [&conversation_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(connection);
+        assert!(
+            !second
+                .events_after(run_id, 0, 10)
+                .await
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event.event, GenerationEventKind::WidgetReady { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_widget_parts_are_dropped_not_fatal() {
+        let (_directory, store, conversation_id, _assistant_id) = store_with_widget().await;
+        let mut bundle = store.export_bundle().await.unwrap();
+        let message = bundle
+            .data
+            .messages
+            .iter_mut()
+            .find(|message| message.role == "assistant")
+            .unwrap();
+        let mut parts: serde_json::Value = serde_json::from_str(&message.content_json).unwrap();
+        let parts = parts.as_array_mut().unwrap();
+        // Missing required fields.
+        parts.push(serde_json::json!({"type": "widget", "widget_id": "broken"}));
+        // Invalid plugin id and resource URI.
+        parts.push(serde_json::json!({
+            "type": "widget",
+            "widget_id": "call-bad",
+            "plugin_id": "Bad Plugin",
+            "resource_uri": "https://example.com/x",
+            "tool_call_id": "call-bad",
+            "tool_name": "tool",
+            "content_text": "",
+            "input": {},
+            "structured_content": {},
+            "meta": {},
+            "ui_meta": {}
+        }));
+        message.content_json = serde_json::Value::Array(parts.clone()).to_string();
+        bundle.sha256 = checksum(&bundle.data).unwrap();
+
+        let (_second_directory, second) = new_store().await;
+        let preview = second
+            .import_bundle(bundle, ImportMode::Merge, false)
+            .await
+            .unwrap();
+        assert_eq!(preview.dropped_widgets, 2);
+        let imported = second
+            .get_conversation(conversation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let assistant = imported
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "assistant")
+            .unwrap();
+        let stored: serde_json::Value = serde_json::from_str(&assistant.content_json).unwrap();
+        let widgets = stored
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|part| part["type"] == "widget")
+            .collect::<Vec<_>>();
+        assert_eq!(widgets.len(), 1, "only the valid widget survives");
+        assert_eq!(widgets[0]["plugin_id"], "local-weather");
+    }
+
+    #[tokio::test]
+    async fn conversation_model_plugins_defaults_off_and_round_trips() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        assert!(!conversation.model_plugins);
+        let listed = store.list_conversations(10, 0).await.unwrap();
+        assert!(!listed[0].model_plugins);
+        let enabled = store
+            .patch_conversation(
+                conversation.id.clone(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(true),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(enabled.model_plugins);
+        assert!(
+            enabled.model_ui,
+            "the plugin flag is independent of model_ui"
+        );
+        let detail = store
+            .get_conversation(conversation.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(detail.conversation.model_plugins);
+
+        let bundle = store.export_bundle().await.unwrap();
+        assert_eq!(bundle.format_version, 3);
+        assert!(bundle.data.conversations[0].conversation.model_plugins);
+        let (_second_directory, second) = new_store().await;
+        second
+            .import_bundle(bundle, ImportMode::Merge, false)
+            .await
+            .unwrap();
+        let imported = second
+            .get_conversation(conversation.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(imported.conversation.model_plugins);
+
+        // An older bundle without the field defaults off.
+        let mut value = serde_json::to_value(store.export_bundle().await.unwrap().data).unwrap();
+        value["format_version"] = serde_json::json!(3);
+        for portable in value["conversations"].as_array_mut().unwrap() {
+            portable["conversation"]
+                .as_object_mut()
+                .unwrap()
+                .remove("model_plugins");
+        }
+        let data: ExportData = serde_json::from_value(value).unwrap();
+        assert!(!data.conversations[0].conversation.model_plugins);
+    }
+
+    #[tokio::test]
+    async fn schema_twelve_upgrades_to_widget_snapshots_and_cascades() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v12.sqlite3");
+        let connection = open_connection(&path).unwrap();
+        for migration in [
+            include_str!("../migrations/0001_initial.sql"),
+            include_str!("../migrations/0002_message_branches.sql"),
+            include_str!("../migrations/0003_search_organization_drafts.sql"),
+            include_str!("../migrations/0004_attachments.sql"),
+            include_str!("../migrations/0005_web_evidence.sql"),
+            include_str!("../migrations/0006_conversation_instructions.sql"),
+            include_str!("../migrations/0007_run_instructions_snapshot.sql"),
+            include_str!("../migrations/0008_web_search_defaults.sql"),
+            include_str!("../migrations/0009_scoped_memory.sql"),
+            include_str!("../migrations/0010_memory_extraction.sql"),
+            include_str!("../migrations/0011_research_bundles.sql"),
+            include_str!("../migrations/0012_conversation_model_ui.sql"),
+        ] {
+            connection.execute_batch(migration).unwrap();
+        }
+        let before: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(before, 12);
+        let now = now_ms();
+        connection.execute_batch("BEGIN").unwrap();
+        connection.execute("INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id) VALUES('legacy','legacy chat',?1,?1,'legacy-branch')", [now]).unwrap();
+        connection.execute("INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES('legacy-branch','legacy','Main','legacy-message',?1)", [now]).unwrap();
+        connection
+            .execute(
+                "INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES('legacy-message','legacy','legacy-branch',NULL,'assistant','[{\"type\":\"text\",\"text\":\"answer\"}]',?1)",
+                [now],
+            )
+            .unwrap();
+        connection.execute_batch("COMMIT").unwrap();
+        drop(connection);
+
+        let store = Store::open(path).await.unwrap();
+        let connection = open_connection(store.path()).unwrap();
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 14);
+        assert_eq!(version, SCHEMA_VERSION);
+        let table_exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_widget_snapshots')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(table_exists);
+        drop(connection);
+
+        store
+            .upsert_widget_snapshot(widget_snapshot_fixture(
+                "legacy-message",
+                "chart-0123456789abcdef",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .message_widget_snapshots("legacy-message".into())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        store.delete_conversation("legacy".into()).await.unwrap();
+        assert!(
+            store
+                .message_widget_snapshots("legacy-message".into())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn widget_snapshots_upsert_read_scope_and_caps() {
+        let (_directory, store) = new_store().await;
+        let first = store.create_conversation().await.unwrap();
+        let second = store.create_conversation().await.unwrap();
+        let assistant = completed_assistant(&store, &first.id, "answer").await;
+        let other_assistant = completed_assistant(&store, &second.id, "other answer").await;
+        let snapshot = store
+            .upsert_widget_snapshot(widget_snapshot_fixture(
+                &assistant,
+                "chart-0123456789abcdef",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(snapshot.message_id, assistant);
+        assert_eq!(snapshot.row_count, 1);
+        assert!(snapshot.computed_at_ms > 0);
+        assert_eq!(
+            store
+                .message_widget_snapshots(assistant.clone())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .list_conversation_widget_snapshots(first.id.clone())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            store
+                .list_conversation_widget_snapshots(second.id.clone())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut updated = widget_snapshot_fixture(&assistant, "chart-0123456789abcdef");
+        updated.columns = serde_json::json!(["month"]);
+        updated.rows = serde_json::json!([{"month": "Feb"}]);
+        store.upsert_widget_snapshot(updated).await.unwrap();
+        let stored = store
+            .message_widget_snapshots(assistant.clone())
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].rows, serde_json::json!([{"month": "Feb"}]));
+
+        let mut bad_identity = widget_snapshot_fixture(&assistant, "not-a-widget");
+        assert!(
+            store
+                .upsert_widget_snapshot(bad_identity.clone())
+                .await
+                .is_err()
+        );
+        bad_identity.widget_id = "chart-0123456789abcdef".into();
+        bad_identity.spec_sha256 = "bad".into();
+        assert!(store.upsert_widget_snapshot(bad_identity).await.is_err());
+
+        let mut too_many_columns = widget_snapshot_fixture(&assistant, "chart-0123456789abcdef");
+        too_many_columns.columns = serde_json::json!(vec!["column"; 65]);
+        too_many_columns.rows = serde_json::json!([]);
+        too_many_columns.row_count = 0;
+        assert!(
+            store
+                .upsert_widget_snapshot(too_many_columns)
+                .await
+                .is_err()
+        );
+
+        let mut too_many_rows = widget_snapshot_fixture(&other_assistant, "chart-fedcba9876543210");
+        too_many_rows.columns = serde_json::json!(["value"]);
+        too_many_rows.rows = serde_json::json!(vec![serde_json::json!({"value": 1}); 2_001]);
+        too_many_rows.row_count = 2_001;
+        assert!(store.upsert_widget_snapshot(too_many_rows).await.is_err());
+
+        let mut oversized = widget_snapshot_fixture(&other_assistant, "chart-fedcba9876543210");
+        oversized.columns = serde_json::json!(["value"]);
+        oversized.rows =
+            serde_json::json!(vec![serde_json::json!({"value": "x".repeat(200)}); 2_000]);
+        oversized.row_count = 2_000;
+        assert!(store.upsert_widget_snapshot(oversized).await.is_err());
+
+        let mut bad_row = widget_snapshot_fixture(&other_assistant, "chart-fedcba9876543210");
+        bad_row.rows = serde_json::json!([["not", "an", "object"]]);
+        assert!(store.upsert_widget_snapshot(bad_row).await.is_err());
+
+        let mut bad_count = widget_snapshot_fixture(&other_assistant, "chart-fedcba9876543210");
+        bad_count.row_count = 9;
+        assert!(store.upsert_widget_snapshot(bad_count).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn widget_snapshots_export_import_format_four_and_legacy_rules() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let assistant = completed_assistant(&store, &conversation.id, "answer").await;
+        store
+            .upsert_widget_snapshot(widget_snapshot_fixture(
+                &assistant,
+                "chart-0123456789abcdef",
+            ))
+            .await
+            .unwrap();
+        let bundle = store.export_bundle().await.unwrap();
+        assert_eq!(bundle.format_version, 4);
+        assert_eq!(bundle.data.widget_snapshots.len(), 1);
+
+        let (_second_directory, second) = new_store().await;
+        let preview = second
+            .import_bundle(bundle.clone(), ImportMode::Merge, false)
+            .await
+            .unwrap();
+        assert_eq!(preview.widget_snapshots, 1);
+        assert_eq!(preview.dropped_widget_snapshots, 0);
+        let imported = second
+            .list_conversation_widget_snapshots(conversation.id.clone())
+            .await
+            .unwrap();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].widget_id, "chart-0123456789abcdef");
+        assert_eq!(imported[0].columns, serde_json::json!(["month", "revenue"]));
+
+        // A snapshot-free export stays at the existing format and a format-4
+        // bundle without snapshots remains valid.
+        let (_third_directory, plain) = new_store().await;
+        plain.create_conversation().await.unwrap();
+        let empty = plain.export_bundle().await.unwrap();
+        assert_eq!(empty.format_version, 3);
+
+        // A bundle written before the snapshot field existed must keep its
+        // checksum: an empty snapshot list is omitted from serialization.
+        let mut old_value = serde_json::to_value(&empty.data).unwrap();
+        old_value
+            .as_object_mut()
+            .unwrap()
+            .remove("widget_snapshots");
+        let old_data: ExportData = serde_json::from_value(old_value).unwrap();
+        let old_bundle = ExportBundle {
+            format_version: 3,
+            sha256: checksum(&old_data).unwrap(),
+            data: old_data,
+        };
+        let (_tenth_directory, tenth) = new_store().await;
+        tenth
+            .import_bundle(old_bundle, ImportMode::Merge, false)
+            .await
+            .unwrap();
+        let mut format_four = empty.clone();
+        format_four.data.format_version = 4;
+        format_four.format_version = 4;
+        format_four.sha256 = checksum(&format_four.data).unwrap();
+        let (_fourth_directory, fourth) = new_store().await;
+        fourth
+            .import_bundle(format_four, ImportMode::Merge, false)
+            .await
+            .unwrap();
+
+        let mut format_two = empty.clone();
+        format_two.data.format_version = 2;
+        format_two.format_version = 2;
+        format_two.data.memories.clear();
+        format_two.sha256 = checksum(&format_two.data).unwrap();
+        let (_eighth_directory, eighth) = new_store().await;
+        let preview = eighth
+            .import_bundle(format_two, ImportMode::Merge, false)
+            .await
+            .unwrap();
+        assert_eq!(preview.conversations, 1);
+
+        let mut format_three = empty;
+        format_three.data.format_version = 3;
+        format_three.format_version = 3;
+        format_three.sha256 = checksum(&format_three.data).unwrap();
+        let (_ninth_directory, ninth) = new_store().await;
+        let preview = ninth
+            .import_bundle(format_three, ImportMode::Merge, false)
+            .await
+            .unwrap();
+        assert_eq!(preview.conversations, 1);
+
+        // Format 3 cannot carry snapshots.
+        let mut legacy = bundle.clone();
+        legacy.data.format_version = 3;
+        legacy.format_version = 3;
+        legacy.sha256 = checksum(&legacy.data).unwrap();
+        let (_fifth_directory, fifth) = new_store().await;
+        assert!(
+            fifth
+                .import_bundle(legacy, ImportMode::Merge, false)
+                .await
+                .unwrap_err()
+                .0
+                .contains("does not support widget snapshots")
+        );
+
+        // A snapshot whose message is absent is dropped with a count.
+        let mut orphan = bundle.clone();
+        orphan.data.widget_snapshots[0].message_id = "absent-message".into();
+        orphan.sha256 = checksum(&orphan.data).unwrap();
+        let (_sixth_directory, sixth) = new_store().await;
+        let preview = sixth
+            .import_bundle(orphan, ImportMode::Merge, false)
+            .await
+            .unwrap();
+        assert_eq!(preview.widget_snapshots, 0);
+        assert_eq!(preview.dropped_widget_snapshots, 1);
+
+        // A malformed identity is a hard validation failure.
+        let mut malformed = bundle.clone();
+        malformed.data.widget_snapshots[0].spec_sha256 = "not-a-hash".into();
+        malformed.sha256 = checksum(&malformed.data).unwrap();
+        let (_seventh_directory, seventh) = new_store().await;
+        assert!(
+            seventh
+                .import_bundle(malformed, ImportMode::Merge, false)
+                .await
+                .is_err()
+        );
+
+        let mut bad_columns = bundle.clone();
+        bad_columns.data.widget_snapshots[0].columns = serde_json::json!("not-an-array");
+        bad_columns.sha256 = checksum(&bad_columns.data).unwrap();
+        let (_eleventh_directory, eleventh) = new_store().await;
+        assert!(
+            eleventh
+                .import_bundle(bad_columns, ImportMode::Merge, false)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -5017,6 +6557,129 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn search_index_strips_chart_json_but_keeps_titles_and_code_fences() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let body = serde_json::json!({
+            "version": 1,
+            "type": "bar",
+            "title": "Revenue by month",
+            "internalnote": "zebramonth",
+            "data": {"values": [{"month": "Jan", "revenue": 12}]},
+            "series": [{"key": "revenue", "name": "Revenue"}]
+        })
+        .to_string();
+        let text = format!(
+            "Prose before the visual.\r\n```chart\r\n{body}\r\n```\r\nProse after.\r\n```rust\r\nlet indexedidentifier = 1;\r\n```"
+        );
+        let content = serde_json::json!([{ "type": "text", "text": text }]).to_string();
+        let connection = open_connection(store.path()).unwrap();
+        connection
+            .execute(
+                "INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES('chart-message',?1,?2,NULL,'assistant',?3,1)",
+                params![
+                    conversation.id,
+                    conversation.selected_branch_id,
+                    content
+                ],
+            )
+            .unwrap();
+        drop(connection);
+
+        let found = |query: &str| {
+            let store = store.clone();
+            let query = query.to_owned();
+            async move {
+                store
+                    .search_messages(query, 10, 0, false)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .any(|result| result.message_id == "chart-message")
+            }
+        };
+        assert!(!found("zebramonth").await);
+        assert!(!found("internalnote").await);
+        assert!(found("Revenue").await);
+        assert!(found("indexedidentifier").await);
+        assert!(found("Prose").await);
+
+        // The payload stays intact in stored content; only the index is reduced.
+        let connection = open_connection(store.path()).unwrap();
+        let stored: String = connection
+            .query_row(
+                "SELECT content_json FROM messages WHERE id='chart-message'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stored.contains("zebramonth"));
+        drop(connection);
+        store.rebuild_search_index().await.unwrap();
+        assert!(!found("zebramonth").await);
+        assert!(found("Revenue").await);
+        assert!(found("indexedidentifier").await);
+    }
+
+    #[tokio::test]
+    async fn search_index_strips_ui_widgets_but_keeps_surrounding_text() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let text = concat!(
+            "Widget prose marker before.\n",
+            "```ui\n",
+            "{\"version\":\"1.0\",\"createSurface\":{\"surfaceId\":\"s1\",\"catalogId\":\"eggui.native/1\"}}\n",
+            "{\"version\":\"1.0\",\"updateComponents\":{\"surfaceId\":\"s1\",\"components\":[{\"id\":\"root\",\"component\":\"SecretWidgetComponent\",\"text\":\"checklistvalue\"}]}}\n",
+            "```\n",
+            "Widget prose marker after."
+        );
+        let content = serde_json::json!([{ "type": "text", "text": text }]).to_string();
+        let connection = open_connection(store.path()).unwrap();
+        connection
+            .execute(
+                "INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES('ui-message',?1,?2,NULL,'assistant',?3,1)",
+                params![
+                    conversation.id,
+                    conversation.selected_branch_id,
+                    content
+                ],
+            )
+            .unwrap();
+        drop(connection);
+
+        assert!(
+            store
+                .search_messages("SecretWidgetComponent".into(), 10, 0, false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .search_messages("checklistvalue".into(), 10, 0, false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let found = store
+            .search_messages("Widget prose".into(), 10, 0, false)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].message_id, "ui-message");
+
+        let connection = open_connection(store.path()).unwrap();
+        let stored: String = connection
+            .query_row(
+                "SELECT content_json FROM messages WHERE id='ui-message'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stored.contains("SecretWidgetComponent"));
     }
 
     #[tokio::test]
@@ -6049,6 +7712,8 @@ mod tests {
                 Some("Keep answers concise.".into()),
                 None,
                 None,
+                Some(false),
+                None,
             )
             .await
             .unwrap();
@@ -6117,6 +7782,7 @@ mod tests {
             branched.instructions.as_deref(),
             Some("Keep answers concise.")
         );
+        assert!(!branched.model_ui);
         assert_ne!(branched.id, conversation.id);
         let copied = store
             .get_conversation(branched.id.clone())
@@ -6128,6 +7794,7 @@ mod tests {
         assert_eq!(copied.messages.len(), 2);
         assert_eq!(copied.messages[0].role, "user");
         assert_eq!(copied.messages[1].role, "assistant");
+        assert!(!copied.conversation.model_ui);
         assert_eq!(
             copied.messages[1].parent_id.as_deref(),
             Some(copied.messages[0].id.as_str())
@@ -6969,7 +8636,15 @@ mod tests {
         let folder = store.create_folder("Alpha".into()).await.unwrap();
         let conversation = store.create_conversation().await.unwrap();
         let updated = store
-            .patch_conversation(conversation.id.clone(), None, None, None, Some(false))
+            .patch_conversation(
+                conversation.id.clone(),
+                None,
+                None,
+                None,
+                Some(false),
+                None,
+                None,
+            )
             .await
             .unwrap()
             .unwrap();

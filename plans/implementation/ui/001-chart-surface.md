@@ -1,8 +1,10 @@
 # In-chat UI Milestone 001 — Chart surface
 
-Status: **ready**. No implementation has started; this plan is the handoff.
+Status: **closed** (2026-11-08) with known limits. See the [closure record](../../closure/ui/001-status.md).
 
 Repository baseline: `5323261` on `main` when the plan was imported; reassessed at implementation start (schema 11, export format 3, next migration 0012).
+
+**Implementation result:** migration 0012 added `model_ui`; the chart fence, six-type SVG renderer, segment renderer, data table, prompt fragment, provider summary, and FTS strip shipped. LayerChart was replaced by the permitted hand-written SVG fallback because inline style attributes are blocked by `style-src 'self'`. The real-provider model-compliance smoke is still pending; see the closure record.
 
 Source roadmap: [`plans/subsystems/in-chat-ui-roadmap.md`](../../subsystems/in-chat-ui-roadmap.md)
 

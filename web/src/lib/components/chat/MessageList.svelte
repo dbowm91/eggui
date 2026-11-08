@@ -2,7 +2,9 @@
   import { AlertCircle, RotateCcw } from '@lucide/svelte';
   import { app } from '../../app-state.svelte';
   import { formatDayDivider, sameCalendarDay } from '../../format';
+  import MessageBody from './MessageBody.svelte';
   import MessageItem from './MessageItem.svelte';
+  import PluginWidget from './PluginWidget.svelte';
   import MessageSources from './MessageSources.svelte';
   import WorkPanel from './WorkPanel.svelte';
 
@@ -17,6 +19,9 @@
     if (index === 0) return true;
     return !sameCalendarDay(messages[index - 1].created_at_ms, messages[index].created_at_ms);
   }
+
+  const liveSourceContent = $derived(app.messageSourceText(app.liveText));
+  const branchAttachments = $derived(app.branchAttachments());
 </script>
 
 <div
@@ -53,13 +58,27 @@
           events={app.workEvents}
         />
         {#if app.liveText}
-          <div class="markdown" dir="auto">{@html app.liveMarkdown}</div>
-          <MessageSources content={app.liveText} />
+          <MessageBody
+            source={app.liveText}
+            messageId={app.activeRun?.id ?? 'live'}
+            attachments={branchAttachments}
+            streaming
+          />
+        {/if}
+        {#if app.liveWidgets.length}
+          <div class="message-plugins">
+            {#each app.liveWidgets as widget (widget.widget_id)}
+              <PluginWidget {widget} messageId={app.activeRun?.id ?? 'live'} live />
+            {/each}
+          </div>
+        {/if}
+        {#if app.liveText}
+          <MessageSources content={liveSourceContent} />
         {/if}
       </article>
     {/if}
 
-    {#if app.activeRun && !app.isGenerating && ['cancelled', 'failed', 'interrupted'].includes(app.activeRun.status) && (app.liveText || app.liveReasoning || app.workEvents.length)}
+    {#if app.activeRun && !app.isGenerating && ['cancelled', 'failed', 'interrupted'].includes(app.activeRun.status) && (app.liveText || app.liveReasoning || app.workEvents.length || app.liveWidgets.length)}
       <article class="message message--assistant" aria-label="Partial assistant message">
         <WorkPanel
           startedAt={app.runStartedAt}
@@ -68,8 +87,19 @@
           events={app.workEvents}
         />
         <span class="badge badge--warning">{terminalLabel(app.activeRun.status)}</span>
-        <div class="markdown" dir="auto">{@html app.liveMarkdown}</div>
-        <MessageSources content={app.liveText} />
+        <MessageBody
+          source={app.liveText}
+          messageId={app.activeRun.id}
+          attachments={branchAttachments}
+        />
+        {#if app.liveWidgets.length}
+          <div class="message-plugins">
+            {#each app.liveWidgets as widget (widget.widget_id)}
+              <PluginWidget {widget} messageId={app.activeRun.id} />
+            {/each}
+          </div>
+        {/if}
+        <MessageSources content={liveSourceContent} />
       </article>
     {/if}
 

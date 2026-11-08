@@ -1,8 +1,10 @@
 # In-chat UI Milestone 004 — MCP Apps host
 
-Status: **blocked** by In-chat UI M001. ADR-0010 is accepted and authorizes this milestone. This is the largest milestone in the subsystem; do not start it until the M001 segment contract is frozen.
+Status: **closed** (2026-11-08) with known limits. See the [closure record](../../closure/ui/004-status.md).
 
 Repository baseline: `5323261` on `main` when the plan was imported; reassessed at implementation start (schema 11, export format 3, next migration 0012).
+
+**Implementation result:** `plugins.toml`, a thin hardened MCP Streamable HTTP client, plugin routes, the second sandbox listener, one-iframe sessions, per-session CSP, the `widget_ready` event and `widget` part, plugin settings, consent, and export format 5 shipped. `rmcp` was not adopted; the plan's fixed four-provider-request budget was replaced by the shipped adaptive budget plus the two-plugin-call cap. Browser gates are Chromium only, and the real-provider smoke is pending; see the closure record.
 
 Source roadmap: [`plans/subsystems/in-chat-ui-roadmap.md`](../../subsystems/in-chat-ui-roadmap.md)
 

@@ -1,14 +1,24 @@
 # In-chat charts, widgets and plugins
 
-Status: architecture for the In-chat UI subsystem. The binding decision is [ADR-0010](../plans/adrs/ADR-0010-in-chat-charts-widgets-and-plugins.md). The milestone order is [`plans/subsystems/in-chat-ui-roadmap.md`](../plans/subsystems/in-chat-ui-roadmap.md).
+Status: implemented and closed (2026-11-08). M001–M004 are closed with known limits; see the [in-chat UI roadmap](../plans/subsystems/in-chat-ui-roadmap.md) and the closure records [001](../plans/closure/ui/001-status.md), [002](../plans/closure/ui/002-status.md), [003](../plans/closure/ui/003-status.md), and [004](../plans/closure/ui/004-status.md). The binding decision is [ADR-0010](../plans/adrs/ADR-0010-in-chat-charts-widgets-and-plugins.md).
 
 This document describes how EggUI renders model-authored charts and widgets, how it executes bounded tabular queries, and how it hosts MCP Apps plugins without giving untrusted code access to the application origin.
+
+## Implementation status
+
+- **Schema and flags.** Schema version 14. `0012_conversation_model_ui` adds `conversations.model_ui` (default 1), `0013_widget_snapshots` adds the derived `message_widget_snapshots` table, and `0014_conversation_model_plugins` adds `conversations.model_plugins` (default 0). Export format is 5 when `widget_ready` events or `widget` parts exist, 4 when only snapshots exist, and 3 otherwise; import accepts 1–5.
+- **Tier 1.** The `chart` fence v1 supports `bar`, `line`, `area`, `scatter`, `pie`, and `donut` with strict caps (64 KiB, 2,000 rows, 1–8 series, 4 charts per message). The renderer is hand-written SVG, not LayerChart: LayerChart relies on inline style attributes blocked by `style-src 'self'`, and the plan permitted the SVG fallback. Chart-specific code is approximately 21 KiB gzipped inside the main bundle; there is no separate chart chunk. The `MessageBody` segment contract and memo key `(message_id, kind, fence_index, sha256(raw))` are frozen.
+- **Tier 2.** The `ui` fence accepts the A2UI v1.0 JSONL subset and the closed `eggui.native/1` catalog (17 components). Validation is hand-written; state is local to the surface and lost on reload; `insert_text` and a confirmed `send_message` are the only actions. There is no API, event, part, or database change.
+- **Data.** A bounded profile (three newest attachments, 8 KiB each, 24 KiB total, 64 columns, five sample rows, 768 KiB read cap) is added only when `model_ui` is on. `data.query` v1 is interpreted by a pure-JS module worker (PapaParse; 27.95 kB / 10,210 B gzip) with a 10-second timeout and a `default-src 'none'; script-src 'self'; connect-src 'none'` script response. Snapshots live in `message_widget_snapshots`, use `chart-` plus the first 16 hex characters of `sha256(index:rawSpec)`, and are served by `POST /api/v1/messages/{id}/widget-snapshots` and `GET /api/v1/conversations/{id}/widget-snapshots`. No general code execution exists.
+- **Tier 3.** `plugins.toml` is private (0600), loopback-HTTP-only, and credential-free. The server owns a thin hardened MCP Streamable HTTP client (no `rmcp`; redirects and decompression disabled, 10-second timeout, bounded bodies). Routes live under `/api/v1/plugins`. A second loopback listener defaults to the app port + 1 (`--widget-port` or `EGGUI_WIDGET_PORT`) and serves only `sandbox.html`, `sandbox.js`, and `healthz`. Sessions are in-memory, five minutes, one iframe. The app CSP adds only `frame-src <widget origin>`; the proxy origin has the per-session CSP.
+- **Tier 3 contract.** A tool call with `_meta.ui.resourceUri` emits a non-terminal `widget_ready` event and materializes a `widget` part. Caps: 2 plugin calls per run, 4 widgets per message, 256 KiB event/part, 512 KiB UI resource, 64 KiB tool content, 256 KiB `structuredContent` + `_meta`. Tool names are `plugin__<id>__<tool>`; only model-visible tools are advertised, app-only tools are widget-only, and `structuredContent`/`_meta` never enter provider context.
+- **Known limits.** The real-provider chart/widget smoke is pending. Browser evidence is Chromium only. Plugin fullscreen is a CSS overlay without a complete focus trap. An A2UI `Chart` computes but does not write a snapshot. Incognito chat keeps the Markdown-only renderer. `TextField` pattern checks are not implemented. Widget tool consent uses a first-call rule plus a client-side destructive-name heuristic. A post-initialization CPU loop is not removed by a watchdog; the iframe remains until teardown/navigation while the app thread stays responsive.
 
 ## 1. Scope and tiers
 
 | Tier | Producer | Wire format | Renderer | Code execution | Trust boundary |
 |---|---|---|---|---|---|
-| 1 | Model | `chart` fence, JSON | Native Svelte / LayerChart | None | Declarative data only |
+| 1 | Model | `chart` fence, JSON | Native Svelte + hand-written SVG | None | Declarative data only |
 | 2 | Model | `ui` fence, A2UI v1.0 JSONL | Native Svelte catalog | None | Declarative data only |
 | 3 | Plugin (MCP Apps) | `ui://` HTML resource + tool result | Sandboxed iframe + `AppBridge` | Plugin HTML/JS | Separate origin, CSP, consent |
 
@@ -29,7 +39,7 @@ Tier 1 and Tier 2 are **first-party** and available without a plugin. Tier 3 is 
 ]
 ```
 
-`messageContent` joins only `text` parts; `messageAttachments` filters `type === "attachment"` (`web/src/lib/app-state.svelte.ts:961`). A `widget` part is additive and is ignored by both helpers until a `messageWidgets` accessor is added.
+`messageContent` joins only `text` parts; `messageAttachments` filters `type === "attachment"` (`web/src/lib/app-state.svelte.ts:961`). `messageWidgets` filters `type === "widget"` and caps the list at four; both text and attachment helpers ignore it.
 
 ### 2.2 Tier 3 widget part
 
@@ -79,36 +89,35 @@ Tool-based widgets need a replayable signal before the assistant message is mate
 }
 ```
 
-`widget_ready` is non-terminal and is never interpreted as assistant text. The store replays it like any other event. `commit_assistant_message` collects `widget_ready` events for the run and writes one `widget` part per event, then writes the text part. Because the event payload is already persisted, a restart can materialize the same parts.
+`widget_ready` is non-terminal and is never interpreted as assistant text. The store replays it like any other event. `commit_assistant_message` collects `widget_ready` events for the run and writes the text part first, then one `widget` part per event. Because the event payload is already persisted, a restart can materialize the same parts.
 
 Export includes `widget_ready` and the `widget` part. It does **not** include plugin credentials or HTML.
 
 ### 2.4 Tier 1/2 storage
 
-Charts and native widgets are text. There is no new event and no new part. The stored assistant message contains the fence; the renderer parses it. Branching, regeneration, replay, and export continue to work without a migration. The only additive column is `conversations.model_ui` for the prompt toggle.
+Charts and native widgets are text. There is no new event and no new part for Tier 1/2. The stored assistant message contains the fence; the renderer parses it. Branching, regeneration, replay, and export continue to work without a Tier 1/2 migration. The additive columns are `conversations.model_ui` for the prompt toggle and, for Tier 3 only, `conversations.model_plugins` (section 7).
 
 ## 3. Rendering pipeline
 
 ### 3.1 Segments instead of one `{@html}`
 
-Today every message is rendered by one `{@html app.renderMessage(content)}` call (`web/src/lib/components/chat/MessageItem.svelte:42`) and the live stream uses the same path (`MessageList.svelte:48`). Re-parsing a large chart spec on every animation frame would re-instantiate the chart and cause layout churn.
+Every message body is now rendered through `MessageBody.svelte`; `MessageItem.svelte` uses it for stored messages and `MessageList.svelte` uses it for the live streaming article. The old single `{@html app.renderMessage(content)}` path is replaced by a **segment list**:
 
-The message body becomes a **segment list**:
-
-1. Tokenize the Markdown and split on fenced blocks whose language is `chart` or `ui`.
-2. Render text segments with the existing `markdown-it` + DOMPurify pipeline.
-3. Render widget segments as Svelte components: `<ChartView spec={...} />` or `<WidgetSurface messages={...} />`.
-4. Render an unclosed fence as a fixed-height skeleton; parse and render only when the closing fence arrives.
-5. Memoize by a hash of the fence content so an unchanged widget does not re-render on each delta.
+1. `splitMessageSegments` tokenizes the Markdown and splits on fenced blocks whose language is `chart` or `ui`, returning text segments and `{kind, raw, index, closed}` widget segments.
+2. Text segments render with the existing `markdown-it` + DOMPurify pipeline.
+3. Widget segments render as Svelte components: `<ChartView raw={...} />` or `<WidgetSurface raw={...} />`.
+4. An unclosed fence renders a fixed-height skeleton while streaming; a final unclosed fence renders an "incomplete" card. Parsing and rendering happen when the closing fence arrives.
+5. Each widget segment is keyed by `(message_id, kind, fence_index, sha256(raw))`, so a text delta that leaves the fence unchanged does not remount the chart.
+6. Only the first four interactive segments render; later ones stay code blocks with a note.
 
 No widget payload goes through `{@html}`. Sanitized Markdown remains the only `{@html}` path.
 
 ### 3.2 Parsing and failure
 
 - A `chart` fence must contain exactly one JSON object. `ui` must contain one JSON object per line.
-- Validation is against a closed schema plus the catalog. Unknown chart types, unknown A2UI component types, wrong versions, and over-limit payloads fail **that segment only**.
-- A failed segment renders a bounded error card with the raw fence inside a `<details>` and a copy control. It does not fail the run or hide the surrounding answer.
-- Duplicate surfaces or components update the existing surface; `deleteSurface` removes it. Surface ids are scoped to the message.
+- Validation is against a closed schema plus the catalog. Unknown chart types, wrong versions, and over-limit payloads fail **that segment only**; an unknown A2UI component renders an "Unsupported widget" card inside its surface.
+- A failed segment renders a bounded error card with the raw fence inside a `<details>`; widget errors also offer a copy control. It does not fail the run or hide the surrounding answer.
+- A duplicate `createSurface` is an error unless the surface was deleted; `updateComponents` upserts by id; `deleteSurface` removes the surface. Surface ids are scoped to the message.
 - More than four widget segments in one message: the first four render, the rest stay as code blocks with a note.
 
 ### 3.3 Streaming
@@ -117,7 +126,7 @@ The text stream is coalesced to animation frames (`app-state.svelte.ts:897`). Wi
 
 ### 3.4 Copy, search and context
 
-- **Copy message** copies visible text and a textual chart/widget summary, not the JSON. A widget menu offers "Copy data" (TSV) and "Copy spec" (JSON).
+- **Copy message** copies visible text and a textual chart/widget summary, not the JSON. A chart offers "Copy data" (TSV) and "Copy spec" (JSON).
 - **FTS** strips `chart`/`ui` fences before indexing so the search index does not fill with JSON.
 - **Provider context** summarizes widget fences in assistant messages older than the latest assistant turn, and keeps the latest turn's spec (up to 8 KiB) so the model can revise it. A larger latest spec is summarized too. The summary is a one-line `[chart: revenue by month, bar, 12 points]`; the stored message keeps the full spec.
 
@@ -144,11 +153,11 @@ The text stream is coalesced to animation frames (`app-state.svelte.ts:897`). Wi
 }
 ```
 
-- `type`: `bar`, `line`, `area`, `scatter`, `pie`, `donut`. `heatmap`, `treemap`, `sankey`, and `graph` are reserved for a later milestone.
-- `data.values`: rows as objects. This is the only data source in M001.
-- `data.query`: a transform spec (section 6). M003 adds it; M001 rejects it as "data queries are not enabled".
-- `x`, `y`, `series`: typed column references. `format`: `number`, `currency`, `percent`, `date`, `duration`.
-- `options`: `stacked`, `horizontal`, `legend`, `gridlines`, `begin_at_zero`. Unknown keys are ignored with a note.
+- `type`: `bar`, `line`, `area`, `scatter`, `pie`, `donut`. `heatmap`, `treemap`, `sankey`, `graph`, `geo`, and `3d` are reserved and render an unsupported-type card.
+- `data.values`: rows as objects. This is the inline source.
+- `data.query`: a transform spec (section 6). Exactly one of `values` or `query` is required.
+- `x`, `y`, `series`: typed column references. `format`: `number`, `compact`, `currency`, `percent`, `date`; `options.currency` is a three-letter code (default `USD`).
+- `options`: `stacked`, `horizontal`, `legend`, `beginAtZero`, `currency`. Unknown keys are ignored with a note.
 - No `expr`, `transform`, `signal`, `params`, `url`, `image`, or HTML.
 
 ### 4.2 Limits
@@ -159,16 +168,17 @@ The text stream is coalesced to animation frames (`app-state.svelte.ts:897`). Wi
 | Rows per chart | 2,000 |
 | Series | 8 |
 | Widgets per message | 4 |
-| Title/subtitle | 200 characters each |
-| Label | 120 characters |
+| Title / subtitle | Title 200 characters; subtitle 300 characters (over-long subtitles are shortened with a warning) |
+| Label | 200 characters |
 
 Over-limit input fails the segment with a specific message; it is not silently truncated.
 
 ### 4.3 Renderer
 
-- **Primary:** LayerChart 2.x (MIT, Svelte 5, d3-based, no `eval`) for bar, line, area, scatter, pie, and donut.
-- **Gate:** a Playwright CSP smoke must show no `style-src` or `script-src` violations in light, dark, reduced-motion, and forced-colors modes. If LayerChart fails, the core types are hand-written SVG. Do not add `'unsafe-inline'` for a chart library.
-- **Advanced:** ECharts 6 (Apache-2.0) may be lazy-loaded for heatmap/treemap/sankey/graph. Its option is JSON, not functions. It is not part of the first chart milestone.
+- **Implemented:** hand-written SVG (`ChartView`, `CartesianChart`, `BarChart`, `LineChart`, `AreaChart`, `ScatterChart`, `PieChart`) for bar, line, area, scatter, pie, and donut. This is the plan's permitted fallback after LayerChart failed the CSP gate: LayerChart emits inline style attributes, which `style-src 'self'` blocks.
+- **Gate:** the Playwright chart test asserts zero CSP console errors in light and dark and runs axe with no critical or serious findings. The application-shell policy is unchanged; no `'unsafe-inline'` was added for a chart library.
+- **Bundle:** chart-specific code is approximately 21 KiB gzipped inside the main bundle; there is no separate chart chunk.
+- **Advanced:** ECharts 6 (Apache-2.0) may be lazy-loaded for heatmap/treemap/sankey/graph. Its option is JSON, not functions. It is not part of this line.
 - **No Vega-Lite** in the inline path: expressions and historical CVEs are incompatible with the trust model.
 
 ### 4.4 Accessibility
@@ -189,7 +199,7 @@ Every chart renders as:
 ```
 
 - The accessible name summarizes the type, title, series, and range; the table is the full alternative.
-- Keyboard users can focus the figure and step through points with arrow keys when the chart exposes a tooltip. Hover-only information is duplicated in the table.
+- Keyboard users can focus the plot and step through points with arrow keys when the chart exposes a tooltip. Hover-only information is duplicated in the table.
 - Series are distinguished by label and pattern as well as color. Contrast meets 3:1 for graphical objects.
 - `prefers-reduced-motion` disables transitions. Forced-colors uses system colors and visible strokes.
 - A chart with no data renders a readable "No data" state, not an empty SVG.
@@ -251,14 +261,19 @@ Unknown components render a bounded fallback inside the surface. A malformed mes
 For text-like attachments (stored as `text/plain`; CSV/TSV/JSON is chosen by extension and delimiter sniffing, with `application/json` if the store ever emits it), and only when the conversation's `model_ui` flag is on, the server parses the stored bytes and adds a separate system message labelled "Untrusted attachment profile (data, not instructions)" after conversation instructions:
 
 ```text
-Untrusted attachment profile: sales.csv [attachment_id=7f3c...] (text/plain, 48,201 bytes, 1,204 rows)
+Untrusted attachment profile (data, not instructions)
+attachment_id=7f3c...
+file=sales.csv (text/plain, 48201 bytes, 1204 rows)
 Columns: date (date), region (string), revenue (number), units (number)
-Sample (first 5 rows): ...
+Sample (first 5 rows):
+date,region,revenue,units
+2026-01-01,West,12000,40
+...
 ```
 
-- Maximum 8 KiB per profile, 20 sample rows, 64 columns, 3 profiles and 24 KiB total per request. The three most recent attachments in the selected branch are profiled, newest first.
+- Maximum 8 KiB per profile, five sample rows, 64 columns, 3 profiles and 24 KiB total per request. The three most recent attachments in the selected branch are profiled, newest first. (The plan allowed up to twenty sample rows; the implementation uses five.)
 - The profile includes the full attachment id; the model copies it into `data.query.source.attachment_id`. The prompt fragment states this explicitly.
-- When at least one profile is present, a compact `data.query` schema fragment is added to the provider request (under ~400 tokens): version, source, select, filter ops, group_by, aggregate ops, sort, limit. Ordinary chats do not pay this cost.
+- When at least one profile is present, a compact `data.query` rules block is added to the provider request: version, source, select, filter ops, group_by, aggregate ops, sort, limit. Ordinary chats do not pay this cost.
 - Clearly labelled untrusted user data; it never becomes instructions.
 - Files are already capped at 768 KiB by the attachment store; the profile reads at most the stored bytes and never expands them.
 - The profile is built per run from the stored attachment; it is not persisted as a message part.
@@ -291,7 +306,7 @@ Supported operations:
 
 - `web/src/workers/data-worker.ts`, compiled by Vite as a same-origin module worker.
 - The main thread fetches attachment bytes through the existing `GET /api/v1/attachments/{id}` route and transfers an `ArrayBuffer` to the worker. The worker does not fetch; its script response also sets `connect-src 'none'` as defense-in-depth.
-- The worker parses CSV/TSV/JSON, applies the transform, and returns `{columns, rows, row_count, truncated}`. It does not render and does not touch the DOM.
+- The worker parses CSV/TSV/JSON, applies the transform, and returns `{columns, rows, row_count, truncated, warnings}`. It does not render and does not touch the DOM.
 - No `eval`, `new Function`, dynamic `import()` of model-provided code, or remote script. A future WebAssembly provider needs `'wasm-unsafe-eval'` on the **worker script response only**; the app shell stays unchanged.
 - One worker instance, sequential requests, terminate-and-recreate on timeout or crash. The UI shows a bounded error and the surrounding answer stays readable.
 
@@ -303,9 +318,9 @@ A query chart's result is derived from an attachment that exports do not contain
 POST /api/v1/messages/{message_id}/widget-snapshots
 ```
 
-Body: `widget_id`, `spec_sha256`, `columns`, `rows`, `row_count`, `truncated`. The server validates the message belongs to the conversation, the widget id shape, and the caps (`256 KiB`, `2,000` rows). A snapshot is derived data, never provider context. The renderer prefers a snapshot; if it is missing, it recomputes from the attachment; if both are missing, it renders a table/text fallback.
+Body: `widget_id`, `spec_sha256`, `columns`, `rows`, `row_count`, `truncated`. The server re-derives the widget id and spec hash from the stored message's chart fences, verifies the source attachment is referenced by the message's branch, and enforces the caps (256 KiB, 2,000 rows, 64 columns). A snapshot is derived data, never provider context and never indexed for search. The renderer prefers a snapshot; if it is missing, it recomputes from the attachment; if both are missing, it renders a table/text fallback.
 
-Table: `message_widget_snapshots(message_id, widget_id, spec_sha256, columns_json, rows_json, row_count, truncated, computed_at_ms)` with a primary key on `(message_id, widget_id)`.
+Table: `message_widget_snapshots(message_id, widget_id, spec_sha256, columns_json, rows_json, row_count, truncated, computed_at_ms)` with a primary key on `(message_id, widget_id)`. The widget id is `chart-` plus the first 16 hex characters of `sha256(fence_index + ":" + raw_spec)`, matching the Rust derivation and stable across reloads.
 
 ### 6.6 Future execution providers
 
@@ -326,7 +341,7 @@ EggUI server (127.0.0.1:4173)                 Sandbox origin (127.0.0.1:4174)
 ┌─────────────────────────────┐              ┌──────────────────────────────┐
 │ /api/v1/conversations/...   │              │ /sandbox.html (static)       │
 │ /api/v1/plugins/...         │              │ /sandbox.js   (static)       │
-│ rmcp MCP client ────────────┼── loopback ──▶ plugin MCP server             │
+│ hardened MCP client ────────┼── loopback ──▶ plugin MCP server             │
 └──────────┬──────────────────┘              └──────────┬───────────────────┘
            │ same-origin fetch                          │ iframe (sandbox)
            ▼                                            ▼
@@ -341,7 +356,7 @@ EggUI server (127.0.0.1:4173)                 Sandbox origin (127.0.0.1:4174)
 
 ### 7.2 Plugin configuration
 
-`plugins.toml` under the configured local settings directory, mode `0600`:
+`plugins.toml` under the configured config directory, mode `0600`:
 
 ```toml
 [[plugin]]
@@ -376,8 +391,8 @@ The UI resource route returns `text/plain` to the app (the app needs the HTML st
 ### 7.4 Tool advertisement and caps
 
 - A conversation has `model_plugins` (default off) and an enabled plugin set. With it off, no plugin tools are advertised for new runs. Historical widget parts still render read-only from an enabled plugin, or fall back if it is absent.
-- Tool names are `plugin__<plugin_id>__<tool_name>`. Names and descriptions are capped and sanitized. Only tools whose `_meta.ui.visibility` includes `model` are advertised; app-only tools are never in the model's list.
-- The run budget is two plugin calls and four provider requests total. A third plugin call, or a call after the provider budget, is a tool error and does not fail the run by itself.
+- Tool names are `plugin__<plugin_id>__<tool_name>`. Names and descriptions are capped and sanitized. Only tools visible to the model are advertised (`_meta.ui.visibility` includes `model`, or is absent, which defaults to model + app); app-only tools are never in the model's list.
+- The run uses the shipped ADR-0005 adaptive Standard/Thorough provider-request budget and adds a cap of two plugin calls per run. A third plugin call, or a call after the provider budget, is a tool error and does not fail the run by itself. (The M004 plan's fixed four-provider-request budget predates M009–M011.)
 - Tool `content` (text) is capped at 64 KiB and is the only part sent back to the model. `structuredContent` and `_meta` go to the widget only. This prevents UI-only data from bloating or manipulating the model context.
 - A tool error is returned to the model as a tool message. A plugin connection failure does not fail ordinary chat.
 
@@ -392,7 +407,7 @@ The UI resource route returns `text/plain` to the app (the app needs the HTML st
 7. The app sends `tool-input` and `tool-result`; the widget renders.
 8. On teardown, the app sends `ui/resource-teardown` and removes the iframe.
 
-The server caches the resource by `(plugin_id, uri, sha256)` for the session. It never serves the HTML from the app origin.
+The server caches the resource by `(plugin_id, uri, sha256)` for the session. The app origin never serves the HTML as a navigable document; the resource route returns it to the app as `text/plain`, and the proxy origin renders it only inside the sandboxed inner frame.
 
 ### 7.6 Sandbox proxy
 
@@ -423,7 +438,7 @@ frame-ancestors http://127.0.0.1:<app-port>
 
 `'unsafe-inline'` is deliberate and scoped to the sandbox origin. It is what allows a plugin's bundled HTML/JS to run. It is not added to the app origin.
 
-The proxy must verify in Chromium, Firefox, and Safari that the per-widget `frame-src` permits the inner `srcdoc` frame. If a browser blocks it, use the reference host's no-`src` + `document.write` pattern inside the proxy and keep the opaque-origin requirement, or require a per-plugin `allow-same-origin` opt-in with a warning. Do not relax `frame-src` to `*`.
+The Chromium Playwright suite verifies that the per-widget `frame-src` permits the inner `srcdoc` frame and that the hostile fixture cannot reach the app origin or the top window. Firefox and Safari were not run; this is a known limit. If a browser blocks the inner frame, use the reference host's no-`src` + `document.write` pattern inside the proxy and keep the opaque-origin requirement, or require a per-plugin `allow-same-origin` opt-in with a warning. Do not relax `frame-src` to `*`.
 
 The proxy:
 
@@ -443,8 +458,8 @@ Inner iframe default: `sandbox="allow-scripts"` with no `allow-same-origin`, `al
 |---|---|
 | Add/enable a plugin | Explicit dialog listing URL, tools, CSP domains, and network access |
 | Turn on `model_plugins` for a conversation | Per-conversation toggle; default off |
-| Model calls a plugin tool | Covered by the conversation opt-in; destructive tools confirm |
-| Widget calls a tool | First call per conversation confirms name + arguments; destructive tools always confirm |
+| Model calls a plugin tool | Covered by the conversation opt-in; no per-call dialog |
+| Widget calls a tool | First call per conversation confirms name + arguments; destructive-looking tools always confirm |
 | Widget sends `ui/message` | "Send to chat" confirmation with editable text |
 | Widget opens a link | `http`/`https` only; opens in the system browser/new tab with `noopener noreferrer` |
 | Widget updates model context | Rejected in v1. A later version may accept a visible, user-kept context chip. |
@@ -458,7 +473,7 @@ Denials return a JSON-RPC error to the widget. The app logs the tool name and de
 | Model writes HTML/JS to escape the app | No model HTML path; only declarative specs rendered as Svelte text/SVG |
 | Spec injection via labels, titles, table cells | Text nodes and attributes, never `{@html}`; length caps; URL scheme checks |
 | Huge spec/data causes a freeze | Byte/row/series/node caps, 10 s worker timeout, segment-level failure |
-| Chart library injects styles or evals | CSP/bundle gate; no Vega-Lite expressions; no `'unsafe-inline'` on the app origin |
+| Chart renderer injects styles or evals | Hand-written SVG under `style-src 'self'`; no Vega-Lite expressions; no `'unsafe-inline'` on the app origin |
 | Plugin HTML reads app DOM/cookies/storage | Separate origin, sandboxed iframe, no `allow-same-origin` by default |
 | Plugin exfiltrates via fetch/img/WebSocket | Per-resource CSP; `connect-src 'none'` by default; undeclared origins blocked |
 | Plugin calls arbitrary tools or the shell | Server-owned MCP client, tool namespacing, per-run caps, app-only visibility rules |
@@ -474,7 +489,7 @@ The application-shell CSP is unchanged except for `frame-src` on the proxy origi
 
 - Charts: `figure`/`figcaption`, `role="img"` with a generated summary, keyboard-reachable data table, non-color series encoding, reduced-motion and forced-colors support.
 - Widgets: native components use the existing tokens and Bits UI primitives where interaction needs focus management. Inputs have labels, help text, and error text. Buttons have 44px targets.
-- Plugin iframes: a visible `title`, a loading state, a focus ring on the container, and a "Widget by <plugin>" label. The iframe is not an aggressive live region; status changes are announced once.
+- Plugin iframes: a visible `title`, a loading state, a focus ring on the container, and a "Widget by <plugin>" label. The iframe is not an aggressive live region; status changes are announced once. Fullscreen is a CSS overlay with dialog semantics and Escape handling; it does not yet implement a complete focus trap.
 - Actions: confirmations use the existing dialog primitive and focus trap. No widget can steal focus on load.
 - Error states: a widget failure is scoped and dismissible; the surrounding answer and composer remain usable.
 - Mobile: charts reflow to the container width; the data table is horizontally scrollable within its own region, not the page.
@@ -484,17 +499,18 @@ The application-shell CSP is unchanged except for `frame-src` on the proxy origi
 | Data | Stored | Exported | Notes |
 |---|---|---|---|
 | Tier 1/2 fence | In `messages.content_json` text | Yes | Re-renders on import |
-| Chart/widget snapshot | `message_widget_snapshots` | Yes | Derived data; no attachment bytes |
-| Tier 3 `widget_ready` | `run_events` | Yes | Non-terminal event |
-| Tier 3 `widget` part | `messages.content_json` | Yes | Metadata + `structuredContent`; no HTML/credentials |
+| Chart/widget snapshot | `message_widget_snapshots` | Yes | Derived data; no attachment bytes; format 4+ |
+| Tier 3 `widget_ready` | `run_events` | Yes | Non-terminal event; format 5 |
+| Tier 3 `widget` part | `messages.content_json` | Yes | Metadata + `structuredContent`; no HTML/credentials; format 5 |
 | Plugin config | `plugins.toml` | No | Like provider config; 0600 |
 | Widget HTML | In-memory cache | No | Fetched from the plugin at render time |
 | Attachment bytes | Attachment store | No | Existing behavior |
 
-- **Search:** FTS strips widget fences and ignores `widget` parts. A user searching for "revenue" finds the prose, not the JSON keys.
-- **Context:** provider context summarizes widget fences and never includes `structuredContent`, `_meta`, or plugin HTML.
+- **Export format:** 5 when a `widget_ready` event or `widget` part exists, 4 when only `message_widget_snapshots` exist, and 3 otherwise. Import accepts formats 1–5. Below format 4, snapshots are rejected; below format 5, widget parts are dropped with a counted warning and widget events are dropped with a counted warning. A snapshot whose message is absent is dropped with a counted warning rather than failing the import. Plugin config, credentials, and widget HTML are never exported.
+- **Search:** FTS strips `chart` fences to a title summary and removes `ui` fences; `widget` parts are ignored. A user searching for "revenue" finds the prose, not the JSON keys.
+- **Context:** provider context summarizes widget fences and never includes `structuredContent`, `_meta`, or plugin HTML. The latest assistant turn keeps its fence up to 8 KiB so the model can revise it.
 - **Copy:** visible text plus a chart/widget summary; "Copy data" and "Copy spec" are separate widget actions.
-- **Import:** snapshots and widget metadata are validated and capped. A missing plugin renders the fallback; the message is not dropped.
+- **Import:** snapshots and widget metadata are validated and capped (snapshots: 256 KiB, 2,000 rows, 64 columns; widget parts/events: 256 KiB). A missing plugin renders the fallback; the message is not dropped.
 - **Branching/regeneration:** a regenerated answer creates a new message with its own fences/parts. Old widgets remain on the old branch.
 
 ## 11. Failure, cancellation, restart and concurrency
@@ -502,7 +518,7 @@ The application-shell CSP is unchanged except for `frame-src` on the proxy origi
 | Situation | Behavior |
 |---|---|
 | Invalid chart/widget spec | Segment error card; run completes; raw spec in a disclosure |
-| Transform parse/execute error | Chart error with retry; surrounding text unaffected |
+| Transform parse/execute error | Chart error; surrounding text unaffected |
 | Worker timeout/crash | Terminate, recreate, show bounded error; no page freeze |
 | Attachment missing | Snapshot renders if present; otherwise a data-unavailable note |
 | Plugin unreachable | Tool error to the model; run can still finish; widget not rendered |
@@ -512,7 +528,7 @@ The application-shell CSP is unchanged except for `frame-src` on the proxy origi
 | Server restart mid-run | Existing `interrupted` semantics; `widget_ready` events before the crash replay; no plugin call is retried |
 | Second send while active | Existing one-active-run rejection |
 | Multiple charts | Up to 4; worker requests are serialized, rendering is independent |
-| Plugin call budget exhausted | Tool error; the next provider request omits plugin tools; run may complete |
+| Plugin call budget exhausted | Tool error; the run may complete |
 
 ## 12. Standards and prior art
 

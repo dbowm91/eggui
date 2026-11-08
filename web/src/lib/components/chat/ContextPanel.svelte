@@ -141,6 +141,49 @@
     {:else if app.contextPanel === 'details'}
       <div class="context-section" role="tabpanel" aria-label="Details">
         <h2>Conversation details</h2>
+        <div class="context-memory-policy">
+          <h3>Response features</h3>
+          <label class="check-row">
+            <input
+              type="checkbox"
+              aria-describedby="conversation-model-ui-help"
+              checked={app.conversationDetail?.conversation.model_ui !== false}
+              disabled={!app.online}
+              onchange={(event) => void app.toggleModelUi((event.currentTarget as HTMLInputElement).checked)}
+            />
+            <span>Charts and widgets</span>
+          </label>
+          <p class="hint" id="conversation-model-ui-help">
+            Lets the model include charts and simple widgets in its answer. Nothing is executed.
+          </p>
+          <label class="check-row">
+            <input
+              type="checkbox"
+              aria-describedby="conversation-model-plugins-help"
+              checked={app.conversationDetail?.conversation.model_plugins === true}
+              disabled={!app.online}
+              onchange={(event) => void app.toggleModelPlugins((event.currentTarget as HTMLInputElement).checked)}
+            />
+            <span>Let the model use plugins</span>
+          </label>
+          <p class="hint" id="conversation-model-plugins-help">
+            Advertises tools from enabled plugins. Turning this on does not connect a disabled plugin, and
+            widget tool calls still ask before running. Changes apply to future runs only.
+          </p>
+          {#if app.enabledPlugins.length}
+            <ul class="context-plugin-list" aria-label="Enabled plugins">
+              {#each app.enabledPlugins as plugin (plugin.id)}
+                <li>
+                  <span dir="auto">{plugin.name}</span>
+                  <span class="hint">{plugin.connected ? `${plugin.tool_count} tool${plugin.tool_count === 1 ? '' : 's'}` : 'Not connected'}</span>
+                </li>
+              {/each}
+            </ul>
+          {:else}
+            <p class="hint">No plugins are enabled. Add one in <a href="#/settings">Settings</a>.</p>
+          {/if}
+          <p class="hint">Changes apply to future runs only.</p>
+        </div>
         <label class="field">
           <span>Project</span>
           <select class="select" aria-label="Conversation project" value={app.currentConversation?.folder_id ?? ''} onchange={changeFolder}>

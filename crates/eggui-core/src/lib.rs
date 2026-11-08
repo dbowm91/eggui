@@ -30,7 +30,10 @@ pub struct HealthResponse {
 
 /// Versioned, replayable event envelope shared by provider and store layers.
 /// Sequence numbers start at one and are unique within a run.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+///
+/// `Eq` is intentionally absent: the Tier 3 `widget_ready` payload carries
+/// arbitrary JSON (`serde_json::Value`), which is only `PartialEq`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GenerationEvent {
     pub version: u32,
     pub run_id: String,
@@ -38,7 +41,7 @@ pub struct GenerationEvent {
     pub event: GenerationEventKind,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GenerationEventKind {
     TextDelta {
@@ -54,6 +57,22 @@ pub enum GenerationEventKind {
     /// Non-terminal: assembled Chat Completions `tool_calls` after a `[DONE]` frame with `finish_reason: tool_calls`.
     ToolCallsReady {
         calls: Vec<ToolCallReady>,
+    },
+    /// Non-terminal: one model-invoked MCP Apps plugin tool call that returned
+    /// a `ui://` resource. Persisted before the run terminal so replay,
+    /// restart, branching, and export materialize the same widget part without
+    /// re-calling the plugin. The widget HTML is never stored here.
+    WidgetReady {
+        widget_id: String,
+        plugin_id: String,
+        resource_uri: String,
+        tool_call_id: String,
+        tool_name: String,
+        input: serde_json::Value,
+        content_text: String,
+        structured_content: serde_json::Value,
+        meta: serde_json::Value,
+        ui_meta: WidgetUiMeta,
     },
     /// Non-terminal: progress during model-invoked tool execution (Integration M002).
     ToolActivity {
@@ -91,6 +110,47 @@ pub struct ToolCallReady {
     pub id: String,
     pub name: String,
     pub arguments: String,
+}
+
+/// Sanitized subset of MCP Apps `_meta.ui` that the renderer may need.
+///
+/// The plugin HTML, raw `_meta`, and unvalidated CSP strings are never copied
+/// here; `WidgetCspDomains` only holds origins that already passed the server's
+/// CSP-domain validator.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WidgetUiMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefers_border: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csp: Option<WidgetCspDomains>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WidgetCspDomains {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connect_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resource_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frame_domains: Vec<String>,
+}
+
+impl WidgetCspDomains {
+    pub fn is_empty(&self) -> bool {
+        self.connect_domains.is_empty()
+            && self.resource_domains.is_empty()
+            && self.frame_domains.is_empty()
+    }
+}
+
+impl WidgetUiMeta {
+    pub fn is_empty(&self) -> bool {
+        self.prefers_border.is_none()
+            && self.domain.is_none()
+            && self.csp.as_ref().is_none_or(WidgetCspDomains::is_empty)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -487,6 +547,12 @@ pub struct ConversationSummary {
     pub model_web_search: bool,
     #[serde(default = "default_true")]
     pub memory_enabled: bool,
+    #[serde(default = "default_true")]
+    pub model_ui: bool,
+    /// Tier 3 MCP Apps plugin tools for new runs. Default off; historical
+    /// widget parts still render when the flag is off.
+    #[serde(default)]
+    pub model_plugins: bool,
 }
 
 fn default_true() -> bool {
@@ -600,6 +666,47 @@ mod tests {
                 ..
             } if aspect == "architecture"
         ));
+    }
+
+    #[test]
+    fn widget_ready_event_round_trips_typed_json_fields() {
+        let event = GenerationEvent {
+            version: GENERATION_EVENT_VERSION,
+            run_id: "run-1".into(),
+            sequence: 9,
+            event: GenerationEventKind::WidgetReady {
+                widget_id: "call_1".into(),
+                plugin_id: "local-weather".into(),
+                resource_uri: "ui://weather/current".into(),
+                tool_call_id: "call_1".into(),
+                tool_name: "get_weather".into(),
+                input: serde_json::json!({"location": "Berlin"}),
+                content_text: "18 C and cloudy in Berlin.".into(),
+                structured_content: serde_json::json!({"temperature": 18}),
+                meta: serde_json::json!({"source": "weather-api"}),
+                ui_meta: WidgetUiMeta {
+                    prefers_border: Some(true),
+                    domain: None,
+                    csp: Some(WidgetCspDomains {
+                        connect_domains: vec!["https://api.example.com".into()],
+                        resource_domains: Vec::new(),
+                        frame_domains: Vec::new(),
+                    }),
+                },
+            },
+        };
+        let encoded = serde_json::to_value(&event).unwrap();
+        assert_eq!(encoded["event"]["type"], "widget_ready");
+        assert_eq!(encoded["event"]["input"]["location"], "Berlin");
+        assert_eq!(encoded["event"]["structured_content"]["temperature"], 18);
+        assert_eq!(
+            encoded["event"]["ui_meta"]["csp"]["connect_domains"][0],
+            "https://api.example.com"
+        );
+        assert_eq!(
+            serde_json::from_value::<GenerationEvent>(encoded).unwrap(),
+            event
+        );
     }
 
     #[test]

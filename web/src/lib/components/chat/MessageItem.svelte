@@ -7,6 +7,8 @@
   import { toasts } from '../../toasts.svelte';
   import { hasDeepResearchMention, withoutDeepResearchMention } from '../../tools';
   import MemorySources from './MemorySources.svelte';
+  import MessageBody from './MessageBody.svelte';
+  import PluginWidget from './PluginWidget.svelte';
   import MessageSources from './MessageSources.svelte';
   import ResearchBundleCard from './ResearchBundleCard.svelte';
   import ResearchPaperCard from './ResearchPaperCard.svelte';
@@ -15,12 +17,15 @@
   let { message }: { message: Message } = $props();
 
   const content = $derived(app.messageContent(message.content_json));
+  const sourceContent = $derived(app.messageSourceText(content));
   const deepResearch = $derived(message.role === 'user' && (app.messageTools(message.content_json).includes('deepresearch') || hasDeepResearchMention(content)));
   const displayContent = $derived(deepResearch ? withoutDeepResearchMention(content) : content);
   const attachments = $derived(app.messageAttachments(message.content_json));
   const memorySources = $derived(app.messageMemories(message.content_json));
   const researchPaper = $derived(app.messageResearchPaper(message.content_json));
+  const branchAttachments = $derived(app.branchAttachments());
   const researchBundles = $derived(app.messageResearchBundles(message.content_json));
+  const pluginWidgets = $derived(message.role === 'assistant' ? app.messageWidgets(message.content_json) : []);
   const gaps = $derived(app.messageGaps(message.content_json));
   const incomplete = $derived(app.messageIncomplete(message.content_json));
   const work = $derived(app.messageWork(message.content_json));
@@ -68,12 +73,24 @@
     {#if researchPaper}
       <ResearchPaperCard paper={researchPaper} />
     {:else}
-      <div class="markdown" dir="auto">{@html app.renderMessage(displayContent)}</div>
+      <MessageBody
+        source={displayContent}
+        messageId={message.id}
+        attachments={branchAttachments}
+        allowSnapshot={isAssistant && !incomplete}
+      />
     {/if}
     {#if isAssistant && researchBundles.length}
       <div class="message-bundles">
         {#each researchBundles as bundle, index (index)}
           <ResearchBundleCard {bundle} parallel={researchBundles.length > 1} />
+        {/each}
+      </div>
+    {/if}
+    {#if isAssistant && pluginWidgets.length}
+      <div class="message-plugins">
+        {#each pluginWidgets as widget (widget.widget_id)}
+          <PluginWidget {widget} messageId={message.id} />
         {/each}
       </div>
     {/if}
@@ -137,7 +154,7 @@
         type="button"
         aria-label="Copy response"
         title="Copy response"
-        onclick={() => void app.copyMessage(content)}
+        onclick={() => void app.copyMessage(app.messageCopyText(content, branchAttachments))}
       >
         <Copy class="icon-sm" aria-hidden="true" />
       </button>
@@ -165,7 +182,7 @@
           </DropdownMenu.Content>
         </DropdownMenu.Portal>
       </DropdownMenu.Root>
-      {#if !researchPaper}<MessageSources {content} />{/if}
+      {#if !researchPaper}<MessageSources content={sourceContent} />{/if}
     </div>
   {:else if message.role === 'user'}
     <div class="message-actions message-actions--user">
@@ -184,6 +201,12 @@
 
 <style>
   .message-bundles {
+    display: grid;
+    gap: 10px;
+    margin-top: 12px;
+  }
+
+  .message-plugins {
     display: grid;
     gap: 10px;
     margin-top: 12px;

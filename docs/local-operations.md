@@ -69,6 +69,45 @@ Standard uses 16 provider requests, 14 tool calls, 6 searches, and 8 fetches. Th
 
 Schema version 11 adds the `research_bundles` table (`id`, `run_id`, `conversation_id`, `question`, `aspect`, `tier`, `bundle_json`, `created_at_ms`) with conversation/run indexes. It is derived local data: the database snapshot in a backup or restore includes it, but export format 3 does not export the table. The assistant message carries a bounded, portable `research_bundle` part (summary, claims, sources, coverage, gaps, tier, elapsed, source count), so an exported conversation still renders the bundle card after import. Because the table is derived, an import does not recreate bundle rows; citation resolution after import has the same local-evidence limits as other imported search citations. Conversations and their bundles are deleted together.
 
+## MCP Apps plugins (In-chat UI)
+
+Plugins are explicit, loopback-only MCP servers that can offer tools and sandboxed widgets. The first release supports HTTP on loopback only, with no credentials, no remote HTTPS, no stdio/child-process plugins, and no OAuth or marketplace. Ordinary chat works when no plugin is configured.
+
+Plugin configuration is a separate private file in the config directory:
+
+```text
+$XDG_CONFIG_HOME/eggui/plugins.toml
+# or $HOME/.config/eggui/plugins.toml
+```
+
+On Unix the file is mode `0600`. It is separate from `providers.toml`, is excluded from backups and conversation exports, and removing it never deletes conversations.
+
+```toml
+[[plugin]]
+id = "local-weather"
+name = "Local weather"
+url = "http://127.0.0.1:8765/mcp"
+enabled = true
+```
+
+`id` is lowercase ASCII `[a-z0-9_-]`, 1–64 characters, and unique. `name` is 1–80 characters. `url` must be `http`, resolve to loopback (`127.0.0.1`, `::1`, or `localhost`), and have an explicit port; userinfo, query strings, fragments, redirects, and non-loopback hosts are rejected. At most eight plugins can be configured.
+
+Add and test a plugin in **Settings → Plugins**. The add dialog shows the URL, tool count, declared network domains, and a sandbox warning. **Test** reconnects, lists tools/resources, and shows the sanitized summary or a typed error class. Enable/disable and remove are explicit; removal leaves existing messages readable and turns their widgets into a text/table fallback.
+
+The sandbox proxy uses a second loopback listener. It defaults to the application port + 1 and can be set with `--widget-port PORT` or `EGGUI_WIDGET_PORT=PORT`; it must remain loopback. It serves only `/sandbox.html`, `/sandbox.js`, and `/healthz`. Sessions are in memory, last five minutes, and are bound to one iframe. If a plugin is enabled but the sandbox cannot bind, startup fails with a clear error; if no plugin is enabled, the listener may be absent and ordinary chat still works.
+
+Per conversation, **Let the model use plugins** is off by default. Turning it on advertises model-visible tools from enabled, connected plugins for the next run; it does not connect a disabled plugin. The first widget-initiated tool call per conversation asks for consent, and destructive-looking calls always ask. A widget "Send to chat" message requires the existing confirmation dialog; links are `http`/`https` only.
+
+Troubleshooting:
+
+- A widget that says **Widget unavailable** means the plugin is missing/disabled, the resource failed its MIME or size check, or the bridge failed. The stored answer and `content_text` fallback remain readable. Re-enable the plugin and reload.
+- A plugin that shows **Not connected** is configured but unreachable. Use **Test** and check the loopback URL and port; the app never follows redirects and never contacts a non-loopback host.
+- If the widget port is busy, start with `--widget-port` set to a free loopback port, or disable the plugin if it is not needed.
+- The application-shell CSP is unchanged except `frame-src` for the exact widget origin. The sandbox origin has its own per-session CSP with `'unsafe-inline'` for plugin HTML/JS. The bounded data worker's script response has `default-src 'none'; script-src 'self'; connect-src 'none'`. CSP console errors on the app origin are defects; CSP errors inside the sandbox mean the plugin's declared domains are incomplete.
+- Plugin tool calls are capped at two per run and widgets at four per message. A call after the cap returns a tool error; the run can still complete.
+
+Browser qualification for this line is Chromium only; Firefox and Safari are not claimed. The real-provider chart/widget smoke has not been run. Windows remains unsupported and unclaimed.
+
 ## Diagnostics
 
 Run:

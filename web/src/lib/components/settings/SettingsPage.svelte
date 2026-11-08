@@ -6,6 +6,7 @@
   import Button from '../ui/Button.svelte';
   import ThemeControl from '../ui/ThemeControl.svelte';
   import MemoryManager from './MemoryManager.svelte';
+  import PluginSettings from './PluginSettings.svelte';
 
   let standardDeadline = $state<number | undefined>(app.webSearchStandardDeadline);
   let thoroughDeadline = $state<number | undefined>(app.webSearchThoroughDeadline);
@@ -288,6 +289,12 @@
       </section>
 
       <MemoryManager />
+
+      <section class="card settings-section" aria-labelledby="plugins-title">
+        <h2 id="plugins-title">Plugins</h2>
+        <p>Loopback MCP Apps servers can offer tools and sandboxed widgets inside chats. Plugins are opt-in per conversation.</p>
+        <PluginSettings />
+      </section>
 
       <section class="card settings-section" aria-labelledby="data-title">
         <h2 id="data-title">Local data</h2>
