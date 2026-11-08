@@ -1,0 +1,337 @@
+[
+  {
+    "label": "broad-rust-runtimes",
+    "status": "completed",
+    "duration_s": 162.3,
+    "pdf_bytes": 350459,
+    "pdf_pages": 12,
+    "cited": 10,
+    "reviewed": 10,
+    "verification": "verified",
+    "usage": {
+      "input": 7339,
+      "output": 10714
+    },
+    "pdf_reference_count": 10,
+    "pdf_max_citation": 10,
+    "pdf_out_of_range_citations": 0,
+    "pdf_raw_source_tokens": 0,
+    "pdf_has_title": true,
+    "pdf_has_abstract": true,
+    "pdf_has_references": true,
+    "planner": null,
+    "verifier": null,
+    "perspectives": null,
+    "gap": null
+  },
+  {
+    "label": "sqlite-wal",
+    "status": "completed",
+    "duration_s": 170.8,
+    "pdf_bytes": 301932,
+    "pdf_pages": 12,
+    "cited": 25,
+    "reviewed": 46,
+    "verification": "draft",
+    "usage": {
+      "input": 13302,
+      "output": 8989
+    },
+    "pdf_reference_count": 27,
+    "pdf_max_citation": 25,
+    "pdf_out_of_range_citations": 0,
+    "pdf_raw_source_tokens": 0,
+    "pdf_has_title": true,
+    "pdf_has_abstract": true,
+    "pdf_has_references": true,
+    "planner": null,
+    "verifier": null,
+    "perspectives": null,
+    "gap": null
+  },
+  {
+    "label": "broad-postgres-sqlite",
+    "status": "completed",
+    "duration_s": 168.3,
+    "pdf_bytes": 234579,
+    "pdf_pages": 8,
+    "cited": 28,
+    "reviewed": 61,
+    "verification": "verified",
+    "usage": {
+      "input": 13657,
+      "output": 9246
+    },
+    "pdf_reference_count": 28,
+    "pdf_max_citation": 28,
+    "pdf_out_of_range_citations": 0,
+    "pdf_raw_source_tokens": 0,
+    "pdf_has_title": true,
+    "pdf_has_abstract": true,
+    "pdf_has_references": true,
+    "planner": {
+      "ok": true,
+      "ms": 12652,
+      "in": 286,
+      "out": 2228,
+      "queries": 6
+    },
+    "verifier": {
+      "ok": true,
+      "ms": 66662,
+      "in": 19770,
+      "out": 11219
+    },
+    "perspectives": 0,
+    "gap": 0
+  },
+  {
+    "label": "narrow-crdt",
+    "status": "completed",
+    "duration_s": 155.1,
+    "pdf_bytes": 274171,
+    "pdf_pages": 9,
+    "cited": 27,
+    "reviewed": 65,
+    "verification": "verified",
+    "usage": {
+      "input": 13178,
+      "output": 9682
+    },
+    "pdf_reference_count": 29,
+    "pdf_max_citation": 27,
+    "pdf_out_of_range_citations": 0,
+    "pdf_raw_source_tokens": 0,
+    "pdf_has_title": true,
+    "pdf_has_abstract": true,
+    "pdf_has_references": true,
+    "planner": {
+      "ok": true,
+      "ms": 5270,
+      "in": 285,
+      "out": 1354,
+      "queries": 6
+    },
+    "verifier": {
+      "ok": true,
+      "ms": 79082,
+      "in": 19745,
+      "out": 18749
+    },
+    "perspectives": 0,
+    "gap": 0
+  },
+  {
+    "label": "current-local-ai",
+    "status": "completed",
+    "duration_s": 51.2,
+    "pdf_bytes": 303921,
+    "pdf_pages": 10,
+    "cited": 29,
+    "reviewed": 70,
+    "verification": "verified",
+    "usage": {
+      "input": 13977,
+      "output": 9082
+    },
+    "pdf_reference_count": 29,
+    "pdf_max_citation": 29,
+    "pdf_out_of_range_citations": 0,
+    "pdf_raw_source_tokens": 0,
+    "pdf_has_title": true,
+    "pdf_has_abstract": true,
+    "pdf_has_references": true,
+    "planner": {
+      "ok": true,
+      "ms": 2329,
+      "in": 282,
+      "out": 1849,
+      "queries": 6
+    },
+    "verifier": {
+      "ok": true,
+      "ms": 15203,
+      "in": 20490,
+      "out": 14710
+    },
+    "perspectives": 0,
+    "gap": 0
+  },
+  {
+    "label": "entity-python-packaging",
+    "status": "completed",
+    "duration_s": 145.1,
+    "pdf_bytes": 293828,
+    "pdf_pages": 10,
+    "cited": 9,
+    "reviewed": 9,
+    "verification": "verified",
+    "usage": {
+      "input": 7332,
+      "output": 10245
+    },
+    "pdf_reference_count": 9,
+    "pdf_max_citation": 9,
+    "pdf_out_of_range_citations": 0,
+    "pdf_raw_source_tokens": 0,
+    "pdf_has_title": true,
+    "pdf_has_abstract": true,
+    "pdf_has_references": true,
+    "planner": {
+      "ok": false,
+      "ms": 17131
+    },
+    "verifier": {
+      "ok": true,
+      "ms": 53009,
+      "in": 8922,
+      "out": 13118
+    },
+    "perspectives": 0,
+    "gap": 0
+  },
+  {
+    "label": "broad-ssg-frameworks",
+    "status": "completed",
+    "duration_s": 56.3,
+    "pdf_bytes": 352639,
+    "pdf_pages": 11,
+    "cited": 25,
+    "reviewed": 73,
+    "verification": "verified",
+    "usage": {
+      "input": 13412,
+      "output": 10964
+    },
+    "pdf_reference_count": 25,
+    "pdf_max_citation": 25,
+    "pdf_out_of_range_citations": 0,
+    "pdf_raw_source_tokens": 0,
+    "pdf_has_title": true,
+    "pdf_has_abstract": true,
+    "pdf_has_references": true,
+    "planner": {
+      "ok": true,
+      "ms": 2636,
+      "in": 284,
+      "out": 2280,
+      "queries": 6
+    },
+    "verifier": {
+      "ok": true,
+      "ms": 14411,
+      "in": 21495,
+      "out": 13201
+    },
+    "perspectives": 0,
+    "gap": 0
+  },
+  {
+    "label": "entity-vector-databases",
+    "status": "completed",
+    "duration_s": 77.0,
+    "pdf_bytes": 353961,
+    "pdf_pages": 12,
+    "cited": 28,
+    "reviewed": 50,
+    "verification": "verified",
+    "usage": {
+      "input": 14318,
+      "output": 13174
+    },
+    "pdf_reference_count": 33,
+    "pdf_max_citation": 28,
+    "pdf_out_of_range_citations": 0,
+    "pdf_raw_source_tokens": 0,
+    "pdf_has_title": true,
+    "pdf_has_abstract": true,
+    "pdf_has_references": true,
+    "planner": {
+      "ok": true,
+      "ms": 8368,
+      "in": 290,
+      "out": 4887,
+      "queries": 6
+    },
+    "verifier": {
+      "ok": true,
+      "ms": 30336,
+      "in": 23305,
+      "out": 23641
+    },
+    "perspectives": 0,
+    "gap": 0
+  },
+  {
+    "label": "contested-pdf-archival",
+    "status": "completed",
+    "duration_s": 164.9,
+    "pdf_bytes": 252941,
+    "pdf_pages": 10,
+    "cited": 14,
+    "reviewed": 43,
+    "verification": "verified",
+    "usage": {
+      "input": 13470,
+      "output": 8226
+    },
+    "pdf_reference_count": 14,
+    "pdf_max_citation": 14,
+    "pdf_out_of_range_citations": 0,
+    "pdf_raw_source_tokens": 0,
+    "pdf_has_title": true,
+    "pdf_has_abstract": true,
+    "pdf_has_references": true,
+    "planner": {
+      "ok": true,
+      "ms": 10238,
+      "in": 280,
+      "out": 1324,
+      "queries": 6
+    },
+    "verifier": {
+      "ok": true,
+      "ms": 64505,
+      "in": 19133,
+      "out": 11032
+    },
+    "perspectives": 0,
+    "gap": 0
+  },
+  {
+    "label": "current-rust-2024",
+    "status": "completed",
+    "duration_s": 160.6,
+    "pdf_bytes": 191911,
+    "pdf_pages": 8,
+    "cited": 28,
+    "reviewed": 65,
+    "verification": "verified",
+    "usage": {
+      "input": 14285,
+      "output": 10825
+    },
+    "pdf_reference_count": 28,
+    "pdf_max_citation": 28,
+    "pdf_out_of_range_citations": 0,
+    "pdf_raw_source_tokens": 0,
+    "pdf_has_title": true,
+    "pdf_has_abstract": true,
+    "pdf_has_references": true,
+    "planner": {
+      "ok": true,
+      "ms": 7647,
+      "in": 287,
+      "out": 1727,
+      "queries": 6
+    },
+    "verifier": {
+      "ok": true,
+      "ms": 63926,
+      "in": 22210,
+      "out": 14326
+    },
+    "perspectives": 0,
+    "gap": 0
+  }
+]

@@ -1,6 +1,6 @@
 # Integration M007 — Academic deep-research reports and verified PDF delivery
 
-Status: **closing** — ADR-0007 accepted; implementation and verification committed at `c3fd708`; closure record and live smoke evidence pending.
+Status: **closed with known limits** (2026-11-08) — ADR-0007 accepted; implementation committed at `c3fd708`; closure evidence at `plans/closure/integration/007-status.md`.
 
 Refs: `plans/adrs/ADR-0007-academic-deep-research-pdf-reports.md`, ADR-0006, `plans/closure/integration/006-status.md`.
 
@@ -115,16 +115,25 @@ EGGUI_E2E_PORT=4183 npm --prefix web run test:e2e
 
 Use at least 10 deep tasks across broad comparison, contested evidence, narrow technical, current-events, and entity-rich landscape categories. Record planner validity, discovery/read counts, verification outcome, citation mapping, unknown IDs, PDF bytes/pages, provider tokens, latency, and fallback behavior. At least 9/10 runs must produce a PDF with 100% known in-text citation IDs; report any quality limits honestly.
 
-## 9. Implementation evidence (working tree, uncommitted)
+## 9. Implementation evidence
+
+Final merged-tree gates:
 
 - `cargo fmt --all -- --check`: passed.
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed.
-- `cargo test --workspace --all-targets --locked -- --test-threads=1`: passed (Rust core 1, integrations 20, server 37, store 29).
+- `cargo test --workspace --all-targets --locked -- --test-threads=1`: passed (Rust core 1, integrations 20, server 54, store 40; 115 total).
 - `npm --prefix web run check`: 0 errors, 0 warnings.
-- `npm --prefix web run test`: 20 passed.
+- `npm --prefix web run test`: 8 files, 74 tests passed.
 - `npm --prefix web run build`: passed; existing Vite chunk advisory remains.
-- `EGGUI_E2E_PORT=4183 npm --prefix web run test:e2e`: 24 passed.
-- Live smoke 1 (broad Rust runtime comparison): 148.8–168.8s, 10 pages, 292,781-byte PDF, 28 cited sources from 54 reviewed, verifier status `verified`.
-- Live smoke 2 (SQLite WAL production analysis): 148.8s, 12 pages, 302,693-byte PDF, 25 cited sources from 46 reviewed, 48 cards from 28 reads, verifier status `verified`.
-- The second live PDF exposed extra cover-page pressure from a long abstract; the cover was tightened and a 400-word abstract regression test now asserts keywords remain on page 1.
-- No commit has been created for M007 yet. The working tree is the implementation candidate.
+- `EGGUI_E2E_PORT=<free> npm --prefix web run test:e2e`: 29 tests passed.
+
+Live evaluation used Eggsearch 0.4.4 and `ocg` / `muse-spark-1.3-contributor` across ten deep tasks:
+
+- 10/10 completed with downloadable academic PDFs (8–12 pages, 191,911–353,961 bytes).
+- 9/10 reports verified; one visible `draft` fallback.
+- 8/10 planner plans valid (7 directly logged; task 2 inferred from 46 reviewed sources); two visible single-search fallbacks still produced PDFs with narrower evidence (9–10 reviewed sources).
+- 0 out-of-range citation numbers and 0 raw `[source:` tokens in rendered PDFs.
+- Median 26 cited sources, 55.5 reviewed; median end-to-end 157.9s, p95 169.7s.
+- The live PDF card and browser download were verified; see `plans/closure/integration/007/screenshots/live-pdf-card-desktop.png` and `plans/closure/integration/007/live/`.
+
+Full live table, aggregate metrics, requirement evidence, and known limits are in `plans/closure/integration/007-status.md`.
