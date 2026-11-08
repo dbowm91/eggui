@@ -4,7 +4,7 @@ Status: **closed** (2026-11-08) with known limits. See the [closure record](../.
 
 Repository baseline: `5323261` on `main` when the plan was imported; reassessed at implementation start (schema 11, export format 3, next migration 0012).
 
-**Implementation result:** `plugins.toml`, a thin hardened MCP Streamable HTTP client, plugin routes, the second sandbox listener, one-iframe sessions, per-session CSP, the `widget_ready` event and `widget` part, plugin settings, consent, and export format 5 shipped. `rmcp` was not adopted; the plan's fixed four-provider-request budget was replaced by the shipped adaptive budget plus the two-plugin-call cap. Browser gates are Chromium only, and the real-provider smoke is pending; see the closure record.
+**Implementation result:** `plugins.toml`, a thin hardened MCP Streamable HTTP client, plugin routes, the second sandbox listener, one-iframe sessions, per-session CSP, the `widget_ready` event and `widget` part, plugin settings, consent, and export format 5 shipped. `rmcp` was not adopted; the plan's fixed four-provider-request budget was replaced by the shipped adaptive budget plus the two-plugin-call cap. Browser gates are Chromium only; the live provider called a plugin tool and materialized a `widget` part on 2026-11-08; see the closure record.
 
 Source roadmap: [`plans/subsystems/in-chat-ui-roadmap.md`](../../subsystems/in-chat-ui-roadmap.md)
 

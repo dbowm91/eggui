@@ -106,7 +106,7 @@ Troubleshooting:
 - The application-shell CSP is unchanged except `frame-src` for the exact widget origin. The sandbox origin has its own per-session CSP with `'unsafe-inline'` for plugin HTML/JS. The bounded data worker's script response has `default-src 'none'; script-src 'self'; connect-src 'none'`. CSP console errors on the app origin are defects; CSP errors inside the sandbox mean the plugin's declared domains are incomplete.
 - Plugin tool calls are capped at two per run and widgets at four per message. A call after the cap returns a tool error; the run can still complete.
 
-Browser qualification for this line is Chromium only; Firefox and Safari are not claimed. The real-provider chart/widget smoke has not been run. Windows remains unsupported and unclaimed.
+Browser qualification for this line is Chromium only; Firefox and Safari are not claimed. Live chart, query-chart, native-widget, and plugin-tool/widget smokes passed on the restarted server on 2026-11-08. Windows remains unsupported and unclaimed.
 
 ## Diagnostics
 

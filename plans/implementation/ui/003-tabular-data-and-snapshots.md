@@ -4,7 +4,7 @@ Status: **closed** (2026-11-08) with known limits. See the [closure record](../.
 
 Repository baseline: `5323261` on `main` when the plan was imported; reassessed at implementation start (schema 11, export format 3, next migration 0012).
 
-**Implementation result:** the bounded attachment profile, `data.query` v1, pure-JS module worker, `message_widget_snapshots` table, snapshot routes, snapshot-preferred rendering, source/query labels, and export format 4 shipped. The profile sample is five rows rather than the plan's twenty; the other caps match. The real-provider smoke is pending; see the closure record.
+**Implementation result:** the bounded attachment profile, `data.query` v1, pure-JS module worker, `message_widget_snapshots` table, snapshot routes, snapshot-preferred rendering, source/query labels, and export format 4 shipped. The profile sample is five rows rather than the plan's twenty; the other caps match. The live provider produced a `data.query` chart from a real CSV attachment on 2026-11-08; see the closure record.
 
 Source roadmap: [`plans/subsystems/in-chat-ui-roadmap.md`](../../subsystems/in-chat-ui-roadmap.md)
 

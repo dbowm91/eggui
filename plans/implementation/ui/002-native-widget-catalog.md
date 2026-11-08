@@ -4,7 +4,7 @@ Status: **closed** (2026-11-08) with known limits. See the [closure record](../.
 
 Repository baseline: `5323261` on `main` when the plan was imported; reassessed at implementation start (schema 11, export format 3, next migration 0012).
 
-**Implementation result:** the A2UI v1.0 subset, `eggui.native/1` catalog (17 components), hand-written validator, JSON Pointer binding, local-only state, `insert_text` and confirmed `send_message` actions, prompt extension, and FTS/provider summaries shipped with no API, event, part, or database change. The real-provider widget smoke is pending; see the closure record.
+**Implementation result:** the A2UI v1.0 subset, `eggui.native/1` catalog (17 components), hand-written validator, JSON Pointer binding, local-only state, `insert_text` and confirmed `send_message` actions, prompt extension, and FTS/provider summaries shipped with no API, event, part, or database change. The live provider produced a valid `eggui.native/1` surface on 2026-11-08; see the closure record.
 
 Source roadmap: [`plans/subsystems/in-chat-ui-roadmap.md`](../../subsystems/in-chat-ui-roadmap.md)
 
