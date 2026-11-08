@@ -117,7 +117,7 @@ The passing suites include config validation and permissions, redirect/timeout/b
 
 ## Known limits
 
-- **Real-provider smoke pending.** No real provider has invoked a plugin tool and rendered a plugin widget. The host is proven with the fixture and hostile fixture only.
+- **Real-provider tool/widget smoke passed (2026-11-08).** The live `muse-spark-1.3-contributor` run `8c8627ff-e368-4b9e-b0d5-6c17f7ee719c` on conversation `672f5e3f-b94c-4359-b341-ddddac7c6356` called `plugin__fixture__weather` with `{location: "Berlin"}`, journaled `widget_ready` at sequence 5, and materialized one `widget` part with content, `structuredContent`, `_meta`, and `ui_meta`; the fixture recorded exactly one tool call. The browser render/e2e path is separately covered by the fixture and hostile specs.
 - Browser evidence is Chromium only. The plan's Firefox and Safari `srcdoc`/`frame-src` gate was not run.
 - Fullscreen is a CSS overlay with `role="dialog"` and `aria-modal="true"`; it moves focus into the container and closes on Escape, but it does not implement a complete focus trap.
 - Widget tool calls are consent-gated for the first call per conversation, and destructive-looking calls always confirm. The destructive test is a client-side name/description heuristic (`delete|remove|destroy|write|send|update|create|drop|reset|execute|post|put|patch|run`), not a server-enforced annotation.
@@ -131,4 +131,4 @@ The passing suites include config validation and permissions, redirect/timeout/b
 
 ## Recommendation
 
-**Closed with known limits.** The loopback plugin config, hardened client, discovery and visibility rules, tool loop, `widget_ready`/`widget` contract, second listener, sandbox session and CSP, consent, fallbacks, settings lifecycle, hostile-fixture behavior, and export format 5 meet the plan. The thin client is the plan's permitted fallback and is recorded as a material divergence. The plan's cross-browser gate (Chromium, Firefox, Safari) was not fully met: Chromium passed, and Firefox/Safari remain outstanding. Live-provider evidence also remains outstanding. These are evidence gaps, not contract or trust-boundary failures.
+**Closed with known limits.** The loopback plugin config, hardened client, discovery and visibility rules, tool loop, `widget_ready`/`widget` contract, second listener, sandbox session and CSP, consent, fallbacks, settings lifecycle, hostile-fixture behavior, export format 5, and the live provider tool/widget smoke meet the plan. The thin client is the plan's permitted fallback and is recorded as a material divergence. The post-initialization CPU-loop watchdog and non-Chromium browser coverage remain the outstanding limits.

@@ -97,7 +97,7 @@ The passing suites include the profile parsers and caps, branch/newest-first sel
 
 ## Known limits
 
-- **Real-provider smoke pending.** No live provider has produced a `data.query` chart from a real attachment; automated evidence is fixture-only.
+- **Real-provider smoke passed (2026-11-08).** The live `muse-spark-1.3-contributor` run `b9689078-b93f-4ddb-a62a-77e699332762` on conversation `7f798138-67d8-47da-abc8-856b131bd997` completed and emitted a `data.query` chart for attachment `e6b3c17a-2484-40cd-9163-06700541786b` (`sales.csv`), with the full id, `group_by: region`, `sum(revenue)`, and an ascending sort. The browser-side worker/snapshot path remains fixture-tested; the live model used the real profile.
 - Browser evidence is Chromium only. No Firefox or Safari run was performed.
 - Axe scans ran at desktop light and dark; the 390px view was checked visually and for horizontal overflow, not with axe.
 - The profile sample is five rows, not the plan's twenty-row allowance. The other profile caps match the plan.
@@ -110,4 +110,4 @@ The passing suites include the profile parsers and caps, branch/newest-first sel
 
 ## Recommendation
 
-**Closed with known limits.** The bounded profile, declarative query, worker isolation, worker CSP, snapshot identity/table/routes, snapshot-preferred rendering, source/query disclosure, and export format 4 meet the plan. The five-row profile sample is a documented reduction from the plan's twenty-row allowance. Live-provider evidence and non-Chromium coverage remain the main outstanding evidence, not contract or trust-boundary failures.
+**Closed with known limits.** The bounded profile, declarative query, worker isolation, worker CSP, snapshot identity/table/routes, snapshot-preferred rendering, source/query disclosure, export format 4, and the real-provider `data.query` smoke meet the plan. The five-row profile sample is a documented reduction from the plan's twenty-row allowance. Non-Chromium coverage remains the main outstanding evidence.

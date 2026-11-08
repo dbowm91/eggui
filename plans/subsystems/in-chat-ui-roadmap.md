@@ -36,7 +36,7 @@ The planned exits were delivered in Chromium with fixture evidence. A normal ans
 
 Residual risks:
 
-- **Model compliance is unproven on a real provider.** M001's required real-provider chart smoke and a real-provider widget/plugin smoke have not been run. Automated evidence uses fixture providers only; malformed or overused output on the default chat model remains the largest open risk.
+- **Model compliance is proven on the live provider for this line.** The restarted server passed a live bar-chart run, a live `data.query` chart run against a real CSV attachment, and a live plugin tool call that materialized a `widget` part on 2026-11-08. Automated fixture coverage remains the regression path; Firefox/Safari and the CPU-loop watchdog are the remaining limits.
 - **Browser coverage is Chromium only.** Firefox and Safari were not run, including the per-widget `frame-src`/`srcdoc` gate and the sandbox proxy behavior.
 - **Fullscreen focus.** Plugin fullscreen is a CSS overlay with dialog semantics and Escape handling but no complete focus trap.
 - **A2UI `Chart` does not snapshot.** A query chart inside an A2UI surface computes locally but does not write `message_widget_snapshots`; the standalone chart segment does.

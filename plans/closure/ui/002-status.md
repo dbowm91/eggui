@@ -91,7 +91,7 @@ The passing suites include the A2UI envelope and caps, JSON Pointer behavior, ca
 
 ## Known limits
 
-- **Real-provider smoke pending.** No real provider has been asked to compose an A2UI surface; automated evidence is fixture-only. Model compliance with the catalog prompt is unproven on a live provider.
+- **Real-provider native-widget smoke passed (2026-11-08).** The live `muse-spark-1.3-contributor` run `6157f207-25fd-4503-be22-b44253360b2c` on conversation `63b6a5ce-a3c9-47f3-9b82-5d95af931de0` completed and emitted a valid `ui` fence with `eggui.native/1`, `createSurface`, `updateComponents`, a `Card`, a currency `Metric`, and a two-row `Table`. The browser render path remains covered by the fixture Playwright test.
 - Browser evidence is Chromium only. No Firefox or Safari run was performed.
 - Axe scans ran at desktop light and dark; the 390px view was checked visually and for horizontal overflow, not with axe.
 - `TextField` pattern checks are not implemented. The accepted checks are `required`, `email`, `minLength`, and `maxLength`; a model-emitted pattern check is rejected by the validator rather than evaluated.
@@ -101,4 +101,4 @@ The passing suites include the A2UI envelope and caps, JSON Pointer behavior, ca
 
 ## Recommendation
 
-**Closed with known limits.** The A2UI subset, closed catalog, validator, data binding, actions, confirmation boundary, prompt extension, provider summary, FTS strip, and safe failure behavior meet the plan. The remaining limits are live-model evidence, non-Chromium coverage, and the documented `TextField` check subset, not contract or trust-boundary failures.
+**Closed with known limits.** The A2UI v1.0 subset, closed `eggui.native/1` catalog, validator, JSON Pointer binding, local state, confirmed actions, per-surface caps, prompt extension, provider summaries, FTS stripping, and the real-provider native-widget smoke meet the plan. The browser evidence is Chromium only; the catalog remains intentionally closed.

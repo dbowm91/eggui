@@ -96,7 +96,7 @@ The passing workspace and web suites include the parser limits, segment splittin
 
 ## Known limits
 
-- **Real-provider smoke pending.** The plan's operational gate — a real provider with the default chat model producing a valid chart without a copied key — has not been run. Automated evidence uses the fixture provider only. This is the main outstanding evidence for model compliance.
+- **Real-provider smoke passed (2026-11-08).** The live `muse-spark-1.3-contributor` run `c6e8f10c-f118-4f75-80e5-0c678206a7a7` on conversation `df64aa3c-a469-48d7-b505-f87002dbbaf8` completed and produced a valid `bar` chart fence with four inline rows, a title, x key, and one series. The provider key stayed server-side; no key was copied. The fixture provider remains the automated path.
 - Browser evidence is Chromium only. No Firefox or Safari run was performed.
 - Axe scans ran at desktop light and dark; the 390px view was checked visually and for horizontal overflow, not with axe.
 - Incognito chat keeps the Markdown-only renderer, so chart fences are not rendered there.
@@ -105,4 +105,4 @@ The passing workspace and web suites include the parser limits, segment splittin
 
 ## Recommendation
 
-**Closed with known limits.** The chart fence, parser, renderer, table alternative, prompt gate, provider summary, FTS behavior, CSP, accessibility, and responsive evidence meet the plan. The hand-written SVG substitution is the plan's permitted fallback and is recorded as a material divergence. The real-provider model-compliance smoke remains the one operational gate not yet executed; the plan made it a condition of a plain `closed` recommendation, so this record closes the implementation with that gate explicitly outstanding rather than claiming it passed.
+**Closed with known limits.** The chart fence, parser, renderer, table alternative, prompt gate, provider summary, FTS behavior, CSP, accessibility, responsive evidence, and real-provider model-compliance smoke meet the plan. The hand-written SVG substitution is the plan's permitted fallback and is recorded as a material divergence. Firefox/Safari and the 390px axe scan remain the evidence gaps.
