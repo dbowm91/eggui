@@ -46,9 +46,13 @@ Regular web search was widened under ADR-0009 without merging it with deep resea
 
 Phase exit: delivered. Ordinary chat search resolves multi-step targets without user-selected modes, filters irrelevant evidence before the main context, and ends with a committed answer plus visible gaps rather than a lost run. Live multi-aspect provider verification is still pending a restart and is recorded in the closure records.
 
+## In-chat charts, widgets and local plugins (M001–M004 planned)
+
+[ADR-0010](adrs/ADR-0010-in-chat-charts-widgets-and-plugins.md) authorizes a three-tier in-chat surface: a versioned chart spec rendered natively, an A2UI v1.0 subset for native widgets, and a loopback-only MCP Apps host for explicitly enabled plugins. In-chat UI M001 is ready; M002–M004 are blocked on M001. The application-shell CSP is unchanged except `frame-src` for the sandbox proxy. This phase does not authorize arbitrary model HTML, a marketplace, remote/stdio plugins, OAuth, or general code execution.
+
 ## Phase 5 — Future, not pre-authorized
 
-Separate planning is still required for generic MCP tool execution, compare-multiple-model UI, advanced token/context policies, optional semantic/embedding memory, graph memory, voice/TTS, a general multi-agent runtime, or a native desktop shell. ADR-0009 authorizes one bounded regular-search worker per aspect (three per run, ten global) but not a recursive or general agent harness; it amends ADR-0002 for the three regular-search functions. ADR-0008 authorizes only the local read-only memory-search tool and does not authorize embeddings or external memory services. Do not widen the Eggsearch tool loop beyond ADR-0009 while implementing an earlier slice.
+Separate planning is still required for remote or stdio MCP plugins, a general code-execution provider, compare-multiple-model UI, advanced token/context policies, optional semantic/embedding memory, graph memory, voice/TTS, a general multi-agent runtime, or a native desktop shell. ADR-0009 authorizes one bounded regular-search worker per aspect (three per run, ten global) but not a recursive or general agent harness; it amends ADR-0002 for the three regular-search functions. ADR-0008 authorizes only the local read-only memory-search tool and does not authorize embeddings or external memory services. ADR-0010 authorizes only the loopback in-chat chart, widget, and MCP Apps surface described above; it does not widen the Eggsearch loop. Do not widen the Eggsearch tool loop beyond ADR-0009 while implementing an earlier slice.
 
 ## Cross-phase qualification
 
