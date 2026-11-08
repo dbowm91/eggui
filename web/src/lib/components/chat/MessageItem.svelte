@@ -3,11 +3,13 @@
   import { Brain, Copy, Download, Ellipsis, GitBranch, Pencil, RotateCcw, Volume2 } from '@lucide/svelte';
   import type { Message } from '../../api';
   import { app } from '../../app-state.svelte';
-  import { formatRelativeTime } from '../../format';
+  import { formatAbsoluteTimestamp } from '../../format';
   import { toasts } from '../../toasts.svelte';
   import { hasDeepResearchMention, withoutDeepResearchMention } from '../../tools';
   import MemorySources from './MemorySources.svelte';
   import MessageSources from './MessageSources.svelte';
+  import ResearchPaperCard from './ResearchPaperCard.svelte';
+  import WorkPanel from './WorkPanel.svelte';
 
   let { message }: { message: Message } = $props();
 
@@ -16,41 +18,54 @@
   const displayContent = $derived(deepResearch ? withoutDeepResearchMention(content) : content);
   const attachments = $derived(app.messageAttachments(message.content_json));
   const memorySources = $derived(app.messageMemories(message.content_json));
+  const researchPaper = $derived(app.messageResearchPaper(message.content_json));
+  const work = $derived(app.messageWork(message.content_json));
   const isAssistant = $derived(message.role === 'assistant');
-  const roleLabel = $derived(message.role === 'assistant' ? 'EggUI' : message.role === 'user' ? 'You' : message.role);
+  const roleLabel = $derived(message.role === 'assistant' ? 'Assistant message' : message.role === 'user' ? 'User message' : message.role);
+  const timestamp = $derived(formatAbsoluteTimestamp(message.created_at_ms));
 </script>
 
 <article
   class="message message--{message.role}"
   id="message-{message.id}"
-  aria-label="{roleLabel} message"
+  aria-label="{roleLabel}"
+  title={timestamp}
 >
-  <div class="message-meta">
-    <span class="message-role">{roleLabel}</span>
-    {#if deepResearch}<span class="badge badge--accent">Deep research</span>{/if}
-    <time class="message-time" datetime={new Date(message.created_at_ms).toISOString()}>
-      {formatRelativeTime(message.created_at_ms)}
-    </time>
-    {#if message.role === 'user'}
-      <div class="message-toolbar">
-        <button class="btn btn--ghost btn--sm" type="button" onclick={() => void app.editPrompt(message.id, deepResearch ? `@deepresearch ${displayContent}` : content)}>
-          <Pencil class="icon-sm" aria-hidden="true" /> Edit
-        </button>
-        <button
-          class="btn btn--ghost btn--sm"
-          type="button"
-          title={app.memoryEnabled ? 'Save a memory from this message' : 'Memory is paused in Settings'}
-          disabled={!app.memoryEnabled}
-          onclick={() => app.rememberMessage(message.id)}
-        >
-          <Brain class="icon-sm" aria-hidden="true" /> Remember this
-        </button>
-      </div>
-    {/if}
-  </div>
+  <time class="sr-only" datetime={new Date(message.created_at_ms).toISOString()}>{timestamp}</time>
+
+  {#if work}
+    <WorkPanel
+      durationMs={work.duration_ms}
+      reasoning={work.reasoning}
+      reasoningTruncated={work.reasoning_truncated}
+      events={work.events}
+      eventsTruncated={work.events_truncated}
+    />
+  {/if}
+
+  {#if message.role === 'user'}
+    <div class="message-toolbar message-toolbar--user">
+      <button class="btn btn--ghost btn--sm" type="button" onclick={() => void app.editPrompt(message.id, deepResearch ? `@deepresearch ${displayContent}` : content)}>
+        <Pencil class="icon-sm" aria-hidden="true" /> Edit
+      </button>
+      <button
+        class="btn btn--ghost btn--sm"
+        type="button"
+        title={app.memoryEnabled ? 'Save a memory from this message' : 'Memory is paused in Settings'}
+        disabled={!app.memoryEnabled}
+        onclick={() => app.rememberMessage(message.id)}
+      >
+        <Brain class="icon-sm" aria-hidden="true" /> Remember this
+      </button>
+    </div>
+  {/if}
 
   <div class="message-bubble">
-    <div class="markdown" dir="auto">{@html app.renderMessage(displayContent)}</div>
+    {#if researchPaper}
+      <ResearchPaperCard paper={researchPaper} />
+    {:else}
+      <div class="markdown" dir="auto">{@html app.renderMessage(displayContent)}</div>
+    {/if}
     {#if attachments.length}
       <div class="message-attachments">
         {#each attachments as attachment (attachment.attachment_id)}
@@ -112,7 +127,19 @@
           </DropdownMenu.Content>
         </DropdownMenu.Portal>
       </DropdownMenu.Root>
-      <MessageSources {content} />
+      {#if !researchPaper}<MessageSources {content} />{/if}
+    </div>
+  {:else if message.role === 'user'}
+    <div class="message-actions message-actions--user">
+      <button
+        class="btn btn--ghost btn--icon btn--sm"
+        type="button"
+        aria-label="Edit message"
+        title="Edit message"
+        onclick={() => void app.editPrompt(message.id, deepResearch ? `@deepresearch ${displayContent}` : content)}
+      >
+        <Pencil class="icon-sm" aria-hidden="true" />
+      </button>
     </div>
   {/if}
 </article>

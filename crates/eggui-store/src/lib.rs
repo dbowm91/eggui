@@ -8,7 +8,7 @@ use std::{
 
 use eggui_core::{
     ConversationSummary, GENERATION_EVENT_VERSION, GenerationEvent, GenerationEventKind,
-    MessageRecord, RunRecord, RunStatus,
+    MessageRecord, ResearchPaperArtifact, RunRecord, RunStatus,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
@@ -20,8 +20,10 @@ use uuid::Uuid;
 pub const SCHEMA_VERSION: i64 = 10;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
-const MAX_EVENT_BYTES: usize = 64 * 1024;
+const MAX_EVENT_BYTES: usize = 128 * 1024;
 const MAX_GENERATED_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_WORK_REASONING_CHARS: usize = 32_000;
+const MAX_WORK_EVENTS: usize = 64;
 const MAX_ACTIVE_RUNS: i64 = 8;
 const MAX_MEMORY_TITLE_BYTES: usize = 200;
 const MAX_MEMORY_CONTENT_BYTES: usize = 4096;
@@ -2277,6 +2279,14 @@ impl Store {
         self.call(move |connection| Ok(connection.execute("UPDATE web_evidence SET content_snapshot=?3,snapshot_sha256=?4,fetched_at_ms=?5 WHERE conversation_id=?1 AND id=?2", params![conversation_id,id,content,sha256,fetched_at_ms])? == 1)).await
     }
 
+    pub async fn run_output_text(&self, run_id: String) -> Result<String, StoreError> {
+        self.call(move |connection| {
+            let (text, _) = content_since_checkpoint(connection, &run_id)?;
+            Ok(text)
+        })
+        .await
+    }
+
     pub async fn run_web_evidence(&self, run_id: String) -> Result<Vec<WebEvidence>, StoreError> {
         self.call(move |connection| {
             let mut statement = connection.prepare("SELECT e.id,e.conversation_id,e.title,e.url,e.snippet,e.trust,e.content_snapshot,e.snapshot_sha256,e.created_at_ms,e.fetched_at_ms FROM web_evidence e JOIN run_evidence r ON r.conversation_id=e.conversation_id AND r.evidence_id=e.id WHERE r.run_id=?1 ORDER BY e.created_at_ms,e.id")?;
@@ -2716,11 +2726,30 @@ fn append_event_tx(
         (String::new(), String::new())
     };
 
+    let (final_text, research_paper) = match &event.event {
+        GenerationEventKind::Completed {
+            final_text,
+            research_paper,
+            ..
+        } => (
+            final_text.as_deref().filter(|text| !text.trim().is_empty()),
+            research_paper.as_ref(),
+        ),
+        _ => (None, None),
+    };
+    let committed_text = final_text.unwrap_or(&checkpoint_text);
+
     if terminal {
-        if let GenerationEventKind::Completed { .. } = event.event {
-            commit_assistant_message(&transaction, &event.run_id, &checkpoint_text)?;
+        if matches!(event.event, GenerationEventKind::Completed { .. }) {
+            commit_assistant_message(
+                &transaction,
+                &event.run_id,
+                committed_text,
+                research_paper,
+                &checkpoint_reasoning,
+            )?;
         }
-        transaction.execute("UPDATE runs SET status=?2,last_sequence=?3,partial_text=?4,partial_reasoning=?5,checkpoint_sequence=?3,updated_at_ms=?6 WHERE id=?1", params![event.run_id, next_status.as_str(), event.sequence as i64, checkpoint_text, checkpoint_reasoning, now_ms()])?;
+        transaction.execute("UPDATE runs SET status=?2,last_sequence=?3,partial_text=?4,partial_reasoning=?5,checkpoint_sequence=?3,updated_at_ms=?6 WHERE id=?1", params![event.run_id, next_status.as_str(), event.sequence as i64, committed_text, checkpoint_reasoning, now_ms()])?;
     } else if checkpoint {
         transaction.execute("UPDATE runs SET status=?2,last_sequence=?3,partial_text=?4,partial_reasoning=?5,checkpoint_sequence=?3,updated_at_ms=?6 WHERE id=?1", params![event.run_id, next_status.as_str(), event.sequence as i64, checkpoint_text, checkpoint_reasoning, now_ms()])?;
     } else {
@@ -2782,16 +2811,16 @@ fn should_checkpoint(
 }
 
 fn content_since_checkpoint(
-    transaction: &rusqlite::Transaction<'_>,
+    connection: &Connection,
     run_id: &str,
 ) -> Result<(String, String), StoreError> {
-    let (checkpoint_sequence, mut text, mut reasoning): (i64, String, String) = transaction
+    let (checkpoint_sequence, mut text, mut reasoning): (i64, String, String) = connection
         .query_row(
             "SELECT checkpoint_sequence,partial_text,partial_reasoning FROM runs WHERE id=?1",
             [run_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-    let mut statement = transaction.prepare(
+    let mut statement = connection.prepare(
         "SELECT event_json FROM run_events WHERE run_id=?1 AND sequence>?2 ORDER BY sequence",
     )?;
     let rows = statement.query_map(params![run_id, checkpoint_sequence], |row| {
@@ -2803,6 +2832,10 @@ fn content_since_checkpoint(
         match event.event {
             GenerationEventKind::TextDelta { text: delta } => text.push_str(&delta),
             GenerationEventKind::ReasoningDelta { text: delta } => reasoning.push_str(&delta),
+            GenerationEventKind::Completed {
+                final_text: Some(final_text),
+                ..
+            } => text = final_text,
             _ => {}
         }
         if text.len() > MAX_GENERATED_OUTPUT_BYTES || reasoning.len() > MAX_GENERATED_OUTPUT_BYTES {
@@ -2818,20 +2851,24 @@ fn commit_assistant_message(
     transaction: &rusqlite::Transaction<'_>,
     run_id: &str,
     content: &str,
+    research_paper: Option<&ResearchPaperArtifact>,
+    reasoning: &str,
 ) -> Result<(), StoreError> {
-    let (conversation_id, branch_id, parent_id, memory_snapshot): (
+    let (conversation_id, branch_id, parent_id, memory_snapshot, run_started_at): (
         String,
         String,
         String,
         Option<String>,
+        i64,
     ) = transaction.query_row(
-        "SELECT conversation_id,branch_id,parent_message_id,memory_snapshot_json FROM runs WHERE id=?1",
+        "SELECT conversation_id,branch_id,parent_message_id,memory_snapshot_json,created_at_ms FROM runs WHERE id=?1",
         [run_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
     )?;
     let message_id = Uuid::new_v4().to_string();
     let now = now_ms();
     let mut parts = vec![serde_json::json!({ "type":"text", "text": content })];
+    let mut memory_part = None;
     if let Some(encoded) = memory_snapshot
         && let Ok(snapshot) = serde_json::from_str::<MemorySnapshot>(&encoded)
         && snapshot.status == "ok"
@@ -2855,17 +2892,42 @@ fn commit_assistant_message(
             .map(|value| value.len() <= MAX_MEMORY_SOURCES_BYTES)
             .unwrap_or(false)
         {
-            parts.push(part);
-            for item_id in snapshot.item_ids.iter().take(64) {
-                transaction.execute(
-                    "UPDATE memories SET last_used_at_ms=?2,use_count=use_count+1 WHERE id=?1",
-                    params![item_id, now],
-                )?;
-            }
+            memory_part = Some((part, snapshot.item_ids.clone()));
         }
+    }
+    if let Some((part, item_ids)) = memory_part {
+        parts.push(part);
+        for item_id in item_ids.iter().take(64) {
+            transaction.execute(
+                "UPDATE memories SET last_used_at_ms=?2,use_count=use_count+1 WHERE id=?1",
+                params![item_id, now],
+            )?;
+        }
+    }
+    if let Some(work) = work_trace_part(transaction, run_id, reasoning, run_started_at, now)? {
+        parts.push(work);
+    }
+    if let Some(paper) = research_paper {
+        parts.push(serde_json::json!({
+            "type": "research_paper",
+            "attachment_id": paper.attachment_id,
+            "name": paper.name,
+            "media_type": "application/pdf",
+            "bytes": paper.bytes,
+            "title": paper.title,
+            "cited_sources": paper.cited_sources,
+            "source_count": paper.source_count,
+            "verification": paper.verification,
+        }));
     }
     let content_json = serde_json::Value::Array(parts).to_string();
     transaction.execute("INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES(?1,?2,?3,?4,'assistant',?5,?6)", params![message_id, conversation_id, branch_id, parent_id, content_json, now])?;
+    if let Some(paper) = research_paper {
+        transaction.execute(
+            "INSERT INTO message_attachments(message_id,attachment_id) VALUES(?1,?2)",
+            params![message_id, paper.attachment_id],
+        )?;
+    }
     transaction.execute(
         "UPDATE branches SET tip_message_id=?2 WHERE id=?1",
         params![branch_id, message_id],
@@ -2875,6 +2937,60 @@ fn commit_assistant_message(
         params![conversation_id, now],
     )?;
     Ok(())
+}
+
+fn work_trace_part(
+    transaction: &rusqlite::Transaction<'_>,
+    run_id: &str,
+    reasoning: &str,
+    run_started_at: i64,
+    finished_at: i64,
+) -> Result<Option<serde_json::Value>, StoreError> {
+    let mut statement = transaction.prepare(
+        "SELECT event_json,created_at_ms FROM run_events WHERE run_id=?1 ORDER BY sequence",
+    )?;
+    let rows = statement.query_map([run_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    let mut events = Vec::new();
+    let mut events_truncated = false;
+    for row in rows {
+        let (encoded, event_at) = row?;
+        let Ok(event) = serde_json::from_str::<GenerationEvent>(&encoded) else {
+            continue;
+        };
+        let GenerationEventKind::ToolActivity { phase, label, .. } = event.event else {
+            continue;
+        };
+        if events.len() == MAX_WORK_EVENTS {
+            events_truncated = true;
+            break;
+        }
+        events.push(serde_json::json!({
+            "phase": phase,
+            "label": label,
+            "at_ms": (event_at - run_started_at).max(0),
+        }));
+    }
+    let duration_ms = (finished_at - run_started_at).max(0);
+    let reasoning = reasoning.trim();
+    if duration_ms < 2_000 && reasoning.is_empty() && events.is_empty() {
+        return Ok(None);
+    }
+    let mut chars = reasoning.chars();
+    let reasoning_text = chars
+        .by_ref()
+        .take(MAX_WORK_REASONING_CHARS)
+        .collect::<String>();
+    let reasoning_truncated = chars.next().is_some();
+    Ok(Some(serde_json::json!({
+        "type": "work",
+        "duration_ms": duration_ms,
+        "reasoning": reasoning_text,
+        "reasoning_truncated": reasoning_truncated,
+        "events": events,
+        "events_truncated": events_truncated,
+    })))
 }
 
 fn first_text(content: &str) -> String {
@@ -3453,7 +3569,12 @@ fn message_attachment_ids(content_json: &str) -> Result<Vec<String>, StoreError>
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|part| part.get("type").and_then(serde_json::Value::as_str) == Some("attachment"))
+        .filter(|part| {
+            matches!(
+                part.get("type").and_then(serde_json::Value::as_str),
+                Some("attachment" | "research_paper")
+            )
+        })
         .filter_map(|part| {
             part.get("attachment_id")
                 .and_then(serde_json::Value::as_str)
@@ -3809,6 +3930,10 @@ where
         match event.event {
             GenerationEventKind::TextDelta { text: delta } => text.push_str(&delta),
             GenerationEventKind::ReasoningDelta { text: delta } => reasoning.push_str(&delta),
+            GenerationEventKind::Completed {
+                final_text: Some(final_text),
+                ..
+            } => text = final_text,
             _ => {}
         }
     }
@@ -4174,6 +4299,8 @@ mod tests {
                 1,
                 GenerationEventKind::Completed {
                     finish_reason: None,
+                    final_text: None,
+                    research_paper: None,
                 },
             ))
             .await
@@ -4427,6 +4554,129 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn research_paper_completion_uses_verified_text_and_links_the_pdf() {
+        let (_dir, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let started = begin(&store, &conversation.id).await;
+        store
+            .append_event(event(
+                &started.run.id,
+                1,
+                GenerationEventKind::TextDelta {
+                    text: "draft report".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let attachment_id = Uuid::new_v4().to_string();
+        store
+            .register_attachment(
+                attachment_id.clone(),
+                "report.pdf".into(),
+                "application/pdf".into(),
+                3,
+                "0".repeat(64),
+            )
+            .await
+            .unwrap();
+        let artifact = ResearchPaperArtifact {
+            attachment_id: attachment_id.clone(),
+            name: "report.pdf".into(),
+            bytes: 3,
+            title: "Verified report".into(),
+            cited_sources: 2,
+            source_count: 4,
+            verification: eggui_core::ResearchPaperVerification::Verified,
+        };
+        let terminal = store
+            .append_event(event(
+                &started.run.id,
+                2,
+                GenerationEventKind::Completed {
+                    finish_reason: Some("stop".into()),
+                    final_text: Some("verified report".into()),
+                    research_paper: Some(artifact),
+                },
+            ))
+            .await
+            .unwrap();
+        assert_eq!(terminal.run.partial_text, "verified report");
+        assert!(
+            store
+                .attachment_is_referenced(attachment_id.clone())
+                .await
+                .unwrap()
+        );
+        let detail = store
+            .get_conversation(conversation.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let assistant = detail.messages.last().unwrap();
+        let parts: serde_json::Value = serde_json::from_str(&assistant.content_json).unwrap();
+        assert_eq!(parts[0]["text"], "verified report");
+        assert_eq!(parts[1]["type"], "research_paper");
+        assert_eq!(parts[1]["attachment_id"], attachment_id);
+    }
+
+    #[tokio::test]
+    async fn completed_response_persists_a_bounded_work_trace() {
+        let (_dir, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let started = begin(&store, &conversation.id).await;
+        store
+            .append_event(event(
+                &started.run.id,
+                1,
+                GenerationEventKind::ReasoningDelta {
+                    text: "Reviewing the evidence before writing.".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        store
+            .append_event(event(
+                &started.run.id,
+                2,
+                GenerationEventKind::ToolActivity {
+                    phase: "search".into(),
+                    label: "Searched the fixture index".into(),
+                    evidence_id: None,
+                },
+            ))
+            .await
+            .unwrap();
+        store
+            .append_event(event(
+                &started.run.id,
+                3,
+                GenerationEventKind::Completed {
+                    finish_reason: Some("stop".into()),
+                    final_text: None,
+                    research_paper: None,
+                },
+            ))
+            .await
+            .unwrap();
+        let detail = store
+            .get_conversation(conversation.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let assistant = detail.messages.last().unwrap();
+        let parts: serde_json::Value = serde_json::from_str(&assistant.content_json).unwrap();
+        let work = parts
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|part| part["type"] == "work")
+            .expect("work trace");
+        assert_eq!(work["reasoning"], "Reviewing the evidence before writing.");
+        assert_eq!(work["events"][0]["label"], "Searched the fixture index");
+        assert!(work["duration_ms"].as_i64().unwrap() >= 0);
+    }
+
+    #[tokio::test]
     async fn export_import_round_trips_graph_with_checksum_and_remaps_duplicate_ids() {
         let (_source_dir, source) = new_store().await;
         let conversation = source.create_conversation().await.unwrap();
@@ -4472,6 +4722,8 @@ mod tests {
                 2,
                 GenerationEventKind::Completed {
                     finish_reason: Some("stop".into()),
+                    final_text: None,
+                    research_paper: None,
                 },
             ))
             .await
@@ -4675,6 +4927,8 @@ mod tests {
                 2,
                 GenerationEventKind::Completed {
                     finish_reason: Some("stop".into()),
+                    final_text: None,
+                    research_paper: None,
                 },
             ))
             .await
@@ -4741,6 +4995,8 @@ mod tests {
                 2,
                 GenerationEventKind::Completed {
                     finish_reason: None,
+                    final_text: None,
+                    research_paper: None,
                 },
             ))
             .await
@@ -4785,6 +5041,8 @@ mod tests {
                 2,
                 GenerationEventKind::Completed {
                     finish_reason: None,
+                    final_text: None,
+                    research_paper: None,
                 },
             ))
             .await
@@ -4865,6 +5123,8 @@ mod tests {
                 2,
                 GenerationEventKind::Completed {
                     finish_reason: None,
+                    final_text: None,
+                    research_paper: None,
                 },
             ))
             .await
@@ -4953,6 +5213,8 @@ mod tests {
             2,
             GenerationEventKind::Completed {
                 finish_reason: Some("stop".into()),
+                final_text: None,
+                research_paper: None,
             },
         );
         let terminal = store.append_event(done.clone()).await.unwrap();
@@ -5088,7 +5350,9 @@ mod tests {
                     &started.run.id,
                     3,
                     GenerationEventKind::Completed {
-                        finish_reason: None
+                        finish_reason: None,
+                        final_text: None,
+                        research_paper: None,
                     }
                 ))
                 .await
@@ -5623,6 +5887,8 @@ mod tests {
                 2,
                 GenerationEventKind::Completed {
                     finish_reason: None,
+                    final_text: None,
+                    research_paper: None,
                 },
             ))
             .await

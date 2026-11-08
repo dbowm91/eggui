@@ -12,7 +12,6 @@
   import Button from '../ui/Button.svelte';
   import IncognitoMessage from './IncognitoMessage.svelte';
   import ModelPicker from './ModelPicker.svelte';
-  import ReasoningPanel from './ReasoningPanel.svelte';
 
   let textarea = $state<HTMLTextAreaElement | undefined>(undefined);
   let focusedSession = '';
@@ -163,7 +162,14 @@
                   <span class="streaming-status"><span class="typing-dot"></span> Generating</span>
                 </div>
                 {#if app.incognitoLiveReasoning}
-                  <ReasoningPanel text={app.incognitoLiveReasoning} streaming />
+                  <details class="work-panel is-live">
+                    <summary><span class="work-summary-label">Thinking</span></summary>
+                    <div class="work-body">
+                      <section class="work-section" aria-label="Thinking">
+                        <p class="work-reasoning" dir="auto">{app.incognitoLiveReasoning}</p>
+                      </section>
+                    </div>
+                  </details>
                 {/if}
                 {#if app.incognitoLiveText}
                   <div class="markdown" dir="auto">{@html app.renderMessage(app.incognitoLiveText)}</div>

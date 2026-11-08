@@ -296,8 +296,8 @@ impl EggsearchClient {
                 json!({
                     "query": query,
                     "depth": "deep",
-                    "max_results": 16,
-                    "max_groups": 4,
+                    "max_results": 20,
+                    "max_groups": 5,
                     "max_per_group": 4,
                     "include": ["counterpoints", "primary_sources", "recent_discussion", "security_considerations"],
                     "desired_source_types": desired_source_types,
@@ -682,7 +682,7 @@ fn parse_research_report(value: &Value) -> Result<ResearchReport, String> {
                 .into_iter()
                 .flatten()
                 .filter_map(parse_source_card)
-                .take(12)
+                .take(20)
                 .collect();
             (!sources.is_empty()).then_some(ResearchGroup {
                 kind,

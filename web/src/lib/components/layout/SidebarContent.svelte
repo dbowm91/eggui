@@ -21,6 +21,7 @@
     Trash2
   } from '@lucide/svelte';
   import { app } from '../../app-state.svelte';
+  import { formatAbsoluteTimestamp } from '../../format';
   import type { Conversation } from '../../api';
   import Button from '../ui/Button.svelte';
 
@@ -36,7 +37,7 @@
 </script>
 
 {#snippet conversationRow(item: Conversation)}
-  {@const generating = item.generating === true || (app.selectedConversationId === item.id && app.isGenerating)}
+  {@const generating = app.selectedConversationId === item.id ? app.isGenerating : item.generating === true}
   <li>
     <div class="conversation-row" class:is-selected={app.selectedConversationId === item.id}>
       <button
@@ -44,6 +45,7 @@
         type="button"
         data-conversation-id={item.id}
         aria-current={app.selectedConversationId === item.id ? 'page' : undefined}
+        title={formatAbsoluteTimestamp(item.updated_at_ms)}
         onclick={() => app.openConversation(item.id)}
       >
         <span class="conversation-title-line">
@@ -55,12 +57,13 @@
             </span>
           {/if}
         </span>
-        <span class="conversation-meta">
-          {#if item.pinned}<Pin class="icon-sm" aria-label="Pinned" />{/if}
-          {#if item.folder_name}<span>{item.folder_name}</span>{/if}
-          {#if item.archived}<span>Archived</span>{/if}
-          <span>{item.updated_at_ms ? new Date(item.updated_at_ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : ''}</span>
-        </span>
+        {#if item.pinned || item.folder_name || item.archived}
+          <span class="conversation-meta">
+            {#if item.pinned}<Pin class="icon-sm" aria-label="Pinned" />{/if}
+            {#if item.folder_name}<span>{item.folder_name}</span>{/if}
+            {#if item.archived}<span>Archived</span>{/if}
+          </span>
+        {/if}
       </button>
       <DropdownMenu.Root>
         <DropdownMenu.Trigger

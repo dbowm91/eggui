@@ -22,6 +22,9 @@ export type Attachment = { id: string; name: string; media_type: string; bytes: 
 export type WebEvidence = { id: string; conversation_id: string; title: string; url: string; snippet: string; trust: string; content_snapshot: string | null; snapshot_sha256: string | null; created_at_ms: number; fetched_at_ms: number | null };
 export type EggsearchStatus = { enabled: boolean; configured: boolean; message: string; configuration_error: string | null; endpoint: string | null; server_name: string | null; server_version: string | null; protocol: string | null; tools: string[] };
 export type AppSettings = { web_search_enabled: boolean; memory_enabled: boolean; memory_auto_capture: boolean; memory_sensitive_auto_capture: boolean };
+export type ResearchPaper = { attachment_id: string; name: string; media_type?: string; bytes: number; title: string; cited_sources: number; source_count: number; verification?: 'verified' | 'draft' };
+export type WorkEvent = { phase: string; label: string; at_ms: number };
+export type WorkTrace = { duration_ms: number; reasoning: string; reasoning_truncated?: boolean; events: WorkEvent[]; events_truncated?: boolean };
 export type MemoryScope = 'global' | 'project';
 export type MemoryKind = 'profile' | 'preference' | 'fact' | 'relationship' | 'goal' | 'decision' | 'constraint' | 'other';
 export type MemorySensitivity = 'normal' | 'sensitive';
@@ -114,7 +117,7 @@ export type MemoryClearResult = { cleared: number };
 export type MemoryRebuildResult = { rebuilt: boolean };
 export type PortableBundle = { format_version: number; sha256: string; data: Record<string, unknown> };
 export type Run = { id: string; conversation_id: string; branch_id: string; parent_message_id: string | null; model_connection_id: string; model_id: string; status: 'queued' | 'streaming' | 'completed' | 'cancelled' | 'failed' | 'interrupted'; last_sequence: number; partial_text: string; partial_reasoning: string; instructions_snapshot?: string | null; created_at_ms: number; updated_at_ms: number };
-export type GenerationEvent = { version: number; run_id: string; sequence: number; event: { type: 'text_delta'; text: string } | { type: 'reasoning_delta'; text: string } | { type: 'usage'; input_tokens: number | null; output_tokens: number | null } | { type: 'tool_calls_ready'; calls: { id: string; name: string; arguments: string }[] } | { type: 'tool_activity'; phase: string; label: string; evidence_id?: string | null } | { type: 'completed'; finish_reason: string | null } | { type: 'cancelled' } | { type: 'failed'; code: string; message: string } | { type: 'interrupted' } };
+export type GenerationEvent = { version: number; run_id: string; sequence: number; event: { type: 'text_delta'; text: string } | { type: 'reasoning_delta'; text: string } | { type: 'usage'; input_tokens: number | null; output_tokens: number | null } | { type: 'tool_calls_ready'; calls: { id: string; name: string; arguments: string }[] } | { type: 'tool_activity'; phase: string; label: string; evidence_id?: string | null } | { type: 'completed'; finish_reason: string | null; final_text?: string; research_paper?: ResearchPaper } | { type: 'cancelled' } | { type: 'failed'; code: string; message: string } | { type: 'interrupted' } };
 export type IncognitoLimits = {
   max_sessions: number;
   max_input_bytes: number;
@@ -136,6 +139,7 @@ export class ApiRequestError extends Error {
     this.code = code;
   }
 }
+
 
 export async function health(): Promise<Health> {
   const response = await fetch('/api/v1/healthz', { headers: { Accept: 'application/json' } });

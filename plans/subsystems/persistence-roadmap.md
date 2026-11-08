@@ -15,6 +15,8 @@ One logical local data authority, stable IDs, immutable committed message versio
 
 Foundation M001 and Persistence M001 are closed. Chat M002 branch semantics are now closed and define the immutable message paths used by search and export. Chat M004 adds migration `0006` for conversation instructions and a run snapshot. Integration M002 adds the following migration for the web-search opt-in and moves export format to version 2. Neither change is a new persistence milestone.
 
+Memory M001 adds migration `0009` for scoped memory items, memory FTS/entities, project/conversation memory flags, run memory snapshots and export format 3. Memory M002 adds migration `0010` for derived summaries and extraction jobs. These are Memory-subsystem milestones implemented under this roadmap's migration, transaction, durability and portability rules; they do not renumber Persistence milestones. Memory M003 is expected to use the M001 conversation flag and add no migration.
+
 ## Milestones
 
 - **M001 — SQLite conversation/branch/run persistence and recovery** (infrastructure; closed). Numbered v1 migration, typed APIs, checkpointing, replay cursor and killed-process recovery. See `plans/closure/persistence/001-status.md`.

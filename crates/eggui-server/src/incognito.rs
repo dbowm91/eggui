@@ -684,6 +684,8 @@ mod tests {
                     },
                     GenerationEventKind::Completed {
                         finish_reason: None,
+                        final_text: None,
+                        research_paper: None,
                     },
                 ]
                 .into_iter()

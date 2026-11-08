@@ -64,6 +64,12 @@ pub enum GenerationEventKind {
     },
     Completed {
         finish_reason: Option<String>,
+        /// Final assistant text when server post-processing replaces the streamed draft.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        final_text: Option<String>,
+        /// Generated academic report attachment, if the run completed PDF delivery.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        research_paper: Option<ResearchPaperArtifact>,
     },
     Cancelled,
     Failed {
@@ -78,6 +84,26 @@ pub struct ToolCallReady {
     pub id: String,
     pub name: String,
     pub arguments: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResearchPaperArtifact {
+    pub attachment_id: String,
+    pub name: String,
+    pub bytes: u64,
+    pub title: String,
+    pub cited_sources: u32,
+    pub source_count: u32,
+    #[serde(default)]
+    pub verification: ResearchPaperVerification,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ResearchPaperVerification {
+    Verified,
+    #[default]
+    Draft,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

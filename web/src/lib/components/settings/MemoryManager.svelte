@@ -3,7 +3,7 @@
   import { Brain, Database, FolderOpen, Pencil, Pin, PinOff, Plus, RefreshCw, Search, ShieldAlert, Trash2 } from '@lucide/svelte';
   import type { Folder, MemoryItem, MemoryMode } from '../../api';
   import { app } from '../../app-state.svelte';
-  import { formatRelativeTime } from '../../format';
+  import { formatAbsoluteTimestamp } from '../../format';
   import {
     automaticCaptureDescription,
     memoryJobStateLabels,
@@ -479,8 +479,8 @@
             <span>Confidence {Math.round(item.confidence * 100)}%</span>
             <span>Importance {item.importance}/5</span>
             <span>{item.use_count === 1 ? 'Used once' : `Used ${item.use_count} times`}</span>
-            <span>{item.last_used_at_ms ? `Last used ${formatRelativeTime(item.last_used_at_ms)}` : 'Never used'}</span>
-            <span>Updated {formatRelativeTime(item.updated_at_ms)}</span>
+            <span>{item.last_used_at_ms ? `Last used ${formatAbsoluteTimestamp(item.last_used_at_ms)}` : 'Never used'}</span>
+            <span>Updated {formatAbsoluteTimestamp(item.updated_at_ms)}</span>
             {#if item.status === 'superseded'}
               <span>Valid until {item.valid_to_ms ? dateLabel(item.valid_to_ms) : 'unknown'}</span>
               <span>Replaced by a newer memory</span>

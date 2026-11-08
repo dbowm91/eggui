@@ -32,9 +32,9 @@ Phase exit: deployable local package with fault-tested upgrades and no mandatory
 
 ## Modern workspace polish — closed
 
-Chat M005 modernized the everyday chat workspace without changing the frontend/backend contract: readable type and contrast, a responsive shell and drawer, routed deep links, a componentized chat surface, accessible conversation and model controls, clearer feedback, and a settings/onboarding pass. Chat M004, Provider M003, and Integration M001–M004 are closed. The Provider M002 live Go smoke is still outstanding and does not block Chat M005. No next chat implementation plan is currently selected; future work requires new planning.
+Chat M005 modernized the everyday chat workspace without changing the frontend/backend contract: readable type and contrast, a responsive shell and drawer, routed deep links, a componentized chat surface, accessible conversation and model controls, clearer feedback, and a settings/onboarding pass. Chat M004, Provider M003, and Integration M001–M006 are closed; Integration M006 is closed with known limits and Integration M007 is active under ADR-0007. The Provider M002 live Go smoke is still outstanding and does not block Chat M005. No next chat implementation plan is currently selected; future work requires new planning.
 
-## Phase 4 — Owner-controlled memory and incognito (M001–M003 conditionally closed)
+## Phase 4 — Owner-controlled memory and incognito (M001–M003 closed)
 
 Memory M001: local global/project memory items, manual/explicit capture, FTS retrieval, bounded profile/topic prompt injection, memory sources, run snapshots, Memory settings and export format 3. Memory M002: asynchronous extraction, ADD-only temporal supersession, conversation/project summaries, project memory modes, sensitive-category policy and a read-only memory-search tool. Memory M003: memory-off saved chats and true in-memory incognito with zero local transcript or memory writes.
 
@@ -42,8 +42,8 @@ Phase exit: the owner can teach, inspect, correct and delete global and project 
 
 ## Phase 5 — Future, not pre-authorized
 
-Separate planning is still required for generic MCP tool execution, compare-multiple-model UI, advanced token/context policies, optional semantic/embedding memory, graph memory, voice/TTS, subagents, or a native desktop shell. ADR-0002 does not authorize tool-loop widening beyond its two Eggsearch functions; ADR-0008 authorizes only the local read-only memory-search tool and does not authorize embeddings or external memory services.
+Separate planning is still required for generic MCP tool execution, compare-multiple-model UI, advanced token/context policies, optional semantic/embedding memory, graph memory, voice/TTS, subagents, or a native desktop shell. ADR-0002 does not authorize tool-loop widening beyond its two Eggsearch functions; ADR-0008 authorizes only the local read-only memory-search tool and does not authorize embeddings or external memory services. Do not widen the Eggsearch tool loop while implementing an earlier slice.
 
 ## Cross-phase qualification
 
-Every milestone should cover positive, negative, error, cancellation and restart cases pertinent to it; memory milestones additionally require scope-isolation, prompt-injection, deletion/export and zero-trace evidence; update architecture/API docs and frontend behavior tests; keep runtime offline-compatible; record verification as executed rather than planned. Do not claim footprint targets without real measurements.
+Every milestone should cover positive, negative, error, cancellation and restart cases pertinent to it; update architecture/API docs and frontend behavior tests; keep runtime offline-compatible; record verification as executed rather than planned. Memory milestones additionally require scope-isolation, prompt-injection, deletion/export and zero-trace evidence where applicable. Do not claim footprint targets without real measurements.

@@ -1,7 +1,7 @@
 # Optional Eggsearch Integrations Roadmap
 
-Status: M001–M005 closed; M006 closed with known limits; M007 gated.
-Refs: `plans/000-long-term-specification.md`, `plans/002-long-term-roadmap.md`, ADR-0001, ADR-0002, ADR-0004, ADR-0005, ADR-0006.
+Status: M001–M006 closed; M007 active; M008 gated.
+Refs: `plans/000-long-term-specification.md`, `plans/002-long-term-roadmap.md`, ADR-0001, ADR-0002, ADR-0004, ADR-0005, ADR-0006, ADR-0007.
 
 ## Purpose and boundaries
 
@@ -15,7 +15,8 @@ Own optional search/MCP/tool integrations; preserve independently usable core ch
 - **M004 — Web search on by default** (closed; hard: Integration M001–M003). New/existing conversations default on, persisted global Settings opt-out, live-probe gating, and composer/Instructions controls. Verification: `plans/closure/integration/004-status.md`; ADR-0004.
 - **M005 — Expanded search and deep research** (closed; hard: Integration M001–M004, Chat M005). Standard search rises to 4 searches/6 fetches/8 rounds with richer cards; an explicit, user-invoked deep-research profile executes Eggsearch `research_search` + `batch_fetch` over up to 24 cards and 8 focused reads, emits validation coverage, and uses an 8/12/12 model follow-up budget. The composer gains a `+`/`@` tools registry with Deep research default and attachments as a listed tool. Verification: `plans/closure/integration/005-status.md`; ADR-0005.
 - **M006 — Perspective fanout and evidence cards** (closed with known limits; hard: Integration M001–M005, Chat M005, committed M005 baseline at `a0699aa`, ADR-0006). Replace the single deep-research call with one bounded model-planned set of 4–6 perspective queries, concurrent searches, a metadata-aware merge/rank, 16 focused reads plus up to four gap-fill reads, and 24–32 deterministic evidence cards. Discovery may exceed 24 sources; only fetched cards enter the provider context. No schema migration, new provider tool, or model-agent fanout. Verification: `plans/closure/integration/006-status.md`; ADR-0006 accepted. Known limits: planner validity 18/20, full-prep p95 23.8s, median 13 unique cited sources.
-- **Later, not implementation-authorized**: M007 six-to-eight-worker exhaustive mode (gated on the M006 closure limits), generic MCP tool execution, arbitrary search backends, model-discovered tool schemas, crawlers, and any tool beyond the server-owned `web_search`, `web_fetch`, `research_search`, and `batch_fetch` allowlist.
+- **M007 — Academic deep-research reports and verified PDF delivery** (active; hard: Integration M006, ADR-0007). Deep runs use an academic paper prompt, six perspectives, 24 initial plus up to eight gap reads (32 total), 32–48 cards, a 16/24/20 model budget, and a post-draft verification pass. The server builds an academic reference list, renders a local PDF, stores it as an attachment, and the chat shows a PDF download card instead of the inline report. Standard web-search citations remain unchanged. Verification: `plans/implementation/integration/007-academic-deep-research-reports.md`.
+- **Later, not implementation-authorized**: M008 six-to-eight-worker exhaustive mode (gated on the M006 closure limits), generic MCP tool execution, arbitrary search backends, model-discovered tool schemas, crawlers, and any tool beyond the server-owned `web_search`, `web_fetch`, `research_search`, and `batch_fetch` allowlist.
 
 ## Invariants and risks
 

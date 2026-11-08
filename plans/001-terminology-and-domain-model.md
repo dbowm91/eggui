@@ -7,6 +7,7 @@ Status: normative terms for planning and implementation.
 - **Instance**: one EggUI process + local data store with one human owner; no tenant service.
 - **Provider connection**: saved endpoint, auth reference, transport limits and capability hints. It may point to Eggpool, Ollama/LM Studio via compatible surface, or another direct API.
 - **Model reference**: stable connection-scoped model identifier; upstream model names may be duplicated between connections. Display name and feature support are advisory/capability-qualified.
+- **Project**: a self-contained workspace that groups conversations and owns project-specific instructions and memory. It is stored as a `folder` in the current schema; “project” is the user-facing term.
 - **Conversation**: durable identity, title, timestamps, organization metadata and currently selected branch tip. It is not an upstream Responses conversation ID.
 - **Message**: immutable authored content/version with role, parts (text/image/file references), parent/branch relationship and source metadata. Edits make replacement versions.
 - **Branch**: one visible path through the message-version graph. Alternative assistant generations and edits remain navigable.

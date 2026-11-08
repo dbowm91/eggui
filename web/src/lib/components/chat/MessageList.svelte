@@ -1,15 +1,21 @@
 <script lang="ts">
   import { AlertCircle, RotateCcw } from '@lucide/svelte';
   import { app } from '../../app-state.svelte';
+  import { formatDayDivider, sameCalendarDay } from '../../format';
   import MessageItem from './MessageItem.svelte';
   import MessageSources from './MessageSources.svelte';
-  import ReasoningPanel from './ReasoningPanel.svelte';
+  import WorkPanel from './WorkPanel.svelte';
 
   function terminalLabel(status: string): string {
     if (status === 'cancelled') return 'Response stopped';
     if (status === 'failed') return 'Response failed';
     if (status === 'interrupted') return 'Response interrupted';
     return 'Partial response';
+  }
+
+  function startsNewDay(messages: Array<{ created_at_ms: number }>, index: number): boolean {
+    if (index === 0) return true;
+    return !sameCalendarDay(messages[index - 1].created_at_ms, messages[index].created_at_ms);
   }
 </script>
 
@@ -27,44 +33,41 @@
       <div class="skeleton skeleton-block"></div>
       <div class="skeleton skeleton-block skeleton-block--short"></div>
     {:else if app.conversationDetail}
-      {#each app.conversationDetail.messages as message (message.id)}
+      {#each app.conversationDetail.messages as message, index (message.id)}
+        {#if startsNewDay(app.conversationDetail.messages, index)}
+          <div class="message-day" role="separator">
+            <span>{formatDayDivider(message.created_at_ms)}</span>
+          </div>
+        {/if}
         <MessageItem {message} />
       {/each}
     {/if}
 
     {#if app.isGenerating}
-      <article class="message message--assistant streaming-message" aria-label="EggUI is responding">
-        <div class="message-meta">
-          <span class="message-role">EggUI</span>
-          <span class="streaming-status"><span class="typing-dot"></span> Generating</span>
-        </div>
-        {#if app.toolActivity}
-          <p class="hint" role="status">{app.toolActivity}</p>
-        {/if}
-        {#if app.liveReasoning}
-          <ReasoningPanel text={app.liveReasoning} streaming />
-        {/if}
+      <article class="message message--assistant streaming-message" aria-label="Assistant message">
+        <WorkPanel
+          streaming
+          startedAt={app.runStartedAt}
+          finishedAt={app.runFinishedAt}
+          reasoning={app.liveReasoning}
+          events={app.workEvents}
+        />
         {#if app.liveText}
           <div class="markdown" dir="auto">{@html app.liveMarkdown}</div>
           <MessageSources content={app.liveText} />
-        {:else}
-          <p class="hint">Waiting for the first response…</p>
         {/if}
       </article>
     {/if}
 
-    {#if !app.isGenerating && app.liveReasoning}
-      <article class="message message--assistant reasoning-message" aria-label="Provider thinking">
-        <ReasoningPanel text={app.liveReasoning} />
-      </article>
-    {/if}
-
-    {#if app.activeRun && !app.isGenerating && ['cancelled', 'failed', 'interrupted'].includes(app.activeRun.status) && app.liveText}
-      <article class="message message--assistant" aria-label="Partial response">
-        <div class="message-meta">
-          <span class="message-role">EggUI</span>
-          <span class="badge badge--warning">{terminalLabel(app.activeRun.status)}</span>
-        </div>
+    {#if app.activeRun && !app.isGenerating && ['cancelled', 'failed', 'interrupted'].includes(app.activeRun.status) && (app.liveText || app.liveReasoning || app.workEvents.length)}
+      <article class="message message--assistant" aria-label="Partial assistant message">
+        <WorkPanel
+          startedAt={app.runStartedAt}
+          finishedAt={app.runFinishedAt}
+          reasoning={app.liveReasoning}
+          events={app.workEvents}
+        />
+        <span class="badge badge--warning">{terminalLabel(app.activeRun.status)}</span>
         <div class="markdown" dir="auto">{@html app.liveMarkdown}</div>
         <MessageSources content={app.liveText} />
       </article>

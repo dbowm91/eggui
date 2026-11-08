@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Copy } from '@lucide/svelte';
   import { app } from '../../app-state.svelte';
-  import { formatRelativeTime } from '../../format';
+  import { formatAbsoluteTimestamp } from '../../format';
   import { incognitoMessageStatusLabel, type IncognitoMessage } from '../../incognito';
 
   let { message }: { message: IncognitoMessage } = $props();
@@ -17,7 +17,7 @@
       <span class="badge badge--warning">{incognitoMessageStatusLabel(message.status)}</span>
     {/if}
     <time class="message-time" datetime={new Date(message.created_at_ms).toISOString()}>
-      {formatRelativeTime(message.created_at_ms)}
+      {formatAbsoluteTimestamp(message.created_at_ms)}
     </time>
   </div>
 

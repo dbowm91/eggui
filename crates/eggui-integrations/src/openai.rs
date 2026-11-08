@@ -451,7 +451,11 @@ async fn stream_chat_task(
                         &sender,
                         &run_id,
                         sequence,
-                        GenerationEventKind::Completed { finish_reason },
+                        GenerationEventKind::Completed {
+                            finish_reason,
+                            final_text: None,
+                            research_paper: None,
+                        },
                     )
                     .await;
                 }

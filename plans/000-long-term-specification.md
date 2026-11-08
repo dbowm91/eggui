@@ -32,7 +32,7 @@ EggUI is a fast, comfortable, self-hostable **single-person** AI chat applicatio
 - Durable conversations and history; search, titles, pins/folders, import/export, drafts; edit/regenerate/branch with retained history.
 - Basic image/file attachments with verified modality support and constrained local file management.
 - Optional Eggsearch-backed web search with source citations.
-- Optional owner-controlled long-term memory, scoped globally or per project, with inspectable/editable/deleteable items, bounded automatic capture and a true incognito mode that neither reads nor creates memory.
+- Optional owner-controlled long-term memory, scoped globally or per project, with owner-visible sources, inspectable/editable/deleteable items, bounded automatic capture and a true incognito mode that neither reads nor creates memory.
 
 ## Ownership boundaries
 
@@ -47,7 +47,7 @@ Names are suggested ownership boundaries, not a command to split into more crate
 
 ## Non-goals
 
-No multi-tenant SaaS, mandatory account system, OAuth/SSO, team collaboration, distributed deployment, mandatory vector RAG, built-in inference engine, arbitrary shell execution, broad agent harness, tool marketplace, cloud sync or exact Open WebUI parity. Advanced tools, document RAG, voice, and model comparisons are future separate tracks. Optional memory may use lexical search first; semantic embeddings, graph memory and a vector store are separate decisions and never mandatory. No copying Open WebUI branded assets or current licensed implementation.
+No multi-tenant SaaS, mandatory account system, OAuth/SSO, team collaboration, distributed deployment, mandatory vector RAG, built-in inference engine, arbitrary shell execution, broad agent harness, tool marketplace, cloud sync, cross-instance memory sync, team memory or exact Open WebUI parity. Advanced tools, document RAG, voice, and model comparisons are future separate tracks. Optional memory may use lexical search first; semantic embeddings, graph memory and a vector store are separate decisions and never mandatory. No copying Open WebUI branded assets or current licensed implementation.
 
 ## Completion standard
 

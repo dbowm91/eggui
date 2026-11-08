@@ -76,7 +76,8 @@ import {
   type MemoryPatch,
   type MemoryScope,
   type MemorySourceRef,
-  type MemoryStatusOverview
+  type MemoryStatusOverview,
+  type WorkEvent
 } from './api';
 import { toasts } from './toasts.svelte';
 import { confirmDialog } from './confirm.svelte';
@@ -168,6 +169,9 @@ export class AppState {
   usage = $state<{ input: number | null; output: number | null }>({ input: null, output: null });
   runError = $state('');
   toolActivity = $state('');
+  workEvents = $state<WorkEvent[]>([]);
+  runStartedAt = $state<number | null>(null);
+  runFinishedAt = $state<number | null>(null);
   stopping = $state(false);
 
   editingTitle = $state(false);
@@ -275,6 +279,7 @@ export class AppState {
   private bufferedReasoning = '';
   private renderScheduled = false;
   private draftSaveTimer: ReturnType<typeof setTimeout> | undefined;
+  private generationPollTimer: ReturnType<typeof setInterval> | undefined;
   private monitorControllers = new Map<string, AbortController>();
   private incognitoController: AbortController | null = null;
   private incognitoPendingEvents: GenerationEvent[] = [];
@@ -431,6 +436,9 @@ export class AppState {
     try {
       await health();
       this.online = true;
+      this.generationPollTimer = setInterval(() => {
+        if (this.conversations.some(item => item.generating)) void this.loadConversationList();
+      }, 3_000);
       await Promise.all([
         this.loadConnections(),
         this.loadConversationList(),
@@ -1272,6 +1280,7 @@ export class AppState {
     if (incognitoId) void deleteIncognitoSession(incognitoId, true).catch(() => {});
     theme.dispose();
     router.dispose();
+    if (this.generationPollTimer) clearInterval(this.generationPollTimer);
     for (const controller of this.monitorControllers.values()) controller.abort();
     this.monitorControllers.clear();
   }
@@ -1378,9 +1387,15 @@ export class AppState {
         this.liveText = previousRun.partial_text;
         this.liveReasoning = previousRun.partial_reasoning;
         this.activeRun = previousRun;
-        if (!terminalStatuses.includes(previousRun.status)) void this.monitorRun(previousRun);
+        if (!terminalStatuses.includes(previousRun.status)) {
+          this.runStartedAt = previousRun.created_at_ms;
+          void this.monitorRun(previousRun);
+        } else {
+          this.runFinishedAt = previousRun.updated_at_ms;
+        }
       }
       document.title = `${this.conversationDetail.conversation.title} · EggUI`;
+      void this.loadConversationList();
       await tick();
       this.scrollToLatest();
     } catch (cause) {
@@ -1400,6 +1415,9 @@ export class AppState {
     this.liveReasoning = '';
     this.runError = '';
     this.toolActivity = '';
+    this.workEvents = [];
+    this.runStartedAt = null;
+    this.runFinishedAt = null;
     this.webEvidence = [];
     this.selectedEvidenceIds = [];
     this.pendingAttachments = [];
@@ -1722,7 +1740,11 @@ export class AppState {
       this.activeRun = run;
       this.liveText = '';
       this.liveReasoning = '';
+      this.workEvents = [];
+      this.runStartedAt = run.created_at_ms;
+      this.runFinishedAt = null;
       this.usage = { input: null, output: null };
+      this.setConversationGenerating(run.conversation_id, true);
       this.messageDraft = '';
       this.pendingAttachments = [];
       this.showJumpToLatest = false;
@@ -1823,6 +1845,10 @@ export class AppState {
       this.activeRun = run;
       this.liveText = '';
       this.liveReasoning = '';
+      this.workEvents = [];
+      this.runStartedAt = run.created_at_ms;
+      this.runFinishedAt = null;
+      this.setConversationGenerating(run.conversation_id, true);
       this.usage = { input: null, output: null };
       await tick();
       void this.monitorRun(run);
@@ -1854,6 +1880,10 @@ export class AppState {
       this.activeRun = run;
       this.liveText = '';
       this.liveReasoning = '';
+      this.workEvents = [];
+      this.runStartedAt = run.created_at_ms;
+      this.runFinishedAt = null;
+      this.setConversationGenerating(run.conversation_id, true);
       this.usage = { input: null, output: null };
       await this.refreshCurrentConversation();
       await tick();
@@ -1894,6 +1924,9 @@ export class AppState {
       this.liveText = '';
       this.liveReasoning = '';
       this.toolActivity = '';
+      this.workEvents = [];
+      this.runStartedAt = null;
+      this.runFinishedAt = null;
       await selectBranch(this.selectedConversationId, branchId);
       this.conversationDetail = await fetchConversation(this.selectedConversationId);
       const branchRun = await latestRun(this.selectedConversationId);
@@ -1903,7 +1936,12 @@ export class AppState {
         this.selectedModelId = branchRun.model_id;
         this.liveText = branchRun.partial_text;
         this.liveReasoning = branchRun.partial_reasoning;
-        if (!terminalStatuses.includes(branchRun.status)) void this.monitorRun(branchRun);
+        if (!terminalStatuses.includes(branchRun.status)) {
+          this.runStartedAt = branchRun.created_at_ms;
+          void this.monitorRun(branchRun);
+        } else {
+          this.runFinishedAt = branchRun.updated_at_ms;
+        }
       }
       await tick();
       this.scrollToLatest();
@@ -1912,9 +1950,41 @@ export class AppState {
     }
   }
 
+  setConversationGenerating(id: string, generating: boolean) {
+    this.conversations = this.conversations.map(item =>
+      item.id === id ? { ...item, generating } : item
+    );
+  }
+
+  markRunTerminal(runId: string, status: Run['status'], cursor: number, error = '') {
+    if (!this.activeRun || this.activeRun.id !== runId) return;
+    this.flushLiveText();
+    this.activeRun = { ...this.activeRun, status, last_sequence: cursor };
+    this.runFinishedAt = Date.now();
+    this.setConversationGenerating(this.activeRun.conversation_id, false);
+    if (error) this.runError = error;
+  }
+
+  async reconcileRun(run: Run): Promise<boolean> {
+    const latest = await latestRun(run.conversation_id).catch(() => null);
+    if (!latest || latest.id !== run.id) return false;
+    if (terminalStatuses.includes(latest.status)) {
+      const error = latest.status === 'failed' && !this.runError ? 'The response failed.' : '';
+      this.markRunTerminal(run.id, latest.status, latest.last_sequence, error);
+      return true;
+    }
+    if (this.activeRun?.id === run.id) {
+      this.activeRun = { ...this.activeRun, status: latest.status, last_sequence: latest.last_sequence };
+    }
+    return false;
+  }
+
   async monitorRun(run: Run) {
     if (this.monitorControllers.has(run.id)) return;
     this.toolActivity = '';
+    if (this.runStartedAt === null) this.runStartedAt = run.created_at_ms;
+    this.runFinishedAt = null;
+    this.setConversationGenerating(run.conversation_id, true);
     void this.loadConversationList();
     let cursor = run.last_sequence;
     let attempts = 0;
@@ -1927,23 +1997,23 @@ export class AppState {
           if (this.activeRun?.id !== run.id) return;
           cursor = item.sequence;
           if (item.event.type === 'completed') {
-            this.flushLiveText();
-            this.activeRun = { ...this.activeRun!, status: 'completed', last_sequence: cursor };
+            this.markRunTerminal(run.id, 'completed', cursor);
           } else if (item.event.type === 'cancelled') {
-            this.flushLiveText();
-            this.activeRun = { ...this.activeRun!, status: 'cancelled', last_sequence: cursor };
+            this.markRunTerminal(run.id, 'cancelled', cursor);
           } else if (item.event.type === 'failed') {
-            this.flushLiveText();
-            this.activeRun = { ...this.activeRun!, status: 'failed', last_sequence: cursor };
-            this.runError = item.event.message;
+            this.markRunTerminal(run.id, 'failed', cursor, item.event.message);
           } else if (item.event.type === 'interrupted') {
-            this.flushLiveText();
-            this.activeRun = { ...this.activeRun!, status: 'interrupted', last_sequence: cursor };
+            this.markRunTerminal(run.id, 'interrupted', cursor);
           } else if (item.event.type === 'usage') {
             this.usage = { input: item.event.input_tokens, output: item.event.output_tokens };
             this.activeRun = { ...this.activeRun!, last_sequence: cursor };
           } else if (item.event.type === 'tool_activity') {
             this.toolActivity = item.event.label;
+            this.workEvents = [...this.workEvents, {
+              phase: item.event.phase,
+              label: item.event.label,
+              at_ms: Math.max(0, Date.now() - (this.runStartedAt ?? Date.now()))
+            }];
             this.activeRun = { ...this.activeRun!, last_sequence: cursor };
           } else if (item.event.type === 'tool_calls_ready') {
             this.activeRun = { ...this.activeRun!, last_sequence: cursor };
@@ -1960,24 +2030,27 @@ export class AppState {
             this.activeRun = { ...this.activeRun!, last_sequence: cursor };
           }
         });
+        if (!received && await this.reconcileRun(run)) break;
         if (!received) await new Promise(resolve => setTimeout(resolve, 250));
       } catch (cause) {
         if (controller.signal.aborted) return;
         attempts += 1;
         if (attempts > 8) {
           this.runError = this.message(cause);
-          return;
+          this.markRunTerminal(run.id, 'interrupted', cursor);
+        } else {
+          await new Promise(resolve => setTimeout(resolve, 400));
         }
-        await new Promise(resolve => setTimeout(resolve, 400));
       } finally {
         if (this.monitorControllers.get(run.id) === controller) this.monitorControllers.delete(run.id);
       }
     }
+    this.setConversationGenerating(run.conversation_id, false);
+    await this.loadConversationList();
     if (this.selectedConversationId === run.conversation_id) {
       await this.refreshCurrentConversation();
       await tick();
       this.scrollToLatest();
-      await this.loadConversationList();
     }
   }
 
@@ -2012,9 +2085,16 @@ export class AppState {
   async stopGeneration() {
     if (!this.activeRun) return;
     this.stopping = true;
-    try { this.activeRun = await cancelRun(this.activeRun.id); }
-    catch (cause) { this.fail(cause); }
-    finally { this.stopping = false; }
+    try {
+      const run = await cancelRun(this.activeRun.id);
+      this.activeRun = run;
+      this.runFinishedAt = Date.now();
+      this.setConversationGenerating(run.conversation_id, false);
+    } catch (cause) {
+      this.fail(cause);
+    } finally {
+      this.stopping = false;
+    }
   }
 
   messageContent(contentJson: string) {
@@ -2047,6 +2127,51 @@ export class AppState {
         .map(part => ({ attachment_id: part.attachment_id!, name: part.name, media_type: part.media_type }));
     } catch {
       return [];
+    }
+  }
+
+  messageWork(contentJson: string) {
+    try {
+      const work = (JSON.parse(contentJson) as Array<{
+        type?: string;
+        duration_ms?: number;
+        reasoning?: string;
+        reasoning_truncated?: boolean;
+        events?: Array<{ phase?: string; label?: string; at_ms?: number }>;
+        events_truncated?: boolean;
+      }>).find(part => part.type === 'work');
+      if (!work) return null;
+      return {
+        duration_ms: work.duration_ms ?? 0,
+        reasoning: work.reasoning ?? '',
+        reasoning_truncated: work.reasoning_truncated ?? false,
+        events: (work.events ?? []).map(event => ({
+          phase: event.phase ?? '',
+          label: event.label ?? '',
+          at_ms: event.at_ms ?? 0
+        })),
+        events_truncated: work.events_truncated ?? false
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  messageResearchPaper(contentJson: string) {
+    try {
+      const paper = (JSON.parse(contentJson) as Array<{ type?: string; attachment_id?: string; name?: string; bytes?: number; title?: string; cited_sources?: number; source_count?: number; verification?: 'verified' | 'draft' }>)
+        .find(part => part.type === 'research_paper' && part.attachment_id);
+      return paper ? {
+        attachment_id: paper.attachment_id!,
+        name: paper.name ?? 'research-report.pdf',
+        bytes: paper.bytes ?? 0,
+        title: paper.title ?? 'Research report',
+        cited_sources: paper.cited_sources ?? 0,
+        source_count: paper.source_count ?? 0,
+        verification: paper.verification ?? 'draft'
+      } : null;
+    } catch {
+      return null;
     }
   }
 

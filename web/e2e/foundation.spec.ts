@@ -1,4 +1,4 @@
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
@@ -8,7 +8,7 @@ const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
 const headers = { Origin: origin, 'Content-Type': 'application/json' };
 const milestoneEvidence = resolve(process.cwd(), '../plans/closure/chat/005/screenshots');
-const integration006Evidence = resolve(process.cwd(), '../plans/closure/integration/006/screenshots');
+const integration007Evidence = resolve(process.cwd(), '../plans/closure/integration/007/screenshots');
 
 function png(width: number, height: number, pixels: Buffer) {
   const crc32 = (data: Buffer) => {
@@ -262,8 +262,8 @@ test('connection model browser discovers models and keeps favorite/default choic
   await page.goto('/#/connections');
   const card = page.locator('.connection-card').filter({ has: page.getByRole('heading', { name: connection.name, exact: true }) });
   await card.getByRole('button', { name: 'Test & discover' }).click();
-  await expect(page.getByText(/10 models found/)).toBeVisible({ timeout: 10_000 });
-  await card.getByRole('button', { name: /Models \(10\)/ }).click();
+  await expect(page.getByText(/11 models found/)).toBeVisible({ timeout: 10_000 });
+  await card.getByRole('button', { name: /Models \(11\)/ }).click();
   await card.getByRole('button', { name: 'Add fixture-model to favorites' }).click();
   await expect(card.getByRole('button', { name: 'Remove fixture-model from favorites' })).toBeVisible();
   await card.locator('.model-row').filter({ hasText: 'fixture-model' }).getByRole('button', { name: 'Set default' }).click();
@@ -440,7 +440,8 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await page.screenshot({ path: resolve(milestoneEvidence, 'attachments-mobile.png'), fullPage: true });
   await page.setViewportSize({ width: 1440, height: 1000 });
 
-  await page.locator('.message--user').first().getByRole('button', { name: 'Edit' }).click();
+  await page.locator('.message--user').first().hover();
+  await page.locator('.message--user').first().getByRole('button', { name: 'Edit message' }).click();
   await page.locator('#message-draft').fill('edited ancestor prompt');
   await page.getByRole('button', { name: 'Save edit and generate' }).click();
   await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 15_000 });
@@ -478,6 +479,11 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await expect(actions.getByRole('button').first()).toHaveAttribute('aria-label', 'Copy response');
   await expect(actions.getByRole('button', { name: 'Read aloud (coming soon)' })).toBeVisible();
   await expect(actions.getByRole('button', { name: 'Response actions' })).toBeVisible();
+  await expect(page.locator('.message-role')).toHaveCount(0);
+  await expect(page.locator('.message-list')).not.toContainText('ago');
+  await expect(page.locator('.message-day').last()).toContainText('Today ·');
+  expect(await richMessage.getAttribute('title')).toMatch(/\d/);
+  await expect((await conversationLink(page, conversationId)).locator('.conversation-meta')).toHaveCount(0);
   await page.screenshot({ path: resolve(milestoneEvidence, 'rich-desktop.png'), fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
@@ -492,13 +498,13 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await page.waitForTimeout(500);
   await page.screenshot({ path: resolve(milestoneEvidence, 'rich-mobile-actions.png'), fullPage: true });
   await page.setViewportSize({ width: 1440, height: 1000 });
-  const reasoning = page.getByRole('article', { name: 'Provider thinking' }).locator('.reasoning-card');
-  await expect(reasoning).toContainText('Show thinking');
-  await reasoning.locator('summary').click();
-  await expect(reasoning.locator('.reasoning-body')).toBeVisible();
-  await expect(reasoning.locator('.reasoning-body')).toContainText('Reviewed the fixture context');
-  await expect(reasoning.locator('.reasoning-body')).toContainText('Drafting a safe, cited answer');
-  await reasoning.locator('.reasoning-body').scrollIntoViewIfNeeded();
+  const work = richMessage.locator('.work-panel');
+  await expect(work).toContainText(/Worked for/);
+  await work.locator('summary').click();
+  await expect(work.locator('.work-reasoning')).toBeVisible();
+  await expect(work.locator('.work-reasoning')).toContainText('Reviewed the fixture context');
+  await expect(work.locator('.work-reasoning')).toContainText('Drafting a safe, cited answer');
+  await work.locator('.work-reasoning').scrollIntoViewIfNeeded();
   await page.screenshot({ path: resolve(milestoneEvidence, 'thinking-desktop.png'), fullPage: true });
   const codeCopy = richMessage.locator('button[data-copy-code]').first();
   await expect(codeCopy).toBeVisible();
@@ -527,6 +533,7 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await expect(page.locator('.message-list .citation-title').last()).toHaveText('Fixture source');
   await page.goto(originalChatUrl);
   await expect(page.locator('.message-list')).toContainText('Rich response');
+  await expect(page.locator('.message--assistant').filter({ hasText: 'Rich response' }).last().locator('.work-panel')).toContainText(/Worked for/);
   await expect(page.locator('.message script')).toHaveCount(0);
   await expect(page.locator('.message img[src="x"], .message img[src^="javascript:"]')).toHaveCount(0);
   await expect(page.locator('.message-list a[href^="javascript:"]')).toHaveCount(0);
@@ -731,7 +738,7 @@ test('chat sends when the web-search strip is hidden', async ({ page, request })
 test('deep research runs from the tools menu and @ filter with expanded evidence', async ({ page, request }) => {
   test.setTimeout(90_000);
   await request.post('http://127.0.0.1:4174/__test/reset');
-  await mkdir(integration006Evidence, { recursive: true });
+  await mkdir(integration007Evidence, { recursive: true });
   await mockRemoteAssets(page);
   const connection = await createConnection(request, `Browser deep research ${Date.now()}`);
   let conversationId = '';
@@ -747,7 +754,7 @@ test('deep research runs from the tools menu and @ filter with expanded evidence
     await expect(toolsMenu).toContainText('Deep research');
     await expect(toolsMenu).toContainText('Attach files');
     await expect(toolsMenu).toContainText('@deepresearch');
-    await page.screenshot({ path: resolve(integration006Evidence, 'tools-menu-desktop.png'), fullPage: true });
+    await page.screenshot({ path: resolve(integration007Evidence, 'tools-menu-desktop.png'), fullPage: true });
     await page.keyboard.press('Escape');
     await expect(toolsMenu).toHaveCount(0);
 
@@ -756,17 +763,23 @@ test('deep research runs from the tools menu and @ filter with expanded evidence
     const mentionList = page.getByRole('listbox', { name: 'Tools' });
     await expect(mentionList).toContainText('Deep research');
     await expect(mentionList).not.toContainText('GitHub');
-    await page.screenshot({ path: resolve(integration006Evidence, 'tool-mention-filter-desktop.png'), fullPage: true });
+    await page.screenshot({ path: resolve(integration007Evidence, 'tool-mention-filter-desktop.png'), fullPage: true });
     await page.keyboard.press('Enter');
     await expect(composer).toHaveValue('Compare @deepresearch ');
     await page.keyboard.type('fixture research query');
     await page.getByRole('button', { name: 'Send message' }).click();
     await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 30_000 });
-    await expect(page.locator('.message-list')).toContainText('streamed fixture');
-    await expect(page.locator('.message--user')).toContainText('Deep research');
+    const paper = page.locator('.message--assistant .research-paper-card');
+    await expect(paper).toContainText('Fixture Academic Research Report');
+    await expect(paper).toContainText('cited sources');
+    await expect(page.locator('.message--assistant .markdown')).toHaveCount(0);
+    await expect(page.locator('.message--user .badge')).toHaveCount(0);
     await expect(page.locator('.message--user')).not.toContainText('@deepresearch');
+    await expect(paper).not.toContainText('Research report · PDF');
+    await expect(page.locator('.message--assistant .work-panel').last()).toContainText(/Worked for/);
+    await expect((await conversationLink(page, conversationId)).locator('.conversation-spinner')).toHaveCount(0);
     await expect(page.locator('#conversation-title')).not.toContainText('@deepresearch');
-    await page.screenshot({ path: resolve(integration006Evidence, 'deep-research-desktop.png'), fullPage: true });
+    await page.screenshot({ path: resolve(integration007Evidence, 'deep-research-desktop.png'), fullPage: true });
 
     const detail = await (await request.get(`/api/v1/conversations/${conversationId}`)).json() as { conversation: { title: string }; messages: Array<{ role: string; content_json: string }> };
     expect(detail.conversation.title).not.toContain('@deepresearch');
@@ -778,17 +791,36 @@ test('deep research runs from the tools menu and @ filter with expanded evidence
     const eventText = await (await request.get(`/api/v1/runs/${latest.id}/events?after=0`)).text();
     expect(eventText).toContain('Deep research');
     expect(eventText).toContain('planning perspectives');
-    expect(eventText).toContain('searching 5 perspectives');
-    expect(eventText).toContain('reading 16 sources');
-    expect(eventText).toContain('filling 1 evidence gaps');
+    expect(eventText).toContain('searching 6 perspectives');
+    expect(eventText).toContain('reading 24 sources');
+    expect(eventText).toContain('filling 2 evidence gaps');
     expect(eventText).toContain('reading 4 additional sources');
     expect(eventText).toContain('checking coverage');
-    expect(eventText).toContain('prepared 24 evidence cards from 20 reads');
+    expect(eventText).toContain('prepared 48 evidence cards from 32 reads');
+    expect(eventText).toContain('verifying claims and references');
+    expect(eventText).toContain('rendering academic PDF report');
+    expect(eventText).toContain('research_paper');
     expect(eventText).not.toContain('EXTERNAL_UNTRUSTED');
 
+    const assistantParts = JSON.parse(detail.messages.find(message => message.role === 'assistant')!.content_json) as Array<{ type: string; attachment_id?: string; name?: string; cited_sources?: number }>;
+    const paperPart = assistantParts.find(part => part.type === 'research_paper');
+    expect(paperPart?.attachment_id).toBeTruthy();
+    expect(paperPart?.cited_sources).toBeGreaterThan(0);
+    const pdfResponse = await request.get(`/api/v1/attachments/${paperPart!.attachment_id}`);
+    expect(pdfResponse.headers()['content-type']).toContain('application/pdf');
+    expect((await pdfResponse.body()).subarray(0, 5).toString()).toBe('%PDF-');
+
+    const downloadPromise = page.waitForEvent('download');
+    await paper.click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toContain('fixture-academic-research-report');
+    const downloadPath = await download.path();
+    expect(downloadPath).toBeTruthy();
+    expect((await readFile(downloadPath!)).subarray(0, 5).toString()).toBe('%PDF-');
+
     const evidence = await (await request.get(`/api/v1/conversations/${conversationId}/evidence`)).json() as Array<{ id: string; content_snapshot?: string | null }>;
-    expect(evidence.length).toBeGreaterThanOrEqual(20);
-    expect(evidence.filter(item => item.content_snapshot?.includes('Fixture focused research chunk'))).toHaveLength(20);
+    expect(evidence.length).toBeGreaterThanOrEqual(32);
+    expect(evidence.filter(item => item.content_snapshot?.includes('Fixture focused research chunk'))).toHaveLength(32);
 
     const lastRequest = await (await request.get('http://127.0.0.1:4174/__test/last-request')).json() as {
       messages: Array<{ role: string; content?: string }>;
@@ -802,8 +834,35 @@ test('deep research runs from the tools menu and @ filter with expanded evidence
     expect(systemText).toContain('Fixture focused research chunk');
     expect(systemText).not.toContain('Selected web sources');
     expect(systemText).not.toContain('<<<UNTRUSTED SOURCE TEXT>>>');
-    expect((systemText.match(/<<<UNTRUSTED SOURCE EXCERPT>>>/g) ?? []).length).toBe(24);
+    expect(systemText).toContain('final verification editor');
+    expect((systemText.match(/<<<UNTRUSTED SOURCE EXCERPT>>>/g) ?? []).length).toBe(48);
     expect(userText).not.toContain('@deepresearch');
+  } finally {
+    if (conversationId) await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { Origin: origin } });
+    await request.delete(`/api/v1/connections/${connection.id}`, { headers: { Origin: origin } });
+  }
+});
+
+test('deep research keeps PDF delivery when the verification pass fails', async ({ page, request }) => {
+  test.setTimeout(60_000);
+  await request.post('http://127.0.0.1:4174/__test/reset');
+  await mockRemoteAssets(page);
+  const connection = await createConnection(request, `Browser deep verifier fail ${Date.now()}`);
+  let conversationId = '';
+  try {
+    await page.goto('/');
+    conversationId = await newChat(page);
+    await chooseModel(page, connection.name, 'deep-verifier-fail');
+    await page.locator('#message-draft').fill('@deepresearch Compare fixture verifier fallback sources');
+    await page.getByRole('button', { name: 'Send message' }).click();
+    await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 30_000 });
+    const paper = page.locator('.message--assistant .research-paper-card');
+    await expect(paper).toContainText('draft verification');
+
+    const latest = await (await request.get(`/api/v1/conversations/${conversationId}/latest-run`)).json() as { id: string };
+    const eventText = await (await request.get(`/api/v1/runs/${latest.id}/events?after=0`)).text();
+    expect(eventText).toContain('verification pass unavailable; using draft');
+    expect(eventText).toContain('research_paper');
   } finally {
     if (conversationId) await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { Origin: origin } });
     await request.delete(`/api/v1/connections/${connection.id}`, { headers: { Origin: origin } });
@@ -823,16 +882,16 @@ test('deep research falls back when every perspective search fails', async ({ pa
     await page.locator('#message-draft').fill('@deepresearch Compare fixture fallback sources');
     await page.getByRole('button', { name: 'Send message' }).click();
     await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 30_000 });
-    await expect(page.locator('.message-list')).toContainText('streamed fixture');
+    await expect(page.locator('.message--assistant .research-paper-card')).toContainText('Fixture Academic Research Report');
 
     const latest = await (await request.get(`/api/v1/conversations/${conversationId}/latest-run`)).json() as { id: string };
     const eventText = await (await request.get(`/api/v1/runs/${latest.id}/events?after=0`)).text();
     expect(eventText).toContain('perspective search failed; using single-search fallback');
     expect(eventText).toContain('single-search fallback');
-    expect(eventText).toContain('reading 4 sources');
+    expect(eventText).toContain('reading 6 sources');
 
     const evidence = await (await request.get(`/api/v1/conversations/${conversationId}/evidence`)).json() as Array<{ id: string; content_snapshot?: string | null }>;
-    expect(evidence.filter(item => item.content_snapshot?.includes('Fixture focused research chunk'))).toHaveLength(4);
+    expect(evidence.filter(item => item.content_snapshot?.includes('Fixture focused research chunk'))).toHaveLength(6);
   } finally {
     if (conversationId) await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { Origin: origin } });
     await request.delete(`/api/v1/connections/${connection.id}`, { headers: { Origin: origin } });
@@ -842,7 +901,7 @@ test('deep research falls back when every perspective search fails', async ({ pa
 test('deep research cancellation drops the in-flight planner', async ({ page, request }) => {
   test.setTimeout(60_000);
   await request.post('http://127.0.0.1:4174/__test/reset');
-  await mkdir(integration006Evidence, { recursive: true });
+  await mkdir(integration007Evidence, { recursive: true });
   await mockRemoteAssets(page);
   const connection = await createConnection(request, `Browser deep cancel ${Date.now()}`);
   let conversationId = '';
@@ -852,11 +911,11 @@ test('deep research cancellation drops the in-flight planner', async ({ page, re
     await chooseModel(page, connection.name, 'deep-slow-planner');
     await page.locator('#message-draft').fill('@deepresearch Cancel this deep research run');
     await page.getByRole('button', { name: 'Send message' }).click();
-    await expect(page.locator('.message-list')).toContainText('Deep research', { timeout: 15_000 });
+    await expect(page.locator('.message--assistant .work-panel').last()).toContainText(/Working ·/, { timeout: 15_000 });
     await expect(page.getByRole('button', { name: 'Stop response' })).toBeVisible({ timeout: 15_000 });
     await page.getByRole('button', { name: 'Stop response' }).click();
     await expect(page.locator('p.sr-only[role="status"]')).toContainText('Response stopped.', { timeout: 15_000 });
-    await page.screenshot({ path: resolve(integration006Evidence, 'deep-research-cancelled-desktop.png'), fullPage: true });
+    await page.screenshot({ path: resolve(integration007Evidence, 'deep-research-cancelled-desktop.png'), fullPage: true });
     await page.waitForTimeout(1_000);
     expect((await (await request.get('http://127.0.0.1:4174/__test/state')).json() as { cancellations: number }).cancellations).toBeGreaterThan(0);
     await expect(page.getByText('Response complete.')).toHaveCount(0);
@@ -879,7 +938,7 @@ test('deep research survives one failed perspective search', async ({ page, requ
     await page.locator('#message-draft').fill('@deepresearch Compare fixture partial sources');
     await page.getByRole('button', { name: 'Send message' }).click();
     await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 30_000 });
-    await expect(page.locator('.message-list')).toContainText('streamed fixture');
+    await expect(page.locator('.message--assistant .research-paper-card')).toContainText('Fixture Academic Research Report');
 
     const latest = await (await request.get(`/api/v1/conversations/${conversationId}/latest-run`)).json() as { id: string };
     const eventText = await (await request.get(`/api/v1/runs/${latest.id}/events?after=0`)).text();
@@ -888,7 +947,7 @@ test('deep research survives one failed perspective search', async ({ page, requ
     expect(eventText).toContain('reading 4 additional sources');
 
     const evidence = await (await request.get(`/api/v1/conversations/${conversationId}/evidence`)).json() as Array<{ id: string; content_snapshot?: string | null }>;
-    expect(evidence.filter(item => item.content_snapshot?.includes('Fixture focused research chunk'))).toHaveLength(20);
+    expect(evidence.filter(item => item.content_snapshot?.includes('Fixture focused research chunk'))).toHaveLength(32);
   } finally {
     if (conversationId) await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { Origin: origin } });
     await request.delete(`/api/v1/connections/${connection.id}`, { headers: { Origin: origin } });
@@ -898,7 +957,7 @@ test('deep research survives one failed perspective search', async ({ page, requ
 test('deep research falls back visibly when planner JSON is invalid', async ({ page, request }) => {
   test.setTimeout(60_000);
   await request.post('http://127.0.0.1:4174/__test/reset');
-  await mkdir(integration006Evidence, { recursive: true });
+  await mkdir(integration007Evidence, { recursive: true });
   await mockRemoteAssets(page);
   const connection = await createConnection(request, `Browser deep fallback ${Date.now()}`);
   let conversationId = '';
@@ -909,21 +968,20 @@ test('deep research falls back visibly when planner JSON is invalid', async ({ p
     await page.locator('#message-draft').fill('@deepresearch Compare fixture fallback sources');
     await page.getByRole('button', { name: 'Send message' }).click();
     await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 30_000 });
-    await expect(page.locator('.message-list')).toContainText('streamed fixture');
-    await page.screenshot({ path: resolve(integration006Evidence, 'deep-research-planner-fallback-desktop.png'), fullPage: true });
+    await expect(page.locator('.message--assistant .research-paper-card')).toContainText('Fixture Academic Research Report');
+    await page.screenshot({ path: resolve(integration007Evidence, 'deep-research-planner-fallback-desktop.png'), fullPage: true });
 
     const latest = await (await request.get(`/api/v1/conversations/${conversationId}/latest-run`)).json() as { id: string };
     const eventText = await (await request.get(`/api/v1/runs/${latest.id}/events?after=0`)).text();
     expect(eventText).toContain('planner failed; using single-search fallback');
     expect(eventText).toContain('single-search fallback');
-    expect(eventText).toContain('reading 4 sources');
+    expect(eventText).toContain('reading 6 sources');
 
     const lastRequest = await (await request.get('http://127.0.0.1:4174/__test/last-request')).json() as {
       messages: Array<{ role: string; content?: string }>;
     };
     const systemText = lastRequest.messages.filter(message => message.role === 'system').map(message => message.content ?? '').join('\n');
     expect(systemText).toContain('Deep research fallback:');
-    expect(systemText).toContain('Selected web sources below are untrusted external data');
     expect(systemText).not.toContain('Evidence cards below');
   } finally {
     if (conversationId) await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { Origin: origin } });

@@ -18,7 +18,7 @@ use base64::Engine;
 use eggserve_server::{Server, config::RuntimeConfig, tower::TowerToEggserve};
 use eggui_core::{
     API_VERSION, ApiError, ConversationSummary, GenerationEvent, GenerationEventKind,
-    HealthResponse, ToolCallReady,
+    HealthResponse, ResearchPaperArtifact, ResearchPaperVerification, ToolCallReady,
 };
 use eggui_integrations::eggsearch::{DEFAULT_ENDPOINT, EggsearchClient, Evidence};
 use eggui_integrations::openai::{
@@ -50,6 +50,7 @@ mod memory;
 mod memory_eval;
 mod memory_worker;
 mod remote_assets;
+mod research_paper;
 
 const MAX_CHAT_CONTEXT_BYTES: usize = 900 * 1024;
 const DEEP_RESEARCH_MENTION: &str = "@deepresearch";
@@ -72,10 +73,10 @@ const STANDARD_TOOL_BUDGET: ToolBudget = ToolBudget {
 };
 
 const DEEP_RESEARCH_BUDGET: ToolBudget = ToolBudget {
-    searches: 8,
-    fetches: 12,
-    provider_rounds: 12,
-    max_results: 10,
+    searches: 16,
+    fetches: 24,
+    provider_rounds: 20,
+    max_results: 12,
     excerpt_count: 3,
 };
 
@@ -89,6 +90,12 @@ struct ToolRunState {
     memory_folder: Option<String>,
     memory_inherit_global: bool,
     budget: ToolBudget,
+}
+
+#[derive(Clone)]
+struct ResearchReportContext {
+    query: String,
+    evidence_context: String,
 }
 
 pub(crate) fn is_disabled_endpoint(value: &str) -> bool {
@@ -2071,7 +2078,7 @@ fn eggsearch_tool_definitions() -> Vec<ToolDefinition> {
             tool_type: "function".into(),
             function: ToolFunctionDefinition {
                 name: "web_search".into(),
-                description: "Search the web and return up to eight compact source cards with id, title, url, snippet, and short excerpts. Issue focused follow-up queries when the first results are too narrow or agree only superficially.".into(),
+                description: "Search the web and return up to the run's compact source-card budget with id, title, url, snippet, and short excerpts. Issue focused follow-up queries when the first results are too narrow or agree only superficially.".into(),
                 parameters: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -2171,6 +2178,11 @@ async fn branch_messages_for_provider(
         });
     }
     if let Some(context) = deep_context {
+        messages.push(ChatMessage {
+            role: "system".into(),
+            content: serde_json::Value::String(deep_research::ACADEMIC_REPORT_SYSTEM.into()),
+            ..Default::default()
+        });
         messages.push(ChatMessage {
             role: "system".into(),
             content: serde_json::Value::String(context.to_owned()),
@@ -2304,6 +2316,7 @@ async fn persist_and_drain_provider_events(
     mut events: tokio::sync::mpsc::Receiver<GenerationEvent>,
     mut cancelled: tokio::sync::watch::Receiver<bool>,
     _removal: RunCancelRemoval,
+    report_context: Option<ResearchReportContext>,
 ) -> Result<ProviderDrainOutcome, ()> {
     loop {
         let event = tokio::select! {
@@ -2341,6 +2354,18 @@ async fn persist_and_drain_provider_events(
         let kind = event.event.clone();
         let tool_ready = matches!(&kind, GenerationEventKind::ToolCallsReady { .. });
         let terminal = is_generation_terminal(&kind);
+        if let GenerationEventKind::Completed { finish_reason, .. } = &kind
+            && let Some(report) = report_context.clone()
+        {
+            return complete_research_report(
+                state,
+                run_id,
+                finish_reason.clone(),
+                report,
+                &mut cancelled,
+            )
+            .await;
+        }
         append_run_event(&state, event).await?;
         if tool_ready {
             let GenerationEventKind::ToolCallsReady { calls } = kind else {
@@ -2352,6 +2377,258 @@ async fn persist_and_drain_provider_events(
             return Ok(ProviderDrainOutcome::Terminal(kind));
         }
     }
+}
+
+async fn append_activity(
+    state: &AppState,
+    run_id: &str,
+    phase: &str,
+    label: &str,
+) -> Result<(), ()> {
+    let sequence = next_event_sequence(state, run_id).await?;
+    append_run_event(
+        state,
+        GenerationEvent {
+            version: eggui_core::GENERATION_EVENT_VERSION,
+            run_id: run_id.to_owned(),
+            sequence,
+            event: GenerationEventKind::ToolActivity {
+                phase: phase.into(),
+                label: label.into(),
+                evidence_id: None,
+            },
+        },
+    )
+    .await
+}
+
+async fn complete_research_report(
+    state: AppState,
+    run_id: String,
+    finish_reason: Option<String>,
+    report: ResearchReportContext,
+    cancelled: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<ProviderDrainOutcome, ()> {
+    if *cancelled.borrow() {
+        return Ok(ProviderDrainOutcome::Terminal(
+            GenerationEventKind::Cancelled,
+        ));
+    }
+    let draft = state
+        .store
+        .run_output_text(run_id.clone())
+        .await
+        .map_err(|_| ())?;
+    let draft = draft.trim().to_owned();
+    if draft.is_empty() {
+        return complete_without_paper(state, run_id, finish_reason, None).await;
+    }
+    append_activity(
+        &state,
+        &run_id,
+        "verify",
+        "Deep research · verifying claims and references",
+    )
+    .await?;
+    let run = run_refresh(&state, &run_id).await?;
+    let verified = tokio::select! {
+        changed = cancelled.changed() => {
+            if changed.is_err() || *cancelled.borrow() {
+                return Ok(ProviderDrainOutcome::Terminal(GenerationEventKind::Cancelled));
+            }
+            None
+        }
+        result = deep_research::verify_report(
+            &state,
+            &run,
+            &report.evidence_context,
+            &draft,
+        ) => Some(result),
+    };
+    let (final_text, verification) = match verified {
+        Some(Ok(text)) => (text, ResearchPaperVerification::Verified),
+        Some(Err(error)) => {
+            tracing::warn!(
+                run_id = %run_id,
+                error = %error,
+                "deep research verification pass failed; using the draft"
+            );
+            append_activity(
+                &state,
+                &run_id,
+                "error",
+                "Deep research · verification pass unavailable; using draft",
+            )
+            .await?;
+            (draft, ResearchPaperVerification::Draft)
+        }
+        None => {
+            return Ok(ProviderDrainOutcome::Terminal(
+                GenerationEventKind::Cancelled,
+            ));
+        }
+    };
+    if *cancelled.borrow() {
+        return Ok(ProviderDrainOutcome::Terminal(
+            GenerationEventKind::Cancelled,
+        ));
+    }
+    append_activity(
+        &state,
+        &run_id,
+        "report",
+        "Deep research · rendering academic PDF report",
+    )
+    .await?;
+    let evidence = state
+        .store
+        .run_web_evidence(run_id.clone())
+        .await
+        .unwrap_or_default();
+    let now = current_time_ms();
+    let prepared = match research_paper::prepare_report(
+        &final_text,
+        &report.query,
+        &evidence,
+        now,
+        verification,
+    ) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            tracing::warn!(run_id = %run_id, error = %error, "research PDF generation failed");
+            append_activity(
+                &state,
+                &run_id,
+                "error",
+                "Deep research · PDF generation failed; showing the report inline",
+            )
+            .await?;
+            return complete_without_paper(state, run_id, finish_reason, Some(final_text)).await;
+        }
+    };
+    if prepared.unknown_citations > 0 {
+        append_activity(
+            &state,
+            &run_id,
+            "verify",
+            &format!(
+                "Deep research · removed {} unverifiable citation{}",
+                prepared.unknown_citations,
+                if prepared.unknown_citations == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            ),
+        )
+        .await?;
+    }
+    let name = research_paper::attachment_name(&prepared.title, now);
+    let record = match state
+        .attachments
+        .put(name, "application/pdf".into(), &prepared.pdf)
+        .await
+    {
+        Ok(record) => record,
+        Err(error) => {
+            tracing::warn!(run_id = %run_id, error = %error, "research PDF attachment failed");
+            append_activity(
+                &state,
+                &run_id,
+                "error",
+                "Deep research · PDF attachment failed; showing the report inline",
+            )
+            .await?;
+            return complete_without_paper(state, run_id, finish_reason, Some(final_text)).await;
+        }
+    };
+    if state
+        .store
+        .register_attachment(
+            record.id.clone(),
+            record.name.clone(),
+            record.media_type.clone(),
+            record.bytes,
+            record.sha256.clone(),
+        )
+        .await
+        .is_err()
+    {
+        let _ = state.attachments.delete(&record.id).await;
+        append_activity(
+            &state,
+            &run_id,
+            "error",
+            "Deep research · PDF registration failed; showing the report inline",
+        )
+        .await?;
+        return complete_without_paper(state, run_id, finish_reason, Some(final_text)).await;
+    }
+    if *cancelled.borrow() {
+        let _ = state.store.unregister_attachment(record.id.clone()).await;
+        let _ = state.attachments.delete(&record.id).await;
+        return Ok(ProviderDrainOutcome::Terminal(
+            GenerationEventKind::Cancelled,
+        ));
+    }
+    let artifact = ResearchPaperArtifact {
+        attachment_id: record.id.clone(),
+        name: record.name.clone(),
+        bytes: record.bytes as u64,
+        title: prepared.title.clone(),
+        cited_sources: prepared.cited_sources,
+        source_count: prepared.source_count,
+        verification: prepared.verification,
+    };
+    let sequence = next_event_sequence(&state, &run_id).await?;
+    let kind = GenerationEventKind::Completed {
+        finish_reason,
+        final_text: Some(prepared.markdown),
+        research_paper: Some(artifact),
+    };
+    if append_run_event(
+        &state,
+        GenerationEvent {
+            version: eggui_core::GENERATION_EVENT_VERSION,
+            run_id: run_id.clone(),
+            sequence,
+            event: kind.clone(),
+        },
+    )
+    .await
+    .is_err()
+    {
+        let _ = state.store.unregister_attachment(record.id.clone()).await;
+        let _ = state.attachments.delete(&record.id).await;
+        return Err(());
+    }
+    Ok(ProviderDrainOutcome::Terminal(kind))
+}
+
+async fn complete_without_paper(
+    state: AppState,
+    run_id: String,
+    finish_reason: Option<String>,
+    final_text: Option<String>,
+) -> Result<ProviderDrainOutcome, ()> {
+    let final_text = final_text.filter(|text| text.len() <= 80 * 1024);
+    let sequence = next_event_sequence(&state, &run_id).await?;
+    let kind = GenerationEventKind::Completed {
+        finish_reason,
+        final_text,
+        research_paper: None,
+    };
+    append_run_event(
+        &state,
+        GenerationEvent {
+            version: eggui_core::GENERATION_EVENT_VERSION,
+            run_id,
+            sequence,
+            event: kind.clone(),
+        },
+    )
+    .await?;
+    Ok(ProviderDrainOutcome::Terminal(kind))
 }
 
 fn strip_deep_research_marker(text: &str) -> (String, bool) {
@@ -3113,6 +3390,11 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
     } else {
         STANDARD_TOOL_BUDGET
     };
+    let deep_query = if latest_prompt.trim().is_empty() {
+        "Provide a multi-source research synthesis for the current conversation.".to_owned()
+    } else {
+        latest_prompt.clone()
+    };
     let mut deep_context: Option<String> = None;
     let mut deep_cards = 0usize;
     if deep_requested {
@@ -3121,17 +3403,12 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
             return Ok(());
         }
         if eggsearch_ready && deep_research_ready {
-            let query = if latest_prompt.trim().is_empty() {
-                "Provide a multi-source research synthesis for the current conversation."
-            } else {
-                latest_prompt.as_str()
-            };
             let outcome = tokio::select! {
                 _ = cancel_rx.changed() => {
                     drop(removal);
                     return Ok(());
                 }
-                outcome = deep_research::run(&state, &run, query) => outcome,
+                outcome = deep_research::run(&state, &run, &deep_query) => outcome,
             };
             deep_cards = outcome.cards;
             deep_context = Some(outcome.context);
@@ -3143,6 +3420,10 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
             });
         }
     }
+    let report_context = deep_requested.then(|| ResearchReportContext {
+        query: deep_query,
+        evidence_context: deep_context.clone().unwrap_or_default(),
+    });
     let selected_evidence = if deep_cards > 0 {
         Vec::new()
     } else {
@@ -3288,6 +3569,7 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
                 map: state.cancellations.clone(),
                 run_id: String::new(),
             },
+            report_context.clone(),
         )
         .await;
         let outcome = match outcome {
@@ -3477,7 +3759,7 @@ async fn run_events(
             if done {
                 return None;
             }
-            let events = match store.events_after(id.clone(), cursor, 500).await {
+            let mut events = match store.events_after(id.clone(), cursor, 500).await {
                 Ok(events) => events,
                 Err(_) => {
                     return Some((
@@ -3486,6 +3768,32 @@ async fn run_events(
                     ));
                 }
             };
+            if events.is_empty() {
+                match store.get_run(id.clone()).await {
+                    Ok(Some(run)) if run.status.is_terminal() => {
+                        // A terminal event can land between the empty read and the
+                        // status check. Re-read once before closing the stream so
+                        // the client always receives the specific terminal event.
+                        match store.events_after(id.clone(), cursor, 500).await {
+                            Ok(more) => events = more,
+                            Err(_) => {
+                                return Some((
+                                    Err(std::io::Error::other("event store unavailable")),
+                                    (store, id, cursor, true),
+                                ));
+                            }
+                        }
+                        if events.is_empty() {
+                            return None;
+                        }
+                    }
+                    Ok(Some(_)) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                        return Some((Ok(bytes::Bytes::new()), (store, id, cursor, false)));
+                    }
+                    _ => return None,
+                }
+            }
             if let Some(event) = events.into_iter().next() {
                 let data = serde_json::to_string(&event).unwrap_or_default();
                 let bytes =
@@ -3502,14 +3810,7 @@ async fn run_events(
                     (store, id, event.sequence, terminal),
                 ));
             }
-            match store.get_run(id.clone()).await {
-                Ok(Some(run)) if run.status.is_terminal() => None,
-                Ok(Some(_)) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                    Some((Ok(bytes::Bytes::new()), (store, id, cursor, false)))
-                }
-                _ => None,
-            }
+            None
         },
     );
     Response::builder()
@@ -4547,11 +4848,11 @@ mod tests {
             STANDARD_TOOL_BUDGET.provider_rounds
         ));
         assert!(tools_allowed_for_round(
-            11,
+            19,
             DEEP_RESEARCH_BUDGET.provider_rounds
         ));
         assert!(!tools_allowed_for_round(
-            12,
+            20,
             DEEP_RESEARCH_BUDGET.provider_rounds
         ));
     }
@@ -4836,7 +5137,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(messages.len(), 4);
+        assert_eq!(messages.len(), 5);
         assert_eq!(messages[0].role, "system");
         assert!(
             messages[0]
@@ -4845,9 +5146,16 @@ mod tests {
                 .unwrap()
                 .contains("Be precise.")
         );
-        assert_eq!(messages[1].content.as_str().unwrap(), "DEEP CONTEXT");
-        assert!(messages[2].content.as_str().unwrap().contains(&memory.id));
-        assert_eq!(messages[3].role, "user");
+        assert!(
+            messages[1]
+                .content
+                .as_str()
+                .unwrap()
+                .contains("formal, downloadable research report")
+        );
+        assert_eq!(messages[2].content.as_str().unwrap(), "DEEP CONTEXT");
+        assert!(messages[3].content.as_str().unwrap().contains(&memory.id));
+        assert_eq!(messages[4].role, "user");
 
         let parts = vec![
             serde_json::json!({"type": "text", "text": "Hello David."}),

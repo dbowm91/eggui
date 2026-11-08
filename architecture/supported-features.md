@@ -6,7 +6,7 @@
 | Loopback-only bind and same-host checks | Available |
 | Versioned health endpoint | Available |
 | OpenAI-compatible connections and model discovery | Available |
-| Bounded OpenAI-compatible text/reasoning/usage streaming | Available where the provider sends those fields |
+| Bounded OpenAI-compatible text/reasoning/usage streaming | Available where the provider sends those fields; completed runs persist a collapsed worked-time disclosure with reasoning and ordered tool steps |
 | Durable conversations, message history and run replay | Available; SQLite schema v10 |
 | Restart recovery, explicit cancellation and reconnect | Available; unfinished runs become interrupted |
 | Conversation rename, GFM Markdown, sanitized HTML, math, tables, labeled code blocks, images, source citation bubbles and local drafts | Available; math renders as sanitized MathML-compatible output; cited sources use cached site favicons and title bubbles; remote images and favicons load through a local public-host-only asset proxy |
@@ -14,12 +14,12 @@
 | Local FTS search, projects, pin/archive and persisted drafts | Available; search is available from the sidebar and command palette; project filters hide when no projects exist |
 | Checksummed JSON export/import | Available; merge and explicit replace, 32 MiB limit; managed from Settings |
 | Attachments and transcript images | Available; uploaded images require an explicit `EGGUI_VISION_MODELS` qualification; Markdown images are fetched by the local server with size, type, redirect, and private-address checks |
-| Chat-first workspace | Available; `/` opens a blank composer-first workspace and Connections is secondary; generating conversations show sidebar spinners |
+| Chat-first workspace | Available; `/` opens a blank composer-first workspace and Connections is secondary; generating conversations show sidebar spinners, live work uses a working timer, and transcript dates appear only as day separators |
 | Routed workspaces and deep links | Available; `#/chat`, `#/chat/<id>`, `#/connections`, `#/settings` survive refresh and back/forward |
 | Responsive navigation | Desktop sidebar with owner profile menu; compact mobile navigation bar; focus-trapped drawer; sticky composer |
 | Command palette and message search | Available; `Cmd/Ctrl+K` and local FTS dialog |
 | Contextual instructions and web sources | Available in the responsive context panel; Eggsearch is auto-detected locally, model web search is on by default with a global Settings opt-out and per-conversation toggle, explicit Sources search remains available, and standard search has a 4/6/8 search-fetch-round budget |
-| Composer tools and deep research | Available; `+` and the inline `@` filter use a data-driven tool registry, Deep research is the default research tool, Attach files moved into that list, and deep runs use one bounded planner, 4–6 perspective searches, 16 initial reads plus up to four gap-fill reads, 24–32 evidence cards, and an 8/12/12 model budget |
+| Composer tools and deep research | Available; `+` and the inline `@` filter use a data-driven tool registry, Deep research is the default research tool, Attach files moved into that list, and deep runs use one bounded planner, six perspectives, 24 initial reads plus up to eight gap-fill reads, 32–48 evidence cards, a 16/24/20 model budget, a post-draft verification pass, and a locally rendered PDF download card |
 | Scoped memory | Available; manual/explicit and asynchronous automatic global/project memory with FTS retrieval, temporal supersession, project modes (`project_only`, `inherit_global`, `off`), derived summaries, a bounded labelled prompt block, run snapshots, assistant memory disclosure, owner-edit protection, pause/resume/capture controls, read-only `memory_search`, edit/delete/clear and export format 3. No embeddings or external memory service. |
 | Privacy modes | Available; memory-off saved chats remain durable/searchable without memory reads or writes, and incognito is an ephemeral text-only session with no local conversation, run, event, draft, attachment, FTS, memory, summary, job, export or backup trace. Provider egress remains. |
 | Accessible component primitives | Bits UI dialogs, menus, combobox, tooltip, and command behavior behind local styling; keyboard and axe coverage in Playwright |
