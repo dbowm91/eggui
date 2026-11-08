@@ -59,7 +59,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
   passed
 
 cargo test --workspace --all-targets --locked -- --test-threads=1
-  217 passed (eggui-core 10, eggui-integrations 25, eggui-server 132,
+  218 passed (eggui-core 10, eggui-integrations 25, eggui-server 133,
   eggui-store 50); 0 failed
 
 npm --prefix web run check
@@ -77,18 +77,30 @@ EGGUI_E2E_PORT=4185 npm --prefix web run test:e2e
 
 ## Focused test summary
 
-The passing workspace suite includes budget arithmetic and tool boundaries, escalation-once, Settings caps, deadline/synthesis boundaries, filter exact-target/noise/blocklist/dedupe behavior, resolver extraction and URL builders, host allowlisting, multi-URL fetch parsing and truncation, metadata preservation, `Completed.gaps`, and partial `generation_incomplete` commits. These tests are part of the 217-passing workspace suite; no separate filtered Rust run was performed for this record.
+The passing workspace suite includes budget arithmetic and tool boundaries, escalation-once, Settings caps, deadline/synthesis boundaries, filter exact-target/noise/blocklist/dedupe behavior, resolver extraction and URL builders, host allowlisting, multi-URL fetch parsing and truncation, metadata preservation, `Completed.gaps`, and partial `generation_incomplete` commits. These tests are part of the 218-passing workspace suite; no separate filtered Rust run was performed for this record.
+
+## Live verification
+
+After the final merge, the server was restarted on `127.0.0.1:4184`. `GET /api/v1/healthz` returned `{"version":1,"status":"ok"}`, `PRAGMA user_version` returned `11`, and `research_bundles` existed. `GET /api/v1/settings` returned the new tier, deadline, resolver-domain, and subagent keys.
+
+A live run used the real `ocg` connection and `muse-spark-1.3-contributor` with the prompt `review our cargo-cleanme github project`:
+
+- The deterministic resolver produced `rsv_aa8f0388aef8b974` for `https://github.com/dbowm91/cargo-cleanme` from the crates.io registry record before the first search.
+- The run escalated to Thorough and called `research` with four independent aspects.
+- Four bundles were stored (11, 9, 5, and 3 sources); the main answer cited the resolver and bundle sources, listed visible gaps, and completed in about 5 minutes 53 seconds (459 events, 7,515 characters).
+- The first two attempts exposed a real defect: the 4,000-character registry fetch truncated the crates.io JSON, so strict JSON parsing discarded the repository link. A bounded field-scan fallback now extracts `repository`/`homepage` from truncated JSON; the third run passed and the fallback has a regression test.
+
+This is one live multi-aspect task, not the ten-task evaluation matrix described by the plan. No live latency percentiles, gap-rate corpus, or screenshots are claimed.
 
 ## Known limits
 
 - No dedicated browser test exercises a four-aspect parallel bundle.
 - The fanout merge/failure matrix and the worker deadline/cancel paths are unit/fixture tested, not live-load tested.
-- No live multi-aspect provider run has been completed for this line.
+- The live run covers one multi-aspect task, not the full ten-task evaluation matrix.
 - Repository reads are telemetry-only; repository content is not injected into the main context.
 - No screenshots were captured for this line.
 - Resolver precision, latency, and live gap rates have not been measured on a live corpus, so no metrics are reported.
-- Live verification pending restart.
 
 ## Recommendation
 
-**Closed with known limits.** The adaptive budget, deterministic filtering, resolvers, multi-URL fetch, finalization, gaps, and partial-commit behavior meet the plan and pass the stated gates. The remaining limits are live-evaluation and browser-coverage gaps, not implementation or trust-boundary failures. Live checks should be appended after a server restart before treating this record as final.
+**Closed with known limits.** The adaptive budget, deterministic filtering, resolvers, multi-URL fetch, finalization, gaps, and partial-commit behavior meet the plan and pass the stated gates. The remaining limits are live-evaluation and browser-coverage gaps, not implementation or trust-boundary failures. The live resolver, four-aspect fanout, bundle persistence, and final answer were verified after restart; broader live evaluation remains the main limit.

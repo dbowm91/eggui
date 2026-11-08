@@ -58,7 +58,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
   passed
 
 cargo test --workspace --all-targets --locked -- --test-threads=1
-  217 passed (eggui-core 10, eggui-integrations 25, eggui-server 132,
+  218 passed (eggui-core 10, eggui-integrations 25, eggui-server 133,
   eggui-store 50); 0 failed
 
 npm --prefix web run check
@@ -76,7 +76,20 @@ EGGUI_E2E_PORT=4185 npm --prefix web run test:e2e
 
 ## Focused test summary
 
-The passing workspace suite includes gate limit enforcement, release on drop, cancel-while-queued, deadline-while-queued, raised-limit admission, ten-waiter no-deadlock behavior, per-run registry updates, two-to-four aspect parsing, deterministic fanout merge/dedupe, partial and total failure, capacity gaps, absolute worker deadlines, coverage-based escalation, Settings bounds/persistence, additive `aspect_id`, and aspect progress events. These tests are part of the 217-passing workspace suite; no separate filtered Rust run was performed for this record.
+The passing workspace suite includes gate limit enforcement, release on drop, cancel-while-queued, deadline-while-queued, raised-limit admission, ten-waiter no-deadlock behavior, per-run registry updates, two-to-four aspect parsing, deterministic fanout merge/dedupe, partial and total failure, capacity gaps, absolute worker deadlines, coverage-based escalation, Settings bounds/persistence, additive `aspect_id`, and aspect progress events. These tests are part of the 218-passing workspace suite; no separate filtered Rust run was performed for this record.
+
+## Live verification
+
+After the final merge, the server was restarted on `127.0.0.1:4184`. `GET /api/v1/healthz` returned `{"version":1,"status":"ok"}`, `PRAGMA user_version` returned `11`, and `research_bundles` existed. `GET /api/v1/settings` returned the new tier, deadline, resolver-domain, and subagent keys.
+
+A live run used the real `ocg` connection and `muse-spark-1.3-contributor` with the prompt `review our cargo-cleanme github project`:
+
+- The deterministic resolver produced `rsv_aa8f0388aef8b974` for `https://github.com/dbowm91/cargo-cleanme` from the crates.io registry record before the first search.
+- The run escalated to Thorough and called `research` with four independent aspects.
+- Four bundles were stored (11, 9, 5, and 3 sources); the main answer cited the resolver and bundle sources, listed visible gaps, and completed in about 5 minutes 53 seconds (459 events, 7,515 characters).
+- The first two attempts exposed a real defect: the 4,000-character registry fetch truncated the crates.io JSON, so strict JSON parsing discarded the repository link. A bounded field-scan fallback now extracts `repository`/`homepage` from truncated JSON; the third run passed and the fallback has a regression test.
+
+This is one live multi-aspect task, not the ten-task evaluation matrix described by the plan. No live latency percentiles, gap-rate corpus, or screenshots are claimed.
 
 ## Known limits
 
@@ -87,8 +100,7 @@ The passing workspace suite includes gate limit enforcement, release on drop, ca
 - No screenshots were captured for this line.
 - No live throughput, p50/p95 latency, token, or capacity-busy metrics are reported; none were measured for this record.
 - Cancellation and deadline behavior under a real provider's concurrent streams remains a live-check item.
-- Live verification pending restart.
 
 ## Recommendation
 
-**Closed with known limits.** M011 delivers parallel bounded aspects, Settings-controlled concurrency, capacity gaps, per-aspect progress, the Thorough tier, coverage-based escalation, cancellation, and the SSE wakeup, with all gates passing. The remaining limits are live-load and browser-coverage gaps, not contract or trust-boundary failures. Live checks should be appended after a server restart before treating this record as final.
+**Closed with known limits.** M011 delivers parallel bounded aspects, Settings-controlled concurrency, capacity gaps, per-aspect progress, the Thorough tier, coverage-based escalation, cancellation, and the SSE wakeup, with all gates passing. The remaining limits are live-load and browser-coverage gaps, not contract or trust-boundary failures. The live resolver, four-aspect fanout, bundle persistence, and final answer were verified after restart; broader live evaluation remains the main limit.
