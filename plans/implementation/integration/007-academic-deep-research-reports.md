@@ -1,6 +1,6 @@
 # Integration M007 — Academic deep-research reports and verified PDF delivery
 
-Status: **active** — ADR-0007 accepted; implementation and verification complete; closure/commit pending.
+Status: **closing** — ADR-0007 accepted; implementation and verification committed at `c3fd708`; closure record and live smoke evidence pending.
 
 Refs: `plans/adrs/ADR-0007-academic-deep-research-pdf-reports.md`, ADR-0006, `plans/closure/integration/006-status.md`.
 
