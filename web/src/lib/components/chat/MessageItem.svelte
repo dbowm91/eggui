@@ -1,6 +1,6 @@
 <script lang="ts">
   import { DropdownMenu } from 'bits-ui';
-  import { Brain, Copy, Download, Ellipsis, GitBranch, Pencil, RotateCcw, Volume2 } from '@lucide/svelte';
+  import { Brain, Copy, Download, Ellipsis, GitBranch, Info, Pencil, RotateCcw, Volume2 } from '@lucide/svelte';
   import type { Message } from '../../api';
   import { app } from '../../app-state.svelte';
   import { formatAbsoluteTimestamp } from '../../format';
@@ -8,6 +8,7 @@
   import { hasDeepResearchMention, withoutDeepResearchMention } from '../../tools';
   import MemorySources from './MemorySources.svelte';
   import MessageSources from './MessageSources.svelte';
+  import ResearchBundleCard from './ResearchBundleCard.svelte';
   import ResearchPaperCard from './ResearchPaperCard.svelte';
   import WorkPanel from './WorkPanel.svelte';
 
@@ -19,6 +20,9 @@
   const attachments = $derived(app.messageAttachments(message.content_json));
   const memorySources = $derived(app.messageMemories(message.content_json));
   const researchPaper = $derived(app.messageResearchPaper(message.content_json));
+  const researchBundles = $derived(app.messageResearchBundles(message.content_json));
+  const gaps = $derived(app.messageGaps(message.content_json));
+  const incomplete = $derived(app.messageIncomplete(message.content_json));
   const work = $derived(app.messageWork(message.content_json));
   const isAssistant = $derived(message.role === 'assistant');
   const roleLabel = $derived(message.role === 'assistant' ? 'Assistant message' : message.role === 'user' ? 'User message' : message.role);
@@ -65,6 +69,40 @@
       <ResearchPaperCard paper={researchPaper} />
     {:else}
       <div class="markdown" dir="auto">{@html app.renderMessage(displayContent)}</div>
+    {/if}
+    {#if isAssistant && researchBundles.length}
+      <div class="message-bundles">
+        {#each researchBundles as bundle, index (index)}
+          <ResearchBundleCard {bundle} parallel={researchBundles.length > 1} />
+        {/each}
+      </div>
+    {/if}
+    {#if isAssistant && gaps.length}
+      <section class="message-notice" aria-label="Evidence gaps">
+        <p class="message-notice-title">
+          <span class="message-notice-icon"><Info class="icon-sm" aria-hidden="true" /></span>
+          Evidence gaps
+        </p>
+        <ul class="message-notice-list" dir="auto">
+          {#each gaps as gap, index (index)}
+            <li>{gap}</li>
+          {/each}
+        </ul>
+      </section>
+    {/if}
+    {#if isAssistant && incomplete}
+      <section class="message-notice" aria-label="Response incomplete">
+        <p class="message-notice-title">
+          <span class="message-notice-icon"><Info class="icon-sm" aria-hidden="true" /></span>
+          Response incomplete
+        </p>
+        <p class="message-notice-text" dir="auto">
+          {incomplete.message || 'The response stopped before it completed. Partial text may be shown above.'}
+        </p>
+        {#if incomplete.code}
+          <p class="message-notice-code">{incomplete.code}</p>
+        {/if}
+      </section>
     {/if}
     {#if attachments.length}
       <div class="message-attachments">
@@ -143,3 +181,66 @@
     </div>
   {/if}
 </article>
+
+<style>
+  .message-bundles {
+    display: grid;
+    gap: 10px;
+    margin-top: 12px;
+  }
+
+  .message-notice {
+    display: grid;
+    gap: 5px;
+    margin-top: 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--surface) 72%, transparent);
+    padding: 10px 12px;
+  }
+
+  .message-notice-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .message-notice-icon {
+    display: flex;
+    flex: 0 0 auto;
+    color: var(--muted);
+  }
+
+  .message-notice-list {
+    display: grid;
+    gap: 4px;
+    margin: 0;
+    padding-left: 18px;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+
+  .message-notice-list li {
+    overflow-wrap: anywhere;
+  }
+
+  .message-notice-text {
+    margin: 0;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+
+  .message-notice-code {
+    margin: 0;
+    color: var(--faint);
+    font: 11px/1.4 var(--font-mono);
+    overflow-wrap: anywhere;
+  }
+</style>

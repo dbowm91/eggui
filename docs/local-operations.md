@@ -50,6 +50,25 @@ eggsearch mcp serve --bind 127.0.0.1:11320 --path /mcp
 
 For a persistent user service, use the Eggsearch installer's `eggsearch startup install` instructions. The default endpoint is loopback-only. To point EggUI at another loopback endpoint, set `EGGUI_EGGSEARCH_URL=http://127.0.0.1:PORT/mcp` before starting EggUI. Set `EGGUI_EGGSEARCH_URL=off` to disable web search explicitly. EggUI does not bundle, install, or auto-start Eggsearch; chat remains available when it is stopped, and the Sources panel's **Check again** action detects it after startup. Model web search is on by default for chats when Eggsearch is ready. Use the composer toggle to opt out per conversation, or **Settings → Tools → Web search in chats** to disable model web search globally. A failed capability probe omits tools for that run rather than failing chat.
 
+### Search budgets, worker settings, and derived bundles
+
+Regular chat search applies these settings at dispatch. Values are validated by `PATCH /api/v1/settings`; invalid values are rejected and the stored value is unchanged.
+
+| Setting | Default | Bounds and meaning |
+|---|---|---|
+| `web_search_max_tier` | `thorough` | `standard` or `thorough`. `standard` prevents automatic escalation. |
+| `web_search_standard_deadline_seconds` | `180` | 60–600. Wall-clock deadline for one Standard regular-search run. |
+| `web_search_thorough_deadline_seconds` | `600` | 300–1200. Wall-clock deadline for one Thorough regular-search run. |
+| `web_search_subagent_enabled` | `true` | Advertises the `research` worker tool for ordinary chat. Deep research never receives it. |
+| `web_search_subagent_model` | empty | Empty uses the chat's model. A value may be a model ID or `connection:model`; an unavailable connection falls back with a visible warning. |
+| `web_search_subagent_max_global` | `10` | 1–20. Process-wide concurrent worker limit. |
+| `web_search_subagent_max_per_run` | `3` | 1–5. Concurrent workers per run; additional aspects return capacity gaps. |
+| `web_search_resolver_domains` | empty | Up to 32 comma-separated hostnames, each at most 253 characters. Extends the curated resolver host allowlist; it does not authorize arbitrary URL fetching. |
+
+Standard uses 16 provider requests, 14 tool calls, 6 searches, and 8 fetches. Thorough uses 60, 50, 20, and 30. Each tier reserves two provider requests for finalization. There is no composer tier picker; escalation is automatic, visible, and capped by `web_search_max_tier`.
+
+Schema version 11 adds the `research_bundles` table (`id`, `run_id`, `conversation_id`, `question`, `aspect`, `tier`, `bundle_json`, `created_at_ms`) with conversation/run indexes. It is derived local data: the database snapshot in a backup or restore includes it, but export format 3 does not export the table. The assistant message carries a bounded, portable `research_bundle` part (summary, claims, sources, coverage, gaps, tier, elapsed, source count), so an exported conversation still renders the bundle card after import. Because the table is derived, an import does not recreate bundle rows; citation resolution after import has the same local-evidence limits as other imported search citations. Conversations and their bundles are deleted together.
+
 ## Diagnostics
 
 Run:

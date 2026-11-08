@@ -77,6 +77,8 @@ import {
   type MemoryScope,
   type MemorySourceRef,
   type MemoryStatusOverview,
+  type ResearchBundlePart,
+  type WebSearchTier,
   type WorkEvent
 } from './api';
 import { toasts } from './toasts.svelte';
@@ -117,6 +119,12 @@ import {
   type MemoryDraft,
   type ProjectMemoryCount
 } from './memory';
+import {
+  messageGaps as parseMessageGaps,
+  messageIncomplete as parseMessageIncomplete,
+  messageResearchBundles as parseMessageResearchBundles
+} from './message-parts';
+import { workEventsByAspect as groupWorkEventsByAspect } from './work-events';
 
 type ConnectionForm = {
   name: string;
@@ -131,6 +139,16 @@ type ConnectionForm = {
 type ProviderPreset = 'ollama' | 'lmstudio' | 'opencode' | 'custom';
 
 const terminalStatuses = ['completed', 'cancelled', 'failed', 'interrupted'];
+const defaultWebSearchMaxTier: WebSearchTier = 'thorough';
+const defaultWebSearchStandardDeadline = 180;
+const defaultWebSearchThoroughDeadline = 600;
+const defaultWebSearchSubagentMaxGlobal = 10;
+const defaultWebSearchSubagentMaxPerRun = 3;
+const maxWebSearchSubagentModelChars = 300;
+
+function boundedInteger(value: number, minimum: number, maximum: number, fallback: number): number {
+  return Number.isInteger(value) && value >= minimum && value <= maximum ? value : fallback;
+}
 const emptyConnectionForm = (): ConnectionForm => ({
   name: '',
   base_url: 'http://127.0.0.1:11434/v1',
@@ -186,6 +204,16 @@ export class AppState {
   eggsearchConfigured = $state(false);
   webSearchEnabled = $state(true);
   webSearchSettingBusy = $state(false);
+  webSearchMaxTier = $state<WebSearchTier>(defaultWebSearchMaxTier);
+  webSearchStandardDeadline = $state(defaultWebSearchStandardDeadline);
+  webSearchThoroughDeadline = $state(defaultWebSearchThoroughDeadline);
+  webSearchResolverDomains = $state('');
+  webSearchAdvancedBusy = $state(false);
+  webSearchSubagentEnabled = $state(true);
+  webSearchSubagentModel = $state('');
+  webSearchSubagentMaxGlobal = $state(defaultWebSearchSubagentMaxGlobal);
+  webSearchSubagentMaxPerRun = $state(defaultWebSearchSubagentMaxPerRun);
+  webSearchSubagentBusy = $state(false);
   eggsearchMessage = $state('');
   eggsearchTools = $state<string[]>([]);
   eggsearchEndpoint = $state('');
@@ -459,6 +487,38 @@ export class AppState {
 
   applyAppSettings(settings: AppSettings) {
     this.webSearchEnabled = settings.web_search_enabled;
+    this.webSearchMaxTier = settings.web_search_max_tier === 'standard' ? 'standard' : defaultWebSearchMaxTier;
+    this.webSearchStandardDeadline = boundedInteger(
+      settings.web_search_standard_deadline_seconds,
+      60,
+      600,
+      defaultWebSearchStandardDeadline
+    );
+    this.webSearchThoroughDeadline = boundedInteger(
+      settings.web_search_thorough_deadline_seconds,
+      300,
+      1200,
+      defaultWebSearchThoroughDeadline
+    );
+    this.webSearchResolverDomains = typeof settings.web_search_resolver_domains === 'string'
+      ? settings.web_search_resolver_domains.trim()
+      : '';
+    this.webSearchSubagentEnabled = settings.web_search_subagent_enabled ?? true;
+    this.webSearchSubagentModel = typeof settings.web_search_subagent_model === 'string'
+      ? Array.from(settings.web_search_subagent_model.trim()).slice(0, maxWebSearchSubagentModelChars).join('')
+      : '';
+    this.webSearchSubagentMaxGlobal = boundedInteger(
+      settings.web_search_subagent_max_global,
+      1,
+      20,
+      defaultWebSearchSubagentMaxGlobal
+    );
+    this.webSearchSubagentMaxPerRun = boundedInteger(
+      settings.web_search_subagent_max_per_run,
+      1,
+      5,
+      defaultWebSearchSubagentMaxPerRun
+    );
     this.memoryEnabled = settings.memory_enabled ?? true;
     this.memoryAutoCapture = settings.memory_auto_capture ?? true;
     this.memorySensitiveAutoCapture = settings.memory_sensitive_auto_capture ?? false;
@@ -481,6 +541,114 @@ export class AppState {
       this.fail(cause);
     } finally {
       this.webSearchSettingBusy = false;
+    }
+  }
+
+  async setWebSearchMaxTier(value: WebSearchTier) {
+    if (value !== 'standard' && value !== 'thorough') {
+      toasts.warning('Choose Standard only or Thorough allowed.');
+      return;
+    }
+    this.webSearchAdvancedBusy = true;
+    try {
+      this.applyAppSettings(await updateAppSettings({ web_search_max_tier: value }));
+      toasts.success(value === 'thorough'
+        ? 'Regular chat search may extend to Thorough.'
+        : 'Regular chat search is capped at Standard.');
+    } catch (cause) {
+      this.fail(cause);
+    } finally {
+      this.webSearchAdvancedBusy = false;
+    }
+  }
+
+  async setWebSearchDeadlines(standard: number, thorough: number) {
+    if (!Number.isInteger(standard) || standard < 60 || standard > 600) {
+      toasts.warning('Standard search deadline must be a whole number from 60 to 600 seconds.');
+      return;
+    }
+    if (!Number.isInteger(thorough) || thorough < 300 || thorough > 1200) {
+      toasts.warning('Thorough search deadline must be a whole number from 300 to 1200 seconds.');
+      return;
+    }
+    this.webSearchAdvancedBusy = true;
+    try {
+      this.applyAppSettings(await updateAppSettings({
+        web_search_standard_deadline_seconds: standard,
+        web_search_thorough_deadline_seconds: thorough
+      }));
+      toasts.success('Search deadlines saved.');
+    } catch (cause) {
+      this.fail(cause);
+    } finally {
+      this.webSearchAdvancedBusy = false;
+    }
+  }
+
+  async setWebSearchResolverDomains(value: string) {
+    const trimmed = value.trim();
+    this.webSearchAdvancedBusy = true;
+    try {
+      this.applyAppSettings(await updateAppSettings({ web_search_resolver_domains: trimmed }));
+      toasts.success(trimmed
+        ? 'Extra resolver domains saved.'
+        : 'Resolver domains reset to the curated allowlist.');
+    } catch (cause) {
+      this.fail(cause);
+    } finally {
+      this.webSearchAdvancedBusy = false;
+    }
+  }
+
+  async setWebSearchSubagentEnabled(enabled: boolean) {
+    this.webSearchSubagentBusy = true;
+    try {
+      this.applyAppSettings(await updateAppSettings({ web_search_subagent_enabled: enabled }));
+      toasts.success(enabled
+        ? 'Search subagent enabled. Complex searches may use a bounded retrieval worker.'
+        : 'Search subagent disabled. Regular search uses direct searches only.');
+    } catch (cause) {
+      this.fail(cause);
+    } finally {
+      this.webSearchSubagentBusy = false;
+    }
+  }
+
+  async setWebSearchSubagentModel(model: string) {
+    const trimmed = Array.from(model.trim()).slice(0, maxWebSearchSubagentModelChars).join('');
+    this.webSearchSubagentBusy = true;
+    try {
+      this.applyAppSettings(await updateAppSettings({ web_search_subagent_model: trimmed }));
+      toasts.success(trimmed
+        ? 'Subagent model saved.'
+        : 'Search subagent will use this chat’s model.');
+    } catch (cause) {
+      this.fail(cause);
+    } finally {
+      this.webSearchSubagentBusy = false;
+    }
+  }
+
+  async setWebSearchConcurrency(global: number, perRun: number) {
+    if (!Number.isInteger(global) || global < 1 || global > 20) {
+      toasts.warning('Global search workers must be a whole number from 1 to 20.');
+      return;
+    }
+    if (!Number.isInteger(perRun) || perRun < 1 || perRun > 5) {
+      toasts.warning('Search workers per run must be a whole number from 1 to 5.');
+      return;
+    }
+    this.webSearchSubagentBusy = true;
+    try {
+      this.applyAppSettings(await updateAppSettings({
+        web_search_subagent_max_global: global,
+        web_search_subagent_max_per_run: perRun
+      }));
+      toasts.success(`Search concurrency saved: up to ${this.webSearchSubagentMaxGlobal} global and ${this.webSearchSubagentMaxPerRun} per run.`);
+    } catch (cause) {
+      this.fail(cause);
+    } finally {
+      this.webSearchSubagentBusy = false;
     }
   }
 
@@ -2012,7 +2180,8 @@ export class AppState {
             this.workEvents = [...this.workEvents, {
               phase: item.event.phase,
               label: item.event.label,
-              at_ms: Math.max(0, Date.now() - (this.runStartedAt ?? Date.now()))
+              at_ms: Math.max(0, Date.now() - (this.runStartedAt ?? Date.now())),
+              aspect_id: typeof item.event.aspect_id === 'string' ? item.event.aspect_id : null
             }];
             this.activeRun = { ...this.activeRun!, last_sequence: cursor };
           } else if (item.event.type === 'tool_calls_ready') {
@@ -2110,6 +2279,18 @@ export class AppState {
     return parseMemorySources(contentJson);
   }
 
+  messageGaps(contentJson: string): string[] {
+    return parseMessageGaps(contentJson);
+  }
+
+  messageIncomplete(contentJson: string): { code: string; message: string } | null {
+    return parseMessageIncomplete(contentJson);
+  }
+
+  messageResearchBundles(contentJson: string): ResearchBundlePart[] {
+    return parseMessageResearchBundles(contentJson);
+  }
+
   messageTools(contentJson: string) {
     try {
       return (JSON.parse(contentJson) as Array<{ type?: string; name?: string }>)
@@ -2137,7 +2318,7 @@ export class AppState {
         duration_ms?: number;
         reasoning?: string;
         reasoning_truncated?: boolean;
-        events?: Array<{ phase?: string; label?: string; at_ms?: number }>;
+        events?: Array<{ phase?: string; label?: string; at_ms?: number; aspect_id?: string | null }>;
         events_truncated?: boolean;
       }>).find(part => part.type === 'work');
       if (!work) return null;
@@ -2148,13 +2329,18 @@ export class AppState {
         events: (work.events ?? []).map(event => ({
           phase: event.phase ?? '',
           label: event.label ?? '',
-          at_ms: event.at_ms ?? 0
+          at_ms: event.at_ms ?? 0,
+          aspect_id: typeof event.aspect_id === 'string' ? event.aspect_id : null
         })),
         events_truncated: work.events_truncated ?? false
       };
     } catch {
       return null;
     }
+  }
+
+  workEventsByAspect(events: WorkEvent[]) {
+    return groupWorkEventsByAspect(events);
   }
 
   messageResearchPaper(contentJson: string) {

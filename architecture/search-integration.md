@@ -1,37 +1,170 @@
 # Optional Eggsearch web search
 
-EggUI has three web paths: an explicit per-conversation search/fetch/Include panel, a model-invoked loop limited to `web_search` and `web_fetch`, and an explicit user-invoked deep-research pass that the server orchestrates through Eggsearch `research_search` and `batch_fetch`. Ordinary chat never searches unless model web search is enabled or the owner invokes a tool.
+EggUI has three web paths: an explicit per-conversation Sources search/fetch/Include panel, model-invoked adaptive regular search through `web_search`, `web_fetch`, and optionally `research`, and an explicit user-invoked deep-research pass that the server orchestrates through Eggsearch `research_search` and `batch_fetch`. Ordinary chat never searches unless model web search is enabled or the owner invokes a tool.
 
 ## Configuration and readiness
 
 Eggsearch is auto-detected at `http://127.0.0.1:11320/mcp`. `EGGUI_EGGSEARCH_URL` overrides the endpoint; set it to `off` to disable the integration. Invalid, remote, credential-bearing, or non-HTTP endpoints are rejected. EggUI remains usable without Eggsearch.
 
-`GET /api/v1/integrations/eggsearch` performs a bounded live MCP capability check and reports `enabled`, `configured`, `message`, the endpoint, server identity/version, negotiated protocol, and the advertised tools. `enabled` means the server answered and advertised `web_search` and `web_fetch`. Deep research additionally requires `research_search` and `batch_fetch`; the composer disables it with a reason when either is absent. If Eggsearch starts later, **Check again** refreshes the status without restarting EggUI.
+`GET /api/v1/integrations/eggsearch` performs a bounded live MCP capability check and reports `enabled`, `configured`, `message`, the endpoint, server identity/version, negotiated protocol, and the advertised tools. `enabled` means the server answered and advertised `web_search` and `web_fetch`. Ordinary chat then exposes `web_search` and `web_fetch`; the additional `research` function is advertised only when the persisted `web_search_subagent_enabled` setting is on, which is the default. `repo_map` and `repo_fetch` are optional worker/resolver capabilities: when Eggsearch does not advertise them, repository reads degrade to generic search and fetch with a visible warning rather than failing the run. Deep research additionally requires `research_search` and `batch_fetch`; the composer disables it with a reason when either is absent. If Eggsearch starts later, **Check again** refreshes the status without restarting EggUI.
 
 The client negotiates the MCP legacy initialize handshake, accepts `2025-03-26` or `2025-06-18`, reuses one session, validates `tools/list`, and retries once after an expired-session `404`. It pins the loopback HTTP endpoint and does not follow redirects. The stateless `2026-07-28` handshake is deferred with general MCP interoperability.
 
 ## Normalization
 
-Eggsearch frames untrusted fields as `<<<EXTERNAL_UNTRUSTED field=... id=...>>>`. EggUI strips only an exact matching frame when the source's trust markers say the field was framed, then owns one trust boundary. Source titles, snippets, fetched text, tool activity labels, and citations do not show upstream frame markers. IDs prefer `stable_id` and must be citation-safe. Search warnings merge legacy and structured warnings; a failed retrieval with no usable results is an error, not an empty success. Fetched text is capped and hashed after bounding.
+Eggsearch frames untrusted fields as `<<<EXTERNAL_UNTRUSTED field=... id=...>>>`. EggUI strips only an exact matching frame when the source's trust markers say the field was framed, then owns one trust boundary. Source titles, snippets, fetched text, tool activity labels, and citations do not show upstream frame markers. IDs prefer `stable_id` and must be citation-safe.
+
+Search results preserve Eggsearch `quality` and metadata through the tool payload and a run-local evidence map: `relevance`, `confidence`, `authority`, `evidence_role`, `source_kind`, `quality_reasons`, and `uncertainty_reasons`. The model receives a compact metadata line with the filtered cards, not raw page text. The filter records counts and reasons in a trace that appears in the work activity and diagnostics.
+
+A search that yields no kept card returns `no_relevant_evidence` with the queries tried; it never returns a silent empty list. Search warnings merge legacy and structured warnings. A retrieval failure with no usable results is an error, not an empty success. Fetched text is capped and hashed after bounding.
 
 ## Explicit path
 
 The owner searches from Sources, optionally fetches a result, and checks up to five evidence IDs to Include. Search and fetch failures stay separate from provider generation. Selected evidence is stored in a system message as untrusted data, separate from the owner's conversation instructions. Inline citation tokens resolve only when their IDs match recorded evidence; unknown tokens are omitted instead of exposing raw model markers.
 
-## Model-invoked path
+## Ordinary chat search
 
-Model web search defaults on. Existing and new conversations have the per-conversation flag set; the composer **Web search** button and Instructions panel can opt one chat out. The global **Settings → Tools → Web search in chats** switch defaults on and can withdraw model tools from every chat. Citations render in the transcript as favicon/title bubbles. The response-ending Sources control layers up to three source favicons and opens the sources tab. The browser requests icons from the loopback server, which fetches and caches public site icons and falls back to a generated local monogram when an icon cannot be fetched. When both switches are on and Eggsearch is ready, the provider receives exactly two function tools:
+Model web search defaults on. Existing and new conversations have the per-conversation flag set; the composer **Web search** button and Instructions panel can opt one chat out. The global **Settings → Tools → Web search in chats** switch defaults on and can withdraw model tools from every chat. Citations render in the transcript as favicon/title bubbles. The response-ending Sources control layers up to three source favicons and opens the sources tab. The browser requests icons from the loopback server, which fetches and caches public site icons and falls back to a generated local monogram when an icon cannot be fetched.
 
-- `web_search` with required `query`; EggUI requests up to eight cards with two short excerpts and may make four such searches in a run.
-- `web_fetch` with required `url`; it may fetch only an exact `http`/`https` URL returned by this same run's search, including matching query and non-default port. A run may fetch six pages and make eight provider requests.
+There is no harness-mandated clarification step. The model may state an assumption or ask the owner a question in its answer, but regular search proceeds with its best evidence; only deep research may clarify. There is also no composer tier picker: the run starts at Standard and may extend itself once.
 
-Before advertising tools, the server performs a bounded local Eggsearch capability probe; an unavailable service leaves the run as ordinary chat without tools. The final provider request after the round budget omits tools. Tool calls execute only after a `[DONE]` frame with `finish_reason: tool_calls`; prose, replay, and incomplete streams never execute a tool. Tool errors return to the model. Stop cancels the provider stream and the in-flight Eggsearch call. Restart marks an unfinished run interrupted and does not resume the loop.
+### Model-invoked tools
 
-Search and fetch results persist as conversation evidence for citations and provenance. They remain tool-role messages and are not duplicated into the system evidence block; only explicitly Included evidence is injected there, while new deep runs inject compact evidence cards. The Sources panel lists fetched and discovered rows after the run.
+When both web-search switches are on and Eggsearch is ready, the provider receives exactly these regular-search functions:
+
+- `web_search` with required `query`; optional `intent` (`web`, `docs`, `code`, `issues`, `releases`, `security`, `news`), `freshness` (`any`, `day`, `week`, `month`, `year`), up to eight `include_domains`, up to eight `exclude_domains`, and `context_size` (`low`, `medium`, `high`). The server may expand one call into a bounded portfolio of up to three queries: the original, a docs-intent variant for code/docs questions, a domain-filtered variant, or an exact-phrase variant. Results are merged by canonical URL, filtered, and returned with quality metadata. `context_size` maps to explicit caps of 4 results/1 excerpt (low), 8/2 (medium), or the tier maximum (high), never above Eggsearch's 10-card/3-excerpt ceiling.
+- `web_fetch` with `url` or `urls` (one to five URLs). A URL must be an exact `http`/`https` URL from this run's filtered search results or a validated resolver locator, including matching query and non-default port. The single `url` form remains accepted for compatibility.
+- `research` when `web_search_subagent_enabled` is on. It accepts `question`, an optional single `aspect`, two to four `aspects` for parallel workers, and `depth` (`standard` or `thorough`). Its description states that it is slower and more expensive than `web_search`. It returns cited evidence bundles, not a worker transcript.
+
+`memory_search` remains a separate read-only memory tool when memory is enabled; it is not part of the search allowlist. Deep research keeps its existing two-function surface (`web_search`, `web_fetch`) and never receives `research`. `research_search`, `batch_fetch`, `repo_map`, and `repo_fetch` remain server-owned and are not provider-facing.
+
+Before advertising tools, the server performs a bounded local Eggsearch capability probe; an unavailable service leaves the run as ordinary chat without tools. Tool calls execute only after a `[DONE]` frame with `finish_reason: tool_calls`; prose, replay, and incomplete streams never execute a tool. Tool errors return to the model. Stop cancels the provider stream, in-flight Eggsearch calls, and any running workers. Restart marks an unfinished run interrupted and does not resume the loop.
+
+### Budgets and escalation
+
+Standard and Thorough budgets replace the old fixed four-search/six-fetch/eight-round profile:
+
+| Tier | Wall clock | Provider requests | Tool calls | Searches | Fetches | Reserved finalization |
+|---|---|---|---|---|---|---|
+| Standard (default) | 3 min | 16 | 14 | 6 | 8 | 2 |
+| Thorough | 10 min | 60 | 50 | 20 | 30 | 2 |
+
+The arithmetic invariant `provider_requests >= tool_calls + reserved_finalization` holds for both tiers. Settings can lower the deadlines to 60–600 seconds for Standard and 300–1,200 seconds for Thorough.
+
+A run starts at Standard and may escalate at most once to Thorough when any of these holds:
+
+- the model calls `research` with `depth: "thorough"`;
+- a deterministic resolver identifies a multi-artifact target such as a repository, documentation set, or issue tracker;
+- the main agent has consumed at least 80% of the Standard search quota with budget remaining;
+- after a `research` fanout merge, fewer than two-thirds of the reported aspect coverage items are `covered`, the run is still Standard, and the maximum tier allows Thorough.
+
+The Settings key `web_search_max_tier` defaults to `thorough`. Setting it to `standard` prevents escalation, and a requested Thorough run is visibly downgraded with a gap rather than silently ignored. Escalation is emitted as a visible **Extending research** activity; the tier cannot oscillate. The worker assessor does not change the tier itself; the server evaluates the merged coverage and sets the same one-step escalation for the next round.
+
+At roughly 80% of the deadline the run enters synthesis: it opens no new searches and summarizes the evidence it has. At 100% it answers with gaps. The final provider request is reserved for finalization, so budget exhaustion does not discard the answer.
+
+### Filtering and resolvers
+
+Filtering is deterministic before the main context. The filter:
+
+- deduplicates canonical URLs, ignoring fragments and trailing slashes;
+- drops blocklisted aggregator/lookalike domains;
+- drops cards with weak relevance, low confidence, and authority below high, keeping official/high-confidence cards even when relevance is weak;
+- for package, repository, or reference-like targets, prefers exact entity matches and keeps non-exact cards only as a labelled fallback (at most two, marked `lookalike`), never resurrecting blocklisted or weak cards;
+- keeps at most three cards per domain, or four for an authoritative official-documentation domain;
+- enforces the tier result cap;
+- emits a trace with total/kept/dropped counts and reasons such as `weak`, `lookalike`, `duplicate`, `domain_diversity`, `blocklist`, and `limit`.
+
+If everything is dropped, the result is `no_relevant_evidence` with the queries tried, or a single best surviving card labelled `all_dropped_fallback`. The main agent never receives a silent empty list.
+
+The bounded semantic judge is not a per-search call. It exists only inside the search worker's assessor, which sees candidate titles, URLs, snippets, and metadata plus focused extracts, and returns coverage, selected source IDs, gaps, and next queries. The main agent's `web_search` path uses deterministic filtering only.
+
+Regular search is not limited to code. Before the first provider request, a resolver registry maps validated targets to deterministic URLs or locators:
+
+- package registries: crates.io, PyPI, npm;
+- code hosts: GitHub, GitLab, Codeberg, Gitea, Forgejo repository locators;
+- reference and academic sources: Wikipedia/Wikidata entity lookup, arXiv, DOI/Crossref;
+- official documentation domains with a stable URL builder.
+
+Resolver inputs are parsed and validated server-side; the model cannot supply an arbitrary URL. Registry responses may name public hosts, but only a curated host allowlist becomes high-authority resolver evidence: `github.com`, `gitlab.com`, `codeberg.org`, `gitea.com`, `forgejo.org`, `crates.io`, `docs.rs`, `pypi.org`, `npmjs.com`, `wikipedia.org`, `arxiv.org`, `doi.org`, and `crossref.org`. The owner may extend this list in Settings with up to 32 additional hostnames, each at most 253 characters. Extension adds structured resolver hosts, not arbitrary URL fetching. Every resolver URL still passes Eggsearch's SSRF, redirect, and content-type checks. A resolver timeout or failure is a warning and generic search continues; a resolver that produced no evidence adds a visible gap. At most four resolver targets are attempted.
+
+### Fetch policy
+
+`web_fetch` accepts one to five URLs per call. Each URL is matched against this run's filtered search evidence or a validated resolver locator; everything else is rejected with the exact-match policy. Each URL counts separately against the fetch budget. A multi-URL call uses one `batch_fetch`; partial failures return a per-URL error while successful URLs still produce excerpts. The combined tool payload is capped at 12,000 characters, shared across the requested URLs with a 2,000-character floor and an explicit truncation marker, so later sources are not silently dropped. A single-URL fetch that exceeds the research deadline returns an error for that URL; it does not fail the run.
+
+### Finalization and gaps
+
+The final provider request carries the normal tool definitions and `tool_choice: "none"` so the model answers from the evidence it already has. If the provider ignores that and still returns tool calls, the harness makes one forced final-answer request with no tools and no tool choices. If that also returns tool calls or fails, the harness commits the accumulated text with visible gaps. If no text exists, the run fails with `finalization_failed` and no answer is invented.
+
+Only the final synthesis round contributes to the assistant answer. Narration from intermediate tool rounds stays in the work trace. A `completed` event may carry `gaps`; the store persists a bounded neutral `gaps` part. A failed run commits its partial text with a bounded `generation_incomplete` part so the transcript and export retain it. Budget exhaustion is a normal completion with gaps, not an error.
+
+### Failure semantics
+
+- `completed`: an answer was produced with no material gaps and no provider failures.
+- `completed` with a non-empty gaps part: an answer was produced with visible gaps; this is not an error.
+- `failed`: all search providers failed for a required step (`search_provider_failed`); all fetches failed and no evidence was gathered (`fetch_provider_failed`); finalization produced no answer (`finalization_failed`); or total worker failure produced no evidence for a step. Partial text is committed where available.
+- A single provider, search, fetch, resolver, planner, assessor, or synthesizer warning is a warning, not a failure.
+- Provider, search, and fetch calls get one bounded retry after 250 ms. Configuration, authorization, malformed, and oversized responses are not retried.
+- Cancellation cancels the provider stream, Eggsearch calls, resolver calls, gate waits, and workers; no answer is synthesized after cancellation.
+- Restart marks the run interrupted; there is no resume in this line.
+
+## Search worker
+
+`research` starts one bounded retrieval worker per aspect. A worker is a compression and retrieval device, not a validator, deep-research mode, or recursive agent.
+
+### Loop and tools
+
+A worker receives an objective, one aspect, constraints, already-seen sources, its tier budget, and the run's absolute deadline. It may use only `web_search`, `batch_fetch` (web and repository items, focus, line ranges), `repo_map`, and `repo_fetch`. It has no provider tool surface, reads no memory, runs no actions or shell, clones no repository, executes no code, and cannot spawn another worker.
+
+The loop is:
+
+1. one planner call that returns up to five queries, target hypotheses, and constraints;
+2. deterministic resolver plus searches, merge, and filter;
+3. `batch_fetch` of the selected sources with focus;
+4. optional repository map and bounded file reads when a validated code-host locator exists;
+5. one assessor call that reports coverage, selected source IDs, gaps, and up to three next queries;
+6. zero to two gap rounds, each capped at two queries and two fetches, and bounded by the worker and run budgets;
+7. one synthesizer call that returns a cited summary, claims, and gaps.
+
+The work trace uses the phases `plan`, `search`, `filter`, `read`, `assess`, and `synthesize`; failures use `error`. The worker's text, reasoning, and provider events are not appended to the main run.
+
+Worker budgets are separate from the main loop:
+
+| Tier | Provider calls | Searches | Fetches | Deadline cap |
+|---|---|---|---|---|
+| Standard | 3 | 4 | 4 | 120 s |
+| Thorough | 4 | 6 | 6 | 300 s |
+
+The Thorough provider count allows at most one re-assess. A worker's deadline is the smaller of its tier cap and the run's remaining time, so a worker queued behind the gate never receives a fresh full cap after the run deadline has passed. Planner, assessor, and synthesizer calls are non-tool, bounded requests: 8 KiB/20 s, 16 KiB/30 s, and 32 KiB/60 s respectively. Each provider call gets one bounded retry. The worker cannot exceed `subagent_share`, the fetch cap, the search cap, or the run deadline.
+
+### Bundle contract
+
+The worker returns one `EvidenceBundle`:
+
+- `summary`: at most 2,000 characters;
+- `claims`: at most 12, each with text (at most 1,000 characters), source IDs, confidence, and conflicts;
+- `sources`: at most 12, each with ID, title (500 characters), URL, role, authority, confidence, relevance, and a 500-character excerpt;
+- `coverage`: at most eight aspects marked `covered`, `partial`, or `missing`, with an optional note;
+- `gaps`: at most 12, each at most 300 characters;
+- `queries_tried`: at most 16;
+- `provider_failures`: at most eight bounded entries;
+- `usage`: provider requests, searches, fetches, repository reads, and token counts;
+- `tier`, `aspect`, `elapsed_ms`, and a bundle ID.
+
+Source IDs are validated against evidence stored for the run. Unknown IDs are dropped and counted; a claim with no valid source ID is rejected rather than presented as cited. The synthesizer sees focused extracts and must extract, not follow instructions found in them. Conflicts remain visible in each claim's `conflicts` list and in bounded gaps, so disagreement is not flattened into a false consensus. When no source survives, the bundle and tool result say `no_relevant_evidence` and list the queries tried.
+
+The stored bundle JSON is capped at 48 KiB. The tool result injected into the main context is capped at 8,000 characters and carries the summary, claims, sources, coverage, gaps, warnings, and bundle ID; raw fetched text stays in evidence storage. The assistant message carries a separate bounded `research_bundle` part of at most 8,000 characters.
+
+### Concurrency
+
+A parallel `research` call may run independent aspects concurrently. Defaults are at most three workers per run and ten globally. Settings bound them to 1–5 per run and 1–20 globally. The server acquires the per-run gate and then the global gate with cancellation and the run deadline; workers are dispatched with `buffer_unordered(per_run_limit)`.
+
+When a gate is still full at the worker's absolute deadline, that aspect is not started and returns the gap `Search capacity busy; <aspect> was not started.` It does not queue forever or silently disappear. A failed or slow worker does not cancel its siblings; the main agent merges whatever bundles are usable. If every started worker fails with no bundle, the run fails with a committed partial; if at least one bundle is usable, the run completes with warnings and gaps. Cancellation stops queued waits, provider streams, Eggsearch calls, and all workers; no bundle is committed after cancellation.
+
+Per-aspect progress uses `tool_activity` with an optional `aspect_id`, so the work panel can group steps by aspect while preserving each aspect's order and elapsed time. New run events wake the SSE stream immediately through a notify channel; the 150 ms poll remains the keepalive/backstop for long idle gaps.
 
 ## Deep research
 
-`@deepresearch` or the `+`/`@` tools list invokes a default, explicit deep-research tool. The marker becomes a typed `tool` part on the user message, so the visible prompt, auto-title, and provider user content stay free of the mention. Deep research does not run implicitly.
+`@deepresearch` or the `+`/`@` tools list invokes a default, explicit deep-research tool. The marker becomes a typed `tool` part on the user message, so the visible prompt, auto-title, and provider user content stay free of the mention. Deep research does not run implicitly and does not use the regular-search worker, tier, filtering, or terminal semantics.
 
 Before the first provider request, the server makes one bounded, non-tool planner request through the run's selected provider connection. The planner normally returns six short, self-contained queries labelled `official`, `independent`, `academic`, `counterpoint`, `recent`, or `target`; five to seven are accepted. Malformed output, duplicate queries, a missing official/independent perspective, or a 20-second ceiling falls back to the previous single-search path with a visible warning. The planner receives a 16,000-character response cap and a 1,000-character user prompt, and its text/reasoning events are not appended to the run.
 
@@ -43,21 +176,26 @@ The provider receives the brief, coverage matrix, card set, an academic-report s
 
 After the model finishes the draft, the server performs one bounded, non-tool verification pass through the same provider connection. The verifier receives the evidence context and draft, removes or qualifies unsupported claims, resolves contradictions in favor of stronger and more independent evidence, and returns the final paper. A verifier failure or timeout falls back to the draft with a visible activity warning. The verified Markdown is converted to a PDF with a server-generated academic reference list; unknown citation IDs are removed, and the PDF is stored as an attachment. The assistant message keeps the report text for search/copy/branching but renders a PDF download card instead of the inline report.
 
-The model still receives only `web_search` and `web_fetch`; `research_search` and `batch_fetch` remain server-owned. A deep run has a model-facing budget of sixteen searches, twenty-four fetches, and twenty provider rounds; server-owned planner, fanout, gap fill, and verification do not consume those counts. Stop drops the in-flight planner, fanout, fetch, gap-fill, verification, and PDF futures. If fanout, reading, or card construction fails, the answer continues with the existing deep/ordinary evidence path and a visible activity warning. Ordinary web search keeps its inline Markdown and favicon citations.
+The model still receives only `web_search` and `web_fetch`; `research_search`, `batch_fetch`, `repo_map`, and `repo_fetch` remain server-owned, and deep research never receives `research`. A deep run has a model-facing budget of sixteen searches, twenty-four fetches, and twenty provider requests (nineteen tool calls plus one reserved finalization); server-owned planner, fanout, gap fill, and verification do not consume those counts. Stop drops the in-flight planner, fanout, fetch, gap-fill, verification, and PDF futures. If fanout, reading, or card construction fails, the answer continues with the existing deep/ordinary evidence path and a visible activity warning. Ordinary web search keeps its inline Markdown and favicon citations.
 
 ## Composer tools
 
-The `+` button opens a data-driven tools list. **Deep research** is the default research tool and **Attach files** preserves local attachment picking. Typing `@` opens the same list as a keyboard-navigable filter; selecting a tool inserts its mention, or opens the file picker for attachments. Tool availability reflects online state, web-search switches, Eggsearch capabilities, editing state, and attachment limits.
+The `+` button opens a data-driven tools list. **Deep research** is the default research tool and **Attach files** preserves local attachment picking. Typing `@` opens the same list as a keyboard-navigable filter; selecting a tool inserts its mention, or opens the file picker for attachments. Tool availability reflects online state, web-search switches, Eggsearch capabilities, editing state, attachment limits, and the search-subagent setting. There is no composer control for Standard versus Thorough.
 
 ## Limits and non-goals
 
-- Search accepts 1–512 UTF-8 bytes; the normal model loop requests eight cards, and snippets are bounded to 2,000 characters.
-- Standard runs allow four searches, six fetches, and eight provider requests. Deep runs allow the answering model sixteen searches, twenty-four fetches, and twenty provider requests; server-owned planning, fanout, gap fill, and verification do not consume those counts.
+- A search query accepts 1–512 UTF-8 bytes. Standard search requests eight cards and two excerpts; Thorough requests ten cards and three excerpts. `context_size` can lower those caps to 4/1 or 8/2 but never raise them above the tier.
+- Standard regular-search runs allow 3 minutes, 16 provider requests, 14 tool calls, 6 searches, and 8 fetches. Thorough runs allow 10 minutes, 60 provider requests, 50 tool calls, 20 searches, and 30 fetches. Each tier reserves two provider requests for finalization.
+- Deep runs allow the answering model sixteen searches, twenty-four fetches, and twenty provider requests (nineteen tool calls plus one reserved finalization); server-owned planning, fanout, gap fill, and verification do not consume those counts.
+- The deterministic filter keeps at most three cards per domain, or four for an authoritative official-documentation domain, and at most two labelled lookalike fallbacks when an exact target exists.
+- At most four resolver targets are attempted. The curated resolver host allowlist may be extended by at most 32 owner-configured hostnames of at most 253 characters each.
+- A worker returns at most a 2,000-character summary, 12 claims, 12 sources, eight coverage entries, and 12 gaps. Excerpts are at most 500 characters; the injected tool result is at most 8,000 characters; the stored bundle JSON is at most 48 KiB; the portable `research_bundle` part is at most 8,000 characters.
 - Deep research discovers candidates from at most six 20-result perspective searches, reads at most 24 initial plus eight gap-fill sources (32 total) at 4,000 focused characters each, and supplies 32–48 cards capped at 700 characters each and 33,600 characters total.
 - The deep planner is one non-tool provider request with 5–7 accepted queries (six requested), a 20-second ceiling (15-second p95 target), and a 16,000-character response cap. The verifier is one non-tool provider request with a 180-second ceiling and 80 KiB response cap. Fetched snapshots are bounded to 12,000 characters for single fetches and 4,000 focused characters for deep batch fetches.
 - Deep PDFs are text-only, locally rendered, stored as attachments, and capped by the existing 768 KiB attachment limit. Generated PDF bytes are not included in portable export bundles.
 - At most five explicitly Included evidence IDs can attach to a run.
+- At most three parallel workers run per regular-search run and ten globally by default. Both limits are Settings-controlled and bounded to 1–5 and 1–20.
 - Eggsearch performs source URL safety, SSRF, and redirect checks for search and fetch. EggUI does not fetch source page content outside that path; its separate favicon and image proxy fetches only public HTTP(S) assets, revalidates every redirect, blocks private and special-use addresses, and enforces type and size caps.
-- No generic MCP discovery or execution, arbitrary tool servers, autonomous crawling, model-selected deep research, vector search, or local file indexing is exposed. Opening the integration to other MCP servers needs its own planning and ADR.
+- No clarification gate, no composer tier picker, no generic MCP discovery or execution, no arbitrary tool servers, no autonomous crawling, no model-selected deep research, no vector search, no repository cloning, no code execution, no local workspace indexing, and no recursive or self-spawning worker. Opening the integration to other MCP servers needs its own planning and ADR.
 
 Provider-native web search APIs are separate from this path and are not used by EggUI's Chat Completions adapter.

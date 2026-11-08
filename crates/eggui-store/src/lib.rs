@@ -8,7 +8,7 @@ use std::{
 
 use eggui_core::{
     ConversationSummary, GENERATION_EVENT_VERSION, GenerationEvent, GenerationEventKind,
-    MessageRecord, ResearchPaperArtifact, RunRecord, RunStatus,
+    MessageRecord, ResearchBundle, ResearchPaperArtifact, RunRecord, RunStatus,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use tokio::task;
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -32,7 +32,37 @@ const MAX_MEMORY_ENTITIES: usize = 16;
 const MAX_MEMORY_ENTITY_BYTES: usize = 200;
 const MAX_MEMORY_SOURCES_BYTES: usize = 16 * 1024;
 const MAX_MEMORY_SOURCES_ITEMS: usize = 16;
+const MAX_GAP_ITEMS: usize = 8;
+const MAX_GAP_CHARS: usize = 300;
+const MAX_INCOMPLETE_CHARS: usize = 300;
+const MAX_RESEARCH_BUNDLE_ID_BYTES: usize = 128;
+const MAX_RESEARCH_BUNDLE_QUESTION_BYTES: usize = 2_000;
+const MAX_RESEARCH_BUNDLE_JSON_BYTES: usize = 48 * 1024;
+const MAX_RESEARCH_BUNDLE_PART_BYTES: usize = 8_000;
+const MAX_SUBAGENT_MODEL_CHARS: usize = 300;
+const MAX_RESOLVER_DOMAIN_HOSTS: usize = 32;
+const MAX_RESOLVER_DOMAIN_HOST_CHARS: usize = 253;
 pub const MEMORY_RETRIEVAL_VERSION: u32 = 1;
+
+/// Normalizes the comma-separated extra-resolver-domain setting: lowercase,
+/// trimmed, deduplicated, bounded host count and host length. Validation of
+/// hostname shape happens in the server; the store only bounds the value.
+fn bounded_resolver_domains(value: &str) -> String {
+    let mut hosts: Vec<String> = Vec::new();
+    for raw in value.split(',') {
+        let host = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() || host.len() > MAX_RESOLVER_DOMAIN_HOST_CHARS {
+            continue;
+        }
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
+        if hosts.len() >= MAX_RESOLVER_DOMAIN_HOSTS {
+            break;
+        }
+    }
+    hosts.join(",")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreError(pub String);
@@ -466,6 +496,106 @@ impl Store {
             Ok(())
         })
         .await
+    }
+
+    pub async fn web_search_max_tier(&self) -> Result<String, StoreError> {
+        let value = self
+            .setting_string("web_search_max_tier", "thorough")
+            .await?;
+        Ok(match value.as_str() {
+            "standard" | "thorough" => value,
+            _ => "thorough".into(),
+        })
+    }
+
+    pub async fn set_web_search_max_tier(&self, value: &str) -> Result<(), StoreError> {
+        self.set_setting_string("web_search_max_tier", value.to_owned())
+            .await
+    }
+
+    pub async fn web_search_standard_deadline_seconds(&self) -> Result<u64, StoreError> {
+        self.setting_u64("web_search_standard_deadline_seconds", 180)
+            .await
+    }
+
+    pub async fn set_web_search_standard_deadline_seconds(
+        &self,
+        value: u64,
+    ) -> Result<(), StoreError> {
+        self.set_setting_u64("web_search_standard_deadline_seconds", value)
+            .await
+    }
+
+    pub async fn web_search_thorough_deadline_seconds(&self) -> Result<u64, StoreError> {
+        self.setting_u64("web_search_thorough_deadline_seconds", 600)
+            .await
+    }
+
+    pub async fn set_web_search_thorough_deadline_seconds(
+        &self,
+        value: u64,
+    ) -> Result<(), StoreError> {
+        self.set_setting_u64("web_search_thorough_deadline_seconds", value)
+            .await
+    }
+
+    /// Comma-separated owner extensions for the resolver host allowlist.
+    /// Defaults to empty (the curated allowlist only).
+    pub async fn web_search_resolver_domains(&self) -> Result<String, StoreError> {
+        let value = self
+            .setting_string("web_search_resolver_domains", "")
+            .await?;
+        Ok(bounded_resolver_domains(&value))
+    }
+
+    pub async fn set_web_search_resolver_domains(&self, value: &str) -> Result<(), StoreError> {
+        self.set_setting_string(
+            "web_search_resolver_domains",
+            bounded_resolver_domains(value),
+        )
+        .await
+    }
+
+    pub async fn web_search_subagent_enabled(&self) -> Result<bool, StoreError> {
+        self.setting_flag("web_search_subagent_enabled", true).await
+    }
+
+    pub async fn set_web_search_subagent_enabled(&self, enabled: bool) -> Result<(), StoreError> {
+        self.set_setting_flag("web_search_subagent_enabled", enabled)
+            .await
+    }
+
+    pub async fn web_search_subagent_model(&self) -> Result<String, StoreError> {
+        let value = self.setting_string("web_search_subagent_model", "").await?;
+        Ok(value.chars().take(MAX_SUBAGENT_MODEL_CHARS).collect())
+    }
+
+    pub async fn set_web_search_subagent_model(&self, value: &str) -> Result<(), StoreError> {
+        let value = value
+            .trim()
+            .chars()
+            .take(MAX_SUBAGENT_MODEL_CHARS)
+            .collect::<String>();
+        self.set_setting_string("web_search_subagent_model", value)
+            .await
+    }
+
+    pub async fn web_search_subagent_max_global(&self) -> Result<u64, StoreError> {
+        self.setting_u64("web_search_subagent_max_global", 10).await
+    }
+
+    pub async fn set_web_search_subagent_max_global(&self, value: u64) -> Result<(), StoreError> {
+        self.set_setting_u64("web_search_subagent_max_global", value)
+            .await
+    }
+
+    pub async fn web_search_subagent_max_per_run(&self) -> Result<u64, StoreError> {
+        self.setting_u64("web_search_subagent_max_per_run", 3).await
+    }
+
+    pub async fn set_web_search_subagent_max_per_run(&self, value: u64) -> Result<(), StoreError> {
+        self.set_setting_u64("web_search_subagent_max_per_run", value)
+            .await
     }
 
     pub async fn create_conversation(&self) -> Result<ConversationSummary, StoreError> {
@@ -1231,6 +1361,64 @@ impl Store {
             connection.execute(
                 "INSERT INTO app_settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 params![key, if enabled { "1" } else { "0" }],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn setting_string(
+        &self,
+        key: &'static str,
+        fallback: &'static str,
+    ) -> Result<String, StoreError> {
+        self.call(move |connection| {
+            let value: Option<String> = connection
+                .query_row(
+                    "SELECT value FROM app_settings WHERE key=?1",
+                    [key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(value
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| fallback.to_owned()))
+        })
+        .await
+    }
+
+    async fn setting_u64(&self, key: &'static str, fallback: u64) -> Result<u64, StoreError> {
+        self.call(move |connection| {
+            let value: Option<String> = connection
+                .query_row(
+                    "SELECT value FROM app_settings WHERE key=?1",
+                    [key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(value
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .unwrap_or(fallback))
+        })
+        .await
+    }
+
+    async fn set_setting_string(&self, key: &'static str, value: String) -> Result<(), StoreError> {
+        self.call(move |connection| {
+            connection.execute(
+                "INSERT INTO app_settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![key, value],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn set_setting_u64(&self, key: &'static str, value: u64) -> Result<(), StoreError> {
+        self.call(move |connection| {
+            connection.execute(
+                "INSERT INTO app_settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![key, value.to_string()],
             )?;
             Ok(())
         })
@@ -2295,6 +2483,139 @@ impl Store {
         }).await
     }
 
+    pub async fn insert_research_bundle(
+        &self,
+        run_id: String,
+        conversation_id: String,
+        mut bundle: ResearchBundle,
+    ) -> Result<(), StoreError> {
+        if run_id.trim().is_empty()
+            || run_id.len() > MAX_RESEARCH_BUNDLE_ID_BYTES
+            || conversation_id.trim().is_empty()
+            || conversation_id.len() > MAX_RESEARCH_BUNDLE_ID_BYTES
+        {
+            return Err(StoreError("Invalid research bundle ownership.".into()));
+        }
+        bundle.validate();
+        if bundle.id.is_empty()
+            || bundle.id.len() > MAX_RESEARCH_BUNDLE_ID_BYTES
+            || bundle.question.is_empty()
+            || bundle.question.len() > MAX_RESEARCH_BUNDLE_QUESTION_BYTES
+            || !matches!(bundle.tier.as_str(), "standard" | "thorough")
+        {
+            return Err(StoreError("Invalid research bundle.".into()));
+        }
+        let encoded = serde_json::to_string(&bundle)
+            .map_err(|_| StoreError("Cannot encode research bundle.".into()))?;
+        if encoded.len() > MAX_RESEARCH_BUNDLE_JSON_BYTES {
+            return Err(StoreError(
+                "Research bundle exceeded its size limit.".into(),
+            ));
+        }
+        let id = bundle.id;
+        let question = bundle.question;
+        let aspect = bundle.aspect;
+        let tier = bundle.tier;
+        self.call(move |connection| {
+            connection.execute(
+                "INSERT INTO research_bundles(id,run_id,conversation_id,question,aspect,tier,bundle_json,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    id,
+                    run_id,
+                    conversation_id,
+                    question,
+                    aspect,
+                    tier,
+                    encoded,
+                    now_ms()
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn list_research_bundles_for_run(
+        &self,
+        run_id: String,
+    ) -> Result<Vec<ResearchBundle>, StoreError> {
+        if run_id.trim().is_empty() || run_id.len() > MAX_RESEARCH_BUNDLE_ID_BYTES {
+            return Err(StoreError("Invalid generation run identifier.".into()));
+        }
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT bundle_json FROM research_bundles WHERE run_id=?1 ORDER BY created_at_ms,id",
+            )?;
+            let rows = statement.query_map([run_id], |row| row.get::<_, String>(0))?;
+            let mut bundles = Vec::new();
+            for row in rows {
+                bundles.push(parse_research_bundle(&row?)?);
+            }
+            Ok(bundles)
+        })
+        .await
+    }
+
+    pub async fn get_research_bundle(
+        &self,
+        id: String,
+    ) -> Result<Option<ResearchBundle>, StoreError> {
+        if id.trim().is_empty() || id.len() > MAX_RESEARCH_BUNDLE_ID_BYTES {
+            return Err(StoreError("Invalid research bundle identifier.".into()));
+        }
+        self.call(move |connection| {
+            let encoded: Option<String> = connection
+                .query_row(
+                    "SELECT bundle_json FROM research_bundles WHERE id=?1",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            encoded.as_deref().map(parse_research_bundle).transpose()
+        })
+        .await
+    }
+
+    /// Deletes one derived bundle row. Returns `true` when a row was removed.
+    /// The portable message part is unaffected.
+    pub async fn delete_research_bundle(&self, id: String) -> Result<bool, StoreError> {
+        if id.trim().is_empty() || id.len() > MAX_RESEARCH_BUNDLE_ID_BYTES {
+            return Err(StoreError("Invalid research bundle identifier.".into()));
+        }
+        self.call(move |connection| {
+            let deleted = connection.execute("DELETE FROM research_bundles WHERE id=?1", [&id])?;
+            Ok(deleted > 0)
+        })
+        .await
+    }
+
+    /// Most recent bundles for one conversation, bounded to 1–100 rows.
+    pub async fn list_research_bundles_for_conversation(
+        &self,
+        conversation_id: String,
+        limit: usize,
+    ) -> Result<Vec<ResearchBundle>, StoreError> {
+        if conversation_id.trim().is_empty() || conversation_id.len() > MAX_RESEARCH_BUNDLE_ID_BYTES
+        {
+            return Err(StoreError("Invalid conversation identifier.".into()));
+        }
+        let limit = limit.clamp(1, 100) as i64;
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT bundle_json FROM research_bundles WHERE conversation_id=?1 ORDER BY created_at_ms DESC,id DESC LIMIT ?2",
+            )?;
+            let rows = statement.query_map(params![conversation_id, limit], |row| {
+                row.get::<_, String>(0)
+            })?;
+            let mut bundles = Vec::new();
+            for row in rows {
+                bundles.push(parse_research_bundle(&row?)?);
+            }
+            Ok(bundles)
+        })
+        .await
+    }
+
     pub async fn attachment_ids(&self) -> Result<HashSet<String>, StoreError> {
         self.call(move |connection| {
             let mut statement = connection.prepare("SELECT id FROM attachments")?;
@@ -2592,6 +2913,10 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
             transaction.execute_batch(include_str!("../migrations/0010_memory_extraction.sql"))?;
             migrated = 10;
         }
+        if migrated == 10 {
+            transaction.execute_batch(include_str!("../migrations/0011_research_bundles.sql"))?;
+            migrated = 11;
+        }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
                 "No migration path exists for this database schema.".into(),
@@ -2726,28 +3051,50 @@ fn append_event_tx(
         (String::new(), String::new())
     };
 
-    let (final_text, research_paper) = match &event.event {
+    let (final_text, research_paper, gaps) = match &event.event {
         GenerationEventKind::Completed {
             final_text,
             research_paper,
+            gaps,
             ..
         } => (
             final_text.as_deref().filter(|text| !text.trim().is_empty()),
             research_paper.as_ref(),
+            gaps.as_slice(),
         ),
-        _ => (None, None),
+        _ => (None, None, &[][..]),
     };
     let committed_text = final_text.unwrap_or(&checkpoint_text);
 
     if terminal {
-        if matches!(event.event, GenerationEventKind::Completed { .. }) {
-            commit_assistant_message(
-                &transaction,
-                &event.run_id,
-                committed_text,
-                research_paper,
-                &checkpoint_reasoning,
-            )?;
+        match &event.event {
+            GenerationEventKind::Completed { .. } => {
+                commit_assistant_message(
+                    &transaction,
+                    &event.run_id,
+                    committed_text,
+                    research_paper,
+                    &checkpoint_reasoning,
+                    gaps,
+                    None,
+                )?;
+            }
+            GenerationEventKind::Failed { code, message }
+                if !committed_text.trim().is_empty()
+                    || code == "finalization_failed"
+                    || code == "search_provider_failed" =>
+            {
+                commit_assistant_message(
+                    &transaction,
+                    &event.run_id,
+                    committed_text,
+                    None,
+                    &checkpoint_reasoning,
+                    &[],
+                    Some((code, message)),
+                )?;
+            }
+            _ => {}
         }
         transaction.execute("UPDATE runs SET status=?2,last_sequence=?3,partial_text=?4,partial_reasoning=?5,checkpoint_sequence=?3,updated_at_ms=?6 WHERE id=?1", params![event.run_id, next_status.as_str(), event.sequence as i64, committed_text, checkpoint_reasoning, now_ms()])?;
     } else if checkpoint {
@@ -2853,6 +3200,8 @@ fn commit_assistant_message(
     content: &str,
     research_paper: Option<&ResearchPaperArtifact>,
     reasoning: &str,
+    gaps: &[String],
+    incomplete: Option<(&str, &str)>,
 ) -> Result<(), StoreError> {
     let (conversation_id, branch_id, parent_id, memory_snapshot, run_started_at): (
         String,
@@ -2920,6 +3269,38 @@ fn commit_assistant_message(
             "verification": paper.verification,
         }));
     }
+    let mut seen_gaps = HashSet::new();
+    let gap_items = gaps
+        .iter()
+        .filter_map(|gap| {
+            let gap = gap.trim();
+            if gap.is_empty() {
+                return None;
+            }
+            let gap = gap.chars().take(MAX_GAP_CHARS).collect::<String>();
+            seen_gaps.insert(gap.clone()).then_some(gap)
+        })
+        .take(MAX_GAP_ITEMS)
+        .collect::<Vec<_>>();
+    if !gap_items.is_empty() {
+        parts.push(serde_json::json!({ "type": "gaps", "items": gap_items }));
+    }
+    if let Some((code, message)) = incomplete {
+        parts.push(serde_json::json!({
+            "type": "generation_incomplete",
+            "code": code.chars().take(MAX_INCOMPLETE_CHARS).collect::<String>(),
+            "message": message.chars().take(MAX_INCOMPLETE_CHARS).collect::<String>(),
+        }));
+    }
+    for bundle in load_research_bundles_tx(transaction, run_id)? {
+        let part = bundle.to_message_part();
+        if serde_json::to_string(&part)
+            .map(|encoded| encoded.len() <= MAX_RESEARCH_BUNDLE_PART_BYTES)
+            .unwrap_or(false)
+        {
+            parts.push(part);
+        }
+    }
     let content_json = serde_json::Value::Array(parts).to_string();
     transaction.execute("INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES(?1,?2,?3,?4,'assistant',?5,?6)", params![message_id, conversation_id, branch_id, parent_id, content_json, now])?;
     if let Some(paper) = research_paper {
@@ -2937,6 +3318,26 @@ fn commit_assistant_message(
         params![conversation_id, now],
     )?;
     Ok(())
+}
+
+fn load_research_bundles_tx(
+    transaction: &rusqlite::Transaction<'_>,
+    run_id: &str,
+) -> Result<Vec<ResearchBundle>, StoreError> {
+    let mut statement = transaction.prepare(
+        "SELECT bundle_json FROM research_bundles WHERE run_id=?1 ORDER BY created_at_ms,id",
+    )?;
+    let rows = statement.query_map([run_id], |row| row.get::<_, String>(0))?;
+    let mut bundles = Vec::new();
+    for row in rows {
+        bundles.push(parse_research_bundle(&row?)?);
+    }
+    Ok(bundles)
+}
+
+fn parse_research_bundle(encoded: &str) -> Result<ResearchBundle, StoreError> {
+    serde_json::from_str(encoded)
+        .map_err(|_| StoreError("Stored research bundle is invalid.".into()))
 }
 
 fn work_trace_part(
@@ -2959,18 +3360,28 @@ fn work_trace_part(
         let Ok(event) = serde_json::from_str::<GenerationEvent>(&encoded) else {
             continue;
         };
-        let GenerationEventKind::ToolActivity { phase, label, .. } = event.event else {
+        let GenerationEventKind::ToolActivity {
+            phase,
+            label,
+            aspect_id,
+            ..
+        } = event.event
+        else {
             continue;
         };
         if events.len() == MAX_WORK_EVENTS {
             events_truncated = true;
             break;
         }
-        events.push(serde_json::json!({
+        let mut event = serde_json::json!({
             "phase": phase,
             "label": label,
             "at_ms": (event_at - run_started_at).max(0),
-        }));
+        });
+        if let Some(aspect_id) = aspect_id {
+            event["aspect_id"] = serde_json::Value::String(aspect_id);
+        }
+        events.push(event);
     }
     let duration_ms = (finished_at - run_started_at).max(0);
     let reasoning = reasoning.trim();
@@ -4042,6 +4453,7 @@ fn set_private_file(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eggui_core::{BundleClaim, BundleCoverage, BundleSource, BundleUsage};
 
     async fn new_store() -> (tempfile::TempDir, Store) {
         let directory = tempfile::tempdir().unwrap();
@@ -4075,6 +4487,42 @@ mod tests {
             .unwrap()
     }
 
+    fn bundle_fixture(id: &str) -> ResearchBundle {
+        ResearchBundle {
+            id: id.into(),
+            question: "What changed?".into(),
+            aspect: Some("architecture".into()),
+            tier: "standard".into(),
+            summary: "A bounded summary.".into(),
+            claims: vec![BundleClaim {
+                text: "A cited claim.".into(),
+                source_ids: vec!["source-1".into()],
+                confidence: "high".into(),
+                conflicts: vec![],
+            }],
+            sources: vec![BundleSource {
+                id: "source-1".into(),
+                title: "Source".into(),
+                url: "https://example.test/source".into(),
+                role: "primary".into(),
+                authority: "high".into(),
+                confidence: "high".into(),
+                relevance: "strong".into(),
+                excerpt: "An excerpt.".into(),
+            }],
+            coverage: vec![BundleCoverage {
+                aspect: "architecture".into(),
+                status: "covered".into(),
+                note: "Checked.".into(),
+            }],
+            gaps: vec![],
+            provider_failures: vec![],
+            queries_tried: vec!["fixture query".into()],
+            elapsed_ms: 250,
+            usage: BundleUsage::default(),
+        }
+    }
+
     #[tokio::test]
     async fn schema_is_idempotent_and_database_permissions_are_private() {
         let (directory, store) = new_store().await;
@@ -4086,6 +4534,7 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
+        assert_eq!(version, 11);
         assert_eq!(version, SCHEMA_VERSION);
         #[cfg(unix)]
         {
@@ -4124,6 +4573,151 @@ mod tests {
         assert!(!reopened.web_search_enabled().await.unwrap());
         let conversation = reopened.create_conversation().await.unwrap();
         assert!(conversation.model_web_search);
+    }
+
+    #[tokio::test]
+    async fn web_search_budget_settings_use_defaults_and_persist_overrides() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.sqlite3");
+        let store = Store::open(path.clone()).await.unwrap();
+        assert_eq!(store.web_search_max_tier().await.unwrap(), "thorough");
+        assert_eq!(
+            store.web_search_standard_deadline_seconds().await.unwrap(),
+            180
+        );
+        assert_eq!(
+            store.web_search_thorough_deadline_seconds().await.unwrap(),
+            600
+        );
+        assert_eq!(store.web_search_resolver_domains().await.unwrap(), "");
+        store.set_web_search_max_tier("standard").await.unwrap();
+        store
+            .set_web_search_standard_deadline_seconds(60)
+            .await
+            .unwrap();
+        store
+            .set_web_search_thorough_deadline_seconds(1200)
+            .await
+            .unwrap();
+        store
+            .set_web_search_resolver_domains(" Example.COM, docs.example.com, example.com ,")
+            .await
+            .unwrap();
+        drop(store);
+        let reopened = Store::open(path).await.unwrap();
+        assert_eq!(reopened.web_search_max_tier().await.unwrap(), "standard");
+        assert_eq!(
+            reopened
+                .web_search_standard_deadline_seconds()
+                .await
+                .unwrap(),
+            60
+        );
+        assert_eq!(
+            reopened
+                .web_search_thorough_deadline_seconds()
+                .await
+                .unwrap(),
+            1200
+        );
+        assert_eq!(
+            reopened.web_search_resolver_domains().await.unwrap(),
+            "example.com,docs.example.com"
+        );
+        let connection = open_connection(reopened.path()).unwrap();
+        connection
+            .execute(
+                "INSERT INTO app_settings(key,value) VALUES('web_search_max_tier','fast') ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO app_settings(key,value) VALUES('web_search_standard_deadline_seconds','soon') ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+        assert_eq!(reopened.web_search_max_tier().await.unwrap(), "thorough");
+        assert_eq!(
+            reopened
+                .web_search_standard_deadline_seconds()
+                .await
+                .unwrap(),
+            180
+        );
+    }
+
+    #[tokio::test]
+    async fn web_search_subagent_settings_use_defaults_and_persist() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("subagent-settings.sqlite3");
+        let store = Store::open(path.clone()).await.unwrap();
+        assert!(store.web_search_subagent_enabled().await.unwrap());
+        assert_eq!(store.web_search_subagent_model().await.unwrap(), "");
+        assert_eq!(store.web_search_subagent_max_global().await.unwrap(), 10);
+        assert_eq!(store.web_search_subagent_max_per_run().await.unwrap(), 3);
+
+        store.set_web_search_subagent_enabled(false).await.unwrap();
+        store
+            .set_web_search_subagent_model("connection-a:model-b")
+            .await
+            .unwrap();
+        store.set_web_search_subagent_max_global(20).await.unwrap();
+        store.set_web_search_subagent_max_per_run(5).await.unwrap();
+        drop(store);
+
+        let reopened = Store::open(path).await.unwrap();
+        assert!(!reopened.web_search_subagent_enabled().await.unwrap());
+        assert_eq!(
+            reopened.web_search_subagent_model().await.unwrap(),
+            "connection-a:model-b"
+        );
+        assert_eq!(reopened.web_search_subagent_max_global().await.unwrap(), 20);
+        assert_eq!(reopened.web_search_subagent_max_per_run().await.unwrap(), 5);
+
+        reopened
+            .set_web_search_subagent_model(&"m".repeat(400))
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .web_search_subagent_model()
+                .await
+                .unwrap()
+                .chars()
+                .count(),
+            300
+        );
+
+        let connection = open_connection(reopened.path()).unwrap();
+        for (key, value) in [
+            ("web_search_subagent_enabled", "sometimes".to_owned()),
+            ("web_search_subagent_max_global", "many".to_owned()),
+            ("web_search_subagent_max_per_run", String::new()),
+            ("web_search_subagent_model", "x".repeat(400)),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO app_settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    params![key, value],
+                )
+                .unwrap();
+        }
+        drop(connection);
+
+        assert!(reopened.web_search_subagent_enabled().await.unwrap());
+        assert_eq!(reopened.web_search_subagent_max_global().await.unwrap(), 10);
+        assert_eq!(reopened.web_search_subagent_max_per_run().await.unwrap(), 3);
+        assert_eq!(
+            reopened
+                .web_search_subagent_model()
+                .await
+                .unwrap()
+                .chars()
+                .count(),
+            300
+        );
     }
 
     #[tokio::test]
@@ -4245,6 +4839,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn schema_ten_upgrades_to_research_bundles_and_reports_eleven() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v10.sqlite3");
+        let connection = open_connection(&path).unwrap();
+        for migration in [
+            include_str!("../migrations/0001_initial.sql"),
+            include_str!("../migrations/0002_message_branches.sql"),
+            include_str!("../migrations/0003_search_organization_drafts.sql"),
+            include_str!("../migrations/0004_attachments.sql"),
+            include_str!("../migrations/0005_web_evidence.sql"),
+            include_str!("../migrations/0006_conversation_instructions.sql"),
+            include_str!("../migrations/0007_run_instructions_snapshot.sql"),
+            include_str!("../migrations/0008_web_search_defaults.sql"),
+            include_str!("../migrations/0009_scoped_memory.sql"),
+            include_str!("../migrations/0010_memory_extraction.sql"),
+        ] {
+            connection.execute_batch(migration).unwrap();
+        }
+        let before: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(before, 10);
+        drop(connection);
+
+        let store = Store::open(path).await.unwrap();
+        assert!(store.integrity_check().await.unwrap());
+        let connection = open_connection(store.path()).unwrap();
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 11);
+        let table_exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_bundles')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(table_exists);
+        let index_count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='index' AND tbl_name='research_bundles' AND name IN ('research_bundles_conversation','research_bundles_run')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index_count, 2);
+    }
+
+    #[tokio::test]
     async fn failed_schema_upgrade_rolls_back_every_change_in_the_migration_transaction() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("migration-failure.sqlite3");
@@ -4301,6 +4945,7 @@ mod tests {
                     finish_reason: None,
                     final_text: None,
                     research_paper: None,
+                    gaps: vec![],
                 },
             ))
             .await
@@ -4596,6 +5241,7 @@ mod tests {
                     finish_reason: Some("stop".into()),
                     final_text: Some("verified report".into()),
                     research_paper: Some(artifact),
+                    gaps: vec![],
                 },
             ))
             .await
@@ -4617,6 +5263,396 @@ mod tests {
         assert_eq!(parts[0]["text"], "verified report");
         assert_eq!(parts[1]["type"], "research_paper");
         assert_eq!(parts[1]["attachment_id"], attachment_id);
+    }
+
+    #[tokio::test]
+    async fn research_bundles_insert_get_list_and_cascade_from_conversation_delete() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let started = begin(&store, &conversation.id).await;
+        store
+            .insert_research_bundle(
+                started.run.id.clone(),
+                conversation.id.clone(),
+                bundle_fixture("bundle-z"),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        let mut second = bundle_fixture("bundle-a");
+        second.tier = "thorough".into();
+        store
+            .insert_research_bundle(started.run.id.clone(), conversation.id.clone(), second)
+            .await
+            .unwrap();
+
+        assert!(
+            store
+                .insert_research_bundle(
+                    started.run.id.clone(),
+                    conversation.id.clone(),
+                    bundle_fixture("bundle-z"),
+                )
+                .await
+                .is_err()
+        );
+
+        let listed = store
+            .list_research_bundles_for_run(started.run.id.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|bundle| bundle.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bundle-z", "bundle-a"]
+        );
+        let fetched = store
+            .get_research_bundle("bundle-a".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fetched.tier, "thorough");
+        assert_eq!(fetched.sources[0].url, "https://example.test/source");
+
+        let mut invalid_tier = bundle_fixture("bundle-invalid-tier");
+        invalid_tier.tier = "fast".into();
+        assert!(
+            store
+                .insert_research_bundle(
+                    started.run.id.clone(),
+                    conversation.id.clone(),
+                    invalid_tier,
+                )
+                .await
+                .is_err()
+        );
+        let mut empty_id = bundle_fixture("bundle-empty");
+        empty_id.id = "   ".into();
+        assert!(
+            store
+                .insert_research_bundle(started.run.id.clone(), conversation.id.clone(), empty_id,)
+                .await
+                .is_err()
+        );
+        let mut overlong_question = bundle_fixture("bundle-long-question");
+        overlong_question.question = "q".repeat(2_001);
+        assert!(
+            store
+                .insert_research_bundle(
+                    started.run.id.clone(),
+                    conversation.id.clone(),
+                    overlong_question,
+                )
+                .await
+                .is_err()
+        );
+
+        let mut oversized = bundle_fixture("bundle-oversized");
+        oversized.claims = (0..12)
+            .map(|index| BundleClaim {
+                text: format!("{} {index}", "claim".repeat(300)),
+                source_ids: vec!["s".repeat(200)],
+                confidence: "high".into(),
+                conflicts: vec![],
+            })
+            .collect();
+        oversized.sources = (0..12)
+            .map(|index| BundleSource {
+                id: format!("source-{index}"),
+                title: "title".repeat(300),
+                url: format!("https://example.test/{}", "path".repeat(600)),
+                role: "primary".into(),
+                authority: "high".into(),
+                confidence: "high".into(),
+                relevance: "strong".into(),
+                excerpt: "excerpt".repeat(300),
+            })
+            .collect();
+        assert!(
+            store
+                .insert_research_bundle(started.run.id.clone(), conversation.id.clone(), oversized,)
+                .await
+                .is_err()
+        );
+
+        store
+            .delete_conversation(conversation.id.clone())
+            .await
+            .unwrap();
+        assert!(
+            store
+                .list_research_bundles_for_run(started.run.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .get_research_bundle("bundle-z".into())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn research_bundles_list_for_conversation_delete_and_cascade() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let started = begin(&store, &conversation.id).await;
+        for id in ["bundle-older", "bundle-middle", "bundle-newer"] {
+            store
+                .insert_research_bundle(
+                    started.run.id.clone(),
+                    conversation.id.clone(),
+                    bundle_fixture(id),
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+
+        let recent = store
+            .list_research_bundles_for_conversation(conversation.id.clone(), 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            recent
+                .iter()
+                .map(|bundle| bundle.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bundle-newer", "bundle-middle"]
+        );
+        // The limit is clamped to 1–100.
+        assert_eq!(
+            store
+                .list_research_bundles_for_conversation(conversation.id.clone(), 0)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .list_research_bundles_for_conversation(conversation.id.clone(), 1_000)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(
+            store
+                .list_research_bundles_for_conversation("  ".into(), 10)
+                .await
+                .is_err()
+        );
+
+        assert!(
+            store
+                .delete_research_bundle("bundle-middle".into())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .delete_research_bundle("bundle-middle".into())
+                .await
+                .unwrap()
+        );
+        assert!(store.delete_research_bundle("".into()).await.is_err());
+        let remaining = store
+            .list_research_bundles_for_conversation(conversation.id.clone(), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            remaining
+                .iter()
+                .map(|bundle| bundle.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bundle-newer", "bundle-older"]
+        );
+        assert!(
+            store
+                .get_research_bundle("bundle-middle".into())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        store
+            .delete_conversation(conversation.id.clone())
+            .await
+            .unwrap();
+        assert!(
+            store
+                .list_research_bundles_for_conversation(conversation.id, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_run_appends_a_bounded_research_bundle_part() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let started = begin(&store, &conversation.id).await;
+        let mut bundle = bundle_fixture("bundle-part");
+        bundle.summary = "summary".repeat(200);
+        bundle.claims = (0..12)
+            .map(|index| BundleClaim {
+                text: format!("{} {index}", "claim".repeat(190)),
+                source_ids: vec!["source-1".into()],
+                confidence: "high".into(),
+                conflicts: vec![],
+            })
+            .collect();
+        bundle.sources = (0..8)
+            .map(|index| BundleSource {
+                id: format!("source-{index}"),
+                title: "title".repeat(90),
+                url: format!("https://example.test/{}", "path".repeat(300)),
+                role: "primary".into(),
+                authority: "high".into(),
+                confidence: "high".into(),
+                relevance: "strong".into(),
+                excerpt: "excerpt".repeat(40),
+            })
+            .collect();
+        store
+            .insert_research_bundle(started.run.id.clone(), conversation.id.clone(), bundle)
+            .await
+            .unwrap();
+        store
+            .append_event(event(
+                &started.run.id,
+                1,
+                GenerationEventKind::Completed {
+                    finish_reason: Some("stop".into()),
+                    final_text: Some("answer with a bundle".into()),
+                    research_paper: None,
+                    gaps: vec![],
+                },
+            ))
+            .await
+            .unwrap();
+
+        let detail = store
+            .get_conversation(conversation.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let parts: serde_json::Value =
+            serde_json::from_str(&detail.messages.last().unwrap().content_json).unwrap();
+        let part = parts
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|part| part["type"] == "research_bundle")
+            .expect("research_bundle part");
+        assert!(
+            part.to_string().chars().count() <= 8_000,
+            "research bundle part was {} characters",
+            part.to_string().chars().count()
+        );
+        assert_eq!(part["bundle_id"], "bundle-part");
+        assert_eq!(part["tier"], "standard");
+        assert_eq!(
+            part["source_count"].as_u64().unwrap() as usize,
+            part["sources"].as_array().unwrap().len(),
+            "source_count follows retained sources"
+        );
+        assert_eq!(part["elapsed_ms"], 250);
+        assert!(part["claims"].is_array());
+        assert!(part["sources"].is_array());
+        assert!(part["coverage"].is_array());
+        assert!(part["gaps"].is_array());
+        assert!(
+            part["sources"].as_array().unwrap().len() < 8,
+            "oversized projection should drop sources"
+        );
+    }
+
+    #[tokio::test]
+    async fn research_bundles_are_not_exported_but_bundle_parts_round_trip() {
+        let (_source_directory, source) = new_store().await;
+        let conversation = source.create_conversation().await.unwrap();
+        let started = begin(&source, &conversation.id).await;
+        source
+            .insert_research_bundle(
+                started.run.id.clone(),
+                conversation.id.clone(),
+                bundle_fixture("bundle-export"),
+            )
+            .await
+            .unwrap();
+        source
+            .append_event(event(
+                &started.run.id,
+                1,
+                GenerationEventKind::Completed {
+                    finish_reason: Some("stop".into()),
+                    final_text: Some("portable bundle answer".into()),
+                    research_paper: None,
+                    gaps: vec![],
+                },
+            ))
+            .await
+            .unwrap();
+
+        let bundle = source.export_bundle().await.unwrap();
+        let encoded = serde_json::to_value(&bundle.data).unwrap();
+        assert!(encoded.get("research_bundles").is_none());
+        assert!(
+            !serde_json::to_string(&bundle.data)
+                .unwrap()
+                .contains("research_bundles")
+        );
+        assert!(bundle.data.messages.iter().any(|message| {
+            message
+                .content_json
+                .contains("\\\"type\\\":\\\"research_bundle\\\"")
+                || message
+                    .content_json
+                    .contains("\"type\":\"research_bundle\"")
+        }));
+
+        let (_target_directory, target) = new_store().await;
+        target
+            .import_bundle(bundle, ImportMode::Merge, false)
+            .await
+            .unwrap();
+        let restored = target
+            .get_conversation(conversation.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut found = false;
+        for message in &restored.messages {
+            let Ok(parts) = serde_json::from_str::<serde_json::Value>(&message.content_json) else {
+                continue;
+            };
+            let Some(parts) = parts.as_array() else {
+                continue;
+            };
+            for part in parts {
+                if part["type"] == "research_bundle" {
+                    assert_eq!(part["bundle_id"], "bundle-export");
+                    assert_eq!(part["source_count"], 1);
+                    found = true;
+                }
+            }
+        }
+        assert!(found, "imported message kept the research_bundle part");
+        assert!(
+            target
+                .list_research_bundles_for_run(started.run.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -4642,6 +5678,7 @@ mod tests {
                     phase: "search".into(),
                     label: "Searched the fixture index".into(),
                     evidence_id: None,
+                    aspect_id: Some("architecture".into()),
                 },
             ))
             .await
@@ -4654,6 +5691,7 @@ mod tests {
                     finish_reason: Some("stop".into()),
                     final_text: None,
                     research_paper: None,
+                    gaps: vec![],
                 },
             ))
             .await
@@ -4673,7 +5711,136 @@ mod tests {
             .expect("work trace");
         assert_eq!(work["reasoning"], "Reviewing the evidence before writing.");
         assert_eq!(work["events"][0]["label"], "Searched the fixture index");
+        assert_eq!(work["events"][0]["aspect_id"], "architecture");
         assert!(work["duration_ms"].as_i64().unwrap() >= 0);
+    }
+
+    #[tokio::test]
+    async fn completed_event_with_gaps_persists_a_bounded_gaps_part() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let started = begin(&store, &conversation.id).await;
+        store
+            .append_event(event(
+                &started.run.id,
+                1,
+                GenerationEventKind::TextDelta {
+                    text: "Answer with gaps.".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let mut gaps = vec!["x".repeat(400)];
+        gaps.extend((0..10).map(|index| format!("gap {index}")));
+        gaps.push("gap 0".into());
+        store
+            .append_event(event(
+                &started.run.id,
+                2,
+                GenerationEventKind::Completed {
+                    finish_reason: Some("stop".into()),
+                    final_text: None,
+                    research_paper: None,
+                    gaps,
+                },
+            ))
+            .await
+            .unwrap();
+        let detail = store
+            .get_conversation(conversation.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let parts: serde_json::Value =
+            serde_json::from_str(&detail.messages.last().unwrap().content_json).unwrap();
+        let parts = parts.as_array().unwrap();
+        assert_eq!(parts[0]["text"], "Answer with gaps.");
+        let gaps = parts
+            .iter()
+            .find(|part| part["type"] == "gaps")
+            .expect("gaps part");
+        let items = gaps["items"].as_array().unwrap();
+        assert_eq!(items.len(), 8);
+        assert_eq!(items[0].as_str().unwrap().chars().count(), 300);
+        assert_eq!(items[1], "gap 0");
+        assert_eq!(items[7], "gap 6");
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| item.as_str() == Some("gap 0"))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_event_with_partial_text_commits_generation_incomplete() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let started = begin(&store, &conversation.id).await;
+        store
+            .append_event(event(
+                &started.run.id,
+                1,
+                GenerationEventKind::TextDelta {
+                    text: "Partial answer".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let terminal = store
+            .append_event(event(
+                &started.run.id,
+                2,
+                GenerationEventKind::Failed {
+                    code: "finalization_failed".into(),
+                    message: "The final answer failed.".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert_eq!(terminal.run.status, RunStatus::Failed);
+        assert_eq!(terminal.run.partial_text, "Partial answer");
+        let detail = store
+            .get_conversation(conversation.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.messages.len(), 2);
+        let parts: serde_json::Value =
+            serde_json::from_str(&detail.messages[1].content_json).unwrap();
+        let parts = parts.as_array().unwrap();
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[0]["text"], "Partial answer");
+        let incomplete = parts
+            .iter()
+            .find(|part| part["type"] == "generation_incomplete")
+            .expect("generation_incomplete part");
+        assert_eq!(incomplete["code"], "finalization_failed");
+        assert_eq!(incomplete["message"], "The final answer failed.");
+    }
+
+    #[test]
+    fn legacy_completed_event_json_without_gaps_parses() {
+        let event: GenerationEvent = serde_json::from_value(serde_json::json!({
+            "version": GENERATION_EVENT_VERSION,
+            "run_id": "run-legacy",
+            "sequence": 1,
+            "event": {
+                "type": "completed",
+                "finish_reason": "stop",
+                "final_text": "legacy"
+            }
+        }))
+        .unwrap();
+        let GenerationEventKind::Completed {
+            gaps, final_text, ..
+        } = event.event
+        else {
+            panic!("expected a completed event");
+        };
+        assert!(gaps.is_empty());
+        assert_eq!(final_text.as_deref(), Some("legacy"));
     }
 
     #[tokio::test]
@@ -4724,6 +5891,7 @@ mod tests {
                     finish_reason: Some("stop".into()),
                     final_text: None,
                     research_paper: None,
+                    gaps: vec![],
                 },
             ))
             .await
@@ -4929,6 +6097,7 @@ mod tests {
                     finish_reason: Some("stop".into()),
                     final_text: None,
                     research_paper: None,
+                    gaps: vec![],
                 },
             ))
             .await
@@ -4997,6 +6166,7 @@ mod tests {
                     finish_reason: None,
                     final_text: None,
                     research_paper: None,
+                    gaps: vec![],
                 },
             ))
             .await
@@ -5043,6 +6213,7 @@ mod tests {
                     finish_reason: None,
                     final_text: None,
                     research_paper: None,
+                    gaps: vec![],
                 },
             ))
             .await
@@ -5125,6 +6296,7 @@ mod tests {
                     finish_reason: None,
                     final_text: None,
                     research_paper: None,
+                    gaps: vec![],
                 },
             ))
             .await
@@ -5215,6 +6387,7 @@ mod tests {
                 finish_reason: Some("stop".into()),
                 final_text: None,
                 research_paper: None,
+                gaps: vec![],
             },
         );
         let terminal = store.append_event(done.clone()).await.unwrap();
@@ -5353,6 +6526,7 @@ mod tests {
                         finish_reason: None,
                         final_text: None,
                         research_paper: None,
+                        gaps: vec![],
                     }
                 ))
                 .await
@@ -5889,6 +7063,7 @@ mod tests {
                     finish_reason: None,
                     final_text: None,
                     research_paper: None,
+                    gaps: vec![],
                 },
             ))
             .await

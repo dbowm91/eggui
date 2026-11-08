@@ -13,6 +13,15 @@ const MAX_RPC_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SNAPSHOT_CHARS: usize = 12_000;
 const MAX_DEEP_FETCH_CHARS: usize = 4_000;
 const MAX_DEEP_FETCH_ITEMS: usize = 20;
+const MAX_SEARCH_RESULTS: usize = 10;
+const MAX_SEARCH_EXCERPTS: usize = 3;
+const MAX_SEARCH_DOMAINS: usize = 32;
+const MAX_REPO_MAP_BYTES: usize = 27 * 1024;
+const MAX_REPO_NAME_CHARS: usize = 128;
+const MAX_GITLAB_NAMESPACE_CHARS: usize = 200;
+const MAX_REPO_PATH_CHARS: usize = 500;
+const REPO_FETCH_MIN_CHARS: usize = 500;
+const REPO_FETCH_MAX_CHARS: usize = 12_000;
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-03-26", "2025-06-18"];
 const REQUIRED_TOOLS: &[&str] = &["web_search", "web_fetch"];
 const ALLOWED_DESIRED_SOURCE_TYPES: &[&str] = &[
@@ -119,6 +128,61 @@ pub struct EggsearchInfo {
     pub server_version: String,
     pub protocol: String,
     pub tools: Vec<String>,
+}
+
+/// Optional filters and result sizing for a regular web search (ADR-0009).
+#[derive(Debug, Clone, Default)]
+pub struct SearchOptions {
+    pub query: String,
+    pub intent: Option<String>,
+    pub freshness: Option<String>,
+    pub include_domains: Vec<String>,
+    pub exclude_domains: Vec<String>,
+    pub language: Option<String>,
+    pub region: Option<String>,
+    pub context_size: Option<String>,
+    pub max_results: Option<usize>,
+    pub excerpt_count: Option<usize>,
+}
+
+/// A strictly validated code-host repository locator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoLocator {
+    pub host: String,
+    pub owner: String,
+    pub repo: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoMapResult {
+    pub text: String,
+    pub commit_sha: Option<String>,
+    pub entries: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoFileResult {
+    pub text: String,
+    pub path: String,
+    pub commit_sha: Option<String>,
+}
+
+impl RepoLocator {
+    /// Normalizes a supported code host and validates the owner and repository names.
+    pub fn new(host: &str, owner: &str, repo: &str) -> Result<Self, String> {
+        let host = normalize_repo_host(host).ok_or("Unsupported repository host.")?;
+        if !valid_repo_owner(host, owner) {
+            return Err("Invalid repository owner.".into());
+        }
+        if !valid_repo_segment(repo) {
+            return Err("Invalid repository name.".into());
+        }
+        Ok(Self {
+            host: host.to_owned(),
+            owner: owner.to_owned(),
+            repo: repo.to_owned(),
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -229,11 +293,25 @@ impl EggsearchClient {
         max_results: usize,
         excerpt_count: usize,
     ) -> Result<(Vec<Evidence>, Vec<String>), String> {
+        self.search_with_options(&SearchOptions {
+            query: query.to_owned(),
+            max_results: Some(max_results),
+            excerpt_count: Some(excerpt_count),
+            ..SearchOptions::default()
+        })
+        .await
+    }
+
+    /// Runs one bounded web search with optional intent, freshness, domain, and sizing filters.
+    pub async fn search_with_options(
+        &self,
+        options: &SearchOptions,
+    ) -> Result<(Vec<Evidence>, Vec<String>), String> {
+        if options.query.trim().is_empty() {
+            return Err("Eggsearch requires a non-empty search query.".into());
+        }
         let value = self
-            .call_tool(
-                "web_search",
-                json!({"query":query,"max_results":max_results.min(10),"excerpt_count":excerpt_count.min(3),"response_detail":"compact"}),
-            )
+            .call_tool("web_search", search_arguments(options))
             .await?;
         let cards = value
             .get("results")
@@ -252,7 +330,7 @@ impl EggsearchClient {
         }
         let evidence: Vec<Evidence> = cards
             .iter()
-            .take(10)
+            .take(MAX_SEARCH_RESULTS)
             .filter_map(parse_source_card)
             .collect();
         if evidence.is_empty() && failed {
@@ -389,6 +467,31 @@ impl EggsearchClient {
         }
         let hash = format!("{:x}", Sha256::digest(content.as_bytes()));
         Ok((content, hash))
+    }
+
+    /// Describes a repository layout without fetching file contents.
+    pub async fn repo_map(&self, locator: &RepoLocator) -> Result<RepoMapResult, String> {
+        let value = self
+            .call_tool("repo_map", repo_map_arguments(locator))
+            .await?;
+        Ok(parse_repo_map(&value))
+    }
+
+    /// Fetches one bounded repository file or span by validated locator and path.
+    pub async fn repo_fetch(
+        &self,
+        locator: &RepoLocator,
+        path: &str,
+        max_chars: usize,
+    ) -> Result<RepoFileResult, String> {
+        if !valid_repo_path(path) {
+            return Err("Repository file path is invalid.".into());
+        }
+        let max_chars = repo_fetch_limit(max_chars);
+        let value = self
+            .call_tool("repo_fetch", repo_fetch_arguments(locator, path, max_chars))
+            .await?;
+        parse_repo_file(&value, path, max_chars)
     }
 
     async fn ensure_session(&self) -> Result<Session, String> {
@@ -562,6 +665,253 @@ impl EggsearchClient {
             .ok_or(RpcError::Malformed)?;
         Ok((value, session))
     }
+}
+
+fn search_arguments(options: &SearchOptions) -> Value {
+    let context_size = options
+        .context_size
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase);
+    let (default_results, default_excerpts) = match context_size.as_deref() {
+        Some("low") => (4, 1),
+        Some("high") => (MAX_SEARCH_RESULTS, MAX_SEARCH_EXCERPTS),
+        _ => (8, 2),
+    };
+    let max_results = options
+        .max_results
+        .unwrap_or(default_results)
+        .min(MAX_SEARCH_RESULTS);
+    let excerpt_count = options
+        .excerpt_count
+        .unwrap_or(default_excerpts)
+        .min(MAX_SEARCH_EXCERPTS);
+    let mut arguments = json!({
+        "query": options.query.trim(),
+        "max_results": max_results,
+        "excerpt_count": excerpt_count,
+        "response_detail": "compact"
+    });
+    insert_optional_text(&mut arguments, "intent", options.intent.as_deref());
+    insert_optional_text(&mut arguments, "freshness", options.freshness.as_deref());
+    insert_optional_text(&mut arguments, "language", options.language.as_deref());
+    insert_optional_text(&mut arguments, "region", options.region.as_deref());
+    let include_domains = sanitized_domains(&options.include_domains);
+    if !include_domains.is_empty() {
+        arguments["include_domains"] = json!(include_domains);
+    }
+    let exclude_domains = sanitized_domains(&options.exclude_domains);
+    if !exclude_domains.is_empty() {
+        arguments["exclude_domains"] = json!(exclude_domains);
+    }
+    arguments
+}
+
+fn insert_optional_text(arguments: &mut Value, key: &str, value: Option<&str>) {
+    if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
+        arguments[key] = Value::String(value.to_owned());
+    }
+}
+
+fn sanitized_domains(domains: &[String]) -> Vec<String> {
+    let mut sanitized: Vec<String> = Vec::new();
+    for domain in domains {
+        let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if domain.is_empty()
+            || domain.len() > 253
+            || !valid_hostname(&domain)
+            || sanitized.iter().any(|existing| existing == &domain)
+        {
+            continue;
+        }
+        sanitized.push(domain);
+        if sanitized.len() == MAX_SEARCH_DOMAINS {
+            break;
+        }
+    }
+    sanitized
+}
+
+fn valid_hostname(host: &str) -> bool {
+    if host.starts_with('.') || host.ends_with('.') || host.contains("..") || host.len() > 253 {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })
+}
+
+fn normalize_repo_host(host: &str) -> Option<&'static str> {
+    Some(match host.trim().to_ascii_lowercase().as_str() {
+        "github" | "gh" => "github",
+        "gitlab" | "gl" => "gitlab",
+        "codeberg" | "cb" => "codeberg",
+        "gitea" => "gitea",
+        "forgejo" => "forgejo",
+        _ => return None,
+    })
+}
+
+fn valid_repo_owner(host: &str, owner: &str) -> bool {
+    if owner.is_empty() {
+        return false;
+    }
+    if host == "gitlab" && owner.contains('/') {
+        return owner.len() <= MAX_GITLAB_NAMESPACE_CHARS
+            && owner.split('/').all(valid_repo_segment);
+    }
+    valid_repo_segment(owner)
+}
+
+fn valid_repo_segment(segment: &str) -> bool {
+    if segment.is_empty() || segment.len() > MAX_REPO_NAME_CHARS {
+        return false;
+    }
+    let mut bytes = segment.bytes();
+    match bytes.next() {
+        Some(first) if first.is_ascii_alphanumeric() => {}
+        _ => return false,
+    }
+    bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn valid_repo_path(path: &str) -> bool {
+    !path.trim().is_empty()
+        && path.chars().count() <= MAX_REPO_PATH_CHARS
+        && !path.starts_with('/')
+        && !path.contains("..")
+        && !path.contains('\\')
+}
+
+fn repo_fetch_limit(max_chars: usize) -> usize {
+    max_chars.clamp(REPO_FETCH_MIN_CHARS, REPO_FETCH_MAX_CHARS)
+}
+
+fn repo_map_arguments(locator: &RepoLocator) -> Value {
+    json!({
+        "host": locator.host.as_str(),
+        "owner": locator.owner.as_str(),
+        "repo": locator.repo.as_str(),
+        "response_detail": "compact",
+        "max_entries": 200,
+        "max_depth": 3,
+        "include_ci": true,
+        "include_security": true
+    })
+}
+
+fn repo_fetch_arguments(locator: &RepoLocator, path: &str, max_chars: usize) -> Value {
+    json!({
+        "host": locator.host.as_str(),
+        "owner": locator.owner.as_str(),
+        "repo": locator.repo.as_str(),
+        "path": path,
+        "max_chars": max_chars,
+        "response_detail": "compact"
+    })
+}
+
+fn parse_repo_map(value: &Value) -> RepoMapResult {
+    let commit_sha = repo_commit_sha(value);
+    let entries = value
+        .get("entries")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let text = find_snapshot(value)
+        .map(str::to_owned)
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or_else(|| render_repo_map(value));
+    RepoMapResult {
+        text: truncate_to_bytes(&text, MAX_REPO_MAP_BYTES),
+        commit_sha,
+        entries,
+    }
+}
+
+fn truncate_to_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+fn parse_repo_file(value: &Value, path: &str, max_chars: usize) -> Result<RepoFileResult, String> {
+    if value.get("fetched").and_then(Value::as_bool) == Some(false) {
+        return Err("Eggsearch returned no repository file text.".into());
+    }
+    let raw = find_snapshot(value).ok_or("Eggsearch returned no repository file text.")?;
+    let framed_id = value
+        .get("browser_url")
+        .or_else(|| value.get("url"))
+        .and_then(Value::as_str)
+        .unwrap_or(path);
+    let framed = value
+        .pointer("/trust_markers/text_framed")
+        .and_then(Value::as_bool)
+        == Some(true);
+    let text: String = clean_framed(raw, "text", framed_id, framed)
+        .chars()
+        .take(max_chars)
+        .collect();
+    if text.trim().is_empty() {
+        return Err("Eggsearch returned no repository file text.".into());
+    }
+    Ok(RepoFileResult {
+        text,
+        path: path.to_owned(),
+        commit_sha: repo_commit_sha(value),
+    })
+}
+
+fn render_repo_map(value: &Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(commit_sha) = repo_commit_sha(value) {
+        lines.push(format!("commit_sha={commit_sha}"));
+    }
+    if let Some(branch) = value
+        .get("default_branch")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|branch| !branch.is_empty())
+    {
+        lines.push(format!("default_branch={branch}"));
+    }
+    for entry in value
+        .get("entries")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("entry");
+        if let Some(path) = entry
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        {
+            lines.push(format!("{kind} {path}"));
+        }
+    }
+    lines.join("\n")
+}
+
+fn repo_commit_sha(value: &Value) -> Option<String> {
+    value
+        .get("commit_sha")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|sha| !sha.is_empty() && sha.len() <= 64)
+        .map(str::to_owned)
 }
 
 fn parse_source_card(card: &Value) -> Option<Evidence> {
@@ -1207,5 +1557,216 @@ mod tests {
         assert_eq!(documents[0].url, "https://example.com/docs");
         assert_eq!(documents[0].text, "focused one\n\nfocused two");
         assert_eq!(documents[0].sha256.len(), 64);
+    }
+
+    #[test]
+    fn search_options_map_context_size_and_pass_through_filters() {
+        let options = SearchOptions {
+            query: " cargo-cleanme repository ".into(),
+            intent: Some("docs".into()),
+            freshness: Some("month".into()),
+            include_domains: vec![
+                "Docs.RS".into(),
+                "https://github.com".into(),
+                "github.com/path".into(),
+                "github.com".into(),
+            ],
+            exclude_domains: vec!["pinterest.com".into(), "bad host".into()],
+            language: Some("en".into()),
+            region: Some("us".into()),
+            context_size: Some("high".into()),
+            max_results: None,
+            excerpt_count: None,
+        };
+        let arguments = search_arguments(&options);
+        assert_eq!(arguments["query"], "cargo-cleanme repository");
+        assert_eq!(arguments["intent"], "docs");
+        assert_eq!(arguments["freshness"], "month");
+        assert_eq!(arguments["language"], "en");
+        assert_eq!(arguments["region"], "us");
+        assert_eq!(
+            arguments["include_domains"],
+            json!(["docs.rs", "github.com"])
+        );
+        assert_eq!(arguments["exclude_domains"], json!(["pinterest.com"]));
+        assert_eq!(arguments["max_results"].as_u64(), Some(10));
+        assert_eq!(arguments["excerpt_count"].as_u64(), Some(3));
+        assert_eq!(arguments["response_detail"], "compact");
+
+        for (context_size, results, excerpts) in [("low", 4, 1), ("medium", 8, 2), ("high", 10, 3)]
+        {
+            let arguments = search_arguments(&SearchOptions {
+                query: "q".into(),
+                context_size: Some(context_size.into()),
+                ..SearchOptions::default()
+            });
+            assert_eq!(arguments["max_results"].as_u64(), Some(results));
+            assert_eq!(arguments["excerpt_count"].as_u64(), Some(excerpts));
+        }
+
+        let arguments = search_arguments(&SearchOptions {
+            query: "q".into(),
+            context_size: Some("low".into()),
+            max_results: Some(50),
+            excerpt_count: Some(9),
+            ..SearchOptions::default()
+        });
+        assert_eq!(arguments["max_results"].as_u64(), Some(10));
+        assert_eq!(arguments["excerpt_count"].as_u64(), Some(3));
+
+        let arguments = search_arguments(&SearchOptions {
+            query: "q".into(),
+            ..SearchOptions::default()
+        });
+        assert_eq!(arguments["max_results"].as_u64(), Some(8));
+        assert_eq!(arguments["excerpt_count"].as_u64(), Some(2));
+        assert!(arguments.get("intent").is_none());
+        assert!(arguments.get("include_domains").is_none());
+        assert!(arguments.get("exclude_domains").is_none());
+    }
+
+    #[test]
+    fn domain_filters_drop_invalid_duplicates_and_cap_the_list() {
+        let domains = vec![
+            "Docs.RS".to_string(),
+            "docs.rs".to_string(),
+            "https://github.com".into(),
+            "github.com/path".into(),
+            "github.com:443".into(),
+            "user@example.com".into(),
+            "-bad.example".into(),
+            "bad_.example".into(),
+            "example.com".into(),
+            "example.com.".into(),
+        ];
+        assert_eq!(sanitized_domains(&domains), vec!["docs.rs", "example.com"]);
+        let many: Vec<String> = (0..40).map(|index| format!("d{index}.example")).collect();
+        assert_eq!(sanitized_domains(&many).len(), MAX_SEARCH_DOMAINS);
+    }
+
+    #[test]
+    fn repository_locators_accept_known_hosts_and_reject_invalid_names() {
+        assert_eq!(
+            RepoLocator::new("gh", "dbowm91", "cargo-cleanme").unwrap(),
+            RepoLocator {
+                host: "github".into(),
+                owner: "dbowm91".into(),
+                repo: "cargo-cleanme".into()
+            }
+        );
+        for (alias, host) in [
+            ("github", "github"),
+            ("gh", "github"),
+            ("gitlab", "gitlab"),
+            ("gl", "gitlab"),
+            ("codeberg", "codeberg"),
+            ("cb", "codeberg"),
+            ("gitea", "gitea"),
+            ("forgejo", "forgejo"),
+        ] {
+            assert_eq!(RepoLocator::new(alias, "owner", "repo").unwrap().host, host);
+        }
+        let nested = RepoLocator::new("gitlab", "group/sub-group/owner", "repo").unwrap();
+        assert_eq!(nested.owner, "group/sub-group/owner");
+
+        assert!(RepoLocator::new("bitbucket", "owner", "repo").is_err());
+        assert!(RepoLocator::new("github.com", "owner", "repo").is_err());
+        assert!(RepoLocator::new("github", "owner/extra", "repo").is_err());
+        assert!(RepoLocator::new("github", "bad owner", "repo").is_err());
+        assert!(RepoLocator::new("github", "-bad", "repo").is_err());
+        assert!(RepoLocator::new("github", "owner", "repo/name").is_err());
+        assert!(RepoLocator::new("github", "owner", "..").is_err());
+        assert!(RepoLocator::new("github", &"a".repeat(129), "repo").is_err());
+        assert!(RepoLocator::new("github", "owner", &"a".repeat(129)).is_err());
+        assert!(
+            RepoLocator::new(
+                "gitlab",
+                &format!("{}/{}", "a".repeat(100), "b".repeat(101)),
+                "repo"
+            )
+            .is_err()
+        );
+        assert!(RepoLocator::new("gitlab", "group/../owner", "repo").is_err());
+    }
+
+    #[test]
+    fn repository_paths_reject_absolute_traversal_and_oversize_values() {
+        assert!(valid_repo_path("README.md"));
+        assert!(valid_repo_path("src/lib.rs"));
+        assert!(!valid_repo_path("/etc/passwd"));
+        assert!(!valid_repo_path("src/../../secret"));
+        assert!(!valid_repo_path("src\\main.rs"));
+        assert!(!valid_repo_path(""));
+        assert!(!valid_repo_path(&"a".repeat(MAX_REPO_PATH_CHARS + 1)));
+        assert_eq!(repo_fetch_limit(0), REPO_FETCH_MIN_CHARS);
+        assert_eq!(repo_fetch_limit(4_000), 4_000);
+        assert_eq!(repo_fetch_limit(usize::MAX), REPO_FETCH_MAX_CHARS);
+    }
+
+    #[test]
+    fn repository_results_are_bounded_and_keep_commit_metadata() {
+        let locator = RepoLocator::new("gh", "owner", "repo").unwrap();
+        let map_arguments = repo_map_arguments(&locator);
+        assert_eq!(map_arguments["host"], "github");
+        assert_eq!(map_arguments["owner"], "owner");
+        assert_eq!(map_arguments["repo"], "repo");
+        assert_eq!(map_arguments["response_detail"], "compact");
+        assert_eq!(map_arguments["max_entries"].as_u64(), Some(200));
+        assert_eq!(map_arguments["max_depth"].as_u64(), Some(3));
+        assert_eq!(map_arguments["include_ci"], true);
+        assert_eq!(map_arguments["include_security"], true);
+
+        let fetch_arguments = repo_fetch_arguments(&locator, "README.md", 4_000);
+        assert_eq!(fetch_arguments["path"], "README.md");
+        assert_eq!(fetch_arguments["max_chars"].as_u64(), Some(4_000));
+        assert_eq!(fetch_arguments["response_detail"], "compact");
+
+        let oversized = "x".repeat(MAX_REPO_MAP_BYTES + 64);
+        let map = parse_repo_map(&json!({
+            "text": oversized,
+            "commit_sha": "c33350191a17e5a1dea04f52f3f12dad645450d6",
+            "entries": [{"kind": "file", "path": "README.md"}]
+        }));
+        assert_eq!(map.text.len(), MAX_REPO_MAP_BYTES);
+        assert_eq!(
+            map.commit_sha.as_deref(),
+            Some("c33350191a17e5a1dea04f52f3f12dad645450d6")
+        );
+        assert_eq!(map.entries, 1);
+
+        let multibyte = parse_repo_map(&json!({"text": "é".repeat(MAX_REPO_MAP_BYTES)}));
+        assert!(multibyte.text.len() <= MAX_REPO_MAP_BYTES);
+        assert!(multibyte.text.chars().count() < MAX_REPO_MAP_BYTES);
+        assert!(multibyte.text.ends_with('é'));
+
+        let rendered = parse_repo_map(&json!({
+            "entries": [
+                {"kind": "file", "path": "src/lib.rs"},
+                {"kind": "directory", "path": "src"}
+            ]
+        }));
+        assert_eq!(rendered.entries, 2);
+        assert!(rendered.text.contains("file src/lib.rs"));
+        assert!(rendered.commit_sha.is_none());
+
+        let file = parse_repo_file(
+            &json!({"text": "y".repeat(900), "commit_sha": "def456"}),
+            "README.md",
+            REPO_FETCH_MIN_CHARS,
+        )
+        .unwrap();
+        assert_eq!(file.text.chars().count(), REPO_FETCH_MIN_CHARS);
+        assert_eq!(file.path, "README.md");
+        assert_eq!(file.commit_sha.as_deref(), Some("def456"));
+
+        let nested = parse_repo_file(
+            &json!({"document": {"text": "nested"}}),
+            "docs/a.md",
+            REPO_FETCH_MIN_CHARS,
+        )
+        .unwrap();
+        assert_eq!(nested.text, "nested");
+        assert!(parse_repo_file(&json!({"fetched": false}), "README.md", 500).is_err());
+        assert!(parse_repo_file(&json!({"text": "   "}), "README.md", 500).is_err());
     }
 }

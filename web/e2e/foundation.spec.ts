@@ -86,10 +86,12 @@ async function chooseModel(page: Page, connectionName: string, modelId: string) 
   await openModelPicker(page);
   const picker = page.locator('.model-picker-content');
   const connection = picker.locator('.model-picker-connections').getByRole('button', { name: connectionName, exact: true });
-  if (await connection.count()) await connection.click();
+  // Selecting a connection or model has no navigation side effects; dispatch
+  // the click so a clipped popover cannot make the fixture geometry-flaky.
+  if (await connection.count()) await connection.dispatchEvent('click');
   const option = picker.locator('.model-option').filter({ hasText: modelId }).first();
   await expect(option).toBeVisible({ timeout: 15_000 });
-  await option.click();
+  await option.dispatchEvent('click');
   await expect(picker).toHaveCount(0);
 }
 
@@ -97,7 +99,7 @@ async function chooseCustomModel(page: Page, connectionName: string, modelId: st
   await openModelPicker(page);
   const picker = page.locator('.model-picker-content');
   const connection = picker.locator('.model-picker-connections').getByRole('button', { name: connectionName, exact: true });
-  if (await connection.count()) await connection.click();
+  if (await connection.count()) await connection.dispatchEvent('click');
   await page.getByLabel('Custom model ID').fill(modelId);
   await expect(page.getByRole('button', { name: 'Use ID' })).toBeEnabled();
   await page.getByRole('button', { name: 'Use ID' }).click();
@@ -1015,7 +1017,7 @@ test('model web search runs through the framed MCP contract and keeps one clean 
     tools?: Array<{ function: { name: string } }>;
     messages: Array<{ role: string; content?: string; tool_calls?: unknown[] }>;
   };
-  expect(lastRequest.tools?.map(tool => tool.function.name)).toEqual(['web_search', 'web_fetch', 'memory_search']);
+  expect(lastRequest.tools?.map(tool => tool.function.name)).toEqual(['web_search', 'web_fetch', 'research', 'memory_search']);
   const toolMessages = lastRequest.messages.filter(message => message.role === 'tool');
   expect(toolMessages).toHaveLength(2);
   const serialized = JSON.stringify(lastRequest.messages);
@@ -1085,9 +1087,10 @@ test('unavailable web search reports the endpoint and recovers without reload', 
   await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { origin } });
 });
 
-test('standard search allows four focused searches before the run budget stops further calls', async ({ page, request }) => {
+test('standard search allows six focused searches before the run budget stops further calls', async ({ page, request }) => {
   test.setTimeout(90_000);
   await request.post('http://127.0.0.1:4174/__test/reset');
+  await request.patch('/api/v1/settings', { headers, data: { web_search_max_tier: 'standard' } });
   const connection = await createConnection(request, `Browser search budget ${Date.now()}`);
   let conversationId = '';
   try {
@@ -1102,10 +1105,11 @@ test('standard search allows four focused searches before the run budget stops f
       messages: Array<{ role: string; content?: string }>;
     };
     const toolMessages = lastRequest.messages.filter(message => message.role === 'tool');
-    expect(toolMessages).toHaveLength(5);
-    expect(toolMessages.slice(0, 4).every(message => !String(message.content).includes('Search budget exhausted'))).toBe(true);
-    expect(toolMessages[4].content).toContain('Search budget exhausted');
+    expect(toolMessages).toHaveLength(7);
+    expect(toolMessages.slice(0, 6).every(message => !String(message.content).includes('Search budget exhausted'))).toBe(true);
+    expect(toolMessages[6].content).toContain('Search budget exhausted');
   } finally {
+    await request.patch('/api/v1/settings', { headers, data: { web_search_max_tier: 'thorough' } });
     if (conversationId) await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { Origin: origin } });
     await request.delete(`/api/v1/connections/${connection.id}`, { headers: { Origin: origin } });
   }

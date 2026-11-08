@@ -318,7 +318,7 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     const toolMessages = body.messages.filter(message => message.role === 'tool');
     response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
     response.flushHeaders();
-    if (toolMessages.length < 5) {
+    if (toolMessages.length < 7) {
       const call = { id: `call_budget_${toolMessages.length + 1}`, type: 'function', function: { name: 'web_search', arguments: JSON.stringify({ query: `budget fixture ${toolMessages.length + 1}` }) } };
       response.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, ...call }] } }] })}\n\n`);
       await wait(20);

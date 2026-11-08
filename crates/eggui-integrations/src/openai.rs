@@ -72,6 +72,9 @@ pub struct ChatRequest {
     pub temperature: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<ToolDefinition>>,
+    /// M009: `"none"` forces a final answer; omitted means `auto` when tools exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<String>,
     /// When set, the provider starts its event sequence at this number (Integration M002 multi-round runs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_sequence: Option<u64>,
@@ -84,6 +87,7 @@ impl ChatRequest {
             messages,
             temperature,
             tools: None,
+            tool_choice: None,
             next_sequence: None,
         }
     }
@@ -187,7 +191,7 @@ struct WireChatRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<&'a [ToolDefinition]>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tool_choice: Option<&'static str>,
+    tool_choice: Option<&'a str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -307,7 +311,11 @@ async fn stream_chat_task(
         }
     };
     let tools = request.tools.as_deref();
-    let tool_choice = if tools.is_some() { Some("auto") } else { None };
+    let tool_choice =
+        request
+            .tool_choice
+            .as_deref()
+            .or(if tools.is_some() { Some("auto") } else { None });
     let payload = WireChatRequest {
         model: &request.model,
         messages: &request.messages,
@@ -455,6 +463,7 @@ async fn stream_chat_task(
                             finish_reason,
                             final_text: None,
                             research_paper: None,
+                            gaps: Vec::new(),
                         },
                     )
                     .await;
@@ -1351,6 +1360,7 @@ mod tests {
             assert_eq!(probe.chat_user_agent, "EggUI/0.1");
             assert!(probe.include_usage);
             assert!(!probe.has_tools);
+            assert!(probe.tool_choice.is_none());
         }
 
         let disabled = ProviderConnection::from_input(crate::catalog::ConnectionInput {
@@ -1473,11 +1483,12 @@ mod tests {
                     parameters: json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}),
                 },
             }]),
+            tool_choice: None,
             next_sequence: None,
         };
         let mut toolish = provider
             .stream_chat(
-                disabled,
+                disabled.clone(),
                 tool_request,
                 "run-go-tools".into(),
                 "conversation-test".into(),
@@ -1505,6 +1516,32 @@ mod tests {
             let probe = probe.lock().await;
             assert!(probe.has_tools);
             assert_eq!(probe.tool_choice.as_deref(), Some("auto"));
+        }
+
+        let mut finalization = provider
+            .stream_chat(
+                disabled,
+                ChatRequest {
+                    model: "glm-5.3-flash".into(),
+                    messages: vec![ChatMessage {
+                        role: "user".into(),
+                        content: serde_json::json!("answer now"),
+                        ..Default::default()
+                    }],
+                    temperature: None,
+                    tools: None,
+                    tool_choice: Some("none".into()),
+                    next_sequence: None,
+                },
+                "run-go-finalize".into(),
+                "conversation-test".into(),
+            )
+            .unwrap();
+        while finalization.recv().await.is_some() {}
+        {
+            let probe = probe.lock().await;
+            assert!(!probe.has_tools);
+            assert_eq!(probe.tool_choice.as_deref(), Some("none"));
         }
         server.abort();
     }

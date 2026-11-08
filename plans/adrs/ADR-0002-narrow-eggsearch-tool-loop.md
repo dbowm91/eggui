@@ -1,6 +1,6 @@
 # ADR-0002 — Narrow server-owned Eggsearch tool loop
 
-Status: accepted as a planning decision (2026-11-06); the conversation-flag defaults-off clause is superseded by ADR-0004 (2026-11-07), and the 2-search/2-fetch/4-round caps plus server execution ceiling are superseded by ADR-0005 (2026-11-07). This authorizes Integration M002 and the provider tool-call decoding in Provider M003. It does not claim the owner has run a live OpenCode Go smoke, and it does not authorize generic MCP, a plugin runtime, or model-controlled network access.
+Status: accepted as a planning decision (2026-11-06); the conversation-flag defaults-off clause is superseded by ADR-0004 (2026-11-07), and the 2-search/2-fetch/4-round caps plus server execution ceiling are superseded by ADR-0005 (2026-11-07). The two-function allowlist and fixed caps for regular web search are superseded by ADR-0009 (2026-11-08); the trust-boundary, URL, tool-execution, and cancellation rules remain in force. This authorizes Integration M002 and the provider tool-call decoding in Provider M003. It does not claim the owner has run a live OpenCode Go smoke, and it does not authorize generic MCP, a plugin runtime, or model-controlled network access.
 
 Related: `plans/000-long-term-specification.md` trust-boundary invariant, `plans/adrs/ADR-0001-local-first-rust-server-and-compiled-web-ui.md`, `plans/implementation/integration/001-eggsearch-web-evidence.md`, `architecture/search-integration.md`, `architecture/generation-event-v1.md`.
 
