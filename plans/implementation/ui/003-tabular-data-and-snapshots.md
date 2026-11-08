@@ -2,7 +2,7 @@
 
 Status: **blocked** by In-chat UI M001. M002 is an interface dependency for shared rendering, not a hard prerequisite for the data engine.
 
-Repository baseline: `251b3a4ce97c49f9774a036d2a7d0a0496ddf7e0` on `main`; reassess immediately before implementation.
+Repository baseline: `5323261` on `main` when the plan was imported; reassessed at implementation start (schema 11, export format 3, next migration 0012).
 
 Source roadmap: [`plans/subsystems/in-chat-ui-roadmap.md`](../../subsystems/in-chat-ui-roadmap.md)
 
@@ -38,7 +38,7 @@ Inspected at the baseline above.
 - `provider_content` sends text and image parts only (`crates/eggui-server/src/main.rs:2381-2418`). Non-image attachments are stored but invisible to the model.
 - `GET /api/v1/attachments/{id}` returns the stored bytes (`crates/eggui-server/src/main.rs:632`). The browser already uses it for downloads and image previews.
 - `messageContent` and `messageAttachments` ignore unknown part types (`web/src/lib/app-state.svelte.ts:961-978`).
-- The export format is 2 (`crates/eggui-store/src/lib.rs:400-413`, `:1467`). `ExportData` contains conversations, branches, messages, runs, events, folders, and folder assignments.
+- The export format is 3 (`crates/eggui-store/src/lib.rs:400-413`, `:1467`). `ExportData` contains conversations, branches, messages, runs, events, folders, folder assignments, and memories.
 - There is no worker in `web/src`, no CSV/JSON parser dependency, and no snapshots table. `web/vite.config.ts` has no worker configuration; Vite supports `new Worker(new URL(...), {type:"module"})` without a plugin.
 - The CSP has `script-src 'self'` and `connect-src 'self'` (`crates/eggui-server/src/main.rs:2667`). A same-origin module worker is allowed; `eval`/`new Function`/WASM are not.
 
@@ -151,7 +151,7 @@ Rules:
 
 ### 6.5 Snapshots
 
-Migration (next after the shipped schema; at the baseline `0009_widget_snapshots.sql`):
+Migration (next after the shipped schema; at the baseline `0013_widget_snapshots.sql`):
 
 ```sql
 CREATE TABLE message_widget_snapshots (
@@ -176,7 +176,7 @@ CREATE TABLE message_widget_snapshots (
 
 ### 6.6 Export and import
 
-- `ExportData` gains `widget_snapshots`. The exporter writes format 3 when any snapshot exists; otherwise it keeps the existing conditional (1 or 2). The importer accepts 1, 2, and 3. Format 3 without snapshots is allowed.
+- `ExportData` gains `widget_snapshots`. The exporter writes format 4 when any snapshot exists; otherwise it keeps the existing conditional (1, 2, or 3). The importer accepts 1, 2, 3, and 4. Format 4 without snapshots is allowed.
 - Import validates message ids, widget ids, hashes, column/row caps, and total size. A snapshot whose message is absent is dropped with a counted warning, not a hard failure.
 - No attachment bytes are added to the export. A query chart remains readable through its snapshot after import; a "View query" disclosure explains the original source.
 
@@ -211,7 +211,7 @@ Acceptance evidence: a query chart renders from a CSV fixture; the same chart re
 
 ### Work package D — snapshots and export
 
-Required changes: migration, store methods, API route, conversation-load integration, export format 3, import validation.
+Required changes: migration, store methods, API route, conversation-load integration, export format 4, import validation.
 
 Acceptance evidence: export/import round-trip with a snapshot; import of format 2 without snapshots; a snapshot with a bad hash is ignored; a deleted message cascades; a 256 KiB+ snapshot is rejected.
 
@@ -236,7 +236,7 @@ Acceptance evidence: every text cell is a text node; no CSP error; axe has no se
 
 - One new table; no change to `messages`, `runs`, `run_events`, or attachments.
 - One additive chart field (`data.query`). A M001 reader that sees it fails that chart with "data queries are not enabled"; the stored text is unchanged.
-- Export format 3; import accepts 1, 2, 3. Older binaries reject format 3, consistent with the existing format rule.
+- Export format 4; import accepts 1, 2, 3, and 4. Older binaries reject format 4, consistent with the existing format rule.
 - No CSP change. No new runtime. The worker asset is same-origin and embedded in the build.
 - The 768 KiB attachment cap is unchanged. A user who needs more data is out of scope for this milestone.
 - `text/plain` remains the stored type for CSV/TSV/JSON; the plan does not add new MIME types or upload paths.
@@ -277,7 +277,7 @@ Record the worker chunk size and the 10,000-row timing. Build the frontend befor
 
 ## 12. Documentation updates
 
-`architecture/in-chat-ui.md` (profile, transform, worker, snapshots, caps), `architecture/attachments.md` (profiling and the 768 KiB boundary), `architecture/search-and-export.md` (format 3), `architecture/supported-features.md`, and the subsystem roadmap/registry at closure. State that no general code execution exists.
+`architecture/in-chat-ui.md` (profile, transform, worker, snapshots, caps), `architecture/attachments.md` (profiling and the 768 KiB boundary), `architecture/search-and-export.md` (format 4), `architecture/supported-features.md`, and the subsystem roadmap/registry at closure. State that no general code execution exists.
 
 ## 13. Acceptance criteria
 

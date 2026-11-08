@@ -2,7 +2,7 @@
 
 Status: **blocked** by In-chat UI M001. ADR-0010 is accepted and authorizes this milestone. This is the largest milestone in the subsystem; do not start it until the M001 segment contract is frozen.
 
-Repository baseline: `251b3a4ce97c49f9774a036d2a7d0a0496ddf7e0` on `main`; reassess immediately before implementation.
+Repository baseline: `5323261` on `main` when the plan was imported; reassessed at implementation start (schema 11, export format 3, next migration 0012).
 
 Source roadmap: [`plans/subsystems/in-chat-ui-roadmap.md`](../../subsystems/in-chat-ui-roadmap.md)
 
@@ -43,7 +43,7 @@ Inspected at the baseline above.
 - `Cargo.toml` has `reqwest` (rustls, json), `url`, `toml`, `serde_json`, and `tokio`. It has no `rmcp` or MCP client. `crates/eggui-integrations` already has a hardened provider HTTP pattern (redirects disabled, decompression disabled, bounded bodies).
 - `web/package.json` has no `@modelcontextprotocol/ext-apps`. Svelte 5 and Vite 6 are the frontend baseline.
 - `plugins.toml` does not exist. `providers.toml` is the precedent for a private config file (0600) kept out of exports.
-- Export format is 2 at the baseline (`crates/eggui-store/src/lib.rs:400-413`); M003 may make it 3. This plan adds a new event and part, so it needs the next format after the shipped one.
+- Export format is 3 at the baseline (`crates/eggui-store/src/lib.rs:400-413`); M003 makes it 4. This plan adds a new event and part, so it needs the next format after the shipped one (5).
 
 ## 4. Invariants that must not regress
 
@@ -141,7 +141,7 @@ All routes are same-origin and inherit the existing Host/Origin checks.
 
 ### 6.4 Tool advertisement and loop
 
-- Add `conversations.model_plugins INTEGER NOT NULL DEFAULT 0` in the next migration after the shipped schema. Default off. Include it in the summary/detail/PATCH and export with `serde(default)`.
+- Add `conversations.model_plugins INTEGER NOT NULL DEFAULT 0` in `crates/eggui-store/migrations/0014_conversation_model_plugins.sql`, the next migration after M003. Default off. Include it in the summary/detail/PATCH and export with `serde(default)`.
 - With the flag off, the request contains no plugin tools and no plugin is contacted for tool execution. Historical widget parts still render read-only from an enabled plugin, or fall back if it is absent. The flag governs new-run tool advertisement, not the display of stored widgets.
 - With the flag on, advertise only tools from enabled, connected plugins whose `_meta.ui.visibility` includes `model` (or is absent, which defaults to model+app). Namespace as `plugin__<id>__<tool>`; reject a name collision or a name longer than 128 characters.
 - Tool descriptions are capped at 2,048 characters and stripped of control characters. Parameter schemas are passed through only if they are a JSON object and under 128 KiB; otherwise the tool is not advertised and the UI shows why.
@@ -274,7 +274,7 @@ The second listener has no cookies and no session state beyond the in-memory san
 
 ### 6.10 Export, import and replay
 
-- Export format becomes the next version after the shipped one (at least 3). Include `widget_ready` events and `widget` parts. The importer accepts every earlier format and leaves widget data absent.
+- Export format becomes 5 after M003. Include `widget_ready` events and `widget` parts. The importer accepts every earlier format and leaves widget data absent.
 - Do not export plugin config, credentials, or widget HTML.
 - Import validates plugin ids, resource URIs, part sizes, and event sequences; unknown plugins render the fallback. A malformed widget part is dropped with a counted warning, not a hard failure.
 - Replay never re-calls a plugin. The stored `widget_ready` event and part are the only sources for rendering.

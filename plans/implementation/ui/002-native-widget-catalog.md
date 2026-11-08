@@ -2,7 +2,7 @@
 
 Status: **blocked** by In-chat UI M001. Do not start until the chart descriptor and segment renderer are frozen.
 
-Repository baseline: `251b3a4ce97c49f9774a036d2a7d0a0496ddf7e0` on `main`; reassess immediately before implementation.
+Repository baseline: `5323261` on `main` when the plan was imported; reassessed at implementation start (schema 11, export format 3, next migration 0012).
 
 Source roadmap: [`plans/subsystems/in-chat-ui-roadmap.md`](../../subsystems/in-chat-ui-roadmap.md)
 

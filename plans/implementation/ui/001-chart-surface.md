@@ -2,7 +2,7 @@
 
 Status: **ready**. No implementation has started; this plan is the handoff.
 
-Repository baseline: `251b3a4ce97c49f9774a036d2a7d0a0496ddf7e0` on `main`; the working tree was clean at planning time. Reassess the baseline immediately before implementation.
+Repository baseline: `5323261` on `main` when the plan was imported; reassessed at implementation start (schema 11, export format 3, next migration 0012).
 
 Source roadmap: [`plans/subsystems/in-chat-ui-roadmap.md`](../../subsystems/in-chat-ui-roadmap.md)
 
@@ -37,7 +37,7 @@ Inspected at the baseline above.
 - Markdown is rendered by a single `markdown-it` instance with `html: false`, KaTeX MathML output, and DOMPurify `USE_PROFILES: { html: true, mathMl: true }` (`web/src/lib/markdown.ts:23-55`). The fence rule wraps every fenced block in a code block with a copy button (`markdown.ts:32-34`).
 - Every message is rendered through one `{@html app.renderMessage(content)}` (`web/src/lib/components/chat/MessageItem.svelte:42`); the live message uses the same path (`web/src/lib/components/chat/MessageList.svelte:48`).
 - `messageContent` joins only parts with a `text` field (`web/src/lib/app-state.svelte.ts:961-968`). `messageAttachments` filters `type === "attachment"` (`:970-978`).
-- The assistant message is materialized from `TextDelta`/`ReasoningDelta` events and written as one text part (`crates/eggui-store/src/lib.rs:1377-1396`). `SCHEMA_VERSION` is 7; the next migration is `0008`.
+- The assistant message is materialized from `TextDelta`/`ReasoningDelta` events and written as one text part (`crates/eggui-store/src/lib.rs:1377-1396`). `SCHEMA_VERSION` is 11; the next migration is `0012`.
 - `conversations` already has `instructions` and `model_web_search`; PATCH and export/import handle both (`crates/eggui-store/src/lib.rs:595-652`, `:487-489`).
 - The provider request builder emits text and image parts only (`crates/eggui-server/src/main.rs:2381-2418`). The prompt is assembled from the selected branch, instructions, and evidence; there is no UI-format instruction today.
 - The application-shell CSP is `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'` (`crates/eggui-server/src/main.rs:2667`).
@@ -83,7 +83,7 @@ OUT:
 
 ### 6.1 Conversation flag and API
 
-Add `conversations.model_ui INTEGER NOT NULL DEFAULT 1` in the next migration after the shipped schema. At the baseline that is `crates/eggui-store/migrations/0008_conversation_model_ui.sql`; if another milestone lands first, use the next number and update `SCHEMA_VERSION`.
+Add `conversations.model_ui INTEGER NOT NULL DEFAULT 1` in the next migration after the shipped schema. At the baseline that is `crates/eggui-store/migrations/0012_conversation_model_ui.sql`; if another milestone lands first, use the next number and update `SCHEMA_VERSION`.
 
 - Include `model_ui` in `ConversationSummary`, conversation detail, and PATCH. Default on for new and existing conversations.
 - Export writes the flag with `serde(default = "default_true")`; import of an older bundle leaves it on.
