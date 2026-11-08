@@ -19,6 +19,18 @@ import {
   exportBundle,
   importBundle,
   conversation as fetchConversation,
+  conversationWidgetSnapshots,
+  writeWidgetSnapshot as writeWidgetSnapshotApi,
+  plugins as fetchPlugins,
+  addPlugin as addPluginApi,
+  patchPlugin as patchPluginApi,
+  deletePlugin as deletePluginApi,
+  testPlugin as testPluginApi,
+  pluginTools as fetchPluginTools,
+  pluginUiResource as fetchPluginUiResource,
+  callPluginTool as callPluginToolApi,
+  createPluginUiSession,
+  releasePluginUiSession as releasePluginUiSessionApi,
   createConversation,
   createIncognitoSession,
   startIncognitoRun,
@@ -77,8 +89,19 @@ import {
   type MemoryScope,
   type MemorySourceRef,
   type MemoryStatusOverview,
+  type PluginAddInput,
+  type PluginCallResult,
+  type PluginPatchInput,
+  type PluginSummary,
+  type PluginTool,
+  type PluginTools,
+  type PluginUiSession,
   type ResearchBundlePart,
   type WebSearchTier,
+  type WidgetPart,
+  type WidgetSnapshot,
+  type WidgetSnapshotInput,
+  type WidgetSnapshotRow,
   type WorkEvent
 } from './api';
 import { toasts } from './toasts.svelte';
@@ -124,6 +147,12 @@ import {
   messageIncomplete as parseMessageIncomplete,
   messageResearchBundles as parseMessageResearchBundles
 } from './message-parts';
+import {
+  messageCopyText as parseMessageCopyText,
+  messageSourceText as parseMessageSourceText
+} from './markdown-segments';
+import { liveWidgetPart, parseWidgetParts, MAX_MESSAGE_WIDGETS } from './plugins';
+import { clearWidgetConsent } from './plugin-bridge';
 import { workEventsByAspect as groupWorkEventsByAspect } from './work-events';
 
 type ConnectionForm = {
@@ -159,6 +188,67 @@ const emptyConnectionForm = (): ConnectionForm => ({
   send_opencode_session: false
 });
 
+function afterFrame(callback: () => void) {
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(callback);
+  else setTimeout(callback, 0);
+}
+
+function isSnapshotScalar(value: unknown): value is string | number | boolean | null {
+  return value === null || typeof value === 'string' || typeof value === 'boolean'
+    || (typeof value === 'number' && Number.isFinite(value));
+}
+
+function sanitizeWidgetSnapshot(value: unknown): WidgetSnapshot | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const candidate = value as Partial<WidgetSnapshot>;
+  if (typeof candidate.message_id !== 'string' || !candidate.message_id || candidate.message_id.length > 200) return null;
+  if (typeof candidate.widget_id !== 'string' || !/^chart-[0-9a-f]{16}$/.test(candidate.widget_id)) return null;
+  if (typeof candidate.spec_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(candidate.spec_sha256)) return null;
+  if (!Array.isArray(candidate.columns) || candidate.columns.length > 64) return null;
+  const columns = candidate.columns.filter((column): column is string => typeof column === 'string' && column.length > 0 && column.length <= 128);
+  if (columns.length !== candidate.columns.length || new Set(columns).size !== columns.length) return null;
+  if (!Array.isArray(candidate.rows) || candidate.rows.length > 2_000) return null;
+  const rows: WidgetSnapshotRow[] = [];
+  for (const row of candidate.rows) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
+    const clean: WidgetSnapshotRow = Object.create(null) as WidgetSnapshotRow;
+    for (const [key, cell] of Object.entries(row as Record<string, unknown>)) {
+      if (!columns.includes(key) || !isSnapshotScalar(cell)) return null;
+      clean[key] = cell;
+    }
+    rows.push(clean);
+  }
+  if (typeof candidate.row_count !== 'number' || !Number.isInteger(candidate.row_count)
+    || candidate.row_count < 0 || candidate.row_count > 2_000 || rows.length > candidate.row_count) return null;
+  if (candidate.truncated !== true && candidate.truncated !== false) return null;
+  if (!candidate.truncated && candidate.row_count !== rows.length) return null;
+  if (typeof candidate.computed_at_ms !== 'number' || !Number.isFinite(candidate.computed_at_ms)) return null;
+  if (JSON.stringify(columns).length + JSON.stringify(rows).length > 256 * 1024) return null;
+  return {
+    message_id: candidate.message_id,
+    widget_id: candidate.widget_id,
+    spec_sha256: candidate.spec_sha256,
+    columns,
+    rows,
+    row_count: candidate.row_count,
+    truncated: candidate.truncated,
+    computed_at_ms: candidate.computed_at_ms
+  };
+}
+
+function sanitizeWidgetSnapshots(value: unknown): Record<string, WidgetSnapshot> {
+  const snapshots: Record<string, WidgetSnapshot> = Object.create(null) as Record<string, WidgetSnapshot>;
+  if (!Array.isArray(value)) return snapshots;
+  for (const item of value.slice(0, 200)) {
+    const snapshot = sanitizeWidgetSnapshot(item);
+    if (!snapshot) continue;
+    const key = `${snapshot.message_id}:${snapshot.widget_id}`;
+    if (snapshots[key]) continue;
+    snapshots[key] = snapshot;
+  }
+  return snapshots;
+}
+
 export class AppState {
   online = $state(false);
   booting = $state(true);
@@ -183,6 +273,9 @@ export class AppState {
   messageDraft = $state('');
   activeRun = $state<Run | null>(null);
   liveText = $state('');
+  widgetSnapshots = $state<Record<string, WidgetSnapshot>>({});
+  /** Live plugin widgets emitted by `widget_ready` during the current run. */
+  liveWidgets = $state<WidgetPart[]>([]);
   liveReasoning = $state('');
   usage = $state<{ input: number | null; output: number | null }>({ input: null, output: null });
   runError = $state('');
@@ -253,6 +346,13 @@ export class AppState {
   contextPanel = $state<'instructions' | 'sources' | 'details' | null>(null);
   memoryToggleBusy = $state(false);
 
+  plugins = $state<PluginSummary[]>([]);
+  pluginsLoading = $state(false);
+  pluginsError = $state('');
+  pluginAddBusy = $state(false);
+  pluginBusyId = $state('');
+  pluginsLoaded = $state(false);
+
   incognitoActive = $state(false);
   /**
    * Bearer-like secret. In-memory only: never render it, put it in the URL or
@@ -306,9 +406,11 @@ export class AppState {
   private bufferedText = '';
   private bufferedReasoning = '';
   private renderScheduled = false;
+  private liveWidgetIds = new Set<string>();
   private draftSaveTimer: ReturnType<typeof setTimeout> | undefined;
   private generationPollTimer: ReturnType<typeof setInterval> | undefined;
   private monitorControllers = new Map<string, AbortController>();
+  private snapshotWrites = new Set<string>();
   private incognitoController: AbortController | null = null;
   private incognitoPendingEvents: GenerationEvent[] = [];
   private incognitoRenderScheduled = false;
@@ -334,6 +436,18 @@ export class AppState {
 
   get activeModels(): Model[] {
     return this.modelsByConnection[this.selectedConnectionId] ?? [];
+  }
+
+  get enabledPlugins(): PluginSummary[] {
+    return this.plugins.filter(plugin => plugin.enabled);
+  }
+
+  get connectedPluginCount(): number {
+    return this.plugins.filter(plugin => plugin.enabled && plugin.connected).length;
+  }
+
+  findPlugin(id: string): PluginSummary | undefined {
+    return this.plugins.find(plugin => plugin.id === id);
   }
 
   get contextBytes(): number {
@@ -471,6 +585,7 @@ export class AppState {
         this.loadConnections(),
         this.loadConversationList(),
         this.loadFolders(),
+        this.loadPlugins(),
         eggsearchStatus().then(status => this.applyEggsearchStatus(status)).catch(() => {
           this.eggsearchEnabled = false;
           this.eggsearchConfigured = false;
@@ -1526,11 +1641,16 @@ export class AppState {
     this.activeRun = null;
     this.liveText = '';
     this.liveReasoning = '';
+    this.liveWidgets = [];
+    this.liveWidgetIds.clear();
     this.runError = '';
     this.toolActivity = '';
     this.webEvidence = [];
     this.selectedEvidenceIds = [];
     this.webWarnings = [];
+    this.widgetSnapshots = {};
+    this.snapshotWrites.clear();
+    clearWidgetConsent();
     this.contextPanel = null;
     this.editingTitle = false;
     this.titleDraft = '';
@@ -1543,7 +1663,12 @@ export class AppState {
       this.pendingAttachments = [];
     }
     try {
-      this.conversationDetail = await fetchConversation(id);
+      const [detail, snapshots] = await Promise.all([
+        fetchConversation(id),
+        conversationWidgetSnapshots(id).catch(() => [])
+      ]);
+      this.conversationDetail = detail;
+      this.widgetSnapshots = sanitizeWidgetSnapshots(snapshots);
       this.instructionsDraft = this.conversationDetail.conversation.instructions ?? '';
       this.webEvidence = await conversationEvidence(id).catch(() => []);
       const savedDraft = await getDraft(id);
@@ -1560,6 +1685,9 @@ export class AppState {
           void this.monitorRun(previousRun);
         } else {
           this.runFinishedAt = previousRun.updated_at_ms;
+          if (previousRun.status === 'interrupted') {
+            void this.replayRunWidgets(previousRun.id);
+          }
         }
       }
       document.title = `${this.conversationDetail.conversation.title} · EggUI`;
@@ -1581,6 +1709,8 @@ export class AppState {
     this.activeRun = null;
     this.liveText = '';
     this.liveReasoning = '';
+    this.liveWidgets = [];
+    this.liveWidgetIds.clear();
     this.runError = '';
     this.toolActivity = '';
     this.workEvents = [];
@@ -1588,6 +1718,9 @@ export class AppState {
     this.runFinishedAt = null;
     this.webEvidence = [];
     this.selectedEvidenceIds = [];
+    this.widgetSnapshots = {};
+    this.snapshotWrites.clear();
+    clearWidgetConsent();
     this.pendingAttachments = [];
     this.messageDraft = '';
     this.contextPanel = null;
@@ -1769,7 +1902,12 @@ export class AppState {
   async refreshCurrentConversation() {
     if (!this.selectedConversationId) return;
     const id = this.selectedConversationId;
-    this.conversationDetail = await fetchConversation(id);
+    const [detail, snapshots] = await Promise.all([
+      fetchConversation(id),
+      conversationWidgetSnapshots(id).catch(() => [])
+    ]);
+    this.conversationDetail = detail;
+    this.widgetSnapshots = sanitizeWidgetSnapshots(snapshots);
     this.webEvidence = await conversationEvidence(id).catch(() => this.webEvidence);
     document.title = `${this.conversationDetail.conversation.title} · EggUI`;
   }
@@ -1852,6 +1990,160 @@ export class AppState {
     }
   }
 
+  async toggleModelUi(checked: boolean) {
+    if (!this.selectedConversationId) return;
+    try {
+      await patchConversation(this.selectedConversationId, { model_ui: checked });
+      await this.refreshCurrentConversation();
+    } catch (cause) {
+      this.fail(cause);
+    }
+  }
+
+  async toggleModelPlugins(checked: boolean) {
+    if (!this.selectedConversationId) return;
+    try {
+      await patchConversation(this.selectedConversationId, { model_plugins: checked });
+      await this.refreshCurrentConversation();
+    } catch (cause) {
+      this.fail(cause);
+    }
+  }
+
+  async loadPlugins(): Promise<void> {
+    this.pluginsLoading = true;
+    this.pluginsError = '';
+    try {
+      this.plugins = await fetchPlugins();
+      this.pluginsLoaded = true;
+    } catch (cause) {
+      this.pluginsError = this.message(cause);
+    } finally {
+      this.pluginsLoading = false;
+    }
+  }
+
+  async addPlugin(input: PluginAddInput): Promise<PluginSummary | undefined> {
+    this.pluginAddBusy = true;
+    this.pluginsError = '';
+    try {
+      const created = await addPluginApi(input);
+      await this.loadPlugins();
+      return created;
+    } catch (cause) {
+      this.pluginsError = this.message(cause);
+      toasts.error(this.pluginsError);
+      return undefined;
+    } finally {
+      this.pluginAddBusy = false;
+    }
+  }
+
+  async updatePlugin(id: string, input: PluginPatchInput): Promise<PluginSummary | undefined> {
+    this.pluginBusyId = id;
+    this.pluginsError = '';
+    try {
+      const updated = await patchPluginApi(id, input);
+      await this.loadPlugins();
+      return updated;
+    } catch (cause) {
+      this.pluginsError = this.message(cause);
+      toasts.error(this.pluginsError);
+      return undefined;
+    } finally {
+      this.pluginBusyId = '';
+    }
+  }
+
+  async removePlugin(id: string): Promise<boolean> {
+    this.pluginBusyId = id;
+    this.pluginsError = '';
+    try {
+      await deletePluginApi(id);
+      await this.loadPlugins();
+      return true;
+    } catch (cause) {
+      this.pluginsError = this.message(cause);
+      toasts.error(this.pluginsError);
+      return false;
+    } finally {
+      this.pluginBusyId = '';
+    }
+  }
+
+  async testPlugin(id: string): Promise<PluginSummary | undefined> {
+    this.pluginBusyId = id;
+    this.pluginsError = '';
+    try {
+      const summary = await testPluginApi(id);
+      await this.loadPlugins();
+      return summary;
+    } catch (cause) {
+      this.pluginsError = this.message(cause);
+      toasts.error(this.pluginsError);
+      return undefined;
+    } finally {
+      this.pluginBusyId = '';
+    }
+  }
+
+  async pluginTools(id: string): Promise<PluginTools | undefined> {
+    try {
+      return await fetchPluginTools(id);
+    } catch (cause) {
+      this.pluginsError = this.message(cause);
+      return undefined;
+    }
+  }
+
+  async pluginWidgetSession(id: string, resourceUri: string): Promise<PluginUiSession> {
+    return createPluginUiSession(id, resourceUri);
+  }
+
+  /** Best-effort release; an expired or already-released token is harmless. */
+  async releasePluginUiSession(id: string, token: string): Promise<void> {
+    try {
+      await releasePluginUiSessionApi(id, token);
+    } catch {
+      // Sessions also expire server-side; teardown must never block the UI.
+    }
+  }
+
+  async pluginWidgetHtml(id: string, resourceId: string, signal?: AbortSignal): Promise<string> {
+    return fetchPluginUiResource(id, resourceId, signal);
+  }
+
+  async callPluginWidgetTool(id: string, tool: string, args: Record<string, unknown>): Promise<PluginCallResult> {
+    return callPluginToolApi(id, { tool, arguments: args, source: 'widget' });
+  }
+
+  messageWidgets(contentJson: string): WidgetPart[] {
+    return parseWidgetParts(contentJson);
+  }
+
+  /**
+   * Replay persisted `widget_ready` events for a terminal run that was
+   * interrupted before the assistant message was committed. The plugin is
+   * never called again; the event journal is the only source.
+   */
+  async replayRunWidgets(runId: string): Promise<void> {
+    const controller = new AbortController();
+    try {
+      await streamRunEvents(runId, 0, controller.signal, item => {
+        if (item.event.type !== 'widget_ready') return;
+        const widget = liveWidgetPart(item.event as unknown as Record<string, unknown>);
+        if (widget && !this.liveWidgetIds.has(widget.widget_id)) {
+          this.liveWidgetIds.add(widget.widget_id);
+          this.liveWidgets = [...this.liveWidgets, widget].slice(0, MAX_MESSAGE_WIDGETS);
+        }
+      });
+    } catch {
+      // Historical replay is best effort; the stored journal remains intact.
+    } finally {
+      controller.abort();
+    }
+  }
+
   async loadModels(connectionId = this.selectedConnectionId) {
     if (!connectionId) return;
     this.checkingId = connectionId;
@@ -1908,6 +2200,8 @@ export class AppState {
       this.activeRun = run;
       this.liveText = '';
       this.liveReasoning = '';
+      this.liveWidgets = [];
+      this.liveWidgetIds.clear();
       this.workEvents = [];
       this.runStartedAt = run.created_at_ms;
       this.runFinishedAt = null;
@@ -2013,6 +2307,8 @@ export class AppState {
       this.activeRun = run;
       this.liveText = '';
       this.liveReasoning = '';
+      this.liveWidgets = [];
+      this.liveWidgetIds.clear();
       this.workEvents = [];
       this.runStartedAt = run.created_at_ms;
       this.runFinishedAt = null;
@@ -2048,6 +2344,8 @@ export class AppState {
       this.activeRun = run;
       this.liveText = '';
       this.liveReasoning = '';
+      this.liveWidgets = [];
+      this.liveWidgetIds.clear();
       this.workEvents = [];
       this.runStartedAt = run.created_at_ms;
       this.runFinishedAt = null;
@@ -2091,6 +2389,8 @@ export class AppState {
       this.activeRun = null;
       this.liveText = '';
       this.liveReasoning = '';
+      this.liveWidgets = [];
+      this.liveWidgetIds.clear();
       this.toolActivity = '';
       this.workEvents = [];
       this.runStartedAt = null;
@@ -2109,6 +2409,9 @@ export class AppState {
           void this.monitorRun(branchRun);
         } else {
           this.runFinishedAt = branchRun.updated_at_ms;
+          if (branchRun.status === 'interrupted') {
+            void this.replayRunWidgets(branchRun.id);
+          }
         }
       }
       await tick();
@@ -2185,6 +2488,13 @@ export class AppState {
             }];
             this.activeRun = { ...this.activeRun!, last_sequence: cursor };
           } else if (item.event.type === 'tool_calls_ready') {
+            this.activeRun = { ...this.activeRun!, last_sequence: cursor };
+          } else if (item.event.type === 'widget_ready') {
+            const widget = liveWidgetPart(item.event as unknown as Record<string, unknown>);
+            if (widget && !this.liveWidgetIds.has(widget.widget_id)) {
+              this.liveWidgetIds.add(widget.widget_id);
+              this.liveWidgets = [...this.liveWidgets, widget].slice(0, MAX_MESSAGE_WIDGETS);
+            }
             this.activeRun = { ...this.activeRun!, last_sequence: cursor };
           } else {
             if (item.event.type === 'text_delta') this.bufferedText += item.event.text;
@@ -2383,6 +2693,110 @@ export class AppState {
     await this.copyMessage(code);
     button.textContent = 'Copied';
     setTimeout(() => { button.textContent = 'Copy code'; }, 1400);
+  }
+
+  /** Insert text into the composer at the caret; never sends. */
+  insertWidgetText(text: string) {
+    const value = text;
+    if (!value.trim()) return;
+    const element = typeof document === 'undefined'
+      ? null
+      : document.getElementById('message-draft') as HTMLTextAreaElement | null;
+    const focused = element !== null && document.activeElement === element;
+    const start = focused ? (element.selectionStart ?? this.messageDraft.length) : this.messageDraft.length;
+    const end = focused ? (element.selectionEnd ?? start) : start;
+    const next = `${this.messageDraft.slice(0, start)}${value}${this.messageDraft.slice(end)}`;
+    const caret = start + value.length;
+    this.messageDraft = next;
+    this.saveDraftValue(next);
+    afterFrame(() => {
+      if (!element) return;
+      element.focus();
+      element.setSelectionRange(caret, caret);
+    });
+  }
+
+  /**
+   * Confirm and send text produced by a widget action. The confirmation shows
+   * the exact text plus the conversation and model; nothing starts a run before
+   * the owner confirms.
+   */
+  async sendWidgetText(text: string, focusTarget?: HTMLElement | null): Promise<boolean> {
+    const value = text;
+    if (!value.trim()) return false;
+    if (!this.online || !this.selectedConversationId || !this.selectedConnectionId || !this.selectedModelId || this.isGenerating || this.editingMessageId) {
+      toasts.error('This widget message cannot be sent right now.');
+      afterFrame(() => focusTarget?.focus());
+      return false;
+    }
+    const conversationTitle = this.conversationDetail?.conversation.title
+      ?? this.conversations.find(item => item.id === this.selectedConversationId)?.title
+      ?? 'this conversation';
+    const model = this.selectedModelId || 'no model';
+    const confirmed = await confirmDialog.ask({
+      title: 'Send widget message',
+      message: `Send to “${conversationTitle}” using ${model}?\n\n${value}`,
+      confirmLabel: 'Send message',
+      cancelLabel: 'Cancel'
+    });
+    if (!confirmed) {
+      afterFrame(() => focusTarget?.focus());
+      return false;
+    }
+    this.messageDraft = value;
+    await this.sendMessage();
+    return true;
+  }
+
+
+  widgetSnapshot(messageId: string, widgetId: string, specSha256: string): WidgetSnapshot | null {
+    const snapshot = this.widgetSnapshots[`${messageId}:${widgetId}`];
+    return snapshot && snapshot.spec_sha256 === specSha256 ? snapshot : null;
+  }
+
+  /** Attachment parts referenced anywhere in the selected branch, deduplicated. */
+  branchAttachments(): Array<{ attachment_id: string; name?: string; media_type?: string }> {
+    const seen = new Set<string>();
+    const result: Array<{ attachment_id: string; name?: string; media_type?: string }> = [];
+    for (const message of this.conversationDetail?.messages ?? []) {
+      for (const attachment of this.messageAttachments(message.content_json)) {
+        if (seen.has(attachment.attachment_id)) continue;
+        seen.add(attachment.attachment_id);
+        result.push(attachment);
+      }
+    }
+    return result;
+  }
+
+  /** Deduplicated, non-fatal snapshot write for a committed query chart. */
+  async writeWidgetSnapshot(messageId: string, input: WidgetSnapshotInput): Promise<void> {
+    const key = `${messageId}:${input.widget_id}:${input.spec_sha256}`;
+    if (this.snapshotWrites.has(key)) return;
+    this.snapshotWrites.add(key);
+    try {
+      await writeWidgetSnapshotApi(messageId, input);
+      const snapshot: WidgetSnapshot = {
+        ...input,
+        message_id: messageId,
+        computed_at_ms: Date.now()
+      };
+      this.widgetSnapshots = {
+        ...this.widgetSnapshots,
+        [`${messageId}:${input.widget_id}`]: snapshot
+      };
+    } catch {
+      this.snapshotWrites.delete(key);
+    }
+  }
+
+  /** Copy text keeps prose and compact chart summaries, never chart JSON. */
+  messageCopyText(source: string, attachments: Array<{ attachment_id?: string; id?: string; name?: string }> = []) {
+    return parseMessageCopyText(source, attachments);
+  }
+
+  /** Citation scanning sees prose only, never chart payloads. */
+  messageSourceText(source: string) {
+    return parseMessageSourceText(source);
   }
 
   async copyMessage(value: string) {

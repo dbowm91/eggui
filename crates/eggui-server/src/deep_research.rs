@@ -486,7 +486,8 @@ async fn plan_queries(
                     output_tokens = output;
                 }
                 GenerationEventKind::ReasoningDelta { .. }
-                | GenerationEventKind::ToolActivity { .. } => {}
+                | GenerationEventKind::ToolActivity { .. }
+                | GenerationEventKind::WidgetReady { .. } => {}
             }
         }
         if text.trim().is_empty() {
@@ -628,7 +629,8 @@ pub async fn verify_report(
                     output_tokens = output;
                 }
                 GenerationEventKind::ReasoningDelta { .. }
-                | GenerationEventKind::ToolActivity { .. } => {}
+                | GenerationEventKind::ToolActivity { .. }
+                | GenerationEventKind::WidgetReady { .. } => {}
             }
         }
         let text = crate::research_paper::strip_report_fence(text.trim());

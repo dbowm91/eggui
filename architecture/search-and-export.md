@@ -2,9 +2,11 @@
 
 ## Search index
 
-Schema v3 builds an FTS5 index from each immutable message row once. The index stores message, conversation, branch and role identifiers without indexing those IDs; conversation title and message text are searchable. Message insert/delete triggers keep it current, title updates refresh the title entry, and conversation deletion cascades through the index. Search uses `unicode61`, parameterized `MATCH`, quoted user terms, AND semantics, BM25 ranking, and bounded snippets. It returns the exact message and originating branch so the UI can switch paths and scroll to that message. Archived conversations are excluded by default. `POST /api/v1/search/rebuild` reconstructs the index from canonical rows if it needs repair.
+Schema v3 builds an FTS5 index from each immutable message row once; the index shape is unchanged through schema v14. The index stores message, conversation, branch and role identifiers without indexing those IDs; conversation title and message text are searchable. Message insert/delete triggers keep it current, title updates refresh the title entry, and conversation deletion cascades through the index. Search uses `unicode61`, parameterized `MATCH`, quoted user terms, AND semantics, BM25 ranking, and bounded snippets. It returns the exact message and originating branch so the UI can switch paths and scroll to that message. Archived conversations are excluded by default. `POST /api/v1/search/rebuild` reconstructs the index from canonical rows if it needs repair.
 
 The index contains no canonical data: rebuilding it does not rewrite conversations or messages. Search pages are capped at 50 rows and the browser requests 20 at a time.
+
+Chart and widget fences never enter the index as JSON. The `strip_widget_fences` SQLite scalar function replaces a `chart` fence with its visible one-line summary (`[chart: bar, "Revenue by month", 12 points]`, or `[chart omitted]` when it cannot be read) and removes a `ui` fence entirely. Ordinary code fences, including chart-looking text inside them, are copied unchanged. The stored message content is never modified, so a search for the chart title finds the message while a search for a JSON key does not.
 
 ## Organization and drafts
 
@@ -14,8 +16,16 @@ Unsent drafts are saved per conversation in SQLite and browser local storage. Th
 
 ## JSON export and import
 
-`GET /api/v1/export` emits format version 1: conversation metadata, folders, assignments, branches, immutable messages, runs and typed journal events. Provider configuration and credentials are not part of the export type. Attachments do not exist in this schema. A SHA-256 checksum covers the canonical serialized data object.
+`GET /api/v1/export` emits conversation metadata, folders, assignments, branches, immutable messages, runs, typed journal events, memories, and — when present — widget snapshots. Provider configuration, plugin configuration, credentials, and attachment bytes are not part of the export type. A SHA-256 checksum covers the canonical serialized data object.
 
-Import accepts only JSON and is capped at 32 MiB. Validation checks format version, checksum, record bounds, duplicate IDs, references, content JSON and event limits before mutation. Dry-run reports the record counts and existing conversation ID conflicts. Merge generates new IDs for collisions, preserving existing rows. Replace is explicit and refuses while any local generation is active. Both modes insert all imported rows in one transaction; a failure leaves the database unchanged. Imported queued/streaming runs are recorded as interrupted because the originating provider process cannot be resumed. Folder name collisions merge into the existing folder. Drafts are never imported.
+The writer selects the lowest format that carries the data:
+
+- **3** — conversations, branches, messages, runs, events, folders, assignments, and memories. This is the baseline format when no snapshot or widget data exists.
+- **4** — adds `message_widget_snapshots` (the derived rows behind query-backed charts). An imported format 4 without snapshots is allowed.
+- **5** — adds `widget_ready` events and `widget` message parts. It is selected when either exists.
+
+Import accepts formats 1–5 and is capped at 32 MiB. Validation checks the format version, checksum, record bounds, duplicate IDs, references, content JSON, event limits, snapshot caps (256 KiB, 2,000 rows, 64 columns), widget part/event validity (256 KiB), and the export-wide snapshot size before mutation. A snapshot whose message is absent is dropped with a counted warning. Below format 4, a non-empty snapshot list is rejected. Below format 5, widget parts and widget events are dropped with counted warnings rather than failing the import. Dry-run reports the record counts, dropped widget/snapshot counts, and existing conversation ID conflicts. Merge generates new IDs for collisions, preserving existing rows. Replace is explicit and refuses while any local generation is active. Both modes insert all imported rows in one transaction; a failure leaves the database unchanged. Imported queued/streaming runs are recorded as interrupted because the originating provider process cannot be resumed. Folder name collisions merge into the existing folder. Drafts are never imported.
+
+A snapshot is derived data: it is exported for render fidelity, never sent to the model, and never indexed for search. The `research_bundles` table remains derived and is not exported; its portable `research_bundle` part travels with the message. A plugin widget renders from its stored part after import; if the plugin is absent, the message shows the text/table fallback.
 
 There is no ZIP or generic archive support. Local Ops owns hot SQLite backups; copying a live database file is not a supported snapshot method.

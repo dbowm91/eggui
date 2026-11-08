@@ -215,7 +215,8 @@ async fn collect_bounded(
                 output_tokens = output;
             }
             GenerationEventKind::ReasoningDelta { .. }
-            | GenerationEventKind::ToolActivity { .. } => {}
+            | GenerationEventKind::ToolActivity { .. }
+            | GenerationEventKind::WidgetReady { .. } => {}
         }
     }
     if text.trim().is_empty() {

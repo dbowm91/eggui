@@ -1,19 +1,29 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiRequestError,
+  addPlugin,
+  callPluginTool,
   cancelIncognitoRun,
   clearMemories,
   createIncognitoSession,
   createMemory,
+  createPluginUiSession,
   deleteConversation,
   deleteIncognitoSession,
+  deletePlugin,
   health,
   memories,
   memoryStatus,
   patchConversation,
+  patchPlugin,
+  pluginTools,
+  pluginUiResource,
+  plugins,
+  releasePluginUiSession,
   saveConnection,
   startIncognitoRun,
   streamIncognitoEvents,
+  testPlugin,
   updateAppSettings,
   updateFolder,
   type AppSettings
@@ -339,5 +349,118 @@ describe('incognito API', () => {
       status: 429,
       code: 'incognito_session_limit'
     });
+  });
+});
+
+describe('plugin API', () => {
+  const summary = {
+    id: 'fixture',
+    name: 'Fixture',
+    url: 'http://127.0.0.1:4176/mcp',
+    enabled: true,
+    connected: true,
+    tool_count: 1,
+    last_error_class: null
+  };
+
+  it('lists plugins from the same-origin route', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify([summary])));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(plugins()).resolves.toEqual([summary]);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/plugins');
+  });
+
+  it('adds a plugin with the required id, name, url and enabled flag', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(summary), { status: 201 }));
+    vi.stubGlobal('fetch', fetchMock);
+    await addPlugin({ id: 'fixture', name: 'Fixture', url: summary.url, enabled: true });
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/plugins');
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: 'POST' });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({
+      id: 'fixture',
+      name: 'Fixture',
+      url: summary.url,
+      enabled: true
+    });
+  });
+
+  it('patches, tests and removes a plugin', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify(summary)))
+      .mockResolvedValueOnce(new Response(JSON.stringify(summary)))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal('fetch', fetchMock);
+    await patchPlugin('fixture', { enabled: false });
+    await testPlugin('fixture');
+    await deletePlugin('fixture');
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/plugins/fixture');
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: 'PATCH' });
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/plugins/fixture/test');
+    expect(fetchMock.mock.calls[1][1]).toMatchObject({ method: 'POST' });
+    expect(fetchMock.mock.calls[2][0]).toBe('/api/v1/plugins/fixture');
+    expect(fetchMock.mock.calls[2][1]).toMatchObject({ method: 'DELETE' });
+  });
+
+  it('reads the sanitized tool list', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      plugin: summary,
+      tools: [{ name: 'get_weather', namespaced_name: 'plugin__fixture__get_weather', description: '', input_schema: {}, visibility: ['model', 'app'], ui: { resource_id: 'r1', resource_uri: 'ui://fixture/weather', csp: { connect_domains: [] }, permissions: [] } }]
+    })));
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await pluginTools('fixture');
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/plugins/fixture/tools');
+    expect(result.tools[0].namespaced_name).toBe('plugin__fixture__get_weather');
+  });
+
+  it('fetches a UI resource as text and enforces the client size cap', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response('<!doctype html><p>weather</p>', { status: 200, headers: { 'Content-Type': 'text/plain' } }))
+      .mockResolvedValueOnce(new Response('x'.repeat(600 * 1024), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(pluginUiResource('fixture', 'r1')).resolves.toBe('<!doctype html><p>weather</p>');
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/plugins/fixture/ui/r1');
+    await expect(pluginUiResource('fixture', 'r1')).rejects.toMatchObject({ code: 'resource_too_large' });
+  });
+
+  it('calls a widget tool with source widget', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ content: [{ type: 'text', text: 'ok' }], structuredContent: { a: 1 }, isError: false })));
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await callPluginTool('fixture', { tool: 'get_weather', arguments: { location: 'Berlin' }, source: 'widget' });
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/plugins/fixture/call');
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({
+      tool: 'get_weather',
+      arguments: { location: 'Berlin' },
+      source: 'widget'
+    });
+    expect(result.structuredContent).toEqual({ a: 1 });
+  });
+
+  it('creates a UI session for one resource URI', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      token: 't', proxy_url: 'http://127.0.0.1:4175/sandbox.html?session=t',
+      csp: { connectDomains: [] }, permissions: [], resource_uri: 'ui://fixture/weather',
+      resource_id: 'r1', expires_at_ms: 1
+    })));
+    vi.stubGlobal('fetch', fetchMock);
+    const session = await createPluginUiSession('fixture', 'ui://fixture/weather');
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/plugins/fixture/ui-session');
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({ resource_uri: 'ui://fixture/weather' });
+    expect(session.resource_id).toBe('r1');
+  });
+
+  it('releases a UI session on teardown', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+    vi.stubGlobal('fetch', fetchMock);
+    await releasePluginUiSession('fixture', 'abc');
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/plugins/fixture/ui-session/abc');
+    expect(fetchMock.mock.calls[0][1].method).toBe('DELETE');
+  });
+
+  it('PATCHes model_plugins with the conversation opt-in', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ id: 'c1' })));
+    vi.stubGlobal('fetch', fetchMock);
+    await patchConversation('c1', { model_plugins: true });
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/conversations/c1');
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({ model_plugins: true });
   });
 });

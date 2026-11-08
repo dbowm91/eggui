@@ -10,7 +10,7 @@ export type Connection = {
 };
 export type ConnectionInput = { name: string; base_url: string; models_url?: string; clear_models_url?: boolean; api_key_env?: string; api_key?: string; clear_credentials?: boolean; send_opencode_session?: boolean };
 export type Model = { id: string; owned_by: string | null };
-export type Conversation = { id: string; title: string; created_at_ms: number; updated_at_ms: number; selected_branch_id: string; archived: boolean; pinned: boolean; folder_id: string | null; folder_name: string | null; instructions?: string | null; model_web_search?: boolean; memory_enabled?: boolean; generating?: boolean };
+export type Conversation = { id: string; title: string; created_at_ms: number; updated_at_ms: number; selected_branch_id: string; archived: boolean; pinned: boolean; folder_id: string | null; folder_name: string | null; instructions?: string | null; model_web_search?: boolean; model_ui?: boolean; model_plugins?: boolean; memory_enabled?: boolean; generating?: boolean };
 export type Message = { id: string; conversation_id: string; branch_id: string; parent_id: string | null; role: string; content_json: string; created_at_ms: number };
 export type Branch = { id: string; conversation_id: string; name: string; tip_message_id: string | null; created_at_ms: number };
 export type ConversationDetail = { conversation: Conversation; messages: Message[]; branches: Branch[] };
@@ -18,7 +18,96 @@ export type SearchResult = { message_id: string; conversation_id: string; conver
 export type MemoryMode = 'project_only' | 'inherit_global' | 'off';
 export type Folder = { id: string; name: string; created_at_ms: number; memory_mode: MemoryMode };
 export type Draft = { conversation_id: string; content: string; updated_at_ms: number };
+export type WidgetSnapshotRow = Record<string, string | number | boolean | null>;
+export type WidgetSnapshot = {
+  message_id: string;
+  widget_id: string;
+  spec_sha256: string;
+  columns: string[];
+  rows: WidgetSnapshotRow[];
+  row_count: number;
+  truncated: boolean;
+  computed_at_ms: number;
+};
+export type WidgetSnapshotInput = {
+  widget_id: string;
+  spec_sha256: string;
+  columns: string[];
+  rows: WidgetSnapshotRow[];
+  row_count: number;
+  truncated: boolean;
+};
 export type Attachment = { id: string; name: string; media_type: string; bytes: number; sha256: string };
+
+/** M004: a loopback MCP Apps plugin summary from the server registry. */
+export type PluginSummary = {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+  connected: boolean;
+  tool_count: number;
+  last_error_class: string | null;
+};
+export type PluginCsp = {
+  connect_domains?: string[];
+  resource_domains?: string[];
+  frame_domains?: string[];
+  connectDomains?: string[];
+  resourceDomains?: string[];
+  frameDomains?: string[];
+};
+export type PluginToolUi = {
+  resource_id: string;
+  resource_uri: string;
+  csp?: PluginCsp;
+  permissions?: string[];
+  prefers_border?: boolean;
+  domain?: string | null;
+};
+export type PluginTool = {
+  name: string;
+  namespaced_name: string;
+  description: string;
+  input_schema: unknown;
+  visibility: string[];
+  ui?: PluginToolUi;
+};
+export type PluginTools = { plugin: PluginSummary; tools: PluginTool[] };
+export type PluginUiSession = {
+  token: string;
+  proxy_url: string;
+  csp: PluginCsp;
+  permissions: string[];
+  resource_uri: string;
+  resource_id: string;
+  expires_at_ms: number;
+};
+export type PluginCallContent = { type: string; text?: string };
+export type PluginCallResult = {
+  content: PluginCallContent[];
+  structuredContent?: { [key: string]: unknown } | null;
+  _meta?: { [key: string]: unknown } | null;
+  isError?: boolean;
+};
+export type PluginAddInput = { id: string; name: string; url: string; enabled: boolean };
+export type PluginPatchInput = { name?: string; enabled?: boolean };
+
+/** M004: the persisted `{type:"widget"}` message part (HTML is never stored). */
+export type WidgetPart = {
+  type: 'widget';
+  widget_id: string;
+  plugin_id: string;
+  resource_uri: string;
+  tool_call_id: string;
+  tool_name: string;
+  input: Record<string, unknown>;
+  content_text: string;
+  structured_content: unknown;
+  meta: Record<string, unknown>;
+  ui_meta: { prefers_border?: boolean; domain?: string; csp?: PluginCsp };
+};
+
 export type WebEvidence = { id: string; conversation_id: string; title: string; url: string; snippet: string; trust: string; content_snapshot: string | null; snapshot_sha256: string | null; created_at_ms: number; fetched_at_ms: number | null };
 export type EggsearchStatus = { enabled: boolean; configured: boolean; message: string; configuration_error: string | null; endpoint: string | null; server_name: string | null; server_version: string | null; protocol: string | null; tools: string[] };
 export type WebSearchTier = 'standard' | 'thorough';
@@ -149,7 +238,7 @@ export type MemoryClearResult = { cleared: number };
 export type MemoryRebuildResult = { rebuilt: boolean };
 export type PortableBundle = { format_version: number; sha256: string; data: Record<string, unknown> };
 export type Run = { id: string; conversation_id: string; branch_id: string; parent_message_id: string | null; model_connection_id: string; model_id: string; status: 'queued' | 'streaming' | 'completed' | 'cancelled' | 'failed' | 'interrupted'; last_sequence: number; partial_text: string; partial_reasoning: string; instructions_snapshot?: string | null; created_at_ms: number; updated_at_ms: number };
-export type GenerationEvent = { version: number; run_id: string; sequence: number; event: { type: 'text_delta'; text: string } | { type: 'reasoning_delta'; text: string } | { type: 'usage'; input_tokens: number | null; output_tokens: number | null } | { type: 'tool_calls_ready'; calls: { id: string; name: string; arguments: string }[] } | { type: 'tool_activity'; phase: string; label: string; evidence_id?: string | null; aspect_id?: string | null } | { type: 'completed'; finish_reason: string | null; final_text?: string; research_paper?: ResearchPaper; gaps?: string[] } | { type: 'cancelled' } | { type: 'failed'; code: string; message: string } | { type: 'interrupted' } };
+export type GenerationEvent = { version: number; run_id: string; sequence: number; event: { type: 'text_delta'; text: string } | { type: 'reasoning_delta'; text: string } | { type: 'usage'; input_tokens: number | null; output_tokens: number | null } | { type: 'tool_calls_ready'; calls: { id: string; name: string; arguments: string }[] } | { type: 'tool_activity'; phase: string; label: string; evidence_id?: string | null; aspect_id?: string | null } | { type: 'widget_ready'; widget_id: string; plugin_id: string; resource_uri: string; tool_call_id: string; tool_name: string; input: Record<string, unknown>; content_text: string; structured_content: unknown; meta: Record<string, unknown>; ui_meta: { prefers_border?: boolean; domain?: string; csp?: unknown } } | { type: 'completed'; finish_reason: string | null; final_text?: string; research_paper?: ResearchPaper; gaps?: string[] } | { type: 'cancelled' } | { type: 'failed'; code: string; message: string } | { type: 'interrupted' } };
 export type IncognitoLimits = {
   max_sessions: number;
   max_input_bytes: number;
@@ -227,12 +316,66 @@ export async function createConversation(): Promise<Conversation> {
   return request('/api/v1/conversations', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
 }
 export async function conversation(id: string): Promise<ConversationDetail> { return request(`/api/v1/conversations/${encodeURIComponent(id)}`); }
+export async function conversationWidgetSnapshots(id: string): Promise<WidgetSnapshot[]> {
+  return request(`/api/v1/conversations/${encodeURIComponent(id)}/widget-snapshots`);
+}
+export async function writeWidgetSnapshot(messageId: string, body: WidgetSnapshotInput): Promise<void> {
+  await request(`/api/v1/messages/${encodeURIComponent(messageId)}/widget-snapshots`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+}
+export async function plugins(): Promise<PluginSummary[]> { return request('/api/v1/plugins'); }
+export async function addPlugin(input: PluginAddInput): Promise<PluginSummary> {
+  return request('/api/v1/plugins', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) });
+}
+export async function patchPlugin(id: string, input: PluginPatchInput): Promise<PluginSummary> {
+  return request(`/api/v1/plugins/${encodeURIComponent(id)}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) });
+}
+export async function deletePlugin(id: string): Promise<void> {
+  await request(`/api/v1/plugins/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+export async function testPlugin(id: string): Promise<PluginSummary> {
+  return request(`/api/v1/plugins/${encodeURIComponent(id)}/test`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+}
+export async function pluginTools(id: string): Promise<PluginTools> {
+  return request(`/api/v1/plugins/${encodeURIComponent(id)}/tools`);
+}
+/** Fetch one plugin UI resource as an HTML string; the server sends `text/plain`. */
+export async function pluginUiResource(id: string, resourceId: string, signal?: AbortSignal): Promise<string> {
+  const response = await fetch(`/api/v1/plugins/${encodeURIComponent(id)}/ui/${encodeURIComponent(resourceId)}`, {
+    signal,
+    headers: { Accept: 'text/plain' }
+  });
+  if (!response.ok) throw await apiErrorFromResponse(response, `Plugin resource request failed (${response.status}).`);
+  const text = await response.text();
+  if (text.length > 512 * 1024) throw new ApiRequestError(response.status, 'resource_too_large', 'The plugin widget resource is too large to render.');
+  return text;
+}
+export async function callPluginTool(id: string, body: { tool: string; arguments: Record<string, unknown>; source: 'widget'; run_id?: string }): Promise<PluginCallResult> {
+  return request(`/api/v1/plugins/${encodeURIComponent(id)}/call`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+}
+export async function createPluginUiSession(id: string, resourceUri: string): Promise<PluginUiSession> {
+  return request(`/api/v1/plugins/${encodeURIComponent(id)}/ui-session`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ resource_uri: resourceUri })
+  });
+}
+
+/** Release one sandbox session as soon as its iframe is removed. */
+export async function releasePluginUiSession(id: string, token: string): Promise<void> {
+  await request(`/api/v1/plugins/${encodeURIComponent(id)}/ui-session/${encodeURIComponent(token)}`, {
+    method: 'DELETE'
+  });
+}
 export async function selectBranch(conversationId: string, branchId: string): Promise<void> { await request(`/api/v1/conversations/${encodeURIComponent(conversationId)}/branches/${encodeURIComponent(branchId)}/select`, { method: 'POST' }); }
 export async function editMessage(conversationId: string, messageId: string, content: string, tool?: 'deepresearch'): Promise<Branch> { return request(`/api/v1/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}/edit`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content, tool }) }); }
 export async function generateFromMessage(messageId: string, model_connection_id: string, model_id: string): Promise<Run> { return request(`/api/v1/messages/${encodeURIComponent(messageId)}/generate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model_connection_id, model_id }) }); }
 export async function branchMessage(messageId: string): Promise<Conversation> { return request(`/api/v1/messages/${encodeURIComponent(messageId)}/branch`, { method: 'POST' }); }
 export async function regenerateMessage(messageId: string, model_connection_id: string, model_id: string): Promise<Run> { return request(`/api/v1/messages/${encodeURIComponent(messageId)}/regenerate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model_connection_id, model_id }) }); }
-export type PatchConversation = { title?: string; instructions?: string; model_web_search?: boolean; memory_enabled?: boolean };
+export type PatchConversation = { title?: string; instructions?: string; model_web_search?: boolean; model_ui?: boolean; model_plugins?: boolean; memory_enabled?: boolean };
 export async function patchConversation(id: string, body: PatchConversation): Promise<Conversation | undefined> {
   return request(`/api/v1/conversations/${encodeURIComponent(id)}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 }
