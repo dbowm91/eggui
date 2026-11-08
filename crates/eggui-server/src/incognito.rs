@@ -686,6 +686,7 @@ mod tests {
                         finish_reason: None,
                         final_text: None,
                         research_paper: None,
+                        gaps: vec![],
                     },
                 ]
                 .into_iter()

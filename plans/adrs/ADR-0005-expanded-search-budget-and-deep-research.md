@@ -1,6 +1,6 @@
 # ADR-0005 — Expanded search budget and user-invoked deep research
 
-Status: accepted (2026-11-07). Supersedes ADR-0002's two-search/two-fetch/four-round caps and its two-Eggsearch-tool execution ceiling for server-owned research orchestration. It does not authorize generic MCP discovery, arbitrary tool servers, or model-controlled network access.
+Status: accepted (2026-11-07). Supersedes ADR-0002's two-search/two-fetch/four-round caps and its two-Eggsearch-tool execution ceiling for server-owned research orchestration. Its fixed standard web-search budget is superseded by ADR-0009 (2026-11-08); the explicit deep-research profile remains in force. It does not authorize generic MCP discovery, arbitrary tool servers, or model-controlled network access.
 
 Related: `plans/adrs/ADR-0002-narrow-eggsearch-tool-loop.md`, `plans/adrs/ADR-0004-web-search-default-on.md`, `architecture/search-integration.md`, `plans/implementation/integration/005-deep-research-and-tool-picker.md`.
 

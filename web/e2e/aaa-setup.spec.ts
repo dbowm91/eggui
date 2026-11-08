@@ -23,6 +23,12 @@ test('disable background memory extraction for deterministic browser fixtures', 
   for (const item of prior) {
     await request.delete(`/api/v1/conversations/${item.id}`, { headers: { Origin: origin } });
   }
+  // A failed test can leave provider connections behind; a long model-picker
+  // list can then push a fixture connection outside the popover viewport.
+  const connections = await (await request.get('/api/v1/connections')).json() as Array<{ id: string }>;
+  for (const connection of connections) {
+    await request.delete(`/api/v1/connections/${connection.id}`, { headers: { Origin: origin } });
+  }
   // Let a job recovered from a prior run finish before scripted provider fixtures start.
   await new Promise(resolve => setTimeout(resolve, 2_500));
 });

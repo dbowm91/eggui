@@ -2,6 +2,7 @@
   import { ChevronRight, LoaderCircle } from '@lucide/svelte';
   import type { WorkEvent } from '../../api';
   import { formatDuration } from '../../format';
+  import { workEventsByAspect, type WorkAspectGroup } from '../../work-events';
 
   let {
     durationMs = null,
@@ -39,13 +40,41 @@
   const label = $derived(streaming ? `Working · ${formatDuration(elapsed)}` : `Worked for ${formatDuration(elapsed)}`);
   const hasDetails = $derived(Boolean(reasoning.trim()) || events.length > 0);
   const visibleReasoning = $derived(reasoning.trim());
+  const hasAspects = $derived(events.some(event => Boolean(event.aspect_id?.trim())));
+  const groups = $derived(workEventsByAspect(events));
 
   function cleanLabel(label: string): string {
     return label
       .replace(/^Deep research\s*·\s*/i, '')
       .replace(/^Research report\s*·\s*/i, '');
   }
+
+  function aspectLabel(aspect: string | null): string {
+    if (!aspect) return 'Overall';
+    const words = aspect.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+    return words ? words.charAt(0).toUpperCase() + words.slice(1) : 'Overall';
+  }
+
+  function groupElapsed(group: WorkAspectGroup): number {
+    if (!group.events.length) return 0;
+    return Math.max(0, group.events[group.events.length - 1].at_ms - group.events[0].at_ms);
+  }
+
+  function stepCount(count: number): string {
+    return `${count} ${count === 1 ? 'step' : 'steps'}`;
+  }
 </script>
+
+{#snippet eventList(items: WorkEvent[])}
+  <ol class="work-events">
+    {#each items as event, index (index)}
+      <li>
+        <time>{formatDuration(event.at_ms)}</time>
+        <span>{cleanLabel(event.label)}</span>
+      </li>
+    {/each}
+  </ol>
+{/snippet}
 
 {#if hasDetails}
   <details class="work-panel" class:is-live={streaming} bind:open>
@@ -66,14 +95,23 @@
       {#if events.length}
         <section class="work-section" aria-label="Steps">
           <p class="work-section-label">Steps</p>
-          <ol class="work-events">
-            {#each events as event, index (index)}
-              <li>
-                <time>{formatDuration(event.at_ms)}</time>
-                <span>{cleanLabel(event.label)}</span>
-              </li>
-            {/each}
-          </ol>
+          {#if hasAspects}
+            <div class="work-aspects">
+              {#each groups as group, index (index)}
+                <section class="work-aspect" aria-label={aspectLabel(group.aspect)}>
+                  <div class="work-aspect-heading">
+                    <span class="work-aspect-label">{aspectLabel(group.aspect)}</span>
+                    <span class="work-aspect-meta">
+                      {stepCount(group.events.length)} · {formatDuration(groupElapsed(group))}
+                    </span>
+                  </div>
+                  {@render eventList(group.events)}
+                </section>
+              {/each}
+            </div>
+          {:else}
+            {@render eventList(events)}
+          {/if}
           {#if eventsTruncated}<p class="work-truncated">Additional steps are omitted.</p>{/if}
         </section>
       {/if}
@@ -85,3 +123,38 @@
     <span class="work-summary-label">{label}</span>
   </p>
 {/if}
+
+<style>
+  .work-aspects {
+    display: grid;
+    gap: 11px;
+  }
+
+  .work-aspect {
+    display: grid;
+    gap: 5px;
+  }
+
+  .work-aspect-heading {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    border-bottom: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+    padding-bottom: 3px;
+  }
+
+  .work-aspect-label {
+    color: var(--text);
+    font-size: 11.5px;
+    font-weight: 650;
+    overflow-wrap: anywhere;
+  }
+
+  .work-aspect-meta {
+    color: var(--faint);
+    font: 10.5px/1.4 var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+</style>

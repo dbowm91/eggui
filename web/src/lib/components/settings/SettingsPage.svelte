@@ -1,10 +1,68 @@
 <script lang="ts">
   import { Download, Globe2, Upload } from '@lucide/svelte';
+  import type { WebSearchTier } from '../../api';
   import { app } from '../../app-state.svelte';
   import { theme } from '../../theme.svelte';
   import Button from '../ui/Button.svelte';
   import ThemeControl from '../ui/ThemeControl.svelte';
   import MemoryManager from './MemoryManager.svelte';
+
+  let standardDeadline = $state<number | undefined>(app.webSearchStandardDeadline);
+  let thoroughDeadline = $state<number | undefined>(app.webSearchThoroughDeadline);
+  let resolverDomains = $state(app.webSearchResolverDomains);
+  let subagentModel = $state(app.webSearchSubagentModel);
+  let subagentMaxGlobal = $state<number | undefined>(app.webSearchSubagentMaxGlobal);
+  let subagentMaxPerRun = $state<number | undefined>(app.webSearchSubagentMaxPerRun);
+
+  $effect(() => {
+    standardDeadline = app.webSearchStandardDeadline;
+  });
+
+  $effect(() => {
+    thoroughDeadline = app.webSearchThoroughDeadline;
+  });
+
+  $effect(() => {
+    resolverDomains = app.webSearchResolverDomains;
+  });
+
+  $effect(() => {
+    subagentModel = app.webSearchSubagentModel;
+  });
+
+  $effect(() => {
+    subagentMaxGlobal = app.webSearchSubagentMaxGlobal;
+  });
+
+  $effect(() => {
+    subagentMaxPerRun = app.webSearchSubagentMaxPerRun;
+  });
+
+  async function changeWebSearchTier(event: Event) {
+    const select = event.currentTarget as HTMLSelectElement;
+    await app.setWebSearchMaxTier(select.value as WebSearchTier);
+    select.value = app.webSearchMaxTier;
+  }
+
+  function saveWebSearchDeadlines(event: SubmitEvent) {
+    event.preventDefault();
+    void app.setWebSearchDeadlines(Number(standardDeadline), Number(thoroughDeadline));
+  }
+
+  function saveResolverDomains(event: SubmitEvent) {
+    event.preventDefault();
+    void app.setWebSearchResolverDomains(resolverDomains);
+  }
+
+  function saveSubagentModel(event: SubmitEvent) {
+    event.preventDefault();
+    void app.setWebSearchSubagentModel(subagentModel);
+  }
+
+  function saveSubagentConcurrency(event: SubmitEvent) {
+    event.preventDefault();
+    void app.setWebSearchConcurrency(Number(subagentMaxGlobal), Number(subagentMaxPerRun));
+  }
 </script>
 
 <div class="page-scroll">
@@ -56,6 +114,177 @@
             {app.eggsearchBusy ? 'Checking…' : 'Check again'}
           </Button>
         {/if}
+
+        <div class="settings-subsection" aria-labelledby="research-depth-title">
+          <div class="settings-row">
+            <div class="settings-row-label">
+              <h3 id="research-depth-title">Research depth</h3>
+              <p id="research-depth-help">
+                Regular chat search starts automatically and may extend itself to Thorough for multi-step questions.
+                Deep research remains a separate mode you start explicitly; there is no tier picker in the composer.
+              </p>
+            </div>
+            <label class="field research-depth-select">
+              <span>Maximum search tier</span>
+              <select
+                class="select"
+                value={app.webSearchMaxTier}
+                disabled={app.webSearchAdvancedBusy}
+                aria-describedby="research-depth-help"
+                onchange={(event) => void changeWebSearchTier(event)}
+              >
+                <option value="thorough">Thorough allowed</option>
+                <option value="standard">Standard only</option>
+              </select>
+            </label>
+          </div>
+
+          <form class="deadline-controls" onsubmit={saveWebSearchDeadlines}>
+            <label class="field">
+              <span>Standard deadline (seconds)</span>
+              <input
+                class="input"
+                type="number"
+                min="60"
+                max="600"
+                step="1"
+                inputmode="numeric"
+                bind:value={standardDeadline}
+                disabled={app.webSearchAdvancedBusy}
+                aria-describedby="research-deadline-help"
+              />
+            </label>
+            <label class="field">
+              <span>Thorough deadline (seconds)</span>
+              <input
+                class="input"
+                type="number"
+                min="300"
+                max="1200"
+                step="1"
+                inputmode="numeric"
+                bind:value={thoroughDeadline}
+                disabled={app.webSearchAdvancedBusy}
+                aria-describedby="research-deadline-help"
+              />
+            </label>
+            <Button variant="secondary" type="submit" disabled={app.webSearchAdvancedBusy}>
+              {app.webSearchAdvancedBusy ? 'Saving…' : 'Save deadlines'}
+            </Button>
+          </form>
+          <p class="hint research-depth-note" id="research-deadline-help">
+            Deadlines are wall-clock seconds for one regular-search run. Standard accepts 60–600; Thorough accepts
+            300–1200. Values must be whole seconds.
+          </p>
+
+          <form class="deadline-controls" onsubmit={saveResolverDomains}>
+            <label class="field resolver-domains-field">
+              <span>Extra resolver domains (optional)</span>
+              <input
+                class="input"
+                type="text"
+                maxlength="4000"
+                placeholder="example.com, docs.example.com"
+                bind:value={resolverDomains}
+                disabled={app.webSearchAdvancedBusy}
+                aria-describedby="resolver-domains-help"
+              />
+            </label>
+            <Button variant="secondary" type="submit" disabled={app.webSearchAdvancedBusy}>
+              {app.webSearchAdvancedBusy ? 'Saving…' : 'Save domains'}
+            </Button>
+          </form>
+          <p class="hint research-depth-note" id="resolver-domains-help">
+            Comma-separated hostnames. The curated allowlist (GitHub, GitLab, Codeberg, crates.io, docs.rs, PyPI,
+            npm, Wikipedia, arXiv, DOI/Crossref) always applies; these hosts only extend which registry-derived
+            URLs can become resolver evidence. Maximum 32 hosts.
+          </p>
+
+          <div class="settings-subsection subagent-settings" aria-labelledby="search-subagent-title">
+            <div class="settings-row">
+              <div class="settings-row-label">
+                <h3 id="search-subagent-title">Search subagent</h3>
+                <p id="search-subagent-help">
+                  A bounded retrieval worker for multi-step questions. It returns a cited evidence bundle and
+                  cannot spawn other workers, run code, or touch this workspace. It uses this chat's model by
+                  default.
+                </p>
+              </div>
+              <label class="check-row">
+                <input
+                  type="checkbox"
+                  aria-label="Search subagent"
+                  checked={app.webSearchSubagentEnabled}
+                  disabled={app.webSearchSubagentBusy}
+                  onchange={(event) => void app.setWebSearchSubagentEnabled((event.currentTarget as HTMLInputElement).checked)}
+                />
+                <span>{app.webSearchSubagentEnabled ? 'On' : 'Off'}</span>
+              </label>
+            </div>
+
+            <form class="subagent-model-controls" onsubmit={saveSubagentModel}>
+              <label class="field">
+                <span>Subagent model (optional)</span>
+                <input
+                  class="input"
+                  type="text"
+                  maxlength="300"
+                  placeholder="same as this chat's model"
+                  bind:value={subagentModel}
+                  disabled={app.webSearchSubagentBusy}
+                  aria-describedby="search-subagent-help"
+                />
+              </label>
+              <Button variant="secondary" type="submit" disabled={app.webSearchSubagentBusy}>
+                {app.webSearchSubagentBusy ? 'Saving…' : 'Save'}
+              </Button>
+            </form>
+            <p class="hint subagent-note">
+              Leave the model blank to use this chat's model. A value may be a model ID, or
+              <code>connection:model</code> to use another configured connection.
+            </p>
+
+            <form class="subagent-concurrency-controls" onsubmit={saveSubagentConcurrency}>
+              <label class="field">
+                <span>Max workers globally</span>
+                <input
+                  class="input"
+                  type="number"
+                  min="1"
+                  max="20"
+                  step="1"
+                  inputmode="numeric"
+                  bind:value={subagentMaxGlobal}
+                  disabled={app.webSearchSubagentBusy}
+                  aria-describedby="search-concurrency-help"
+                />
+              </label>
+              <label class="field">
+                <span>Max workers per run</span>
+                <input
+                  class="input"
+                  type="number"
+                  min="1"
+                  max="5"
+                  step="1"
+                  inputmode="numeric"
+                  bind:value={subagentMaxPerRun}
+                  disabled={app.webSearchSubagentBusy}
+                  aria-describedby="search-concurrency-help"
+                />
+              </label>
+              <Button variant="secondary" type="submit" disabled={app.webSearchSubagentBusy}>
+                {app.webSearchSubagentBusy ? 'Saving…' : 'Save concurrency'}
+              </Button>
+            </form>
+            <p class="hint subagent-note" id="search-concurrency-help">
+              Currently {app.webSearchSubagentMaxGlobal} globally and {app.webSearchSubagentMaxPerRun} per run.
+              Bounds: 1–20 global, 1–5 per run; values must be whole numbers.
+              These limits bound parallel search workers. Regular chat still escalates automatically, and
+              deep research remains a separate mode.
+            </p>
+          </div>
+        </div>
       </section>
 
       <MemoryManager />
@@ -137,3 +366,57 @@
     </div>
   </div>
 </div>
+
+<style>
+  .research-depth-select {
+    min-width: 210px;
+  }
+
+  .deadline-controls {
+    display: flex;
+    align-items: flex-end;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-top: 12px;
+  }
+
+  .deadline-controls .field {
+    min-width: 190px;
+    flex: 1;
+  }
+
+  .resolver-domains-field {
+    min-width: 320px;
+  }
+
+  .research-depth-note {
+    margin: 8px 0 0;
+  }
+
+  .subagent-settings {
+    margin-top: 18px;
+  }
+
+  .subagent-model-controls,
+  .subagent-concurrency-controls {
+    display: flex;
+    align-items: flex-end;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+  }
+
+  .subagent-model-controls .field {
+    flex: 1;
+    min-width: 240px;
+  }
+
+  .subagent-concurrency-controls .field {
+    min-width: 170px;
+    flex: 1;
+  }
+
+  .subagent-note {
+    margin: 8px 0 0;
+  }
+</style>

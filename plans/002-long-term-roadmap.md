@@ -40,9 +40,15 @@ Memory M001: local global/project memory items, manual/explicit capture, FTS ret
 
 Phase exit: the owner can teach, inspect, correct and delete global and project memory without cross-scope leakage; automatic capture is bounded and fail-open; project policy selects project-only, inherited-global or off; incognito leaves no local trace; and lexical retrieval quality is measured before any semantic extension is considered.
 
+## Adaptive web search (M009–M011 closed)
+
+Regular web search was widened under ADR-0009 without merging it with deep research. M009 replaced the fixed 4/6/8 profile with a deadline/token/request budget: Standard by default, one automatic escalation to Thorough (including a coverage-based trigger after a worker fanout), quality-metadata filtering, package/code/reference resolvers, one-to-five-URL fetches, visible gaps, and robust finalization. M010 added a `research` provider tool and one bounded search worker per aspect, returning a cited evidence bundle that keeps raw pages out of the main context; bundles are stored in a derived local table and rendered as a compact message part. M011 added up to three parallel aspect workers per run and ten globally (Settings), the 10-minute Thorough tier, per-aspect progress and cost, and cancellation/failure evidence. Deep research remains the explicit, structurally deeper and more expensive mode under ADR-0006/ADR-0007; its longer exhaustive tier is M008 and remains gated. Regular search does not require a clarification step; best effort with a stated assumption is the rule.
+
+Phase exit: delivered. Ordinary chat search resolves multi-step targets without user-selected modes, filters irrelevant evidence before the main context, and ends with a committed answer plus visible gaps rather than a lost run. Live multi-aspect provider verification is still pending a restart and is recorded in the closure records.
+
 ## Phase 5 — Future, not pre-authorized
 
-Separate planning is still required for generic MCP tool execution, compare-multiple-model UI, advanced token/context policies, optional semantic/embedding memory, graph memory, voice/TTS, subagents, or a native desktop shell. ADR-0002 does not authorize tool-loop widening beyond its two Eggsearch functions; ADR-0008 authorizes only the local read-only memory-search tool and does not authorize embeddings or external memory services. Do not widen the Eggsearch tool loop while implementing an earlier slice.
+Separate planning is still required for generic MCP tool execution, compare-multiple-model UI, advanced token/context policies, optional semantic/embedding memory, graph memory, voice/TTS, a general multi-agent runtime, or a native desktop shell. ADR-0009 authorizes one bounded regular-search worker per aspect (three per run, ten global) but not a recursive or general agent harness; it amends ADR-0002 for the three regular-search functions. ADR-0008 authorizes only the local read-only memory-search tool and does not authorize embeddings or external memory services. Do not widen the Eggsearch tool loop beyond ADR-0009 while implementing an earlier slice.
 
 ## Cross-phase qualification
 

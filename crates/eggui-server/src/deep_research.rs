@@ -437,6 +437,7 @@ async fn plan_queries(
         messages,
         temperature: Some(0.1),
         tools: None,
+        tool_choice: None,
         next_sequence: None,
     };
     let mut receiver = state
@@ -576,6 +577,7 @@ pub async fn verify_report(
         messages,
         temperature: Some(0.1),
         tools: None,
+        tool_choice: None,
         next_sequence: None,
     };
     let mut receiver = state
@@ -1885,6 +1887,7 @@ async fn activity(state: &AppState, run: &RunRecord, phase: &str, label: &str) -
                 phase: phase.into(),
                 label: tool_label(label),
                 evidence_id: None,
+                aspect_id: None,
             },
         },
     )

@@ -15,7 +15,8 @@ import {
   startIncognitoRun,
   streamIncognitoEvents,
   updateAppSettings,
-  updateFolder
+  updateFolder,
+  type AppSettings
 } from './api';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -123,13 +124,21 @@ describe('project memory mode API', () => {
 });
 
 describe('app settings API', () => {
+  const settings: AppSettings = {
+    web_search_enabled: true,
+    memory_enabled: true,
+    memory_auto_capture: true,
+    memory_sensitive_auto_capture: false,
+    web_search_max_tier: 'thorough',
+    web_search_standard_deadline_seconds: 180,
+    web_search_thorough_deadline_seconds: 600,
+    web_search_subagent_enabled: true,
+    web_search_subagent_model: '',
+    web_search_subagent_max_global: 10,
+    web_search_subagent_max_per_run: 3
+  };
+
   it('patches automatic capture settings independently', async () => {
-    const settings = {
-      web_search_enabled: true,
-      memory_enabled: true,
-      memory_auto_capture: true,
-      memory_sensitive_auto_capture: false
-    };
     const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(settings)));
     vi.stubGlobal('fetch', fetchMock);
     await expect(updateAppSettings({
@@ -141,6 +150,69 @@ describe('app settings API', () => {
     expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({
       memory_auto_capture: true,
       memory_sensitive_auto_capture: false
+    });
+  });
+
+  it('patches research depth settings', async () => {
+    const updated: AppSettings = {
+      ...settings,
+      web_search_max_tier: 'standard',
+      web_search_standard_deadline_seconds: 240,
+      web_search_thorough_deadline_seconds: 900
+    };
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(updated)));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(updateAppSettings({
+      web_search_max_tier: 'standard',
+      web_search_standard_deadline_seconds: 240,
+      web_search_thorough_deadline_seconds: 900
+    })).resolves.toEqual(updated);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/settings');
+    expect(fetchMock.mock.calls[0][1].method).toBe('PATCH');
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({
+      web_search_max_tier: 'standard',
+      web_search_standard_deadline_seconds: 240,
+      web_search_thorough_deadline_seconds: 900
+    });
+  });
+
+  it('patches search subagent settings', async () => {
+    const updated: AppSettings = {
+      ...settings,
+      web_search_subagent_enabled: false,
+      web_search_subagent_model: 'connection-1:model-2'
+    };
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(updated)));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(updateAppSettings({
+      web_search_subagent_enabled: false,
+      web_search_subagent_model: 'connection-1:model-2'
+    })).resolves.toEqual(updated);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/settings');
+    expect(fetchMock.mock.calls[0][1].method).toBe('PATCH');
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({
+      web_search_subagent_enabled: false,
+      web_search_subagent_model: 'connection-1:model-2'
+    });
+  });
+
+  it('patches search subagent concurrency limits', async () => {
+    const updated: AppSettings = {
+      ...settings,
+      web_search_subagent_max_global: 20,
+      web_search_subagent_max_per_run: 5
+    };
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(updated)));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(updateAppSettings({
+      web_search_subagent_max_global: 20,
+      web_search_subagent_max_per_run: 5
+    })).resolves.toEqual(updated);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/settings');
+    expect(fetchMock.mock.calls[0][1].method).toBe('PATCH');
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({
+      web_search_subagent_max_global: 20,
+      web_search_subagent_max_per_run: 5
     });
   });
 });

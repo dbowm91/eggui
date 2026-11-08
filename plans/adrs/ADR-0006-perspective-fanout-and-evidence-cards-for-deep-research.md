@@ -1,6 +1,6 @@
 # ADR-0006 — Perspective fanout and evidence cards for deep research
 
-Status: accepted (2026-11-07). Supersedes ADR-0005's single-call deep-research pipeline, eight-source read cap, and raw-snapshot-heavy deep context. ADR-0005's standard search budget, explicit user invocation, loopback-only Eggsearch path, and two-function provider-facing allowlist remain in force.
+Status: accepted (2026-11-07). Supersedes ADR-0005's single-call deep-research pipeline, eight-source read cap, and raw-snapshot-heavy deep context. ADR-0005's explicit user invocation, loopback-only Eggsearch path, and deep-research decision remain in force; its standard search budget and the two-function regular-search allowlist are superseded by ADR-0009 (2026-11-08), which does not change this ADR's deep-research pipeline.
 
 Related: `plans/adrs/ADR-0002-narrow-eggsearch-tool-loop.md`, `plans/adrs/ADR-0005-expanded-search-budget-and-deep-research.md`, `plans/implementation/integration/006-perspective-fanout-deep-research.md`, `architecture/search-integration.md`.
 
