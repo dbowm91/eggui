@@ -1,3 +1,5 @@
+import { RECENT_LOAD_LIMIT } from './sidebar-preferences';
+
 export type ApiError = {
   version: number;
   code: string;
@@ -21,7 +23,24 @@ export type Branch = { id: string; conversation_id: string; name: string; tip_me
 export type ConversationDetail = { conversation: Conversation; messages: Message[]; branches: Branch[] };
 export type SearchResult = { message_id: string; conversation_id: string; conversation_title: string; branch_id: string; branch_name: string; role: string; snippet: string; created_at_ms: number };
 export type MemoryMode = 'project_only' | 'inherit_global' | 'off';
-export type Folder = { id: string; name: string; created_at_ms: number; memory_mode: MemoryMode };
+export type Folder = {
+  id: string;
+  name: string;
+  created_at_ms: number;
+  memory_mode: MemoryMode;
+  pinned: boolean;
+  icon: string;
+  color: string;
+  instructions: string | null;
+};
+export type FolderPatch = {
+  name?: string;
+  pinned?: boolean;
+  icon?: string;
+  color?: string;
+  instructions?: string | null;
+  memory_mode?: MemoryMode;
+};
 export type Draft = { conversation_id: string; content: string; updated_at_ms: number };
 export type WidgetSnapshotRow = Record<string, string | number | boolean | null>;
 export type WidgetSnapshot = {
@@ -250,7 +269,7 @@ export type MemoryListQuery = {
 export type MemoryClearResult = { cleared: number };
 export type MemoryRebuildResult = { rebuilt: boolean };
 export type PortableBundle = { format_version: number; sha256: string; data: Record<string, unknown> };
-export type Run = { id: string; conversation_id: string; branch_id: string; parent_message_id: string | null; model_connection_id: string; model_id: string; status: 'queued' | 'streaming' | 'completed' | 'cancelled' | 'failed' | 'interrupted'; last_sequence: number; partial_text: string; partial_reasoning: string; instructions_snapshot?: string | null; created_at_ms: number; updated_at_ms: number };
+export type Run = { id: string; conversation_id: string; branch_id: string; parent_message_id: string | null; model_connection_id: string; model_id: string; status: 'queued' | 'streaming' | 'completed' | 'cancelled' | 'failed' | 'interrupted'; last_sequence: number; partial_text: string; partial_reasoning: string; instructions_snapshot?: string | null; project_instructions_snapshot?: string | null; created_at_ms: number; updated_at_ms: number };
 export type GenerationEvent = { version: number; run_id: string; sequence: number; event: { type: 'text_delta'; text: string } | { type: 'reasoning_delta'; text: string } | { type: 'usage'; input_tokens: number | null; output_tokens: number | null } | { type: 'tool_calls_ready'; calls: { id: string; name: string; arguments: string }[] } | { type: 'tool_activity'; phase: string; label: string; evidence_id?: string | null; aspect_id?: string | null } | { type: 'widget_ready'; widget_id: string; plugin_id: string; resource_uri: string; tool_call_id: string; tool_name: string; input: Record<string, unknown>; content_text: string; structured_content: unknown; meta: Record<string, unknown>; ui_meta: { prefers_border?: boolean; domain?: string; csp?: unknown } } | { type: 'completed'; finish_reason: string | null; final_text?: string; research_paper?: ResearchPaper; gaps?: string[] } | { type: 'cancelled' } | { type: 'failed'; code: string; message: string } | { type: 'interrupted' } };
 
 export class ApiRequestError extends Error {
@@ -301,13 +320,16 @@ export async function models(id: string): Promise<Model[]> {
   return request(`/api/v1/connections/${encodeURIComponent(id)}/models`);
 }
 
-export async function conversations(includeArchived = false): Promise<Conversation[]> { return request(`/api/v1/conversations?include_archived=${includeArchived}`); }
+export async function conversations(includeArchived = false): Promise<Conversation[]> { return request(`/api/v1/conversations?include_archived=${includeArchived}&limit=${RECENT_LOAD_LIMIT}`); }
 export async function searchMessages(q: string, offset = 0, includeArchived = false): Promise<SearchResult[]> { return request(`/api/v1/search?q=${encodeURIComponent(q)}&limit=20&offset=${offset}&include_archived=${includeArchived}`); }
 export async function rebuildSearchIndex(): Promise<void> { await request('/api/v1/search/rebuild', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }); }
 export async function folders(): Promise<Folder[]> { return request('/api/v1/folders'); }
 export async function createFolder(name: string): Promise<Folder> { return request('/api/v1/folders', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) }); }
-export async function updateFolder(id: string, input: { memory_mode: MemoryMode }): Promise<Folder> {
+export async function updateFolder(id: string, input: FolderPatch): Promise<Folder> {
   return request(`/api/v1/folders/${encodeURIComponent(id)}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) });
+}
+export async function deleteFolder(id: string): Promise<void> {
+  await request(`/api/v1/folders/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
 export async function updateOrganization(id: string, body: { pinned?: boolean; archived?: boolean }): Promise<void> { await request(`/api/v1/conversations/${encodeURIComponent(id)}/organization`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); }
 export async function assignFolder(id: string, folder_id: string): Promise<void> { await request(`/api/v1/conversations/${encodeURIComponent(id)}/folder`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ folder_id }) }); }
@@ -319,8 +341,12 @@ export async function exportBundle(): Promise<PortableBundle> { return request('
 export async function importBundle(bundle: PortableBundle, mode: 'merge' | 'replace', dry_run: boolean): Promise<{ preview: { conversations: number; branches: number; messages: number; runs: number; existing_id_conflicts: number }; imported: boolean }> {
   return request('/api/v1/import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ bundle, mode, dry_run }) });
 }
-export async function createConversation(): Promise<Conversation> {
-  return request('/api/v1/conversations', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+export async function createConversation(folderId?: string): Promise<Conversation> {
+  return request('/api/v1/conversations', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: folderId ? JSON.stringify({ folder_id: folderId }) : '{}'
+  });
 }
 export async function conversation(id: string): Promise<ConversationDetail> { return request(`/api/v1/conversations/${encodeURIComponent(id)}`); }
 export async function conversationWidgetSnapshots(id: string): Promise<WidgetSnapshot[]> {

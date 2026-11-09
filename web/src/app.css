@@ -385,6 +385,7 @@ html {
 }
 
 .app-sidebar {
+  position: relative;
   width: var(--sidebar-width);
   flex: 0 0 var(--sidebar-width);
   min-height: 0;
@@ -392,6 +393,54 @@ html {
   background: var(--glass);
   backdrop-filter: blur(var(--glass-blur)) saturate(1.2);
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.2);
+}
+
+/* The handle lives inside the sidebar but the drag shield is on body, so it can
+   cover widget iframes and dialogs whose containing blocks are unrelated. */
+.sidebar-resize-handle {
+  position: absolute;
+  top: 0;
+  right: -4px;
+  bottom: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 8px;
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+}
+
+.sidebar-resize-line {
+  width: 2px;
+  height: 100%;
+  border-radius: var(--radius-full);
+  background: transparent;
+  transition: background var(--transition);
+}
+
+.sidebar-resize-handle:hover .sidebar-resize-line,
+.sidebar-resize-handle:focus-visible .sidebar-resize-line,
+.app-sidebar.is-resizing .sidebar-resize-line {
+  background: var(--accent);
+}
+
+.sidebar-resize-handle:focus-visible .sidebar-resize-line {
+  box-shadow: 0 0 0 3px var(--accent-weak);
+}
+
+body.sidebar-resizing {
+  cursor: col-resize;
+  user-select: none;
+}
+
+body.sidebar-resizing::after {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  cursor: col-resize;
 }
 
 .app-main {
@@ -890,8 +939,73 @@ html {
   min-height: 28px;
   padding: 0 4px;
   border: 0;
+  border-radius: var(--radius-xs);
   background: transparent;
   color: var(--muted);
+}
+
+.sidebar-label button:hover {
+  color: var(--text);
+}
+
+.sidebar-section-toggle {
+  display: inline-flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 4px;
+  text-align: left;
+}
+
+.sidebar-section-toggle span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-section-chevron {
+  flex: 0 0 auto;
+  transition: transform var(--transition);
+}
+
+.sidebar-section-chevron.is-open {
+  transform: rotate(90deg);
+}
+
+.sidebar-section-action {
+  display: inline-flex;
+  flex: 0 0 auto;
+}
+
+.sidebar-section-body[hidden] {
+  display: none;
+}
+
+.sidebar-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 30px;
+  margin: 4px 6px 0;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.sidebar-more:hover {
+  color: var(--text);
+  background: var(--surface-raised);
+}
+
+.sidebar-cap-hint {
+  margin: 6px 8px 0;
+  color: var(--muted);
+  font-size: 11px;
 }
 
 .conversation-list {
@@ -974,15 +1088,35 @@ html {
   text-overflow: ellipsis;
 }
 
-.conversation-menu {
+.conversation-menu,
+.conversation-pin {
   flex: 0 0 auto;
+  width: 28px;
+  min-width: 28px;
+  min-height: 28px;
   opacity: 0;
+}
+
+.conversation-pin.is-pinned {
+  color: var(--accent);
+  opacity: 1;
 }
 
 .conversation-row:hover .conversation-menu,
 .conversation-row:focus-within .conversation-menu,
-.conversation-row.is-selected .conversation-menu {
+.conversation-row.is-selected .conversation-menu,
+.conversation-row:hover .conversation-pin,
+.conversation-row:focus-within .conversation-pin,
+.conversation-row.is-selected .conversation-pin {
   opacity: 1;
+}
+
+/* Touch and other hover-less input cannot discover hover-only row actions. */
+@media (hover: none), (pointer: coarse) {
+  .conversation-pin,
+  .conversation-menu {
+    opacity: 1;
+  }
 }
 
 .folder-create-form {
@@ -5884,4 +6018,271 @@ textarea.widget-input {
   .plugin-row-actions {
     align-items: flex-start;
   }
+}
+
+/* Project identity ------------------------------------------------------- */
+
+/* One hue per named color; mixed with the active theme text color so the same
+   key stays legible on light, dark, and the three cyber surfaces. */
+[data-color="slate"] { --project-hue: #475569; }
+[data-color="blue"] { --project-hue: #2563eb; }
+[data-color="violet"] { --project-hue: #7c3aed; }
+[data-color="green"] { --project-hue: #16a34a; }
+[data-color="amber"] { --project-hue: #d97706; }
+[data-color="orange"] { --project-hue: #ea580c; }
+[data-color="rose"] { --project-hue: #e11d48; }
+[data-color="teal"] { --project-hue: #0d9488; }
+[data-color="cyan"] { --project-hue: #0891b2; }
+
+.project-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  color: color-mix(in srgb, var(--project-hue, #475569) 72%, var(--text));
+}
+
+.project-icon-picker {
+  display: grid;
+  gap: 12px;
+}
+
+.project-icon-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(34px, 1fr));
+  gap: 4px;
+}
+
+.project-icon-option,
+.project-color-option {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+.project-icon-option:hover,
+.project-color-option:hover {
+  background: var(--surface-raised);
+}
+
+.project-icon-option[aria-pressed="true"],
+.project-color-option[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-weak);
+}
+
+.project-color-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.project-color-dot {
+  width: 16px;
+  height: 16px;
+  border-radius: var(--radius-full);
+  background: color-mix(in srgb, var(--project-hue, #475569) 78%, var(--text));
+}
+
+/* Project rows ----------------------------------------------------------- */
+
+.project-list {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.project-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: var(--radius-sm);
+}
+
+.project-row:hover {
+  background: var(--surface-raised);
+}
+
+.project-row.is-active {
+  background: var(--accent-weak);
+}
+
+.project-link {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 550;
+  text-align: left;
+}
+
+.project-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-action,
+.project-menu {
+  flex: 0 0 auto;
+  width: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  opacity: 0;
+}
+
+.project-row:hover .project-action,
+.project-row:focus-within .project-action,
+.project-row.is-active .project-action,
+.project-row:hover .project-menu,
+.project-row:focus-within .project-menu,
+.project-row.is-active .project-menu {
+  opacity: 1;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .project-action,
+  .project-menu {
+    opacity: 1;
+  }
+}
+
+.project-rename {
+  flex: 1;
+  padding: 2px 4px;
+}
+
+.project-rename .input {
+  min-height: 30px;
+  font-size: 13px;
+}
+
+.conversation-project {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+/* Project settings dialog ------------------------------------------------ */
+
+.project-settings-body {
+  display: grid;
+  gap: 14px;
+  overflow-y: auto;
+}
+
+.project-settings-identity {
+  display: grid;
+  gap: 8px;
+}
+
+.project-identity-button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--text);
+  text-align: left;
+}
+
+.project-identity-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-raised);
+}
+
+.project-identity-copy {
+  display: grid;
+  flex: 1;
+  gap: 2px;
+  min-width: 0;
+}
+
+.project-identity-copy strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+}
+
+.project-identity-copy small {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.project-settings-picker {
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.project-instructions-count {
+  display: block;
+  margin-top: 4px;
+}
+
+.project-memories-link {
+  justify-self: start;
+}
+
+.project-settings-error {
+  margin: 0;
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.memory-project-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.memory-project-title span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.context-project-identity {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 4px;
+  min-width: 0;
+}
+
+.context-project-identity strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
 }

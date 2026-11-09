@@ -106,6 +106,24 @@ async fn process_job(store: &Store, providers: &ProviderManager, job: &MemoryJob
     }
 }
 
+/// Why a queued job settles without writing: the conversation's project was
+/// deleted. The chats survive, project memory cannot.
+const PROJECT_REMOVED: &str = eggui_store::PROJECT_DELETED;
+
+/// True when a conversation's project no longer exists. Used to turn a
+/// check-then-delete foreign-key failure into a settled skip.
+async fn project_was_removed(store: &Store, folder_id: Option<&str>) -> bool {
+    match folder_id {
+        Some(folder_id) => store
+            .folder_memory_mode(folder_id.to_owned())
+            .await
+            .ok()
+            .flatten()
+            .is_none(),
+        None => false,
+    }
+}
+
 async fn policy_allows(store: &Store, job: &MemoryJob) -> bool {
     if !store.memory_enabled().await.unwrap_or(false)
         || !store.memory_auto_capture().await.unwrap_or(false)
@@ -377,12 +395,13 @@ async fn run_job(
         "global"
     };
     let mode = if let Some(folder_id) = folder_id.as_deref() {
-        store
-            .folder_memory_mode(folder_id.to_owned())
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "project_only".into())
+        match store.folder_memory_mode(folder_id.to_owned()).await {
+            Ok(Some(mode)) => mode,
+            // The project row is gone, so the conversation is unfiled now and
+            // no project memory can be written against the stale id.
+            Ok(None) => return Ok(JobOutcome::Skipped(PROJECT_REMOVED)),
+            Err(_) => return Err(JobError::Retry("project_memory_unavailable".into())),
+        }
     } else {
         "global".into()
     };
@@ -507,10 +526,21 @@ async fn run_job(
         return Ok(JobOutcome::Done);
     }
     if !candidates.is_empty() {
-        store
+        match store
             .apply_memory_candidates(scope.into(), folder_id.clone(), candidates)
             .await
-            .map_err(|_| JobError::Retry("memory_apply_failed".into()))?;
+        {
+            Ok(_) => {}
+            Err(_) => {
+                // A folder can be deleted between the mode check above and this
+                // write. That foreign-key race must settle the job instead of
+                // retrying forever against a project that no longer exists.
+                if project_was_removed(store, folder_id.as_deref()).await {
+                    return Ok(JobOutcome::Skipped(PROJECT_REMOVED));
+                }
+                return Err(JobError::Retry("memory_apply_failed".into()));
+            }
+        }
     }
     if let Some(summary) = summary {
         let _ = store
@@ -522,10 +552,14 @@ async fn run_job(
             )
             .await;
     }
-    if let (Some(folder_id), Some(summary)) = (folder_id.as_deref(), project_summary) {
-        let _ = store
+    if let (Some(folder_id), Some(summary)) = (folder_id.as_deref(), project_summary)
+        && store
             .upsert_project_summary(folder_id.to_owned(), summary)
-            .await;
+            .await
+            .is_err()
+        && project_was_removed(store, Some(folder_id)).await
+    {
+        return Ok(JobOutcome::Skipped(PROJECT_REMOVED));
     }
     let _ = MEMORY_RETRIEVAL_VERSION;
     Ok(JobOutcome::Done)
@@ -548,6 +582,10 @@ mod tests {
 
     struct MockBackend {
         output: String,
+        /// When set, the folder row is deleted synchronously while the
+        /// extraction request is in flight. This reproduces the
+        /// check-then-delete race deterministically.
+        project_to_delete: Option<(std::path::PathBuf, String)>,
     }
 
     impl ModelBackend for MockBackend {
@@ -566,6 +604,15 @@ mod tests {
             run_id: String,
             _conversation_id: String,
         ) -> Result<tokio::sync::mpsc::Receiver<GenerationEvent>, ProviderError> {
+            if let Some((path, folder_id)) = &self.project_to_delete {
+                let connection = rusqlite::Connection::open(path).unwrap();
+                connection
+                    .busy_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                connection
+                    .execute("DELETE FROM folders WHERE id=?1", [folder_id])
+                    .unwrap();
+            }
             let (sender, receiver) = tokio::sync::mpsc::channel(4);
             for (sequence, event) in [
                 GenerationEventKind::TextDelta {
@@ -615,6 +662,7 @@ mod tests {
             catalog: providers.catalog,
             backend: Arc::new(MockBackend {
                 output: output.into(),
+                project_to_delete: None,
             }),
         };
         let store = Store::open(directory.path().join("eggui.sqlite3"))
@@ -836,6 +884,221 @@ mod tests {
                 .unwrap()
                 .len(),
             7
+        );
+    }
+    /// A store with one project, one project chat, and a durable extraction job.
+    /// Optionally deletes the project mid-extraction to exercise the write race.
+    async fn project_fixture(
+        output: &str,
+        delete_project_during_extraction: bool,
+    ) -> (tempfile::TempDir, Store, ProviderManager, MemoryJob, String) {
+        let directory = tempfile::tempdir().unwrap();
+        let providers = ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .unwrap();
+        let connection = providers
+            .create(ConnectionInput {
+                name: "Mock".into(),
+                base_url: "http://127.0.0.1:1/v1".into(),
+                models_url: None,
+                api_key_env: None,
+                api_key: None,
+                clear_credentials: false,
+                clear_models_url: false,
+                send_opencode_session: None,
+            })
+            .await
+            .unwrap();
+        let store = Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let folder = store.create_folder("Project".into()).await.unwrap();
+        let conversation = store
+            .create_conversation_in_folder(Some(folder.id.clone()))
+            .await
+            .unwrap();
+        let started = store
+            .begin_run(BeginRun {
+                conversation_id: conversation.id.clone(),
+                user_content: "I prefer concise answers about Rust async.".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: connection.id.clone(),
+                model_id: "fixture-model".into(),
+            })
+            .await
+            .unwrap();
+        store
+            .append_event(GenerationEvent {
+                version: GENERATION_EVENT_VERSION,
+                run_id: started.run.id.clone(),
+                sequence: 1,
+                event: GenerationEventKind::Completed {
+                    finish_reason: None,
+                    final_text: None,
+                    research_paper: None,
+                    gaps: vec![],
+                },
+            })
+            .await
+            .unwrap();
+        let through_message_id = store
+            .branch_tip_message(conversation.id.clone(), started.run.branch_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let job = store
+            .enqueue_memory_job(NewMemoryJob {
+                conversation_id: conversation.id.clone(),
+                branch_id: started.run.branch_id.clone(),
+                through_message_id,
+                run_id: Some(started.run.id.clone()),
+                model_connection_id: connection.id,
+                model_id: "fixture-model".into(),
+            })
+            .await
+            .unwrap();
+        let claimed = store
+            .claim_memory_job(job.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let providers = ProviderManager {
+            catalog: providers.catalog,
+            backend: Arc::new(MockBackend {
+                output: output.into(),
+                project_to_delete: delete_project_during_extraction
+                    .then(|| (store.path().to_path_buf(), folder.id.clone())),
+            }),
+        };
+        (directory, store, providers, claimed, folder.id)
+    }
+
+    fn grounded_project_output() -> String {
+        serde_json::json!({
+            "memories": [{
+                "title": "Rust answer style",
+                "content": "The owner prefers concise answers about Rust async.",
+                "kind": "preference",
+                "retrieval_keys": "rust concise async",
+                "entities": ["Rust"],
+                "importance": 4,
+                "confidence": 0.9,
+                "sensitivity": "normal"
+            }],
+            "summary": "The owner asked about Rust async.",
+            "project_summary": "The project prefers concise Rust answers."
+        })
+        .to_string()
+    }
+
+    fn memory_job_settlement(store: &Store, job_id: &str) -> (String, Option<String>) {
+        let connection = rusqlite::Connection::open(store.path()).unwrap();
+        connection
+            .query_row(
+                "SELECT state,last_error FROM memory_jobs WHERE id=?1",
+                [job_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn deleted_project_skips_queued_extraction_without_orphan_memory() {
+        let (_directory, store, providers, job, folder_id) =
+            project_fixture(&grounded_project_output(), false).await;
+        let global = store
+            .create_memory(NewMemory {
+                scope: "global".into(),
+                folder_id: None,
+                kind: "preference".into(),
+                title: "Global preference".into(),
+                content: "The owner prefers concise answers.".into(),
+                retrieval_keys: None,
+                confidence: None,
+                importance: None,
+                sensitivity: None,
+                pinned: None,
+                origin: None,
+                entities: vec![],
+                source_conversation_id: None,
+                source_message_id: None,
+                source_run_id: None,
+                source_label: None,
+                source_excerpt: None,
+            })
+            .await
+            .unwrap();
+        // The folder row disappears while the assignment still points at it.
+        // Foreign-key enforcement is per connection and defaults to off, so a
+        // raw delete reproduces that dangling state; the worker must never
+        // write project memory against the missing folder.
+        let connection = rusqlite::Connection::open(store.path()).unwrap();
+        connection
+            .pragma_update(None, "foreign_keys", "OFF")
+            .unwrap();
+        connection
+            .execute("DELETE FROM folders WHERE id=?1", [&folder_id])
+            .unwrap();
+        drop(connection);
+        assert!(
+            store
+                .folder_memory_mode(folder_id.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .get_conversation(job.conversation_id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .conversation
+                .folder_id
+                .as_deref(),
+            Some(folder_id.as_str())
+        );
+
+        process_job(&store, &providers, &job).await;
+
+        let (state, reason) = memory_job_settlement(&store, &job.id);
+        assert_eq!(state, "cancelled");
+        assert_eq!(reason.as_deref(), Some(PROJECT_REMOVED));
+        let stored = store.list_memories(MemoryQuery::default()).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].id, global.id, "only global memory survives");
+        assert!(
+            store
+                .get_conversation(job.conversation_id.clone())
+                .await
+                .unwrap()
+                .is_some(),
+            "the conversation survives its project"
+        );
+        assert!(store.list_folders().await.unwrap().is_empty());
+    }
+
+    /// The folder is deleted by the provider backend after the mode check but
+    /// before the memory write. The foreign-key race must settle as skipped.
+    #[tokio::test]
+    async fn project_deleted_between_mode_check_and_write_settles_as_skipped() {
+        let (_directory, store, providers, job, _folder_id) =
+            project_fixture(&grounded_project_output(), true).await;
+        process_job(&store, &providers, &job).await;
+
+        assert!(store.list_folders().await.unwrap().is_empty());
+        let (state, reason) = memory_job_settlement(&store, &job.id);
+        assert_eq!(state, "cancelled");
+        assert_eq!(reason.as_deref(), Some(PROJECT_REMOVED));
+        assert!(
+            store
+                .list_memories(MemoryQuery::default())
+                .await
+                .unwrap()
+                .is_empty(),
+            "the failed write leaves no orphaned memory"
         );
     }
 }

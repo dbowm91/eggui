@@ -23,6 +23,15 @@ test('disable background memory extraction for deterministic browser fixtures', 
   for (const item of prior) {
     await request.delete(`/api/v1/conversations/${item.id}`, { headers: { Origin: origin } });
   }
+  // Projects survive conversation cleanup. Remove them so sidebar project rows,
+  // pinned projects, and project memory counts stay deterministic across runs.
+  const folders = await (await request.get('/api/v1/folders')).json() as Array<{ id: string }>;
+  for (const folder of folders) {
+    const deleted = await request.delete(`/api/v1/folders/${folder.id}`, { headers: { Origin: origin } });
+    if (!deleted.ok() && deleted.status() !== 404) {
+      throw new Error(`Folder cleanup failed for ${folder.id}: ${deleted.status()}`);
+    }
+  }
   // A failed test can leave provider connections behind; a long model-picker
   // list can then push a fixture connection outside the popover viewport.
   const connections = await (await request.get('/api/v1/connections')).json() as Array<{ id: string }>;

@@ -4,6 +4,7 @@ import {
   addPlugin,
   callPluginTool,
   clearMemories,
+  conversations,
   createMemory,
   createPluginUiSession,
   deleteConversation,
@@ -44,6 +45,17 @@ describe('health API', () => {
     const body = JSON.parse(fetchMock.mock.calls[0][1].body as string);
     expect(body.api_key_env).toBe('LOCAL_KEY');
     expect(body.api_key).toBeUndefined();
+  });
+});
+
+describe('conversation list request', () => {
+  it('asks for the first-slice cap and the archive flag', async () => {
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(new Response(JSON.stringify([]))));
+    vi.stubGlobal('fetch', fetchMock);
+    await conversations(true);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/conversations?include_archived=true&limit=100');
+    await conversations();
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/conversations?include_archived=false&limit=100');
   });
 });
 

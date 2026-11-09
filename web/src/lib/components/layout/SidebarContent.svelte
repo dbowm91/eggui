@@ -4,6 +4,7 @@
     Archive,
     ArchiveRestore,
     Cable,
+    ChevronDown,
     ChevronUp,
     Folder,
     FolderPlus,
@@ -15,15 +16,59 @@
     Plus,
     Search,
     Settings,
+    SquarePen,
     Trash2
   } from '@lucide/svelte';
+  import { tick } from 'svelte';
   import { app } from '../../app-state.svelte';
   import { formatAbsoluteTimestamp } from '../../format';
-  import type { Conversation } from '../../api';
+  import type { Conversation, Folder as Project } from '../../api';
+  import { RECENT_LOAD_LIMIT, RECENT_VISIBLE_LIMIT, visibleRecents } from '../../sidebar-preferences';
+  import { projectSettings } from '../../project-settings.svelte';
   import Button from '../ui/Button.svelte';
+  import ProjectIcon from './ProjectIcon.svelte';
+  import SidebarSection from './SidebarSection.svelte';
+
+  let { scope = 'sidebar' }: { scope?: string } = $props();
 
   let folderInputOpen = $state(false);
   let folderName = $state('');
+  let folderInputEl = $state<HTMLInputElement | null>(null);
+  let renameEl = $state<HTMLInputElement | null>(null);
+  let recentsExpanded = $state(false);
+  let expandedFor: string | null = null;
+
+  const recents = $derived(app.recentConversations);
+  const visible = $derived(visibleRecents(recents, recentsExpanded));
+  const hasMore = $derived(recents.length > RECENT_VISIBLE_LIMIT);
+  const atLoadCap = $derived(app.conversations.length >= RECENT_LOAD_LIMIT);
+  const hasPinned = $derived(app.pinnedProjects.length > 0 || app.pinnedConversations.length > 0);
+
+  // Reveal the selected chat when a deep link or palette jump lands outside the
+  // collapsed slice. Only reacts to a selection change, so "Show less" wins.
+  $effect(() => {
+    const id = app.selectedConversationId;
+    const items = recents;
+    if (!id || expandedFor === id) return;
+    const index = items.findIndex(item => item.id === id);
+    if (index < 0) return;
+    expandedFor = id;
+    if (index < RECENT_VISIBLE_LIMIT) return;
+    recentsExpanded = true;
+    requestAnimationFrame(() => {
+      const row = document.querySelector<HTMLElement>(`[data-conversation-id="${id}"]`);
+      row?.scrollIntoView({ block: 'nearest' });
+    });
+  });
+
+  // Focus the inline rename input once it replaces the project name.
+  $effect(() => {
+    if (!app.projectRenameId) return;
+    void tick().then(() => {
+      renameEl?.focus();
+      renameEl?.select();
+    });
+  });
 
   async function createFolder(event: SubmitEvent) {
     event.preventDefault();
@@ -31,10 +76,24 @@
     folderName = '';
     folderInputOpen = false;
   }
+
+  async function toggleFolderForm() {
+    app.openSidebarSection('projects');
+    folderInputOpen = !folderInputOpen;
+    if (folderInputOpen) {
+      await tick();
+      folderInputEl?.focus();
+    }
+  }
+
+  function filterByProject(id: string) {
+    app.openFolderFilter(app.selectedFolderId === id ? null : id);
+  }
 </script>
 
 {#snippet conversationRow(item: Conversation)}
   {@const generating = app.selectedConversationId === item.id ? app.isGenerating : item.generating === true}
+  {@const project = item.folder_id ? app.folders.find(folder => folder.id === item.folder_id) : undefined}
   <li>
     <div class="conversation-row" class:is-selected={app.selectedConversationId === item.id}>
       <button
@@ -57,10 +116,26 @@
         {#if item.pinned || item.folder_name || item.archived}
           <span class="conversation-meta">
             {#if item.pinned}<Pin class="icon-sm" aria-label="Pinned" />{/if}
-            {#if item.folder_name}<span>{item.folder_name}</span>{/if}
+            {#if item.folder_name}
+              <span class="conversation-project">
+                <ProjectIcon icon={project?.icon} color={project?.color} size={12} />
+                <span>{item.folder_name}</span>
+              </span>
+            {/if}
             {#if item.archived}<span>Archived</span>{/if}
           </span>
         {/if}
+      </button>
+      <button
+        class="btn btn--ghost btn--icon btn--sm conversation-pin"
+        class:is-pinned={item.pinned}
+        type="button"
+        aria-label={item.pinned ? 'Unpin chat' : 'Pin chat'}
+        aria-pressed={item.pinned}
+        title={item.pinned ? 'Unpin chat' : 'Pin chat'}
+        onclick={() => void app.setPinnedFor(item.id, !item.pinned)}
+      >
+        <Pin class="icon-sm" aria-hidden="true" />
       </button>
       <DropdownMenu.Root>
         <DropdownMenu.Trigger
@@ -73,7 +148,7 @@
           <DropdownMenu.Item class="menu-item" onclick={() => void app.beginRename(item.id, item.title)}>
             <Pencil class="icon-sm" aria-hidden="true" /> Rename
           </DropdownMenu.Item>
-          <DropdownMenu.Item class="menu-item" onclick={() => void app.togglePinnedFor(item.id)}>
+          <DropdownMenu.Item class="menu-item" onclick={() => void app.setPinnedFor(item.id, !item.pinned)}>
             {#if item.pinned}
               <PinOff class="icon-sm" aria-hidden="true" /> Unpin
             {:else}
@@ -109,6 +184,70 @@
   </li>
 {/snippet}
 
+{#snippet projectRow(folder: Project)}
+  <li class="project-row" class:is-active={app.selectedFolderId === folder.id} data-project-id={folder.id}>
+    {#if app.projectRenameId === folder.id}
+      <form class="project-rename" onsubmit={(event) => void app.saveProjectRename(event)}>
+        <input
+          class="input"
+          bind:this={renameEl}
+          bind:value={app.projectRenameDraft}
+          maxlength="80"
+          aria-label="Project name"
+          onkeydown={(event) => { if (event.key === 'Escape') { event.preventDefault(); app.cancelProjectRename(); } }}
+          onblur={() => app.cancelProjectRename()}
+        />
+      </form>
+    {:else}
+      <button
+        class="project-link"
+        type="button"
+        aria-pressed={app.selectedFolderId === folder.id}
+        onclick={() => filterByProject(folder.id)}
+      >
+        <ProjectIcon icon={folder.icon} color={folder.color} />
+        <span class="project-name">{folder.name}</span>
+      </button>
+      <button
+        class="btn btn--ghost btn--icon btn--sm project-action"
+        type="button"
+        aria-label="New chat in {folder.name}"
+        title="New chat in {folder.name}"
+        onclick={() => void app.newConversationInFolder(folder.id)}
+      >
+        <SquarePen class="icon-sm" aria-hidden="true" />
+      </button>
+      <DropdownMenu.Root>
+        <DropdownMenu.Trigger
+          class="btn btn--ghost btn--icon btn--sm project-menu"
+          aria-label="Project actions for {folder.name}"
+        >
+          <MoreHorizontal class="icon-sm" aria-hidden="true" />
+        </DropdownMenu.Trigger>
+        <DropdownMenu.ContentStatic class="menu-content menu-content--static">
+          <DropdownMenu.Item class="menu-item" onclick={() => app.beginProjectRename(folder.id)}>
+            <Pencil class="icon-sm" aria-hidden="true" /> Rename
+          </DropdownMenu.Item>
+          <DropdownMenu.Item class="menu-item" onclick={() => { app.closeSidebar(); projectSettings.openFor(folder.id); }}>
+            <Settings class="icon-sm" aria-hidden="true" /> Project settings
+          </DropdownMenu.Item>
+          <DropdownMenu.Item class="menu-item" onclick={() => void app.setProjectPinned(folder.id, !folder.pinned)}>
+            {#if folder.pinned}
+              <PinOff class="icon-sm" aria-hidden="true" /> Unpin project
+            {:else}
+              <Pin class="icon-sm" aria-hidden="true" /> Pin project
+            {/if}
+          </DropdownMenu.Item>
+          <DropdownMenu.Separator class="menu-separator" />
+          <DropdownMenu.Item class="menu-item menu-item--danger" onclick={() => void app.deleteProject(folder.id)}>
+            <Trash2 class="icon-sm" aria-hidden="true" /> Delete project
+          </DropdownMenu.Item>
+        </DropdownMenu.ContentStatic>
+      </DropdownMenu.Root>
+    {/if}
+  </li>
+{/snippet}
+
 <div class="sidebar-content">
   <div class="sidebar-body">
     <div class="sidebar-primary">
@@ -122,59 +261,95 @@
       Search chats
     </button>
 
-    <div class="sidebar-section">
-      <p class="sidebar-label">
-        <span>Projects</span>
-        <button type="button" aria-label="Create project" title="Create project" onclick={() => folderInputOpen = !folderInputOpen}>
-          <FolderPlus class="icon-sm" aria-hidden="true" />
-        </button>
-      </p>
-      {#if folderInputOpen}
-        <form class="inline-actions folder-create-form" onsubmit={createFolder}>
-          <input class="input" bind:value={folderName} maxlength="80" placeholder="Project name" aria-label="Project name" required />
-          <Button variant="secondary" type="submit">Add</Button>
-        </form>
-      {/if}
-      <div class="folder-list">
-        {#if app.folders.length}
-          <button class="folder-chip" class:is-active={!app.selectedFolderId} type="button" onclick={() => app.openFolderFilter(null)}>
-            All chats
-          </button>
-        {/if}
-        {#each app.folders as folder (folder.id)}
-          <button
-            class="folder-chip"
-            class:is-active={app.selectedFolderId === folder.id}
-            type="button"
-            onclick={() => app.openFolderFilter(folder.id)}
-          >
-            {folder.name}
-          </button>
-        {/each}
-      </div>
-    </div>
-
-    {#if app.pinnedConversations.length}
-      <section class="sidebar-section" aria-label="Pinned conversations">
-        <p class="sidebar-label"><span>Pinned</span></p>
+    {#if hasPinned}
+      <SidebarSection
+        id="{scope}-pinned"
+        title="Pinned"
+        label="Pinned conversations"
+        open={app.sidebarSections.pinned}
+        ontoggle={() => app.toggleSidebarSection('pinned')}
+      >
         <ul class="conversation-list">
+          {#each app.pinnedProjects as folder (folder.id)}
+            {@render projectRow(folder)}
+          {/each}
           {#each app.pinnedConversations as item (item.id)}
             {@render conversationRow(item)}
           {/each}
         </ul>
-      </section>
+      </SidebarSection>
     {/if}
 
-    {#each app.recentGroups as group (group.label)}
-      <section class="sidebar-section" aria-label={group.label}>
-        <p class="sidebar-label"><span>{group.label}</span></p>
-        <ul class="conversation-list">
-          {#each group.items as item (item.id)}
-            {@render conversationRow(item)}
-          {/each}
-        </ul>
-      </section>
-    {/each}
+    <SidebarSection
+      id="{scope}-projects"
+      title="Projects"
+      open={app.sidebarSections.projects}
+      ontoggle={() => app.toggleSidebarSection('projects')}
+    >
+      {#snippet action()}
+        <button type="button" aria-label="Create project" title="Create project" onclick={() => void toggleFolderForm()}>
+          <FolderPlus class="icon-sm" aria-hidden="true" />
+        </button>
+      {/snippet}
+      {#if folderInputOpen}
+        <form class="inline-actions folder-create-form" onsubmit={createFolder}>
+          <input
+            class="input"
+            bind:value={folderName}
+            bind:this={folderInputEl}
+            maxlength="80"
+            placeholder="Project name"
+            aria-label="Project name"
+            required
+          />
+          <Button variant="secondary" type="submit">Add</Button>
+        </form>
+      {/if}
+      {#if app.folders.length}
+        <div class="folder-list">
+          <button class="folder-chip" class:is-active={!app.selectedFolderId} type="button" onclick={() => app.openFolderFilter(null)}>
+            All chats
+          </button>
+        </div>
+      {/if}
+      <ul class="project-list">
+        {#each app.unpinnedProjects as folder (folder.id)}
+          {@render projectRow(folder)}
+        {/each}
+      </ul>
+    </SidebarSection>
+
+    <SidebarSection
+      id="{scope}-recents"
+      title="Recents"
+      label="Recent conversations"
+      open={app.sidebarSections.recents}
+      ontoggle={() => app.toggleSidebarSection('recents')}
+    >
+      <ul class="conversation-list" id="{scope}-recents-list">
+        {#each visible as item (item.id)}
+          {@render conversationRow(item)}
+        {/each}
+      </ul>
+      {#if hasMore}
+        <button
+          class="sidebar-more"
+          type="button"
+          aria-expanded={recentsExpanded}
+          aria-controls="{scope}-recents-list"
+          onclick={() => (recentsExpanded = !recentsExpanded)}
+        >
+          {#if recentsExpanded}
+            <ChevronUp class="icon-sm" aria-hidden="true" /> Show less
+          {:else}
+            <ChevronDown class="icon-sm" aria-hidden="true" /> Show more
+          {/if}
+        </button>
+      {/if}
+      {#if atLoadCap}
+        <p class="sidebar-cap-hint">Showing the {RECENT_LOAD_LIMIT} most recent chats.</p>
+      {/if}
+    </SidebarSection>
 
     {#if app.showArchived && app.archivedConversations.length}
       <section class="sidebar-section" aria-label="Archived conversations">
@@ -189,6 +364,8 @@
 
     {#if !app.conversations.length}
       <p class="sidebar-empty-hint">No conversations yet.</p>
+    {:else if app.selectedFolderId && !app.recentConversations.length && !app.pinnedConversations.length}
+      <p class="sidebar-empty-hint">No chats in this project yet.</p>
     {/if}
   </div>
 

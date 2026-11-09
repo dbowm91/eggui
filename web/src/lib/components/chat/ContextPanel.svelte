@@ -1,6 +1,7 @@
 <script lang="ts">
   import { X } from '@lucide/svelte';
   import { app } from '../../app-state.svelte';
+  import ProjectIcon from '../layout/ProjectIcon.svelte';
   import { memoryModeExplanations, memoryModeLabels } from '../../memory';
   import { faviconUrl, sourceDomain } from '../../sources';
   import Button from '../ui/Button.svelte';
@@ -194,6 +195,10 @@
         </label>
         {#if projectFolder}
           <div class="context-memory-policy">
+            <div class="context-project-identity">
+              <ProjectIcon icon={projectFolder.icon} color={projectFolder.color} size={16} />
+              <strong>{projectFolder.name}</strong>
+            </div>
             <h3>Project memory</h3>
             <dl class="context-details">
               <div><dt>Mode</dt><dd>{memoryModeLabels[projectFolder.memory_mode]}</dd></div>

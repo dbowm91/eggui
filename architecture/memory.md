@@ -121,7 +121,21 @@ in portable exports.
 `folders.memory_mode` is `project_only` (default), `inherit_global` or `off`.
 Project chats always write project memory and never global memory. Mode changes
 apply to future runs and never delete memory. Moving a conversation changes
-future write scope; existing items keep their original scope.
+future write scope; existing items keep their original scope. The mode is
+editable from both Settings → Memory and the project settings dialog; both call
+the same `PATCH /api/v1/folders/{id}` and update the same folder record.
+
+Project instructions (`folders.instructions`) are separate from memory. They are
+owner-authored text bounded to 8,000 bytes, snapshotted per run into
+`runs.project_instructions_snapshot`, and rendered before conversation
+instructions in one system message. Extraction, summaries, retrieval, the
+memory-search tool, and import never rewrite them, and turning memory off does
+not disable them.
+
+Deleting a project deletes its project memories and its project summary while
+global memory is untouched; the conversations survive as unfiled chats. A queued
+or running memory job whose project disappeared is skipped rather than retried,
+so it cannot write orphaned project memory or loop on a foreign-key failure.
 
 ## API
 
@@ -135,7 +149,9 @@ future write scope; existing items keep their original scope.
 - `POST /api/v1/memories/rebuild` to rebuild the derived index.
 - `GET /api/v1/memories/status` reports pause/capture settings, item counts and
   job counts for diagnostics.
-- `PATCH /api/v1/folders/{id}` sets `memory_mode`.
+- `PATCH /api/v1/folders/{id}` sets `memory_mode` and the rest of the project
+  record (name, pin, icon, color, instructions). `DELETE /api/v1/folders/{id}`
+  deletes the project while keeping its chats.
 - Conversation `PATCH` sets `memory_enabled` for a saved chat; `false` is the
   incognito state. There is no separate incognito session API.
 - `GET/PATCH /api/v1/settings` includes `memory_enabled`,
@@ -149,7 +165,8 @@ only through an explicit owner confirmation in the UI.
 ## Portability and privacy
 
 Export format 3 adds memory items, entities, folder memory modes, conversation
-memory flags and run memory snapshots. Import accepts formats 1, 2 and 3; replace
+memory flags and run memory snapshots, and format 6 adds project identity and
+run project-instruction snapshots. Import accepts formats 1–6; replace
 import clears all memory, including global items with no folder foreign key;
 merge import remaps memory, folder, source and supersession identifiers and
 rebuilds memory FTS. Unresolved provenance becomes null while its label is

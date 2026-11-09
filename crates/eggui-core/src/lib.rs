@@ -585,6 +585,8 @@ pub struct RunRecord {
     #[serde(default)]
     pub instructions_snapshot: Option<String>,
     #[serde(default)]
+    pub project_instructions_snapshot: Option<String>,
+    #[serde(default)]
     pub memory_snapshot: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,

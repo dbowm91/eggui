@@ -22,6 +22,7 @@
     type ProjectMemoryCount
   } from '../../memory';
   import Button from '../ui/Button.svelte';
+  import ProjectIcon from '../layout/ProjectIcon.svelte';
 
   const counts = $derived(app.memoryCounts);
   const jobSummary = $derived(summarizeMemoryJobs(app.memoryStatus?.jobs));
@@ -283,7 +284,10 @@
             aria-labelledby={`memory-project-name-${folder.id}`}
           >
             <div class="memory-project-head">
-              <h4 id={`memory-project-name-${folder.id}`}>{folder.name}</h4>
+              <h4 id={`memory-project-name-${folder.id}`} class="memory-project-title">
+                <ProjectIcon icon={folder.icon} color={folder.color} size={16} />
+                <span>{folder.name}</span>
+              </h4>
               <span class="badge">{memoryModeLabels[folder.memory_mode]}</span>
             </div>
 

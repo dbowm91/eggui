@@ -10,6 +10,7 @@ import {
   folders as fetchFolders,
   createFolder as createFolderApi,
   updateFolder as updateFolderApi,
+  deleteFolder as deleteFolderApi,
   updateOrganization,
   assignFolder,
   unfileConversation,
@@ -71,6 +72,7 @@ import {
   type Model,
   type SearchResult,
   type Folder,
+  type FolderPatch,
   type PortableBundle,
   type Attachment,
   type WebEvidence,
@@ -108,8 +110,18 @@ import { confirmDialog } from './confirm.svelte';
 import { router, type Route } from './router.svelte';
 import { theme } from './theme.svelte';
 import { renderMarkdown } from './markdown';
-import { groupConversations, type ConversationGroup } from './format';
 import { splitDeepResearchMention } from './tools';
+import {
+  applySidebarWidth,
+  browserStorage,
+  clampSidebarWidth,
+  readSidebarSections,
+  readSidebarWidth,
+  writeSidebarSections,
+  writeSidebarWidth,
+  type SidebarSectionId,
+  type SidebarSectionState
+} from './sidebar-preferences';
 import {
   countProjectMemories,
   emptyMemoryDraft,
@@ -244,6 +256,9 @@ export class AppState {
   selectedFolderId = $state<string | null>(null);
   showArchived = $state(false);
 
+  sidebarWidth = $state(readSidebarWidth(browserStorage()));
+  sidebarSections = $state<SidebarSectionState>(readSidebarSections(browserStorage()));
+
   selectedConversationId = $state('');
   conversationDetail = $state<ConversationDetail | null>(null);
   loadingConversationId = $state('');
@@ -340,6 +355,9 @@ export class AppState {
   searchDialogOpen = $state(false);
 
   folderNameDraft = $state('');
+  projectRenameId = $state('');
+  projectRenameDraft = $state('');
+  projectRenameBusy = $state(false);
   importFile = $state<File | null>(null);
   importBundleDraft = $state<PortableBundle | null>(null);
   importMode = $state<'merge' | 'replace'>('merge');
@@ -444,12 +462,28 @@ export class AppState {
     return this.activeConversations.filter(item => item.pinned);
   }
 
-  get recentGroups(): ConversationGroup[] {
-    return groupConversations(this.activeConversations);
+  get recentConversations(): Conversation[] {
+    return this.activeConversations.filter(item => !item.pinned);
   }
 
   get archivedConversations(): Conversation[] {
     return this.conversations.filter(item => item.archived);
+  }
+
+  /** Pinned projects, name-ordered, mixed into the Pinned section before chats. */
+  get pinnedProjects(): Folder[] {
+    return this.sortedProjects(true);
+  }
+
+  /** Unpinned projects for the Projects section. */
+  get unpinnedProjects(): Folder[] {
+    return this.sortedProjects(false);
+  }
+
+  private sortedProjects(pinned: boolean): Folder[] {
+    return this.folders
+      .filter(folder => folder.pinned === pinned)
+      .sort((left, right) => left.name.localeCompare(right.name, undefined, { sensitivity: 'base' }));
   }
 
   get currentConversation(): Conversation | null {
@@ -1392,6 +1426,46 @@ export class AppState {
     await this.togglePinned();
   }
 
+  /**
+   * Pin/unpin a row without selecting it or navigating. The optimistic update is
+   * rolled back only when the row still exists.
+   */
+  async setPinnedFor(id: string, pinned: boolean) {
+    const row = this.conversations.find(item => item.id === id);
+    const previous = row?.pinned;
+    if (row) row.pinned = pinned;
+    try {
+      await updateOrganization(id, { pinned });
+      await this.loadConversationList();
+      if (this.conversationDetail?.conversation.id === id) {
+        this.conversationDetail.conversation.pinned = pinned;
+      }
+      toasts.success(pinned ? 'Chat pinned.' : 'Chat unpinned.');
+    } catch (cause) {
+      const current = this.conversations.find(item => item.id === id);
+      if (current && previous !== undefined) current.pinned = previous;
+      this.fail(cause);
+    }
+  }
+
+  setSidebarWidth(width: number, commit = false) {
+    const next = clampSidebarWidth(width);
+    this.sidebarWidth = next;
+    applySidebarWidth(next);
+    if (commit) writeSidebarWidth(browserStorage(), next);
+  }
+
+  toggleSidebarSection(id: SidebarSectionId) {
+    this.sidebarSections = { ...this.sidebarSections, [id]: !this.sidebarSections[id] };
+    writeSidebarSections(browserStorage(), this.sidebarSections);
+  }
+
+  openSidebarSection(id: SidebarSectionId) {
+    if (this.sidebarSections[id]) return;
+    this.sidebarSections = { ...this.sidebarSections, [id]: true };
+    writeSidebarSections(browserStorage(), this.sidebarSections);
+  }
+
   async toggleArchivedFor(id: string) {
     if (this.selectedConversationId !== id) {
       await this.selectConversation(id);
@@ -1431,6 +1505,123 @@ export class AppState {
     } catch (cause) {
       this.fail(cause);
     }
+  }
+
+  /**
+   * Apply one project patch and mirror the server response. Throws so a dialog
+   * can keep its state and show an inline message; the rename path toasts.
+   */
+  async saveProject(id: string, patch: FolderPatch): Promise<Folder> {
+    const previous = this.folders.find(item => item.id === id);
+    if (!previous) throw new Error('That project no longer exists.');
+    const updated = await updateFolderApi(id, patch);
+    this.folders = this.folders.map(item => item.id === updated.id ? updated : item);
+    if (patch.name !== undefined && patch.name !== previous.name) {
+      await Promise.all([this.loadConversationList(), this.refreshCurrentConversation().catch(() => {})]);
+    }
+    if (patch.memory_mode !== undefined && patch.memory_mode !== previous.memory_mode) {
+      await Promise.all([this.loadMemoryStatus(), this.loadMemories()]);
+    }
+    return updated;
+  }
+
+  async setProjectPinned(id: string, pinned: boolean) {
+    const folder = this.folders.find(item => item.id === id);
+    if (!folder || folder.pinned === pinned) return;
+    this.folders = this.folders.map(item => item.id === id ? { ...item, pinned } : item);
+    try {
+      const updated = await updateFolderApi(id, { pinned });
+      this.folders = this.folders.map(item => item.id === updated.id ? updated : item);
+      toasts.success(pinned ? 'Project pinned.' : 'Project unpinned.');
+    } catch (cause) {
+      this.folders = this.folders.map(item => item.id === id ? { ...item, pinned: folder.pinned } : item);
+      this.fail(cause);
+    }
+  }
+
+  async deleteProject(id: string) {
+    const folder = this.folders.find(item => item.id === id);
+    if (!folder) return;
+    const confirmed = await confirmDialog.ask({
+      title: 'Delete project?',
+      message: `Delete project “${folder.name}”? Its chats will move to Recents. Project memory, the project summary, and its instructions will be deleted. This cannot be undone.`,
+      confirmLabel: 'Delete project',
+      danger: true
+    });
+    if (!confirmed) return;
+    try {
+      await deleteFolderApi(id);
+      this.folders = this.folders.filter(item => item.id !== id);
+      if (this.selectedFolderId === id) this.selectedFolderId = null;
+      if (this.projectRenameId === id) this.cancelProjectRename();
+      await Promise.all([
+        this.loadConversationList(),
+        this.refreshCurrentConversation().catch(() => {})
+      ]);
+      toasts.success('Project deleted. Its chats moved to Recents.');
+      await tick();
+      this.focusProjectsHeading();
+    } catch (cause) {
+      this.fail(cause);
+    }
+  }
+
+  async newConversationInFolder(id: string) {
+    try {
+      const created = await createConversation(id);
+      this.conversations = [created, ...this.conversations];
+      await this.selectConversation(created.id);
+      router.navigate(`/chat/${encodeURIComponent(created.id)}`);
+      this.closeSidebar();
+      await tick();
+      document.getElementById('message-draft')?.focus();
+    } catch (cause) {
+      this.fail(cause);
+    }
+  }
+
+  beginProjectRename(id: string) {
+    const folder = this.folders.find(item => item.id === id);
+    if (!folder) return;
+    this.projectRenameId = id;
+    this.projectRenameDraft = folder.name;
+  }
+
+  cancelProjectRename() {
+    this.projectRenameId = '';
+    this.projectRenameDraft = '';
+  }
+
+  async saveProjectRename(event?: SubmitEvent) {
+    event?.preventDefault();
+    const id = this.projectRenameId;
+    if (!id || this.projectRenameBusy) return;
+    const folder = this.folders.find(item => item.id === id);
+    if (!folder) {
+      this.cancelProjectRename();
+      return;
+    }
+    const name = this.projectRenameDraft.trim();
+    if (!name || name === folder.name) {
+      this.cancelProjectRename();
+      return;
+    }
+    this.projectRenameBusy = true;
+    try {
+      await this.saveProject(id, { name });
+      this.cancelProjectRename();
+      toasts.success('Project renamed.');
+    } catch (cause) {
+      this.fail(cause);
+    } finally {
+      this.projectRenameBusy = false;
+    }
+  }
+
+  private focusProjectsHeading() {
+    const toggle = document.querySelector<HTMLElement>('#sidebar-projects-toggle')
+      ?? document.querySelector<HTMLElement>('#drawer-projects-toggle');
+    toggle?.focus();
   }
 
   async refreshCurrentConversation() {

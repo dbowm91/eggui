@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio::task;
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -144,11 +144,50 @@ pub struct FolderRecord {
     pub created_at_ms: i64,
     #[serde(default = "default_project_only")]
     pub memory_mode: String,
+    /// Presentation-only identity metadata. Unknown keys fall back in the
+    /// client; the store validates key shape but not membership.
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default = "default_project_icon")]
+    pub icon: String,
+    #[serde(default = "default_project_color")]
+    pub color: String,
+    /// Owner-authored project instructions. Never memory; immutable per run.
+    #[serde(default)]
+    pub instructions: Option<String>,
 }
 
 fn default_project_only() -> String {
     "project_only".into()
 }
+
+fn default_project_icon() -> String {
+    "folder".into()
+}
+
+fn default_project_color() -> String {
+    "slate".into()
+}
+
+/// Fixed, user-safe project error messages. The HTTP layer maps these exact
+/// strings to specific error codes, so they must never contain SQL text.
+pub const PROJECT_NAME_INVALID: &str = "Project name must contain 1 to 80 bytes.";
+pub const PROJECT_NAME_DUPLICATE: &str = "A project with that name already exists.";
+pub const PROJECT_ICON_INVALID: &str =
+    "Project icon must be a lowercase key of at most 32 characters.";
+pub const PROJECT_COLOR_INVALID: &str =
+    "Project color must be a lowercase key of at most 32 characters.";
+pub const PROJECT_INSTRUCTIONS_INVALID: &str =
+    "Project instructions must be at most 8000 bytes after trimming.";
+pub const PROJECT_MEMORY_MODE_INVALID: &str = "Unsupported project memory mode.";
+pub const PROJECT_NOT_FOUND: &str = "That project was not found.";
+pub const PROJECT_DELETED: &str = "project removed";
+
+pub const MAX_PROJECT_NAME_BYTES: usize = 80;
+pub const MAX_PROJECT_INSTRUCTIONS_BYTES: usize = 8000;
+pub const MAX_PROJECT_KEY_BYTES: usize = 32;
+pub const DEFAULT_PROJECT_ICON: &str = "folder";
+pub const DEFAULT_PROJECT_COLOR: &str = "slate";
 
 pub const MEMORY_SCOPES: [&str; 2] = ["global", "project"];
 pub const MEMORY_KINDS: [&str; 8] = [
@@ -639,15 +678,44 @@ impl Store {
     }
 
     pub async fn create_conversation(&self) -> Result<ConversationSummary, StoreError> {
-        self.call(|connection| {
+        self.create_conversation_in_folder(None).await
+    }
+
+    /// Create an unfiled or project-filed chat atomically. A missing project
+    /// leaves no conversation, branch, or assignment behind.
+    pub async fn create_conversation_in_folder(
+        &self,
+        folder_id: Option<String>,
+    ) -> Result<ConversationSummary, StoreError> {
+        if folder_id
+            .as_ref()
+            .is_some_and(|id| id.is_empty() || id.len() > 128)
+        {
+            return Err(StoreError(PROJECT_NOT_FOUND.into()));
+        }
+        self.call(move |connection| {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = now_ms();
             let conversation_id = Uuid::new_v4().to_string();
             let branch_id = Uuid::new_v4().to_string();
+            let folder_name = if let Some(folder_id) = folder_id.as_deref() {
+                let name: Option<String> = transaction
+                    .query_row("SELECT name FROM folders WHERE id=?1", [folder_id], |row| row.get(0))
+                    .optional()?;
+                let Some(name) = name else {
+                    return Err(StoreError(PROJECT_NOT_FOUND.into()));
+                };
+                Some(name)
+            } else {
+                None
+            };
             transaction.execute("INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search) VALUES(?1,'New conversation',?2,?2,?3,0,0,NULL,1)", params![conversation_id, now, branch_id])?;
             transaction.execute("INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES(?1,?2,'Main',NULL,?3)", params![branch_id, conversation_id, now])?;
+            if let Some(folder_id) = folder_id.as_deref() {
+                transaction.execute("INSERT INTO conversation_folders(conversation_id,folder_id) VALUES(?1,?2)", params![conversation_id, folder_id])?;
+            }
             transaction.commit()?;
-            Ok(ConversationSummary { id: conversation_id, title: "New conversation".into(), created_at_ms: now, updated_at_ms: now, selected_branch_id: branch_id, archived: false, pinned: false, folder_id:None, folder_name:None, instructions:None, model_web_search:true, memory_enabled:true, model_ui:true, model_plugins:false })
+            Ok(ConversationSummary { id: conversation_id, title: "New conversation".into(), created_at_ms: now, updated_at_ms: now, selected_branch_id: branch_id, archived: false, pinned: false, folder_id, folder_name, instructions:None, model_web_search:true, memory_enabled:true, model_ui:true, model_plugins:false })
         }).await
     }
 
@@ -1109,36 +1177,160 @@ impl Store {
         .await
     }
 
+    /// Thin compatibility wrapper over [`Self::update_folder`].
     pub async fn set_folder_memory_mode(
         &self,
         folder_id: String,
         mode: String,
     ) -> Result<Option<FolderRecord>, StoreError> {
-        if !FOLDER_MEMORY_MODES.contains(&mode.as_str()) {
-            return Err(StoreError("Unsupported project memory mode.".into()));
+        self.update_folder(folder_id, None, None, None, None, None, Some(mode))
+            .await
+    }
+
+    /// Patch any project identity, instruction, or memory field. Only the
+    /// provided fields change; validation happens before the transaction so a
+    /// rejected patch never writes a partial row.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_folder(
+        &self,
+        id: String,
+        name: Option<String>,
+        pinned: Option<bool>,
+        icon: Option<String>,
+        color: Option<String>,
+        instructions: Option<String>,
+        memory_mode: Option<String>,
+    ) -> Result<Option<FolderRecord>, StoreError> {
+        let name = match name {
+            Some(raw) => {
+                let trimmed = raw.trim().to_owned();
+                if trimmed.is_empty() || trimmed.len() > MAX_PROJECT_NAME_BYTES {
+                    return Err(StoreError(PROJECT_NAME_INVALID.into()));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+        if let Some(icon) = icon.as_deref()
+            && !valid_project_key(icon)
+        {
+            return Err(StoreError(PROJECT_ICON_INVALID.into()));
+        }
+        if let Some(color) = color.as_deref()
+            && !valid_project_key(color)
+        {
+            return Err(StoreError(PROJECT_COLOR_INVALID.into()));
+        }
+        let instructions = match instructions {
+            Some(raw) => {
+                let trimmed = trimmed_instruction(&raw);
+                if trimmed
+                    .as_ref()
+                    .is_some_and(|text| text.len() > MAX_PROJECT_INSTRUCTIONS_BYTES)
+                {
+                    return Err(StoreError(PROJECT_INSTRUCTIONS_INVALID.into()));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+        if let Some(mode) = memory_mode.as_deref()
+            && !FOLDER_MEMORY_MODES.contains(&mode)
+        {
+            return Err(StoreError(PROJECT_MEMORY_MODE_INVALID.into()));
         }
         self.call(move |connection| {
-            let changed = connection.execute(
-                "UPDATE folders SET memory_mode=?2 WHERE id=?1",
-                params![folder_id, mode],
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM folders WHERE id=?1)",
+                [&id],
+                |row| row.get(0),
             )?;
-            if changed == 0 {
+            if !exists {
                 return Ok(None);
             }
-            Ok(connection
+            if let Some(name) = name.as_deref() {
+                let duplicate: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM folders WHERE name=?1 AND id<>?2)",
+                    params![name, id],
+                    |row| row.get(0),
+                )?;
+                if duplicate {
+                    return Err(StoreError(PROJECT_NAME_DUPLICATE.into()));
+                }
+                transaction
+                    .execute("UPDATE folders SET name=?2 WHERE id=?1", params![id, name])
+                    .map_err(|_| StoreError(PROJECT_NAME_DUPLICATE.into()))?;
+            }
+            if let Some(pinned) = pinned {
+                transaction.execute(
+                    "UPDATE folders SET pinned=?2 WHERE id=?1",
+                    params![id, i64::from(pinned)],
+                )?;
+            }
+            if let Some(icon) = icon.as_deref() {
+                transaction.execute("UPDATE folders SET icon=?2 WHERE id=?1", params![id, icon])?;
+            }
+            if let Some(color) = color.as_deref() {
+                transaction.execute(
+                    "UPDATE folders SET color=?2 WHERE id=?1",
+                    params![id, color],
+                )?;
+            }
+            if let Some(value) = instructions.as_ref() {
+                transaction.execute(
+                    "UPDATE folders SET instructions=?2 WHERE id=?1",
+                    params![id, value.as_deref()],
+                )?;
+            }
+            if let Some(mode) = memory_mode.as_deref() {
+                transaction.execute(
+                    "UPDATE folders SET memory_mode=?2 WHERE id=?1",
+                    params![id, mode],
+                )?;
+            }
+            let folder = transaction
                 .query_row(
-                    "SELECT id,name,created_at_ms,memory_mode FROM folders WHERE id=?1",
-                    [&folder_id],
-                    |row| {
-                        Ok(FolderRecord {
-                            id: row.get(0)?,
-                            name: row.get(1)?,
-                            created_at_ms: row.get(2)?,
-                            memory_mode: row.get(3)?,
-                        })
-                    },
+                    &format!("SELECT {FOLDER_COLUMNS} FROM folders WHERE id=?1"),
+                    [&id],
+                    row_folder,
                 )
-                .optional()?)
+                .optional()?;
+            transaction.commit()?;
+            Ok(folder)
+        })
+        .await
+    }
+
+    /// Delete a project. Conversations survive and become unfiled; project
+    /// memories and the project summary cascade. Memory jobs are kept so the
+    /// worker can settle them as skipped.
+    pub async fn delete_folder(&self, id: String) -> Result<bool, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM folders WHERE id=?1)",
+                [&id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Ok(false);
+            }
+            // Settle pending extraction before the assignment cascade makes the
+            // surviving chats look global. Without this, a queued job would
+            // promote project text into global memory after the project is gone.
+            // Jobs are kept, only their state changes.
+            transaction.execute(
+                "UPDATE memory_jobs SET state='cancelled',last_error=?2,updated_at_ms=?3
+                 WHERE state IN ('queued','running') AND conversation_id IN
+                 (SELECT conversation_id FROM conversation_folders WHERE folder_id=?1)",
+                params![id, PROJECT_DELETED, now_ms()],
+            )?;
+            transaction.execute("DELETE FROM folders WHERE id=?1", [&id])?;
+            transaction.commit()?;
+            Ok(true)
         })
         .await
     }
@@ -1758,18 +1950,11 @@ impl Store {
 
     pub async fn list_folders(&self) -> Result<Vec<FolderRecord>, StoreError> {
         self.call(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT id,name,created_at_ms,memory_mode FROM folders ORDER BY name COLLATE NOCASE,id",
-            )?;
+            let mut statement = connection.prepare(&format!(
+                "SELECT {FOLDER_COLUMNS} FROM folders ORDER BY pinned DESC,name COLLATE NOCASE,id"
+            ))?;
             statement
-                .query_map([], |row| {
-                    Ok(FolderRecord {
-                        id: row.get(0)?,
-                        name: row.get(1)?,
-                        created_at_ms: row.get(2)?,
-                        memory_mode: row.get(3)?,
-                    })
-                })?
+                .query_map([], row_folder)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(Into::into)
         })
@@ -1778,8 +1963,8 @@ impl Store {
 
     pub async fn create_folder(&self, name: String) -> Result<FolderRecord, StoreError> {
         let name = name.trim().to_owned();
-        if name.is_empty() || name.len() > 80 {
-            return Err(StoreError("Folder name must contain 1 to 80 bytes.".into()));
+        if name.is_empty() || name.len() > MAX_PROJECT_NAME_BYTES {
+            return Err(StoreError(PROJECT_NAME_INVALID.into()));
         }
         self.call(move |connection| {
             let folder = FolderRecord {
@@ -1787,13 +1972,17 @@ impl Store {
                 name,
                 created_at_ms: now_ms(),
                 memory_mode: "project_only".into(),
+                pinned: false,
+                icon: DEFAULT_PROJECT_ICON.into(),
+                color: DEFAULT_PROJECT_COLOR.into(),
+                instructions: None,
             };
             connection
                 .execute(
                     "INSERT INTO folders(id,name,created_at_ms) VALUES(?1,?2,?3)",
                     params![folder.id, folder.name, folder.created_at_ms],
                 )
-                .map_err(|_| StoreError("A folder with that name already exists.".into()))?;
+                .map_err(|_| StoreError(PROJECT_NAME_DUPLICATE.into()))?;
             Ok(folder)
         })
         .await
@@ -1852,8 +2041,8 @@ impl Store {
             let mut events_stmt = transaction.prepare("SELECT event_json FROM run_events ORDER BY run_id,sequence")?;
             let events = events_stmt.query_map([], |row| row.get::<_,String>(0))?.map(|row| serde_json::from_str(&row?).map_err(|_| rusqlite::Error::InvalidQuery)).collect::<Result<Vec<GenerationEvent>,_>>()?;
             drop(events_stmt);
-            let mut folders_stmt = transaction.prepare("SELECT id,name,created_at_ms,memory_mode FROM folders ORDER BY name,id")?;
-            let folders = folders_stmt.query_map([], |row| Ok(FolderRecord { id:row.get(0)?,name:row.get(1)?,created_at_ms:row.get(2)?,memory_mode:row.get(3)? }))?.collect::<Result<Vec<_>,_>>()?;
+            let mut folders_stmt = transaction.prepare(&format!("SELECT {FOLDER_COLUMNS} FROM folders ORDER BY name,id"))?;
+            let folders = folders_stmt.query_map([], row_folder)?.collect::<Result<Vec<_>,_>>()?;
             drop(folders_stmt);
             let mut assignments_stmt = transaction.prepare("SELECT conversation_id,folder_id FROM conversation_folders ORDER BY conversation_id")?;
             let folder_assignments = assignments_stmt.query_map([], |row| Ok(FolderAssignment { conversation_id:row.get(0)?,folder_id:row.get(1)? }))?.collect::<Result<Vec<_>,_>>()?;
@@ -1874,7 +2063,20 @@ impl Store {
                 || messages
                     .iter()
                     .any(|message| content_has_widget_part(&message.content_json));
-            let format_version = if has_widget_data {
+            // 6 is the project-identity format: pin, icon, color, project
+            // instructions, and the per-run project snapshot. It is selected
+            // only when that data is present so untouched bundles stay at 3/4/5.
+            let has_project_data = folders.iter().any(|folder| {
+                folder.pinned
+                    || folder.icon != DEFAULT_PROJECT_ICON
+                    || folder.color != DEFAULT_PROJECT_COLOR
+                    || folder.instructions.is_some()
+            }) || runs
+                .iter()
+                .any(|run| run.project_instructions_snapshot.is_some());
+            let format_version = if has_project_data {
+                6
+            } else if has_widget_data {
                 5
             } else if widget_snapshots.is_empty() {
                 3
@@ -1940,7 +2142,7 @@ impl Store {
                 folder_ids.insert(id.clone());
                 folder_map.insert(folder.id.clone(),id.clone());
                 if transaction.query_row::<String,_,_>("SELECT name FROM folders WHERE id=?1",[&id],|row|row.get(0)).optional()?.is_none() {
-                    transaction.execute("INSERT INTO folders(id,name,created_at_ms,memory_mode) VALUES(?1,?2,?3,?4)",params![id,folder.name,folder.created_at_ms,folder.memory_mode])?;
+                    transaction.execute("INSERT INTO folders(id,name,created_at_ms,memory_mode,pinned,icon,color,instructions) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![id,folder.name,folder.created_at_ms,folder.memory_mode,i64::from(folder.pinned),folder.icon,folder.color,folder.instructions])?;
                 }
             }
             let mut conversation_ids=read_id_set(&transaction,"conversations")?;
@@ -2007,8 +2209,9 @@ impl Store {
                 let status=match &run.status { RunStatus::Queued|RunStatus::Streaming=>"interrupted",status=>status.as_str() };
                 let last_sequence=run.last_sequence+u64::from(matches!(run.status,RunStatus::Queued|RunStatus::Streaming));
                 let instructions_snapshot = run.instructions_snapshot.as_deref();
+                let project_instructions_snapshot = run.project_instructions_snapshot.as_deref();
                 let memory_snapshot = run.memory_snapshot.as_deref();
-                transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,memory_snapshot_json,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",params![run_map[&run.id],conversation_map[&run.conversation_id],branch_map[&run.branch_id],run.parent_message_id.as_ref().map(|id|message_map[id].clone()),run.model_connection_id,run.model_id,status,last_sequence as i64,run.partial_text,run.partial_reasoning,last_sequence as i64,instructions_snapshot,memory_snapshot,run.created_at_ms,run.updated_at_ms])?;
+                transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,project_instructions_snapshot,memory_snapshot_json,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",params![run_map[&run.id],conversation_map[&run.conversation_id],branch_map[&run.branch_id],run.parent_message_id.as_ref().map(|id|message_map[id].clone()),run.model_connection_id,run.model_id,status,last_sequence as i64,run.partial_text,run.partial_reasoning,last_sequence as i64,instructions_snapshot,project_instructions_snapshot,memory_snapshot,run.created_at_ms,run.updated_at_ms])?;
             }
             let mut imported_events = data
                 .events
@@ -2466,22 +2669,12 @@ impl Store {
             let name = format!("Regenerate {}", count);
             transaction.execute("INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms,parent_branch_id,fork_message_id) VALUES(?1,?2,?3,?4,?5,?6,?7)", params![branch_id,conversation_id,name,prompt_id,now,source_branch,message_id])?;
             let run_id = Uuid::new_v4().to_string();
-            let instructions_snapshot: Option<String> = transaction
-                .query_row(
-                    "SELECT instructions FROM conversations WHERE id=?1",
-                    [&conversation_id],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .ok()
-                .flatten()
-                .and_then(|raw| {
-                    let trimmed = raw.trim();
-                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
-                });
-            transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?8)", params![run_id,conversation_id,branch_id,prompt_id,model_connection_id,model_id,instructions_snapshot,now])?;
+            let (instructions_snapshot, project_instructions_snapshot) =
+                instruction_snapshots(&transaction, &conversation_id)?;
+            transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,project_instructions_snapshot,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?9,?9)", params![run_id,conversation_id,branch_id,prompt_id,model_connection_id,model_id,instructions_snapshot,project_instructions_snapshot,now])?;
             transaction.execute("UPDATE conversations SET selected_branch_id=?2,updated_at_ms=?3 WHERE id=?1", params![conversation_id,branch_id,now])?;
             transaction.commit()?;
-            Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id:Some(prompt_id),model_connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,memory_snapshot:None,created_at_ms:now,updated_at_ms:now })
+            Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id:Some(prompt_id),model_connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,project_instructions_snapshot,memory_snapshot:None,created_at_ms:now,updated_at_ms:now })
         }).await
     }
 
@@ -2501,21 +2694,11 @@ impl Store {
             if active_count >= MAX_ACTIVE_RUNS { return Err(StoreError("EggUI has reached its active generation limit.".into())); }
             let now = now_ms();
             let run_id = Uuid::new_v4().to_string();
-            let instructions_snapshot: Option<String> = transaction
-                .query_row(
-                    "SELECT instructions FROM conversations WHERE id=?1",
-                    [&conversation_id],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .ok()
-                .flatten()
-                .and_then(|raw| {
-                    let trimmed = raw.trim();
-                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
-                });
-            transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?8)", params![run_id,conversation_id,branch_id,message_id,model_connection_id,model_id,instructions_snapshot,now])?;
+            let (instructions_snapshot, project_instructions_snapshot) =
+                instruction_snapshots(&transaction, &conversation_id)?;
+            transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,project_instructions_snapshot,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?9,?9)", params![run_id,conversation_id,branch_id,message_id,model_connection_id,model_id,instructions_snapshot,project_instructions_snapshot,now])?;
             transaction.commit()?;
-            Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id:Some(message_id),model_connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,memory_snapshot:None,created_at_ms:now,updated_at_ms:now })
+            Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id:Some(message_id),model_connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,project_instructions_snapshot,memory_snapshot:None,created_at_ms:now,updated_at_ms:now })
         }).await
     }
 
@@ -2857,26 +3040,16 @@ impl Store {
                 transaction.execute("UPDATE conversations SET title=substr(?2,1,80) WHERE id=?1 AND title='New conversation' AND title_is_manual=0", params![request.conversation_id, title_candidate])?;
             }
             let run_id = Uuid::new_v4().to_string();
-            let instructions_snapshot: Option<String> = transaction
-                .query_row(
-                    "SELECT instructions FROM conversations WHERE id=?1",
-                    [&request.conversation_id],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .ok()
-                .flatten()
-                .and_then(|raw| {
-                    let trimmed = raw.trim();
-                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
-                });
-            transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?8)", params![run_id, request.conversation_id, branch_id, message_id, request.model_connection_id, request.model_id,instructions_snapshot,now])?;
+            let (instructions_snapshot, project_instructions_snapshot) =
+                instruction_snapshots(&transaction, &request.conversation_id)?;
+            transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,project_instructions_snapshot,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?9,?9)", params![run_id, request.conversation_id, branch_id, message_id, request.model_connection_id, request.model_id,instructions_snapshot,project_instructions_snapshot,now])?;
             for evidence_id in &request.evidence_ids {
                 transaction.execute("INSERT INTO run_evidence(run_id,conversation_id,evidence_id) VALUES(?1,?2,?3)", params![run_id,request.conversation_id,evidence_id])?;
             }
             transaction.execute("UPDATE conversations SET updated_at_ms=?2 WHERE id=?1", params![request.conversation_id, now])?;
             transaction.commit()?;
             let user_message = MessageRecord { id: message_id, conversation_id: request.conversation_id.clone(), branch_id: branch_id.clone(), parent_id: parent_message_id, role: "user".into(), content_json, created_at_ms: now };
-            let run = RunRecord { id: run_id, conversation_id: request.conversation_id, branch_id, parent_message_id: Some(user_message.id.clone()), model_connection_id: request.model_connection_id, model_id: request.model_id, status: RunStatus::Queued, last_sequence: 0, partial_text: String::new(), partial_reasoning: String::new(), instructions_snapshot, memory_snapshot: None, created_at_ms: now, updated_at_ms: now };
+            let run = RunRecord { id: run_id, conversation_id: request.conversation_id, branch_id, parent_message_id: Some(user_message.id.clone()), model_connection_id: request.model_connection_id, model_id: request.model_id, status: RunStatus::Queued, last_sequence: 0, partial_text: String::new(), partial_reasoning: String::new(), instructions_snapshot, project_instructions_snapshot, memory_snapshot: None, created_at_ms: now, updated_at_ms: now };
             Ok(StartedRun { user_message, run })
         }).await
     }
@@ -2977,18 +3150,21 @@ impl Store {
             if active_count >= MAX_ACTIVE_RUNS { return Err(StoreError("EggUI has reached its active generation limit.".into())); }
             let now = now_ms();
             let run_id = Uuid::new_v4().to_string();
-            let instructions_snapshot: Option<String> = transaction
+            let (instructions_snapshot, project_instructions_snapshot): (
+                Option<String>,
+                Option<String>,
+            ) = transaction
                 .query_row(
-                    "SELECT instructions_snapshot FROM runs WHERE id=?1",
+                    "SELECT instructions_snapshot,project_instructions_snapshot FROM runs WHERE id=?1",
                     [&failed_run_id],
-                    |row| row.get::<_, Option<String>>(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?
-                .flatten();
-            transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?8)", params![run_id,conversation_id,branch_id,parent_message_id,connection_id,model_id,instructions_snapshot,now])?;
+                .unwrap_or((None, None));
+            transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,project_instructions_snapshot,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?9,?9)", params![run_id,conversation_id,branch_id,parent_message_id,connection_id,model_id,instructions_snapshot,project_instructions_snapshot,now])?;
             transaction.execute("UPDATE conversations SET updated_at_ms=?2 WHERE id=?1", params![conversation_id,now])?;
             transaction.commit()?;
-            Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id,model_connection_id:connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,memory_snapshot:None,created_at_ms:now,updated_at_ms:now })
+            Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id,model_connection_id:connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,project_instructions_snapshot,memory_snapshot:None,created_at_ms:now,updated_at_ms:now })
         }).await
     }
 
@@ -3118,6 +3294,12 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
                 "../migrations/0014_conversation_model_plugins.sql"
             ))?;
             migrated = 14;
+        }
+        if migrated == 14 {
+            transaction.execute_batch(include_str!(
+                "../migrations/0015_project_identity_and_instructions.sql"
+            ))?;
+            migrated = 15;
         }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
@@ -4552,7 +4734,7 @@ fn sanitize_widget_parts(content_json: &str, format_version: u32) -> (String, us
 }
 
 fn validate_export(bundle: &ExportBundle) -> Result<ImportPreview, StoreError> {
-    if !matches!(bundle.format_version, 1..=5)
+    if !matches!(bundle.format_version, 1..=6)
         || bundle.data.format_version != bundle.format_version
     {
         return Err(StoreError("Unsupported export format version.".into()));
@@ -4677,15 +4859,21 @@ fn validate_export(bundle: &ExportBundle) -> Result<ImportPreview, StoreError> {
             ));
         }
     }
-    if bundle
-        .data
-        .folders
-        .iter()
-        .any(|folder| !FOLDER_MEMORY_MODES.contains(&folder.memory_mode.as_str()))
-    {
-        return Err(StoreError(
-            "Export contains an invalid project memory mode.".into(),
-        ));
+    for folder in &bundle.data.folders {
+        if folder.name.trim().is_empty()
+            || folder.name.len() > MAX_PROJECT_NAME_BYTES
+            || !valid_project_key(&folder.icon)
+            || !valid_project_key(&folder.color)
+            || !FOLDER_MEMORY_MODES.contains(&folder.memory_mode.as_str())
+            || folder
+                .instructions
+                .as_ref()
+                .is_some_and(|text| text.is_empty() || text.len() > MAX_PROJECT_INSTRUCTIONS_BYTES)
+        {
+            return Err(StoreError(
+                "Export contains an invalid project record.".into(),
+            ));
+        }
     }
     for branch in &bundle.data.branches {
         if !conversation_ids.contains(branch.conversation_id.as_str())
@@ -4747,6 +4935,10 @@ fn validate_export(bundle: &ExportBundle) -> Result<ImportPreview, StoreError> {
                 .instructions_snapshot
                 .as_ref()
                 .is_some_and(|text| text.is_empty() || text.len() > 8000)
+            || run
+                .project_instructions_snapshot
+                .as_ref()
+                .is_some_and(|text| text.is_empty() || text.len() > MAX_PROJECT_INSTRUCTIONS_BYTES)
             || run.memory_snapshot.as_ref().is_some_and(|text| {
                 text.len() > 64 * 1024 || serde_json::from_str::<MemorySnapshot>(text).is_err()
             })
@@ -4775,6 +4967,29 @@ fn validate_export(bundle: &ExportBundle) -> Result<ImportPreview, StoreError> {
     if bundle.format_version < 3 && !bundle.data.memories.is_empty() {
         return Err(StoreError(
             "Export format does not support memory records.".into(),
+        ));
+    }
+    if bundle.format_version < 6
+        && bundle.data.folders.iter().any(|folder| {
+            folder.pinned
+                || folder.icon != DEFAULT_PROJECT_ICON
+                || folder.color != DEFAULT_PROJECT_COLOR
+                || folder.instructions.is_some()
+        })
+    {
+        return Err(StoreError(
+            "Export format does not support project metadata.".into(),
+        ));
+    }
+    if bundle.format_version < 6
+        && bundle
+            .data
+            .runs
+            .iter()
+            .any(|run| run.project_instructions_snapshot.is_some())
+    {
+        return Err(StoreError(
+            "Export format does not support project instructions.".into(),
         ));
     }
     if bundle.format_version < 4 && !bundle.data.widget_snapshots.is_empty() {
@@ -4875,7 +5090,7 @@ fn remap_id(id: &str, used: &mut HashSet<String>) -> String {
 }
 
 fn load_run(connection: &Connection, id: &str) -> Result<Option<RunRecord>, StoreError> {
-    let mut run = connection.query_row("SELECT id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,instructions_snapshot,memory_snapshot_json,created_at_ms,updated_at_ms FROM runs WHERE id=?1", [id], row_run).optional()?;
+    let mut run = connection.query_row("SELECT id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,instructions_snapshot,project_instructions_snapshot,memory_snapshot_json,created_at_ms,updated_at_ms FROM runs WHERE id=?1", [id], row_run).optional()?;
     if let Some(record) = run.as_mut() {
         let (text, reasoning) = reconstruct_content_connection(connection, id)?;
         record.partial_text = text;
@@ -4888,7 +5103,7 @@ fn load_run_tx(
     transaction: &rusqlite::Transaction<'_>,
     id: &str,
 ) -> Result<Option<RunRecord>, StoreError> {
-    let mut run = transaction.query_row("SELECT id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,instructions_snapshot,memory_snapshot_json,created_at_ms,updated_at_ms FROM runs WHERE id=?1", [id], row_run).optional()?;
+    let mut run = transaction.query_row("SELECT id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,instructions_snapshot,project_instructions_snapshot,memory_snapshot_json,created_at_ms,updated_at_ms FROM runs WHERE id=?1", [id], row_run).optional()?;
     if let Some(record) = run.as_mut() {
         let (text, reasoning) = reconstruct_content_tx(transaction, id)?;
         record.partial_text = text;
@@ -4956,6 +5171,66 @@ fn row_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationSum
         model_ui: row.get::<_, i64>(12)? != 0,
         model_plugins: row.get::<_, i64>(13)? != 0,
     })
+}
+
+/// The canonical folder/project column order. Every folder `SELECT` uses it.
+const FOLDER_COLUMNS: &str = "id,name,created_at_ms,memory_mode,pinned,icon,color,instructions";
+
+fn row_folder(row: &rusqlite::Row<'_>) -> rusqlite::Result<FolderRecord> {
+    Ok(FolderRecord {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        created_at_ms: row.get(2)?,
+        memory_mode: row.get(3)?,
+        pinned: row.get::<_, i64>(4)? != 0,
+        icon: row.get(5)?,
+        color: row.get(6)?,
+        instructions: row.get(7)?,
+    })
+}
+
+/// `^[a-z][a-z0-9-]{0,31}$`. The store validates shape only; the client owns
+/// the renderable catalog and falls back on an unknown but well-formed key.
+fn valid_project_key(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_PROJECT_KEY_BYTES {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+}
+
+/// Trimmed instruction text; an empty value maps to `NULL`.
+fn trimmed_instruction(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Current conversation and project instructions for one conversation, trimmed,
+/// with empty values mapped to `None`. Used by every run-creation path so a run
+/// snapshots exactly what the provider would have seen at that moment.
+fn instruction_snapshots(
+    connection: &Connection,
+    conversation_id: &str,
+) -> Result<(Option<String>, Option<String>), StoreError> {
+    let row: Option<(Option<String>, Option<String>)> = connection
+        .query_row(
+            "SELECT c.instructions,f.instructions FROM conversations c LEFT JOIN conversation_folders cf ON cf.conversation_id=c.id LEFT JOIN folders f ON f.id=cf.folder_id WHERE c.id=?1",
+            [conversation_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((conversation, project)) = row else {
+        return Ok((None, None));
+    };
+    Ok((
+        conversation.as_deref().and_then(trimmed_instruction),
+        project.as_deref().and_then(trimmed_instruction),
+    ))
 }
 
 fn row_branch(row: &rusqlite::Row<'_>) -> rusqlite::Result<BranchRecord> {
@@ -5115,9 +5390,10 @@ fn row_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         partial_text: row.get(8)?,
         partial_reasoning: row.get(9)?,
         instructions_snapshot: row.get(10)?,
-        memory_snapshot: row.get(11)?,
-        created_at_ms: row.get(12)?,
-        updated_at_ms: row.get(13)?,
+        project_instructions_snapshot: row.get(11)?,
+        memory_snapshot: row.get(12)?,
+        created_at_ms: row.get(13)?,
+        updated_at_ms: row.get(14)?,
     })
 }
 
@@ -5274,7 +5550,7 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 14);
+        assert_eq!(version, 15);
         assert_eq!(version, SCHEMA_VERSION);
         #[cfg(unix)]
         {
@@ -5609,7 +5885,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 14);
+        assert_eq!(version, 15);
         let table_exists: bool = connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_bundles')",
@@ -5709,7 +5985,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 14);
+        assert_eq!(version, 15);
         let column_default: String = connection
             .query_row(
                 "SELECT dflt_value FROM pragma_table_info('conversations') WHERE name='model_ui'",
@@ -6155,7 +6431,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 14);
+        assert_eq!(version, 15);
         assert_eq!(version, SCHEMA_VERSION);
         let table_exists: bool = connection
             .query_row(
@@ -9380,5 +9656,1016 @@ mod tests {
             .unwrap();
         assert_eq!(global_only.len(), 1);
         assert_eq!(global_only[0].item.id, global.id);
+    }
+    /// The schema-14 fixture applies migrations 0001–0014 directly so the
+    /// upgrade path is the real one, not a rebuilt shape.
+    fn schema_fourteen_migrations() -> [&'static str; 14] {
+        [
+            include_str!("../migrations/0001_initial.sql"),
+            include_str!("../migrations/0002_message_branches.sql"),
+            include_str!("../migrations/0003_search_organization_drafts.sql"),
+            include_str!("../migrations/0004_attachments.sql"),
+            include_str!("../migrations/0005_web_evidence.sql"),
+            include_str!("../migrations/0006_conversation_instructions.sql"),
+            include_str!("../migrations/0007_run_instructions_snapshot.sql"),
+            include_str!("../migrations/0008_web_search_defaults.sql"),
+            include_str!("../migrations/0009_scoped_memory.sql"),
+            include_str!("../migrations/0010_memory_extraction.sql"),
+            include_str!("../migrations/0011_research_bundles.sql"),
+            include_str!("../migrations/0012_conversation_model_ui.sql"),
+            include_str!("../migrations/0013_widget_snapshots.sql"),
+            include_str!("../migrations/0014_conversation_model_plugins.sql"),
+        ]
+    }
+
+    #[tokio::test]
+    async fn schema_fourteen_upgrades_to_project_identity_and_instructions() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v14.sqlite3");
+        let connection = open_connection(&path).unwrap();
+        for migration in schema_fourteen_migrations() {
+            connection.execute_batch(migration).unwrap();
+        }
+        let now = now_ms();
+        connection.execute_batch("BEGIN").unwrap();
+        connection.execute("INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search,memory_enabled,model_ui,model_plugins) VALUES('legacy','Legacy chat',?1,?1,'legacy-branch',0,0,'Keep it brief.',1,1,1,0)", [now]).unwrap();
+        connection.execute("INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES('legacy-branch','legacy','Main','legacy-message',?1)", [now]).unwrap();
+        connection.execute("INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES('legacy-message','legacy','legacy-branch',NULL,'assistant','[{\"type\":\"text\",\"text\":\"answer\"}]',?1)", [now]).unwrap();
+        connection.execute("INSERT INTO folders(id,name,created_at_ms,memory_mode) VALUES('legacy-folder','Legacy project',?1,'inherit_global')", [now]).unwrap();
+        connection.execute("INSERT INTO conversation_folders(conversation_id,folder_id) VALUES('legacy','legacy-folder')", []).unwrap();
+        connection.execute("INSERT INTO memories(id,scope,folder_id,kind,title,content,status,valid_from_ms,created_at_ms,updated_at_ms) VALUES('legacy-memory','project','legacy-folder','fact','Legacy fact','A remembered fact.','active',?1,?1,?1)", [now]).unwrap();
+        connection.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,memory_snapshot_json,created_at_ms,updated_at_ms) VALUES('legacy-run','legacy','legacy-branch','legacy-message','conn','model','failed',2,'','',2,'Keep it brief.',NULL,?1,?1)", [now]).unwrap();
+        connection.execute_batch("COMMIT").unwrap();
+        let before: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(before, 14);
+        drop(connection);
+
+        let store = Store::open(path.clone()).await.unwrap();
+        assert!(store.integrity_check().await.unwrap());
+        let version: i64 = open_connection(store.path())
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 15);
+        assert_eq!(version, SCHEMA_VERSION);
+
+        let folders = store.list_folders().await.unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].name, "Legacy project");
+        assert_eq!(folders[0].memory_mode, "inherit_global");
+        assert!(!folders[0].pinned);
+        assert_eq!(folders[0].icon, "folder");
+        assert_eq!(folders[0].color, "slate");
+        assert_eq!(folders[0].instructions, None);
+
+        let detail = store
+            .get_conversation("legacy".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            detail.conversation.folder_id.as_deref(),
+            Some("legacy-folder")
+        );
+        assert_eq!(
+            detail.conversation.instructions.as_deref(),
+            Some("Keep it brief.")
+        );
+        let run = store.get_run("legacy-run".into()).await.unwrap().unwrap();
+        assert_eq!(run.status, RunStatus::Failed);
+        assert_eq!(run.instructions_snapshot.as_deref(), Some("Keep it brief."));
+        assert_eq!(run.project_instructions_snapshot, None);
+        assert_eq!(
+            store
+                .list_memories(MemoryQuery {
+                    scope: Some("project".into()),
+                    folder_id: Some("legacy-folder".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // A database written by a newer binary refuses to open.
+        drop(store);
+        let connection = open_connection(&path).unwrap();
+        connection.pragma_update(None, "user_version", 16).unwrap();
+        drop(connection);
+        let error = Store::open(path).await.unwrap_err();
+        assert!(error.0.contains("newer than this EggUI version"));
+    }
+
+    #[tokio::test]
+    async fn folder_list_is_pin_first_and_updates_each_field_safely() {
+        let (_directory, store) = new_store().await;
+        let alpha = store.create_folder("Alpha".into()).await.unwrap();
+        let beta = store.create_folder("beta".into()).await.unwrap();
+        let gamma = store.create_folder("Gamma".into()).await.unwrap();
+        assert!(!alpha.pinned);
+        assert_eq!(alpha.icon, DEFAULT_PROJECT_ICON);
+        assert_eq!(alpha.color, DEFAULT_PROJECT_COLOR);
+        assert_eq!(alpha.instructions, None);
+
+        // Pinned first, then case-insensitive name, then id.
+        store
+            .update_folder(gamma.id.clone(), None, Some(true), None, None, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .update_folder(beta.id.clone(), None, Some(true), None, None, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let names = store
+            .list_folders()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|folder| folder.name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["beta", "Gamma", "Alpha"]);
+
+        // Every field patches alone and in combination.
+        let updated = store
+            .update_folder(
+                alpha.id.clone(),
+                Some("   Renamed project   ".into()),
+                Some(true),
+                Some("rocket".into()),
+                Some("violet".into()),
+                Some("   Follow the house style.   ".into()),
+                Some("off".into()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.name, "Renamed project");
+        assert!(updated.pinned);
+        assert_eq!(updated.icon, "rocket");
+        assert_eq!(updated.color, "violet");
+        assert_eq!(
+            updated.instructions.as_deref(),
+            Some("Follow the house style.")
+        );
+        assert_eq!(updated.memory_mode, "off");
+        assert_eq!(
+            store
+                .list_folders()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|folder| folder.name)
+                .collect::<Vec<_>>(),
+            vec!["beta", "Gamma", "Renamed project"],
+            "updated rows keep pin-first ordering"
+        );
+
+        // An empty instruction patch clears the column.
+        let cleared = store
+            .update_folder(
+                alpha.id.clone(),
+                None,
+                None,
+                None,
+                None,
+                Some("   ".into()),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared.instructions, None);
+
+        // 8,000 bytes is accepted; 8,001 is rejected.
+        let limit = "x".repeat(MAX_PROJECT_INSTRUCTIONS_BYTES);
+        let stored = store
+            .update_folder(
+                alpha.id.clone(),
+                None,
+                None,
+                None,
+                None,
+                Some(limit.clone()),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.instructions.as_deref(), Some(limit.as_str()));
+        let error = store
+            .update_folder(
+                alpha.id.clone(),
+                None,
+                None,
+                None,
+                None,
+                Some("x".repeat(MAX_PROJECT_INSTRUCTIONS_BYTES + 1)),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, PROJECT_INSTRUCTIONS_INVALID);
+
+        // Name bounds are byte bounds after trimming.
+        let long_name = "n".repeat(MAX_PROJECT_NAME_BYTES);
+        let renamed = store
+            .update_folder(
+                alpha.id.clone(),
+                Some(long_name.clone()),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(renamed.name, long_name);
+        let error = store
+            .update_folder(
+                alpha.id.clone(),
+                Some("n".repeat(MAX_PROJECT_NAME_BYTES + 1)),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, PROJECT_NAME_INVALID);
+        let error = store
+            .update_folder(
+                alpha.id.clone(),
+                Some("   ".into()),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, PROJECT_NAME_INVALID);
+
+        // Key shape is open but bounded.
+        for good in ["folder", "book-open", "chart-line", "wrench2", "a"] {
+            let folder = store
+                .update_folder(
+                    alpha.id.clone(),
+                    None,
+                    None,
+                    Some(good.into()),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(folder.icon, good);
+        }
+        for bad in [
+            "Folder".to_owned(),
+            "folder!".to_owned(),
+            "-folder".to_owned(),
+            "folder_1".to_owned(),
+            String::new(),
+            "a".repeat(MAX_PROJECT_KEY_BYTES + 1),
+        ] {
+            let error = store
+                .update_folder(alpha.id.clone(), None, None, Some(bad), None, None, None)
+                .await
+                .unwrap_err();
+            assert_eq!(error.0, PROJECT_ICON_INVALID);
+            let error = store
+                .update_folder(
+                    alpha.id.clone(),
+                    None,
+                    None,
+                    None,
+                    Some("Not A Color".into()),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.0, PROJECT_COLOR_INVALID);
+        }
+
+        // Memory mode uses the existing three values.
+        let error = store
+            .update_folder(
+                alpha.id.clone(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("sometimes".into()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, PROJECT_MEMORY_MODE_INVALID);
+
+        // Duplicate names are rejected without touching the row.
+        let error = store
+            .update_folder(
+                beta.id.clone(),
+                Some("Gamma".into()),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, PROJECT_NAME_DUPLICATE);
+        let beta_now = store
+            .list_folders()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|folder| folder.id == beta.id)
+            .unwrap();
+        assert_eq!(beta_now.name, "beta");
+
+        // A rejected patch never writes the valid half.
+        let error = store
+            .update_folder(
+                gamma.id.clone(),
+                Some("Gamma renamed".into()),
+                None,
+                Some("Bad".into()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, PROJECT_ICON_INVALID);
+        let gamma_now = store
+            .list_folders()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|folder| folder.id == gamma.id)
+            .unwrap();
+        assert_eq!(gamma_now.name, "Gamma");
+        assert!(gamma_now.pinned);
+
+        // A missing project is not an error, it is `None`.
+        assert!(
+            store
+                .update_folder("missing".into(), None, Some(true), None, None, None, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn folder_delete_keeps_conversations_and_drops_project_memory_and_summary() {
+        let (_directory, store) = new_store().await;
+        let folder = store.create_folder("Alpha".into()).await.unwrap();
+        let conversation = store
+            .create_conversation_in_folder(Some(folder.id.clone()))
+            .await
+            .unwrap();
+        store
+            .create_memory(memory_input(
+                "project",
+                Some(&folder.id),
+                "fact",
+                "Project fact",
+                "Alpha remembers this fact.",
+                false,
+            ))
+            .await
+            .unwrap();
+        store
+            .create_memory(memory_input(
+                "global",
+                None,
+                "preference",
+                "Global preference",
+                "The owner prefers concise answers.",
+                false,
+            ))
+            .await
+            .unwrap();
+        store
+            .upsert_project_summary(folder.id.clone(), "Alpha summary.".into())
+            .await
+            .unwrap();
+        assert!(
+            store
+                .project_summary(folder.id.clone())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let connection = open_connection(store.path()).unwrap();
+        connection
+            .execute(
+                "INSERT INTO memory_jobs(id,conversation_id,branch_id,through_message_id,run_id,model_connection_id,model_id,state,attempts,idempotency_key,next_attempt_at_ms,first_queued_at_ms,created_at_ms,updated_at_ms) VALUES('job-1',?1,?2,'message-1',NULL,'connection','model','queued',0,'job-1',?3,?3,?3,?3)",
+                params![conversation.id, conversation.selected_branch_id, now_ms()],
+            )
+            .unwrap();
+        drop(connection);
+
+        assert!(store.delete_folder(folder.id.clone()).await.unwrap());
+        assert!(!store.delete_folder(folder.id.clone()).await.unwrap());
+
+        let detail = store
+            .get_conversation(conversation.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(detail.conversation.folder_id.is_none());
+        assert!(detail.conversation.folder_name.is_none());
+        assert_eq!(store.list_conversations(10, 0).await.unwrap().len(), 1);
+        assert!(
+            store
+                .project_summary(folder.id.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .list_memories(MemoryQuery {
+                    scope: Some("project".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .list_memories(MemoryQuery {
+                    scope: Some("global".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        // Jobs are kept, but a queued job is settled as cancelled so the worker
+        // cannot promote project text into global memory after the delete.
+        assert_eq!(
+            store.table_counts().await.unwrap().get("memory_jobs"),
+            Some(&1)
+        );
+        let (state, last_error): (String, Option<String>) = open_connection(store.path())
+            .unwrap()
+            .query_row(
+                "SELECT state,last_error FROM memory_jobs WHERE id='job-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "cancelled");
+        assert_eq!(last_error.as_deref(), Some(PROJECT_DELETED));
+        assert!(store.due_memory_jobs(10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn conversation_create_in_folder_assigns_or_rejects_missing() {
+        let (_directory, store) = new_store().await;
+        let folder = store.create_folder("Alpha".into()).await.unwrap();
+        let filed = store
+            .create_conversation_in_folder(Some(folder.id.clone()))
+            .await
+            .unwrap();
+        assert_eq!(filed.folder_id.as_deref(), Some(folder.id.as_str()));
+        assert_eq!(filed.folder_name.as_deref(), Some("Alpha"));
+        let listed = store.list_conversations(10, 0).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].folder_id.as_deref(), Some(folder.id.as_str()));
+        assert_eq!(listed[0].folder_name.as_deref(), Some("Alpha"));
+
+        let unfiled = store.create_conversation().await.unwrap();
+        assert!(unfiled.folder_id.is_none());
+        assert!(unfiled.folder_name.is_none());
+
+        let branches_before = store.table_counts().await.unwrap().get("branches").copied();
+        let error = store
+            .create_conversation_in_folder(Some("missing".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, PROJECT_NOT_FOUND);
+        assert_eq!(store.list_conversations(10, 0).await.unwrap().len(), 2);
+        assert_eq!(
+            store.table_counts().await.unwrap().get("branches").copied(),
+            branches_before,
+            "a missing project leaves no branch behind"
+        );
+    }
+
+    async fn conversation_with_instructions(
+        store: &Store,
+        project: Option<&str>,
+        conversation: Option<&str>,
+    ) -> String {
+        let folder_id = match project {
+            Some(text) => {
+                let folder = store
+                    .create_folder(format!("Project {}", Uuid::new_v4()))
+                    .await
+                    .unwrap();
+                store
+                    .update_folder(
+                        folder.id.clone(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(text.into()),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                Some(folder.id)
+            }
+            None => None,
+        };
+        let summary = store
+            .create_conversation_in_folder(folder_id)
+            .await
+            .unwrap();
+        if let Some(text) = conversation {
+            store
+                .patch_conversation(
+                    summary.id.clone(),
+                    None,
+                    Some(text.into()),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        summary.id
+    }
+
+    async fn start_fixture_run(store: &Store, conversation_id: &str) -> RunRecord {
+        store
+            .begin_run(BeginRun {
+                conversation_id: conversation_id.into(),
+                user_content: "Explain local storage".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: "connection-a".into(),
+                model_id: "model-a".into(),
+            })
+            .await
+            .unwrap()
+            .run
+    }
+
+    #[tokio::test]
+    async fn run_instruction_snapshots_cover_creation_paths_and_retry() {
+        let (_directory, store) = new_store().await;
+        let cases: [(Option<&str>, Option<&str>); 4] = [
+            (None, None),
+            (Some("Project rules."), None),
+            (None, Some("Conversation rules.")),
+            (Some("Project rules."), Some("Conversation rules.")),
+        ];
+
+        for (project, conversation) in cases {
+            let conversation_id =
+                conversation_with_instructions(&store, project, conversation).await;
+            let run = start_fixture_run(&store, &conversation_id).await;
+            assert_eq!(run.project_instructions_snapshot.as_deref(), project);
+            assert_eq!(run.instructions_snapshot.as_deref(), conversation);
+            let loaded = store.get_run(run.id.clone()).await.unwrap().unwrap();
+            assert_eq!(loaded.project_instructions_snapshot.as_deref(), project);
+            assert_eq!(loaded.instructions_snapshot.as_deref(), conversation);
+            store.cancel_run(run.id).await.unwrap();
+        }
+
+        for (project, conversation) in cases {
+            let conversation_id =
+                conversation_with_instructions(&store, project, conversation).await;
+            let assistant = completed_assistant(&store, &conversation_id, "answer").await;
+            let run = store
+                .regenerate_message(assistant, "connection-a".into(), "model-a".into())
+                .await
+                .unwrap();
+            assert_eq!(run.project_instructions_snapshot.as_deref(), project);
+            assert_eq!(run.instructions_snapshot.as_deref(), conversation);
+            store.cancel_run(run.id).await.unwrap();
+        }
+
+        for (project, conversation) in cases {
+            let conversation_id =
+                conversation_with_instructions(&store, project, conversation).await;
+            let started = begin(&store, &conversation_id).await;
+            store.cancel_run(started.run.id).await.unwrap();
+            let run = store
+                .generate_for_user_message(
+                    started.user_message.id,
+                    "connection-a".into(),
+                    "model-a".into(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(run.project_instructions_snapshot.as_deref(), project);
+            assert_eq!(run.instructions_snapshot.as_deref(), conversation);
+            store.cancel_run(run.id).await.unwrap();
+        }
+
+        // A retry reproduces the failed run's snapshots, never current text.
+        let project = store.create_folder("Alpha".into()).await.unwrap();
+        store
+            .update_folder(
+                project.id.clone(),
+                None,
+                None,
+                None,
+                None,
+                Some("Original project rules.".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        let conversation_id =
+            conversation_with_instructions(&store, None, Some("Original conversation rules."))
+                .await;
+        store
+            .update_conversation_organization(
+                conversation_id.clone(),
+                None,
+                None,
+                Some(Some(project.id.clone())),
+            )
+            .await
+            .unwrap();
+        let failed = start_fixture_run(&store, &conversation_id).await;
+        store
+            .append_event(event(
+                &failed.id,
+                1,
+                GenerationEventKind::Failed {
+                    code: "fixture".into(),
+                    message: "fixture failure".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        store
+            .update_folder(
+                project.id.clone(),
+                None,
+                None,
+                None,
+                None,
+                Some("Edited project rules.".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .patch_conversation(
+                conversation_id.clone(),
+                None,
+                Some("Edited conversation rules.".into()),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let retried = store.retry_run(failed.id.clone()).await.unwrap();
+        assert_eq!(
+            retried.project_instructions_snapshot.as_deref(),
+            Some("Original project rules.")
+        );
+        assert_eq!(
+            retried.instructions_snapshot.as_deref(),
+            Some("Original conversation rules.")
+        );
+
+        // A pre-M007 run keeps a null project snapshot, even when the chat has
+        // since moved into a project, and a retry keeps it null.
+        let conversation_id =
+            conversation_with_instructions(&store, None, Some("Legacy conversation rules.")).await;
+        let legacy = start_fixture_run(&store, &conversation_id).await;
+        store
+            .update_conversation_organization(
+                conversation_id.clone(),
+                None,
+                None,
+                Some(Some(project.id.clone())),
+            )
+            .await
+            .unwrap();
+        let unchanged = store.get_run(legacy.id.clone()).await.unwrap().unwrap();
+        assert_eq!(unchanged.project_instructions_snapshot, None);
+        assert_eq!(
+            unchanged.instructions_snapshot.as_deref(),
+            Some("Legacy conversation rules."),
+            "moving a chat changes future runs only"
+        );
+        store
+            .append_event(event(
+                &legacy.id,
+                1,
+                GenerationEventKind::Failed {
+                    code: "fixture".into(),
+                    message: "fixture failure".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let retried_legacy = store.retry_run(legacy.id).await.unwrap();
+        assert_eq!(retried_legacy.project_instructions_snapshot, None);
+        assert_eq!(
+            retried_legacy.instructions_snapshot.as_deref(),
+            Some("Legacy conversation rules.")
+        );
+        store.cancel_run(retried_legacy.id).await.unwrap();
+
+        // The next run after the move picks up the project text.
+        let next = start_fixture_run(&store, &conversation_id).await;
+        assert_eq!(
+            next.project_instructions_snapshot.as_deref(),
+            Some("Edited project rules.")
+        );
+        assert_eq!(
+            next.instructions_snapshot.as_deref(),
+            Some("Legacy conversation rules.")
+        );
+    }
+
+    #[tokio::test]
+    async fn export_format_six_round_trips_project_identity_and_run_snapshots() {
+        let (_directory, source) = new_store().await;
+        let folder = source.create_folder("Alpha".into()).await.unwrap();
+        source
+            .update_folder(
+                folder.id.clone(),
+                Some("Alpha project".into()),
+                Some(true),
+                Some("rocket".into()),
+                Some("violet".into()),
+                Some("Prefer short answers.".into()),
+                Some("inherit_global".into()),
+            )
+            .await
+            .unwrap();
+        let conversation = source
+            .create_conversation_in_folder(Some(folder.id.clone()))
+            .await
+            .unwrap();
+        source
+            .patch_conversation(
+                conversation.id.clone(),
+                None,
+                Some("Cite sources.".into()),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let run = start_fixture_run(&source, &conversation.id).await;
+
+        let bundle = source.export_bundle().await.unwrap();
+        assert_eq!(bundle.format_version, 6);
+        assert_eq!(bundle.data.format_version, 6);
+        let exported = &bundle.data.folders[0];
+        assert_eq!(exported.name, "Alpha project");
+        assert!(exported.pinned);
+        assert_eq!(exported.icon, "rocket");
+        assert_eq!(exported.color, "violet");
+        assert_eq!(
+            exported.instructions.as_deref(),
+            Some("Prefer short answers.")
+        );
+        assert_eq!(exported.memory_mode, "inherit_global");
+        assert_eq!(
+            bundle.data.runs[0].project_instructions_snapshot.as_deref(),
+            Some("Prefer short answers.")
+        );
+        assert_eq!(
+            bundle.data.runs[0].instructions_snapshot.as_deref(),
+            Some("Cite sources.")
+        );
+        assert_eq!(
+            serde_json::to_value(&bundle).unwrap()["data"]["folders"][0]["pinned"],
+            serde_json::json!(true)
+        );
+
+        // The checksum covers the new fields.
+        let mut tampered = bundle.clone();
+        tampered.data.folders[0].name = "Tampered".into();
+        let error = source
+            .import_bundle(tampered, ImportMode::Merge, false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, "Export checksum does not match its contents.");
+
+        let (_directory, target) = new_store().await;
+        target
+            .import_bundle(bundle, ImportMode::Replace, false)
+            .await
+            .unwrap();
+        let imported = target.list_folders().await.unwrap();
+        assert_eq!(imported.len(), 1);
+        assert!(imported[0].pinned);
+        assert_eq!(imported[0].icon, "rocket");
+        assert_eq!(imported[0].color, "violet");
+        assert_eq!(
+            imported[0].instructions.as_deref(),
+            Some("Prefer short answers.")
+        );
+        assert_eq!(imported[0].memory_mode, "inherit_global");
+        let detail = target
+            .get_conversation(conversation.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            detail.conversation.folder_name.as_deref(),
+            Some("Alpha project")
+        );
+        let imported_run = target.get_run(run.id).await.unwrap().unwrap();
+        assert_eq!(
+            imported_run.project_instructions_snapshot.as_deref(),
+            Some("Prefer short answers.")
+        );
+        assert_eq!(
+            imported_run.instructions_snapshot.as_deref(),
+            Some("Cite sources.")
+        );
+
+        // A bundle without project metadata still writes the older formats and
+        // imports when carried in an older envelope.
+        let (_directory, plain) = new_store().await;
+        let _ = plain.create_folder("Defaults".into()).await.unwrap();
+        let plain_bundle = plain.export_bundle().await.unwrap();
+        assert_eq!(plain_bundle.format_version, 3);
+        let mut format_five = plain_bundle;
+        format_five.format_version = 5;
+        format_five.data.format_version = 5;
+        format_five.sha256 = checksum(&format_five.data).unwrap();
+        let (_directory, five_target) = new_store().await;
+        five_target
+            .import_bundle(format_five, ImportMode::Merge, false)
+            .await
+            .unwrap();
+        let five_folders = five_target.list_folders().await.unwrap();
+        assert_eq!(five_folders.len(), 1);
+        assert_eq!(five_folders[0].icon, DEFAULT_PROJECT_ICON);
+        assert_eq!(five_folders[0].color, DEFAULT_PROJECT_COLOR);
+        assert!(!five_folders[0].pinned);
+        assert_eq!(five_folders[0].instructions, None);
+    }
+
+    #[tokio::test]
+    async fn export_below_six_rejects_project_metadata_and_merge_keeps_local_identity() {
+        let (_directory, source) = new_store().await;
+        let folder = source.create_folder("Alpha".into()).await.unwrap();
+        source
+            .update_folder(
+                folder.id.clone(),
+                None,
+                Some(true),
+                Some("rocket".into()),
+                Some("violet".into()),
+                Some("Imported rules.".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        let conversation = source
+            .create_conversation_in_folder(Some(folder.id.clone()))
+            .await
+            .unwrap();
+        let run = start_fixture_run(&source, &conversation.id).await;
+        let bundle = source.export_bundle().await.unwrap();
+        assert_eq!(bundle.format_version, 6);
+
+        let (_directory, guard_target) = new_store().await;
+        let mut downgraded = bundle.clone();
+        downgraded.format_version = 5;
+        downgraded.data.format_version = 5;
+        downgraded.sha256 = checksum(&downgraded.data).unwrap();
+        let error = guard_target
+            .import_bundle(downgraded, ImportMode::Merge, false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, "Export format does not support project metadata.");
+        assert!(guard_target.list_folders().await.unwrap().is_empty());
+
+        let mut snapshot_only = bundle.clone();
+        for folder in &mut snapshot_only.data.folders {
+            folder.pinned = false;
+            folder.icon = DEFAULT_PROJECT_ICON.into();
+            folder.color = DEFAULT_PROJECT_COLOR.into();
+            folder.instructions = None;
+        }
+        snapshot_only.format_version = 5;
+        snapshot_only.data.format_version = 5;
+        snapshot_only.sha256 = checksum(&snapshot_only.data).unwrap();
+        let error = guard_target
+            .import_bundle(snapshot_only, ImportMode::Merge, false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.0,
+            "Export format does not support project instructions."
+        );
+
+        // Merge keeps the local project's identity and instructions.
+        let (_directory, local) = new_store().await;
+        let local_folder = local.create_folder("Alpha".into()).await.unwrap();
+        local
+            .update_folder(
+                local_folder.id.clone(),
+                None,
+                Some(false),
+                Some("star".into()),
+                Some("blue".into()),
+                Some("Local rules.".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        local
+            .import_bundle(bundle.clone(), ImportMode::Merge, false)
+            .await
+            .unwrap();
+        let merged = local.list_folders().await.unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].id, local_folder.id);
+        assert!(!merged[0].pinned);
+        assert_eq!(merged[0].icon, "star");
+        assert_eq!(merged[0].color, "blue");
+        assert_eq!(merged[0].instructions.as_deref(), Some("Local rules."));
+        assert_eq!(
+            local
+                .get_conversation(conversation.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .conversation
+                .folder_id
+                .as_deref(),
+            Some(local_folder.id.as_str())
+        );
+
+        // Replace is the explicit overwrite path.
+        let (_directory, replaced) = new_store().await;
+        let stale = replaced.create_folder("Alpha".into()).await.unwrap();
+        replaced
+            .update_folder(
+                stale.id.clone(),
+                None,
+                Some(false),
+                Some("star".into()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        replaced
+            .import_bundle(bundle, ImportMode::Replace, false)
+            .await
+            .unwrap();
+        let restored = replaced.list_folders().await.unwrap();
+        assert_eq!(restored.len(), 1);
+        assert!(restored[0].pinned);
+        assert_eq!(restored[0].icon, "rocket");
+        assert_eq!(restored[0].color, "violet");
+        assert_eq!(restored[0].instructions.as_deref(), Some("Imported rules."));
+        assert_eq!(
+            replaced
+                .get_run(run.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .project_instructions_snapshot
+                .as_deref(),
+            Some("Imported rules.")
+        );
     }
 }

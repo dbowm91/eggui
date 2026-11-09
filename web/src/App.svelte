@@ -5,6 +5,7 @@
   import ChatWorkspace from './lib/components/chat/ChatWorkspace.svelte';
   import ConnectionsPage from './lib/components/connections/ConnectionsPage.svelte';
   import CommandPalette from './lib/components/layout/CommandPalette.svelte';
+  import ProjectSettingsDialog from './lib/components/layout/ProjectSettingsDialog.svelte';
   import SearchDialog from './lib/components/layout/SearchDialog.svelte';
   import Sidebar from './lib/components/layout/Sidebar.svelte';
   import TopBar from './lib/components/layout/TopBar.svelte';
@@ -70,6 +71,7 @@
 
 <CommandPalette />
 <SearchDialog />
+<ProjectSettingsDialog />
 <ToastRegion />
 <MemoryEditor />
 <ConfirmDialog />
