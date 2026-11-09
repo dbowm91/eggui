@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
 import ChartView from './ChartView.svelte';
 import type { ChartType } from '../../chart-spec';
@@ -11,9 +12,13 @@ vi.mock('../../data/worker-client', () => ({ computeData: vi.fn() }));
 import { computeData } from '../../data/worker-client';
 
 const computeMock = vi.mocked(computeData);
+// Vitest serves modules over an internal URL, so read the stylesheet from the
+// package root that `npm --prefix web run test` runs in.
+const appCss = readFileSync(`${process.cwd()}/src/app.css`, 'utf8');
 
 beforeEach(() => {
   app.widgetSnapshots = {};
+  app.messageDraft = '';
   computeMock.mockReset();
   clearAttachmentCacheForTests();
 });
@@ -21,6 +26,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   app.widgetSnapshots = {};
+  app.messageDraft = '';
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -70,9 +76,10 @@ describe('ChartView', () => {
     expect(container.querySelector('svg')).not.toBeNull();
     expect(container.querySelector('table.chart-table')).not.toBeNull();
     expect(container.querySelector('details.chart-table-toggle summary')?.textContent).toContain('Data table');
-    expect(container.textContent).toContain('Copy data');
-    expect(container.textContent).toContain('Copy spec');
-    expect(container.textContent).toContain('Copy full data');
+    expect(container.querySelectorAll('figcaption button[aria-label="Copy data"]')).toHaveLength(1);
+    expect(container.querySelectorAll('figcaption button[aria-label="Copy chart spec"]')).toHaveLength(1);
+    expect(container.querySelector('.chart-toolbar')).toBeNull();
+    expect(container.textContent).not.toContain('Copy full data');
     expect(container.querySelector('[style]')).toBeNull();
     expect(container.querySelectorAll('[style]')).toHaveLength(0);
   });
@@ -379,15 +386,288 @@ describe('ChartView', () => {
   });
 
   it('fails only the segment for a malformed spec and can be dismissed', async () => {
-    const { container, getByText } = render(ChartView, {
+    const { container, getByRole } = render(ChartView, {
       props: { raw: '{"version":1,"type":"bar"}', locale: 'en-US' }
     });
     expect(container.querySelector('.chart-view--error')).not.toBeNull();
     expect(container.textContent).toContain('Chart unavailable');
     expect(container.textContent).toContain('title');
 
-    await fireEvent.click(getByText('Dismiss'));
+    await fireEvent.click(getByRole('button', { name: 'Dismiss' }));
     expect(container.textContent).toContain('Chart omitted.');
     expect(container.querySelector('.chart-title')).toBeNull();
+  });
+
+  it('renders exactly one copy and one copy-spec control per chart', () => {
+    const { container, getByRole } = render(ChartView, { props: { raw: raw('bar'), locale: 'en-US' } });
+    expect(getByRole('button', { name: 'Copy data' })).toBeTruthy();
+    expect(getByRole('button', { name: 'Copy chart spec' })).toBeTruthy();
+    expect(container.querySelectorAll('button[aria-label="Copy data"]')).toHaveLength(1);
+    expect(container.querySelectorAll('button[aria-label="Copy chart spec"]')).toHaveLength(1);
+  });
+
+  it('copies the full TSV with headers and every row, not the display subset', async () => {
+    const copy = vi.spyOn(app, 'copyMessage').mockResolvedValue(undefined);
+    const values = Array.from({ length: 300 }, (_, index) => ({ month: `M${index}`, revenue: index }));
+    const { container, getByRole } = render(ChartView, {
+      props: { raw: raw('bar', { data: { values } }), locale: 'en-US' }
+    });
+    expect(container.querySelectorAll('tbody tr')).toHaveLength(200);
+
+    await fireEvent.click(getByRole('button', { name: 'Copy data' }));
+    expect(copy).toHaveBeenCalledTimes(1);
+    const lines = copy.mock.calls[0][0].split('\n');
+    expect(lines).toHaveLength(301);
+    expect(lines[0]).toBe('Month\tRevenue');
+    expect(lines[1]).toBe('M0\t0');
+    expect(lines[300]).toBe('M299\t299');
+  });
+
+  it('copies the raw spec from the same action surface', async () => {
+    const copy = vi.spyOn(app, 'copyMessage').mockResolvedValue(undefined);
+    const source = raw('line');
+    const { getByRole } = render(ChartView, { props: { raw: source, locale: 'en-US' } });
+    await fireEvent.click(getByRole('button', { name: 'Copy chart spec' }));
+    expect(copy).toHaveBeenCalledWith(source.trim());
+  });
+
+  it('keeps error recovery actions visible and never offers copy-data there', () => {
+    const { container, getByRole } = render(ChartView, {
+      props: { raw: '{"version":1,"type":"bar"}', locale: 'en-US' }
+    });
+    const actions = container.querySelector('.chart-view--error .chart-actions');
+    expect(actions?.classList.contains('chart-actions--always')).toBe(true);
+    expect(getByRole('button', { name: 'Copy chart spec' })).toBeTruthy();
+    expect(getByRole('button', { name: 'Dismiss' })).toBeTruthy();
+    expect(container.querySelector('button[aria-label="Copy data"]')).toBeNull();
+  });
+
+  it('reveals chart actions on hover and focus and always on touch or narrow screens', () => {
+    expect(appCss).toMatch(/\.chart-view:hover \.chart-actions/);
+    expect(appCss).toMatch(/\.chart-view:focus-within \.chart-actions/);
+    expect(appCss).toMatch(/@media \(hover: none\), \(max-width: 720px\) \{\s*\.chart-actions \{\s*opacity: 1;/);
+    expect(appCss).toMatch(/@media \(pointer: coarse\) \{\s*\.chart-actions \.btn \{\s*width: 44px;/);
+    expect(appCss).toContain('.chart-actions .btn {\n  width: 32px;');
+    expect(appCss).not.toContain('.chart-toolbar');
+    expect(appCss).not.toContain('.chart-table-actions');
+  });
+});
+
+describe('series encoding', () => {
+  const series = [
+    { key: 'revenue', name: 'Revenue' },
+    { key: 'cost', name: 'Cost' }
+  ];
+  const values = [
+    { month: 'Jan', revenue: 10, cost: 4 },
+    { month: 'Feb', revenue: 8, cost: 3 },
+    { month: 'Mar', revenue: 12, cost: 5 }
+  ];
+  const twoSeries = (type: ChartType) =>
+    raw(type, { series, y: undefined, data: { values } });
+
+  it('gives a bar legend the same hatch angle and colors as the plot', () => {
+    const { container, getByRole } = render(ChartView, {
+      props: { raw: twoSeries('bar'), locale: 'en-US' }
+    });
+    const plotPatterns = Array.from(container.querySelectorAll('.chart-svg pattern'));
+    const legendPatterns = Array.from(container.querySelectorAll('.chart-legend pattern'));
+    expect(plotPatterns).toHaveLength(2);
+    expect(legendPatterns).toHaveLength(2);
+    expect(legendPatterns.map(pattern => pattern.getAttribute('patternTransform')))
+      .toEqual(plotPatterns.map(pattern => pattern.getAttribute('patternTransform')));
+    expect(legendPatterns[0].getAttribute('patternTransform')).toBe('rotate(30)');
+    expect(legendPatterns[1].getAttribute('patternTransform')).toBe('rotate(51)');
+    expect(legendPatterns[0].getAttribute('width')).toBe('6');
+    expect(legendPatterns[0].getAttribute('height')).toBe('6');
+    expect(legendPatterns[0].querySelector('.chart-pattern-bg')?.getAttribute('class')).toContain('chart-color-1');
+    expect(legendPatterns[0].querySelector('.chart-pattern-line')).not.toBeNull();
+
+    // Series remain identifiable without color: the name is the button text.
+    expect(getByRole('button', { name: /Revenue/ })).toBeTruthy();
+    expect(getByRole('button', { name: /Cost/ })).toBeTruthy();
+  });
+
+  it('keeps line and dot swatches for line and scatter and hatches areas', () => {
+    const line = render(ChartView, { props: { raw: twoSeries('line'), locale: 'en-US' } });
+    expect(line.container.querySelectorAll('.chart-legend .chart-swatch--line')).toHaveLength(2);
+    expect(line.container.querySelectorAll('.chart-legend pattern')).toHaveLength(0);
+    cleanup();
+
+    const scatter = render(ChartView, { props: { raw: raw('scatter'), locale: 'en-US' } });
+    expect(scatter.container.querySelectorAll('.chart-legend .chart-swatch--dot')).toHaveLength(1);
+    cleanup();
+
+    const area = render(ChartView, { props: { raw: twoSeries('area'), locale: 'en-US' } });
+    const swatches = Array.from(area.container.querySelectorAll('.chart-legend .chart-swatch-svg'));
+    expect(swatches).toHaveLength(2);
+    for (const swatch of swatches) {
+      expect(swatch.querySelector('pattern')).not.toBeNull();
+      expect(swatch.querySelector('.chart-swatch-line')).not.toBeNull();
+    }
+  });
+
+  it('fills every pie slice and pie legend from its own hatch pattern', () => {
+    const { container } = render(ChartView, { props: { raw: raw('pie'), locale: 'en-US' } });
+    const slices = Array.from(container.querySelectorAll('path.chart-slice'));
+    expect(slices).toHaveLength(3);
+    const ids = slices.map(slice => {
+      const match = /^url\(#(.+)\)$/.exec(slice.getAttribute('fill') ?? '');
+      expect(match).not.toBeNull();
+      return (match as RegExpExecArray)[1];
+    });
+    expect(new Set(ids).size).toBe(3);
+    for (const id of ids) {
+      const pattern = container.querySelector(`pattern[id="${id}"]`);
+      expect(pattern).not.toBeNull();
+      expect(pattern?.querySelector('.chart-pattern-bg')).not.toBeNull();
+      expect(pattern?.querySelector('.chart-pattern-line')).not.toBeNull();
+    }
+    expect(container.querySelectorAll('.chart-legend pattern')).toHaveLength(3);
+  });
+
+  it('collapses patterns to system colors under forced colors', () => {
+    const forced = appCss.slice(appCss.indexOf('@media (forced-colors: active) {'));
+    expect(forced).toContain('.chart-pattern-bg {');
+    expect(forced).toContain('fill: Canvas;');
+    expect(forced).toContain('.chart-pattern-line {');
+    expect(forced).toContain('stroke: CanvasText;');
+    expect(forced).toContain('.chart-slice {');
+  });
+
+  describe('Ask about this', () => {
+    const feedbackQuery = JSON.stringify({
+      version: 1,
+      type: 'bar',
+      title: 'Revenue by region',
+      x: { key: 'region', label: 'Region' },
+      y: { key: 'revenue', label: 'Revenue', format: 'currency' },
+      series: [{ key: 'revenue', name: 'Revenue' }],
+      data: {
+        query: {
+          version: 1,
+          source: { attachment_id: 'attachment_1' },
+          group_by: ['region'],
+          aggregate: [{ column: 'revenue', op: 'sum', as: 'revenue' }]
+        }
+      }
+    });
+    const feedbackAttachments = [
+      { attachment_id: 'attachment_1', name: 'sales.csv', media_type: 'text/plain', bytes: 40 }
+    ];
+
+    function composer(): HTMLTextAreaElement {
+      const textarea = document.createElement('textarea');
+      textarea.id = 'message-draft';
+      document.body.appendChild(textarea);
+      textarea.focus();
+      return textarea;
+    }
+
+    it('inserts one editable parse-error draft without creating a run', async () => {
+      const textarea = composer();
+      const sendSpy = vi.spyOn(app, 'sendMessage').mockResolvedValue(undefined);
+      const invalid = '{"version":1,"type":"bar"}';
+      const { container, getByRole } = render(ChartView, {
+        props: { raw: invalid, locale: 'en-US' }
+      });
+      expect(container.querySelector('.chart-view--error')).not.toBeNull();
+
+      await fireEvent.click(getByRole('button', { name: 'Ask about this' }));
+      await waitFor(() => expect(document.activeElement).toBe(textarea));
+      const draft = app.messageDraft;
+      expect(draft.split('The chart failed with:')).toHaveLength(2);
+      expect(draft).toContain('Chart spec:\n```chart\n');
+      expect(draft).toContain(invalid);
+      expect(draft).toContain('Please correct the chart.');
+      expect(sendSpy).not.toHaveBeenCalled();
+      textarea.remove();
+    });
+
+    it('appends to an existing draft with two newlines', async () => {
+      const textarea = composer();
+      app.messageDraft = 'Existing note';
+      textarea.value = app.messageDraft;
+      textarea.setSelectionRange(0, 0);
+      const { getByRole } = render(ChartView, {
+        props: { raw: '{"version":1,"type":"bar"}', locale: 'en-US' }
+      });
+
+      await fireEvent.click(getByRole('button', { name: 'Ask about this' }));
+      await waitFor(() => expect(document.activeElement).toBe(textarea));
+      expect(app.messageDraft.startsWith('Existing note\n\nThe chart failed with:')).toBe(true);
+      expect(app.messageDraft.split('The chart failed with:')).toHaveLength(2);
+      textarea.remove();
+    });
+
+    it('inserts a bounded query-error block with the source name and no attachment bytes', async () => {
+      const textarea = composer();
+      const sendSpy = vi.spyOn(app, 'sendMessage').mockResolvedValue(undefined);
+      computeMock.mockRejectedValue(new Error('Aggregate column contains a non-number value.'));
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => new TextEncoder().encode('region,revenue\nEast,10\nWest,20').buffer as ArrayBuffer
+      } as Response));
+      const { container, getByRole } = render(ChartView, {
+        props: { raw: feedbackQuery, locale: 'en-US', messageId: 'ask-query-error', attachments: feedbackAttachments, fenceIndex: 0 }
+      });
+      await waitFor(() => expect(container.querySelector('.chart-data-error')).not.toBeNull());
+
+      await fireEvent.click(getByRole('button', { name: 'Ask about this' }));
+      await waitFor(() => expect(document.activeElement).toBe(textarea));
+      const draft = app.messageDraft;
+      expect(draft.split('The chart query failed with:')).toHaveLength(2);
+      expect(draft).toContain('Aggregate column contains a non-number value.');
+      expect(draft).toContain('Source: sales.csv');
+      expect(draft).toContain('"attachment_id":"attachment_1"');
+      expect(draft).toContain('Please correct the query.');
+      expect(draft).not.toContain('region,revenue');
+      expect(draft).not.toContain('East,10');
+      expect(sendSpy).not.toHaveBeenCalled();
+      textarea.remove();
+    });
+
+    it('inserts a bounded empty-result block with the query JSON', async () => {
+      const textarea = composer();
+      const sendSpy = vi.spyOn(app, 'sendMessage').mockResolvedValue(undefined);
+      computeMock.mockResolvedValue({ columns: ['region', 'revenue'], rows: [], row_count: 0, truncated: false, warnings: [] });
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => new ArrayBuffer(8)
+      } as Response));
+      const { container, getByRole } = render(ChartView, {
+        props: { raw: feedbackQuery, locale: 'en-US', messageId: 'ask-empty', attachments: feedbackAttachments, fenceIndex: 0 }
+      });
+      await waitFor(() => expect(container.querySelector('.chart-feedback-row')).not.toBeNull());
+      expect(container.textContent).toContain('The query returned no rows.');
+
+      await fireEvent.click(getByRole('button', { name: 'Ask about this' }));
+      await waitFor(() => expect(document.activeElement).toBe(textarea));
+      const draft = app.messageDraft;
+      expect(draft.split('The chart query returned no rows.')).toHaveLength(2);
+      expect(draft).toContain('Source: sales.csv');
+      expect(draft).toContain('"attachment_id":"attachment_1"');
+      expect(draft).toContain('Please correct the query.');
+      expect(sendSpy).not.toHaveBeenCalled();
+      textarea.remove();
+    });
+
+    it('truncates an oversized spec to the 4 KiB insertion bound', async () => {
+      const textarea = composer();
+      const oversized = `{"version":1,"type":"bar","title":"${'x'.repeat(5_000)}`;
+      const { getByRole } = render(ChartView, {
+        props: { raw: oversized, locale: 'en-US' }
+      });
+
+      await fireEvent.click(getByRole('button', { name: 'Ask about this' }));
+      await waitFor(() => expect(document.activeElement).toBe(textarea));
+      const draft = app.messageDraft;
+      expect(new TextEncoder().encode(draft).byteLength).toBeLessThanOrEqual(4 * 1024);
+      expect(draft).not.toContain('x'.repeat(3_000));
+      expect(draft).toContain('x'.repeat(1_900));
+      textarea.remove();
+    });
   });
 });

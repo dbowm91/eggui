@@ -96,10 +96,17 @@ Add and test a plugin in **Settings → Plugins**. The add dialog shows the URL,
 
 The sandbox proxy uses a second loopback listener. It defaults to the application port + 1 and can be set with `--widget-port PORT` or `EGGUI_WIDGET_PORT=PORT`; it must remain loopback. It serves only `/sandbox.html`, `/sandbox.js`, and `/healthz`. Sessions are in memory, last five minutes, and are bound to one iframe. If a plugin is enabled but the sandbox cannot bind, startup fails with a clear error; if no plugin is enabled, the listener may be absent and ordinary chat still works.
 
-Per conversation, **Let the model use plugins** is off by default. Turning it on advertises model-visible tools from enabled, connected plugins for the next run; it does not connect a disabled plugin. The first widget-initiated tool call per conversation asks for consent, and destructive-looking calls always ask. A widget "Send to chat" message requires the existing confirmation dialog; links are `http`/`https` only.
+Per conversation, **Let the model use plugins** is off by default. Turning it on advertises model-visible tools from enabled, connected plugins for the next run; it does not connect a disabled plugin. The first widget-initiated tool call per conversation asks for consent. Tool annotations take precedence over the name/description heuristic: `destructiveHint` always asks, `readOnlyHint` is treated as non-destructive, and the dialog labels the call read-only or consequential. A destructive call can only be allowed once; "Allow in this chat" is cleared when you switch chats. A widget "Send to chat" message requires the existing confirmation dialog; links are `http`/`https` only and are limited to five opens per minute per widget. The first successful open per plugin in a chat names the origin.
+
+### Widgets require localhost
+
+Plugin widgets are served from a second loopback listener, so the page that embeds them must itself be opened on a loopback host name. `http://localhost:4173` and `http://127.0.0.1:4173` work; a LAN address, a machine name, or a reverse-proxy host name does not. On any other host name, the widget card says **Plugin widgets require opening EggUI at localhost.** and makes no session request. The stored answer, `content_text`, and the structured fallback table remain readable. Charts and native widgets are not affected.
+
+To use EggUI from another device, forward the port instead of exposing the listener: run `ssh -L 4173:127.0.0.1:4173 user@host` from that device, then browse `http://localhost:4173`. LAN and remote access remain unsupported.
 
 Troubleshooting:
 
+- A widget that says **Plugin widgets require opening EggUI at localhost.** is being viewed through a non-loopback host name. Open it on localhost or use the SSH port forward above; see "Widgets require localhost".
 - A widget that says **Widget unavailable** means the plugin is missing/disabled, the resource failed its MIME or size check, or the bridge failed. The stored answer and `content_text` fallback remain readable. Re-enable the plugin and reload.
 - A plugin that shows **Not connected** is configured but unreachable. Use **Test** and check the loopback URL and port; the app never follows redirects and never contacts a non-loopback host.
 - If the widget port is busy, start with `--widget-port` set to a free loopback port, or disable the plugin if it is not needed.

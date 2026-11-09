@@ -1,7 +1,9 @@
 <script lang="ts">
   import { AlertTriangle, RotateCcw } from '@lucide/svelte';
   import { fallbackTable } from '../../plugins';
+  import type { WidgetLogEntry } from '../../widget-log';
   import Button from '../ui/Button.svelte';
+  import WidgetLogDetails from './WidgetLogDetails.svelte';
 
   let {
     pluginName,
@@ -9,6 +11,7 @@
     message,
     contentText = '',
     structuredContent = null,
+    logEntries = [],
     onretry
   }: {
     pluginName: string;
@@ -16,6 +19,7 @@
     message: string;
     contentText?: string;
     structuredContent?: unknown;
+    logEntries?: WidgetLogEntry[];
     onretry?: () => void;
   } = $props();
 
@@ -56,6 +60,7 @@
       </table>
     </div>
   {/if}
+  <WidgetLogDetails entries={logEntries} />
   <div class="plugin-widget-fallback-actions">
     <span class="hint">Widget by {pluginName}. The answer above stays readable.</span>
     {#if onretry}

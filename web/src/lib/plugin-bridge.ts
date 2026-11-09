@@ -1,6 +1,7 @@
-import type { PluginCallResult } from './api';
+import type { PluginCallResult, PluginToolAnnotations } from './api';
 import { boundedJsonPreview, isDestructiveTool, MAX_WIDGET_HEIGHT, MIN_WIDGET_HEIGHT } from './plugins';
 import type { PluginCsp } from './api';
+import { widgetLinkThrottle } from './link-throttle';
 
 /** Sandbox flags for the loopback proxy document. The proxy owns the inner frame. */
 export const WIDGET_PROXY_SANDBOX = 'allow-scripts allow-same-origin allow-forms';
@@ -9,10 +10,35 @@ export const WIDGET_TEARDOWN_TIMEOUT_MS = 1_000;
 
 export type HostDisplayMode = 'inline' | 'fullscreen';
 
+export type SandboxColors = { background: string; text: string };
+
+export type SandboxThemeValues = {
+  theme: 'light' | 'dark';
+  colors: SandboxColors;
+};
+
 export type CallToolParams = { name: string; arguments?: Record<string, unknown> };
 export type OpenLinkParams = { url: string };
 export type DisplayModeParams = { mode: string };
 export type MessageParams = { content?: unknown };
+export type LoggingParams = { level?: unknown; logger?: unknown; data?: unknown };
+
+/** Result of one consent ask; a destructive call can only ever produce `once`. */
+export type ConsentDecision = 'once' | 'chat' | 'deny';
+
+/** Everything the consent dialog needs to describe one widget tool call. */
+export type ConsentRequest = {
+  tool: string;
+  preview: string;
+  destructive: boolean;
+  readOnly: boolean;
+};
+
+/** Discovery hints for one tool, used to interpret its safety annotations. */
+export type WidgetToolHints = {
+  description?: string;
+  annotations?: PluginToolAnnotations;
+};
 
 /** The narrow surface of `AppBridge` this module drives, so tests can fake it. */
 export interface WidgetBridge {
@@ -23,10 +49,16 @@ export interface WidgetBridge {
   onopenlink?: ((params: OpenLinkParams) => Promise<Record<string, never>>) | undefined;
   onrequestdisplaymode?: ((params: DisplayModeParams) => Promise<{ mode: HostDisplayMode }>) | undefined;
   onupdatemodelcontext?: ((params: unknown) => Promise<Record<string, never>>) | undefined;
-  onloggingmessage?: ((params: { level?: string }) => void) | undefined;
+  onloggingmessage?: ((params: LoggingParams) => void) | undefined;
   onrequestteardown?: (() => void) | undefined;
   connect(transport: unknown): Promise<void>;
-  sendSandboxResourceReady(params: { html: string; csp?: PluginCsp & Record<string, unknown>; permissions?: Record<string, Record<string, never>> }): Promise<void>;
+  sendSandboxResourceReady(params: {
+    html: string;
+    csp?: PluginCsp & Record<string, unknown>;
+    permissions?: Record<string, Record<string, never>>;
+    theme?: 'light' | 'dark';
+    colors?: SandboxColors;
+  }): Promise<void>;
   sendToolInput(params: { arguments: Record<string, unknown> }): Promise<void>;
   sendToolResult(params: PluginCallResult): Promise<void>;
   sendHostContextChange(params: Record<string, unknown>): Promise<void> | void;
@@ -38,24 +70,37 @@ export type WidgetBridgeDeps = {
   pluginId: string;
   pluginName: string;
   conversationId: string;
+  /** Stable per-widget key for link throttling; one message widget id. */
+  widgetId: string;
   input: Record<string, unknown>;
   toolResult: PluginCallResult;
   callTool: (tool: string, args: Record<string, unknown>) => Promise<PluginCallResult>;
-  confirmCall: (info: { tool: string; preview: string; destructive: boolean }) => Promise<boolean>;
-  openLink: (url: string) => void;
+  confirmCall: (info: ConsentRequest) => Promise<ConsentDecision>;
+  /** Return the opened window, or `null` when the browser blocked the popup. */
+  openLink: (url: string) => Window | null | void;
+  /** Show the one informational attribution toast for this plugin. */
+  linkOpened: (origin: string) => void;
+  /** Discovery metadata for a tool; a failure falls back to the name heuristic. */
+  toolHints?: (tool: string) => Promise<WidgetToolHints | undefined> | WidgetToolHints | undefined;
   /** Show the editable send-to-chat card; resolves true only after a confirmed send. */
   sendToChat: (text: string) => Promise<boolean>;
   setDisplayMode: (mode: HostDisplayMode) => void;
   setHeight: (height: number) => void;
   onTeardown: () => void;
-  log: (message: string) => void;
+  log: (level: string, message: string) => void;
 };
 
 const approvedWidgetTools = new Set<string>();
+const linkToastShown = new Set<string>();
 
 /** Reset per-conversation widget tool approvals. Exposed for tests and navigation. */
 export function clearWidgetConsent(): void {
   approvedWidgetTools.clear();
+}
+
+/** Reset first-open attribution. The caller also resets the throttle. */
+export function clearWidgetLinkAttribution(): void {
+  linkToastShown.clear();
 }
 
 export function clampWidgetHeight(value: unknown): number {
@@ -63,13 +108,41 @@ export function clampWidgetHeight(value: unknown): number {
   return Math.min(MAX_WIDGET_HEIGHT, Math.max(MIN_WIDGET_HEIGHT, Math.round(value)));
 }
 
-export function isAllowedLink(url: string): boolean {
+/** Scheme + host + port, with no path or query; `null` for a non-http(s) URL. */
+export function linkOrigin(url: string): string | null {
   try {
     const parsed = new URL(url);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin;
   } catch {
-    return false;
+    return null;
   }
+}
+
+export function isAllowedLink(url: string): boolean {
+  return linkOrigin(url) !== null;
+}
+
+/** Keep a widget log message bounded; never forward an unbounded payload. */
+export function boundedLogMessage(value: unknown, limit = 200): string {
+  let text = '';
+  if (typeof value === 'string') {
+    text = value;
+  } else if (value !== undefined && value !== null) {
+    try {
+      text = JSON.stringify(value) ?? '';
+    } catch {
+      text = '[unreadable]';
+    }
+  }
+  const chars = Array.from(text.trim());
+  return chars.length > limit ? chars.slice(0, limit).join('') : chars.join('');
+}
+
+export function normalizeLogLevel(value: unknown): string {
+  if (typeof value !== 'string') return 'info';
+  const level = value.trim().toLowerCase();
+  return level ? Array.from(level).slice(0, 20).join('') : 'info';
 }
 
 /** The proxy session origin; the app only frames this exact origin. */
@@ -137,6 +210,22 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string)
 }
 
 /**
+ * Discovery hints are advisory: a failed lookup must never block consent, so
+ * the name/description heuristic still applies.
+ */
+async function toolHintsFor(
+  deps: WidgetBridgeDeps,
+  name: string
+): Promise<WidgetToolHints | undefined> {
+  if (!deps.toolHints) return undefined;
+  try {
+    return await deps.toolHints(name) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Wire every host handler on the bridge and expose the initialization gate.
  * Handlers are installed before `connect`, so the view's `ui/initialize`
  * request is answered by the bridge and the first notifications are not lost.
@@ -166,16 +255,22 @@ export function installWidgetBridgeHandlers(bridge: WidgetBridge, deps: WidgetBr
     const args = params?.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
       ? params.arguments
       : {};
-    const destructive = isDestructiveTool(name);
+    const hints = await toolHintsFor(deps, name);
+    const annotations = hints?.annotations;
+    const destructive = isDestructiveTool(name, hints?.description ?? '', annotations);
+    const readOnly = annotations?.readOnlyHint === true;
     const key = `${deps.conversationId}:${deps.pluginId}:${name}`;
     if (destructive || !approvedWidgetTools.has(key)) {
-      const allowed = await deps.confirmCall({
+      const decision = await deps.confirmCall({
         tool: name,
         preview: boundedJsonPreview(args),
-        destructive
+        destructive,
+        readOnly
       });
-      if (!allowed) throw new Error(`The plugin tool call “${name}” was not approved.`);
-      if (!destructive) approvedWidgetTools.add(key);
+      if (decision === 'deny') throw new Error(`The plugin tool call “${name}” was not approved.`);
+      // A destructive call is never remembered, even if a caller misreports
+      // `chat`; only an explicit, non-destructive chat approval persists.
+      if (decision === 'chat' && !destructive) approvedWidgetTools.add(key);
     }
     const result = await deps.callTool(name, args);
     return result;
@@ -189,8 +284,25 @@ export function installWidgetBridgeHandlers(bridge: WidgetBridge, deps: WidgetBr
   };
   bridge.onopenlink = async (params) => {
     const url = typeof params?.url === 'string' ? params.url : '';
-    if (!isAllowedLink(url)) throw new Error('Only http and https links can be opened.');
-    deps.openLink(url);
+    const origin = linkOrigin(url);
+    if (!origin) throw new Error('Only http and https links can be opened.');
+    const widgetKey = `${deps.conversationId}:${deps.pluginId}:${deps.widgetId}`;
+    if (!widgetLinkThrottle.allow(widgetKey, origin)) {
+      throw new Error('Too many links opened; wait a moment.');
+    }
+    if (deps.openLink(url) === null) {
+      throw new Error('The link could not be opened. Allow pop-ups for EggUI and try again.');
+    }
+    deps.log('info', `opened ${origin}`);
+    const toastKey = `${deps.conversationId}:${deps.pluginId}`;
+    if (!linkToastShown.has(toastKey)) {
+      linkToastShown.add(toastKey);
+      try {
+        deps.linkOpened(origin);
+      } catch {
+        // Attribution is informational; the link already opened.
+      }
+    }
     return {};
   };
   bridge.onrequestdisplaymode = async (params) => {
@@ -205,8 +317,9 @@ export function installWidgetBridgeHandlers(bridge: WidgetBridge, deps: WidgetBr
     throw new Error('Updating model context from a widget is not supported.');
   };
   bridge.onloggingmessage = (params) => {
-    const level = typeof params?.level === 'string' ? params.level.slice(0, 20) : 'unknown';
-    deps.log(`${deps.pluginId}: ${level}`);
+    const level = normalizeLogLevel(params?.level);
+    const message = boundedLogMessage(params?.data ?? params?.logger ?? '');
+    deps.log(level, message);
   };
   bridge.onrequestteardown = () => deps.onTeardown();
 
@@ -229,6 +342,9 @@ export async function startWidgetBridge(options: {
   html: string;
   csp?: PluginCsp;
   permissions: Record<string, Record<string, never>>;
+  /** Active app theme and validated `#rrggbb` colors for the base style. */
+  theme?: 'light' | 'dark';
+  colors?: SandboxColors;
   initialized: Promise<void>;
   ready?: Promise<void>;
   timeoutMs?: number;
@@ -237,7 +353,21 @@ export async function startWidgetBridge(options: {
   try {
     if (options.ready) await options.ready;
     await bridge.connect(transport);
-    await bridge.sendSandboxResourceReady({ html, csp, permissions });
+    const payload: {
+      html: string;
+      csp?: PluginCsp;
+      permissions: Record<string, Record<string, never>>;
+      theme?: 'light' | 'dark';
+      colors?: SandboxColors;
+    } = { html, csp, permissions };
+    if (options.theme === 'light' || options.theme === 'dark') payload.theme = options.theme;
+    if (options.colors && isHexColor(options.colors.background) && isHexColor(options.colors.text)) {
+      payload.colors = {
+        background: options.colors.background.toLowerCase(),
+        text: options.colors.text.toLowerCase()
+      };
+    }
+    await bridge.sendSandboxResourceReady(payload);
     await withTimeout(initialized, options.timeoutMs ?? WIDGET_INIT_TIMEOUT_MS, 'The plugin widget did not initialize.');
   } catch (cause) {
     await transport.close().catch(() => {});
@@ -268,4 +398,37 @@ export function widgetMessageText(params: unknown): string {
 /** Map the app palette onto the MCP Apps theme vocabulary. */
 export function hostTheme(themeName: string): 'light' | 'dark' {
   return themeName === 'light' ? 'light' : 'dark';
+}
+
+/**
+ * `--bg` / `--text` tokens from `app.css`, as the literal `#rrggbb` values the
+ * sandbox proxy requires. The style is a legibility floor, not a theme
+ * contract: widgets should still read `hostContext.theme` and style
+ * themselves.
+ */
+const SANDBOX_THEME_COLORS: Record<string, SandboxColors | undefined> = {
+  light: { background: '#eaf1f6', text: '#0a1720' },
+  dark: { background: '#000000', text: '#f4f4f5' },
+  'cyber-red': { background: '#0b0406', text: '#ffe9ef' },
+  'cyber-green': { background: '#030906', text: '#e4fff0' },
+  'cyber-blue': { background: '#03060d', text: '#e2f3ff' }
+};
+
+const HEX_COLOR = /^#[0-9a-f]{6}$/i;
+
+function isHexColor(value: unknown): value is string {
+  return typeof value === 'string' && HEX_COLOR.test(value);
+}
+
+/** Theme and validated colors for the `sandbox-resource-ready` payload. */
+export function sandboxTheme(themeName: string): SandboxThemeValues {
+  const theme = hostTheme(themeName);
+  const neutral: SandboxColors = theme === 'light'
+    ? { background: '#ffffff', text: '#1a1a1a' }
+    : { background: '#121212', text: '#f4f4f5' };
+  const palette = SANDBOX_THEME_COLORS[themeName];
+  const colors = palette && isHexColor(palette.background) && isHexColor(palette.text)
+    ? { background: palette.background.toLowerCase(), text: palette.text.toLowerCase() }
+    : neutral;
+  return { theme, colors };
 }

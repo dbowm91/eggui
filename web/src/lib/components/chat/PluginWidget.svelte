@@ -1,13 +1,14 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
-  import { Maximize2, Minimize2 } from '@lucide/svelte';
-  import type { PluginCallResult, PluginUiSession, WidgetPart } from '../../api';
+  import { Maximize2, Minimize2, RotateCw } from '@lucide/svelte';
+  import { ApiRequestError, type PluginCallResult, type PluginTool, type PluginUiSession, type WidgetPart } from '../../api';
   import { app } from '../../app-state.svelte';
   import { confirmDialog } from '../../confirm.svelte';
   import {
     installWidgetBridgeHandlers,
     hostTheme,
     sandboxOrigin,
+    sandboxTheme,
     startWidgetBridge,
     waitForSandboxProxyReady,
     WIDGET_PROXY_SANDBOX,
@@ -16,25 +17,50 @@
     type WidgetBridgeDeps
   } from '../../plugin-bridge';
   import {
+    consentMessage,
     DEFAULT_WIDGET_HEIGHT,
+    isLoopbackHost,
     MAX_WIDGET_HEIGHT,
+    pluginDomains,
+    SANDBOX_BUSY_RETRY_MS,
+    fallbackTable,
     permissionsToObject,
-    pluginLabel
+    pluginLabel,
+    toolSafetyLabel,
+    validPluginDomain
   } from '../../plugins';
   import { theme } from '../../theme.svelte';
+  import { toasts } from '../../toasts.svelte';
+  import { loadWidgetHtml } from '../../widget-html-cache';
+  import { appendWidgetLogEntry, type WidgetLogEntry } from '../../widget-log';
   import Button from '../ui/Button.svelte';
   import PluginWidgetFallback from './PluginWidgetFallback.svelte';
+  import WidgetLogDetails from './WidgetLogDetails.svelte';
 
-  let { widget, messageId = '', live = false }: { widget: WidgetPart; messageId?: string; live?: boolean } = $props();
+  let { widget, messageId = '' }: { widget: WidgetPart; messageId?: string } = $props();
 
   const hostVersion = '0.1.0';
-  const htmlCache = new Map<string, string>();
+  const BUSY_MESSAGE = 'The widget sandbox is busy. Retry in a moment.';
+  const LOOPBACK_MESSAGE = 'Plugin widgets require opening EggUI at localhost.';
 
   const plugin = $derived(app.findPlugin(widget.plugin_id));
   const pluginName = $derived(pluginLabel(plugin, widget.plugin_id));
   const frameTitle = $derived(`Plugin widget: ${pluginName}`);
+  // `content_text` is bounded to 64 KiB by `parseWidgetPart`; the closed card
+  // reuses the fallback's text style so the answer stays readable.
+  const closedTable = $derived(fallbackTable(widget.structured_content));
+  const widgetNameId = $derived(
+    `plugin-widget-name-${(messageId || 'live').replace(/[^A-Za-z0-9_-]/g, '-')}-${widget.widget_id.replace(/[^A-Za-z0-9_-]/g, '-')}`
+  );
+  // The declared hint is presentation only; show it only when it is a bare
+  // lowercase host, never a URL or a path.
+  const displayDomain = $derived(
+    typeof widget.ui_meta.domain === 'string' && validPluginDomain(widget.ui_meta.domain)
+      ? widget.ui_meta.domain
+      : ''
+  );
 
-  let phase = $state<'loading' | 'ready' | 'fallback'>('loading');
+  let phase = $state<'loading' | 'ready' | 'fallback' | 'busy' | 'closed' | 'loopback'>('loading');
   let failure = $state('');
   let iframeSrc = $state('');
   let permissions = $state<string[]>([]);
@@ -46,6 +72,9 @@
   let displayMode = $state<HostDisplayMode>('inline');
   let pendingText = $state('');
   let sendOpen = $state(false);
+  /** Bounded, widget-local `ui/logging` ring; never leaves the browser. */
+  let logEntries = $state<WidgetLogEntry[]>([]);
+  let discoveredTools: Promise<PluginTool[]> | null = null;
 
   let iframeElement = $state<HTMLIFrameElement | undefined>();
   let containerElement = $state<HTMLDivElement | undefined>();
@@ -58,10 +87,49 @@
   let sessionAbort: AbortController | null = null;
   let lastWidth = 0;
   let resizeFrame = 0;
+  let inertedSiblings: HTMLElement[] = [];
+  let bodyOverflowBeforeFullscreen: string | null = null;
 
   function message(cause: unknown): string {
     if (cause instanceof Error && cause.message) return Array.from(cause.message).slice(0, 300).join('');
     return 'The plugin widget could not be loaded.';
+  }
+
+  /**
+   * One discovery read per widget mount supplies the consent dialog's
+   * annotation badge and declared domains. A failure is advisory: consent still
+   * asks, using the name heuristic.
+   */
+  function loadPluginTools(): Promise<PluginTool[]> {
+    discoveredTools ??= app.pluginTools(widget.plugin_id)
+      .then(result => result?.tools ?? [])
+      .catch(() => []);
+    return discoveredTools;
+  }
+
+  function recordLog(level: string, entry: string) {
+    logEntries = appendWidgetLogEntry(logEntries, { level, message: entry });
+    if (import.meta.env.DEV) console.debug('[plugin widget]', level, entry);
+  }
+
+  /**
+   * Open the link in a new tab and drop its opener immediately. The app document
+   * already sends `Referrer-Policy: no-referrer`, so the navigation carries no
+   * referrer. The `noopener`/`noreferrer` *features* cannot be used here: both
+   * make `window.open` return `null` even when the tab opened, which would
+   * report every successful link as a blocked popup. Opening directly keeps the
+   * `null` return meaningful, so a blocked popup can be surfaced as an error.
+   */
+  function openExternalLink(url: string): Window | null {
+    const opened = window.open(url, '_blank');
+    if (!opened) return null;
+    try {
+      opened.opener = null;
+    } catch {
+      // A cross-origin WindowProxy may refuse the assignment; the tab is open
+      // and the document referrer policy still applies.
+    }
+    return opened;
   }
 
   function fallback(reason: string) {
@@ -71,13 +139,63 @@
   }
 
   async function cachedHtml(pluginId: string, resourceId: string, signal: AbortSignal): Promise<string> {
-    const key = `${pluginId}:${resourceId}`;
-    const cached = htmlCache.get(key);
-    if (cached) return cached;
-    const html = await app.pluginWidgetHtml(pluginId, resourceId, signal);
-    if (htmlCache.size > 32) htmlCache.clear();
-    htmlCache.set(key, html);
-    return html;
+    return loadWidgetHtml(
+      pluginId,
+      resourceId,
+      fetchSignal => app.pluginWidgetHtml(pluginId, resourceId, fetchSignal),
+      signal
+    );
+  }
+
+  function isSandboxBusy(cause: unknown): cause is ApiRequestError {
+    return cause instanceof ApiRequestError && cause.code === 'sandbox_busy';
+  }
+
+  function busyDelay(cause: ApiRequestError): number {
+    return cause.retryAfterMs ?? SANDBOX_BUSY_RETRY_MS;
+  }
+
+  function waitFor(ms: number, signal: AbortSignal): Promise<void> {
+    return new Promise(resolve => {
+      if (signal.aborted) {
+        resolve();
+        return;
+      }
+      const finish = () => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, Math.max(0, ms));
+      signal.addEventListener('abort', finish, { once: true });
+    });
+  }
+
+  /**
+   * Create one sandbox session. A typed busy response is retried once after
+   * `retry_after_ms`; a second busy response becomes the visible retry state,
+   * never the generic unavailable card.
+   */
+  async function acquireSession(pluginId: string, controller: AbortController): Promise<PluginUiSession | null> {
+    let automaticAttempts = 0;
+    while (true) {
+      try {
+        return await app.pluginWidgetSession(pluginId, widget.resource_uri);
+      } catch (cause) {
+        if (controller.signal.aborted) return null;
+        if (!isSandboxBusy(cause)) {
+          fallback(`${message(cause)} Reconnect the plugin in Settings, then retry.`);
+          return null;
+        }
+        if (automaticAttempts >= 1) {
+          phase = 'busy';
+          return null;
+        }
+        automaticAttempts += 1;
+        await waitFor(busyDelay(cause), controller.signal);
+        if (controller.signal.aborted) return null;
+      }
+    }
   }
 
   function hostContext() {
@@ -146,18 +264,41 @@
       pluginId: widget.plugin_id,
       pluginName: name,
       conversationId: app.selectedConversationId || 'no-conversation',
+      widgetId: widget.widget_id,
       input: widget.input,
       toolResult: toolResult(),
       callTool: (tool, args) => app.callPluginWidgetTool(widget.plugin_id, tool, args),
-      confirmCall: async info => confirmDialog.ask({
-        title: info.destructive ? 'Allow a consequential plugin tool call?' : 'Allow plugin tool call?',
-        message: `The “${name}” widget wants to call “${info.tool}”.\n\nArguments:\n${info.preview}`,
-        confirmLabel: 'Allow call',
-        cancelLabel: 'Deny',
-        danger: info.destructive
-      }),
-      openLink: url => {
-        window.open(url, '_blank', 'noopener,noreferrer');
+      toolHints: async tool => {
+        const tools = await loadPluginTools();
+        const found = tools.find(candidate => candidate.name === tool);
+        return found ? { description: found.description, annotations: found.annotations } : undefined;
+      },
+      confirmCall: async info => {
+        const tools = await loadPluginTools();
+        const result = await confirmDialog.askWithOption({
+          title: info.destructive ? 'Allow a consequential plugin tool call?' : 'Allow plugin tool call?',
+          message: consentMessage({
+            pluginName: name,
+            tool: info.tool,
+            label: toolSafetyLabel(info.destructive, info.readOnly),
+            domains: pluginDomains(tools),
+            preview: info.preview,
+            destructive: info.destructive
+          }),
+          confirmLabel: 'Allow once',
+          cancelLabel: 'Deny',
+          danger: info.destructive,
+          // A destructive call is never remembered for the chat, so it offers
+          // no scope option at all.
+          optionLabel: info.destructive ? undefined : 'Allow in this chat',
+          optionHelp: info.destructive ? undefined : 'Applies to this conversation only; cleared when you switch chats.'
+        });
+        if (!result.confirmed) return 'deny';
+        return result.option ? 'chat' : 'once';
+      },
+      openLink: url => openExternalLink(url),
+      linkOpened: origin => {
+        toasts.info(`Plugin “${name}” opened ${origin}.`);
       },
       sendToChat: requestSendToChat,
       setDisplayMode: mode => {
@@ -171,8 +312,10 @@
       setHeight: value => {
         height = value;
       },
-      onTeardown: () => fallback('The plugin closed this widget.'),
-      log: entry => console.debug('[plugin widget]', entry)
+      // `ui/request-teardown` is a normal end of life, not an error: the widget
+      // keeps its part in the message and offers Reopen.
+      onTeardown: () => void close(),
+      log: recordLog
     };
   }
 
@@ -183,6 +326,13 @@
     failure = '';
     displayMode = 'inline';
     height = DEFAULT_WIDGET_HEIGHT;
+    // The sandbox is a separate loopback origin. When the page itself is served
+    // from a LAN address the iframe can never be reached and the browser reports
+    // an opaque sandbox error, so explain the requirement before any request.
+    if (!isLoopbackHost(window.location.hostname)) {
+      phase = 'loopback';
+      return;
+    }
     const controller = new AbortController();
     sessionAbort = controller;
 
@@ -195,6 +345,8 @@
       fallback(`The plugin “${current.name}” is turned off. Enable it in Settings to render this widget.`);
       return;
     }
+    // Warm the annotation/domain lookup so the first consent ask is immediate.
+    void loadPluginTools();
 
     try {
       sdk = await import('@modelcontextprotocol/ext-apps/app-bridge');
@@ -203,14 +355,8 @@
       return;
     }
 
-    let session: PluginUiSession;
-    try {
-      session = await app.pluginWidgetSession(current.id, widget.resource_uri);
-    } catch (cause) {
-      if (!controller.signal.aborted) fallback(`${message(cause)} Reconnect the plugin in Settings, then retry.`);
-      return;
-    }
-    if (controller.signal.aborted) return;
+    const session = await acquireSession(current.id, controller);
+    if (!session || controller.signal.aborted) return;
     const proxyOrigin = sandboxOrigin(session.proxy_url);
     if (!proxyOrigin) {
       fallback('The plugin sandbox address is not a loopback HTTP origin.');
@@ -254,6 +400,10 @@
     const bridgeTransport = new sdk.PostMessageTransport(frameWindow, frameWindow);
     transport = bridgeTransport;
     const handlers = installWidgetBridgeHandlers(bridge, widgetDeps(current.name));
+    // The base style is issued once, with the theme active at mount time. A
+    // later theme change only sends `hostContext.theme`; recreating the
+    // document would discard widget state.
+    const sandboxAppearance = sandboxTheme(theme.mode);
 
     try {
       await startWidgetBridge({
@@ -263,6 +413,8 @@
         html,
         csp: session.csp,
         permissions: permissionsToObject(session.permissions),
+        theme: sandboxAppearance.theme,
+        colors: sandboxAppearance.colors,
         initialized: handlers.initialized,
         ready
       });
@@ -280,8 +432,12 @@
     if (tornDown) return;
     tornDown = true;
     initialized = false;
+    displayMode = 'inline';
+    restoreFullscreenBackground();
     pendingResolve?.(false);
     pendingResolve = null;
+    sendOpen = false;
+    pendingText = '';
     sessionAbort?.abort();
     sessionAbort = null;
     const token = sessionToken;
@@ -310,6 +466,26 @@
     void setup();
   }
 
+  /**
+   * A plugin-requested teardown is a closed state, not a failure. The bridge
+   * and iframe are released, no error is recorded, and the message keeps the
+   * widget part so Reopen can mount a fresh session without calling the tool.
+   */
+  async function close() {
+    failure = '';
+    await teardown();
+    phase = 'closed';
+  }
+
+  /**
+   * Shared Reopen/Reload path. Both labels mount a fresh sandbox session and
+   * re-send the stored tool input/result; neither re-runs the tool, and neither
+   * forces a server resource refresh (the shared HTML cache TTL governs it).
+   */
+  function restart() {
+    void setup();
+  }
+
   function toggleFullscreen() {
     if (!initialized) return;
     const next: HostDisplayMode = displayMode === 'fullscreen' ? 'inline' : 'fullscreen';
@@ -326,10 +502,84 @@
     }
   }
 
+  /**
+   * Make every region outside the widget's own ancestor chain inert while the
+   * overlay is open. `inert` is inherited, so the widget's ancestors (and the
+   * widget itself) must stay interactive: only siblings at each level up to
+   * `.app-shell` are frozen. The app dialogs live outside `.app-shell`, which
+   * keeps a tool-consent dialog usable above the overlay. A missing shell is
+   * tolerated; the overlay still covers the app.
+   */
+  function applyFullscreenBackground() {
+    restoreFullscreenBackground();
+    const container = containerElement;
+    if (!container) return;
+    const shell = container.closest('.app-shell');
+    const added: HTMLElement[] = [];
+    if (shell) {
+      let node: HTMLElement | null = container;
+      while (node && node !== shell) {
+        const parent: HTMLElement | null = node.parentElement;
+        if (!parent) break;
+        for (const sibling of Array.from(parent.children)) {
+          if (!(sibling instanceof HTMLElement) || sibling === node) continue;
+          if (sibling.contains(container) || sibling.hasAttribute('inert')) continue;
+          sibling.setAttribute('inert', '');
+          added.push(sibling);
+        }
+        node = parent;
+      }
+    }
+    inertedSiblings = added;
+    if (bodyOverflowBeforeFullscreen === null) {
+      bodyOverflowBeforeFullscreen = document.body.style.overflow;
+    }
+    document.body.style.overflow = 'hidden';
+  }
+
+  /** Restore exactly what the fullscreen entry changed. */
+  function restoreFullscreenBackground() {
+    for (const element of inertedSiblings) element.removeAttribute('inert');
+    inertedSiblings = [];
+    if (bodyOverflowBeforeFullscreen !== null) {
+      document.body.style.overflow = bodyOverflowBeforeFullscreen;
+      bodyOverflowBeforeFullscreen = null;
+    }
+  }
+
+  function hostChromeFocusables(): HTMLElement[] {
+    const container = containerElement;
+    if (!container) return [];
+    return Array.from(container.querySelectorAll<HTMLElement>(
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), iframe, [tabindex]:not([tabindex="-1"])'
+    )).filter(element => !element.hasAttribute('inert'));
+  }
+
   function handleKeydown(event: KeyboardEvent) {
-    if (event.key === 'Escape' && displayMode === 'fullscreen') {
+    if (displayMode !== 'fullscreen') return;
+    if (event.key === 'Escape') {
       event.stopPropagation();
       toggleFullscreen();
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    const chrome = hostChromeFocusables();
+    if (!chrome.length) {
+      event.preventDefault();
+      containerElement?.focus();
+      return;
+    }
+    const active = document.activeElement;
+    if (event.shiftKey) {
+      if (active === chrome[0] || !chrome.includes(active as HTMLElement)) {
+        event.preventDefault();
+        chrome[chrome.length - 1].focus();
+      }
+      return;
+    }
+    if (active === chrome[chrome.length - 1] || !chrome.includes(active as HTMLElement)) {
+      event.preventDefault();
+      chrome[0].focus();
     }
   }
 
@@ -360,6 +610,24 @@
   });
 
   $effect(() => {
+    if (displayMode !== 'fullscreen') return;
+    applyFullscreenBackground();
+    // The widget iframe is cross-origin: a key pressed inside it never reaches
+    // this document, so this window listener only covers host focus. The
+    // visible minimize control is the second exit.
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      toggleFullscreen();
+    };
+    window.addEventListener('keydown', onEscape, true);
+    return () => {
+      window.removeEventListener('keydown', onEscape, true);
+      restoreFullscreenBackground();
+    };
+  });
+
+  $effect(() => {
     const mode = theme.mode;
     if (!initialized) return;
     try {
@@ -380,21 +648,34 @@
   class="plugin-widget"
   class:plugin-widget--fullscreen={displayMode === 'fullscreen'}
   class:plugin-widget--loading={phase === 'loading'}
+  class:plugin-widget--flush={widget.ui_meta.prefers_border === false}
   bind:this={containerElement}
   role={displayMode === 'fullscreen' ? 'dialog' : 'group'}
   aria-modal={displayMode === 'fullscreen' ? 'true' : undefined}
-  aria-label={displayMode === 'fullscreen' ? frameTitle : undefined}
+  aria-labelledby={displayMode === 'fullscreen' ? widgetNameId : undefined}
   aria-busy={phase === 'loading'}
   tabindex={displayMode === 'fullscreen' ? -1 : undefined}
   onkeydown={handleKeydown}
 >
   <div class="plugin-widget-head">
     <div class="plugin-widget-head-copy">
-      <span class="plugin-widget-kicker">Plugin widget</span>
-      <span class="plugin-widget-name" dir="auto">Widget by {pluginName}</span>
-      {#if live}<span class="badge badge--accent">Live</span>{/if}
+      <span class="plugin-widget-name" id={widgetNameId} dir="auto">Widget by {pluginName}</span>
+      {#if displayDomain}
+        <span class="plugin-widget-domain" dir="ltr">{displayDomain}</span>
+      {/if}
     </div>
     <div class="plugin-widget-actions">
+      {#if phase === 'ready' || phase === 'fallback'}
+        <button
+          class="btn btn--ghost btn--icon btn--sm"
+          type="button"
+          aria-label="Reload widget"
+          title="Reload"
+          onclick={restart}
+        >
+          <RotateCw class="icon-sm" aria-hidden="true" />
+        </button>
+      {/if}
       {#if phase === 'ready'}
         <button
           class="btn btn--ghost btn--icon btn--sm"
@@ -433,14 +714,67 @@
     </div>
   {:else if phase === 'loading'}
     <p class="plugin-widget-status" role="status">Starting plugin widget…</p>
+  {:else if phase === 'busy'}
+    <div class="plugin-widget-busy" role="status">
+      <p class="plugin-widget-status">{BUSY_MESSAGE}</p>
+      <Button variant="secondary" size="sm" onclick={retry}>Retry</Button>
+    </div>
+  {:else if phase === 'loopback'}
+    <PluginWidgetFallback
+      pluginName={pluginName}
+      message={LOOPBACK_MESSAGE}
+      contentText={widget.content_text}
+      structuredContent={widget.structured_content}
+      logEntries={logEntries}
+    />
   {:else if phase === 'fallback'}
     <PluginWidgetFallback
       pluginName={pluginName}
       message={failure}
       contentText={widget.content_text}
       structuredContent={widget.structured_content}
+      logEntries={logEntries}
       onretry={retry}
     />
+  {:else if phase === 'closed'}
+    <section class="plugin-widget-closed" aria-label="Plugin widget closed">
+      <p class="plugin-widget-closed-head" role="status">
+        <span class="plugin-widget-closed-title">Widget closed</span>
+        <span class="plugin-widget-closed-plugin">Widget by {pluginName}</span>
+      </p>
+      {#if widget.content_text}
+        <p class="plugin-widget-fallback-text" dir="auto">{widget.content_text}</p>
+      {/if}
+      {#if closedTable}
+        <div class="plugin-widget-fallback-table">
+          <table>
+            <thead>
+              <tr>
+                {#each closedTable.columns as column (column)}
+                  <th scope="col">{column}</th>
+                {/each}
+              </tr>
+            </thead>
+            <tbody>
+              {#each closedTable.rows as row, index (index)}
+                <tr>
+                  {#each row as cell, cellIndex (cellIndex)}
+                    <td>{cell}</td>
+                  {/each}
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
+      <WidgetLogDetails entries={logEntries} />
+      <div class="plugin-widget-closed-actions">
+        <span class="hint">Reopening does not run the tool again.</span>
+        <Button variant="secondary" size="sm" onclick={restart}>
+          <RotateCw class="icon-sm" aria-hidden="true" /> Reopen
+        </Button>
+      </div>
+    </section>
   {/if}
 
   {#if sendOpen}

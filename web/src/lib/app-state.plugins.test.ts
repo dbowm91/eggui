@@ -13,6 +13,8 @@ vi.mock('./api', async importOriginal => {
     pluginUiResource: vi.fn(),
     createPluginUiSession: vi.fn(),
     callPluginTool: vi.fn(),
+    latestRun: vi.fn(),
+    getDraft: vi.fn(),
     patchConversation: vi.fn(),
     conversations: vi.fn(),
     conversation: vi.fn(),
@@ -24,7 +26,8 @@ vi.mock('./api', async importOriginal => {
 
 import * as api from './api';
 import { app } from './app-state.svelte';
-import type { Conversation, ConversationDetail, PluginSummary, Run } from './api';
+import { clearWidgetConsent, installWidgetBridgeHandlers, type WidgetBridge } from './plugin-bridge';
+import type { Conversation, ConversationDetail, PluginCallResult, PluginSummary, Run } from './api';
 
 const summary = (overrides: Partial<PluginSummary> = {}): PluginSummary => ({
   id: 'fixture',
@@ -72,7 +75,10 @@ beforeEach(() => {
   vi.mocked(api.conversation).mockResolvedValue(detail);
   vi.mocked(api.conversationWidgetSnapshots).mockResolvedValue([]);
   vi.mocked(api.conversationEvidence).mockResolvedValue([]);
+  vi.mocked(api.latestRun).mockResolvedValue(null);
+  vi.mocked(api.getDraft).mockResolvedValue(null);
   vi.mocked(api.patchConversation).mockResolvedValue(conversation);
+  clearWidgetConsent();
   app.plugins = [];
   app.pluginsLoaded = false;
   app.pluginsError = '';
@@ -83,6 +89,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  clearWidgetConsent();
   vi.restoreAllMocks();
   app.plugins = [];
   app.liveWidgets = [];
@@ -129,6 +136,39 @@ describe('plugin state', () => {
   it('PATCHes the per-conversation model_plugins opt-in', async () => {
     await app.toggleModelPlugins(true);
     expect(vi.mocked(api.patchConversation)).toHaveBeenCalledWith('c1', { model_plugins: true });
+  });
+
+  it('clears a chat-scoped widget tool approval when the conversation switches', async () => {
+    const confirmCall = vi.fn(async () => 'chat' as const);
+    const bridge = {} as WidgetBridge;
+    const toolResult: PluginCallResult = { content: [], isError: false };
+    installWidgetBridgeHandlers(bridge, {
+      pluginId: 'fixture',
+      pluginName: 'Fixture',
+      conversationId: 'c1',
+      widgetId: 'call_1',
+      input: {},
+      toolResult,
+      callTool: vi.fn(async () => toolResult),
+      confirmCall,
+      openLink: vi.fn(() => ({} as Window)),
+      linkOpened: vi.fn(),
+      sendToChat: vi.fn(async () => true),
+      setDisplayMode: vi.fn(),
+      setHeight: vi.fn(),
+      onTeardown: vi.fn(),
+      log: vi.fn()
+    });
+
+    await bridge.oncalltool?.({ name: 'get_weather', arguments: {} });
+    await bridge.oncalltool?.({ name: 'get_weather', arguments: {} });
+    expect(confirmCall).toHaveBeenCalledTimes(1);
+
+    await app.selectConversation('c2');
+    expect(app.selectedConversationId).toBe('c2');
+
+    await bridge.oncalltool?.({ name: 'get_weather', arguments: {} });
+    expect(confirmCall).toHaveBeenCalledTimes(2);
   });
 
   it('exposes widget parts from a stored message', () => {

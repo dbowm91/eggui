@@ -84,10 +84,54 @@ describe('data worker client', () => {
   });
 
   it('runs requests sequentially on one worker', async () => {
+    const other = parseDataQuery({
+      version: 1,
+      source: { attachment_id: 'attachment_1' },
+      group_by: ['region'],
+      aggregate: [{ column: 'revenue', op: 'count', as: 'rows' }]
+    });
     const first = computeData(buffer(), query, 'csv');
-    const second = computeData(buffer(), query, 'csv');
+    const second = computeData(buffer(), other, 'csv');
     await Promise.resolve();
     expect(workers).toHaveLength(1);
+    expect(workers[0].posts).toHaveLength(1);
+    workers[0].respond(computed(postId(workers[0], 0)));
+    await first;
+    await Promise.resolve();
+    expect(workers[0].posts).toHaveLength(2);
+    workers[0].respond(computed(postId(workers[0], 1)));
+    await second;
+  });
+
+  it('shares one worker request for identical in-flight queries', async () => {
+    const first = computeData(buffer(), query, 'csv');
+    const second = computeData(buffer(), query, 'csv');
+    expect(second).toBe(first);
+    await Promise.resolve();
+    expect(workers[0].posts).toHaveLength(1);
+
+    workers[0].respond(computed(postId(workers[0])));
+    await expect(first).resolves.toMatchObject({ row_count: 1 });
+    await expect(second).resolves.toMatchObject({ columns: ['region', 'revenue'] });
+
+    // The dedupe entry is cleared on settle, so a later call posts again.
+    const third = computeData(buffer(), query, 'csv');
+    await Promise.resolve();
+    expect(workers[0].posts).toHaveLength(2);
+    workers[0].respond(computed(postId(workers[0], 1)));
+    await third;
+  });
+
+  it('keeps different queries on the same attachment separate', async () => {
+    const other = parseDataQuery({
+      version: 1,
+      source: { attachment_id: 'attachment_1' },
+      group_by: ['region'],
+      aggregate: [{ column: 'revenue', op: 'count', as: 'rows' }]
+    });
+    const first = computeData(buffer(), query, 'csv');
+    const second = computeData(buffer(), other, 'csv');
+    await Promise.resolve();
     expect(workers[0].posts).toHaveLength(1);
     workers[0].respond(computed(postId(workers[0], 0)));
     await first;

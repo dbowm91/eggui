@@ -1,4 +1,4 @@
-import type { PluginCallResult, PluginSummary, PluginTool, WidgetPart } from './api';
+import type { PluginCallResult, PluginSummary, PluginTool, PluginToolAnnotations, WidgetPart } from './api';
 
 /** Maximum plugin widgets rendered in one message (matches the server cap). */
 export const MAX_MESSAGE_WIDGETS = 4;
@@ -9,10 +9,13 @@ export const MAX_WIDGET_CONTENT_TEXT_CHARS = 64 * 1024;
 export const MAX_WIDGET_JSON_PREVIEW_CHARS = 1_200;
 export const MIN_WIDGET_HEIGHT = 120;
 export const MAX_WIDGET_HEIGHT = 1200;
-export const DEFAULT_WIDGET_HEIGHT = 320;
+export const DEFAULT_WIDGET_HEIGHT = 240;
+/** Fallback retry delay when a busy sandbox response carries no hint. */
+export const SANDBOX_BUSY_RETRY_MS = 2000;
 
 const pluginIdPattern = /^[a-z0-9_-]{1,64}$/;
 const widgetIdPattern = /^[A-Za-z0-9_.:-]{1,200}$/;
+const pluginDomainPattern = /^[a-z0-9.-]{1,255}$/;
 const destructivePattern = /(delete|remove|destroy|write|send|update|create|drop|reset|execute|post|put|patch|run)/i;
 const secretKeyPattern = /(token|secret|password|api[-_]?key|authorization|credential|cookie)/i;
 
@@ -33,9 +36,51 @@ function parseJson(value: unknown): unknown {
   return value;
 }
 
-/** True when a tool name/description looks consequential; those always confirm. */
-export function isDestructiveTool(name: string, description = ''): boolean {
+/**
+ * True when a tool name/description looks consequential. A declared annotation
+ * wins over the heuristic: `destructiveHint: true` is always destructive, and
+ * `readOnlyHint: true` is never destructive. `destructiveHint: false` does not
+ * prove safety, so the name/description heuristic still applies.
+ */
+export function isDestructiveTool(
+  name: string,
+  description = '',
+  annotations?: PluginToolAnnotations | null
+): boolean {
+  if (annotations?.destructiveHint === true) return true;
+  if (annotations?.readOnlyHint === true) return false;
   return destructivePattern.test(`${name} ${description}`);
+}
+
+/** Effective safety label for the consent dialog; destructive wins. */
+export function toolSafetyLabel(destructive: boolean, readOnly: boolean): string {
+  if (destructive) return 'Consequential';
+  if (readOnly) return 'Read-only';
+  return 'Not declared read-only';
+}
+
+/** Bounded multi-line consent copy; the dialog itself only renders text. */
+export function consentMessage(options: {
+  pluginName: string;
+  tool: string;
+  label: string;
+  domains: string[];
+  preview: string;
+  destructive: boolean;
+}): string {
+  const scope = options.destructive
+    ? 'Scope: this call is allowed once. Consequential calls are never remembered for the chat.'
+    : 'Scope: “Allow once” runs this call only. “Allow in this chat” remembers it for this conversation until you switch chats.';
+  const lines = [
+    `The “${boundedText(options.pluginName, 120)}” widget wants to call “${boundedText(options.tool, 128)}”.`,
+    `Safety: ${options.label}.`,
+    `Declared network domains: ${boundedText(pluginDomainsSummary(options.domains), 400)}.`,
+    scope,
+    '',
+    'Arguments:',
+    options.preview
+  ];
+  return boundedText(lines.join('\n'), 2_600);
 }
 
 /** Normalize the server's camelCase or snake_case CSP domain lists. */
@@ -90,6 +135,29 @@ export function derivePluginId(name: string): string {
 
 export function validPluginId(id: string): boolean {
   return pluginIdPattern.test(id);
+}
+
+/**
+ * True for the loopback hosts where the widget sandbox origin can exist. The
+ * sandbox listener binds `127.0.0.1`, so a page opened from a LAN address can
+ * never reach it. `location.hostname` reports an IPv6 literal with brackets, so
+ * both spellings are accepted.
+ */
+export function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase();
+  return host === '127.0.0.1' || host === '::1' || host === '[::1]' || host === 'localhost';
+}
+
+/**
+ * The discovery-time domain hint rule, reused for display. The header may show
+ * a bare lowercase host only; a URL, path, port, or uppercase name is dropped
+ * rather than rendered.
+ */
+export function validPluginDomain(domain: string): boolean {
+  return pluginDomainPattern.test(domain)
+    && !domain.startsWith('.')
+    && !domain.endsWith('.')
+    && !domain.includes('..');
 }
 
 /** Convert `["clipboardWrite"]` into the `McpUiResourcePermissions` shape. */

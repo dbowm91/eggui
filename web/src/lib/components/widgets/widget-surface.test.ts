@@ -91,6 +91,14 @@ function form(): string {
   ], { name: '', include: false, level: 'Low', guests: 2 });
 }
 
+function formSurface(dataModel: Record<string, unknown> = { name: '', note: '' }) {
+  return parseA2UI(widget([
+    { id: 'root', component: 'Column', children: ['name', 'note'] },
+    { id: 'name', component: 'TextField', label: 'Name', value: { '@path': '/name' } },
+    { id: 'note', component: 'TextField', label: 'Note', value: { '@path': '/note' } }
+  ], dataModel)).surfaces[0];
+}
+
 function prepareApp() {
   app.online = true;
   app.selectedConversationId = conversation.id;
@@ -135,13 +143,24 @@ describe('WidgetSurface catalog rendering', () => {
     const { container, getByLabelText, getByText, getAllByRole } = render(WidgetSurface, { props: { raw: form() } });
 
     const name = getByLabelText('Name') as HTMLInputElement;
+    expect(name.getAttribute('aria-invalid')).toBeNull();
+    expect(name.getAttribute('aria-describedby')).toBeNull();
+    expect(container.querySelector('.widget-field-error')).toBeNull();
+    await fireEvent.blur(name);
     expect(name.getAttribute('aria-invalid')).toBe('true');
     const errorId = name.getAttribute('aria-describedby');
     expect(errorId).toBeTruthy();
     expect(container.querySelector(`#${errorId}`)?.textContent).toBe('Name required');
     await fireEvent.input(name, { target: { value: 'Ada' } });
     expect(name.value).toBe('Ada');
+    expect(name.getAttribute('aria-invalid')).toBeNull();
     expect(name.getAttribute('aria-describedby')).toBeNull();
+    expect(container.querySelector('.widget-field-error')).toBeNull();
+    // After the first blur the field stays touched, so a later edit re-checks.
+    await fireEvent.input(name, { target: { value: '' } });
+    expect(name.getAttribute('aria-invalid')).toBe('true');
+    expect(container.querySelector('.widget-field-error')?.textContent).toBe('Name required');
+    await fireEvent.input(name, { target: { value: 'Ada' } });
 
     const check = getByLabelText('Include me') as HTMLInputElement;
     await fireEvent.click(check);
@@ -236,17 +255,33 @@ describe('WidgetSurface catalog rendering', () => {
   });
 
 
-  it('caps inline table rows at 200 and offers the full table disclosure', () => {
+  it('caps inline table rows at 200 and mounts the full table only after opening', async () => {
     const rows = Array.from({ length: 201 }, (_, index) => [`Row ${index}`, index]);
     const raw = widget([
       { id: 'root', component: 'Table', columns: ['Name', 'Value'], rows, caption: 'Long table' }
     ]);
     const { container } = render(WidgetSurface, { props: { raw } });
+    expect(container.querySelectorAll('.widget-table')).toHaveLength(1);
+    expect(container.querySelector('.widget-table tbody')?.querySelectorAll('tr')).toHaveLength(200);
+    expect(container.querySelector('.widget-table-full summary')?.textContent).toContain('201');
+
+    const details = container.querySelector('details') as HTMLDetailsElement;
+    expect(details.open).toBe(false);
+    details.open = true;
+    await fireEvent(details, new Event('toggle'));
+    await tick();
+
     const tables = container.querySelectorAll('.widget-table');
     expect(tables).toHaveLength(2);
-    expect(tables[0].querySelectorAll('tbody tr')).toHaveLength(200);
     expect(tables[1].querySelectorAll('tbody tr')).toHaveLength(201);
-    expect(container.querySelector('.widget-table-full summary')?.textContent).toContain('201');
+
+    // The full view stays mounted after the disclosure closes, so reopening
+    // does not rebuild 2,000 rows.
+    details.open = false;
+    await fireEvent(details, new Event('toggle'));
+    await tick();
+    expect(details.open).toBe(false);
+    expect(container.querySelectorAll('.widget-table')).toHaveLength(2);
   });
 
   it('renders a missing required property as a bounded node error', () => {
@@ -266,22 +301,151 @@ describe('WidgetSurface catalog rendering', () => {
   });
 
 
-  it('notes a model data update after the user edited the same path', async () => {
-    const raw = widget([
-      { id: 'root', component: 'TextField', label: 'Name', value: { '@path': '/name' } }
-    ], { name: '' });
-    const surface = parseA2UI(raw).surfaces[0];
-    const { container, getByLabelText, rerender } = render(WidgetSurfaceView, {
-      props: { surface, onAction: () => null }
-    });
-    await fireEvent.input(getByLabelText('Name'), { target: { value: 'Local edit' } });
-    await rerender({
-      surface: { ...surface, dataModel: { name: 'From the answer' } },
+  it('keeps an edited value and reports the conflict when the answer updates it', async () => {
+    const surface = formSurface();
+    const view = render(WidgetSurfaceView, { props: { surface, onAction: () => null } });
+    await fireEvent.input(view.getByLabelText('Name'), { target: { value: 'Local edit' } });
+
+    await view.rerender({
+      surface: { ...surface, dataModel: { name: 'From the answer', note: 'Noted' } },
       onAction: () => null
     });
     await tick();
-    expect(container.textContent).toContain('Updated by the answer.');
-    expect((getByLabelText('Name') as HTMLInputElement).value).toBe('From the answer');
+
+    expect((view.getByLabelText('Name') as HTMLInputElement).value).toBe('Local edit');
+    // A path the owner did not edit is still applied.
+    expect((view.getByLabelText('Note') as HTMLInputElement).value).toBe('Noted');
+    const bars = view.container.querySelectorAll('.widget-conflict');
+    expect(bars).toHaveLength(1);
+    expect(bars[0].querySelector('[role="status"]')?.textContent?.trim())
+      .toBe('The answer updated 1 field you edited.');
+    expect(view.getByRole('button', { name: 'Keep mine' })).toBeTruthy();
+    expect(view.getByRole('button', { name: 'Use the answer' })).toBeTruthy();
+  });
+
+  it('counts every edited field the answer changed and keeps them all on request', async () => {
+    const surface = formSurface();
+    const view = render(WidgetSurfaceView, { props: { surface, onAction: () => null } });
+    const name = view.getByLabelText('Name') as HTMLInputElement;
+    const note = view.getByLabelText('Note') as HTMLInputElement;
+    await fireEvent.input(name, { target: { value: 'Local name' } });
+    await fireEvent.input(note, { target: { value: 'Local note' } });
+
+    await view.rerender({
+      surface: { ...surface, dataModel: { name: 'Answer name', note: 'Answer note' } },
+      onAction: () => null
+    });
+    await tick();
+
+    expect(name.value).toBe('Local name');
+    expect(note.value).toBe('Local note');
+    expect(view.container.querySelector('[role="status"]')?.textContent?.trim())
+      .toBe('The answer updated 2 fields you edited.');
+
+    await fireEvent.click(view.getByRole('button', { name: 'Keep mine' }));
+    await tick();
+    expect(name.value).toBe('Local name');
+    expect(note.value).toBe('Local note');
+    expect(view.container.querySelector('.widget-conflict')).toBeNull();
+  });
+
+  it('applies the answer value and clears the edited path when the owner chooses it', async () => {
+    const surface = formSurface();
+    const view = render(WidgetSurfaceView, { props: { surface, onAction: () => null } });
+    const name = view.getByLabelText('Name') as HTMLInputElement;
+    await fireEvent.input(name, { target: { value: 'Local edit' } });
+
+    await view.rerender({
+      surface: { ...surface, dataModel: { name: 'From the answer', note: '' } },
+      onAction: () => null
+    });
+    await tick();
+    await fireEvent.click(view.getByRole('button', { name: 'Use the answer' }));
+    await tick();
+
+    expect(name.value).toBe('From the answer');
+    expect(view.container.querySelector('.widget-conflict')).toBeNull();
+
+    // The owner accepted the answer, so the path is no longer owner-edited.
+    await view.rerender({
+      surface: { ...surface, dataModel: { name: 'Later answer', note: '' } },
+      onAction: () => null
+    });
+    await tick();
+    expect(name.value).toBe('Later answer');
+    expect(view.container.querySelector('.widget-conflict')).toBeNull();
+  });
+
+  it('keeps the local value and dismisses the bar when the owner chooses it', async () => {
+    const surface = formSurface();
+    const view = render(WidgetSurfaceView, { props: { surface, onAction: () => null } });
+    const name = view.getByLabelText('Name') as HTMLInputElement;
+    await fireEvent.input(name, { target: { value: 'Local edit' } });
+
+    await view.rerender({
+      surface: { ...surface, dataModel: { name: 'From the answer', note: '' } },
+      onAction: () => null
+    });
+    await tick();
+    await fireEvent.click(view.getByRole('button', { name: 'Keep mine' }));
+    await tick();
+
+    expect(name.value).toBe('Local edit');
+    expect(view.container.querySelector('.widget-conflict')).toBeNull();
+  });
+
+  it('treats a path removed by the answer as a conflict and applies the removal on request', async () => {
+    const surface = formSurface();
+    const view = render(WidgetSurfaceView, { props: { surface, onAction: () => null } });
+    const name = view.getByLabelText('Name') as HTMLInputElement;
+    await fireEvent.input(name, { target: { value: 'Local edit' } });
+
+    await view.rerender({
+      surface: { ...surface, dataModel: { note: 'Only a note' } },
+      onAction: () => null
+    });
+    await tick();
+
+    expect(name.value).toBe('Local edit');
+    expect(view.container.querySelector('[role="status"]')?.textContent?.trim())
+      .toBe('The answer updated 1 field you edited.');
+
+    await fireEvent.click(view.getByRole('button', { name: 'Use the answer' }));
+    await tick();
+    expect(name.value).toBe('');
+    expect(view.container.querySelector('.widget-conflict')).toBeNull();
+  });
+
+  it('merges a later answer update without overwriting the pending edit or stacking bars', async () => {
+    const surface = formSurface();
+    const view = render(WidgetSurfaceView, { props: { surface, onAction: () => null } });
+    const name = view.getByLabelText('Name') as HTMLInputElement;
+    await fireEvent.input(name, { target: { value: 'Mine' } });
+
+    await view.rerender({
+      surface: { ...surface, dataModel: { name: 'First answer', note: 'note one' } },
+      onAction: () => null
+    });
+    await tick();
+    expect(name.value).toBe('Mine');
+    expect(view.container.querySelectorAll('.widget-conflict')).toHaveLength(1);
+
+    await view.rerender({
+      surface: { ...surface, dataModel: { name: 'Second answer', note: 'note two' } },
+      onAction: () => null
+    });
+    await tick();
+
+    expect(name.value).toBe('Mine');
+    expect((view.getByLabelText('Note') as HTMLInputElement).value).toBe('note two');
+    expect(view.container.querySelectorAll('.widget-conflict')).toHaveLength(1);
+    expect(view.container.querySelector('[role="status"]')?.textContent?.trim())
+      .toBe('The answer updated 1 field you edited.');
+
+    // "Use the answer" applies the latest incoming value, not the first one.
+    await fireEvent.click(view.getByRole('button', { name: 'Use the answer' }));
+    await tick();
+    expect(name.value).toBe('Second answer');
   });
 
 

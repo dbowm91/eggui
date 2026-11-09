@@ -16,6 +16,10 @@
     const next = resolveWidgetValue(node.props.value, model);
     return typeof next === 'string' ? next : '';
   }));
+  // Validation is deferred until the owner has interacted: a fresh required
+  // field is not invalid before they have had a chance to fill it. Once the
+  // field has been blurred, later edits keep updating the visible error.
+  let touched = $state(false);
 
   $effect(() => {
     const next = resolveWidgetValue(node.props.value, model);
@@ -42,11 +46,16 @@
   }
 
   const error = $derived(checkError(value));
+  const shownError = $derived(touched ? error : null);
   const id = $derived(`widget-field-${surfaceId.replace(/[^A-Za-z0-9_-]/g, '-')}-${node.id.replace(/[^A-Za-z0-9_-]/g, '-')}`);
 
   function update(next: string) {
     value = next;
     if (path) onInput(path, next as JsonValue);
+  }
+
+  function blur() {
+    touched = true;
   }
 </script>
 
@@ -60,9 +69,10 @@
       maxlength="8192"
       {placeholder}
       value={value}
-      aria-invalid={error ? 'true' : undefined}
-      aria-describedby={error ? `${id}-error` : undefined}
+      aria-invalid={shownError ? 'true' : undefined}
+      aria-describedby={shownError ? `${id}-error` : undefined}
       oninput={(event) => update((event.currentTarget as HTMLTextAreaElement).value)}
+      onblur={blur}
     ></textarea>
   {:else}
     <input
@@ -72,12 +82,13 @@
       maxlength="8192"
       {placeholder}
       value={value}
-      aria-invalid={error ? 'true' : undefined}
-      aria-describedby={error ? `${id}-error` : undefined}
+      aria-invalid={shownError ? 'true' : undefined}
+      aria-describedby={shownError ? `${id}-error` : undefined}
       oninput={(event) => update((event.currentTarget as HTMLInputElement).value)}
+      onblur={blur}
     />
   {/if}
-  {#if error}
-    <p class="widget-field-error" id="{id}-error">{error}</p>
+  {#if shownError}
+    <p class="widget-field-error" id="{id}-error">{shownError}</p>
   {/if}
 </div>

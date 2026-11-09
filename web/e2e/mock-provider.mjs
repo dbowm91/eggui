@@ -200,7 +200,7 @@ const server = createServer(async (request, response) => {
   }
   if (request.url === '/v1/models' && request.method === 'GET') {
     response.writeHead(200, { 'Content-Type': 'application/json' });
-    response.end(JSON.stringify({ data: ['fixture-model', 'slow-model', 'throttle-model', 'markdown-model', 'chart-model', 'chart-bad-model', 'widget-model', 'widget-form-model', 'widget-bad-model', 'query-chart-model', 'plugin-model', 'plugin-hostile-model', 'tool-loop-model', 'multi-search-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-all-fail-model', 'deep-verifier-fail'].map(id => ({ id, owned_by: 'eggui-e2e' })) }));
+    response.end(JSON.stringify({ data: ['fixture-model', 'slow-model', 'throttle-model', 'markdown-model', 'chart-model', 'chart-bad-model', 'chart-encode-model', 'widget-model', 'widget-form-model', 'widget-bad-model', 'ui-chart-model', 'query-chart-model', 'plugin-model', 'plugin-hostile-model', 'plugin-stream-model', 'plugin-chrome-model', 'plugin-unlisted-model', 'plugin-controls-model', 'tool-loop-model', 'multi-search-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-all-fail-model', 'deep-verifier-fail'].map(id => ({ id, owned_by: 'eggui-e2e' })) }));
     return;
   }
   if (request.url === '/__test/reset') {
@@ -361,6 +361,68 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     response.end('data: [DONE]\n\n');
     return;
   }
+  if (['plugin-stream-model', 'plugin-chrome-model', 'plugin-unlisted-model', 'plugin-controls-model'].includes(body.model)) {
+    const config = {
+      'plugin-stream-model': {
+        tool: 'plugin__fixture__weather',
+        arguments: { location: 'Berlin' },
+        answer: [
+          'The fixture widget is ready. ',
+          'It becomes interactive ',
+          'when the answer finishes. ',
+          'Nothing is sent while streaming. ',
+          'The answer completes now.'
+        ],
+        pace: 900
+      },
+      'plugin-chrome-model': {
+        tool: 'plugin__chrome__weather',
+        arguments: { location: 'Berlin' },
+        answer: ['The chrome fixture widget is ready.'],
+        pace: 20
+      },
+      'plugin-unlisted-model': {
+        tool: 'plugin__unlisted__weather',
+        arguments: { location: 'Berlin' },
+        answer: ['The unlisted fixture widget is ready.'],
+        pace: 20
+      },
+      'plugin-controls-model': {
+        tool: 'plugin__controls__open_controls',
+        arguments: {},
+        answer: ['The controls fixture widget is ready.'],
+        pace: 20
+      }
+    }[body.model];
+    const advertised = Array.isArray(body.tools)
+      && body.tools.some(tool => (tool.function?.name ?? tool.name) === config.tool);
+    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    response.flushHeaders();
+    if (!advertised) {
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Plugin tools are not available for this run.' }, finish_reason: null }] })}\n\n`);
+      await wait(20);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+    if (toolMessages.length === 0) {
+      const call = { id: `call_${body.model}`, type: 'function', function: { name: config.tool, arguments: JSON.stringify(config.arguments) } };
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, ...call }] } }] })}\n\n`);
+      await wait(20);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+    for (const piece of config.answer) {
+      if (response.destroyed) return;
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece }, finish_reason: null }] })}\n\n`);
+      await wait(config.pace);
+    }
+    response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+    response.end('data: [DONE]\n\n');
+    return;
+  }
   if (body.model === 'tool-loop-model') {
     const toolMessages = body.messages.filter(message => message.role === 'tool');
     const searchResult = typeof toolMessages[0]?.content === 'string' ? toolMessages[0].content : '';
@@ -470,6 +532,113 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     const pieces = body.model === 'widget-bad-model'
       ? ['The widget below is malformed, but this prose stays readable.\n\n', fence, '\n\nThe answer is still usable.']
       : ['Here is a native surface.\n\n', fence, '\n\nYou can fill it in and explicitly send the result.'];
+    response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    response.flushHeaders();
+    for (const piece of pieces) {
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece }, finish_reason: null }] })}\n\n`);
+      await wait(40);
+    }
+    response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+    response.end('data: [DONE]\n\n');
+    return;
+  }
+  if (body.model === 'chart-encode-model') {
+    const bar = {
+      version: 1,
+      type: 'bar',
+      title: 'Fixture revenue and cost',
+      x: { key: 'month', type: 'time', label: 'Month' },
+      y: { label: 'Amount', format: 'currency' },
+      data: {
+        values: [
+          { month: '2026-01-01', revenue: 120000, cost: 80000 },
+          { month: '2026-02-01', revenue: 135000, cost: 91000 },
+          { month: '2026-03-01', revenue: 151000, cost: 98000 }
+        ]
+      },
+      series: [{ key: 'revenue', name: 'Revenue' }, { key: 'cost', name: 'Cost' }],
+      options: { legend: true, beginAtZero: true }
+    };
+    const pie = {
+      version: 1,
+      type: 'pie',
+      title: 'Fixture revenue share',
+      x: { key: 'region', label: 'Region' },
+      y: { label: 'Revenue', format: 'currency' },
+      data: {
+        values: [
+          { region: 'North', revenue: 72000 },
+          { region: 'South', revenue: 48000 }
+        ]
+      },
+      series: [{ key: 'revenue', name: 'Revenue' }],
+      options: { legend: true }
+    };
+    const pieces = [
+      'Two encoded charts.\n\n',
+      '```chart\n' + JSON.stringify(bar) + '\n```\n\n',
+      '```chart\n' + JSON.stringify(pie) + '\n```\n\n',
+      'The legend and the slices share the plot hatch pattern.'
+    ];
+    response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    response.flushHeaders();
+    for (const piece of pieces) {
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece }, finish_reason: null }] })}\n\n`);
+      await wait(40);
+    }
+    response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+    response.end('data: [DONE]\n\n');
+    return;
+  }
+  if (body.model === 'ui-chart-model') {
+    const profile = body.messages
+      .map(message => typeof message.content === 'string'
+        ? message.content
+        : Array.isArray(message.content)
+          ? message.content.map(part => typeof part?.text === 'string' ? part.text : '').join('')
+          : '')
+      .find(text => text.startsWith('Untrusted attachment profile'));
+    const attachmentId = profile?.match(/attachment_id=([A-Za-z0-9_-]+)/)?.[1];
+    const spec = attachmentId
+      ? {
+          version: 1,
+          type: 'bar',
+          title: 'Fixture native revenue by region',
+          x: { key: 'region', label: 'Region' },
+          y: { label: 'Revenue', format: 'currency' },
+          data: {
+            query: {
+              version: 1,
+              source: { attachment_id: attachmentId },
+              group_by: ['region'],
+              aggregate: [{ column: 'revenue', op: 'sum', as: 'revenue' }],
+              sort: [{ column: 'revenue', dir: 'desc' }],
+              limit: 500
+            }
+          },
+          series: [{ key: 'revenue', name: 'Revenue' }],
+          options: { legend: true, beginAtZero: true }
+        }
+      : null;
+    const fence = spec
+      ? [
+          '{"version":"1.0","createSurface":{"surfaceId":"s1","catalogId":"eggui.native/1"}}',
+          JSON.stringify({
+            version: '1.0',
+            updateComponents: {
+              surfaceId: 's1',
+              components: [
+                { id: 'root', component: 'Column', children: ['title', 'chart'] },
+                { id: 'title', component: 'Text', text: 'Native chart snapshot', variant: 'title' },
+                { id: 'chart', component: 'Chart', spec }
+              ]
+            }
+          })
+        ].join('\n')
+      : '';
+    const pieces = spec
+      ? ['Here is a native surface with a query-backed chart.\n\n', '```ui\n' + fence + '\n```\n\n', 'The snapshot makes the chart independent of the attachment.']
+      : ['No attachment profile was available, so no chart was produced.'];
     response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
     response.flushHeaders();
     for (const piece of pieces) {

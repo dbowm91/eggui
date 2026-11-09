@@ -6,6 +6,8 @@
   import { formatAbsoluteTimestamp } from '../../format';
   import { toasts } from '../../toasts.svelte';
   import { hasDeepResearchMention, withoutDeepResearchMention } from '../../tools';
+  import { DEFAULT_WIDGET_HEIGHT } from '../../plugins';
+  import LazyMount from './LazyMount.svelte';
   import MemorySources from './MemorySources.svelte';
   import MessageBody from './MessageBody.svelte';
   import PluginWidget from './PluginWidget.svelte';
@@ -73,7 +75,13 @@
     {#if isAssistant && pluginWidgets.length}
       <div class="message-plugins">
         {#each pluginWidgets as widget (widget.widget_id)}
-          <PluginWidget {widget} messageId={message.id} />
+          <LazyMount
+            height={DEFAULT_WIDGET_HEIGHT}
+            label="Loading plugin widget"
+            mountKey={`message:${message.id}:${widget.widget_id}`}
+          >
+            <PluginWidget {widget} messageId={message.id} />
+          </LazyMount>
         {/each}
       </div>
     {/if}

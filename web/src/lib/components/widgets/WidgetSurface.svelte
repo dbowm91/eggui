@@ -9,8 +9,16 @@
   let {
     raw,
     messageId = '',
-    attachments = []
-  }: { raw: string; messageId?: string; attachments?: ChartAttachment[] } = $props();
+    attachments = [],
+    fenceIndex,
+    allowSnapshot = false
+  }: {
+    raw: string;
+    messageId?: string;
+    attachments?: ChartAttachment[];
+    fenceIndex?: number;
+    allowSnapshot?: boolean;
+  } = $props();
 
   const parsed = $derived(parseA2UI(raw));
 
@@ -54,6 +62,8 @@
           {surface}
           {messageId}
           {attachments}
+          {fenceIndex}
+          {allowSnapshot}
           onAction={(action, model, event) => dispatch(action, model, event)}
         />
         {#snippet failed(error)}

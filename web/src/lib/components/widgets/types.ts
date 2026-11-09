@@ -10,6 +10,8 @@ export type WidgetNodeProps = {
   surfaceId: string;
   messageId?: string;
   attachments?: ChartAttachment[];
+  fenceIndex?: number;
+  allowSnapshot?: boolean;
   model: JsonValue;
   onInput: (path: string, value: JsonValue) => void;
   onAction: (action: WidgetAction | null, event: MouseEvent) => void;

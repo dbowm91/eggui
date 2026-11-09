@@ -36,7 +36,15 @@ use crate::AxumService;
 
 /// A sandbox session lives for five minutes and is consumed by one iframe.
 pub const SESSION_TTL_MS: i64 = 5 * 60 * 1000;
-const MAX_SESSIONS: usize = 32;
+/// Bounded client budget. The server cap is independent of the client-side
+/// mounted-widget cap (24); one tab can legitimately hold more sessions than it
+/// mounts at once, and a second tab shares this budget.
+pub const MAX_SESSIONS: usize = 64;
+/// An `Awaiting` session older than this was never loaded by an iframe and is
+/// treated as an abandoned create. Recent loads in flight are never evicted.
+pub const ABANDONED_AWAITING_MS: i64 = 30 * 1000;
+/// Suggested client retry delay when the session budget is exhausted.
+pub const SANDBOX_BUSY_RETRY_AFTER_MS: u64 = 2_000;
 const MAX_TOKEN_CHARS: usize = 128;
 
 /// Everything the proxy origin needs to render one widget. Built server-side
@@ -62,6 +70,16 @@ enum SessionStatus {
 struct Session {
     descriptor: SandboxDescriptor,
     status: SessionStatus,
+    created_at_ms: i64,
+}
+
+/// Why a session could not be created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionCreateError {
+    /// The store is full and no abandoned `Awaiting` session is eligible.
+    Busy,
+    /// The in-memory session map is unavailable.
+    Unavailable,
 }
 
 /// In-memory session store. Cloned handles share one map.
@@ -83,21 +101,92 @@ impl SandboxSessions {
         Self::default()
     }
 
-    /// Insert a new session after purging expired ones. Refuses to exceed the
-    /// bounded session count so a stuck page cannot grow memory without limit.
-    pub fn create(&self, descriptor: SandboxDescriptor) -> Result<String, ()> {
+    /// Insert a new session after purging expired ones. At the bounded cap, an
+    /// `Awaiting` session older than `ABANDONED_AWAITING_MS` is evicted first;
+    /// active sessions and recent loads in flight are never evicted.
+    ///
+    /// Tracing carries fields only: action, plugin id, age, and the store size.
+    /// Session descriptors contain no HTML, arguments, or credentials.
+    pub fn create(&self, descriptor: SandboxDescriptor) -> Result<String, SessionCreateError> {
         let now = now_ms();
-        let mut guard = self.inner.lock().map_err(|_| ())?;
-        guard.retain(|_, session| session.descriptor.expires_at_ms > now);
-        if guard.len() >= MAX_SESSIONS {
-            return Err(());
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| SessionCreateError::Unavailable)?;
+
+        let expired = guard
+            .iter()
+            .filter(|(_, session)| session.descriptor.expires_at_ms <= now)
+            .map(|(token, session)| {
+                (
+                    token.clone(),
+                    session.descriptor.plugin_id.clone(),
+                    now - session.created_at_ms,
+                )
+            })
+            .collect::<Vec<_>>();
+        for (token, plugin_id, age_ms) in expired {
+            guard.remove(&token);
+            tracing::info!(
+                action = "expired",
+                plugin_id = %plugin_id,
+                age_ms,
+                sessions = guard.len(),
+                "sandbox session"
+            );
         }
+
+        if guard.len() >= MAX_SESSIONS {
+            let abandoned = guard
+                .iter()
+                .filter(|(_, session)| {
+                    session.status == SessionStatus::Awaiting
+                        && now.saturating_sub(session.created_at_ms) > ABANDONED_AWAITING_MS
+                })
+                .min_by_key(|(_, session)| session.created_at_ms)
+                .map(|(token, session)| {
+                    (
+                        token.clone(),
+                        session.descriptor.plugin_id.clone(),
+                        now - session.created_at_ms,
+                    )
+                });
+            match abandoned {
+                Some((token, plugin_id, age_ms)) => {
+                    guard.remove(&token);
+                    tracing::info!(
+                        action = "evicted_awaiting",
+                        plugin_id = %plugin_id,
+                        age_ms,
+                        sessions = guard.len(),
+                        "sandbox session"
+                    );
+                }
+                None => {
+                    tracing::warn!(
+                        action = "busy",
+                        plugin_id = %descriptor.plugin_id,
+                        sessions = guard.len(),
+                        "sandbox session"
+                    );
+                    return Err(SessionCreateError::Busy);
+                }
+            }
+        }
+
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        tracing::info!(
+            action = "created",
+            plugin_id = %descriptor.plugin_id,
+            sessions = guard.len() + 1,
+            "sandbox session"
+        );
         guard.insert(
             token.clone(),
             Session {
                 descriptor,
                 status: SessionStatus::Awaiting,
+                created_at_ms: now,
             },
         );
         Ok(token)
@@ -106,24 +195,61 @@ impl SandboxSessions {
     /// Consume the session for one iframe load.
     pub fn claim(&self, token: &str) -> ClaimOutcome {
         if token.is_empty() || token.len() > MAX_TOKEN_CHARS {
+            tracing::info!(
+                action = "rejected",
+                reason = "invalid_token",
+                "sandbox session"
+            );
             return ClaimOutcome::Missing;
         }
         let Ok(mut guard) = self.inner.lock() else {
+            tracing::info!(
+                action = "rejected",
+                reason = "unavailable",
+                "sandbox session"
+            );
             return ClaimOutcome::Missing;
         };
         let now = now_ms();
-        let Some(session) = guard.get_mut(token) else {
+        let Some(session) = guard.get(token) else {
+            tracing::info!(action = "rejected", reason = "missing", "sandbox session");
             return ClaimOutcome::Missing;
         };
+        let plugin_id = session.descriptor.plugin_id.clone();
+        let age_ms = now.saturating_sub(session.created_at_ms);
         if session.descriptor.expires_at_ms <= now {
             guard.remove(token);
+            tracing::info!(
+                action = "expired",
+                plugin_id = %plugin_id,
+                age_ms,
+                "sandbox session"
+            );
             return ClaimOutcome::Expired;
         }
         match session.status {
-            SessionStatus::Active => ClaimOutcome::AlreadyActive,
+            SessionStatus::Active => {
+                tracing::info!(
+                    action = "rejected",
+                    plugin_id = %plugin_id,
+                    age_ms,
+                    reason = "already_active",
+                    "sandbox session"
+                );
+                ClaimOutcome::AlreadyActive
+            }
             SessionStatus::Awaiting => {
-                session.status = SessionStatus::Active;
-                ClaimOutcome::Claimed(session.descriptor.clone())
+                let descriptor = session.descriptor.clone();
+                if let Some(session) = guard.get_mut(token) {
+                    session.status = SessionStatus::Active;
+                }
+                tracing::info!(
+                    action = "claimed",
+                    plugin_id = %plugin_id,
+                    age_ms,
+                    "sandbox session"
+                );
+                ClaimOutcome::Claimed(descriptor)
             }
         }
     }
@@ -132,7 +258,28 @@ impl SandboxSessions {
     /// are not persisted, so this is best-effort cleanup rather than state.
     pub fn forget_plugin(&self, plugin_id: &str) {
         if let Ok(mut guard) = self.inner.lock() {
-            guard.retain(|_, session| session.descriptor.plugin_id != plugin_id);
+            let now = now_ms();
+            let mut removed = Vec::new();
+            guard.retain(|_, session| {
+                if session.descriptor.plugin_id == plugin_id {
+                    removed.push((
+                        session.descriptor.plugin_id.clone(),
+                        now - session.created_at_ms,
+                    ));
+                    false
+                } else {
+                    true
+                }
+            });
+            for (id, age_ms) in removed {
+                tracing::info!(
+                    action = "released",
+                    plugin_id = %id,
+                    age_ms,
+                    reason = "plugin_removed",
+                    "sandbox session"
+                );
+            }
         }
     }
 
@@ -140,20 +287,73 @@ impl SandboxSessions {
     /// repeated reloads do not consume the bounded session slots until expiry.
     pub fn release(&self, plugin_id: &str, token: &str) -> bool {
         if token.is_empty() || token.len() > MAX_TOKEN_CHARS {
+            tracing::info!(
+                action = "rejected",
+                plugin_id = %plugin_id,
+                reason = "invalid_token",
+                "sandbox session"
+            );
             return false;
         }
         let Ok(mut guard) = self.inner.lock() else {
+            tracing::info!(
+                action = "rejected",
+                plugin_id = %plugin_id,
+                reason = "unavailable",
+                "sandbox session"
+            );
             return false;
         };
-        let matches_plugin = guard
+        let now = now_ms();
+        let age_ms = guard
             .get(token)
-            .is_some_and(|session| session.descriptor.plugin_id == plugin_id);
-        matches_plugin && guard.remove(token).is_some()
+            .filter(|session| session.descriptor.plugin_id == plugin_id)
+            .map(|session| now.saturating_sub(session.created_at_ms));
+        let Some(age_ms) = age_ms else {
+            tracing::info!(
+                action = "rejected",
+                plugin_id = %plugin_id,
+                reason = "missing",
+                "sandbox session"
+            );
+            return false;
+        };
+        guard.remove(token);
+        tracing::info!(
+            action = "released",
+            plugin_id = %plugin_id,
+            age_ms,
+            "sandbox session"
+        );
+        true
     }
 
     #[cfg(test)]
     pub fn active_tokens(&self) -> usize {
         self.inner.lock().map(|guard| guard.len()).unwrap_or(0)
+    }
+
+    /// Test-only: move a session's creation time backwards without changing its
+    /// expiry, so abandoned-`Awaiting` selection can be exercised.
+    #[cfg(test)]
+    pub fn backdate(&self, token: &str, age_ms: i64) {
+        if let Ok(mut guard) = self.inner.lock()
+            && let Some(session) = guard.get_mut(token)
+        {
+            session.created_at_ms = session.created_at_ms.saturating_sub(age_ms);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_awaiting(&self, token: &str) -> bool {
+        self.inner
+            .lock()
+            .map(|guard| {
+                guard
+                    .get(token)
+                    .is_some_and(|session| session.status == SessionStatus::Awaiting)
+            })
+            .unwrap_or(false)
     }
 }
 
@@ -488,6 +688,112 @@ mod tests {
         assert!(!csp.contains("unsafe-eval"));
     }
 
+    /// The base-style helpers in `assets/sandbox.js` are plain JavaScript with
+    /// no DOM access, so the browser asset is exercised through Node. Rust owns
+    /// the file; Node proves the payload validation and the injected markup.
+    /// Node ships with the web toolchain this repository already requires.
+    fn base_style_helpers(payload: &str) -> Option<serde_json::Value> {
+        let script = r##"
+const helpers = require(process.argv[1]);
+const style = helpers.baseStyle(JSON.parse(process.argv[2]));
+const widget = '<!doctype html><html><head><title>Widget</title></head><body><main>plugin content</main></body></html>';
+process.stdout.write(JSON.stringify({
+  style: style,
+  html: helpers.injectHead(widget, "default-src 'none'; style-src 'unsafe-inline'", style),
+  bare: helpers.injectHead('<p>bare widget</p>', "default-src 'none'", style)
+}));
+"##;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/sandbox.js");
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(script)
+            .arg(path)
+            .arg(payload)
+            .output()
+            .ok()?;
+        assert!(
+            output.status.success(),
+            "sandbox.js helpers failed under node: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Some(serde_json::from_slice(&output.stdout).expect("node helper output is JSON"))
+    }
+
+    #[test]
+    fn base_style_uses_validated_colors_and_follows_the_csp_meta() {
+        let Some(result) = base_style_helpers(
+            r##"{"theme":"dark","colors":{"background":"#0b1622","text":"#eef4f8"}}"##,
+        ) else {
+            eprintln!("node is unavailable; the sandbox proxy asset could not be exercised");
+            return;
+        };
+        let style = result["style"].as_str().unwrap();
+        assert_eq!(
+            style,
+            ":root { color-scheme: dark; }\nhtml { background: #0b1622; color: #eef4f8; }"
+        );
+        assert!(!style.contains("@media"));
+        // The style must never reset plugin layout or typography.
+        for forbidden in ["body", "box-sizing", "font", "line-height", "margin"] {
+            assert!(!style.contains(forbidden), "{forbidden} in {style}");
+        }
+
+        let html = result["html"].as_str().unwrap();
+        let csp = html.find("Content-Security-Policy").unwrap();
+        let base = html.find("id=\"eggui-base-style\"").unwrap();
+        let title = html.find("<title>Widget</title>").unwrap();
+        let plugin = html.find("<main>plugin content</main>").unwrap();
+        assert!(csp < base, "the style must follow the CSP meta");
+        assert!(base < title, "the style must precede plugin content");
+        assert!(title < plugin);
+        assert!(html.contains("style-src 'unsafe-inline'"));
+        assert_eq!(html.matches("eggui-base-style").count(), 1);
+
+        // A document without <head> still gets the CSP meta and the style in
+        // the generated head, in that order.
+        let bare = result["bare"].as_str().unwrap();
+        assert!(bare.starts_with("<!doctype html><html><head>"));
+        let bare_csp = bare.find("Content-Security-Policy").unwrap();
+        let bare_base = bare.find("id=\"eggui-base-style\"").unwrap();
+        assert!(bare_csp < bare_base);
+        assert!(bare_base < bare.find("</head>").unwrap());
+        assert!(bare.contains("<p>bare widget</p>"));
+    }
+
+    #[test]
+    fn base_style_falls_back_to_system_colors_for_malformed_payloads() {
+        let payloads = [
+            r##"{}"##,
+            r##"{"theme":"light"}"##,
+            r##"{"theme":"purple","colors":{"background":"#0b1622","text":"#eef4f8"}}"##,
+            r##"{"theme":"dark","colors":{"background":"red","text":"#eef4f8"}}"##,
+            r##"{"theme":"dark","colors":{"background":"#12345","text":"#eef4f8"}}"##,
+            r##"{"theme":"dark","colors":{"background":"#0b1622","text":"rgb(0 0 0)"}}"##,
+            r##"{"theme":"dark","colors":null}"##,
+        ];
+        for payload in payloads {
+            let Some(result) = base_style_helpers(payload) else {
+                eprintln!("node is unavailable; the sandbox proxy asset could not be exercised");
+                return;
+            };
+            let style = result["style"].as_str().unwrap();
+            assert!(
+                style.contains(":root { color-scheme: light dark; }"),
+                "{payload}"
+            );
+            assert!(
+                style.contains("@media (prefers-color-scheme: dark)"),
+                "{payload}"
+            );
+            assert!(!style.contains("red"), "{payload}");
+            assert!(!style.contains("rgb("), "{payload}");
+            // Even the fallback sets only html background and color.
+            for forbidden in ["body", "box-sizing", "font", "line-height", "margin"] {
+                assert!(!style.contains(forbidden), "{forbidden} in {payload}");
+            }
+        }
+    }
+
     async fn start_test_listener() -> (SocketAddr, SandboxSessions) {
         let sessions = SandboxSessions::new();
         let listener = start("127.0.0.1:0".parse().unwrap(), sessions.clone())
@@ -610,10 +916,92 @@ mod tests {
     #[test]
     fn sessions_are_bounded() {
         let sessions = SandboxSessions::new();
+        assert_eq!(MAX_SESSIONS, 64);
         for _ in 0..MAX_SESSIONS {
             sessions.create(descriptor()).unwrap();
         }
-        assert!(sessions.create(descriptor()).is_err());
+        assert_eq!(
+            sessions.create(descriptor()).unwrap_err(),
+            SessionCreateError::Busy
+        );
         assert_eq!(sessions.active_tokens(), MAX_SESSIONS);
+    }
+
+    #[test]
+    fn expired_sessions_are_purged_before_the_cap_is_applied() {
+        let sessions = SandboxSessions::new();
+        for _ in 1..MAX_SESSIONS {
+            sessions.create(descriptor()).unwrap();
+        }
+        let mut expired = descriptor();
+        expired.expires_at_ms = now_ms() - 1;
+        // An expired descriptor is inserted as-is; the next create purges it.
+        sessions.create(expired).unwrap();
+        assert_eq!(sessions.active_tokens(), MAX_SESSIONS);
+        // The expired slot is reclaimed by the purge, so this insert succeeds.
+        sessions.create(descriptor()).unwrap();
+        assert_eq!(sessions.active_tokens(), MAX_SESSIONS);
+    }
+
+    #[test]
+    fn abandoned_awaiting_sessions_are_evicted_at_the_cap() {
+        let sessions = SandboxSessions::new();
+        let oldest = sessions.create(descriptor()).unwrap();
+        for _ in 1..MAX_SESSIONS {
+            sessions.create(descriptor()).unwrap();
+        }
+        sessions.backdate(&oldest, ABANDONED_AWAITING_MS + 1);
+        assert!(sessions.is_awaiting(&oldest));
+
+        let fresh = sessions.create(descriptor()).unwrap();
+        assert_ne!(fresh, oldest);
+        assert_eq!(sessions.active_tokens(), MAX_SESSIONS);
+        assert_eq!(sessions.claim(&oldest), ClaimOutcome::Missing);
+    }
+
+    #[test]
+    fn recent_awaiting_loads_are_never_evicted() {
+        let sessions = SandboxSessions::new();
+        let recent = sessions.create(descriptor()).unwrap();
+        for _ in 1..MAX_SESSIONS {
+            sessions.create(descriptor()).unwrap();
+        }
+        // Strictly younger than 30 s: a load still in flight.
+        sessions.backdate(&recent, ABANDONED_AWAITING_MS - 1);
+        assert_eq!(
+            sessions.create(descriptor()).unwrap_err(),
+            SessionCreateError::Busy
+        );
+        assert!(sessions.is_awaiting(&recent));
+        assert_eq!(sessions.active_tokens(), MAX_SESSIONS);
+    }
+
+    #[test]
+    fn active_sessions_are_never_selected_for_eviction() {
+        let sessions = SandboxSessions::new();
+        let oldest = sessions.create(descriptor()).unwrap();
+        for _ in 1..MAX_SESSIONS {
+            sessions.create(descriptor()).unwrap();
+        }
+        sessions.backdate(&oldest, ABANDONED_AWAITING_MS + 1);
+        assert!(matches!(sessions.claim(&oldest), ClaimOutcome::Claimed(_)));
+        // The only abandoned candidate is now Active; the cap must return busy.
+        assert_eq!(
+            sessions.create(descriptor()).unwrap_err(),
+            SessionCreateError::Busy
+        );
+        assert_eq!(sessions.active_tokens(), MAX_SESSIONS);
+    }
+
+    #[test]
+    fn release_frees_a_slot_and_is_bound_to_the_plugin() {
+        let sessions = SandboxSessions::new();
+        let token = sessions.create(descriptor()).unwrap();
+        assert!(!sessions.release("other", &token));
+        assert!(sessions.release("local-weather", &token));
+        assert!(!sessions.release("local-weather", &token));
+        assert_eq!(sessions.claim(&token), ClaimOutcome::Missing);
+        sessions.create(descriptor()).unwrap();
+        assert_eq!(sessions.active_tokens(), 1);
     }
 }
