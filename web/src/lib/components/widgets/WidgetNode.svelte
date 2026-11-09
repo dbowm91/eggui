@@ -11,6 +11,8 @@
     surface,
     messageId = '',
     attachments = [],
+    fenceIndex,
+    allowSnapshot = false,
     model,
     onInput,
     onAction,
@@ -21,6 +23,8 @@
     surface: WidgetSurfaceData;
     messageId?: string;
     attachments?: ChartAttachment[];
+    fenceIndex?: number;
+    allowSnapshot?: boolean;
     model: JsonValue;
     onInput: (path: string, value: JsonValue) => void;
     onAction: (action: import('../../widgets/catalog').WidgetAction | null, event: MouseEvent) => void;
@@ -41,7 +45,7 @@
 {:else if node.unsupported || node.error}
   <WidgetUnsupported {node} />
 {:else if Component}
-  <Component {node} surfaceId={surface.surfaceId} {messageId} {attachments} {model} {onInput} {onAction} {renderChild} {depth} />
+  <Component {node} surfaceId={surface.surfaceId} {messageId} {attachments} {fenceIndex} {allowSnapshot} {model} {onInput} {onAction} {renderChild} {depth} />
 {:else}
   <WidgetUnsupported {node} />
 {/if}

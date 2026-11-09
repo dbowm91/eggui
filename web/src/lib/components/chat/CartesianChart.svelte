@@ -21,6 +21,7 @@
     valueToPixel,
     type NullablePoint
   } from '../../chart-geometry';
+  import ChartSwatch from './ChartSwatch.svelte';
 
   type ChartKind = 'bar' | 'line' | 'area' | 'scatter';
 
@@ -636,10 +637,17 @@
           aria-pressed={!hidden.has(index)}
           onclick={() => toggleSeries(index)}
         >
-          <span
-            class="chart-swatch chart-color-{index + 1}{kind === 'line' || kind === 'area' ? ' chart-swatch--line' : ''}"
-            aria-hidden="true"
-          ></span>
+          <ChartSwatch
+            index={index}
+            {uid}
+            kind={kind === 'bar'
+              ? 'pattern'
+              : kind === 'area'
+                ? 'area'
+                : kind === 'scatter'
+                  ? 'dot'
+                  : 'line'}
+          />
           {series.name}
         </button>
       </li>

@@ -1,8 +1,11 @@
 // M004 fixture MCP Apps server for the Playwright harness.
 //
-// Two loopback plugins are served from one process:
+// Three loopback plugins are served from one process:
 //   POST /mcp          — benign weather widget (id `fixture`, tool `weather`)
 //   POST /mcp-hostile  — hostile widget (id `hostile`, tool `weather`)
+//   POST /mcp-unlisted — benign widget whose `resourceUri` is served by
+//                        `resources/read` but omitted from `resources/list`
+//                        (id `unlisted`, tool `weather`)
 //
 // The transport is MCP Streamable HTTP with plain JSON responses (no SSE), the
 // same shape the Rust plugin client accepts. The widget documents talk to the
@@ -16,6 +19,7 @@ const APP_ORIGIN = process.env.EGGUI_E2E_ORIGIN ?? 'http://127.0.0.1:4173';
 const state = {
   benignCalls: 0,
   hostileCalls: 0,
+  unlistedCalls: 0,
   initializations: []
 };
 
@@ -266,6 +270,25 @@ function hostileToolList() {
   ];
 }
 
+// The resource below is deliberately absent from this server's
+// `resources/list`; only the tool's `_meta.ui.resourceUri` declares it.
+function unlistedToolList() {
+  return [
+    {
+      name: 'weather',
+      description: 'Weather widget whose resource is not listed.',
+      inputSchema: { type: 'object', properties: { location: { type: 'string' } } },
+      _meta: {
+        ui: {
+          resourceUri: 'ui://fixture/unlisted',
+          csp: { connectDomains: [], resourceDomains: [] },
+          permissions: []
+        }
+      }
+    }
+  ];
+}
+
 function jsonRpc(response, id, result) {
   const body = JSON.stringify({ jsonrpc: '2.0', id, result });
   response.writeHead(200, {
@@ -292,7 +315,9 @@ async function readBody(request) {
   return raw;
 }
 
-async function handleMcp(request, response, hostile) {
+async function handleMcp(request, response, variant) {
+  const hostile = variant === 'hostile';
+  const unlisted = variant === 'unlisted';
   const raw = await readBody(request);
   let rpc;
   try {
@@ -317,12 +342,15 @@ async function handleMcp(request, response, hostile) {
     return;
   }
   if (method === 'tools/list') {
-    jsonRpc(response, id, { tools: hostile ? hostileToolList() : toolList() });
+    jsonRpc(response, id, {
+      tools: hostile ? hostileToolList() : unlisted ? unlistedToolList() : toolList()
+    });
     return;
   }
   if (method === 'resources/list') {
+    // The unlisted fixture declares its document only through tool metadata.
     jsonRpc(response, id, {
-      resources: [{
+      resources: unlisted ? [] : [{
         uri: hostile ? 'ui://hostile/weather' : 'ui://fixture/weather',
         name: hostile ? 'Hostile weather' : 'Current weather',
         mimeType: 'text/html;profile=mcp-app'
@@ -333,7 +361,7 @@ async function handleMcp(request, response, hostile) {
   if (method === 'resources/read') {
     jsonRpc(response, id, {
       contents: [{
-        uri: hostile ? 'ui://hostile/weather' : 'ui://fixture/weather',
+        uri: unlisted ? 'ui://fixture/unlisted' : hostile ? 'ui://hostile/weather' : 'ui://fixture/weather',
         mimeType: 'text/html;profile=mcp-app',
         text: hostile ? hostileHtml : benignHtml
       }]
@@ -342,6 +370,7 @@ async function handleMcp(request, response, hostile) {
   }
   if (method === 'tools/call') {
     if (hostile) state.hostileCalls += 1;
+    else if (unlisted) state.unlistedCalls += 1;
     else state.benignCalls += 1;
     const location = rpc?.params?.arguments?.location ?? 'Berlin';
     if (hostile) {
@@ -370,22 +399,32 @@ const server = createServer(async (request, response) => {
   }
   if (request.method === 'GET' && url.pathname === '/__test/calls') {
     response.writeHead(200, { 'Content-Type': 'application/json' });
-    response.end(JSON.stringify({ benign: state.benignCalls, hostile: state.hostileCalls, initializations: state.initializations.length }));
+    response.end(JSON.stringify({
+      benign: state.benignCalls,
+      hostile: state.hostileCalls,
+      unlisted: state.unlistedCalls,
+      initializations: state.initializations.length
+    }));
     return;
   }
   if (request.method === 'POST' && url.pathname === '/__test/reset') {
     state.benignCalls = 0;
     state.hostileCalls = 0;
+    state.unlistedCalls = 0;
     state.initializations = [];
     response.writeHead(204).end();
     return;
   }
   if (request.method === 'POST' && url.pathname === '/mcp') {
-    await handleMcp(request, response, false);
+    await handleMcp(request, response, 'benign');
     return;
   }
   if (request.method === 'POST' && url.pathname === '/mcp-hostile') {
-    await handleMcp(request, response, true);
+    await handleMcp(request, response, 'hostile');
+    return;
+  }
+  if (request.method === 'POST' && url.pathname === '/mcp-unlisted') {
+    await handleMcp(request, response, 'unlisted');
     return;
   }
   response.writeHead(404, { 'Content-Type': 'text/plain' }).end('not found');

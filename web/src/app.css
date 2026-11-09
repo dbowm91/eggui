@@ -2901,8 +2901,15 @@ html {
 }
 
 .chart-view figcaption {
-  display: block;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
   margin: 0;
+}
+
+.chart-caption-text {
+  min-width: 0;
 }
 
 .chart-kicker {
@@ -2930,17 +2937,48 @@ html {
   overflow-wrap: anywhere;
 }
 
-.chart-toolbar {
+/* One action surface per chart: revealed on hover or keyboard focus, always
+   visible on touch and narrow layouts, never duplicated in the data table. */
+.chart-actions {
   display: flex;
-  flex-wrap: wrap;
+  flex: 0 0 auto;
   align-items: center;
-  gap: 6px;
-  margin: 8px 0 2px;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity var(--transition);
 }
 
-.chart-toolbar .btn,
-.chart-table-actions .btn {
-  min-height: 44px;
+.chart-view:hover .chart-actions,
+.chart-view:focus-within .chart-actions,
+.chart-actions--always {
+  opacity: 1;
+}
+
+.chart-actions .btn {
+  width: 32px;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
+  color: var(--muted);
+}
+
+.chart-actions .btn:hover:not(:disabled),
+.chart-actions .btn:focus-visible {
+  color: var(--text);
+}
+
+@media (hover: none), (max-width: 720px) {
+  .chart-actions {
+    opacity: 1;
+  }
+}
+
+@media (pointer: coarse) {
+  .chart-actions .btn {
+    width: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
 }
 
 .chart-source {
@@ -2961,6 +2999,21 @@ html {
   font-size: 13px;
   line-height: 1.5;
   overflow-wrap: anywhere;
+}
+
+.chart-feedback-row {
+  display: flex;
+  justify-content: flex-start;
+  margin: 0 0 6px;
+}
+
+.chart-feedback-row .btn {
+  color: var(--muted);
+}
+
+.chart-feedback-row .btn:hover:not(:disabled),
+.chart-feedback-row .btn:focus-visible {
+  color: var(--text);
 }
 
 .chart-query-toggle {
@@ -3005,10 +3058,6 @@ html {
 
 .chart-error-dismissed {
   margin: 6px 0 12px;
-}
-
-.chart-table-actions {
-  margin-top: 8px;
 }
 
 .chart-plot {
@@ -3158,6 +3207,26 @@ html {
   border-top: 2px solid currentColor;
   border-radius: 0;
   background: transparent;
+}
+
+.chart-swatch-svg {
+  display: block;
+  width: 14px;
+  height: 10px;
+  flex: 0 0 auto;
+  border-radius: 2px;
+}
+
+.chart-swatch-line {
+  stroke: currentColor;
+  stroke-width: 2;
+}
+
+.chart-swatch--dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
 }
 
 .chart-empty {
@@ -3466,9 +3535,28 @@ html {
 }
 
 .widget-conflict {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   margin: 2px 0 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--surface-raised) 70%, transparent);
+  padding: 8px 10px;
   color: var(--muted);
   font-size: 12px;
+}
+
+.widget-conflict-text {
+  margin: 0;
+}
+
+.widget-conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .widget-action-note {
@@ -3633,6 +3721,12 @@ html {
   text-align: left;
   vertical-align: top;
   overflow-wrap: anywhere;
+}
+
+.widget-table th.widget-table-numeric,
+.widget-table td.widget-table-numeric {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
 .widget-table th {
@@ -5308,6 +5402,7 @@ textarea.widget-input {
   min-width: 0;
 }
 
+/* The fallback card keeps its own kicker; the live header no longer has one. */
 .plugin-widget-kicker {
   flex: 0 0 auto;
   color: var(--faint);
@@ -5324,6 +5419,14 @@ textarea.widget-input {
   overflow-wrap: anywhere;
 }
 
+.plugin-widget-domain {
+  flex: 0 1 auto;
+  min-width: 0;
+  color: var(--faint);
+  font: 500 11px/1.4 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
 .plugin-widget-actions {
   display: flex;
   flex: 0 0 auto;
@@ -5333,13 +5436,22 @@ textarea.widget-input {
 .plugin-widget-frame {
   display: block;
   width: 100%;
-  height: var(--plugin-widget-height, 320px);
+  height: var(--plugin-widget-height, 240px);
   min-height: 120px;
   max-height: 1200px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: color-mix(in srgb, var(--surface) 40%, transparent);
   color-scheme: light dark;
+}
+
+/* `prefers_border: false` drops the host frame but keeps header and iframe
+   spacing. The fullscreen overlay keeps its own background and padding. */
+.plugin-widget.plugin-widget--flush:not(.plugin-widget--fullscreen) {
+  border: 0;
+  background: transparent;
+  padding-left: 0;
+  padding-right: 0;
 }
 
 .plugin-widget-skeleton {
@@ -5353,6 +5465,58 @@ textarea.widget-input {
   margin: 0;
   color: var(--muted);
   font-size: 12.5px;
+}
+
+.plugin-widget-busy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 120px;
+  align-content: start;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--surface) 40%, transparent);
+  padding: 12px;
+}
+
+/* Lazy mount (M006): a fixed-height placeholder reserves the widget or chart
+   height until it is within 400px of the viewport, so scrolling does not jump
+   when the real component mounts. */
+.lazy-mount {
+  display: block;
+  min-width: 0;
+}
+
+.lazy-mount--pending {
+  overflow: hidden;
+}
+
+.lazy-mount-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--surface) 30%, transparent);
+  padding: 12px;
+}
+
+.lazy-mount-placeholder--evicted {
+  flex-direction: column;
+  gap: 8px;
+  text-align: center;
+}
+
+.lazy-mount-label {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.4;
 }
 
 .plugin-widget--fullscreen {
@@ -5468,6 +5632,121 @@ textarea.widget-input {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+/* M006 — a plugin-requested teardown is a closed state, not a failure. The
+   answer text and structured table stay readable; Reopen mounts a new session
+   without re-running the tool. */
+.plugin-widget-closed {
+  display: grid;
+  gap: 8px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--surface) 40%, transparent);
+  padding: 12px;
+}
+
+.plugin-widget-closed-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0;
+}
+
+.plugin-widget-closed-title {
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.plugin-widget-closed-plugin {
+  color: var(--muted);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+.plugin-widget-closed-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* M006 — retained ui/logging lines; last three only, collapsed by default. */
+.plugin-widget-log {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.plugin-widget-log summary {
+  cursor: pointer;
+  width: fit-content;
+}
+
+.plugin-widget-log-list {
+  display: grid;
+  gap: 3px;
+  margin: 6px 0 0;
+  padding-left: 16px;
+}
+
+.plugin-widget-log-entry {
+  overflow-wrap: anywhere;
+}
+
+.plugin-widget-log-level {
+  margin-right: 6px;
+  font-family: var(--font-mono);
+  text-transform: uppercase;
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+}
+
+.plugin-widget-log-message {
+  font-family: var(--font-mono);
+  color: var(--text);
+}
+
+/* M006 — one mount per widget per run. While the run streams, a widget_ready
+   part is a cheap, non-interactive card; the sandbox iframe mounts once in the
+   final (stored or terminal partial) container. */
+.widget-ready-card {
+  display: grid;
+  gap: 4px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--surface) 32%, transparent);
+  padding: 10px 12px;
+}
+
+.widget-ready-name {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.widget-ready-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  margin: 0;
+  color: var(--text);
+  font-size: 13.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.widget-ready-note {
+  margin: 0;
+  color: var(--faint);
+  font-size: 12px;
+  line-height: 1.4;
 }
 
 @media (max-width: 480px) {

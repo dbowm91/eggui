@@ -2,9 +2,12 @@
   import { AlertCircle, RotateCcw } from '@lucide/svelte';
   import { app } from '../../app-state.svelte';
   import { formatDayDivider, sameCalendarDay } from '../../format';
+  import { DEFAULT_WIDGET_HEIGHT } from '../../plugins';
+  import LazyMount from './LazyMount.svelte';
   import MessageBody from './MessageBody.svelte';
   import MessageItem from './MessageItem.svelte';
   import PluginWidget from './PluginWidget.svelte';
+  import WidgetReadyCard from './WidgetReadyCard.svelte';
   import MessageSources from './MessageSources.svelte';
   import WorkPanel from './WorkPanel.svelte';
 
@@ -22,6 +25,31 @@
 
   const liveSourceContent = $derived(app.messageSourceText(app.liveText));
   const branchAttachments = $derived(app.branchAttachments());
+
+  /**
+   * One mount per widget per run: the terminal partial article renders live
+   * widgets only when no stored message already owns them.
+   *
+   * A `failed` run can commit a partial assistant message (the store commits on
+   * some failure codes), and that stored message is then the final container.
+   * We filter the widget ids already present in the committed messages rather
+   * than suppress the whole article: a widget id is the tool-call id, so the
+   * filter is exact per widget, and a failed run with no committed message
+   * still renders its widget once from the live parts. Cancelled and
+   * interrupted runs never commit a message, so nothing is filtered there.
+   */
+  const terminalWidgets = $derived.by(() => {
+    if (!app.liveWidgets.length) return [];
+    const committed = new Set<string>();
+    for (const message of app.conversationDetail?.messages ?? []) {
+      if (message.role !== 'assistant') continue;
+      for (const widget of app.messageWidgets(message.content_json)) {
+        committed.add(widget.widget_id);
+      }
+    }
+    if (!committed.size) return app.liveWidgets;
+    return app.liveWidgets.filter(widget => !committed.has(widget.widget_id));
+  });
 </script>
 
 <div
@@ -68,7 +96,7 @@
         {#if app.liveWidgets.length}
           <div class="message-plugins">
             {#each app.liveWidgets as widget (widget.widget_id)}
-              <PluginWidget {widget} messageId={app.activeRun?.id ?? 'live'} live />
+              <WidgetReadyCard {widget} />
             {/each}
           </div>
         {/if}
@@ -78,7 +106,7 @@
       </article>
     {/if}
 
-    {#if app.activeRun && !app.isGenerating && ['cancelled', 'failed', 'interrupted'].includes(app.activeRun.status) && (app.liveText || app.liveReasoning || app.workEvents.length || app.liveWidgets.length)}
+    {#if app.activeRun && !app.isGenerating && ['cancelled', 'failed', 'interrupted'].includes(app.activeRun.status) && (app.liveText || app.liveReasoning || app.workEvents.length || terminalWidgets.length)}
       <article class="message message--assistant" aria-label="Partial assistant message">
         <WorkPanel
           startedAt={app.runStartedAt}
@@ -92,10 +120,16 @@
           messageId={app.activeRun.id}
           attachments={branchAttachments}
         />
-        {#if app.liveWidgets.length}
+        {#if terminalWidgets.length}
           <div class="message-plugins">
-            {#each app.liveWidgets as widget (widget.widget_id)}
-              <PluginWidget {widget} messageId={app.activeRun.id} />
+            {#each terminalWidgets as widget (widget.widget_id)}
+              <LazyMount
+                height={DEFAULT_WIDGET_HEIGHT}
+                label="Loading plugin widget"
+                mountKey={`partial:${app.activeRun.id}:${widget.widget_id}`}
+              >
+                <PluginWidget {widget} messageId={app.activeRun.id} />
+              </LazyMount>
             {/each}
           </div>
         {/if}

@@ -1,3 +1,4 @@
+import { sha256Hex } from '../sha256';
 import type { ComputedData, DataFormat, DataQuery } from './transform';
 import type { DataWorkerResponse } from '../../workers/data-worker';
 
@@ -25,6 +26,12 @@ let worker: DataWorkerLike | null = null;
 let pending: Pending | null = null;
 let sequence = 0;
 let queue: Promise<unknown> = Promise.resolve();
+/** Identical in-flight queries share one worker request and one result. */
+const inFlight = new Map<string, Promise<ComputedData>>();
+
+function requestKey(spec: DataQuery): string {
+  return `${spec.source.attachment_id}:${sha256Hex(JSON.stringify(spec))}`;
+}
 
 function errorMessage(value: unknown): string {
   if (value instanceof Error) return value.message;
@@ -109,14 +116,27 @@ function execute(bytes: ArrayBuffer, spec: DataQuery, format: DataFormat): Promi
   });
 }
 
-/** One worker instance; requests are queued so they never run concurrently. */
+/**
+ * One worker instance; requests are queued so they never run concurrently.
+ * Two charts on the same attachment and query share the first request, so the
+ * second buffer is not transferred and only one parsed result is produced.
+ */
 export function computeData(
   bytes: ArrayBuffer,
   spec: DataQuery,
   format: DataFormat
 ): Promise<ComputedData> {
+  const key = requestKey(spec);
+  const existing = inFlight.get(key);
+  if (existing) return existing;
+
   const task = () => execute(bytes, spec, format);
   const result = queue.then(task, task);
+  inFlight.set(key, result);
+  const settle = () => {
+    if (inFlight.get(key) === result) inFlight.delete(key);
+  };
+  void result.then(settle, settle);
   queue = result.catch(() => undefined);
   return result;
 }
@@ -125,6 +145,7 @@ export function computeData(
 export function setDataWorkerFactoryForTests(next: (() => DataWorkerLike) | null): void {
   detachWorker();
   rejectPending('The data worker was reset.');
+  inFlight.clear();
   factory = next ?? (() => new Worker(new URL('../../workers/data-worker.ts', import.meta.url), { type: 'module' }) as unknown as DataWorkerLike);
   queue = Promise.resolve();
 }

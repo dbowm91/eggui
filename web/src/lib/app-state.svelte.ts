@@ -98,6 +98,11 @@ import {
   type WidgetSnapshotRow,
   type WorkEvent
 } from './api';
+import {
+  retrySnapshotWrite,
+  snapshotWriteStatusClass,
+  type SnapshotWriteRetryOptions
+} from './data/snapshot';
 import { toasts } from './toasts.svelte';
 import { confirmDialog } from './confirm.svelte';
 import { router, type Route } from './router.svelte';
@@ -125,7 +130,8 @@ import {
   messageSourceText as parseMessageSourceText
 } from './markdown-segments';
 import { liveWidgetPart, parseWidgetParts, MAX_MESSAGE_WIDGETS } from './plugins';
-import { clearWidgetConsent } from './plugin-bridge';
+import { clearWidgetConsent, clearWidgetLinkAttribution } from './plugin-bridge';
+import { clearWidgetLinkThrottle } from './link-throttle';
 import { workEventsByAspect as groupWorkEventsByAspect } from './work-events';
 
 type ConnectionForm = {
@@ -1175,6 +1181,8 @@ export class AppState {
     this.widgetSnapshots = {};
     this.snapshotWrites.clear();
     clearWidgetConsent();
+    clearWidgetLinkAttribution();
+    clearWidgetLinkThrottle();
     this.contextPanel = null;
     this.editingTitle = false;
     this.titleDraft = '';
@@ -1245,6 +1253,8 @@ export class AppState {
     this.widgetSnapshots = {};
     this.snapshotWrites.clear();
     clearWidgetConsent();
+    clearWidgetLinkAttribution();
+    clearWidgetLinkThrottle();
     this.pendingAttachments = [];
     this.messageDraft = '';
     this.contextPanel = null;
@@ -2219,18 +2229,25 @@ export class AppState {
     setTimeout(() => { button.textContent = 'Copy code'; }, 1400);
   }
 
-  /** Insert text into the composer at the caret; never sends. */
-  insertWidgetText(text: string) {
+  /**
+   * Insert text into the composer at the caret; never sends. `append` keeps an
+   * existing draft and separates the insertion with two newlines.
+   */
+  insertWidgetText(text: string, options: { append?: boolean } = {}) {
     const value = text;
     if (!value.trim()) return;
     const element = typeof document === 'undefined'
       ? null
       : document.getElementById('message-draft') as HTMLTextAreaElement | null;
     const focused = element !== null && document.activeElement === element;
-    const start = focused ? (element.selectionStart ?? this.messageDraft.length) : this.messageDraft.length;
-    const end = focused ? (element.selectionEnd ?? start) : start;
-    const next = `${this.messageDraft.slice(0, start)}${value}${this.messageDraft.slice(end)}`;
-    const caret = start + value.length;
+    const appendAtEnd = options.append === true;
+    const start = appendAtEnd
+      ? this.messageDraft.length
+      : focused ? (element.selectionStart ?? this.messageDraft.length) : this.messageDraft.length;
+    const end = appendAtEnd ? start : focused ? (element.selectionEnd ?? start) : start;
+    const insertion = appendAtEnd && this.messageDraft.trim() ? `\n\n${value}` : value;
+    const next = `${this.messageDraft.slice(0, start)}${insertion}${this.messageDraft.slice(end)}`;
+    const caret = start + insertion.length;
     this.messageDraft = next;
     this.saveDraftValue(next);
     afterFrame(() => {
@@ -2293,12 +2310,19 @@ export class AppState {
   }
 
   /** Deduplicated, non-fatal snapshot write for a committed query chart. */
-  async writeWidgetSnapshot(messageId: string, input: WidgetSnapshotInput): Promise<void> {
+  async writeWidgetSnapshot(
+    messageId: string,
+    input: WidgetSnapshotInput,
+    retryOptions: SnapshotWriteRetryOptions = {}
+  ): Promise<void> {
     const key = `${messageId}:${input.widget_id}:${input.spec_sha256}`;
     if (this.snapshotWrites.has(key)) return;
     this.snapshotWrites.add(key);
-    try {
-      await writeWidgetSnapshotApi(messageId, input);
+    const outcome = await retrySnapshotWrite(
+      () => writeWidgetSnapshotApi(messageId, input),
+      retryOptions
+    );
+    if (outcome.ok) {
       const snapshot: WidgetSnapshot = {
         ...input,
         message_id: messageId,
@@ -2308,8 +2332,18 @@ export class AppState {
         ...this.widgetSnapshots,
         [`${messageId}:${input.widget_id}`]: snapshot
       };
-    } catch {
-      this.snapshotWrites.delete(key);
+      return;
+    }
+    // The chart still renders from the computed rows. Removing the key lets a
+    // later mount retry instead of suppressing this widget forever.
+    this.snapshotWrites.delete(key);
+    if (import.meta.env.DEV) {
+      console.debug(
+        '[widget snapshot]',
+        messageId.slice(0, 64),
+        input.widget_id.slice(0, 32),
+        snapshotWriteStatusClass(outcome.error)
+      );
     }
   }
 

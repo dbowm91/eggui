@@ -6,6 +6,10 @@ export type StackPoint = { lower: number; upper: number } | null;
 
 export const CHART_FONT_SIZE = 11;
 export const CHART_HEIGHT = 280;
+/** Figure padding, kicker, title and action row around the 280px plot. */
+export const CHART_CAPTION_CHROME = 64;
+/** Height reserved by a query-backed chart's lazy placeholder. */
+export const CHART_PLACEHOLDER_HEIGHT = CHART_HEIGHT + CHART_CAPTION_CHROME;
 
 let chartCounter = 0;
 

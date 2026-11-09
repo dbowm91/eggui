@@ -953,3 +953,13 @@ export function chartTsv(spec: ChartSpec): string {
   }
   return lines.join('\n');
 }
+
+/**
+ * Lazy-mount gate: only query-backed charts pay the worker/snapshot path, so
+ * only they defer their component mount. Inline-value charts are cheap and
+ * render immediately.
+ */
+export function chartSpecHasQuery(raw: string): boolean {
+  const parsed = parseChartSpec(raw);
+  return parsed.ok && parsed.spec.query !== null;
+}

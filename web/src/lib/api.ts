@@ -1,4 +1,9 @@
-export type ApiError = { version: number; code: string; message: string };
+export type ApiError = {
+  version: number;
+  code: string;
+  message: string;
+  retry_after_ms?: number;
+};
 export type Health = { version: number; status: string };
 export type Connection = {
   id: string;
@@ -65,6 +70,13 @@ export type PluginToolUi = {
   prefers_border?: boolean;
   domain?: string | null;
 };
+/** MCP tool safety hints; every field is optional and advisory. */
+export type PluginToolAnnotations = {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+};
 export type PluginTool = {
   name: string;
   namespaced_name: string;
@@ -72,6 +84,7 @@ export type PluginTool = {
   input_schema: unknown;
   visibility: string[];
   ui?: PluginToolUi;
+  annotations?: PluginToolAnnotations;
 };
 export type PluginTools = { plugin: PluginSummary; tools: PluginTool[] };
 export type PluginUiSession = {
@@ -243,12 +256,15 @@ export type GenerationEvent = { version: number; run_id: string; sequence: numbe
 export class ApiRequestError extends Error {
   readonly status: number;
   readonly code: string;
+  /** Retry hint in milliseconds for a typed retryable error (for example a busy sandbox). */
+  readonly retryAfterMs?: number;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, retryAfterMs?: number) {
     super(message);
     this.name = 'ApiRequestError';
     this.status = status;
     this.code = code;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -476,10 +492,16 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 async function apiErrorFromResponse(response: Response, fallback: string): Promise<ApiRequestError> {
   let code = 'request_failed';
   let message = fallback;
+  let retryAfterMs: number | undefined;
   try {
     const error = await response.json() as ApiError;
     if (error.code) code = error.code;
     if (error.message) message = error.message;
+    if (typeof error.retry_after_ms === 'number'
+      && Number.isFinite(error.retry_after_ms)
+      && error.retry_after_ms >= 0) {
+      retryAfterMs = Math.min(error.retry_after_ms, 60_000);
+    }
   } catch { /* Keep the bounded generic status message. */ }
-  return new ApiRequestError(response.status, code, message);
+  return new ApiRequestError(response.status, code, message, retryAfterMs);
 }

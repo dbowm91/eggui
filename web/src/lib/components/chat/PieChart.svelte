@@ -8,11 +8,13 @@
     formatChartNumber,
     type ChartSpec
   } from '../../chart-spec';
-  import { arcPath, clamp } from '../../chart-geometry';
+  import { arcPath, chartUid, clamp } from '../../chart-geometry';
+  import ChartSwatch from './ChartSwatch.svelte';
 
   let { spec, locale = appLocale() }: { spec: ChartSpec; locale?: string } = $props();
 
   const height = 260;
+  const uid = chartUid();
 
   let container: HTMLDivElement;
   let width = $state(420);
@@ -223,12 +225,27 @@
       aria-hidden="true"
       focusable="false"
     >
+      <defs>
+        {#each entries as entry, index (entry.label + index)}
+          <pattern
+            id="{uid}-hatch-{entry.colorIndex}"
+            patternUnits="userSpaceOnUse"
+            width="6"
+            height="6"
+            patternTransform="rotate({(entry.colorIndex * 21 + 30) % 180})"
+          >
+            <rect class="chart-pattern-bg chart-color-{entry.colorIndex + 1}" width="6" height="6"></rect>
+            <line class="chart-pattern-line" x1="0" y1="0" x2="0" y2="6"></line>
+          </pattern>
+        {/each}
+      </defs>
+
       {#each slices as slice, index (slice.label + index)}
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <path
           class="chart-slice chart-color-{slice.colorIndex + 1}{active === index ? ' chart-slice--active' : ''}"
           d={slicePath(slice)}
-          fill="currentColor"
+          fill="url(#{uid}-hatch-{slice.colorIndex})"
           pointer-events="all"
           onpointerenter={() => { hover = index; }}
           onpointerleave={() => { hover = null; }}
@@ -258,7 +275,7 @@
           aria-pressed={!hidden.has(index)}
           onclick={() => toggleSlice(index)}
         >
-          <span class="chart-swatch chart-color-{entry.colorIndex + 1}" aria-hidden="true"></span>
+          <ChartSwatch index={entry.colorIndex} {uid} kind="pattern" />
           <span>{entry.label}</span>
           <span class="chart-legend-meta">
             {formatChartNumber(entry.value, series?.format ?? null, locale, spec.options.currency)}

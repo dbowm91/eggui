@@ -1,12 +1,14 @@
 <script lang="ts">
   import { app } from '../../app-state.svelte';
-  import { MAX_CHART_SEGMENTS, type ChartAttachment } from '../../chart-spec';
+  import { MAX_CHART_SEGMENTS, chartSpecHasQuery, type ChartAttachment } from '../../chart-spec';
+  import { CHART_PLACEHOLDER_HEIGHT } from '../../chart-geometry';
   import { splitMessageSegments } from '../../markdown-segments';
   import { sha256Hex } from '../../sha256';
   import WidgetSurface from '../widgets/WidgetSurface.svelte';
   import WidgetErrorCard from '../widgets/WidgetErrorCard.svelte';
   import ChartSkeleton from './ChartSkeleton.svelte';
   import ChartView from './ChartView.svelte';
+  import LazyMount from './LazyMount.svelte';
 
   let {
     source,
@@ -33,9 +35,12 @@
         closed: boolean;
         ordinal: number;
         memoKey: string;
+        /** Query-backed charts mount lazily; inline-value charts render now. */
+        lazy: boolean;
       };
 
   const hashCache = new Map<string, string>();
+  const queryCache = new Map<string, boolean>();
 
   function cachedHash(raw: string): string {
     const known = hashCache.get(raw);
@@ -44,6 +49,16 @@
     if (hashCache.size > 32) hashCache.clear();
     hashCache.set(raw, hash);
     return hash;
+  }
+
+  /** Parsing the spec twice per streaming token would defeat the lazy mount. */
+  function cachedChartHasQuery(raw: string): boolean {
+    const known = queryCache.get(raw);
+    if (known !== undefined) return known;
+    const hasQuery = chartSpecHasQuery(raw);
+    if (queryCache.size > 32) queryCache.clear();
+    queryCache.set(raw, hasQuery);
+    return hasQuery;
   }
 
   const prepared = $derived.by<Prepared[]>(() => {
@@ -58,7 +73,8 @@
         index: segment.index,
         closed: segment.closed,
         ordinal: current,
-        memoKey: `${messageId}:${segment.kind}:${segment.index}:${cachedHash(segment.raw)}`
+        memoKey: `${messageId}:${segment.kind}:${segment.index}:${cachedHash(segment.raw)}`,
+        lazy: segment.closed && segment.kind === 'chart' && cachedChartHasQuery(segment.raw)
       };
     });
   });
@@ -104,27 +120,29 @@
     {:else}
       {#key segment.memoKey}
         {#if segment.kind === 'chart'}
-          <svelte:boundary>
-            <ChartView raw={segment.raw} {messageId} {attachments} fenceIndex={segment.index} {allowSnapshot} />
-            {#snippet failed(error)}
-              <figure class="chart-view chart-view--error">
-                <figcaption>
-                  <span class="chart-kicker">Chart</span>
-                  <p class="chart-title">Chart failed to render</p>
-                </figcaption>
-                <p class="chart-error-message">
-                  {error instanceof Error ? error.message : 'The chart could not be drawn.'}
-                </p>
-                <details class="chart-table-toggle">
-                  <summary>Raw chart spec</summary>
-                  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-                  <pre class="chart-spec-pre" tabindex="0">{segment.raw.slice(0, 8_000)}</pre>
-                </details>
-              </figure>
-            {/snippet}
-          </svelte:boundary>
+          <LazyMount height={CHART_PLACEHOLDER_HEIGHT} label="Loading chart" eager={!segment.lazy}>
+            <svelte:boundary>
+              <ChartView raw={segment.raw} {messageId} {attachments} fenceIndex={segment.index} {allowSnapshot} />
+              {#snippet failed(error)}
+                <figure class="chart-view chart-view--error">
+                  <figcaption>
+                    <span class="chart-kicker">Chart</span>
+                    <p class="chart-title">Chart failed to render</p>
+                  </figcaption>
+                  <p class="chart-error-message">
+                    {error instanceof Error ? error.message : 'The chart could not be drawn.'}
+                  </p>
+                  <details class="chart-table-toggle">
+                    <summary>Raw chart spec</summary>
+                    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+                    <pre class="chart-spec-pre" tabindex="0">{segment.raw.slice(0, 8_000)}</pre>
+                  </details>
+                </figure>
+              {/snippet}
+            </svelte:boundary>
+          </LazyMount>
         {:else}
-          <WidgetSurface raw={segment.raw} {messageId} {attachments} />
+          <WidgetSurface raw={segment.raw} {messageId} fenceIndex={segment.index} {attachments} {allowSnapshot} />
         {/if}
       {/key}
     {/if}

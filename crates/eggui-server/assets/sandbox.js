@@ -14,6 +14,55 @@
   var HOST_META = "eggui-host-origin";
   var PERMISSIONS_META = "eggui-permissions";
   var RESOURCE_META = "eggui-resource-uri";
+  var HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
+
+  function escapeAttribute(value) {
+    return String(value)
+      .replace(/&/g, "&amp;")
+      .replace(/"/g, "&quot;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  }
+
+  // A legibility floor for an unstyled widget. Only `html` is targeted so any
+  // plugin rule wins; `:root` carries `color-scheme`. The proxy validates the
+  // host payload, so only a known theme and literal `#rrggbb` strings reach
+  // the style text. A missing or malformed payload falls back to neutral
+  // colors that follow the operating system preference.
+  function baseStyle(payload) {
+    var theme = payload && payload.theme;
+    var colors = payload && payload.colors;
+    var valid =
+      (theme === "light" || theme === "dark") &&
+      colors &&
+      typeof colors.background === "string" &&
+      typeof colors.text === "string" &&
+      HEX_COLOR.test(colors.background) &&
+      HEX_COLOR.test(colors.text);
+    if (valid) {
+      return (
+        ":root { color-scheme: " + theme + "; }\n" +
+        "html { background: " + colors.background + "; color: " + colors.text + "; }"
+      );
+    }
+    return (
+      ":root { color-scheme: light dark; }\n" +
+      "html { background: #ffffff; color: #1a1a1a; }\n" +
+      "@media (prefers-color-scheme: dark) {\n" +
+      "  html { background: #121212; color: #f4f4f5; }\n" +
+      "}"
+    );
+  }
+
+  // Node exposes only the pure document helpers so the Rust unit test in
+  // `sandbox.rs` can exercise payload validation and injection. A browser has
+  // no `module` and never executes the first branch.
+  if (typeof module === "object" && module.exports) {
+    module.exports = { baseStyle: baseStyle, injectHead: injectHead };
+  }
+  if (typeof document === "undefined") {
+    return;
+  }
 
   function meta(name) {
     var element = document.querySelector('meta[name="' + name + '"]');
@@ -76,14 +125,6 @@
 
   var inner = null;
 
-  function escapeAttribute(value) {
-    return String(value)
-      .replace(/&/g, "&amp;")
-      .replace(/"/g, "&quot;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;");
-  }
-
   function domainList(value) {
     if (!Array.isArray(value)) {
       return [];
@@ -139,16 +180,24 @@
     );
   }
 
-  function injectCsp(html, policy) {
+  // The base style follows the CSP meta so the policy applies before any
+  // style is parsed, and it precedes plugin content so plugin rules win by
+  // order. Injection is best-effort: a plugin CSP that blocks inline styles
+  // leaves the widget untouched.
+  function injectHead(html, policy, style) {
     var source = String(html == null ? "" : html);
     var metaTag =
       '<meta http-equiv="Content-Security-Policy" content="' +
       escapeAttribute(policy) +
       '">';
+    var styleTag = style
+      ? '<style id="eggui-base-style">\n' + style + "\n</style>"
+      : "";
+    var injected = metaTag + styleTag;
     var head = /<head(\s[^>]*)?>/i.exec(source);
     if (head) {
       var headEnd = head.index + head[0].length;
-      return source.slice(0, headEnd) + metaTag + source.slice(headEnd);
+      return source.slice(0, headEnd) + injected + source.slice(headEnd);
     }
     var htmlOpen = /<html(\s[^>]*)?>/i.exec(source);
     if (htmlOpen) {
@@ -156,14 +205,14 @@
       return (
         source.slice(0, htmlEnd) +
         "<head>" +
-        metaTag +
+        injected +
         "</head>" +
         source.slice(htmlEnd)
       );
     }
     return (
       "<!doctype html><html><head>" +
-      metaTag +
+      injected +
       "</head><body>" +
       source +
       "</body></html>"
@@ -195,7 +244,7 @@
       "style",
       "width:100%;border:0;display:block;background:transparent;color-scheme:light dark",
     );
-    frame.srcdoc = injectCsp(html, policy);
+    frame.srcdoc = injectHead(html, policy, baseStyle(payload));
     inner = frame;
     root.appendChild(frame);
   }

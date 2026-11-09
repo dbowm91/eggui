@@ -59,6 +59,10 @@ const MAX_DOMAIN_CHARS: usize = 255;
 const MAX_CSP_DOMAINS: usize = 8;
 const MAX_PERMISSIONS: usize = 8;
 const MAX_CACHED_RESOURCES: usize = 16;
+/// A cached UI resource is trusted for ten minutes. After that it is a miss and
+/// is refetched, so a plugin update is visible without a server restart. The
+/// cache stays in memory only and is never persisted or exported.
+pub const RESOURCE_CACHE_TTL_MS: i64 = 10 * 60 * 1000;
 const MAX_NAMESPACED_TOOL_NAME: usize = 128;
 const MCP_TIMEOUT: Duration = Duration::from_secs(10);
 const MCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -95,6 +99,11 @@ pub enum PluginError {
     ArgumentsTooLarge,
     ResultTooLarge,
     SandboxUnavailable,
+    /// The session budget is full and no abandoned `Awaiting` load may be
+    /// evicted. Retryable; the UI waits `retry_after_ms` and tries once more.
+    SandboxBusy {
+        retry_after_ms: u64,
+    },
 }
 
 impl PluginError {
@@ -120,6 +129,7 @@ impl PluginError {
             Self::ArgumentsTooLarge => "arguments_too_large",
             Self::ResultTooLarge => "result_too_large",
             Self::SandboxUnavailable => "sandbox_unavailable",
+            Self::SandboxBusy { .. } => "sandbox_busy",
         }
     }
 
@@ -147,6 +157,7 @@ impl PluginError {
             Self::ArgumentsTooLarge => "The tool arguments exceeded the 64 KiB limit.".into(),
             Self::ResultTooLarge => "The tool result exceeded the plugin size limit.".into(),
             Self::SandboxUnavailable => "The widget sandbox is not available.".into(),
+            Self::SandboxBusy { .. } => "The widget sandbox is busy. Retry in a moment.".into(),
         }
     }
 
@@ -158,9 +169,18 @@ impl PluginError {
             }
             Self::Disabled | Self::Visibility => StatusCode::FORBIDDEN,
             Self::NotConnected | Self::SandboxUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::SandboxBusy { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::Timeout => StatusCode::GATEWAY_TIMEOUT,
             Self::ArgumentsTooLarge | Self::ResultTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             _ => StatusCode::BAD_GATEWAY,
+        }
+    }
+
+    /// Extra JSON members for typed errors that carry a retry hint.
+    pub fn retry_after_ms(&self) -> Option<u64> {
+        match self {
+            Self::SandboxBusy { retry_after_ms } => Some(*retry_after_ms),
+            _ => None,
         }
     }
 }
@@ -361,6 +381,10 @@ pub struct UiMeta {
     /// Opaque, server-issued id for `GET /api/v1/plugins/{id}/ui/{resource}`.
     pub resource_id: String,
     pub resource_uri: String,
+    /// True when the tool named this URI in `_meta.ui.resourceUri` but
+    /// `resources/list` did not include it. The id is then synthetic and the
+    /// document is read through `resources/read` on first use.
+    pub declared_only: bool,
     pub visibility: ToolVisibility,
     pub csp: WidgetCspDomains,
     pub permissions: Vec<String>,
@@ -376,6 +400,21 @@ pub struct ModelTool {
     pub tool: DiscoveredTool,
 }
 
+/// MCP tool safety hints. Advisory only: a missing or malformed annotation is
+/// `None` and never a discovery error.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolAnnotations {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_only_hint: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destructive_hint: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idempotent_hint: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_world_hint: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiscoveredTool {
     pub name: String,
@@ -384,6 +423,7 @@ pub struct DiscoveredTool {
     pub parameters: Value,
     pub visibility: ToolVisibility,
     pub ui: Option<UiMeta>,
+    pub annotations: ToolAnnotations,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -415,6 +455,98 @@ struct CachedResource {
     uri: String,
     html: String,
     cached_at_ms: i64,
+    last_used_ms: i64,
+}
+
+/// Why one cache lookup did (or did not) serve HTML.
+#[derive(Debug, PartialEq, Eq)]
+enum CacheLookup {
+    Hit(String),
+    Miss,
+    Expired { age_ms: i64 },
+    UriMismatch,
+}
+
+/// The in-memory UI-resource cache: TTL plus a 16-entry LRU. Kept as a plain
+/// struct so its ordering rules are unit-testable without a browser or MCP
+/// fixture.
+#[derive(Debug, Default)]
+struct ResourceCache {
+    entries: HashMap<(String, String), CachedResource>,
+}
+
+impl ResourceCache {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn get(
+        &mut self,
+        plugin_id: &str,
+        resource_id: &str,
+        resource_uri: &str,
+        now: i64,
+    ) -> CacheLookup {
+        let key = (plugin_id.to_owned(), resource_id.to_owned());
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return CacheLookup::Miss;
+        };
+        // The URI check guards a re-discovered resource that reuses an id.
+        if entry.uri != resource_uri {
+            return CacheLookup::UriMismatch;
+        }
+        let age_ms = now.saturating_sub(entry.cached_at_ms);
+        if age_ms > RESOURCE_CACHE_TTL_MS {
+            self.entries.remove(&key);
+            return CacheLookup::Expired { age_ms };
+        }
+        entry.last_used_ms = now;
+        CacheLookup::Hit(entry.html.clone())
+    }
+
+    fn insert(&mut self, plugin_id: &str, resource_id: &str, uri: &str, html: &str, now: i64) {
+        let key = (plugin_id.to_owned(), resource_id.to_owned());
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= MAX_CACHED_RESOURCES
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_ms)
+                .map(|(key, _)| key.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(
+            key,
+            CachedResource {
+                uri: uri.to_owned(),
+                html: html.to_owned(),
+                cached_at_ms: now,
+                last_used_ms: now,
+            },
+        );
+    }
+
+    /// Drop every entry for one plugin. Returns the number removed so the caller
+    /// can trace a single `invalidated` event.
+    fn invalidate_plugin(&mut self, plugin_id: &str) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|(cached_plugin, _), _| cached_plugin != plugin_id);
+        before - self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn backdate(&mut self, plugin_id: &str, resource_id: &str, age_ms: i64) {
+        if let Some(entry) = self
+            .entries
+            .get_mut(&(plugin_id.to_owned(), resource_id.to_owned()))
+        {
+            entry.cached_at_ms = entry.cached_at_ms.saturating_sub(age_ms);
+            entry.last_used_ms = entry.last_used_ms.saturating_sub(age_ms);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1009,10 +1141,14 @@ fn parse_domain_hint(value: Option<&Value>) -> Option<String> {
 }
 
 /// Parse `_meta.ui` from an untyped tool map. A malformed `resourceUri` drops
-/// the tool from discovery; malformed optional hints are ignored.
+/// the tool from discovery; malformed optional hints are ignored. A valid URI
+/// that `resources/list` omits is kept as a declared-only resource with a
+/// synthetic id, so the widget still renders; a resource the plugin listed with
+/// a non-widget MIME stays text-only.
 fn parse_tool_ui(
     meta: Option<&Value>,
     resources: &[DiscoveredResource],
+    listed_uris: &HashSet<String>,
 ) -> Result<Option<UiMeta>, PluginError> {
     let Some(meta) = meta.and_then(Value::as_object) else {
         return Ok(None);
@@ -1026,17 +1162,23 @@ fn parse_tool_ui(
     if !is_valid_ui_uri(resource_uri) {
         return Err(PluginError::Malformed("ui resource uri"));
     }
-    // A tool may only point at a resource the server actually lists with the
-    // MCP Apps MIME; otherwise it behaves as a text-only tool.
-    let Some(resource) = resources
+    let (resource_id, declared_only) = match resources
         .iter()
         .find(|resource| resource.uri == resource_uri)
-    else {
-        return Ok(None);
+    {
+        // Listed with the MCP Apps MIME: the id is the derived resource id.
+        Some(resource) => (resource.id.clone(), false),
+        // Listed with another MIME: the plugin described something that is not
+        // an MCP App, so the tool keeps its text-only behavior.
+        None if listed_uris.contains(resource_uri) => return Ok(None),
+        // Declared by the tool but absent from `resources/list`: keep the UI
+        // metadata under a synthetic id and read it on first use.
+        None => (synthetic_resource_id(resource_uri), true),
     };
     Ok(Some(UiMeta {
-        resource_id: resource.id.clone(),
+        resource_id,
         resource_uri: resource_uri.to_owned(),
+        declared_only,
         visibility: parse_visibility(ui.get("visibility"))?,
         csp: parse_csp(ui.get("csp"))?,
         permissions: parse_permissions(ui.get("permissions"))?,
@@ -1052,6 +1194,21 @@ fn is_valid_ui_uri(uri: &str) -> bool {
         && !uri
             .chars()
             .any(|character| character.is_control() || character.is_whitespace())
+}
+
+/// Read the optional MCP tool annotations. Any shape other than an object, and
+/// any field other than a boolean, is ignored; parsing never fails discovery.
+fn parse_tool_annotations(value: Option<&Value>) -> ToolAnnotations {
+    let Some(annotations) = value.and_then(Value::as_object) else {
+        return ToolAnnotations::default();
+    };
+    let flag = |key: &str| annotations.get(key).and_then(Value::as_bool);
+    ToolAnnotations {
+        read_only_hint: flag("readOnlyHint"),
+        destructive_hint: flag("destructiveHint"),
+        idempotent_hint: flag("idempotentHint"),
+        open_world_hint: flag("openWorldHint"),
+    }
 }
 
 /// Visibility is independent of whether the referenced `ui://` resource is
@@ -1077,10 +1234,19 @@ fn resource_id(uri: &str) -> String {
         .collect()
 }
 
+/// A tool-declared URI that `resources/list` omits still gets a stable, opaque
+/// id: `uri:` plus the first 16 hex of sha256(uri). The `uri:` prefix cannot
+/// collide with a listed resource's 16-hex id, keeps the route segment
+/// URL-safe, and does not expose the raw URI to the client.
+fn synthetic_resource_id(uri: &str) -> String {
+    format!("uri:{}", resource_id(uri))
+}
+
 fn parse_discovered_tools(
     plugin_id: &str,
     result: &Value,
     resources: &[DiscoveredResource],
+    listed_uris: &HashSet<String>,
 ) -> Result<Vec<DiscoveredTool>, PluginError> {
     let Some(raw_tools) = result.get("tools").and_then(Value::as_array) else {
         return Err(PluginError::Malformed("tool list"));
@@ -1113,7 +1279,7 @@ fn parse_discovered_tools(
         if namespaced.len() > MAX_NAMESPACED_TOOL_NAME {
             continue;
         }
-        let Ok(ui) = parse_tool_ui(raw.get("_meta"), resources) else {
+        let Ok(ui) = parse_tool_ui(raw.get("_meta"), resources, listed_uris) else {
             continue;
         };
         let Ok(visibility) = parse_tool_visibility(raw.get("_meta")) else {
@@ -1131,6 +1297,7 @@ fn parse_discovered_tools(
             parameters,
             visibility,
             ui,
+            annotations: parse_tool_annotations(raw.get("annotations")),
         });
     }
     Ok(tools)
@@ -1175,6 +1342,45 @@ fn parse_discovered_resources(result: &Value) -> Vec<DiscoveredResource> {
     resources
 }
 
+/// Every valid `ui://` URI the plugin listed, including resources whose MIME is
+/// not an MCP Apps document. A tool pointing at one of those stays text-only:
+/// the plugin explicitly described it as something other than a widget.
+fn parse_listed_uris(result: &Value) -> HashSet<String> {
+    result
+        .get("resources")
+        .and_then(Value::as_array)
+        .map(|raw_resources| {
+            raw_resources
+                .iter()
+                .take(MAX_RESOURCES_PER_PLUGIN)
+                .filter_map(|raw| raw.get("uri").and_then(Value::as_str))
+                .filter(|uri| is_valid_ui_uri(uri))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Resolve one opaque resource id. A listed resource resolves by its derived
+/// id; a synthetic `uri:<16 hex>` id resolves only through a tool that declared
+/// that exact URI in `_meta.ui.resourceUri`. A client cannot ask for an
+/// arbitrary `ui://` document.
+fn resolve_resource_uri(discovered: &Discovered, resource_id: &str) -> Option<String> {
+    if let Some(resource) = discovered
+        .resources
+        .iter()
+        .find(|resource| resource.id == resource_id)
+    {
+        return Some(resource.uri.clone());
+    }
+    discovered
+        .tools
+        .iter()
+        .filter_map(|tool| tool.ui.as_ref())
+        .find(|ui| ui.declared_only && ui.resource_id == resource_id)
+        .map(|ui| ui.resource_uri.clone())
+}
+
 // ---------------------------------------------------------------------------
 // Host registry
 // ---------------------------------------------------------------------------
@@ -1192,7 +1398,7 @@ pub struct PluginHostInner {
     app_origin: String,
     widget_bind: Option<SocketAddr>,
     state: RwLock<HostState>,
-    resources: RwLock<HashMap<(String, String), CachedResource>>,
+    resources: RwLock<ResourceCache>,
     sandbox: RwLock<Option<SandboxRuntime>>,
     sessions: crate::sandbox::SandboxSessions,
 }
@@ -1214,7 +1420,7 @@ impl PluginHost {
                 state: RwLock::new(HostState {
                     plugins: Vec::new(),
                 }),
-                resources: RwLock::new(HashMap::new()),
+                resources: RwLock::new(ResourceCache::default()),
                 sandbox: RwLock::new(None),
                 sessions: crate::sandbox::SandboxSessions::new(),
             }),
@@ -1243,7 +1449,7 @@ impl PluginHost {
                 app_origin,
                 widget_bind,
                 state: RwLock::new(HostState { plugins }),
-                resources: RwLock::new(HashMap::new()),
+                resources: RwLock::new(ResourceCache::default()),
                 sandbox: RwLock::new(None),
                 sessions: crate::sandbox::SandboxSessions::new(),
             }),
@@ -1411,6 +1617,9 @@ impl PluginHost {
         };
         *slot = next.clone();
         self.persist(&entries)?;
+        // Any patch (rename, enable, disable) invalidates the plugin's cached
+        // HTML; the next widget load reads the current resource.
+        self.invalidate_resources(id, "patch");
         {
             let mut state = self.inner.state.write().expect("plugin registry poisoned");
             let Some(slot) = state
@@ -1428,7 +1637,6 @@ impl PluginHost {
             }
         }
         if !next.enabled {
-            self.forget_resources(id);
             self.inner.sessions.forget_plugin(id);
         } else {
             let _ = self.discover(id).await;
@@ -1451,17 +1659,27 @@ impl PluginHost {
             .expect("plugin registry poisoned")
             .plugins
             .retain(|plugin| plugin.entry.id != id);
-        self.forget_resources(id);
+        self.invalidate_resources(id, "delete");
         self.inner.sessions.forget_plugin(id);
         Ok(true)
     }
 
-    fn forget_resources(&self, id: &str) {
-        self.inner
+    fn invalidate_resources(&self, id: &str, reason: &'static str) {
+        let removed = self
+            .inner
             .resources
             .write()
             .expect("resource cache poisoned")
-            .retain(|(plugin_id, _), _| plugin_id != id);
+            .invalidate_plugin(id);
+        if removed > 0 {
+            tracing::info!(
+                action = "invalidated",
+                plugin_id = id,
+                count = removed,
+                reason,
+                "ui resource"
+            );
+        }
     }
 
     pub async fn test(&self, id: &str) -> Result<PluginSummary, PluginError> {
@@ -1471,6 +1689,8 @@ impl PluginHost {
         if !entry.enabled {
             return Err(PluginError::Disabled);
         }
+        // A reconnect may have changed a resource; never serve the old HTML.
+        self.invalidate_resources(id, "test");
         self.discover(id).await?;
         self.summary(id).ok_or(PluginError::NotFound)
     }
@@ -1494,40 +1714,47 @@ impl PluginHost {
             Ok(result) => result,
             Err(_) => Err(PluginError::Timeout),
         };
-        let mut state = self.inner.state.write().expect("plugin registry poisoned");
-        let Some(slot) = state
-            .plugins
-            .iter_mut()
-            .find(|plugin| plugin.entry.id == id)
-        else {
-            return Err(PluginError::NotFound);
+        let outcome = {
+            let mut state = self.inner.state.write().expect("plugin registry poisoned");
+            let Some(slot) = state
+                .plugins
+                .iter_mut()
+                .find(|plugin| plugin.entry.id == id)
+            else {
+                return Err(PluginError::NotFound);
+            };
+            match outcome {
+                Ok(discovered) => {
+                    tracing::info!(
+                        plugin_id = id,
+                        tools = discovered.tools.len(),
+                        resources = discovered.resources.len(),
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        outcome = "connected",
+                        "plugin discovery"
+                    );
+                    slot.discovered = Some(discovered);
+                    slot.last_error_class = None;
+                    Ok(())
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        plugin_id = id,
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        outcome = error.class(),
+                        "plugin discovery failed"
+                    );
+                    slot.discovered = None;
+                    slot.last_error_class = Some(error.class().to_owned());
+                    Err(error)
+                }
+            }
         };
-        match outcome {
-            Ok(discovered) => {
-                tracing::info!(
-                    plugin_id = id,
-                    tools = discovered.tools.len(),
-                    resources = discovered.resources.len(),
-                    duration_ms = started.elapsed().as_millis() as u64,
-                    outcome = "connected",
-                    "plugin discovery"
-                );
-                slot.discovered = Some(discovered);
-                slot.last_error_class = None;
-                Ok(())
-            }
-            Err(error) => {
-                tracing::warn!(
-                    plugin_id = id,
-                    duration_ms = started.elapsed().as_millis() as u64,
-                    outcome = error.class(),
-                    "plugin discovery failed"
-                );
-                slot.discovered = None;
-                slot.last_error_class = Some(error.class().to_owned());
-                Err(error)
-            }
-        }
+        // A reconnect can re-discover a resource with the same opaque id. Drop
+        // the old HTML whether the reconnect succeeded (new surface) or failed
+        // (the old connection is unusable).
+        self.invalidate_resources(id, "reconnect");
+        outcome
     }
 
     /// Connect every enabled plugin that is not connected yet, in parallel and
@@ -1709,8 +1936,10 @@ impl PluginHost {
         client.call_tool(&session, tool_name, arguments).await
     }
 
-    /// Read one UI resource through the opaque id. Responses are validated,
-    /// capped, and cached in memory only.
+    /// Read one UI resource through the opaque id. A listed resource resolves by
+    /// its derived id; a synthetic `uri:<hex>` id resolves only through a
+    /// tool-declared URI. Responses are validated, capped, and cached in memory
+    /// only.
     pub async fn read_ui_resource(
         &self,
         plugin_id: &str,
@@ -1734,22 +1963,33 @@ impl PluginHost {
             let Some(discovered) = plugin.discovered.as_ref() else {
                 return Err(PluginError::NotConnected);
             };
-            discovered
-                .resources
-                .iter()
-                .find(|resource| resource.id == resource_id)
-                .map(|resource| resource.uri.clone())
-                .ok_or(PluginError::NotFound)?
+            resolve_resource_uri(discovered, resource_id).ok_or(PluginError::NotFound)?
         };
-        if let Some(cached) = self
+        let lookup = self
             .inner
             .resources
-            .read()
+            .write()
             .expect("resource cache poisoned")
-            .get(&(plugin_id.to_owned(), resource_id.to_owned()))
-            && cached.uri == resource_uri
-        {
-            return Ok(cached.html.clone());
+            .get(plugin_id, resource_id, &resource_uri, now_ms());
+        match lookup {
+            CacheLookup::Hit(html) => {
+                tracing::debug!(action = "hit", plugin_id, "ui resource");
+                return Ok(html);
+            }
+            CacheLookup::Expired { age_ms } => {
+                tracing::info!(action = "expired", plugin_id, age_ms, "ui resource");
+            }
+            CacheLookup::UriMismatch => {
+                tracing::debug!(
+                    action = "miss",
+                    plugin_id,
+                    reason = "uri_changed",
+                    "ui resource"
+                );
+            }
+            CacheLookup::Miss => {
+                tracing::debug!(action = "miss", plugin_id, "ui resource");
+            }
         }
         let (client, session) = {
             let state = self.inner.state.read().expect("plugin registry poisoned");
@@ -1765,30 +2005,13 @@ impl PluginHost {
             };
             (discovered.client.clone(), discovered.session.clone())
         };
+        // A failed read returns here and is never cached.
         let html = client.read_resource(&session, &resource_uri).await?;
-        {
-            let mut cache = self
-                .inner
-                .resources
-                .write()
-                .expect("resource cache poisoned");
-            if cache.len() >= MAX_CACHED_RESOURCES
-                && let Some(oldest) = cache
-                    .iter()
-                    .min_by_key(|(_, resource)| resource.cached_at_ms)
-                    .map(|(key, _)| key.clone())
-            {
-                cache.remove(&oldest);
-            }
-            cache.insert(
-                (plugin_id.to_owned(), resource_id.to_owned()),
-                CachedResource {
-                    uri: resource_uri,
-                    html: html.clone(),
-                    cached_at_ms: now_ms(),
-                },
-            );
-        }
+        self.inner
+            .resources
+            .write()
+            .expect("resource cache poisoned")
+            .insert(plugin_id, resource_id, &resource_uri, &html, now_ms());
         Ok(html)
     }
 
@@ -1826,10 +2049,22 @@ impl PluginHost {
             let Some(discovered) = plugin.discovered.as_ref() else {
                 return Err(PluginError::NotConnected);
             };
-            let Some(resource) = discovered
+            // A listed resource resolves by URI; a tool-declared URI that
+            // `resources/list` omitted resolves through that tool's synthetic
+            // id. An undeclared URI stays the existing not-found class.
+            let Some(resource_id) = discovered
                 .resources
                 .iter()
                 .find(|resource| resource.uri == resource_uri)
+                .map(|resource| resource.id.clone())
+                .or_else(|| {
+                    discovered
+                        .tools
+                        .iter()
+                        .filter_map(|tool| tool.ui.as_ref())
+                        .find(|ui| ui.declared_only && ui.resource_uri == resource_uri)
+                        .map(|ui| ui.resource_id.clone())
+                })
             else {
                 return Err(PluginError::NotFound);
             };
@@ -1863,7 +2098,7 @@ impl PluginHost {
                     }
                 }
             }
-            (permissions.clone(), csp, resource.id.clone())
+            (permissions.clone(), csp, resource_id)
         };
         permissions.retain(|permission| ALLOWED_PERMISSIONS.contains(&permission.as_str()));
         let header_csp = crate::sandbox::proxy_csp(
@@ -1886,11 +2121,17 @@ impl PluginHost {
             permissions: permissions.clone(),
             expires_at_ms,
         };
-        let token = self
-            .inner
-            .sessions
-            .create(descriptor)
-            .map_err(|_| PluginError::SandboxUnavailable)?;
+        let token = match self.inner.sessions.create(descriptor) {
+            Ok(token) => token,
+            Err(crate::sandbox::SessionCreateError::Busy) => {
+                return Err(PluginError::SandboxBusy {
+                    retry_after_ms: crate::sandbox::SANDBOX_BUSY_RETRY_AFTER_MS,
+                });
+            }
+            Err(crate::sandbox::SessionCreateError::Unavailable) => {
+                return Err(PluginError::SandboxUnavailable);
+            }
+        };
         Ok(PluginUiSession {
             token: token.clone(),
             proxy_url: format!("http://{runtime}/sandbox.html?session={token}"),
@@ -1918,8 +2159,9 @@ async fn discover_plugin(entry: &PluginEntry) -> Result<Discovered, PluginError>
     let (session, _) = client.initialize().await?;
     let tools_result = client.list_tools(&session).await?;
     let resources_result = client.list_resources(&session).await?;
+    let listed_uris = parse_listed_uris(&resources_result);
     let resources = parse_discovered_resources(&resources_result);
-    let tools = parse_discovered_tools(&entry.id, &tools_result, &resources)?;
+    let tools = parse_discovered_tools(&entry.id, &tools_result, &resources, &listed_uris)?;
     Ok(Discovered {
         client,
         session,
@@ -2026,6 +2268,21 @@ pub fn app_csp(widget_origin: Option<&str>) -> String {
 // ---------------------------------------------------------------------------
 
 fn plugin_error_response(error: PluginError) -> Response {
+    // A busy sandbox is retryable and carries a concrete delay so the client can
+    // wait before its one automatic attempt. Every other typed error keeps the
+    // existing `ApiError` shape.
+    if let Some(retry_after_ms) = error.retry_after_ms() {
+        return (
+            error.status(),
+            Json(json!({
+                "version": eggui_core::API_VERSION,
+                "code": error.class(),
+                "message": error.message(),
+                "retry_after_ms": retry_after_ms,
+            })),
+        )
+            .into_response();
+    }
     crate::api_error(error.status(), error.class(), &error.message())
 }
 
@@ -2132,6 +2389,8 @@ struct PublicTool {
     visibility: Vec<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ui: Option<PublicUi>,
+    /// Additive MCP safety hints; an empty object means none were declared.
+    annotations: ToolAnnotations,
 }
 
 pub async fn plugin_tools(
@@ -2161,6 +2420,7 @@ pub async fn plugin_tools(
                 prefers_border: ui.prefers_border,
                 domain: ui.domain,
             }),
+            annotations: tool.annotations,
         })
         .collect::<Vec<_>>();
     Json(json!({ "plugin": summary, "tools": tools })).into_response()
@@ -2327,6 +2587,7 @@ pub(crate) fn test_host(config_path: PathBuf, app_origin: &str) -> PluginHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn plugin_ids_and_urls_are_restricted_to_loopback_http() {
@@ -2459,7 +2720,8 @@ mod tests {
         tools[4]["inputSchema"] =
             json!({"type": "object", "pad": "x".repeat(MAX_TOOL_SCHEMA_BYTES)});
         let result = json!({ "tools": tools });
-        let parsed = parse_discovered_tools("local-weather", &result, &resources).unwrap();
+        let parsed =
+            parse_discovered_tools("local-weather", &result, &resources, &HashSet::new()).unwrap();
         // The 65th entry is dropped by the per-plugin cap, then the duplicate
         // name, invalid name, and two bad schemas are skipped.
         assert_eq!(parsed.len(), MAX_TOOLS_PER_PLUGIN - 4);
@@ -2469,6 +2731,108 @@ mod tests {
             parsed[0].ui.as_ref().unwrap().resource_uri,
             "ui://weather/current"
         );
+    }
+
+    #[test]
+    fn tool_annotations_are_parsed_and_malformed_values_are_none() {
+        let tools = parse_discovered_tools(
+            "p",
+            &json!({"tools": [
+                {
+                    "name": "read_only",
+                    "inputSchema": {"type": "object"},
+                    "annotations": {
+                        "readOnlyHint": true,
+                        "destructiveHint": false,
+                        "idempotentHint": true,
+                        "openWorldHint": false
+                    }
+                },
+                {"name": "absent", "inputSchema": {"type": "object"}},
+                {"name": "not_an_object", "inputSchema": {"type": "object"}, "annotations": "yes"},
+                {
+                    "name": "wrong_types",
+                    "inputSchema": {"type": "object"},
+                    "annotations": {"readOnlyHint": "true", "destructiveHint": 1}
+                }
+            ]}),
+            &[],
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(tools.len(), 4);
+
+        let annotated = &tools[0].annotations;
+        assert_eq!(annotated.read_only_hint, Some(true));
+        assert_eq!(annotated.destructive_hint, Some(false));
+        assert_eq!(annotated.idempotent_hint, Some(true));
+        assert_eq!(annotated.open_world_hint, Some(false));
+
+        // Missing and malformed annotations degrade to `None`, never an error.
+        for tool in &tools[1..] {
+            assert_eq!(tool.annotations, ToolAnnotations::default());
+        }
+    }
+
+    #[test]
+    fn public_tool_annotations_serialize_as_mcp_camel_case() {
+        let tool = PublicTool {
+            name: "delete_booking".into(),
+            namespaced_name: "plugin__p__delete_booking".into(),
+            description: "Deletes a booking.".into(),
+            input_schema: json!({"type": "object"}),
+            visibility: vec!["model", "app"],
+            ui: None,
+            annotations: ToolAnnotations {
+                read_only_hint: None,
+                destructive_hint: Some(true),
+                idempotent_hint: Some(false),
+                open_world_hint: None,
+            },
+        };
+        let value = serde_json::to_value(&tool).unwrap();
+        assert_eq!(value["annotations"]["destructiveHint"], true);
+        assert_eq!(value["annotations"]["idempotentHint"], false);
+        assert!(value["annotations"].get("readOnlyHint").is_none());
+        assert!(value["annotations"].get("openWorldHint").is_none());
+
+        let empty = serde_json::to_value(ToolAnnotations::default()).unwrap();
+        assert_eq!(empty, json!({}));
+    }
+
+    #[test]
+    fn annotation_precedence_inputs_survive_discovery() {
+        // The client applies destructiveHint > readOnlyHint > name heuristic;
+        // the server preserves the distinct hints it received.
+        let tools = parse_discovered_tools(
+            "p",
+            &json!({"tools": [
+                {
+                    "name": "both",
+                    "inputSchema": {"type": "object"},
+                    "annotations": {"readOnlyHint": true, "destructiveHint": true}
+                },
+                {
+                    "name": "read_only",
+                    "inputSchema": {"type": "object"},
+                    "annotations": {"readOnlyHint": true}
+                },
+                {
+                    "name": "destructive",
+                    "inputSchema": {"type": "object"},
+                    "annotations": {"destructiveHint": true}
+                }
+            ]}),
+            &[],
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(tools[0].annotations.read_only_hint, Some(true));
+        assert_eq!(tools[0].annotations.destructive_hint, Some(true));
+        assert_eq!(tools[1].annotations.read_only_hint, Some(true));
+        assert_eq!(tools[1].annotations.destructive_hint, None);
+        assert_eq!(tools[2].annotations.read_only_hint, None);
+        assert_eq!(tools[2].annotations.destructive_hint, Some(true));
     }
 
     #[test]
@@ -2490,6 +2854,12 @@ mod tests {
                 "_meta": {"ui": {"resourceUri": "ui://x/a", "visibility": ["app"]}}
             }]}),
             &resources,
+            &parse_listed_uris(&json!({
+                "resources": [
+                    {"uri": "ui://x/a", "mimeType": "text/html;profile=mcp-app"},
+                    {"uri": "ui://x/b", "mimeType": "text/plain"}
+                ]
+            })),
         )
         .unwrap();
         assert_eq!(
@@ -2502,7 +2872,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_pointing_at_an_unlisted_resource_becomes_text_only() {
+    fn a_tool_pointing_at_an_unlisted_resource_keeps_a_synthetic_id() {
         let tools = parse_discovered_tools(
             "p",
             &json!({"tools": [{
@@ -2511,9 +2881,29 @@ mod tests {
                 "_meta": {"ui": {"resourceUri": "ui://missing/x"}}
             }]}),
             &[],
+            &HashSet::new(),
         )
         .unwrap();
-        assert!(tools[0].ui.is_none());
+        let ui = tools[0].ui.as_ref().expect("declared-only UI metadata");
+        assert!(ui.declared_only);
+        assert_eq!(ui.resource_uri, "ui://missing/x");
+        // The id is derived, stable, and URL-safe; the raw URI stays out of it.
+        let digest = Sha256::digest(b"ui://missing/x");
+        let hex = digest
+            .iter()
+            .take(8)
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(ui.resource_id, format!("uri:{hex}"));
+        assert_eq!(ui.resource_id, synthetic_resource_id("ui://missing/x"));
+        assert_eq!(ui.resource_id.len(), "uri:".len() + 16);
+        assert!(
+            ui.resource_id.strip_prefix("uri:").is_some_and(
+                |hex| hex.len() == 16 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+            )
+        );
+        assert!(!ui.resource_id.contains("missing"));
+        assert!(tools[0].visibility.app);
     }
 
     #[test]
@@ -2526,6 +2916,7 @@ mod tests {
                 "_meta": {"ui": {"visibility": ["app"]}}
             }]}),
             &[],
+            &HashSet::new(),
         )
         .unwrap();
         assert_eq!(absent.len(), 1);
@@ -2546,9 +2937,13 @@ mod tests {
                 "_meta": {"ui": {"resourceUri": "ui://missing/x", "visibility": ["app"]}}
             }]}),
             &[],
+            &HashSet::new(),
         )
         .unwrap();
         assert_eq!(unlisted.len(), 1);
+        // The unlisted URI keeps its widget metadata instead of degrading to a
+        // text-only tool.
+        assert!(unlisted[0].ui.as_ref().is_some_and(|ui| ui.declared_only));
         assert_eq!(
             unlisted[0].visibility,
             ToolVisibility {
@@ -2613,12 +3008,14 @@ mod tests {
             ui: Some(UiMeta {
                 resource_id: resource_id("ui://weather/current"),
                 resource_uri: "ui://weather/current".into(),
+                declared_only: false,
                 visibility: ToolVisibility::both(),
                 csp: WidgetCspDomains::default(),
                 permissions: vec![],
                 prefers_border: Some(true),
                 domain: None,
             }),
+            annotations: ToolAnnotations::default(),
         };
         let result = parse_call_result(
             "p",
@@ -2691,6 +3088,9 @@ mod tests {
         assert_eq!(ui.csp.connect_domains, vec!["https://api.example.com"]);
         assert_eq!(ui.csp.resource_domains, vec!["https://cdn.example.com"]);
         assert_eq!(weather.namespaced, "plugin__fixture__get_weather");
+        assert_eq!(weather.annotations.read_only_hint, Some(true));
+        assert_eq!(weather.annotations.idempotent_hint, Some(true));
+        assert_eq!(weather.annotations.destructive_hint, None);
 
         let id = resource_id_of(&host);
         assert_eq!(ui.resource_id, id);
@@ -2769,8 +3169,129 @@ mod tests {
                 ),
                 "unexpected {error:?}"
             );
-            assert!(host.inner.resources.read().unwrap().is_empty());
+            assert_eq!(host.inner.resources.read().unwrap().len(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn a_declared_unlisted_resource_keeps_app_visibility_and_a_synthetic_id() {
+        let (_directory, _fixture, host) =
+            fixture_host(super::fixture::FixtureMode::UnlistedResource).await;
+        let expected = format!("uri:{}", resource_id("ui://weather/unlisted"));
+
+        let tools = host.public_tools("fixture").unwrap();
+        let weather = tools
+            .iter()
+            .find(|tool| tool.name == "get_weather")
+            .unwrap();
+        // The unlisted URI keeps the widget, and the tool stays app-visible.
+        assert!(weather.visibility.app);
+        let ui = weather.ui.as_ref().expect("declared-only UI metadata");
+        assert_eq!(ui.resource_uri, "ui://weather/unlisted");
+        assert_eq!(ui.resource_id, expected);
+        assert!(!ui.resource_id.contains("weather"));
+        {
+            let state = host.inner.state.read().unwrap();
+            let discovered = state.plugins[0].discovered.as_ref().unwrap();
+            let declared = discovered
+                .tools
+                .iter()
+                .find(|tool| tool.name == "get_weather")
+                .and_then(|tool| tool.ui.as_ref())
+                .unwrap();
+            assert!(declared.declared_only);
+        }
+
+        // Re-discovery derives the same id: it is a function of the URI only.
+        host.test("fixture").await.unwrap();
+        let again = host.public_tools("fixture").unwrap();
+        let again = again
+            .iter()
+            .find(|tool| tool.name == "get_weather")
+            .and_then(|tool| tool.ui.as_ref())
+            .unwrap();
+        assert_eq!(again.resource_id, expected);
+    }
+
+    #[tokio::test]
+    async fn read_ui_resource_resolves_a_declared_unlisted_uri() {
+        let (_directory, fixture, host) =
+            fixture_host(super::fixture::FixtureMode::UnlistedResource).await;
+        let id = format!("uri:{}", resource_id("ui://weather/unlisted"));
+        let html = host.read_ui_resource("fixture", &id).await.unwrap();
+        assert!(html.contains("18 C"));
+        assert_eq!(fixture.resource_reads.load(Ordering::SeqCst), 1);
+        // The document is cached under the synthetic id, not under the URI.
+        assert_eq!(host.read_ui_resource("fixture", &id).await.unwrap(), html);
+        assert_eq!(fixture.resource_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(host.inner.resources.read().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn declared_unlisted_resources_enforce_mime_and_size_before_caching() {
+        let (_directory, _fixture, host) =
+            fixture_host(super::fixture::FixtureMode::UnlistedResource).await;
+        let wrong_mime = format!("uri:{}", resource_id("ui://weather/unlisted-wrong-mime"));
+        assert_eq!(
+            host.read_ui_resource("fixture", &wrong_mime)
+                .await
+                .unwrap_err(),
+            PluginError::Malformed("ui resource mime")
+        );
+        let oversized = format!("uri:{}", resource_id("ui://weather/unlisted-oversized"));
+        assert_eq!(
+            host.read_ui_resource("fixture", &oversized)
+                .await
+                .unwrap_err(),
+            PluginError::ResultTooLarge
+        );
+        // A failed read is never cached.
+        assert_eq!(host.inner.resources.read().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_undeclared_ui_uri_is_rejected_with_not_found() {
+        let directory = tempfile::tempdir().unwrap();
+        let fixture = super::fixture::start(super::fixture::FixtureMode::UnlistedResource).await;
+        let host = PluginHost::load(
+            directory.path().join("plugins.toml"),
+            "http://127.0.0.1:4173".into(),
+            Some(free_loopback_addr()),
+        )
+        .unwrap();
+        host.add(
+            "fixture".into(),
+            "Fixture plugin".into(),
+            fixture.url.clone(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        // A tool-declared URI gets a session that names the synthetic id.
+        let session = host
+            .create_ui_session("fixture", "ui://weather/unlisted")
+            .unwrap();
+        assert_eq!(
+            session.resource_id,
+            format!("uri:{}", resource_id("ui://weather/unlisted"))
+        );
+        host.release_ui_session("fixture", &session.token).unwrap();
+
+        // A URI no tool declared stays the existing not-found class, even when
+        // it looks like a plausible `ui://` document.
+        for uri in ["ui://weather/current", "ui://weather/unknown"] {
+            assert_eq!(
+                host.create_ui_session("fixture", uri).unwrap_err(),
+                PluginError::NotFound
+            );
+        }
+        assert_eq!(
+            host.read_ui_resource("fixture", "uri:0000000000000000")
+                .await
+                .unwrap_err(),
+            PluginError::NotFound
+        );
     }
 
     #[tokio::test]
@@ -3112,6 +3633,214 @@ mod tests {
         );
     }
 
+    async fn response_json(response: Response) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn resource_cache_serves_hits_expires_and_guards_the_uri() {
+        let now = 1_000_000;
+        let mut cache = ResourceCache::default();
+        assert_eq!(cache.get("p", "r", "ui://p/r", now), CacheLookup::Miss);
+        cache.insert("p", "r", "ui://p/r", "<html></html>", now);
+        assert_eq!(
+            cache.get("p", "r", "ui://p/r", now + RESOURCE_CACHE_TTL_MS),
+            CacheLookup::Hit("<html></html>".into())
+        );
+        // A reused id that now points at a different URI is a miss, not stale HTML.
+        assert_eq!(
+            cache.get("p", "r", "ui://p/other", now),
+            CacheLookup::UriMismatch
+        );
+        // Older than the TTL: the entry is dropped and must be refetched.
+        assert!(matches!(
+            cache.get("p", "r", "ui://p/r", now + RESOURCE_CACHE_TTL_MS + 1),
+            CacheLookup::Expired { age_ms } if age_ms == RESOURCE_CACHE_TTL_MS + 1
+        ));
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn resource_cache_lru_keeps_the_most_recently_used_entry() {
+        let mut cache = ResourceCache::default();
+        let now = 10_000;
+        for index in 0..MAX_CACHED_RESOURCES {
+            cache.insert(
+                "p",
+                &format!("r{index}"),
+                &format!("ui://p/r{index}"),
+                "<html></html>",
+                now + index as i64,
+            );
+        }
+        assert_eq!(cache.len(), MAX_CACHED_RESOURCES);
+        // Refresh the oldest entry, then insert one more.
+        assert!(matches!(
+            cache.get("p", "r0", "ui://p/r0", now + 500),
+            CacheLookup::Hit(_)
+        ));
+        cache.insert("p", "extra", "ui://p/extra", "<html></html>", now + 600);
+        assert_eq!(cache.len(), MAX_CACHED_RESOURCES);
+        // r1 was the least recently used; r0 survives because of the hit.
+        assert_eq!(
+            cache.get("p", "r1", "ui://p/r1", now + 700),
+            CacheLookup::Miss
+        );
+        assert!(matches!(
+            cache.get("p", "r0", "ui://p/r0", now + 700),
+            CacheLookup::Hit(_)
+        ));
+        assert_eq!(cache.invalidate_plugin("p"), MAX_CACHED_RESOURCES);
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn ui_resource_ttl_refetches_after_expiry() {
+        let (_directory, fixture, host) = fixture_host(super::fixture::FixtureMode::Full).await;
+        let id = resource_id_of(&host);
+        let reads = || fixture.resource_reads.load(Ordering::SeqCst);
+
+        let first = host.read_ui_resource("fixture", &id).await.unwrap();
+        assert_eq!(reads(), 1);
+        assert_eq!(host.read_ui_resource("fixture", &id).await.unwrap(), first);
+        assert_eq!(reads(), 1, "a hit must not read the plugin again");
+
+        host.inner
+            .resources
+            .write()
+            .unwrap()
+            .backdate("fixture", &id, RESOURCE_CACHE_TTL_MS + 1);
+        assert_eq!(host.read_ui_resource("fixture", &id).await.unwrap(), first);
+        assert_eq!(reads(), 2, "an expired entry must be refetched");
+        assert_eq!(host.inner.resources.read().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn patch_test_and_delete_invalidate_cached_resources() {
+        let (_directory, fixture, host) = fixture_host(super::fixture::FixtureMode::Full).await;
+        let id = resource_id_of(&host);
+        let reads = || fixture.resource_reads.load(Ordering::SeqCst);
+
+        host.read_ui_resource("fixture", &id).await.unwrap();
+        let after_first = reads();
+        host.read_ui_resource("fixture", &id).await.unwrap();
+        assert_eq!(reads(), after_first);
+        assert_eq!(host.inner.resources.read().unwrap().len(), 1);
+
+        // A rename still invalidates: the plugin may have been upgraded.
+        host.patch("fixture", Some("Renamed".into()), None)
+            .await
+            .unwrap();
+        assert_eq!(host.inner.resources.read().unwrap().len(), 0);
+        host.read_ui_resource("fixture", &id).await.unwrap();
+        assert_eq!(reads(), after_first + 1);
+
+        // A reconnect/test invalidates.
+        host.test("fixture").await.unwrap();
+        assert_eq!(host.inner.resources.read().unwrap().len(), 0);
+        host.read_ui_resource("fixture", &id).await.unwrap();
+        assert_eq!(reads(), after_first + 2);
+
+        // Disabling drops the cache and refuses a read before it can hit.
+        host.patch("fixture", None, Some(false)).await.unwrap();
+        assert_eq!(host.inner.resources.read().unwrap().len(), 0);
+        assert_eq!(
+            host.read_ui_resource("fixture", &id).await.unwrap_err(),
+            PluginError::Disabled
+        );
+        host.read_ui_resource("fixture", &id).await.unwrap_err();
+
+        // Re-enabling and deleting also invalidate.
+        host.patch("fixture", None, Some(true)).await.unwrap();
+        host.read_ui_resource("fixture", &id).await.unwrap();
+        assert_eq!(host.inner.resources.read().unwrap().len(), 1);
+        assert!(host.delete("fixture").await.unwrap());
+        assert_eq!(host.inner.resources.read().unwrap().len(), 0);
+        assert_eq!(
+            host.read_ui_resource("fixture", &id).await.unwrap_err(),
+            PluginError::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_resource_read_is_not_cached() {
+        let (_directory, fixture, host) =
+            fixture_host(super::fixture::FixtureMode::HostileResource).await;
+        let id = resource_id_of(&host);
+        let error = host.read_ui_resource("fixture", &id).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                PluginError::ResultTooLarge | PluginError::ResponseTooLarge
+            ),
+            "unexpected {error:?}"
+        );
+        assert_eq!(fixture.resource_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(host.inner.resources.read().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_full_session_budget_returns_a_typed_429_with_retry_after() {
+        let directory = tempfile::tempdir().unwrap();
+        let fixture = super::fixture::start(super::fixture::FixtureMode::Full).await;
+        let addr = free_loopback_addr();
+        let host = PluginHost::load(
+            directory.path().join("plugins.toml"),
+            "http://127.0.0.1:4173".into(),
+            Some(addr),
+        )
+        .unwrap();
+        host.add(
+            "fixture".into(),
+            "Fixture plugin".into(),
+            fixture.url.clone(),
+            true,
+        )
+        .await
+        .unwrap();
+        let mut tokens = Vec::new();
+        for _ in 0..crate::sandbox::MAX_SESSIONS {
+            tokens.push(
+                host.create_ui_session("fixture", "ui://weather/current")
+                    .unwrap()
+                    .token,
+            );
+        }
+        let error = host
+            .create_ui_session("fixture", "ui://weather/current")
+            .unwrap_err();
+        assert_eq!(
+            error,
+            PluginError::SandboxBusy {
+                retry_after_ms: crate::sandbox::SANDBOX_BUSY_RETRY_AFTER_MS
+            }
+        );
+        assert_eq!(error.class(), "sandbox_busy");
+        assert_eq!(
+            error.message(),
+            "The widget sandbox is busy. Retry in a moment."
+        );
+
+        let response = plugin_error_response(error);
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body = response_json(response).await;
+        assert_eq!(body["code"], "sandbox_busy");
+        assert_eq!(body["retry_after_ms"], 2000);
+        assert_eq!(
+            body["message"],
+            "The widget sandbox is busy. Retry in a moment."
+        );
+        assert_eq!(body["version"], eggui_core::API_VERSION);
+
+        // Releasing one session frees the slot immediately.
+        host.release_ui_session("fixture", &tokens[0]).unwrap();
+        host.create_ui_session("fixture", "ui://weather/current")
+            .unwrap();
+    }
+
     #[test]
     fn config_rejects_duplicates_non_loopback_and_missing_ports() {
         let directory = tempfile::tempdir().unwrap();
@@ -3207,6 +3936,7 @@ mod tests {
             parameters: json!({"type": "object"}),
             visibility: ToolVisibility::both(),
             ui: None,
+            annotations: ToolAnnotations::default(),
         };
         let result = parse_call_result(
             "p",
@@ -3251,6 +3981,7 @@ pub(crate) mod fixture {
         OversizedSchema,
         DuplicateNames,
         SixtyFiveTools,
+        UnlistedResource,
         Redirect,
         Slow,
         ModelOnly,
@@ -3263,6 +3994,7 @@ pub(crate) mod fixture {
         mode: FixtureMode,
         initialization: Arc<Mutex<Option<Value>>>,
         calls: Arc<AtomicUsize>,
+        resource_reads: Arc<AtomicUsize>,
         session_seen: Arc<Mutex<bool>>,
     }
 
@@ -3270,6 +4002,7 @@ pub(crate) mod fixture {
         pub url: String,
         pub initialization: Arc<Mutex<Option<Value>>>,
         pub calls: Arc<AtomicUsize>,
+        pub resource_reads: Arc<AtomicUsize>,
         pub session_seen: Arc<Mutex<bool>>,
         shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     }
@@ -3287,11 +4020,13 @@ pub(crate) mod fixture {
     pub async fn start(mode: FixtureMode) -> FixturePlugin {
         let initialization = Arc::new(Mutex::new(None));
         let calls = Arc::new(AtomicUsize::new(0));
+        let resource_reads = Arc::new(AtomicUsize::new(0));
         let session_seen = Arc::new(Mutex::new(false));
         let state = FixtureState {
             mode,
             initialization: initialization.clone(),
             calls: calls.clone(),
+            resource_reads: resource_reads.clone(),
             session_seen: session_seen.clone(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3309,6 +4044,7 @@ pub(crate) mod fixture {
             url: format!("http://{addr}/mcp"),
             initialization,
             calls,
+            resource_reads,
             session_seen,
             shutdown: Some(shutdown_tx),
         }
@@ -3343,7 +4079,8 @@ pub(crate) mod fixture {
                     "type": "object",
                     "properties": {"location": {"type": "string"}},
                     "required": ["location"]
-                }
+                },
+                "annotations": {"readOnlyHint": true, "idempotentHint": true}
             });
             if let Some(meta) = meta {
                 tool["_meta"] = meta;
@@ -3363,6 +4100,17 @@ pub(crate) mod fixture {
             "description": "Always fails.",
             "inputSchema": {"type": "object"}
         });
+        // Declared-only tools: each names a `ui://` URI that `resources/list`
+        // omits. One reads cleanly, one is served with a non-widget MIME, and
+        // one exceeds the 512 KiB cap.
+        let unlisted = |name: &str, uri: &str| {
+            json!({
+                "name": name,
+                "description": "Declared but unlisted fixture widget.",
+                "inputSchema": {"type": "object"},
+                "_meta": {"ui": {"resourceUri": uri}}
+            })
+        };
         match mode {
             FixtureMode::NoUi => vec![weather(None), echo],
             FixtureMode::ModelOnly => vec![weather(Some(json!({
@@ -3396,6 +4144,13 @@ pub(crate) mod fixture {
                 })
                 .collect(),
             FixtureMode::FailTool => vec![fail],
+            FixtureMode::UnlistedResource => vec![
+                weather(Some(json!({
+                    "ui": {"resourceUri": "ui://weather/unlisted"}
+                }))),
+                unlisted("wrong_mime", "ui://weather/unlisted-wrong-mime"),
+                unlisted("oversized", "ui://weather/unlisted-oversized"),
+            ],
             _ => vec![weather(Some(weather_meta)), echo],
         }
     }
@@ -3403,12 +4158,30 @@ pub(crate) mod fixture {
     fn resources(mode: FixtureMode) -> Vec<Value> {
         match mode {
             FixtureMode::NoUi => vec![],
+            // The declared URIs are served by `resources/read` but never listed.
+            FixtureMode::UnlistedResource => vec![],
             FixtureMode::UnknownMime => vec![json!({
                 "uri": "ui://weather/current",
                 "name": "Current weather",
                 "mimeType": "text/plain"
             })],
             _ => vec![ui_resource("ui://weather/current")],
+        }
+    }
+
+    /// The `resources/read` payload for one URI. The `UnlistedResource` mode
+    /// also serves a wrong-MIME and an oversized variant so the synthetic-id
+    /// path proves both validations before caching.
+    fn read_payload(mode: FixtureMode, uri: &str) -> (&'static str, String) {
+        match (mode, uri) {
+            (FixtureMode::UnlistedResource, "ui://weather/unlisted-wrong-mime") => {
+                ("text/plain", html(mode))
+            }
+            (FixtureMode::UnlistedResource, "ui://weather/unlisted-oversized") => {
+                ("text/html;profile=mcp-app", "x".repeat(600 * 1024))
+            }
+            (FixtureMode::UnknownMime, _) => ("text/plain", html(mode)),
+            _ => ("text/html;profile=mcp-app", html(mode)),
         }
     }
 
@@ -3464,18 +4237,16 @@ pub(crate) mod fixture {
             "tools/list" => json!({"tools": tools(state.mode)}),
             "resources/list" => json!({"resources": resources(state.mode)}),
             "resources/read" => {
+                state.resource_reads.fetch_add(1, Ordering::SeqCst);
                 let uri = payload
                     .pointer("/params/uri")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                let (mime_type, text) = read_payload(state.mode, uri);
                 json!({"contents": [{
                     "uri": uri,
-                    "mimeType": if state.mode == FixtureMode::UnknownMime {
-                        "text/plain"
-                    } else {
-                        "text/html;profile=mcp-app"
-                    },
-                    "text": html(state.mode)
+                    "mimeType": mime_type,
+                    "text": text
                 }]})
             }
             "tools/call" => {

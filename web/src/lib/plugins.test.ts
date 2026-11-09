@@ -2,9 +2,11 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import type { PluginTool, WidgetPart } from './api';
 import {
   boundedJsonPreview,
+  consentMessage,
   derivePluginId,
   fallbackTable,
   isDestructiveTool,
+  isLoopbackHost,
   liveWidgetPart,
   MAX_MESSAGE_WIDGETS,
   parseWidgetParts,
@@ -12,6 +14,7 @@ import {
   pluginDomains,
   pluginDomainsSummary,
   pluginLabel,
+  toolSafetyLabel,
   validPluginId
 } from './plugins';
 
@@ -88,6 +91,77 @@ describe('plugin safety helpers', () => {
     expect(isDestructiveTool('weather', 'Writes a booking')).toBe(true);
   });
 
+  it('gives destructiveHint precedence over the name heuristic', () => {
+    expect(isDestructiveTool('get_weather', '', { destructiveHint: true })).toBe(true);
+    expect(isDestructiveTool('get_weather', '', { destructiveHint: false })).toBe(false);
+    // `false` is not proof of safety: the heuristic still applies.
+    expect(isDestructiveTool('delete_booking', '', { destructiveHint: false })).toBe(true);
+  });
+
+  it('lets readOnlyHint override a destructive-looking name', () => {
+    expect(isDestructiveTool('delete_booking', 'Deletes a booking', { readOnlyHint: true })).toBe(false);
+    expect(isDestructiveTool('get_weather', '', { readOnlyHint: false })).toBe(false);
+  });
+
+  it('lets destructiveHint win when both hints are declared', () => {
+    expect(isDestructiveTool('get_weather', '', {
+      readOnlyHint: true,
+      destructiveHint: true
+    })).toBe(true);
+  });
+
+  it('ignores malformed annotation values', () => {
+    // The wire type is boolean, but never trust a malformed payload.
+    expect(isDestructiveTool('get_weather', '', { destructiveHint: 'true' } as never)).toBe(false);
+    expect(isDestructiveTool('delete_booking', '', { readOnlyHint: 'true' } as never)).toBe(true);
+  });
+
+  it('labels the effective consent class', () => {
+    expect(toolSafetyLabel(true, false)).toBe('Consequential');
+    expect(toolSafetyLabel(false, true)).toBe('Read-only');
+    expect(toolSafetyLabel(true, true)).toBe('Consequential');
+    expect(toolSafetyLabel(false, false)).toBe('Not declared read-only');
+  });
+
+  it('composes bounded multi-line consent copy with the scope visible', () => {
+    const message = consentMessage({
+      pluginName: 'Fixture weather',
+      tool: 'get_weather',
+      label: 'Read-only',
+      domains: ['https://api.example.com'],
+      preview: '{"location":"Berlin"}',
+      destructive: false
+    });
+    expect(message).toContain('“Fixture weather” widget wants to call “get_weather”');
+    expect(message).toContain('Safety: Read-only');
+    expect(message).toContain('Declared network domains: https://api.example.com');
+    expect(message).toContain('Allow once');
+    expect(message).toContain('Allow in this chat');
+    expect(message).toContain('{"location":"Berlin"}');
+
+    const destructive = consentMessage({
+      pluginName: 'Fixture weather',
+      tool: 'delete_booking',
+      label: 'Consequential',
+      domains: [],
+      preview: '{}',
+      destructive: true
+    });
+    expect(destructive).toContain('Safety: Consequential');
+    expect(destructive).toContain('allowed once');
+    expect(destructive).not.toContain('Allow in this chat');
+
+    const bounded = consentMessage({
+      pluginName: 'x'.repeat(400),
+      tool: 'y'.repeat(400),
+      label: 'Consequential',
+      domains: Array.from({ length: 16 }, () => `https://${'d'.repeat(200)}.example`),
+      preview: 'z'.repeat(2_000),
+      destructive: true
+    });
+    expect(Array.from(bounded).length).toBeLessThanOrEqual(2_600);
+  });
+
   it('redacts secret-looking keys and truncates previews', () => {
     const preview = boundedJsonPreview({ location: 'Berlin', api_token: 'secret-value', nested: { password: 'hunter2' } });
     expect(preview).toContain('"location": "Berlin"');
@@ -95,6 +169,28 @@ describe('plugin safety helpers', () => {
     expect(preview).not.toContain('secret-value');
     expect(preview).not.toContain('hunter2');
     expect(boundedJsonPreview({ blob: 'x'.repeat(4_000) }, 100)).toContain('truncated');
+  });
+
+  it('accepts only the four loopback host forms', () => {
+    for (const host of ['127.0.0.1', '::1', '[::1]', 'localhost', ' 127.0.0.1 ', 'LOCALHOST']) {
+      expect(isLoopbackHost(host), host).toBe(true);
+    }
+    for (const host of [
+      '192.168.1.20',
+      '10.0.0.5',
+      '172.16.4.2',
+      '127.0.0.2',
+      '0.0.0.0',
+      '::2',
+      '[::2]',
+      'eggui.local',
+      'example.com',
+      'localhost.example.com',
+      'localhost.',
+      ''
+    ]) {
+      expect(isLoopbackHost(host), host).toBe(false);
+    }
   });
 
   it('derives a valid plugin id from a name', () => {

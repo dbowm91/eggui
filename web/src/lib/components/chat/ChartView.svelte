@@ -15,9 +15,10 @@
     type ChartSpec
   } from '../../chart-spec';
   import { AttachmentLoadError, loadAttachmentBytes } from '../../data/attachment-cache';
-  import { chartWidgetIdentity } from '../../data/snapshot';
+  import { chartWidgetIdentity, type ChartWidgetIdentity } from '../../data/snapshot';
   import { MAX_INPUT_BYTES, dataFormatForAttachment, type DataQuery } from '../../data/transform';
   import { computeData } from '../../data/worker-client';
+  import { Copy, FileJson, MessageSquare, X } from '@lucide/svelte';
   import AreaChart from './AreaChart.svelte';
   import BarChart from './BarChart.svelte';
   import ChartSkeleton from './ChartSkeleton.svelte';
@@ -31,6 +32,7 @@
     messageId = '',
     attachments = [],
     fenceIndex,
+    identity: providedIdentity = null,
     allowSnapshot = false
   }: {
     raw: string;
@@ -38,6 +40,8 @@
     messageId?: string;
     attachments?: ChartAttachment[];
     fenceIndex?: number;
+    /** Pre-computed identity for a chart inside a `ui` fence. */
+    identity?: ChartWidgetIdentity | null;
     allowSnapshot?: boolean;
   } = $props();
 
@@ -64,8 +68,9 @@
   const parsed = $derived(parseChartSpec(raw));
   const query = $derived(parsed.ok ? parsed.spec.query : null);
   const identity = $derived(
-    parsed.ok && parsed.spec.query && messageId && typeof fenceIndex === 'number' && fenceIndex >= 0
-      ? chartWidgetIdentity(fenceIndex, raw)
+    parsed.ok && parsed.spec.query && messageId
+      ? providedIdentity
+        ?? (typeof fenceIndex === 'number' && fenceIndex >= 0 ? chartWidgetIdentity(fenceIndex, raw) : null)
       : null
   );
   const attachmentId = $derived(query?.source.attachment_id ?? '');
@@ -226,6 +231,54 @@
   function copySpec() {
     void app.copyMessage(raw.trim());
   }
+
+  const MAX_FEEDBACK_BYTES = 4 * 1024;
+  const MAX_FEEDBACK_SPEC_BYTES = 2 * 1024;
+
+  /** UTF-8 byte cap that never splits a code point. */
+  function truncateFeedback(value: string, limit: number): string {
+    if (typeof TextEncoder === 'undefined') return value.slice(0, limit);
+    const encoder = new TextEncoder();
+    if (encoder.encode(value).byteLength <= limit) return value;
+    let result = '';
+    let bytes = 0;
+    for (const character of Array.from(value)) {
+      const size = encoder.encode(character).byteLength;
+      if (bytes + size > limit) break;
+      result += character;
+      bytes += size;
+    }
+    return result;
+  }
+
+  function insertFeedback(text: string): void {
+    app.insertWidgetText(truncateFeedback(text, MAX_FEEDBACK_BYTES), { append: true });
+  }
+
+  function boundedError(value: string): string {
+    return truncateFeedback(value.replace(/\s+/g, ' ').trim().replace(/\.$/, ''), 300)
+      || 'an unknown error';
+  }
+
+  function askAboutParseError(): void {
+    if (parsed.ok) return;
+    const spec = truncateFeedback(raw, MAX_FEEDBACK_SPEC_BYTES);
+    insertFeedback(
+      `The chart failed with: ${boundedError(parsed.error.message)}.\n\nChart spec:\n\`\`\`chart\n${spec}\n\`\`\`\n\nPlease correct the chart.`
+    );
+  }
+
+  function askAboutQuery(): void {
+    if (!parsed.ok || !parsed.spec.query) return;
+    const failed = queryState.status === 'error';
+    const heading = failed
+      ? `The chart query failed with: ${boundedError(queryState.error)}.`
+      : 'The chart query returned no rows.';
+    const query = truncateFeedback(JSON.stringify(parsed.spec.query), MAX_FEEDBACK_SPEC_BYTES);
+    insertFeedback(
+      `${heading}\n\nSource: ${sourceName}\n\nQuery:\n\`\`\`json\n${query}\n\`\`\`\n\nPlease correct the query.`
+    );
+  }
 </script>
 
 {#if !parsed.ok}
@@ -237,14 +290,41 @@
   {:else}
     <figure class="chart-view chart-view--error">
       <figcaption>
-        <span class="chart-kicker">Chart</span>
-        <p class="chart-title">Chart unavailable</p>
+        <div class="chart-caption-text">
+          <span class="chart-kicker">Chart</span>
+          <p class="chart-title">Chart unavailable</p>
+        </div>
+        <div class="chart-actions chart-actions--always">
+          <button
+            class="btn btn--ghost btn--icon btn--sm"
+            type="button"
+            aria-label="Ask about this"
+            title="Ask about this"
+            onclick={askAboutParseError}
+          >
+            <MessageSquare class="icon-sm" aria-hidden="true" />
+          </button>
+          <button
+            class="btn btn--ghost btn--icon btn--sm"
+            type="button"
+            aria-label="Copy chart spec"
+            title="Copy spec"
+            onclick={copySpec}
+          >
+            <FileJson class="icon-sm" aria-hidden="true" />
+          </button>
+          <button
+            class="btn btn--ghost btn--icon btn--sm"
+            type="button"
+            aria-label="Dismiss"
+            title="Dismiss"
+            onclick={() => { dismissed = true; }}
+          >
+            <X class="icon-sm" aria-hidden="true" />
+          </button>
+        </div>
       </figcaption>
       <p class="chart-error-message">{parsed.error.message}</p>
-      <div class="chart-toolbar">
-        <button class="btn btn--ghost btn--sm" type="button" onclick={copySpec}>Copy spec</button>
-        <button class="btn btn--ghost btn--sm" type="button" onclick={() => { dismissed = true; }}>Dismiss</button>
-      </div>
       {#if raw.length <= 8_000}
         <details class="chart-table-toggle">
           <summary>Raw chart spec</summary>
@@ -259,17 +339,35 @@
 {:else}
   <figure class="chart-view">
     <figcaption>
-      <span class="chart-kicker">{CHART_TYPE_LABELS[parsed.spec.type]} chart</span>
-      <p class="chart-title">{parsed.spec.title}</p>
-      {#if parsed.spec.subtitle}
-        <p class="chart-subtitle">{parsed.spec.subtitle}</p>
-      {/if}
+      <div class="chart-caption-text">
+        <span class="chart-kicker">{CHART_TYPE_LABELS[parsed.spec.type]} chart</span>
+        <p class="chart-title">{parsed.spec.title}</p>
+        {#if parsed.spec.subtitle}
+          <p class="chart-subtitle">{parsed.spec.subtitle}</p>
+        {/if}
+      </div>
+      <div class="chart-actions">
+        <button
+          class="btn btn--ghost btn--icon btn--sm"
+          type="button"
+          aria-label="Copy data"
+          title="Copy data"
+          onclick={copyData}
+          disabled={!effectiveSpec}
+        >
+          <Copy class="icon-sm" aria-hidden="true" />
+        </button>
+        <button
+          class="btn btn--ghost btn--icon btn--sm"
+          type="button"
+          aria-label="Copy chart spec"
+          title="Copy spec"
+          onclick={copySpec}
+        >
+          <FileJson class="icon-sm" aria-hidden="true" />
+        </button>
+      </div>
     </figcaption>
-
-    <div class="chart-toolbar">
-      <button class="btn btn--ghost btn--sm" type="button" onclick={copyData} disabled={!effectiveSpec}>Copy data</button>
-      <button class="btn btn--ghost btn--sm" type="button" onclick={copySpec}>Copy spec</button>
-    </div>
 
     {#if parsed.spec.query}
       <p class="chart-source">Source: {sourceName} · computed locally</p>
@@ -292,6 +390,18 @@
       {:else}
         <PieChart spec={effectiveSpec} {locale} />
       {/if}
+    {/if}
+
+    {#if parsed.spec.query && (queryError || (queryState.status === 'ready' && queryState.rows.length === 0))}
+      {#if !queryError}
+        <p class="chart-note">The query returned no rows.</p>
+      {/if}
+      <div class="chart-feedback-row">
+        <button class="btn btn--ghost btn--sm" type="button" onclick={askAboutQuery}>
+          <MessageSquare class="icon-sm" aria-hidden="true" />
+          Ask about this
+        </button>
+      </div>
     {/if}
 
     {#if warnings.length}
@@ -326,12 +436,11 @@
             </tbody>
           </table>
         </div>
-        <div class="inline-actions chart-table-actions">
-          <button class="btn btn--secondary btn--sm" type="button" onclick={copyData}>Copy full data</button>
-          {#if table.truncated}
-            <span class="hint">The table shows the first {table.rows.length.toLocaleString(locale)} rows; copy gets all {table.total.toLocaleString(locale)}.</span>
-          {/if}
-        </div>
+        {#if table.truncated}
+          <p class="chart-note">
+            The table shows the first {table.rows.length.toLocaleString(locale)} rows; copy gets all {table.total.toLocaleString(locale)}.
+          </p>
+        {/if}
       </details>
     {/if}
 
