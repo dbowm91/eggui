@@ -263,12 +263,16 @@ test('connection API stores only a secret reference and supports edits and remov
 
 
 test('connection model browser discovers models and keeps favorite/default choices', async ({ page, request }) => {
+  // Derive the count from the fixture so adding a scripted model cannot break
+  // this assertion the way a hardcoded literal would.
+  const catalog = await (await request.get('http://127.0.0.1:4174/v1/models')).json() as { data: unknown[] };
+  const modelCount = catalog.data.length;
   const connection = await createConnection(request, `Model browser ${Date.now()}`);
   await page.goto('/#/connections');
   const card = page.locator('.connection-card').filter({ has: page.getByRole('heading', { name: connection.name, exact: true }) });
   await card.getByRole('button', { name: 'Test & discover' }).click();
-  await expect(page.getByText(/19 models found/)).toBeVisible({ timeout: 10_000 });
-  await card.getByRole('button', { name: /Models \(19\)/ }).click();
+  await expect(page.getByText(new RegExp(`${modelCount} models found`))).toBeVisible({ timeout: 10_000 });
+  await card.getByRole('button', { name: new RegExp(`Models \\(${modelCount}\\)`) }).click();
   await card.getByRole('button', { name: 'Add fixture-model to favorites' }).click();
   await expect(card.getByRole('button', { name: 'Remove fixture-model from favorites' })).toBeVisible();
   await card.locator('.model-row').filter({ hasText: 'fixture-model' }).getByRole('button', { name: 'Set default' }).click();

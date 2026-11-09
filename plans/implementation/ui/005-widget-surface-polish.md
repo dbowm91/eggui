@@ -1,6 +1,6 @@
 # In-chat UI Milestone 005 — Widget surface polish
 
-Status: **proposed — not authorized** (2026-11-09). This document plans the work; it does not authorize implementation. No implementation has begun.
+Status: **closed** (2026-11-09) with known limits. See the [closure record](../../closure/ui/005-status.md).
 
 Repository baseline: `f068987` on `main` (2026-11-09), schema 14, export format 5, one additive `model_plugins` column from M004.
 
