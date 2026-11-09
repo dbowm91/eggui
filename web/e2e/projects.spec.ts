@@ -321,6 +321,11 @@ test.describe('390px project layout', () => {
     await dialog.getByRole('button', { name: /Change project icon/ }).click();
     await expect(dialog.locator('.project-icon-picker')).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
+    // Icon and color render through data attributes, never an inline style.
+    expect(await dialog.locator('.project-icon').first().getAttribute('style')).toBeNull();
+    const axe = await new AxeBuilder({ page }).include('[role="dialog"]').analyze();
+    const serious = axe.violations.filter(violation => violation.impact === 'critical' || violation.impact === 'serious');
+    expect(serious, JSON.stringify(serious.map(violation => ({ id: violation.id, impact: violation.impact })))).toEqual([]);
     await page.screenshot({ path: resolve(evidence, 'project-settings-390.png'), fullPage: true });
     await dialog.getByRole('button', { name: 'Cancel' }).click();
     await expect(page.getByRole('dialog', { name: 'Project settings' })).toHaveCount(0);

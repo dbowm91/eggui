@@ -1,6 +1,6 @@
 # Chat Milestone 007 — Projects as first-class workspaces
 
-Status: **blocked** — hard dependency Chat M006 is not closed. [ADR-0012](../../adrs/ADR-0012-project-identity-and-project-instructions.md) is accepted, so the project identity and project-instruction decisions are settled; implementation may begin only after M006 closes and the baseline is rechecked.
+Status: **closed** (2026-11-09) at implementation commit `41deeb3`; see the [closure record](../../closure/chat/007-status.md). The hard dependency Chat M006 is closed in the same commit. [ADR-0012](../../adrs/ADR-0012-project-identity-and-project-instructions.md) is accepted, so the project identity and project-instruction decisions are settled.
 
 Repository baseline at planning: `7c1c858` on `main` (2026-11-09), schema 14, export format 5. Baseline gates: 319 Rust tests, 399 web tests, 48 Playwright tests on Chromium. Reassess immediately before implementation; M006 will move the sidebar and app-state files.
 

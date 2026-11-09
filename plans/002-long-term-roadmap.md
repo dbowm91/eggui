@@ -34,11 +34,11 @@ Phase exit: deployable local package with fault-tested upgrades and no mandatory
 
 Chat M005 modernized the everyday chat workspace without changing the frontend/backend contract: readable type and contrast, a responsive shell and drawer, routed deep links, a componentized chat surface, accessible conversation and model controls, clearer feedback, and a settings/onboarding pass. Chat M004, Provider M003, and Integration M001–M006 are closed; Integration M006 and M007 are closed with known limits under ADR-0006/ADR-0007. The Provider M002 live Go smoke is still outstanding and does not block Chat M005.
 
-## Sidebar and project workspaces — planned
+## Sidebar and project workspaces — shipped
 
-Chat M006 (ready) makes the desktop sidebar resizable with a persisted width, three independently collapsible sections in the order Pinned, Projects, Recents, one undated Recents list with an 8/all toggle over the first 100 loaded conversations, and an icon-only pin on each chat row. No schema, API, or export change.
+Chat M006 (closed at `41deeb3`) made the desktop sidebar resizable with a persisted width, three independently collapsible sections in the order Pinned, Projects, Recents, one undated Recents list with an 8/all toggle over the first 100 loaded conversations, and an icon-only pin on each chat row. No schema, API, or export change.
 
-Chat M007 (blocked on M006; [ADR-0012](adrs/ADR-0012-project-identity-and-project-instructions.md)) makes projects first-class: project pin, icon, and color; project rows with new chat, rename, settings, and delete; the existing project memory modes surfaced in settings; and bounded project instructions captured in a per-run snapshot. Schema 15 and export format 6 follow. Deleting a project keeps its chats. Chat-level icons, per-project model/tool defaults, project sharing, and conversation pagination remain out of scope.
+Chat M007 (closed at `41deeb3`; [ADR-0012](adrs/ADR-0012-project-identity-and-project-instructions.md)) made projects first-class: project pin, icon, and color; project rows with new chat, rename, settings, and delete; the existing project memory modes surfaced in settings; and bounded project instructions captured in a per-run snapshot. Schema 15 and export format 6 follow. Deleting a project keeps its chats. Chat-level icons, per-project model/tool defaults, project sharing, and conversation pagination remain out of scope.
 
 ## Phase 4 — Owner-controlled memory and incognito (M001–M003 closed)
 

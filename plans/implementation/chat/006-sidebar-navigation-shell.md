@@ -1,6 +1,6 @@
 # Chat Milestone 006 — Sidebar navigation shell
 
-Status: **ready** (2026-11-09). No hard dependency; [ADR-0003](../../adrs/ADR-0003-frontend-design-system-and-accessible-primitives.md) is accepted. Chat M007 has a hard dependency on this plan and must not begin until M006 closes.
+Status: **closed** (2026-11-09) at implementation commit `41deeb3`; see the [closure record](../../closure/chat/006-status.md). No hard dependency; [ADR-0003](../../adrs/ADR-0003-frontend-design-system-and-accessible-primitives.md) is accepted. Chat M007 depended on this plan and landed in the same commit.
 
 Repository baseline: `7c1c858` on `main` (2026-11-09), schema 14, export format 5. Baseline gates are green: 319 Rust tests, 399 web tests, 48 Playwright tests on Chromium.
 

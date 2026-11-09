@@ -1,6 +1,6 @@
 # Chat Experience Roadmap
 
-Status: M001 through M005 closed; M006 ready; M007 blocked on M006.
+Status: M001 through M007 closed at implementation commit `41deeb3`; M006 and M007 are recorded in their closure records.
 Refs: `plans/000-long-term-specification.md`, `plans/001-terminology-and-domain-model.md`, ADR-0001, ADR-0003, ADR-0012.
 
 ## Purpose / owner
@@ -13,7 +13,7 @@ UI must not mark an interrupted stream complete; stop is idempotent; latency-sen
 
 ## State / dependencies
 
-M001 is closed against Foundation, Provider and Persistence M001. M002 hard: Chat M001 and Persistence M001; interface: Provider capability flags for reasoning/attachments. M006 has no hard dependency and is ready. M007 hard: Chat M006 and ADR-0012; interface: the shipped Memory M001–M003 project memory modes and the Chat M004 conversation-instruction snapshot pattern.
+M001 is closed against Foundation, Provider and Persistence M001. M002 hard: Chat M001 and Persistence M001; interface: Provider capability flags for reasoning/attachments. M006 had no hard dependency. M007 hard: Chat M006 and ADR-0012, both satisfied; interface: the shipped Memory M001–M003 project memory modes and the Chat M004 conversation-instruction snapshot pattern.
 
 ## Milestones
 
@@ -22,8 +22,8 @@ M001 is closed against Foundation, Provider and Persistence M001. M002 hard: Cha
 - **M003 — Chat-first workspace** (polish; closed). Default screen is the conversation workspace. Connections are secondary. Existing explicit Eggsearch controls stay in the chat column. See `plans/closure/chat/003-status.md`.
 - **M004 — Per-conversation instructions** (capability; closed). One owner-written instruction field, sent as its own system message on later runs, kept separate from untrusted web evidence. See `plans/closure/chat/004-status.md`.
 - **M005 — Modern workspace overhaul** (polish; closed). Readable typography, responsive shell and drawer, routed deep links, componentized chat surface, accessible model and conversation controls, clearer feedback, and a settings/onboarding pass. No API, schema, run, or search semantics change. See `plans/closure/chat/005-status.md`.
-- **M006 — Sidebar navigation shell** (polish; ready). A draggable, persisted desktop width; Pinned, Projects, and Recents as independent collapsible sections; one undated Recents list with an 8/all toggle over the first 100 loaded conversations; and an icon-only pin on each chat row. No schema, API, export, event, provider, or CSP change. See `plans/implementation/chat/006-sidebar-navigation-shell.md`.
-- **M007 — Projects as first-class workspaces** (capability; blocked on M006). Project pin, icon, and color; project rows with new chat, rename, settings, and delete; project instructions applied to future runs through a run snapshot; the existing project memory modes surfaced in project settings; schema 15 and export format 6. Deleting a project keeps its chats, per the owner decision. No chat-level icons or per-project model/tool defaults. See `plans/implementation/chat/007-projects-as-first-class-workspaces.md` and [ADR-0012](../adrs/ADR-0012-project-identity-and-project-instructions.md).
+- **M006 — Sidebar navigation shell** (polish; closed at `41deeb3`). A draggable, persisted desktop width; Pinned, Projects, and Recents as independent collapsible sections; one undated Recents list with an 8/all toggle over the first 100 loaded conversations; and an icon-only pin on each chat row. No schema, API, export, event, provider, or CSP change. See `plans/implementation/chat/006-sidebar-navigation-shell.md`.
+- **M007 — Projects as first-class workspaces** (capability; closed at `41deeb3`). Project pin, icon, and color; project rows with new chat, rename, settings, and delete; project instructions applied to future runs through a run snapshot; the existing project memory modes surfaced in project settings; schema 15 and export format 6. Deleting a project keeps its chats, per the owner decision. No chat-level icons or per-project model/tool defaults. See `plans/implementation/chat/007-projects-as-first-class-workspaces.md` and [ADR-0012](../adrs/ADR-0012-project-identity-and-project-instructions.md).
 
 ## User-visible exit / risks
 
