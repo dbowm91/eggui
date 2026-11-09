@@ -93,3 +93,7 @@ CSP console: the sidebar, resize, section, and pin flows raise no console error 
 ## Recommendation
 
 `closed`. The four owner-visible gates — width persistence, section persistence, undated Recents with reveal, and pin without navigation — are covered by the browser suite, and no schema, API, export, event, part, route, provider, or CSP contract changed.
+
+## Superseded by Chat M008 (2026-11-09)
+
+Chat M008 removed the `All chats` chip, the `selectedFolderId` filter, and the project name on the Recents meta line that this record describes, so Recents is always global and every chat row is one line. The resizable width, the three collapsible sections, the undated Recents list with Show more/less, and the icon-only row pin are unchanged. See [Chat M008](008-status.md).
