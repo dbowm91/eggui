@@ -1,6 +1,6 @@
 # In-chat UI Roadmap
 
-Status: M001–M004 closed with known limits (2026-11-08). No further milestone in this subsystem is authorized. Closure records: [M001](../closure/ui/001-status.md), [M002](../closure/ui/002-status.md), [M003](../closure/ui/003-status.md), [M004](../closure/ui/004-status.md).
+Status: M001–M004 closed with known limits (2026-11-08). M005–M007 are **proposed** (2026-11-09) from an owner-requested implementation review and are **not authorized for implementation**; their plans are drafts, not active work. Closure records: [M001](../closure/ui/001-status.md), [M002](../closure/ui/002-status.md), [M003](../closure/ui/003-status.md), [M004](../closure/ui/004-status.md).
 
 Refs: [`plans/000-long-term-specification.md`](../000-long-term-specification.md), [`plans/001-terminology-and-domain-model.md`](../001-terminology-and-domain-model.md), [`plans/002-long-term-roadmap.md`](../002-long-term-roadmap.md), [ADR-0010](../adrs/ADR-0010-in-chat-charts-widgets-and-plugins.md), [`architecture/in-chat-ui.md`](../../architecture/in-chat-ui.md).
 
@@ -20,8 +20,13 @@ A chart or widget must never mark a run complete, change branch semantics, or hi
 | M002 Native widget catalog | M001 closed | A2UI v1.0 schemas; design-system primitives | Closed; additive, no new event/part/API/DB |
 | M003 Tabular data and snapshots | M001 closed; Attachments M001 closed | `provider_content`; attachment read route; export format | Closed; migration 0013 (`message_widget_snapshots`), export format 4 |
 | M004 MCP Apps host | M001 closed; ADR-0010 accepted | Integration M002's bounded-loop pattern; Provider M003 (closed) | Closed; migration 0014 (`model_plugins`, default off), `widget_ready` event, `widget` part, second listener, export format 5 |
+| M005 Widget surface polish | M001–M004 closed; ADR-0010, ADR-0003 | Chart/widget/plugin renderers; sandbox resource payload | Proposed; no schema/API/export/CSP change |
+| M006 Widget host lifecycle | M004 closed | Sandbox sessions; `AppBridge`; plugin discovery | Proposed; soft after M005 (shared components) |
+| M007 Widget data and feedback | M003 and M004 closed | `provider_content`; snapshot table; data worker | Proposed; soft after M005/M006 |
 
 M002 and M003 were independent after M001. M004 reused the frozen segment boundary and did not reuse the M002 catalog for plugin HTML.
+
+M005–M007 are one review-driven hardening line, not a new capability line. M005 is presentation-only and should land first; M006 and M007 touch the same render path and snapshot plumbing and should land in that order if the owner authorizes more than one.
 
 ## Milestones
 
@@ -29,6 +34,9 @@ M002 and M003 were independent after M001. M004 reused the frozen segment bounda
 - **M002 — Native widget catalog** (capability; closed with known limits). A2UI v1.0 JSONL subset, `eggui.native/1` catalog (17 components), native Svelte rendering, data binding, confirmed actions, and segment-level failure. See [`plans/implementation/ui/002-native-widget-catalog.md`](../implementation/ui/002-native-widget-catalog.md) and the [closure record](../closure/ui/002-status.md).
 - **M003 — Tabular data and snapshots** (capability; closed with known limits). A bounded attachment profile, a declarative transform spec, a pure-JS data worker, a snapshot table, and export fidelity for query-backed charts. See [`plans/implementation/ui/003-tabular-data-and-snapshots.md`](../implementation/ui/003-tabular-data-and-snapshots.md) and the [closure record](../closure/ui/003-status.md).
 - **M004 — MCP Apps host** (capability; closed with known limits). Loopback plugin configuration, a server-owned hardened MCP client, namespaced tool advertisement, `widget_ready` event and `widget` part, a second-origin sandbox proxy, `AppBridge`, consent, and fixture/hostile coverage. See [`plans/implementation/ui/004-mcp-apps-host.md`](../implementation/ui/004-mcp-apps-host.md) and the [closure record](../closure/ui/004-status.md).
+- **M005 — Widget surface polish** (polish; proposed, not authorized). One chart action surface; pattern-consistent legends and pie slices; a theme-aware base style so an unstyled plugin widget is legible; touched-state validation; compact plugin chrome with `prefers_border` and a declared domain; dialog-correct fullscreen; conflict-preserving native surface updates; numeric table formatting and lazy full tables. No schema, event, part, route, CSP, or provider-context change. See [`plans/implementation/ui/005-widget-surface-polish.md`](../implementation/ui/005-widget-surface-polish.md).
+- **M006 — Widget host lifecycle and trust** (correctness; proposed, not authorized). Lazy mounting and a bounded mounted set; a raised session budget with typed busy/retry; resource-cache TTL and invalidation; a shared client HTML cache; a closed-by-plugin state; one mount per widget per run; tool-annotation consent with once/chat scope; link throttling; widget logging and session/cache tracing; tool-declared resources that are not in `resources/list`; an explicit localhost-only message. No schema, event, part, route, CSP, or export change. See [`plans/implementation/ui/006-widget-host-lifecycle.md`](../implementation/ui/006-widget-host-lifecycle.md).
+- **M007 — Widget data and model feedback** (capability / context correctness; proposed, not authorized). A bounded computed-chart summary in the next provider request; A2UI `Chart` snapshots; worker parse caching and in-flight deduplication; snapshot-write retry; "Ask about this" draft insertion for failures; a catalog/prompt parity test. No schema or export bump. See [`plans/implementation/ui/007-widget-data-feedback.md`](../implementation/ui/007-widget-data-feedback.md).
 
 ## User-visible exit / risks
 
@@ -44,7 +52,8 @@ Residual risks:
 - **Third-party plugin review.** Plugin widgets are arbitrary code. The first release is loopback-only, credential-free, and fixture-first; remote/stdio plugins need a new ADR.
 - **Data fidelity.** A wrong transform can produce a wrong chart. The source label, query disclosure, and snapshot are present; a missing snapshot falls back to the attachment or a visible data-unavailable note.
 - **Scope drift.** The catalog is closed and versioned; additions require a catalog revision.
+- **Review findings remain shipped limits until authorized.** Until M005–M007 are authorized, an unstyled plugin widget can be unreadable in dark mode, charts show duplicate copy controls, pie charts rely on color, long conversations can exhaust the sandbox session table, and the model never sees computed chart rows or query errors.
 
 ## Out of scope
 
-A public marketplace, remote or stdio plugin execution, OAuth, plugin credentials in v1, a general Python/JS runtime, a shell, filesystem access for widgets, arbitrary model HTML, model comparison, RAG, voice, or a CSP weakening. A plugin that needs any of these is a future track.
+A public marketplace, remote or stdio plugin execution, OAuth, plugin credentials in v1, a general Python/JS runtime, a shell, filesystem access for widgets, arbitrary model HTML, model comparison, RAG, voice, or a CSP weakening. A plugin that needs any of these is a future track. `ui/update-model-context` remains rejected in v1; accepting it is a model-context capability that requires a new ADR and is not part of M005–M007.
