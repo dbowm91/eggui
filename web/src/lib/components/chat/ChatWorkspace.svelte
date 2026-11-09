@@ -182,6 +182,11 @@
 
       <div class="chat-footer">
         <div class="chat-footer-inner">
+          {#if !app.selectedConversationId && app.draftFolder}
+            <p class="draft-project-hint">
+              New chat in <strong>{app.draftFolder.name}</strong>
+            </p>
+          {/if}
           <Composer />
         </div>
       </div>

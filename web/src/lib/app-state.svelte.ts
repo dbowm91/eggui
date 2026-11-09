@@ -4,6 +4,7 @@ import {
   clearMemories as clearMemoriesApi,
   connections as fetchConnections,
   conversations as fetchConversations,
+  conversationsInFolder as fetchConversationsInFolder,
   searchMessages,
   rebuildSearchIndex,
   rebuildMemoryIndex as rebuildMemoryIndexApi,
@@ -112,6 +113,9 @@ import { theme } from './theme.svelte';
 import { renderMarkdown } from './markdown';
 import { splitDeepResearchMention } from './tools';
 import {
+  PROJECT_CHAT_PREVIEW,
+  PROJECT_CHAT_STEP,
+  PROJECT_HOME_PAGE,
   applySidebarWidth,
   browserStorage,
   clampSidebarWidth,
@@ -253,8 +257,19 @@ export class AppState {
 
   conversations = $state<Conversation[]>([]);
   folders = $state<Folder[]>([]);
-  selectedFolderId = $state<string | null>(null);
   showArchived = $state(false);
+
+  /** Project that will own the next chat created from the blank composer. */
+  draftFolderId = $state<string | null>(null);
+  /** Session-only sidebar expansion: project id → number of chats shown. */
+  projectChatLimits = $state<Record<string, number>>({});
+
+  projectHomeId = $state('');
+  projectHomeChats = $state<Conversation[]>([]);
+  projectHomeLoading = $state(false);
+  projectHomeExhausted = $state(false);
+  projectHomeError = $state('');
+  private projectHomeRequest = 0;
 
   sidebarWidth = $state(readSidebarWidth(browserStorage()));
   sidebarSections = $state<SidebarSectionState>(readSidebarSections(browserStorage()));
@@ -453,9 +468,7 @@ export class AppState {
   }
 
   get activeConversations(): Conversation[] {
-    return this.conversations.filter(item =>
-      !item.archived && (!this.selectedFolderId || item.folder_id === this.selectedFolderId)
-    );
+    return this.conversations.filter(item => !item.archived);
   }
 
   get pinnedConversations(): Conversation[] {
@@ -484,6 +497,21 @@ export class AppState {
     return this.folders
       .filter(folder => folder.pinned === pinned)
       .sort((left, right) => left.name.localeCompare(right.name, undefined, { sensitivity: 'base' }));
+  }
+
+  /** One project's loaded chats, newest first, for the inline sidebar expansion. */
+  projectChats(folderId: string): Conversation[] {
+    return this.conversations
+      .filter(item => item.folder_id === folderId && !item.archived)
+      .sort((left, right) => right.updated_at_ms - left.updated_at_ms);
+  }
+
+  get draftFolder(): Folder | null {
+    return this.draftFolderId ? this.folders.find(folder => folder.id === this.draftFolderId) ?? null : null;
+  }
+
+  get canStartChat(): boolean {
+    return this.online && Boolean(this.selectedConnectionId) && Boolean(this.selectedModelId);
   }
 
   get currentConversation(): Conversation | null {
@@ -1156,6 +1184,11 @@ export class AppState {
       document.title = 'Settings · EggUI';
       return;
     }
+    if (route.name === 'project') {
+      const folder = this.folders.find(item => item.id === route.folderId);
+      document.title = folder ? `${folder.name} · EggUI` : 'Project · EggUI';
+      return;
+    }
     document.title = this.currentConversation?.title ? `${this.currentConversation.title} · EggUI` : 'EggUI';
     if (!route.conversationId) {
       if (this.selectedConversationId) this.clearConversation();
@@ -1303,18 +1336,17 @@ export class AppState {
     router.navigate(`/chat/${encodeURIComponent(id)}`);
   }
 
+  /**
+   * Start a blank chat. Nothing is persisted until the first message is sent,
+   * so the sidebar cannot be flooded by clicking New chat.
+   */
   async newConversation() {
-    try {
-      const created = await createConversation();
-      this.conversations = [created, ...this.conversations];
-      await this.selectConversation(created.id);
-      router.navigate(`/chat/${encodeURIComponent(created.id)}`);
-      this.closeSidebar();
-      await tick();
-      document.getElementById('message-draft')?.focus();
-    } catch (cause) {
-      this.fail(cause);
-    }
+    this.draftFolderId = null;
+    this.clearConversation();
+    router.navigate('/chat');
+    this.closeSidebar();
+    await tick();
+    document.getElementById('message-draft')?.focus();
   }
 
   async deleteConversation(id: string, title: string) {
@@ -1552,8 +1584,16 @@ export class AppState {
     try {
       await deleteFolderApi(id);
       this.folders = this.folders.filter(item => item.id !== id);
-      if (this.selectedFolderId === id) this.selectedFolderId = null;
+      if (this.draftFolderId === id) this.draftFolderId = null;
       if (this.projectRenameId === id) this.cancelProjectRename();
+      if (this.projectChatLimits[id]) {
+        const next = { ...this.projectChatLimits };
+        delete next[id];
+        this.projectChatLimits = next;
+      }
+      if (this.projectHomeId === id) this.projectHomeId = '';
+      const route = router.route;
+      if (route.name === 'project' && route.folderId === id) router.navigate('/chat');
       await Promise.all([
         this.loadConversationList(),
         this.refreshCurrentConversation().catch(() => {})
@@ -1566,18 +1606,14 @@ export class AppState {
     }
   }
 
+  /** Start a blank chat that will be filed in this project on first send. */
   async newConversationInFolder(id: string) {
-    try {
-      const created = await createConversation(id);
-      this.conversations = [created, ...this.conversations];
-      await this.selectConversation(created.id);
-      router.navigate(`/chat/${encodeURIComponent(created.id)}`);
-      this.closeSidebar();
-      await tick();
-      document.getElementById('message-draft')?.focus();
-    } catch (cause) {
-      this.fail(cause);
-    }
+    this.draftFolderId = id;
+    this.clearConversation();
+    router.navigate('/chat');
+    this.closeSidebar();
+    await tick();
+    document.getElementById('message-draft')?.focus();
   }
 
   beginProjectRename(id: string) {
@@ -1896,7 +1932,8 @@ export class AppState {
     try {
       if (!this.selectedConversationId) {
         const draft = this.messageDraft;
-        const created = await createConversation();
+        const created = await createConversation(this.draftFolderId ?? undefined);
+        this.draftFolderId = null;
         this.conversations = [created, ...this.conversations];
         await this.selectConversation(created.id);
         router.navigate(`/chat/${encodeURIComponent(created.id)}`);
@@ -2820,8 +2857,65 @@ export class AppState {
     this.contextPanel = null;
   }
 
-  openFolderFilter(folderId: string | null) {
-    this.selectedFolderId = folderId;
+  /** Expand or collapse the inline chat list under a project row. */
+  toggleProjectChats(folderId: string) {
+    const next = { ...this.projectChatLimits };
+    if (next[folderId]) delete next[folderId];
+    else next[folderId] = PROJECT_CHAT_PREVIEW;
+    this.projectChatLimits = next;
+  }
+
+  showMoreProjectChats(folderId: string) {
+    const next = { ...this.projectChatLimits };
+    next[folderId] = (next[folderId] ?? PROJECT_CHAT_PREVIEW) + PROJECT_CHAT_STEP;
+    this.projectChatLimits = next;
+  }
+
+  showLessProjectChats(folderId: string) {
+    const next = { ...this.projectChatLimits };
+    next[folderId] = PROJECT_CHAT_PREVIEW;
+    this.projectChatLimits = next;
+  }
+
+  /** Reset the project home list and load its first page. */
+  async openProjectHome(folderId: string) {
+    this.projectHomeId = folderId;
+    this.projectHomeChats = [];
+    this.projectHomeExhausted = false;
+    this.projectHomeError = '';
+    this.projectHomeLoading = false;
+    this.projectHomeRequest += 1;
+    await this.loadMoreProjectChats();
+  }
+
+  /** Lazy-load the next project home page; safe to call from a scroll sentinel. */
+  async loadMoreProjectChats() {
+    const folderId = this.projectHomeId;
+    if (!folderId || this.projectHomeLoading || this.projectHomeExhausted) return;
+    const request = ++this.projectHomeRequest;
+    this.projectHomeLoading = true;
+    try {
+      const page = await fetchConversationsInFolder(folderId, PROJECT_HOME_PAGE, this.projectHomeChats.length);
+      if (request !== this.projectHomeRequest || folderId !== this.projectHomeId) return;
+      const seen = new Set(this.projectHomeChats.map(item => item.id));
+      this.projectHomeChats = [...this.projectHomeChats, ...page.filter(item => !seen.has(item.id))];
+      if (page.length < PROJECT_HOME_PAGE) this.projectHomeExhausted = true;
+    } catch (cause) {
+      if (request === this.projectHomeRequest) this.projectHomeError = this.message(cause);
+    } finally {
+      if (request === this.projectHomeRequest) this.projectHomeLoading = false;
+    }
+  }
+
+  /** Start and send the first message of a new project chat from the project home composer. */
+  async startProjectChat(folderId: string, text: string) {
+    const content = text.trim();
+    if (!content || !this.canStartChat) return false;
+    this.draftFolderId = folderId;
+    this.clearConversation();
+    this.messageDraft = content;
+    await this.sendMessage();
+    return Boolean(this.selectedConversationId);
   }
 
   private onDocumentClick = (event: MouseEvent) => {

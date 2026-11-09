@@ -47,8 +47,12 @@ async function chooseModel(page: Page, connectionName: string, modelId: string) 
 
 async function newChat(page: Page) {
   await page.locator('.sidebar-primary').getByRole('button', { name: 'New chat', exact: true }).click();
-  await expect(page).toHaveURL(/#\/chat\/.+/);
-  return new URL(page.url()).hash.split('/').pop()!;
+  await expect(page).toHaveURL(/#\/chat$/);
+  const created = await page.context().request.post('/api/v1/conversations', { headers, data: {} });
+  expect(created.status()).toBe(201);
+  const conversation = await created.json() as { id: string };
+  await page.goto(`/#/chat/${conversation.id}`);
+  return conversation.id;
 }
 
 async function send(page: Page, prompt: string) {

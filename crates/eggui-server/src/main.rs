@@ -2597,6 +2597,8 @@ struct ConversationQuery {
     limit: Option<usize>,
     offset: Option<usize>,
     include_archived: Option<bool>,
+    /// Project home: restrict to one project's chats and order by recency.
+    folder_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2803,15 +2805,23 @@ async fn list_conversations(
     State(state): State<AppState>,
     Query(query): Query<ConversationQuery>,
 ) -> Response {
-    let conversations = match state
-        .store
-        .list_conversations_filtered(
-            query.limit.unwrap_or(50),
-            query.offset.unwrap_or(0),
-            query.include_archived.unwrap_or(false),
-        )
-        .await
-    {
+    let limit = query.limit.unwrap_or(50);
+    let offset = query.offset.unwrap_or(0);
+    let conversations = match &query.folder_id {
+        Some(folder_id) => {
+            state
+                .store
+                .list_conversations_in_folder(folder_id.clone(), limit, offset)
+                .await
+        }
+        None => {
+            state
+                .store
+                .list_conversations_filtered(limit, offset, query.include_archived.unwrap_or(false))
+                .await
+        }
+    };
+    let conversations = match conversations {
         Ok(items) => items,
         Err(_) => return store_error(),
     };
@@ -14007,6 +14017,38 @@ mod tests {
         assert_eq!(filed["folder_id"], folder.id);
         assert_eq!(filed["folder_name"], "Alpha");
         assert_eq!(filed["pinned"], false);
+
+        // Project home lists only that project's chats, by recency, with paging.
+        let response = router
+            .clone()
+            .oneshot(memory_http(
+                Method::GET,
+                format!(
+                    "/api/v1/conversations?folder_id={}&limit=10&offset=0",
+                    folder.id
+                ),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let listed = response_json(response).await;
+        let items = listed.as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], filed["id"]);
+        assert_eq!(items[0]["folder_id"], folder.id);
+
+        let response = router
+            .clone()
+            .oneshot(memory_http(
+                Method::GET,
+                "/api/v1/conversations?folder_id=missing".into(),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response_json(response).await.as_array().unwrap().is_empty());
 
         let before = store.list_conversations(100, 0).await.unwrap().len();
         let response = router

@@ -34,7 +34,6 @@ beforeEach(() => {
   app.conversations = [];
   app.selectedConversationId = '';
   app.conversationDetail = null;
-  app.selectedFolderId = null;
   app.showArchived = false;
   app.sidebarSections = { pinned: true, projects: true, recents: true };
   app.sidebarWidth = 274;
@@ -59,15 +58,23 @@ describe('recent conversation lists', () => {
     expect(app.recentConversations.map(item => item.id)).toEqual(['recent']);
   });
 
-  it('applies the project filter to both lists', () => {
+  it('keeps every project chat in one global recents list', () => {
     app.conversations = [
       conversation({ id: 'a1', folder_id: 'a', updated_at_ms: 30 }),
-      conversation({ id: 'a2', folder_id: 'a', pinned: true, updated_at_ms: 20 }),
-      conversation({ id: 'b1', folder_id: 'b', updated_at_ms: 10 })
+      conversation({ id: 'b1', folder_id: 'b', updated_at_ms: 20 }),
+      conversation({ id: 'plain', updated_at_ms: 10 })
     ];
-    app.selectedFolderId = 'a';
-    expect(app.recentConversations.map(item => item.id)).toEqual(['a1']);
-    expect(app.pinnedConversations.map(item => item.id)).toEqual(['a2']);
+    expect(app.recentConversations.map(item => item.id)).toEqual(['a1', 'b1', 'plain']);
+  });
+
+  it('orders one project\'s chats by recency for the inline expansion', () => {
+    app.conversations = [
+      conversation({ id: 'old', folder_id: 'a', updated_at_ms: 10 }),
+      conversation({ id: 'new', folder_id: 'a', updated_at_ms: 30 }),
+      conversation({ id: 'other', folder_id: 'b', updated_at_ms: 20 }),
+      conversation({ id: 'archived', folder_id: 'a', archived: true, updated_at_ms: 40 })
+    ];
+    expect(app.projectChats('a').map(item => item.id)).toEqual(['new', 'old']);
   });
 });
 

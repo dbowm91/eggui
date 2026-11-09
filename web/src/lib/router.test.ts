@@ -19,4 +19,13 @@ describe('hash router', () => {
     expect(parseHash(`#${routePath(route)}`)).toEqual(route);
     expect(routePath({ name: 'chat', conversationId: null })).toBe('/chat');
   });
+
+  it('parses and round-trips project home routes', () => {
+    expect(parseHash('#/project/folder-1')).toEqual({ name: 'project', folderId: 'folder-1' });
+    expect(parseHash('#/project/a%20b')).toEqual({ name: 'project', folderId: 'a b' });
+    expect(parseHash('#/project')).toEqual({ name: 'chat', conversationId: null });
+    const route = { name: 'project' as const, folderId: 'a b/c' };
+    expect(routePath(route)).toBe('/project/a%20b%2Fc');
+    expect(parseHash(`#${routePath(route)}`)).toEqual(route);
+  });
 });

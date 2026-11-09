@@ -163,6 +163,7 @@ test('pinned projects mix with pinned chats and new chats start inside a project
   await clearWorkspace(request);
   const project = await createProject(request, 'Alpha project');
   const chat = await createConversationIn(request);
+  const connection = await createConnection(request, `Project chat ${Date.now()}`);
 
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto('/');
@@ -189,9 +190,17 @@ test('pinned projects mix with pinned chats and new chats start inside a project
   await expect(pinned.locator('.project-row')).toHaveCount(0);
   await expect(projectRow(page, 'Alpha project')).toBeVisible();
 
-  // New chat in project files the chat immediately.
+  // New chat in a project stays a draft until the first send.
+  const before = await (await request.get('/api/v1/conversations?limit=100&offset=0')).json() as unknown[];
   await projectRow(page, 'Alpha project').getByRole('button', { name: 'New chat in Alpha project' }).click();
-  await expect(page).toHaveURL(/#\/chat\/.+/);
+  await expect(page).toHaveURL(/#\/chat$/);
+  await expect(page.locator('.draft-project-hint')).toContainText('Alpha project');
+  expect(await (await request.get('/api/v1/conversations?limit=100&offset=0')).json()).toHaveLength(before.length);
+
+  await chooseModel(page, connection.name, 'fixture-model');
+  await page.locator('#message-draft').fill('alpha project question');
+  await page.locator('#message-draft').press('Enter');
+  await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 20_000 });
   const createdId = new URL(page.url()).hash.split('/').pop();
   const detail = await (await request.get(`/api/v1/conversations/${createdId}`)).json() as { conversation: { folder_id: string } };
   expect(detail.conversation.folder_id).toBe(project.id);
@@ -200,15 +209,22 @@ test('pinned projects mix with pinned chats and new chats start inside a project
   await page.getByRole('button', { name: 'Close context panel' }).click();
   await page.screenshot({ path: resolve(evidence, 'new-chat-in-project.png'), fullPage: true });
 
-  // The chat row carries the project marker and stays in the combined list.
-  await expect(page.locator('#sidebar-recents-list .conversation-project')).toContainText('Alpha project');
+  // Recents stays global: the project chat is listed there too, unpinned rows included.
+  await expect(page.locator(`#sidebar-recents-list [data-conversation-id="${createdId}"]`)).toBeVisible();
+  await expect(page.locator(`#sidebar-recents-list [data-conversation-id="${createdId}"]`)).not.toContainText('Alpha project');
 
-  // Clicking the project filters the list; clicking it again clears the filter.
-  await projectRow(page, 'Alpha project').getByRole('button', { name: 'Alpha project', exact: true }).click();
-  await expect(projectRow(page, 'Alpha project').locator('.project-link')).toHaveAttribute('aria-pressed', 'true');
-  await expect(page.locator('#sidebar-recents-list .conversation-row')).toHaveCount(1);
-  await projectRow(page, 'Alpha project').getByRole('button', { name: 'Alpha project', exact: true }).click();
-  await expect(projectRow(page, 'Alpha project').locator('.project-link')).toHaveAttribute('aria-pressed', 'false');
+  // Clicking the project expands its own chats underneath; the global list is untouched.
+  const nameButton = projectRow(page, 'Alpha project').getByRole('button', { name: 'Alpha project', exact: true });
+  const recentsBefore = await page.locator('#sidebar-recents-list .conversation-row').count();
+  await nameButton.click();
+  await expect(nameButton).toHaveAttribute('aria-expanded', 'true');
+  const expanded = page.locator(`#sidebar-project-${project.id}`);
+  await expect(expanded).toBeVisible();
+  await expect(expanded.locator('.project-chat')).toHaveCount(1);
+  await expect(page.locator('#sidebar-recents-list .conversation-row')).toHaveCount(recentsBefore);
+  await nameButton.click();
+  await expect(nameButton).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator(`#sidebar-project-${project.id}`)).toHaveCount(0);
 });
 
 test('project rename and delete keep the chats', async ({ page, request }) => {
@@ -228,10 +244,10 @@ test('project rename and delete keep the chats', async ({ page, request }) => {
   await input.fill('Renamed project');
   await input.press('Enter');
   await expect(projectRow(page, 'Renamed project')).toBeVisible();
-  await expect(page.locator('#sidebar-recents-list .conversation-project')).toContainText('Renamed project');
+  const renamed = await (await request.get(`/api/v1/conversations/${chat.id}`)).json() as { conversation: { folder_name: string | null } };
+  expect(renamed.conversation.folder_name).toBe('Renamed project');
   await page.screenshot({ path: resolve(evidence, 'project-renamed.png'), fullPage: true });
 
-  await projectRow(page, 'Renamed project').getByRole('button', { name: 'Renamed project', exact: true }).click();
   await openProjectMenu(page, 'Renamed project');
   await page.getByRole('menuitem', { name: 'Delete project' }).click();
   const confirm = page.getByRole('alertdialog');

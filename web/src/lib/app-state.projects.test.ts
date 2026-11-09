@@ -13,7 +13,10 @@ vi.mock('./api', async importOriginal => {
     folders: vi.fn(),
     updateFolder: vi.fn(),
     deleteFolder: vi.fn(),
-    createConversation: vi.fn()
+    createConversation: vi.fn(),
+    startRun: vi.fn(),
+    clearDraft: vi.fn(),
+    streamRunEvents: vi.fn()
   };
 });
 
@@ -24,7 +27,7 @@ vi.mock('./confirm.svelte', () => ({
 import * as api from './api';
 import { app } from './app-state.svelte';
 import { confirmDialog } from './confirm.svelte';
-import type { Conversation, ConversationDetail, Folder } from './api';
+import type { Conversation, ConversationDetail, Folder, Run } from './api';
 
 function folder(overrides: Partial<Folder> = {}): Folder {
   return {
@@ -57,6 +60,21 @@ function conversation(overrides: Partial<Conversation> = {}): Conversation {
 
 const emptyDetail = (item: Conversation): ConversationDetail => ({ conversation: item, messages: [], branches: [] });
 
+const completedRun = (conversationId: string): Run => ({
+  id: 'run-1',
+  conversation_id: conversationId,
+  branch_id: 'b1',
+  parent_message_id: null,
+  model_connection_id: 'conn',
+  model_id: 'model',
+  status: 'completed',
+  last_sequence: 0,
+  partial_text: '',
+  partial_reasoning: '',
+  created_at_ms: 1,
+  updated_at_ms: 1
+});
+
 beforeEach(() => {
   vi.mocked(api.conversations).mockResolvedValue([]);
   vi.mocked(api.folders).mockResolvedValue([]);
@@ -65,12 +83,13 @@ beforeEach(() => {
   vi.mocked(api.conversationEvidence).mockResolvedValue([]);
   vi.mocked(api.latestRun).mockResolvedValue(null);
   vi.mocked(api.getDraft).mockResolvedValue(null);
+  vi.mocked(api.clearDraft).mockResolvedValue();
+  vi.mocked(api.startRun).mockImplementation(async conversationId => completedRun(conversationId));
   vi.mocked(api.deleteFolder).mockResolvedValue();
   vi.mocked(api.updateFolder).mockImplementation(async (id, patch) => folder({ id, ...patch } as Partial<Folder>));
   vi.mocked(confirmDialog.ask).mockResolvedValue(true);
   app.folders = [];
   app.conversations = [];
-  app.selectedFolderId = null;
   app.selectedConversationId = '';
   app.conversationDetail = null;
   app.projectRenameId = '';
@@ -159,13 +178,13 @@ describe('deleteProject', () => {
     expect(app.folders).toHaveLength(1);
   });
 
-  it('removes the project, clears its filter, and reloads the lists', async () => {
+  it('removes the project and reloads the lists', async () => {
     app.folders = [folder()];
-    app.selectedFolderId = 'f1';
+    app.projectChatLimits = { f1: 5 };
     await app.deleteProject('f1');
     expect(vi.mocked(api.deleteFolder)).toHaveBeenCalledWith('f1');
     expect(app.folders).toEqual([]);
-    expect(app.selectedFolderId).toBeNull();
+    expect(app.projectChatLimits).toEqual({});
     expect(vi.mocked(api.conversations)).toHaveBeenCalled();
   });
 
@@ -177,14 +196,70 @@ describe('deleteProject', () => {
   });
 });
 
-describe('newConversationInFolder', () => {
-  it('creates the chat in the project and selects it', async () => {
+describe('new chat drafts', () => {
+  it('does not persist a new chat until the first message is sent', async () => {
+    app.conversations = [conversation({ id: 'existing' })];
+    await app.newConversation();
+    expect(vi.mocked(api.createConversation)).not.toHaveBeenCalled();
+    expect(app.conversations.map(item => item.id)).toEqual(['existing']);
+    expect(app.selectedConversationId).toBe('');
+    expect(app.draftFolderId).toBeNull();
+  });
+
+  it('stages the project for the next send without creating a chat', async () => {
+    app.folders = [folder()];
+    await app.newConversationInFolder('f1');
+    expect(vi.mocked(api.createConversation)).not.toHaveBeenCalled();
+    expect(app.draftFolderId).toBe('f1');
+    expect(app.draftFolder?.name).toBe('Alpha');
+  });
+
+  it('creates the chat inside the project on the first send', async () => {
+    app.folders = [folder()];
+    app.online = true;
+    app.selectedConnectionId = 'conn';
+    app.selectedModelId = 'model';
     const created = conversation({ id: 'c9' });
     vi.mocked(api.createConversation).mockResolvedValue(created);
     vi.mocked(api.conversations).mockResolvedValue([created]);
+
     await app.newConversationInFolder('f1');
+    app.messageDraft = 'hello there';
+    await app.sendMessage();
+
     expect(vi.mocked(api.createConversation)).toHaveBeenCalledWith('f1');
+    expect(app.draftFolderId).toBeNull();
     expect(app.selectedConversationId).toBe('c9');
+  });
+
+  it('starts a project-home chat only when a model is ready', async () => {
+    app.online = false;
+    await expect(app.startProjectChat('f1', 'hello')).resolves.toBe(false);
+    expect(vi.mocked(api.createConversation)).not.toHaveBeenCalled();
+
+    app.online = true;
+    app.selectedConnectionId = 'conn';
+    app.selectedModelId = 'model';
+    const created = conversation({ id: 'c10' });
+    vi.mocked(api.createConversation).mockResolvedValue(created);
+    vi.mocked(api.conversations).mockResolvedValue([created]);
+    await expect(app.startProjectChat('f1', '  hello  ')).resolves.toBe(true);
+    expect(vi.mocked(api.createConversation)).toHaveBeenCalledWith('f1');
+    expect(vi.mocked(api.startRun)).toHaveBeenCalled();
+  });
+});
+
+describe('project chat expansion', () => {
+  it('opens at five chats and pages by ten without exceeding the loaded list', () => {
+    app.projectChatLimits = {};
+    app.toggleProjectChats('f1');
+    expect(app.projectChatLimits.f1).toBe(5);
+    app.showMoreProjectChats('f1');
+    expect(app.projectChatLimits.f1).toBe(15);
+    app.showLessProjectChats('f1');
+    expect(app.projectChatLimits.f1).toBe(5);
+    app.toggleProjectChats('f1');
+    expect(app.projectChatLimits.f1).toBeUndefined();
   });
 });
 

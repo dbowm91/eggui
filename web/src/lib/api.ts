@@ -321,6 +321,7 @@ export async function models(id: string): Promise<Model[]> {
 }
 
 export async function conversations(includeArchived = false): Promise<Conversation[]> { return request(`/api/v1/conversations?include_archived=${includeArchived}&limit=${RECENT_LOAD_LIMIT}`); }
+export async function conversationsInFolder(folderId: string, limit: number, offset: number): Promise<Conversation[]> { return request(`/api/v1/conversations?folder_id=${encodeURIComponent(folderId)}&limit=${limit}&offset=${offset}`); }
 export async function searchMessages(q: string, offset = 0, includeArchived = false): Promise<SearchResult[]> { return request(`/api/v1/search?q=${encodeURIComponent(q)}&limit=20&offset=${offset}&include_archived=${includeArchived}`); }
 export async function rebuildSearchIndex(): Promise<void> { await request('/api/v1/search/rebuild', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }); }
 export async function folders(): Promise<Folder[]> { return request('/api/v1/folders'); }

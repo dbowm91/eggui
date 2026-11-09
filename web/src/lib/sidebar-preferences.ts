@@ -117,3 +117,9 @@ export function visibleRecents<T>(items: T[], expanded: boolean, limit = RECENT_
   if (expanded) return items;
   return items.slice(0, Math.max(0, limit));
 }
+
+/** Sidebar project expansion: last 5 chats, then ten more per step. */
+export const PROJECT_CHAT_PREVIEW = 5;
+export const PROJECT_CHAT_STEP = 10;
+/** Project home page size for lazy loading. */
+export const PROJECT_HOME_PAGE = 25;

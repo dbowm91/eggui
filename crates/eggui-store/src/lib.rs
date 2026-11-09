@@ -742,6 +742,23 @@ impl Store {
         }).await
     }
 
+    /// Project home: one project's chats by recency, with paging for long histories.
+    /// Archived chats are excluded; pinned chats keep their recency position.
+    pub async fn list_conversations_in_folder(
+        &self,
+        folder_id: String,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<ConversationSummary>, StoreError> {
+        let limit = limit.clamp(1, 100) as i64;
+        let offset = offset.min(1_000_000) as i64;
+        self.call(move |connection| {
+            let mut statement = connection.prepare("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled,model_ui,model_plugins FROM conversations WHERE archived=0 AND EXISTS(SELECT 1 FROM conversation_folders cf WHERE cf.conversation_id=conversations.id AND cf.folder_id=?1) ORDER BY updated_at_ms DESC,id LIMIT ?2 OFFSET ?3")?;
+            let rows = statement.query_map(params![folder_id,limit,offset], row_conversation)?;
+            rows.collect::<Result<Vec<_>,_>>().map_err(Into::into)
+        }).await
+    }
+
     pub async fn search_messages(
         &self,
         query: String,
@@ -10169,6 +10186,103 @@ mod tests {
             store.table_counts().await.unwrap().get("branches").copied(),
             branches_before,
             "a missing project leaves no branch behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn conversation_list_in_folder_is_recency_ordered_and_paged() {
+        let (_directory, store) = new_store().await;
+        let alpha = store.create_folder("Alpha".into()).await.unwrap();
+        let beta = store.create_folder("Beta".into()).await.unwrap();
+        let older = store
+            .create_conversation_in_folder(Some(alpha.id.clone()))
+            .await
+            .unwrap();
+        let newer = store
+            .create_conversation_in_folder(Some(alpha.id.clone()))
+            .await
+            .unwrap();
+        let elsewhere = store
+            .create_conversation_in_folder(Some(beta.id.clone()))
+            .await
+            .unwrap();
+        let unfiled = store.create_conversation().await.unwrap();
+        let connection = open_connection(store.path()).unwrap();
+        connection
+            .execute(
+                "UPDATE conversations SET updated_at_ms=?2 WHERE id=?1",
+                params![older.id, 1_000],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE conversations SET updated_at_ms=?2 WHERE id=?1",
+                params![newer.id, 2_000],
+            )
+            .unwrap();
+        drop(connection);
+
+        let listed = store
+            .list_conversations_in_folder(alpha.id.clone(), 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|item| item.id.clone())
+                .collect::<Vec<_>>(),
+            vec![newer.id.clone(), older.id.clone()]
+        );
+        assert!(
+            listed
+                .iter()
+                .all(|item| item.folder_name.as_deref() == Some("Alpha"))
+        );
+
+        let first_page = store
+            .list_conversations_in_folder(alpha.id.clone(), 1, 0)
+            .await
+            .unwrap();
+        let second_page = store
+            .list_conversations_in_folder(alpha.id.clone(), 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(first_page.len(), 1);
+        assert_eq!(first_page[0].id, newer.id);
+        assert_eq!(second_page.len(), 1);
+        assert_eq!(second_page[0].id, older.id);
+
+        store
+            .update_conversation_organization(older.id.clone(), None, Some(true), None)
+            .await
+            .unwrap();
+        let after_archive = store
+            .list_conversations_in_folder(alpha.id.clone(), 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(after_archive.len(), 1);
+        assert_eq!(after_archive[0].id, newer.id);
+
+        let beta_listed = store
+            .list_conversations_in_folder(beta.id.clone(), 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(beta_listed.len(), 1);
+        assert_eq!(beta_listed[0].id, elsewhere.id);
+        assert!(
+            !store
+                .list_conversations_in_folder(alpha.id, 10, 0)
+                .await
+                .unwrap()
+                .iter()
+                .any(|item| item.id == unfiled.id)
+        );
+        assert!(
+            store
+                .list_conversations_in_folder("missing".into(), 10, 0)
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 

@@ -109,12 +109,22 @@ async function chooseCustomModel(page: Page, connectionName: string, modelId: st
   await expect(picker).toHaveCount(0);
 }
 
+/**
+ * Fixture helper: open a new chat through the New chat button, then materialize
+ * an empty conversation through the API. The product itself only creates a chat
+ * on the first send; tests that need a conversation id before sending use this.
+ */
 async function newChat(page: Page) {
   await page.locator('.sidebar-primary').getByRole('button', { name: 'New chat', exact: true }).click();
-  await expect(page).toHaveURL(/#\/chat\/.+/);
-  const id = new URL(page.url()).hash.split('/').pop();
-  expect(id).toBeTruthy();
-  return id!;
+  await expect(page).toHaveURL(/#\/chat$/);
+  const created = await page.context().request.post('/api/v1/conversations', {
+    headers,
+    data: {}
+  });
+  expect(created.status()).toBe(201);
+  const conversation = await created.json() as { id: string };
+  await page.goto(`/#/chat/${conversation.id}`);
+  return conversation.id;
 }
 
 async function expectBlankNewChat(page: Page) {
@@ -560,7 +570,9 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   expect((await searchResponse.json()).some((result: { role: string; branch_name: string }) => result.role === 'user' && result.branch_name === 'Edit 1')).toBe(true);
   expect((await request.post('/api/v1/search/rebuild', { headers, data: '{}' })).status()).toBe(204);
   const exported = await (await request.get('/api/v1/export')).json();
-  expect([1, 2, 3]).toContain(exported.format_version);
+  // Formats 4-6 are selected by widget and project data that may exist in the
+  // shared fixture database; any of them is a valid export of this conversation.
+  expect([3, 4, 5, 6]).toContain(exported.format_version);
   expect(typeof exported.sha256).toBe('string');
   expect(JSON.stringify(exported)).not.toContain('EGGUI_TEST_PROVIDER_KEY');
   const preflight = await request.post('/api/v1/import', { headers, data: { bundle: exported, mode: 'merge', dry_run: true } });
@@ -594,14 +606,14 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await page.getByRole('button', { name: 'Create project' }).click();
   await page.getByLabel('Project name').fill(projectName);
   await page.getByRole('button', { name: 'Add' }).click();
-  await expect(page.getByRole('button', { name: 'All chats' })).toBeVisible();
+  await expect(page.locator('.project-row').filter({ hasText: projectName })).toBeVisible();
   await page.getByRole('button', { name: 'Conversation actions' }).click();
   await page.getByRole('menuitem', { name: 'Pin' }).click();
   await expect(page.locator('section[aria-label="Pinned conversations"]')).toBeVisible();
   await page.getByRole('button', { name: 'Details' }).click();
   await page.getByLabel('Conversation project').selectOption({ label: projectName });
   await page.getByRole('button', { name: 'Close context panel' }).click();
-  await expect(page.getByRole('region', { name: 'Pinned conversations' })).toContainText(projectName);
+  await expect(page.getByRole('region', { name: 'Pinned conversations' }).locator('.conversation-row')).toHaveCount(1);
   await page.getByRole('button', { name: 'Conversation actions' }).click();
   await page.getByRole('menuitem', { name: 'Archive' }).click();
   await expectBlankNewChat(page);
@@ -672,7 +684,10 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await page.screenshot({ path: resolve(milestoneEvidence, 'chat-mobile.png'), fullPage: true });
   await page.setViewportSize({ width: 1440, height: 1000 });
 
-  await page.locator('.sidebar-primary').getByRole('button', { name: 'New chat', exact: true }).click();
+  // Deleting the open chat lands on a blank workspace. New chat itself creates
+  // nothing now, so the throwaway conversation comes from the API.
+  const throwaway = await (await page.context().request.post('/api/v1/conversations', { headers, data: {} })).json() as { id: string };
+  await page.goto(`/#/chat/${throwaway.id}`);
   await page.getByRole('button', { name: 'Conversation actions' }).click();
   await page.getByRole('menuitem', { name: 'Delete' }).click();
   await page.getByRole('alertdialog').getByRole('button', { name: 'Delete conversation' }).click();
