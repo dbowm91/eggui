@@ -209,11 +209,10 @@ test('pinned projects mix with pinned chats and new chats start inside a project
   await page.getByRole('button', { name: 'Close context panel' }).click();
   await page.screenshot({ path: resolve(evidence, 'new-chat-in-project.png'), fullPage: true });
 
-  // Recents stays global: the project chat is listed there too, unpinned rows included.
-  await expect(page.locator(`#sidebar-recents-list [data-conversation-id="${createdId}"]`)).toBeVisible();
-  await expect(page.locator(`#sidebar-recents-list [data-conversation-id="${createdId}"]`)).not.toContainText('Alpha project');
+  // Project chats stay under their project row, never in the unfiled Recents list.
+  await expect(page.locator(`#sidebar-recents-list [data-conversation-id="${createdId}"]`)).toHaveCount(0);
 
-  // Clicking the project expands its own chats underneath; the global list is untouched.
+  // Clicking the project expands its own chats underneath; Recents is untouched.
   const nameButton = projectRow(page, 'Alpha project').getByRole('button', { name: 'Alpha project', exact: true });
   const recentsBefore = await page.locator('#sidebar-recents-list .conversation-row').count();
   await nameButton.click();

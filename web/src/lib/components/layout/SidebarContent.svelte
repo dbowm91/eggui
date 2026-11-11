@@ -182,7 +182,7 @@
 {#snippet projectRow(folder: Project)}
   {@const expanded = app.projectChatLimits[folder.id] ?? 0}
   {@const chats = expanded > 0 ? app.projectChats(folder.id) : []}
-  <li class="project-row" class:is-expanded={expanded > 0} data-project-id={folder.id}>
+  <li class="project-row" data-project-id={folder.id}>
     <div class="project-row-main">
       {#if app.projectRenameId === folder.id}
         <form class="project-rename" onsubmit={(event) => void app.saveProjectRename(event)}>
@@ -206,7 +206,6 @@
         >
           <ProjectIcon icon={folder.icon} color={folder.color} />
           <span class="project-name">{folder.name}</span>
-          <ChevronDown class="icon-sm project-chevron{expanded > 0 ? ' is-open' : ''}" aria-hidden="true" />
         </button>
         <button
           class="btn btn--ghost btn--icon btn--sm project-action"
@@ -284,12 +283,12 @@
           <div class="project-chats-controls">
             {#if expanded < chats.length}
               <button type="button" class="project-chats-toggle" onclick={() => app.showMoreProjectChats(folder.id)}>
-                <ChevronDown class="icon-sm" aria-hidden="true" /> More
+                <span>More</span><ChevronDown class="icon-sm" aria-hidden="true" />
               </button>
             {/if}
             {#if expanded > PROJECT_CHAT_PREVIEW}
               <button type="button" class="project-chats-toggle" onclick={() => app.showLessProjectChats(folder.id)}>
-                <ChevronUp class="icon-sm" aria-hidden="true" /> Less
+                <span>Less</span><ChevronUp class="icon-sm" aria-hidden="true" />
               </button>
             {/if}
           </div>
@@ -384,9 +383,9 @@
           onclick={() => (recentsExpanded = !recentsExpanded)}
         >
           {#if recentsExpanded}
-            <ChevronUp class="icon-sm" aria-hidden="true" /> Show less
+            <span>Show less</span><ChevronUp class="icon-sm" aria-hidden="true" />
           {:else}
-            <ChevronDown class="icon-sm" aria-hidden="true" /> Show more
+            <span>Show more</span><ChevronDown class="icon-sm" aria-hidden="true" />
           {/if}
         </button>
       {/if}
@@ -439,33 +438,35 @@
         <Archive class="icon-sm" aria-hidden="true" /> Show archive
       {/if}
     </button>
-    <DropdownMenu.Root>
-      <DropdownMenu.Trigger class="profile-trigger">
-        <span class="profile-avatar" aria-hidden="true">Y<span class="profile-status-dot" class:ready={app.online}></span></span>
-        <span class="profile-copy">
-          <span class="profile-name">You</span>
-          <span class="profile-meta">{app.online ? 'Connected' : app.booting ? 'Connecting…' : 'Offline'}</span>
-        </span>
-        <span class="sr-only">Account menu</span>
-        <ChevronUp class="icon-sm profile-chevron" aria-hidden="true" />
-      </DropdownMenu.Trigger>
-      <DropdownMenu.ContentStatic class="menu-content menu-content--static profile-menu">
-        <div class="profile-menu-head">
-          <span class="profile-avatar profile-avatar--large" aria-hidden="true">Y</span>
-          <span>
-            <strong>You</strong>
-            <small>Personal workspace</small>
+    <div class="profile-menu-anchor">
+      <DropdownMenu.Root>
+        <DropdownMenu.Trigger class="profile-trigger">
+          <span class="profile-avatar" aria-hidden="true">Y<span class="profile-status-dot" class:ready={app.online}></span></span>
+          <span class="profile-copy">
+            <span class="profile-name">You</span>
+            <span class="profile-meta">{app.online ? 'Connected' : app.booting ? 'Connecting…' : 'Offline'}</span>
           </span>
-        </div>
-        <DropdownMenu.Separator class="menu-separator" />
-        <DropdownMenu.Item class="menu-item" onclick={() => { app.closeSidebar(); window.location.hash = '/settings'; }}>
-          <Settings class="icon-sm" aria-hidden="true" /> Settings
-        </DropdownMenu.Item>
-        <DropdownMenu.Item class="menu-item" onclick={() => { app.closeSidebar(); window.location.hash = '/connections'; }}>
-          <Cable class="icon-sm" aria-hidden="true" /> Connections
-          {#if app.connections.length}<span class="menu-meta">{app.connections.length}</span>{/if}
-        </DropdownMenu.Item>
-      </DropdownMenu.ContentStatic>
-    </DropdownMenu.Root>
+          <span class="sr-only">Account menu</span>
+          <ChevronUp class="icon-sm profile-chevron" aria-hidden="true" />
+        </DropdownMenu.Trigger>
+        <DropdownMenu.ContentStatic class="menu-content menu-content--static profile-menu">
+          <div class="profile-menu-head">
+            <span class="profile-avatar profile-avatar--large" aria-hidden="true">Y</span>
+            <span>
+              <strong>You</strong>
+              <small>Personal workspace</small>
+            </span>
+          </div>
+          <DropdownMenu.Separator class="menu-separator" />
+          <DropdownMenu.Item class="menu-item" onclick={() => { app.closeSidebar(); window.location.hash = '/settings'; }}>
+            <Settings class="icon-sm" aria-hidden="true" /> Settings
+          </DropdownMenu.Item>
+          <DropdownMenu.Item class="menu-item" onclick={() => { app.closeSidebar(); window.location.hash = '/connections'; }}>
+            <Cable class="icon-sm" aria-hidden="true" /> Connections
+            {#if app.connections.length}<span class="menu-meta">{app.connections.length}</span>{/if}
+          </DropdownMenu.Item>
+        </DropdownMenu.ContentStatic>
+      </DropdownMenu.Root>
+    </div>
   </div>
 </div>

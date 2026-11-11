@@ -591,7 +591,8 @@ export class AppState {
   }
 
   get recentConversations(): Conversation[] {
-    return this.activeConversations.filter(item => !item.pinned);
+    // Project chats live under their project row; Recents is the unfiled list.
+    return this.activeConversations.filter(item => !item.pinned && !item.folder_id);
   }
 
   get archivedConversations(): Conversation[] {

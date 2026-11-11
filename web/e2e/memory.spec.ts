@@ -116,7 +116,15 @@ test('scoped memory can be taught, used, edited, and deleted', async ({ page, re
 
   const projectRow = page.locator('.memory-project-item').filter({ hasText: folder.name });
   await expect(projectRow).toBeVisible();
-  await projectRow.getByLabel(`Memory mode for ${folder.name}`).selectOption('inherit_global');
+  const memoryMode = projectRow.getByLabel(`Memory mode for ${folder.name}`);
+  // A new project inherits global memory until the owner opts into isolation.
+  await expect(memoryMode).toHaveValue('inherit_global');
+  await expect(projectRow).toContainText('Inherited global');
+  await memoryMode.selectOption('project_only');
+  await expect(memoryMode).toHaveValue('project_only');
+  await expect(projectRow).toContainText('Project only');
+  await memoryMode.selectOption('inherit_global');
+  await expect(memoryMode).toHaveValue('inherit_global');
   await expect(projectRow).toContainText('Inherited global');
   await page.screenshot({ path: resolve(policyEvidence, 'memory-settings-desktop.png'), fullPage: true });
 
@@ -196,7 +204,7 @@ test('incognito turns memory off without changing anything else', async ({ page,
   const folder = await (await request.post('/api/v1/folders', {
     headers,
     data: { name: `Memory off project ${Date.now()}` }
-  })).json() as { id: string };
+  })).json() as { id: string; name: string };
   await request.post('/api/v1/memories', {
     headers,
     data: {
@@ -227,11 +235,12 @@ test('incognito turns memory off without changing anything else', async ({ page,
   const stored = await (await request.get(`/api/v1/conversations/${conversation.id}`)).json() as { conversation: { memory_enabled: boolean } };
   expect(stored.conversation.memory_enabled).toBe(false);
 
-  // The chat is still an ordinary saved chat: reload, sidebar, and search keep it.
+  // The chat is still an ordinary saved chat: reload, its project row, and search keep it.
   await page.reload();
   await expect(page.getByRole('button', { name: 'Incognito', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await expect(page.locator('.message-list')).toContainText('streamed fixture');
-  await expect(page.locator('.sidebar-content')).toContainText('PostgreSQL');
+  await page.locator(`[data-project-id="${folder.id}"]`).getByRole('button', { name: folder.name, exact: true }).click();
+  await expect(page.locator(`#sidebar-project-${folder.id}`)).toContainText('PostgreSQL');
   const found = await (await request.get('/api/v1/search?q=durable%20evidence&limit=20&offset=0')).json() as unknown[];
   expect(found.length).toBeGreaterThan(0);
 

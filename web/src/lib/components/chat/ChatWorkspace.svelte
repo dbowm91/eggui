@@ -148,16 +148,6 @@
                   <span class="badge" title={memoryModeExplanations[projectFolder.memory_mode]}>
                     Memory: {memoryModeLabels[projectFolder.memory_mode]}
                   </span>
-                  {#if projectFolder.memory_mode === 'inherit_global'}
-                    <span class="badge badge--accent">Inherited global</span>
-                  {/if}
-                  <button
-                    class="link-button"
-                    type="button"
-                    onclick={() => void app.openMemorySettings(projectFolder.id)}
-                  >
-                    Project memory settings
-                  </button>
                 </span>
               {/if}
               {#if branchCount > 1}

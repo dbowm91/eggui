@@ -31,9 +31,10 @@ Migration `0009_scoped_memory.sql` adds:
   keep it synchronized; `rebuild_memory_index` rebuilds it from canonical rows.
   Migration `0016_evidence_grounded_writes.sql` recreates it with
   `tokenize='porter unicode61'`; memory content is assumed English.
-- `folders.memory_mode` default `project_only` (reserved modes are
-  `inherit_global` and `off`; M001 honours `off` defensively but exposes no mode
-  UI).
+- `folders.memory_mode` is `inherit_global` for every project created through
+  `POST /api/v1/folders`; the column default remains `project_only` so projects
+  that predate this behaviour keep their isolation. Reserved modes are
+  `project_only`, `inherit_global` and `off`.
 - `conversations.memory_enabled` default `1`.
 - `runs.memory_snapshot_json`, bounded to 64 KiB.
 - `app_settings.memory_enabled` default `1` for the global pause.
@@ -209,7 +210,10 @@ re-verified.
 
 ## Project policy
 
-`folders.memory_mode` is `project_only` (default), `inherit_global` or `off`.
+`folders.memory_mode` is `inherit_global` (default for new projects),
+`project_only` or `off`. Project-only isolation is an explicit opt-in; the
+column default stays `project_only` for rows created before the behaviour
+changed.
 Project chats always write project memory and never global memory. Mode changes
 apply to future runs and never delete memory. Moving a conversation changes
 future write scope; existing items keep their original scope. The mode is

@@ -58,13 +58,13 @@ describe('recent conversation lists', () => {
     expect(app.recentConversations.map(item => item.id)).toEqual(['recent']);
   });
 
-  it('keeps every project chat in one global recents list', () => {
+  it('keeps project chats out of the unfiled recents list', () => {
     app.conversations = [
       conversation({ id: 'a1', folder_id: 'a', updated_at_ms: 30 }),
       conversation({ id: 'b1', folder_id: 'b', updated_at_ms: 20 }),
       conversation({ id: 'plain', updated_at_ms: 10 })
     ];
-    expect(app.recentConversations.map(item => item.id)).toEqual(['a1', 'b1', 'plain']);
+    expect(app.recentConversations.map(item => item.id)).toEqual(['plain']);
   });
 
   it('orders one project\'s chats by recency for the inline expansion', () => {

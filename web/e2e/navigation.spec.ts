@@ -93,7 +93,7 @@ test('New chat does not add a chat until the first message is sent', async ({ pa
   expect(await (await request.get('/api/v1/conversations?limit=100&offset=0')).json()).toHaveLength(1);
 });
 
-test('recents stay global and one line per chat', async ({ page, request }) => {
+test('recents list only unfiled chats and one line per chat', async ({ page, request }) => {
   await mkdir(evidence, { recursive: true });
   await clearWorkspace(request);
   const project = await createProject(request, 'Quiet project');
@@ -104,14 +104,14 @@ test('recents stay global and one line per chat', async ({ page, request }) => {
   await page.goto('/');
 
   const rows = page.locator('#sidebar-recents-list .conversation-row');
-  await expect(rows).toHaveCount(2);
-  await expect(page.locator('#sidebar-recents-list')).toContainText('Filed chat');
+  await expect(rows).toHaveCount(1);
   await expect(page.locator('#sidebar-recents-list')).toContainText('Unfiled chat');
+  await expect(page.locator('#sidebar-recents-list')).not.toContainText('Filed chat');
 
   // Nothing inside a row names its project or repeats the section.
   await expect(page.locator('#sidebar-recents-list .conversation-meta')).toHaveCount(0);
   await expect(page.locator('#sidebar-recents-list .conversation-project')).toHaveCount(0);
-  await expect(page.locator('#sidebar-recents-list .conversation-link')).toHaveCount(2);
+  await expect(page.locator('#sidebar-recents-list .conversation-link')).toHaveCount(1);
   for (const link of await page.locator('#sidebar-recents-list .conversation-link').all()) {
     expect(await link.locator(':scope > span').count()).toBe(1);
   }
@@ -119,9 +119,9 @@ test('recents stay global and one line per chat', async ({ page, request }) => {
   expect(height).toBeLessThan(44);
   await page.screenshot({ path: resolve(evidence, 'recents-one-line.png'), fullPage: true });
 
-  // Expanding the project does not filter or replace the global list.
+  // A project chat is reachable only through its project row.
   await projectRow(page, 'Quiet project').getByRole('button', { name: 'Quiet project', exact: true }).click();
-  await expect(rows).toHaveCount(2);
+  await expect(rows).toHaveCount(1);
   await expect(page.locator(`#sidebar-project-${project.id}`)).toContainText('Filed chat');
 });
 

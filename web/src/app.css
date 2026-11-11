@@ -966,11 +966,24 @@ body.sidebar-resizing::after {
 
 .sidebar-section-chevron {
   flex: 0 0 auto;
-  transition: transform var(--transition);
+  opacity: 0;
+  transition: transform var(--transition), opacity var(--transition);
+}
+
+.sidebar-section-toggle:hover .sidebar-section-chevron,
+.sidebar-section-toggle:focus-visible .sidebar-section-chevron {
+  opacity: 1;
 }
 
 .sidebar-section-chevron.is-open {
   transform: rotate(90deg);
+}
+
+/* Touch and other hover-less input cannot discover hover-only affordances. */
+@media (hover: none), (pointer: coarse) {
+  .sidebar-section-chevron {
+    opacity: 1;
+  }
 }
 
 .sidebar-section-action {
@@ -1221,6 +1234,10 @@ body.sidebar-resizing::after {
 .profile-chevron {
   margin-left: auto;
   color: var(--muted);
+}
+
+.profile-menu-anchor {
+  position: relative;
 }
 
 .menu-content.profile-menu {
@@ -1885,7 +1902,19 @@ body.sidebar-resizing::after {
 
 .work-chevron {
   color: var(--faint);
-  transition: transform var(--transition);
+  opacity: 0;
+  transition: transform var(--transition), opacity var(--transition);
+}
+
+.work-panel summary:hover .work-chevron,
+.work-panel summary:focus-visible .work-chevron {
+  opacity: 1;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .work-chevron {
+    opacity: 1;
+  }
 }
 
 .work-panel[open] .work-chevron {
@@ -6254,17 +6283,6 @@ textarea.widget-input {
   }
 }
 
-.project-chevron {
-  flex: 0 0 auto;
-  margin-left: auto;
-  opacity: 0.55;
-  transition: transform var(--transition);
-}
-
-.project-chevron.is-open {
-  transform: rotate(180deg);
-}
-
 .project-chats {
   display: grid;
   gap: 1px;
@@ -6283,13 +6301,14 @@ textarea.widget-input {
 
 .project-chat {
   width: 100%;
-  min-height: 28px;
-  padding: 3px 8px;
+  min-height: 32px;
+  padding: 4px 8px;
   border: 0;
-  border-radius: var(--radius-xs);
+  border-radius: var(--radius-sm);
   background: transparent;
-  color: var(--muted);
-  font-size: 12px;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 550;
   text-align: left;
 }
 

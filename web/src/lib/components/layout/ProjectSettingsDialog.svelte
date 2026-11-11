@@ -24,7 +24,7 @@
   let icon = $state('folder');
   let color = $state('slate');
   let instructions = $state('');
-  let memoryMode = $state<MemoryMode>('project_only');
+  let memoryMode = $state<MemoryMode>('inherit_global');
   let pickerOpen = $state(false);
   let busy = $state(false);
   let error = $state('');

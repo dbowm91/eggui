@@ -32,8 +32,8 @@
       aria-controls="{id}-content"
       onclick={ontoggle}
     >
-      <ChevronRight class="icon-sm sidebar-section-chevron{open ? ' is-open' : ''}" aria-hidden="true" />
       <span>{title}</span>
+      <ChevronRight class="icon-sm sidebar-section-chevron{open ? ' is-open' : ''}" aria-hidden="true" />
     </button>
     {#if action}
       <span class="sidebar-section-action">{@render action()}</span>

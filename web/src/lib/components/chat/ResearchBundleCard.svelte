@@ -369,7 +369,19 @@
   .bundle-chevron {
     display: flex;
     color: var(--faint);
-    transition: transform var(--transition);
+    opacity: 0;
+    transition: transform var(--transition), opacity var(--transition);
+  }
+
+  .bundle-sources summary:hover .bundle-chevron,
+  .bundle-sources summary:focus-visible .bundle-chevron {
+    opacity: 1;
+  }
+
+  @media (hover: none), (pointer: coarse) {
+    .bundle-chevron {
+      opacity: 1;
+    }
   }
 
   .bundle-sources[open] .bundle-chevron {

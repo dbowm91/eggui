@@ -739,6 +739,9 @@ pub const MAX_PROJECT_INSTRUCTIONS_BYTES: usize = 8000;
 pub const MAX_PROJECT_KEY_BYTES: usize = 32;
 pub const DEFAULT_PROJECT_ICON: &str = "folder";
 pub const DEFAULT_PROJECT_COLOR: &str = "slate";
+/// New projects inherit eligible global memory. Project-only isolation stays an
+/// explicit choice so a fresh project never silently loses global context.
+pub const DEFAULT_PROJECT_MEMORY_MODE: &str = "inherit_global";
 
 pub const MEMORY_SCOPES: [&str; 2] = ["global", "project"];
 pub const MEMORY_KINDS: [&str; 8] = [
@@ -3636,7 +3639,9 @@ impl Store {
                 id: Uuid::new_v4().to_string(),
                 name,
                 created_at_ms: now_ms(),
-                memory_mode: "project_only".into(),
+                // Projects read global memory by default; project-only isolation
+                // is an explicit opt-in from project settings.
+                memory_mode: DEFAULT_PROJECT_MEMORY_MODE.into(),
                 pinned: false,
                 icon: DEFAULT_PROJECT_ICON.into(),
                 color: DEFAULT_PROJECT_COLOR.into(),
@@ -3644,8 +3649,13 @@ impl Store {
             };
             connection
                 .execute(
-                    "INSERT INTO folders(id,name,created_at_ms) VALUES(?1,?2,?3)",
-                    params![folder.id, folder.name, folder.created_at_ms],
+                    "INSERT INTO folders(id,name,created_at_ms,memory_mode) VALUES(?1,?2,?3,?4)",
+                    params![
+                        folder.id,
+                        folder.name,
+                        folder.created_at_ms,
+                        folder.memory_mode
+                    ],
                 )
                 .map_err(|_| StoreError(PROJECT_NAME_DUPLICATE.into()))?;
             Ok(folder)
@@ -16503,6 +16513,8 @@ mod tests {
         assert_eq!(alpha.icon, DEFAULT_PROJECT_ICON);
         assert_eq!(alpha.color, DEFAULT_PROJECT_COLOR);
         assert_eq!(alpha.instructions, None);
+        assert_eq!(alpha.memory_mode, DEFAULT_PROJECT_MEMORY_MODE);
+        assert_eq!(alpha.memory_mode, "inherit_global");
 
         // Pinned first, then case-insensitive name, then id.
         store
