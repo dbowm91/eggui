@@ -69,7 +69,7 @@ A scheduled run uses the ordinary `begin_run`/`dispatch_run` path with these for
 
 Notification text is always rendered as plain text. Only absolute `http`/`https` URLs become links, with `rel="noopener noreferrer"`. There is no HTML rendering of a notification body.
 
-The bell appears in the sidebar footer on desktop and in the top bar on narrow layouts, with an unread badge and a popover of the 20 most recent notifications. Clicking marks it read and opens its chat, or the task detail when the chat is gone. Browser notifications are opt-in from Settings and require `Notification.requestPermission()` from a click, a secure context (loopback qualifies) and an open, hidden page. There is no service worker, push subscription, email or mobile push, and no notification is delivered while EggUI is stopped; the in-app bell is the baseline surface.
+The bell appears in the sidebar navigation on desktop and in the top bar on narrow layouts, with an unread badge and a popover of the 20 most recent notifications. Clicking marks it read and opens its chat, or the task detail when the chat is gone. Browser notifications are opt-in from Settings and require `Notification.requestPermission()` from a click, a secure context (loopback qualifies) and an open, hidden page. There is no service worker, push subscription, email or mobile push, and no notification is delivered while EggUI is stopped; the in-app bell is the baseline surface.
 
 ## Settings
 

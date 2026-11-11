@@ -68,14 +68,8 @@ async function newChat(page: Page) {
 
 async function enableModelPlugins(page: Page) {
   await page.getByRole('button', { name: 'Details' }).click();
-  const checkbox = page.getByLabel('Let the model use plugins');
-  await expect(checkbox).not.toBeChecked();
-  const patch = page.waitForResponse(response =>
-    response.request().method() === 'PATCH' && /\/api\/v1\/conversations\//.test(response.url())
-  );
-  await checkbox.check();
-  expect((await patch).ok()).toBe(true);
-  await expect(checkbox).toBeChecked();
+  // Plugin tools are on by default; the owner opts out per chat.
+  await expect(page.getByLabel('Let the model use plugins')).toBeChecked();
 }
 
 async function fixtureCalls(request: APIRequestContext) {

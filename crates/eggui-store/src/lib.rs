@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio::task;
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: i64 = 21;
+pub const SCHEMA_VERSION: i64 = 22;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -1539,13 +1539,13 @@ impl Store {
             } else {
                 None
             };
-            transaction.execute("INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search) VALUES(?1,'New conversation',?2,?2,?3,0,0,NULL,1)", params![conversation_id, now, branch_id])?;
+            transaction.execute("INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search,model_plugins) VALUES(?1,'New conversation',?2,?2,?3,0,0,NULL,1,1)", params![conversation_id, now, branch_id])?;
             transaction.execute("INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES(?1,?2,'Main',NULL,?3)", params![branch_id, conversation_id, now])?;
             if let Some(folder_id) = folder_id.as_deref() {
                 transaction.execute("INSERT INTO conversation_folders(conversation_id,folder_id) VALUES(?1,?2)", params![conversation_id, folder_id])?;
             }
             transaction.commit()?;
-            Ok(ConversationSummary { id: conversation_id, title: "New conversation".into(), created_at_ms: now, updated_at_ms: now, selected_branch_id: branch_id, archived: false, pinned: false, folder_id, folder_name, instructions:None, model_web_search:true, memory_enabled:true, model_ui:true, model_plugins:false })
+            Ok(ConversationSummary { id: conversation_id, title: "New conversation".into(), created_at_ms: now, updated_at_ms: now, selected_branch_id: branch_id, archived: false, pinned: false, folder_id, folder_name, instructions:None, model_web_search:true, memory_enabled:true, model_ui:true, model_plugins:true })
         }).await
     }
 
@@ -7088,6 +7088,12 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
                 .execute_batch(include_str!("../migrations/0021_attachment_extraction.sql"))?;
             migrated = 21;
         }
+        if migrated == 21 {
+            transaction.execute_batch(include_str!(
+                "../migrations/0022_model_plugins_default_on.sql"
+            ))?;
+            migrated = 22;
+        }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
                 "No migration path exists for this database schema.".into(),
@@ -11060,13 +11066,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conversation_model_plugins_defaults_off_and_round_trips() {
+    async fn conversation_model_plugins_default_on_and_opt_out_round_trips() {
         let (_directory, store) = new_store().await;
         let conversation = store.create_conversation().await.unwrap();
-        assert!(!conversation.model_plugins);
+        assert!(
+            conversation.model_plugins,
+            "plugin tools are on by default for a new chat"
+        );
         let listed = store.list_conversations(10, 0).await.unwrap();
-        assert!(!listed[0].model_plugins);
-        let enabled = store
+        assert!(listed[0].model_plugins);
+        let disabled = store
             .patch_conversation(
                 conversation.id.clone(),
                 None,
@@ -11074,14 +11083,14 @@ mod tests {
                 None,
                 None,
                 None,
-                Some(true),
+                Some(false),
             )
             .await
             .unwrap()
             .unwrap();
-        assert!(enabled.model_plugins);
+        assert!(!disabled.model_plugins, "turning the toggle off opts out");
         assert!(
-            enabled.model_ui,
+            disabled.model_ui,
             "the plugin flag is independent of model_ui"
         );
         let detail = store
@@ -11089,11 +11098,11 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(detail.conversation.model_plugins);
+        assert!(!detail.conversation.model_plugins);
 
         let bundle = store.export_bundle().await.unwrap();
         assert_eq!(bundle.format_version, 3);
-        assert!(bundle.data.conversations[0].conversation.model_plugins);
+        assert!(!bundle.data.conversations[0].conversation.model_plugins);
         let (_second_directory, second) = new_store().await;
         second
             .import_bundle(bundle, ImportMode::Merge, false)
@@ -11104,9 +11113,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(imported.conversation.model_plugins);
+        assert!(!imported.conversation.model_plugins);
 
-        // An older bundle without the field defaults off.
+        // An older bundle without the field keeps the legacy off state.
         let mut value = serde_json::to_value(store.export_bundle().await.unwrap().data).unwrap();
         value["format_version"] = serde_json::json!(3);
         for portable in value["conversations"].as_array_mut().unwrap() {
@@ -12985,7 +12994,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(version, 21);
+        assert_eq!(version, SCHEMA_VERSION);
         let violations: i64 = store
             .call(|connection| {
                 Ok(connection.query_row(
@@ -18453,7 +18462,7 @@ mod tests {
                 .unwrap(),
             SCHEMA_VERSION
         );
-        assert_eq!(SCHEMA_VERSION, 21);
+        assert_eq!(SCHEMA_VERSION, 22);
         let items = store.list_memories(MemoryQuery::default()).await.unwrap();
         assert_eq!(items.len(), 2, "no memory is lost by migration 0017");
         let active = items
@@ -19538,6 +19547,10 @@ mod tests {
         assert_eq!(
             conversation.conversation.instructions.as_deref(),
             Some("Be brief.")
+        );
+        assert!(
+            conversation.conversation.model_plugins,
+            "migration 0022 enables plugin tools for chats created under the old default"
         );
         assert_eq!(conversation.messages.len(), 1);
 

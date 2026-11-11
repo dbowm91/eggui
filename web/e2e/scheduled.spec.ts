@@ -82,8 +82,9 @@ async function expectTaskRow(page: Page, title: string) {
 
 test('a task is created from chat, runs now, notifies, edits, pauses, resumes and deletes', async ({ page, request }) => {
   await mkdir(evidence, { recursive: true });
-  await page.goto('/');
+  // Register the provider before load so the sidebar's picker sees it.
   const connection = await createConnection(request);
+  await page.goto('/');
   await newChat(page);
   await chooseModel(page, connection.name, 'task-model');
 
@@ -96,7 +97,7 @@ test('a task is created from chat, runs now, notifies, edits, pauses, resumes an
   await page.screenshot({ path: resolve(evidence, '01-chat-banner-desktop.png'), fullPage: false });
 
   // The Scheduled page lists the model-created task.
-  await page.locator('.sidebar-footer .nav-row', { hasText: 'Scheduled' }).click();
+  await page.locator('.sidebar-nav .nav-row', { hasText: 'Scheduled' }).click();
   await expect(page).toHaveURL(/#\/scheduled$/);
   let row = await expectTaskRow(page, 'Codex reset watch');
   await expect(row).toContainText('Active');
@@ -118,7 +119,7 @@ test('a task is created from chat, runs now, notifies, edits, pauses, resumes an
   await expect(detail.locator('.run-row').first()).toContainText('Notified the owner about the new reset.');
 
   // The bell opens the notification and click-through opens the task chat.
-  await page.locator('.sidebar-footer .bell-nav').click();
+  await page.locator('.sidebar-nav .bell-nav').click();
   const popover = page.locator('.bell-popover');
   await expect(popover).toBeVisible();
   await expect(popover).toContainText('New Codex reset announced');

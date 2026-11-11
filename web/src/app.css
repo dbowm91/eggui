@@ -1231,11 +1231,6 @@ body.sidebar-resizing::after {
   white-space: nowrap;
 }
 
-.profile-chevron {
-  margin-left: auto;
-  color: var(--muted);
-}
-
 .profile-menu-anchor {
   position: relative;
 }
@@ -1299,6 +1294,15 @@ body.sidebar-resizing::after {
 
 .nav-row.is-current {
   font-weight: 650;
+}
+
+/* Primary destinations sit under New chat/Search, above the chat sections. */
+.sidebar-nav {
+  display: grid;
+  gap: 1px;
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--glass-border);
 }
 
 /* Scheduled tasks M001: a task that needs attention is visible from anywhere. */

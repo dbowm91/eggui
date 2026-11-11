@@ -311,6 +311,36 @@
       Search chats
     </button>
 
+    <div class="sidebar-nav">
+      <button
+        class="nav-row"
+        class:is-current={router.route.name === 'library'}
+        type="button"
+        onclick={() => { app.closeSidebar(); window.location.hash = '/library'; }}
+      >
+        <Library class="icon-sm" aria-hidden="true" /> Library
+      </button>
+      <button
+        class="nav-row"
+        class:is-current={router.route.name === 'scheduled'}
+        type="button"
+        onclick={() => { app.closeSidebar(); window.location.hash = '/scheduled'; }}
+      >
+        <CalendarClock class="icon-sm" aria-hidden="true" /> Scheduled
+        {#if scheduledState.needsAttentionCount > 0}
+          <span class="nav-dot" aria-label="{scheduledState.needsAttentionCount} task needs attention"></span>
+        {/if}
+      </button>
+      <NotificationBell placement="sidebar" />
+      <button class="nav-row" type="button" onclick={() => app.toggleShowArchived()}>
+        {#if app.showArchived}
+          <ArchiveRestore class="icon-sm" aria-hidden="true" /> Hide archive
+        {:else}
+          <Archive class="icon-sm" aria-hidden="true" /> Show archive
+        {/if}
+      </button>
+    </div>
+
     {#if hasPinned}
       <SidebarSection
         id="{scope}-pinned"
@@ -362,37 +392,39 @@
       </ul>
     </SidebarSection>
 
-    <SidebarSection
-      id="{scope}-recents"
-      title="Recents"
-      label="Recent conversations"
-      open={app.sidebarSections.recents}
-      ontoggle={() => app.toggleSidebarSection('recents')}
-    >
-      <ul class="conversation-list" id="{scope}-recents-list">
-        {#each visible as item (item.id)}
-          {@render conversationRow(item)}
-        {/each}
-      </ul>
-      {#if hasMore}
-        <button
-          class="sidebar-more"
-          type="button"
-          aria-expanded={recentsExpanded}
-          aria-controls="{scope}-recents-list"
-          onclick={() => (recentsExpanded = !recentsExpanded)}
-        >
-          {#if recentsExpanded}
-            <span>Show less</span><ChevronUp class="icon-sm" aria-hidden="true" />
-          {:else}
-            <span>Show more</span><ChevronDown class="icon-sm" aria-hidden="true" />
-          {/if}
-        </button>
-      {/if}
-      {#if atLoadCap}
-        <p class="sidebar-cap-hint">Showing the {RECENT_LOAD_LIMIT} most recent chats.</p>
-      {/if}
-    </SidebarSection>
+    {#if recents.length}
+      <SidebarSection
+        id="{scope}-recents"
+        title="Recents"
+        label="Recent conversations"
+        open={app.sidebarSections.recents}
+        ontoggle={() => app.toggleSidebarSection('recents')}
+      >
+        <ul class="conversation-list" id="{scope}-recents-list">
+          {#each visible as item (item.id)}
+            {@render conversationRow(item)}
+          {/each}
+        </ul>
+        {#if hasMore}
+          <button
+            class="sidebar-more"
+            type="button"
+            aria-expanded={recentsExpanded}
+            aria-controls="{scope}-recents-list"
+            onclick={() => (recentsExpanded = !recentsExpanded)}
+          >
+            {#if recentsExpanded}
+              <span>Show less</span><ChevronUp class="icon-sm" aria-hidden="true" />
+            {:else}
+              <span>Show more</span><ChevronDown class="icon-sm" aria-hidden="true" />
+            {/if}
+          </button>
+        {/if}
+        {#if atLoadCap}
+          <p class="sidebar-cap-hint">Showing the {RECENT_LOAD_LIMIT} most recent chats.</p>
+        {/if}
+      </SidebarSection>
+    {/if}
 
     {#if app.showArchived && app.archivedConversations.length}
       <section class="sidebar-section" aria-label="Archived conversations">
@@ -411,33 +443,6 @@
   </div>
 
   <div class="sidebar-footer">
-    <button
-      class="nav-row"
-      class:is-current={router.route.name === 'library'}
-      type="button"
-      onclick={() => { app.closeSidebar(); window.location.hash = '/library'; }}
-    >
-      <Library class="icon-sm" aria-hidden="true" /> Library
-    </button>
-    <button
-      class="nav-row"
-      class:is-current={router.route.name === 'scheduled'}
-      type="button"
-      onclick={() => { app.closeSidebar(); window.location.hash = '/scheduled'; }}
-    >
-      <CalendarClock class="icon-sm" aria-hidden="true" /> Scheduled
-      {#if scheduledState.needsAttentionCount > 0}
-        <span class="nav-dot" aria-label="{scheduledState.needsAttentionCount} task needs attention"></span>
-      {/if}
-    </button>
-    <NotificationBell placement="sidebar" />
-    <button class="nav-row" type="button" onclick={() => app.toggleShowArchived()}>
-      {#if app.showArchived}
-        <ArchiveRestore class="icon-sm" aria-hidden="true" /> Hide archive
-      {:else}
-        <Archive class="icon-sm" aria-hidden="true" /> Show archive
-      {/if}
-    </button>
     <div class="profile-menu-anchor">
       <DropdownMenu.Root>
         <DropdownMenu.Trigger class="profile-trigger">
@@ -447,7 +452,6 @@
             <span class="profile-meta">{app.online ? 'Connected' : app.booting ? 'Connecting…' : 'Offline'}</span>
           </span>
           <span class="sr-only">Account menu</span>
-          <ChevronUp class="icon-sm profile-chevron" aria-hidden="true" />
         </DropdownMenu.Trigger>
         <DropdownMenu.ContentStatic class="menu-content menu-content--static profile-menu">
           <div class="profile-menu-head">

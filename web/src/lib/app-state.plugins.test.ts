@@ -133,9 +133,9 @@ describe('plugin state', () => {
     expect(app.plugins).toEqual([]);
   });
 
-  it('PATCHes the per-conversation model_plugins opt-in', async () => {
-    await app.toggleModelPlugins(true);
-    expect(vi.mocked(api.patchConversation)).toHaveBeenCalledWith('c1', { model_plugins: true });
+  it('PATCHes the per-conversation model_plugins opt-out', async () => {
+    await app.toggleModelPlugins(false);
+    expect(vi.mocked(api.patchConversation)).toHaveBeenCalledWith('c1', { model_plugins: false });
   });
 
   it('clears a chat-scoped widget tool approval when the conversation switches', async () => {

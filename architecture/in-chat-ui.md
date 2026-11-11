@@ -6,7 +6,7 @@ This document describes how EggUI renders model-authored charts and widgets, how
 
 ## Implementation status
 
-- **Schema and flags.** Schema version 14. `0012_conversation_model_ui` adds `conversations.model_ui` (default 1), `0013_widget_snapshots` adds the derived `message_widget_snapshots` table, and `0014_conversation_model_plugins` adds `conversations.model_plugins` (default 0). Export format is 5 when `widget_ready` events or `widget` parts exist, 4 when only snapshots exist, and 3 otherwise; import accepts 1–5.
+- **Schema and flags.** Schema version 14. `0012_conversation_model_ui` adds `conversations.model_ui` (default 1), `0013_widget_snapshots` adds the derived `message_widget_snapshots` table, and `0014_conversation_model_plugins` adds `conversations.model_plugins`; migration `0022_model_plugins_default_on` makes it on by default for new and existing chats, so turning it off is the opt-out. Export format is 5 when `widget_ready` events or `widget` parts exist, 4 when only snapshots exist, and 3 otherwise; import accepts 1–5.
 - **Tier 1.** The `chart` fence v1 supports `bar`, `line`, `area`, `scatter`, `pie`, and `donut` with strict caps (64 KiB, 2,000 rows, 1–8 series, 4 charts per message). The renderer is hand-written SVG, not LayerChart: LayerChart relies on inline style attributes blocked by `style-src 'self'`, and the plan permitted the SVG fallback. Chart-specific code is approximately 21 KiB gzipped inside the main bundle; there is no separate chart chunk. The `MessageBody` segment contract and memo key `(message_id, kind, fence_index, sha256(raw))` are frozen.
 - **Tier 2.** The `ui` fence accepts the A2UI v1.0 JSONL subset and the closed `eggui.native/1` catalog (17 components). Validation is hand-written; state is local to the surface and lost on reload; `insert_text` and a confirmed `send_message` are the only actions. There is no API, event, part, or database change.
 - **Data.** A bounded profile (three newest attachments, 8 KiB each, 24 KiB total, 64 columns, five sample rows, 768 KiB read cap) is added only when `model_ui` is on. `data.query` v1 is interpreted by a pure-JS module worker (PapaParse; 27.95 kB / 10,210 B gzip) with a 10-second timeout and a `default-src 'none'; script-src 'self'; connect-src 'none'` script response. Snapshots live in `message_widget_snapshots` and use `chart-` plus the first 16 hex characters of `sha256(index:rawSpec)` for a chart fence, or of `sha256("ui:" + uiIndex + ":" + surfaceId + ":" + componentId)` for a `Chart` component inside a `ui` fence. They are served by `POST /api/v1/messages/{id}/widget-snapshots` and `GET /api/v1/conversations/{id}/widget-snapshots`. No general code execution exists.
@@ -25,7 +25,7 @@ This document describes how EggUI renders model-authored charts and widgets, how
 
 The tiers share one message-part boundary and one widget registry. A renderer receives a validated widget descriptor; it does not know whether the descriptor came from a fence, a tool call, or a plugin resource.
 
-Tier 1 and Tier 2 are **first-party** and available without a plugin. Tier 3 is **opt-in** per conversation and, in the first release, limited to loopback MCP servers.
+Tier 1 and Tier 2 are **first-party** and available without a plugin. Tier 3 is on by default and can be turned off per conversation (opt-out); in the first release it is limited to loopback MCP servers.
 
 ## 2. Message, event and part model
 
@@ -519,7 +519,7 @@ The UI resource route returns `text/plain` to the app (the app needs the HTML st
 
 ### 7.4 Tool advertisement and caps
 
-- A conversation has `model_plugins` (default off) and an enabled plugin set. With it off, no plugin tools are advertised for new runs. Historical widget parts still render from an enabled plugin, or fall back if it is absent; their own tool calls follow the consent rule in section 7.7.
+- A conversation has `model_plugins` (default on) and an enabled plugin set. With it off, no plugin tools are advertised for new runs. Historical widget parts still render from an enabled plugin, or fall back if it is absent; their own tool calls follow the consent rule in section 7.7.
 - Tool names are `plugin__<plugin_id>__<tool_name>`. Names and descriptions are capped and sanitized. Only tools visible to the model are advertised (`_meta.ui.visibility` includes `model`, or is absent, which defaults to model + app); app-only tools are never in the model's list.
 - The run uses the shipped ADR-0005 adaptive Standard/Thorough provider-request budget and adds a cap of two plugin calls per run. A third plugin call, or a call after the provider budget, is a tool error and does not fail the run by itself. (The M004 plan's fixed four-provider-request budget predates M009–M011.)
 - Tool `content` (text) is capped at 64 KiB and is the only part sent back to the model. `structuredContent` and `_meta` go to the widget only. This prevents UI-only data from bloating or manipulating the model context.
@@ -596,7 +596,7 @@ Inner iframe default: `sandbox="allow-scripts"` with no `allow-same-origin`, `al
 | Action | Consent |
 |---|---|
 | Add/enable a plugin | Explicit dialog listing URL, tools, CSP domains, and network access |
-| Turn on `model_plugins` for a conversation | Per-conversation toggle; default off |
+| Turn off `model_plugins` for a conversation | Per-conversation toggle; default on, so turning it off is the opt-out |
 | Model calls a plugin tool | Covered by the conversation opt-in; no per-call dialog |
 | Widget calls a tool | Annotations decide: `destructiveHint: true` always asks, `readOnlyHint: true` is non-destructive, otherwise the name/description heuristic applies. The dialog labels the call read-only or consequential and shows the plugin, domains, and a bounded argument preview. |
 | Widget sends `ui/message` | "Send to chat" confirmation with editable text |

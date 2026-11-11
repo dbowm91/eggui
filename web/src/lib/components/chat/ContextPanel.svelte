@@ -160,15 +160,15 @@
             <input
               type="checkbox"
               aria-describedby="conversation-model-plugins-help"
-              checked={app.conversationDetail?.conversation.model_plugins === true}
+              checked={app.conversationDetail?.conversation.model_plugins !== false}
               disabled={!app.online}
               onchange={(event) => void app.toggleModelPlugins((event.currentTarget as HTMLInputElement).checked)}
             />
             <span>Let the model use plugins</span>
           </label>
           <p class="hint" id="conversation-model-plugins-help">
-            Advertises tools from enabled plugins. Turning this on does not connect a disabled plugin, and
-            widget tool calls still ask before running. Changes apply to future runs only.
+            On by default. Turn it off to stop advertising plugin tools in this chat. It does not connect a
+            disabled plugin, and widget tool calls still ask before running. Changes apply to future runs only.
           </p>
           {#if app.enabledPlugins.length}
             <ul class="context-plugin-list" aria-label="Enabled plugins">

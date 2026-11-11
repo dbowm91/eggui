@@ -217,6 +217,57 @@ test('recents are undated, capped at eight, and expand on demand', async ({ page
   await expect(page.locator(`section[aria-label="Pinned conversations"] [data-conversation-id="${seeded[1].id}"]`)).toBeVisible();
 });
 
+test('fresh sidebars hide empty sections and keep destinations under search', async ({ page, request }) => {
+  await mkdir(evidence, { recursive: true });
+  await clearConversations(request);
+  const folders = await (await request.get('/api/v1/folders')).json() as Array<{ id: string }>;
+  for (const folder of folders) {
+    await request.delete(`/api/v1/folders/${folder.id}`, { headers: { Origin: origin } });
+  }
+
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto('/');
+  await waitForSidebar(page);
+
+  // A fresh install has no Pinned and no empty Recents section.
+  await expect(page.locator('section[aria-label="Pinned conversations"]')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Recents', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Projects', exact: true })).toBeVisible();
+
+  // Library, Scheduled, Notifications and Show archive sit between search and the sections.
+  const nav = page.locator('.sidebar-nav');
+  const search = page.locator('.sidebar-search');
+  await expect(nav.getByRole('button', { name: 'Library', exact: true })).toBeVisible();
+  await expect(nav.getByRole('button', { name: 'Scheduled', exact: true })).toBeVisible();
+  await expect(nav.getByRole('button', { name: /^Notifications/ })).toBeVisible();
+  await expect(nav.getByRole('button', { name: 'Show archive', exact: true })).toBeVisible();
+  expect(await page.evaluate(() => {
+    const searchEl = document.querySelector('.sidebar-search');
+    const navEl = document.querySelector('.sidebar-nav');
+    const projects = document.querySelector('#sidebar-projects-content');
+    if (!searchEl || !navEl || !projects) return false;
+    const afterSearch = Boolean(searchEl.compareDocumentPosition(navEl) & Node.DOCUMENT_POSITION_FOLLOWING);
+    const beforeSections = Boolean(navEl.compareDocumentPosition(projects) & Node.DOCUMENT_POSITION_FOLLOWING);
+    return afterSearch && beforeSections;
+  })).toBe(true);
+
+  // The profile row no longer carries a disclosure arrow.
+  await expect(page.locator('.profile-trigger svg')).toHaveCount(0);
+
+  // A project-only chat does not resurrect Recents; one unfiled chat does.
+  const project = await (await request.post('/api/v1/folders', { headers, data: { name: 'Quiet project' } })).json() as { id: string };
+  await request.post('/api/v1/conversations', { headers, data: { folder_id: project.id } });
+  await page.reload();
+  await waitForSidebar(page);
+  await expect(page.locator('section[aria-label="Pinned conversations"]')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Recents', exact: true })).toHaveCount(0);
+
+  await request.post('/api/v1/conversations', { headers, data: {} });
+  await page.reload();
+  await waitForSidebar(page);
+  await expect(page.getByRole('button', { name: 'Recents', exact: true })).toBeVisible();
+});
+
 test('row pin toggles without navigating and the menu item still works', async ({ page, request }) => {
   await mkdir(evidence, { recursive: true });
   await clearConversations(request);

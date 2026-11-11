@@ -14775,8 +14775,12 @@ mod tests {
                 .unwrap()
         };
 
-        // Flag off: no plugin tool is advertised or contacted.
+        // Opted out: no plugin tool is advertised or contacted.
         let off = store.create_conversation().await.unwrap();
+        store
+            .patch_conversation(off.id.clone(), None, None, None, None, None, Some(false))
+            .await
+            .unwrap();
         let response = router.clone().oneshot(start(off.id.clone())).await.unwrap();
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let off_run: eggui_core::RunRecord = serde_json::from_slice(
@@ -14809,12 +14813,12 @@ mod tests {
         );
         assert_eq!(fixture.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-        // Flag on: the namespaced tool is advertised, called, and rendered.
+        // Default on: the namespaced tool is advertised, called, and rendered.
         let on = store.create_conversation().await.unwrap();
-        store
-            .patch_conversation(on.id.clone(), None, None, None, None, None, Some(true))
-            .await
-            .unwrap();
+        assert!(
+            on.model_plugins,
+            "a new chat advertises plugin tools by default"
+        );
         let response = router.oneshot(start(on.id.clone())).await.unwrap();
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let on_run: eggui_core::RunRecord = serde_json::from_slice(
@@ -18322,6 +18326,18 @@ mod tests {
 
         // A model-source call needs an opted-in run.
         let conversation = store.create_conversation().await.unwrap();
+        store
+            .patch_conversation(
+                conversation.id.clone(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(false),
+            )
+            .await
+            .unwrap();
         let started = store
             .begin_run(BeginRun {
                 scheduled_task_run_id: None,
