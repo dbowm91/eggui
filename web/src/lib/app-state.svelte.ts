@@ -47,12 +47,18 @@ import {
   updateMemory as updateMemoryApi,
   memories as fetchMemories,
   memoryStatus as fetchMemoryStatus,
+  consolidateMemories as consolidateMemoriesApi,
+  memorySummaries as fetchMemorySummaries,
   health,
   latestRun,
   models as fetchModels,
   saveConnection,
   uploadAttachment,
   deleteAttachment,
+  extractAttachment as extractAttachmentApi,
+  attachmentMeta as fetchAttachmentMeta,
+  attachmentStorage as fetchAttachmentStorage,
+  runAttachmentGc as runAttachmentGcApi,
   eggsearchStatus,
   appSettings,
   updateAppSettings,
@@ -63,6 +69,7 @@ import {
   retryRun as createRetryRun,
   startRun,
   streamRunEvents,
+  subscribeToWorkspaceEvents,
   ApiRequestError,
   type Conversation,
   type ConversationDetail,
@@ -76,16 +83,24 @@ import {
   type FolderPatch,
   type PortableBundle,
   type Attachment,
+  type AttachmentExtraction,
+  type AttachmentCapabilityValue,
+  type AttachmentStorage,
+  type LibraryAsset,
+  type ImageCapability,
   type WebEvidence,
   type Run,
   type MemoryInput,
   type MemoryItem,
+  type MemoryListEntry,
   type MemoryListQuery,
+  type MemoryMaintenanceCounts,
   type MemoryMode,
   type MemoryPatch,
   type MemoryScope,
   type MemorySourceRef,
   type MemoryStatusOverview,
+  type MemorySummariesOverview,
   type PluginAddInput,
   type PluginCallResult,
   type PluginPatchInput,
@@ -93,6 +108,8 @@ import {
   type PluginTool,
   type PluginTools,
   type PluginUiSession,
+  type ResearchAudit,
+  type ResearchPaperExport,
   type ResearchBundlePart,
   type WebSearchTier,
   type WidgetPart,
@@ -107,10 +124,13 @@ import {
   type SnapshotWriteRetryOptions
 } from './data/snapshot';
 import { toasts } from './toasts.svelte';
+import { scheduledState } from './scheduled-state.svelte';
 import { confirmDialog } from './confirm.svelte';
 import { router, type Route } from './router.svelte';
 import { theme } from './theme.svelte';
+import { libraryAttachment } from './library';
 import { renderMarkdown } from './markdown';
+import { rewriteAttachmentCitations, type CitationAttachment } from './attachment-citations';
 import { splitDeepResearchMention } from './tools';
 import {
   PROJECT_CHAT_PREVIEW,
@@ -166,9 +186,44 @@ const terminalStatuses = ['completed', 'cancelled', 'failed', 'interrupted'];
 const defaultWebSearchMaxTier: WebSearchTier = 'thorough';
 const defaultWebSearchStandardDeadline = 180;
 const defaultWebSearchThoroughDeadline = 600;
+const defaultDeepResearchDeadlineMinutes = 20;
 const defaultWebSearchSubagentMaxGlobal = 10;
 const defaultWebSearchSubagentMaxPerRun = 3;
 const maxWebSearchSubagentModelChars = 300;
+
+export type AttachmentUpload = {
+  id: string;
+  name: string;
+  percent: number;
+  /** `reading` means the bytes are stored and the server is extracting text. */
+  status: 'uploading' | 'reading' | 'failed';
+  error?: string;
+};
+
+export type AttachmentUsage = {
+  files: Array<{
+    alias: string;
+    attachment_id: string;
+    name: string;
+    page_start: number | null;
+    page_end: number | null;
+  }>;
+};
+
+/** Attachments M002 upload contract. */
+export const maxAttachmentsPerMessage = 8;
+export const maxAttachmentBytes = 25 * 1024 * 1024;
+const maxConcurrentUploads = 3;
+
+const imageExtensions = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp']);
+const imageMediaTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+
+function isImageFile(file: File): boolean {
+  if (imageMediaTypes.has(file.type.toLowerCase())) return true;
+  const extension = file.name.split('.').pop()?.toLowerCase() ?? '';
+  return imageExtensions.has(extension);
+}
+
 
 function boundedInteger(value: number, minimum: number, maximum: number, fallback: number): number {
   return Number.isInteger(value) && value >= minimum && value <= maximum ? value : fallback;
@@ -299,7 +354,12 @@ export class AppState {
   editingMessageId = $state('');
 
   pendingAttachments = $state<Attachment[]>([]);
-  uploadProgress = $state<Record<string, number>>({});
+  attachmentUploads = $state<AttachmentUpload[]>([]);
+  attachmentCapabilities = $state<Record<string, AttachmentCapabilityValue>>({});
+  attachmentStorage = $state<AttachmentStorage | null>(null);
+  attachmentStorageBusy = $state(false);
+  private uploadControllers = new Map<string, AbortController>();
+  private uploadFilesById = new Map<string, File>();
 
   eggsearchEnabled = $state(false);
   eggsearchBusy = $state(false);
@@ -309,6 +369,8 @@ export class AppState {
   webSearchMaxTier = $state<WebSearchTier>(defaultWebSearchMaxTier);
   webSearchStandardDeadline = $state(defaultWebSearchStandardDeadline);
   webSearchThoroughDeadline = $state(defaultWebSearchThoroughDeadline);
+  deepResearchDeadlineMinutes = $state(defaultDeepResearchDeadlineMinutes);
+  deepResearchDeadlineBusy = $state(false);
   webSearchResolverDomains = $state('');
   webSearchAdvancedBusy = $state(false);
   webSearchSubagentEnabled = $state(true);
@@ -327,6 +389,15 @@ export class AppState {
   webWarnings = $state<string[]>([]);
 
   memoryEnabled = $state(true);
+  // Attachments M004: file tools are a workspace setting, default on.
+  attachmentToolsEnabled = $state(true);
+  attachmentToolsBusy = $state(false);
+  // Scheduled tasks M001 settings, mirrored from the server.
+  scheduledTasksEnabled = $state(true);
+  scheduledTaskModelCreation = $state(true);
+  taskNotificationsEnabled = $state(true);
+  taskTimezone = $state('');
+  scheduledSettingsBusy = $state('');
   memorySettingBusy = $state(false);
   memoryAutoCapture = $state(true);
   memorySensitiveAutoCapture = $state(false);
@@ -336,7 +407,7 @@ export class AppState {
   memoryStatusLoading = $state(false);
   memoryStatusError = $state('');
   folderMemoryModeBusy = $state('');
-  memories = $state<MemoryItem[]>([]);
+  memories = $state<MemoryListEntry[]>([]);
   memoryQuery = $state('');
   memoryScopeFilter = $state<'all' | MemoryScope>('all');
   memoryStatusFilter = $state<'active' | 'superseded' | 'all'>('active');
@@ -345,6 +416,11 @@ export class AppState {
   memoryRebuilding = $state(false);
   memoryClearTarget = $state('global');
   memoryClearBusy = $state(false);
+  memoryConsolidateTarget = $state('global');
+  memoryConsolidateBusy = $state(false);
+  memorySummaries = $state<MemorySummariesOverview | null>(null);
+  memorySummariesLoading = $state(false);
+  memorySummariesError = $state('');
   memoryEditorOpen = $state(false);
   memoryDraft = $state<MemoryDraft>(emptyMemoryDraft());
   memoryEditorError = $state('');
@@ -402,6 +478,7 @@ export class AppState {
   private memoryLoadToken = 0;
   private memoryStatusToken = 0;
   private started = false;
+  private workspaceSubscription: (() => void) | null = null;
   private focusReturn: HTMLElement | null = null;
 
   get isGenerating(): boolean {
@@ -459,9 +536,47 @@ export class AppState {
     return this.online
       && Boolean(this.selectedConnectionId)
       && Boolean(this.selectedModelId)
-      && Boolean(splitDeepResearchMention(this.messageDraft).content.trim())
+      && (Boolean(splitDeepResearchMention(this.messageDraft).content.trim()) || this.pendingAttachments.length > 0)
       && !this.isGenerating;
   }
+
+  get selectedModelSummary(): Model | undefined {
+    return (this.modelsByConnection[this.selectedConnectionId] ?? [])
+      .find(model => model.id === this.selectedModelId);
+  }
+
+  /**
+   * Owner override > provider/env result from the model list > unknown. The
+   * server resolves the same order at send time; this getter only decides
+   * which controls the composer offers.
+   */
+  get selectedImageCapability(): ImageCapability {
+    if (!this.selectedConnectionId || !this.selectedModelId) return 'unknown';
+    const owner = this.attachmentCapabilities[`${this.selectedConnectionId}:${this.selectedModelId}`];
+    if (owner === 'images_allowed') return 'allowed';
+    if (owner === 'images_blocked') return 'blocked';
+    return this.selectedModelSummary?.image_capability ?? 'unknown';
+  }
+
+  get selectedImageCapabilitySource(): string {
+    if (!this.selectedConnectionId || !this.selectedModelId) return 'unknown';
+    if (this.attachmentCapabilities[`${this.selectedConnectionId}:${this.selectedModelId}`]) return 'owner';
+    return this.selectedModelSummary?.capability_source ?? 'unknown';
+  }
+
+  get imageAttachmentMessage(): string {
+    if (this.selectedImageCapability === 'blocked') return 'This model does not accept images.';
+    return 'Image support is unknown for this model. Set it in Settings.';
+  }
+
+  get canAttachImages(): boolean {
+    return this.selectedImageCapability === 'allowed';
+  }
+
+  get attachmentChipsFull(): boolean {
+    return this.pendingAttachments.length + this.attachmentUploads.filter(item => item.status === 'uploading' || item.status === 'reading').length >= maxAttachmentsPerMessage;
+  }
+
 
   get conversationMemoryOn(): boolean {
     return this.currentConversation?.memory_enabled !== false;
@@ -555,6 +670,24 @@ export class AppState {
     ];
   }
 
+  get memoryMaintenanceTargets(): Array<{ value: string; label: string }> {
+    return [
+      { value: 'global', label: 'Global memory' },
+      ...this.folders.map(folder => ({ value: folder.id, label: `Project: ${folder.name}` }))
+    ];
+  }
+
+  get memoryMaintenanceForTarget(): MemoryMaintenanceCounts | null {
+    const target = this.memoryConsolidateTarget;
+    return (
+      this.memoryStatus?.maintenance?.find(entry =>
+        target === 'global'
+          ? entry.scope === 'global' && !entry.folder_id
+          : entry.scope === 'project' && entry.folder_id === target
+      ) ?? null
+    );
+  }
+
   get modelDisplay(): string {
     return this.selectedModelId || 'Choose model';
   }
@@ -579,6 +712,10 @@ export class AppState {
       this.generationPollTimer = setInterval(() => {
         if (this.conversations.some(item => item.generating)) void this.loadConversationList();
       }, 3_000);
+      void scheduledState.loadNotifications();
+      this.workspaceSubscription = subscribeToWorkspaceEvents(scope =>
+        scheduledState.onWorkspaceChanged(scope)
+      );
       await Promise.all([
         this.loadConnections(),
         this.loadConversationList(),
@@ -613,6 +750,9 @@ export class AppState {
       1200,
       defaultWebSearchThoroughDeadline
     );
+    this.deepResearchDeadlineMinutes = Math.round(
+      boundedInteger(settings.deep_research_deadline_seconds, 600, 3600, 1200) / 60
+    );
     this.webSearchResolverDomains = typeof settings.web_search_resolver_domains === 'string'
       ? settings.web_search_resolver_domains.trim()
       : '';
@@ -635,10 +775,19 @@ export class AppState {
     this.memoryEnabled = settings.memory_enabled ?? true;
     this.memoryAutoCapture = settings.memory_auto_capture ?? true;
     this.memorySensitiveAutoCapture = settings.memory_sensitive_auto_capture ?? false;
+    this.scheduledTasksEnabled = settings.scheduled_tasks_enabled ?? true;
+    this.scheduledTaskModelCreation = settings.scheduled_task_model_creation ?? true;
+    this.taskNotificationsEnabled = settings.task_notifications_enabled ?? true;
+    this.taskTimezone = typeof settings.timezone === 'string' ? settings.timezone : '';
+    this.attachmentToolsEnabled = settings.attachment_tools_enabled ?? true;
+    const capabilities = settings.attachment_capabilities;
+    this.attachmentCapabilities = capabilities && typeof capabilities === 'object' && !Array.isArray(capabilities)
+      ? Object.fromEntries(Object.entries(capabilities).filter(([, value]) => value === 'images_allowed' || value === 'images_blocked'))
+      : {};
   }
 
   applyMemoryStatus(status: MemoryStatusOverview) {
-    this.memoryStatus = status;
+    this.memoryStatus = { ...status, maintenance: status.maintenance ?? [] };
     this.memoryEnabled = status.memory_enabled;
     this.memoryAutoCapture = status.auto_capture;
     this.memorySensitiveAutoCapture = status.sensitive_auto_capture;
@@ -655,6 +804,50 @@ export class AppState {
     } finally {
       this.webSearchSettingBusy = false;
     }
+  }
+
+  async setAttachmentToolsEnabled(event: Event) {
+    const enabled = (event.currentTarget as HTMLInputElement).checked;
+    this.attachmentToolsBusy = true;
+    try {
+      this.applyAppSettings(await updateAppSettings({ attachment_tools_enabled: enabled }));
+      toasts.success(enabled ? 'File tools enabled for chats.' : 'File tools disabled for chats.');
+    } catch (cause) {
+      this.fail(cause);
+    } finally {
+      this.attachmentToolsBusy = false;
+    }
+  }
+
+  async updateScheduledSettings(
+    patch: {
+      scheduled_tasks_enabled?: boolean;
+      scheduled_task_model_creation?: boolean;
+      task_notifications_enabled?: boolean;
+      timezone?: string | null;
+    },
+    message: string
+  ) {
+    this.scheduledSettingsBusy = Object.keys(patch)[0] ?? '';
+    try {
+      this.applyAppSettings(await updateAppSettings(patch));
+      if (message) toasts.success(message);
+      return true;
+    } catch (cause) {
+      this.fail(cause);
+      return false;
+    } finally {
+      this.scheduledSettingsBusy = '';
+    }
+  }
+
+  async useBrowserTimezone() {
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (!zone) {
+      toasts.warning('This browser did not report a timezone.');
+      return;
+    }
+    await this.updateScheduledSettings({ timezone: zone }, `Tasks now use ${zone}.`);
   }
 
   async setWebSearchMaxTier(value: WebSearchTier) {
@@ -695,6 +888,24 @@ export class AppState {
       this.fail(cause);
     } finally {
       this.webSearchAdvancedBusy = false;
+    }
+  }
+
+  async setDeepResearchDeadline(minutes: number) {
+    if (!Number.isInteger(minutes) || minutes < 10 || minutes > 60) {
+      toasts.warning('Deep research deadline must be a whole number of minutes from 10 to 60.');
+      return;
+    }
+    this.deepResearchDeadlineBusy = true;
+    try {
+      this.applyAppSettings(await updateAppSettings({
+        deep_research_deadline_seconds: minutes * 60
+      }));
+      toasts.success('Deep research deadline saved.');
+    } catch (cause) {
+      this.fail(cause);
+    } finally {
+      this.deepResearchDeadlineBusy = false;
     }
   }
 
@@ -811,6 +1022,50 @@ export class AppState {
     }
   }
 
+  async setAttachmentCapability(key: string, value: AttachmentCapabilityValue | null) {
+    if (!key.includes(':')) {
+      toasts.warning('Use connection_id:model_id for an image capability override.');
+      return;
+    }
+    const next = { ...this.attachmentCapabilities };
+    if (value) next[key] = value;
+    else delete next[key];
+    try {
+      this.applyAppSettings(await updateAppSettings({ attachment_capabilities: next }));
+      toasts.success(value === 'images_allowed'
+        ? 'Images allowed for this model.'
+        : value === 'images_blocked'
+          ? 'Images blocked for this model.'
+          : 'Image capability override removed.');
+    } catch (cause) {
+      this.fail(cause);
+    }
+  }
+
+  async loadAttachmentStorage() {
+    this.attachmentStorageBusy = true;
+    try {
+      this.attachmentStorage = await fetchAttachmentStorage();
+    } catch (cause) {
+      this.fail(cause);
+    } finally {
+      this.attachmentStorageBusy = false;
+    }
+  }
+
+  async removeUnusedAttachments() {
+    this.attachmentStorageBusy = true;
+    try {
+      this.attachmentStorage = await runAttachmentGcApi();
+      await this.validatePendingAttachments();
+      toasts.success('Unreferenced attachments older than 24 hours were removed.');
+    } catch (cause) {
+      this.fail(cause);
+    } finally {
+      this.attachmentStorageBusy = false;
+    }
+  }
+
   async loadMemoryStatus() {
     const token = ++this.memoryStatusToken;
     this.memoryStatusLoading = true;
@@ -831,6 +1086,56 @@ export class AppState {
       toasts.error(this.memoryStatusError || this.memoryError);
     } else {
       toasts.success('Memory status refreshed.');
+    }
+  }
+
+  async loadMemorySummaries() {
+    const target = this.memoryConsolidateTarget;
+    const scope: MemoryScope = target === 'global' ? 'global' : 'project';
+    this.memorySummariesLoading = true;
+    this.memorySummariesError = '';
+    try {
+      this.memorySummaries = await fetchMemorySummaries(scope, scope === 'project' ? target : undefined);
+    } catch (cause) {
+      this.memorySummariesError = this.message(cause);
+      this.memorySummaries = null;
+    } finally {
+      this.memorySummariesLoading = false;
+    }
+  }
+
+  async consolidateMemory() {
+    if (this.memoryConsolidateBusy) return;
+    if (!this.memoryEnabled) {
+      toasts.error('Resume memory before consolidating.');
+      return;
+    }
+    const target = this.memoryConsolidateTarget;
+    const scope: MemoryScope = target === 'global' ? 'global' : 'project';
+    const label = target === 'global'
+      ? 'global memory'
+      : `memory in “${this.memoryFolderName(target)}”`;
+    const yes = await confirmDialog.ask({
+      title: 'Consolidate duplicates?',
+      message: `Archive near-duplicate ${label}? One row in each group stays active. The others are archived, not deleted: they remain in the library under Superseded and are labelled “Archived as duplicate”.`,
+      confirmLabel: 'Consolidate duplicates'
+    });
+    if (!yes) return;
+    this.memoryConsolidateBusy = true;
+    try {
+      const result = await consolidateMemoriesApi(scope, scope === 'project' ? target : undefined);
+      toasts.success(
+        result.state === 'queued'
+          ? 'Consolidation queued. Duplicate rows are archived as they are found.'
+          : `Consolidation is ${result.state}.`
+      );
+      void this.loadMemoryStatus();
+      void this.loadMemories();
+      void this.loadMemorySummaries();
+    } catch (cause) {
+      this.fail(cause);
+    } finally {
+      this.memoryConsolidateBusy = false;
     }
   }
 
@@ -1170,6 +1475,8 @@ export class AppState {
     theme.dispose();
     router.dispose();
     if (this.generationPollTimer) clearInterval(this.generationPollTimer);
+    this.workspaceSubscription?.();
+    this.workspaceSubscription = null;
     for (const controller of this.monitorControllers.values()) controller.abort();
     this.monitorControllers.clear();
   }
@@ -1184,6 +1491,14 @@ export class AppState {
       document.title = 'Settings · EggUI';
       return;
     }
+    if (route.name === 'scheduled') {
+      document.title = 'Scheduled · EggUI';
+      return;
+    }
+    if (route.name === 'library') {
+      document.title = 'Library · EggUI';
+      return;
+    }
     if (route.name === 'project') {
       const folder = this.folders.find(item => item.id === route.folderId);
       document.title = folder ? `${folder.name} · EggUI` : 'Project · EggUI';
@@ -1192,6 +1507,7 @@ export class AppState {
     document.title = this.currentConversation?.title ? `${this.currentConversation.title} · EggUI` : 'EggUI';
     if (!route.conversationId) {
       if (this.selectedConversationId) this.clearConversation();
+      void scheduledState.loadForConversation(null);
       return;
     }
     if (route.conversationId === this.selectedConversationId && this.conversationDetail) return;
@@ -1226,8 +1542,10 @@ export class AppState {
   async selectConversation(id: string) {
     if (!id) {
       this.clearConversation();
+      void scheduledState.loadForConversation(null);
       return;
     }
+    void scheduledState.loadForConversation(id);
     if (id === this.selectedConversationId && this.conversationDetail) return;
     if (id === this.loadingConversationId) return;
     for (const controller of this.monitorControllers.values()) controller.abort();
@@ -1261,6 +1579,7 @@ export class AppState {
     } catch {
       this.pendingAttachments = [];
     }
+    await this.validatePendingAttachments();
     try {
       const [detail, snapshots] = await Promise.all([
         fetchConversation(id),
@@ -1928,7 +2247,15 @@ export class AppState {
     event?.preventDefault();
     if (!this.canSend) return;
     this.runError = '';
+    if (this.pendingAttachments.length) {
+      await this.validatePendingAttachments();
+      if (!this.pendingAttachments.length && !splitDeepResearchMention(this.messageDraft).content.trim()) {
+        this.runError = 'The attached file is no longer available. Choose another file or type a message.';
+        return;
+      }
+    }
     const directive = splitDeepResearchMention(this.messageDraft);
+    const pending = [...this.pendingAttachments];
     try {
       if (!this.selectedConversationId) {
         const draft = this.messageDraft;
@@ -1938,6 +2265,10 @@ export class AppState {
         await this.selectConversation(created.id);
         router.navigate(`/chat/${encodeURIComponent(created.id)}`);
         this.messageDraft = draft;
+        // Uploads made before the first message belong to this new chat.
+        this.pendingAttachments = pending;
+        this.persistPendingAttachments();
+        this.removeStorage('eggui.attachments.draft');
       }
       let run: Run;
       if (this.editingMessageId) {
@@ -1949,7 +2280,7 @@ export class AppState {
         run = await startRun(this.selectedConversationId, {
           user_content: directive.content,
           tool: directive.tool,
-          attachment_ids: this.pendingAttachments.map(item => item.id),
+          attachment_ids: pending.map(item => item.id),
           evidence_ids: this.selectedEvidenceIds,
           model_connection_id: this.selectedConnectionId,
           model_id: this.selectedModelId
@@ -1957,6 +2288,7 @@ export class AppState {
       }
       this.removeStorage(`eggui.draft.${this.selectedConversationId}`);
       this.removeStorage(`eggui.attachments.${this.selectedConversationId}`);
+      this.removeStorage('eggui.attachments.draft');
       if (this.draftSaveTimer) clearTimeout(this.draftSaveTimer);
       await clearDraftApi(this.selectedConversationId);
       this.activeRun = run;
@@ -2018,24 +2350,103 @@ export class AppState {
       : [...this.selectedEvidenceIds, id].slice(0, 5);
   }
 
-  async uploadFiles(files: FileList | File[]) {
-    if (!this.selectedConversationId) return;
-    for (const file of Array.from(files)) {
-      try {
-        this.uploadProgress = { ...this.uploadProgress, [file.name]: 0 };
-        const attachment = await uploadAttachment(file, percent => {
-          this.uploadProgress = { ...this.uploadProgress, [file.name]: percent };
-        });
-        this.pendingAttachments = [...this.pendingAttachments, attachment];
-        this.store(`eggui.attachments.${this.selectedConversationId}`, JSON.stringify(this.pendingAttachments));
-      } catch (cause) {
-        this.fail(cause);
-      } finally {
-        const next = { ...this.uploadProgress };
-        delete next[file.name];
-        this.uploadProgress = next;
+  private pendingAttachmentsKey(): string {
+    return this.selectedConversationId
+      ? `eggui.attachments.${this.selectedConversationId}`
+      : 'eggui.attachments.draft';
+  }
+
+  private persistPendingAttachments() {
+    this.store(this.pendingAttachmentsKey(), JSON.stringify(this.pendingAttachments));
+  }
+
+  private updateUpload(id: string, patch: Partial<AttachmentUpload>) {
+    this.attachmentUploads = this.attachmentUploads.map(item => item.id === id ? { ...item, ...patch } : item);
+  }
+
+  private async uploadOne(file: File) {
+    const id = typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `upload-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    this.attachmentUploads = [...this.attachmentUploads, { id, name: file.name, percent: 0, status: 'uploading' }];
+    this.uploadFilesById.set(id, file);
+    const controller = new AbortController();
+    this.uploadControllers.set(id, controller);
+    try {
+      const attachment = await uploadAttachment(file, {
+        signal: controller.signal,
+        onProgress: (percent) => this.updateUpload(id, percent >= 100
+          ? { percent, status: 'reading' }
+          : { percent })
+      });
+      this.pendingAttachments = [...this.pendingAttachments, attachment];
+      this.persistPendingAttachments();
+      this.attachmentUploads = this.attachmentUploads.filter(item => item.id !== id);
+      this.uploadFilesById.delete(id);
+    } catch (cause) {
+      if (cause instanceof DOMException && cause.name === 'AbortError') {
+        this.attachmentUploads = this.attachmentUploads.filter(item => item.id !== id);
+        this.uploadFilesById.delete(id);
+      } else {
+        this.updateUpload(id, { status: 'failed', error: this.message(cause) });
       }
+    } finally {
+      this.uploadControllers.delete(id);
     }
+  }
+
+  abortUpload(id: string) {
+    this.uploadControllers.get(id)?.abort();
+  }
+
+  dismissUpload(id: string) {
+    this.attachmentUploads = this.attachmentUploads.filter(item => item.id !== id);
+    this.uploadFilesById.delete(id);
+  }
+
+  async retryUpload(id: string) {
+    const file = this.uploadFilesById.get(id);
+    if (!file) return;
+    this.attachmentUploads = this.attachmentUploads.filter(item => item.id !== id);
+    await this.uploadOne(file);
+  }
+
+  /**
+   * Upload at most three files concurrently. Each file keeps its own row and
+   * failure, so one rejected file never blocks the rest. Preflight is only an
+   * early explanation; the server remains authoritative.
+   */
+  async uploadFiles(files: FileList | File[]) {
+    const slots = Math.max(0, maxAttachmentsPerMessage - this.pendingAttachments.length - this.attachmentUploads.filter(item => item.status === 'uploading' || item.status === 'reading').length);
+    const accepted: File[] = [];
+    for (const file of Array.from(files)) {
+      if (accepted.length >= slots) {
+        toasts.warning(`A message can include at most ${maxAttachmentsPerMessage} files.`);
+        break;
+      }
+      if (file.size === 0) {
+        toasts.warning(`${file.name} is empty. Choose a file that contains data.`);
+        continue;
+      }
+      if (file.size > maxAttachmentBytes) {
+        toasts.warning(`${file.name} is larger than the 25 MiB limit.`);
+        continue;
+      }
+      if (isImageFile(file) && !this.canAttachImages) {
+        toasts.warning(`${file.name}: ${this.imageAttachmentMessage}`);
+        continue;
+      }
+      accepted.push(file);
+    }
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(maxConcurrentUploads, accepted.length) }, async () => {
+      while (cursor < accepted.length) {
+        const file = accepted[cursor];
+        cursor += 1;
+        await this.uploadOne(file);
+      }
+    });
+    await Promise.all(workers);
   }
 
   async addAttachments(event: Event) {
@@ -2049,14 +2460,109 @@ export class AppState {
     if (event.dataTransfer?.files.length) void this.uploadFiles(event.dataTransfer.files);
   }
 
+  pasteAttachments(event: ClipboardEvent) {
+    const files = Array.from(event.clipboardData?.files ?? []);
+    const items = Array.from(event.clipboardData?.items ?? [])
+      .filter(item => item.kind === 'file')
+      .map(item => item.getAsFile())
+      .filter((file): file is File => Boolean(file));
+    const all = files.length ? files : items;
+    if (!all.length) return;
+    event.preventDefault();
+    void this.uploadFiles(all);
+  }
+
+  /**
+   * Library M001: add saved files to the composer without uploading. The
+   * attachment ids are the reuse contract; bytes are never copied.
+   */
+  addLibraryAttachments(assets: LibraryAsset[]) {
+    const existing = new Set(this.pendingAttachments.map(item => item.id));
+    const additions = assets
+      .filter(asset => !existing.has(asset.attachment_id))
+      .map(libraryAttachment);
+    if (!additions.length) {
+      toasts.info('Those files are already attached.');
+      return;
+    }
+    const room = Math.max(0, maxAttachmentsPerMessage - this.pendingAttachments.length);
+    const accepted = additions.slice(0, room);
+    if (accepted.length < additions.length) {
+      toasts.warning(`A message can include at most ${maxAttachmentsPerMessage} files.`);
+    }
+    if (!accepted.length) return;
+    this.pendingAttachments = [...this.pendingAttachments, ...accepted];
+    this.persistPendingAttachments();
+  }
+
+  /**
+   * "Use in chat": attach the saved file to the current composer. With no
+   * selected chat, start from a blank composer; M002 supports attaching before
+   * the first message, so no empty conversation is persisted.
+   */
+  async useLibraryAsset(asset: LibraryAsset) {
+    const conversationId = this.selectedConversationId;
+    if (!conversationId) this.clearConversation();
+    const attachment = libraryAttachment(asset);
+    this.pendingAttachments = [
+      attachment,
+      ...this.pendingAttachments.filter(item => item.id !== attachment.id)
+    ].slice(0, maxAttachmentsPerMessage);
+    this.persistPendingAttachments();
+    router.navigate(conversationId ? `/chat/${encodeURIComponent(conversationId)}` : '/chat');
+  }
+
+  async validatePendingAttachments() {
+    if (!this.pendingAttachments.length) return;
+    const current = [...this.pendingAttachments];
+    const valid: Attachment[] = [];
+    let changed = false;
+    for (const item of current) {
+      try {
+        const meta = await fetchAttachmentMeta(item.id);
+        valid.push({ ...item, kind: meta.kind, extraction: meta.extraction });
+      } catch (cause) {
+        if (cause instanceof ApiRequestError && cause.status === 404) {
+          changed = true;
+        } else {
+          valid.push(item);
+        }
+      }
+    }
+    if (changed) {
+      this.pendingAttachments = valid;
+      this.persistPendingAttachments();
+    }
+  }
+
   async removePendingAttachment(id: string) {
+    const item = this.pendingAttachments.find(entry => entry.id === id);
+    const dropChip = () => {
+      this.pendingAttachments = this.pendingAttachments.filter(entry => entry.id !== id);
+      this.persistPendingAttachments();
+    };
+    // A Library chip references saved bytes; removing the chip never deletes
+    // the asset. Drafts written before M001 have no source, so a 409 from the
+    // DELETE below is treated as "already saved" too.
+    if (item?.source === 'library') {
+      dropChip();
+      return;
+    }
     try {
       await deleteAttachment(id);
-      this.pendingAttachments = this.pendingAttachments.filter(item => item.id !== id);
-      if (this.selectedConversationId) {
-        this.store(`eggui.attachments.${this.selectedConversationId}`, JSON.stringify(this.pendingAttachments));
-      }
+      dropChip();
     } catch (cause) {
+      // A 404 means another tab or the server already removed it. Dropping the
+      // chip locally is the honest recovery; a real failure stays visible.
+      if (cause instanceof ApiRequestError && cause.status === 404) {
+        dropChip();
+        return;
+      }
+      if (cause instanceof ApiRequestError && cause.status === 409) {
+        toasts.info(`${item?.name ?? 'This file'} is saved in Library. The chip was removed and the file was kept.`);
+        dropChip();
+        return;
+      }
       this.fail(cause);
     }
   }
@@ -2383,6 +2889,57 @@ export class AppState {
     }
   }
 
+  /**
+   * Every attachment reference in one message, including a generated research
+   * PDF (`research_paper`). The store's branch manifest uses the same two part
+   * types, so citation aliases `A1..An` match exactly.
+   */
+  messageAttachmentReferences(contentJson: string) {
+    try {
+      return (JSON.parse(contentJson) as Array<{ type?: string; attachment_id?: string; name?: string; media_type?: string }>)
+        .filter(part => (part.type === 'attachment' || part.type === 'research_paper') && part.attachment_id)
+        .map(part => ({ attachment_id: part.attachment_id!, name: part.name, media_type: part.media_type }));
+    } catch {
+      return [];
+    }
+  }
+
+  /** Attachments M003: retry local extraction for one pending attachment. */
+  async retryAttachmentExtraction(id: string) {
+    try {
+      const result = await extractAttachmentApi(id);
+      this.pendingAttachments = this.pendingAttachments.map(item =>
+        item.id === id ? { ...item, extraction: result.extraction } : item
+      );
+      this.persistPendingAttachments();
+    } catch (cause) {
+      toasts.error(this.message(cause));
+    }
+  }
+
+  /** The additive `attachment_usage` part written at assistant commit. */
+  messageAttachmentUsage(contentJson: string): AttachmentUsage | null {
+    let parts: Array<{ type?: string; files?: Array<Record<string, unknown>> }>;
+    try {
+      parts = JSON.parse(contentJson) as typeof parts;
+    } catch {
+      return null;
+    }
+    const part = parts.find(item => item.type === 'attachment_usage');
+    if (!part || !Array.isArray(part.files)) return null;
+    const files = part.files
+      .filter(file => typeof file.alias === 'string' && typeof file.attachment_id === 'string')
+      .slice(0, 8)
+      .map(file => ({
+        alias: String(file.alias),
+        attachment_id: String(file.attachment_id),
+        name: typeof file.name === 'string' ? file.name : 'attachment',
+        page_start: typeof file.page_start === 'number' && file.page_start >= 1 ? Math.floor(file.page_start) : null,
+        page_end: typeof file.page_end === 'number' && file.page_end >= 1 ? Math.floor(file.page_end) : null
+      }));
+    return files.length ? { files } : null;
+  }
+
   messageWork(contentJson: string) {
     try {
       const work = (JSON.parse(contentJson) as Array<{
@@ -2416,18 +2973,61 @@ export class AppState {
   }
 
   messageResearchPaper(contentJson: string) {
+    type RawResearchPaper = {
+      type?: string;
+      attachment_id?: string;
+      name?: string;
+      bytes?: number;
+      title?: string;
+      cited_sources?: number;
+      source_count?: number;
+      verification?: 'verified' | 'draft';
+      audit?: ResearchAudit | null;
+      exports?: unknown;
+    };
     try {
-      const paper = (JSON.parse(contentJson) as Array<{ type?: string; attachment_id?: string; name?: string; bytes?: number; title?: string; cited_sources?: number; source_count?: number; verification?: 'verified' | 'draft' }>)
+      const paper = (JSON.parse(contentJson) as RawResearchPaper[])
         .find(part => part.type === 'research_paper' && part.attachment_id);
-      return paper ? {
+      if (!paper) return null;
+      const exports = Array.isArray(paper.exports)
+        ? paper.exports.flatMap((raw): ResearchPaperExport[] => {
+            if (!raw || typeof raw !== 'object') return [];
+            const item = raw as {
+              format?: unknown;
+              attachment_id?: unknown;
+              name?: unknown;
+              media_type?: unknown;
+              bytes?: unknown;
+            };
+            const attachmentId = typeof item.attachment_id === 'string' ? item.attachment_id : '';
+            const name = typeof item.name === 'string' ? item.name : '';
+            if (!attachmentId || !name) return [];
+            const format = typeof item.format === 'string' && item.format.trim()
+              ? item.format.trim().slice(0, 32)
+              : 'file';
+            const bytes = typeof item.bytes === 'number' && Number.isFinite(item.bytes) && item.bytes >= 0
+              ? Math.floor(item.bytes)
+              : 0;
+            return [{
+              format,
+              attachment_id: attachmentId,
+              name,
+              ...(typeof item.media_type === 'string' ? { media_type: item.media_type } : {}),
+              bytes
+            }];
+          }).slice(0, 8)
+        : [];
+      return {
         attachment_id: paper.attachment_id!,
         name: paper.name ?? 'research-report.pdf',
         bytes: paper.bytes ?? 0,
         title: paper.title ?? 'Research report',
         cited_sources: paper.cited_sources ?? 0,
         source_count: paper.source_count ?? 0,
-        verification: paper.verification ?? 'draft'
-      } : null;
+        verification: paper.verification ?? 'draft',
+        audit: paper.audit ?? null,
+        exports
+      };
     } catch {
       return null;
     }
@@ -2440,8 +3040,8 @@ export class AppState {
     }
   }
 
-  renderMessage(source: string) {
-    return renderMarkdown(source, this.webEvidence);
+  renderMessage(source: string, attachments: CitationAttachment[] = []) {
+    return renderMarkdown(rewriteAttachmentCitations(source, attachments), this.webEvidence);
   }
 
   get liveMarkdown(): string {
@@ -2528,7 +3128,7 @@ export class AppState {
     const seen = new Set<string>();
     const result: Array<{ attachment_id: string; name?: string; media_type?: string }> = [];
     for (const message of this.conversationDetail?.messages ?? []) {
-      for (const attachment of this.messageAttachments(message.content_json)) {
+      for (const attachment of this.messageAttachmentReferences(message.content_json)) {
         if (seen.has(attachment.attachment_id)) continue;
         seen.add(attachment.attachment_id);
         result.push(attachment);

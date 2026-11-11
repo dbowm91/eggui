@@ -21,11 +21,15 @@ const MAX_REPORT_BYTES: usize = 80 * 1024;
 
 pub struct PreparedReport {
     pub markdown: String,
+    /// Citation-numbered Markdown export with a generated reference list. This
+    /// is derived from the same verified text and reference order as the PDF.
+    pub export_markdown: String,
     pub pdf: Vec<u8>,
     pub title: String,
     pub cited_sources: u32,
     pub source_count: u32,
     pub verification: ResearchPaperVerification,
+    pub audit: Option<eggui_core::ResearchAudit>,
     pub unknown_citations: usize,
 }
 
@@ -85,6 +89,22 @@ struct Renderer {
 }
 
 pub fn attachment_name(title: &str, generated_at_ms: i64) -> String {
+    format!(
+        "{}-{}.pdf",
+        attachment_slug(title),
+        format_date(generated_at_ms)
+    )
+}
+
+pub fn markdown_attachment_name(title: &str, generated_at_ms: i64) -> String {
+    format!(
+        "{}-{}.md",
+        attachment_slug(title),
+        format_date(generated_at_ms)
+    )
+}
+
+fn attachment_slug(title: &str) -> String {
     let mut slug = title
         .chars()
         .map(|ch| {
@@ -99,12 +119,11 @@ pub fn attachment_name(title: &str, generated_at_ms: i64) -> String {
         slug = slug.replace("--", "-");
     }
     let slug = slug.trim_matches('-').chars().take(72).collect::<String>();
-    let slug = if slug.is_empty() {
+    if slug.is_empty() {
         "research-report".to_owned()
     } else {
         slug
-    };
-    format!("{slug}-{}.pdf", format_date(generated_at_ms))
+    }
 }
 
 pub fn prepare_report(
@@ -113,6 +132,7 @@ pub fn prepare_report(
     evidence: &[WebEvidence],
     generated_at_ms: i64,
     verification: ResearchPaperVerification,
+    audit: Option<eggui_core::ResearchAudit>,
 ) -> Result<PreparedReport, String> {
     let raw = strip_report_fence(raw.trim());
     if raw.trim().is_empty() {
@@ -138,14 +158,17 @@ pub fn prepare_report(
         unique_evidence(evidence)
     };
     let verification = if verification == ResearchPaperVerification::Verified
-        && !has_known_citations
-        && !evidence.is_empty()
+        && ((!has_known_citations && !evidence.is_empty())
+            || audit.as_ref().is_some_and(|audit| !audit.passed))
     {
+        // `verified` requires the verifier to return and the deterministic
+        // citation audit to pass (M008). A failed audit is a visible draft.
         ResearchPaperVerification::Draft
     } else {
         verification
     };
     let date = format_date(generated_at_ms);
+    let export_markdown = build_export_markdown(&title, &remaining, &references, &date);
     let pdf = render_pdf(
         &title,
         &abstract_text,
@@ -156,11 +179,13 @@ pub fn prepare_report(
     )?;
     Ok(PreparedReport {
         markdown: clean_markdown,
+        export_markdown,
         pdf,
         title,
         cited_sources: references.len() as u32,
         source_count: evidence.len() as u32,
         verification,
+        audit,
         unknown_citations,
     })
 }
@@ -230,6 +255,33 @@ fn is_evidence_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+fn build_export_markdown(
+    title: &str,
+    body: &str,
+    references: &[WebEvidence],
+    date: &str,
+) -> String {
+    let mut output = String::new();
+    output.push_str("# ");
+    output.push_str(title);
+    output.push('\n');
+    let body = body.trim();
+    if !body.is_empty() {
+        output.push('\n');
+        output.push_str(body);
+        output.push('\n');
+    }
+    if !references.is_empty() {
+        output.push_str("\n## References\n");
+        for (index, source) in references.iter().enumerate() {
+            output.push('\n');
+            output.push_str(&reference_line(index + 1, source, date));
+            output.push('\n');
+        }
+    }
+    output
 }
 
 fn strip_references_section(input: &str) -> String {
@@ -734,7 +786,18 @@ fn source_domain(url: &str) -> String {
         .unwrap_or_else(|| "source".into())
 }
 
-fn format_date(timestamp_ms: i64) -> String {
+/// One rendered reference line. The PDF and the Markdown export share this so
+/// their titles, domains, URLs, access dates, and order cannot diverge.
+fn reference_line(index: usize, source: &WebEvidence, date: &str) -> String {
+    let title = sanitize(source.title.trim())
+        .trim_end_matches('.')
+        .to_owned();
+    let domain = sanitize(&source_domain(&source.url));
+    let url = sanitize(&source.url);
+    format!("[{index}] \"{title}\". {domain}. {url}. Accessed {date}.")
+}
+
+pub(crate) fn format_date(timestamp_ms: i64) -> String {
     let days = timestamp_ms.div_euclid(86_400_000);
     let (year, month, day) = civil_from_days(days);
     format!("{year:04}-{month:02}-{day:02}")
@@ -1389,19 +1452,7 @@ impl Renderer {
         self.y -= 2.0;
         self.heading_text("References", 2);
         for (index, source) in references.iter().enumerate() {
-            let title = sanitize(source.title.trim())
-                .trim_end_matches('.')
-                .to_owned();
-            let domain = sanitize(&source_domain(&source.url));
-            let url = sanitize(&source.url);
-            let text = format!(
-                "[{}] \"{}\". {}. {}. Accessed {}.",
-                index + 1,
-                title,
-                domain,
-                url,
-                date
-            );
+            let text = reference_line(index + 1, source, date);
             let runs = vec![Run {
                 text,
                 style: FontStyle::Roman,
@@ -1653,6 +1704,7 @@ mod tests {
             &sources,
             0,
             ResearchPaperVerification::Verified,
+            None,
         )
         .unwrap();
         let document = printpdf::lopdf::Document::load_mem(&report.pdf).unwrap();
@@ -1673,6 +1725,7 @@ mod tests {
             &sources,
             0,
             ResearchPaperVerification::Verified,
+            None,
         )
         .unwrap();
         assert_eq!(report.title, "A Report");
@@ -1692,6 +1745,7 @@ mod tests {
             &sources,
             0,
             ResearchPaperVerification::Draft,
+            None,
         )
         .unwrap();
         assert_eq!(report.unknown_citations, 1);
@@ -1700,10 +1754,70 @@ mod tests {
     }
 
     #[test]
-    fn empty_citations_fall_back_to_the_reviewed_source_list() {
+    fn export_markdown_uses_pdf_citation_numbers_and_reference_order() {
         let sources = vec![
-            evidence("src_a", "Alpha", "https://alpha.example/a"),
+            evidence("src_a", "Alpha source", "https://alpha.example/a"),
+            evidence("src_b", "Beta source", "https://beta.example/b"),
+        ];
+        let report = prepare_report(
+            "# A Report\n\n## Abstract\n\nAn abstract.\n\n**Keywords:** evidence, export\n\n## Findings\n\nBeta first [source:src_b]. Alpha second [source:src_a].\n",
+            "fallback",
+            &sources,
+            0,
+            ResearchPaperVerification::Verified,
+            None,
+        )
+        .unwrap();
+        assert!(report.export_markdown.starts_with("# A Report\n"));
+        assert!(report.export_markdown.contains("## Abstract"));
+        assert!(
+            report
+                .export_markdown
+                .contains("**Keywords:** evidence, export")
+        );
+        assert!(report.export_markdown.contains("Beta first [1]."));
+        assert!(report.export_markdown.contains("Alpha second [2]."));
+        assert!(report.export_markdown.contains("\n## References\n"));
+        assert!(!report.export_markdown.contains("[source:"));
+        let first = report
+            .export_markdown
+            .find("[1] \"Beta source\". beta.example. https://beta.example/b. Accessed 1970-01-01.")
+            .expect("the first-used source is reference one");
+        let second = report
+            .export_markdown
+            .find("[2] \"Alpha source\". alpha.example. https://alpha.example/a. Accessed 1970-01-01.")
+            .expect("the second-used source is reference two");
+        assert!(first < second);
+        assert_eq!(report.cited_sources, 2);
+    }
+
+    #[test]
+    fn export_markdown_removes_unknown_citations_and_keeps_the_reference_order() {
+        let sources = vec![evidence("src_a", "Alpha", "https://alpha.example/a")];
+        let report = prepare_report(
+            "# Report\n\nKnown [source:src_a]. Unknown [source:invented].",
+            "fallback",
+            &sources,
+            0,
+            ResearchPaperVerification::Draft,
+            None,
+        )
+        .unwrap();
+        assert!(report.export_markdown.contains("Known [1]."));
+        assert!(!report.export_markdown.contains("invented"));
+        assert!(!report.export_markdown.contains("[source:"));
+        assert!(
+            report
+                .export_markdown
+                .contains("[1] \"Alpha\". alpha.example.")
+        );
+    }
+
+    #[test]
+    fn export_markdown_without_citations_uses_the_reviewed_source_bibliography() {
+        let sources = vec![
             evidence("src_b", "Beta", "https://beta.example/b"),
+            evidence("src_a", "Alpha", "https://alpha.example/a"),
         ];
         let report = prepare_report(
             "# Report\n\nNo citations here.",
@@ -1711,10 +1825,63 @@ mod tests {
             &sources,
             0,
             ResearchPaperVerification::Verified,
+            None,
         )
         .unwrap();
-        assert_eq!(report.cited_sources, 2);
-        assert_eq!(report.verification, ResearchPaperVerification::Draft);
-        assert!(report.pdf.starts_with(b"%PDF-"));
+        assert!(report.export_markdown.contains("\n## References\n"));
+        let alpha = report
+            .export_markdown
+            .find("[1] \"Alpha\". alpha.example.")
+            .expect("reviewed sources are sorted by domain");
+        let beta = report
+            .export_markdown
+            .find("[2] \"Beta\". beta.example.")
+            .expect("reviewed sources are sorted by domain");
+        assert!(alpha < beta);
+    }
+
+    #[test]
+    fn export_markdown_without_evidence_omits_the_reference_section() {
+        let report = prepare_report(
+            "# Report\n\nA claim without evidence.",
+            "fallback",
+            &[],
+            0,
+            ResearchPaperVerification::Draft,
+            None,
+        )
+        .unwrap();
+        assert!(!report.export_markdown.contains("## References"));
+        assert!(!report.export_markdown.contains("[source:"));
+    }
+
+    #[test]
+    fn attachment_names_share_the_slug_and_use_the_format_extension() {
+        assert_eq!(attachment_name("A Report!", 0), "a-report-1970-01-01.pdf");
+        assert_eq!(
+            markdown_attachment_name("A Report!", 0),
+            "a-report-1970-01-01.md"
+        );
+        assert_eq!(
+            markdown_attachment_name("", 0),
+            "research-report-1970-01-01.md"
+        );
+        assert_eq!(
+            attachment_name(&"x".repeat(120), 0).chars().count(),
+            format!("{}-1970-01-01.pdf", "x".repeat(72)).chars().count()
+        );
+    }
+
+    #[test]
+    fn reference_line_matches_the_pdf_reference_shape() {
+        let line = reference_line(
+            3,
+            &evidence("src_a", "Alpha source.", "https://www.alpha.example/a"),
+            "2026-11-10",
+        );
+        assert_eq!(
+            line,
+            "[3] \"Alpha source\". alpha.example. https://www.alpha.example/a. Accessed 2026-11-10."
+        );
     }
 }

@@ -83,7 +83,7 @@
 {#each prepared as segment, index (index)}
   {#if segment.kind === 'text'}
     {#if segment.markdown.trim()}
-      <div class="markdown" dir="auto">{@html renderText ? renderText(segment.markdown) : app.renderMessage(segment.markdown)}</div>
+      <div class="markdown" dir="auto">{@html renderText ? renderText(segment.markdown) : app.renderMessage(segment.markdown, attachments)}</div>
     {/if}
   {:else if segment.ordinal < MAX_CHART_SEGMENTS}
     {#if !segment.closed}

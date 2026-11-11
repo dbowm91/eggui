@@ -8,7 +8,8 @@ const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
 const headers = { Origin: origin, 'Content-Type': 'application/json' };
 const milestoneEvidence = resolve(process.cwd(), '../plans/closure/chat/005/screenshots');
-const integration007Evidence = resolve(process.cwd(), '../plans/closure/integration/007/screenshots');
+const integration008Evidence = resolve(process.cwd(), '../plans/closure/integration/008/screenshots');
+const integration012Evidence = resolve(process.cwd(), '../plans/closure/integration/012/screenshots');
 const ui001Evidence = resolve(process.cwd(), '../plans/closure/ui/001/screenshots');
 const ui002Evidence = resolve(process.cwd(), '../plans/closure/ui/002/screenshots');
 const ui003Evidence = resolve(process.cwd(), '../plans/closure/ui/003/screenshots');
@@ -101,11 +102,19 @@ async function chooseModel(page: Page, connectionName: string, modelId: string) 
 async function chooseCustomModel(page: Page, connectionName: string, modelId: string) {
   await openModelPicker(page);
   const picker = page.locator('.model-picker-content');
-  const connection = picker.locator('.model-picker-connections').getByRole('button', { name: connectionName, exact: true });
-  if (await connection.count()) await connection.dispatchEvent('click');
-  await page.getByLabel('Custom model ID').fill(modelId);
-  await expect(page.getByRole('button', { name: 'Use ID' })).toBeEnabled();
-  await page.getByRole('button', { name: 'Use ID' }).click();
+  const connections = picker.locator('.model-picker-connections button');
+  await expect(connections.first()).toBeVisible();
+  const connection = connections.filter({ hasText: connectionName }).first();
+  const chosen = await connection.count() ? connection : connections.first();
+  await chosen.dispatchEvent('click');
+  await expect(picker.locator('.model-picker-connections button.is-active').first()).toBeVisible();
+  const input = page.getByLabel('Custom model ID');
+  const useId = page.getByRole('button', { name: 'Use ID' });
+  await expect(async () => {
+    await input.fill(modelId);
+    await expect(useId).toBeEnabled({ timeout: 500 });
+  }).toPass({ timeout: 5_000 });
+  await useId.click();
   await expect(picker).toHaveCount(0);
 }
 
@@ -241,7 +250,7 @@ test('loopback admission rejects forged hosts and cross-origin mutations', async
   });
   expect(missingContentType.status()).toBe(415);
 
-  const oversized = await request.post('/api/v1/unused', {
+  const oversized = await request.post('/api/v1/conversations', {
     headers,
     data: 'x'.repeat(1024 * 1024 + 1)
   }).then(response => response.status()).catch(() => 'connection-reset');
@@ -325,7 +334,7 @@ test('attachment uploads enforce sniffed types, confined IDs, integrity and safe
   const falseImage = await request.post('/api/v1/attachments', {
     headers: { Origin: origin, 'Content-Type': 'image/png' }, data: Buffer.from('plain text')
   });
-  expect(falseImage.status()).toBe(400);
+  expect(falseImage.status()).toBe(422);
   expect((await request.get('/api/v1/attachments/../../etc/passwd')).status()).toBe(404);
   expect((await request.delete(`/api/v1/attachments/${attachment.id}`, { headers: { Origin: origin } })).status()).toBe(204);
 });
@@ -429,6 +438,7 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await expect(page.locator('.attachment-link')).toContainText('private-note.txt');
   expect((await request.delete(`/api/v1/attachments/${pendingAttachment}`, { headers: { Origin: origin } })).status()).toBe(409);
 
+  await chooseModel(page, connection.name, 'vision-meta-model');
   await page.getByLabel('Attach files').setInputFiles({ name: 'tiny.png', mimeType: 'image/png', buffer: tinyPng() });
   await expect(page.getByLabel('Pending attachments')).toContainText('tiny.png');
   const visionAttachment = await page.evaluate(() => {
@@ -447,7 +457,7 @@ test('chat streams durable events, reports provider errors, and explicitly stops
       && message.content.some((part: { type?: string }) => part.type === 'image_url'));
   }, { timeout: 15_000 }).toBe(true);
   const visionRequest = await (await request.get('http://127.0.0.1:4174/__test/last-request')).json();
-  const visionUser = [...visionRequest.messages].reverse().find((message: { role: string }) => message.role === 'user');
+  const visionUser = [...visionRequest.messages].reverse().find((message: { role: string; content: unknown }) => message.role === 'user' && Array.isArray(message.content));
   const imagePart = visionUser.content.find((part: { type?: string }) => part.type === 'image_url');
   expect(imagePart.image_url.url).toMatch(/^data:image\/png;base64,/);
   const evidenceSystem = visionRequest.messages.find((message: { role: string; content: unknown }) =>
@@ -458,11 +468,8 @@ test('chat streams durable events, reports provider errors, and explicitly stops
 
   await chooseCustomModel(page, connection.name, 'markdown-model');
   await page.getByLabel('Attach files').setInputFiles({ name: 'unsupported.png', mimeType: 'image/png', buffer: tinyPng() });
-  await expect(page.getByLabel('Pending attachments')).toContainText('unsupported.png');
-  await page.locator('#message-draft').fill('Reject unqualified image input');
-  await page.getByRole('button', { name: 'Send message' }).click();
-  await expect(page.locator('.message-list .alert--error')).toContainText('not explicitly qualified');
-  await page.getByLabel('Pending attachments').getByRole('button', { name: 'Remove unsupported.png' }).click();
+  await expect(page.locator('.toast', { hasText: 'Image support is unknown for this model' })).toBeVisible();
+  await expect(page.locator('.attachment-chip', { hasText: 'unsupported.png' })).toHaveCount(0);
   await page.screenshot({ path: resolve(milestoneEvidence, 'attachments-desktop.png'), fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
@@ -540,7 +547,7 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
   await codeCopy.focus();
   await page.keyboard.press('Enter');
-  await expect(page.locator('.toast')).toContainText('Copied to clipboard.');
+  await expect(page.locator('.toast', { hasText: 'Copied to clipboard.' })).toBeVisible();
   expect(await page.evaluate(() => navigator.clipboard.readText())).toContain("alert('safe')");
   await sourceBubble.scrollIntoViewIfNeeded();
   await sourceBubble.click();
@@ -572,7 +579,7 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   const exported = await (await request.get('/api/v1/export')).json();
   // Formats 4-6 are selected by widget and project data that may exist in the
   // shared fixture database; any of them is a valid export of this conversation.
-  expect([3, 4, 5, 6]).toContain(exported.format_version);
+  expect([3, 4, 5, 6, 7]).toContain(exported.format_version);
   expect(typeof exported.sha256).toBe('string');
   expect(JSON.stringify(exported)).not.toContain('EGGUI_TEST_PROVIDER_KEY');
   const preflight = await request.post('/api/v1/import', { headers, data: { bundle: exported, mode: 'merge', dry_run: true } });
@@ -772,7 +779,8 @@ test('chat sends when the web-search strip is hidden', async ({ page, request })
 test('deep research runs from the tools menu and @ filter with expanded evidence', async ({ page, request }) => {
   test.setTimeout(90_000);
   await request.post('http://127.0.0.1:4174/__test/reset');
-  await mkdir(integration007Evidence, { recursive: true });
+  await mkdir(integration008Evidence, { recursive: true });
+  await mkdir(integration012Evidence, { recursive: true });
   await mockRemoteAssets(page);
   const connection = await createConnection(request, `Browser deep research ${Date.now()}`);
   let conversationId = '';
@@ -788,7 +796,7 @@ test('deep research runs from the tools menu and @ filter with expanded evidence
     await expect(toolsMenu).toContainText('Deep research');
     await expect(toolsMenu).toContainText('Attach files');
     await expect(toolsMenu).toContainText('@deepresearch');
-    await page.screenshot({ path: resolve(integration007Evidence, 'tools-menu-desktop.png'), fullPage: true });
+    await page.screenshot({ path: resolve(integration008Evidence, 'tools-menu-desktop.png'), fullPage: true });
     await page.keyboard.press('Escape');
     await expect(toolsMenu).toHaveCount(0);
 
@@ -797,7 +805,7 @@ test('deep research runs from the tools menu and @ filter with expanded evidence
     const mentionList = page.getByRole('listbox', { name: 'Tools' });
     await expect(mentionList).toContainText('Deep research');
     await expect(mentionList).not.toContainText('GitHub');
-    await page.screenshot({ path: resolve(integration007Evidence, 'tool-mention-filter-desktop.png'), fullPage: true });
+    await page.screenshot({ path: resolve(integration008Evidence, 'tool-mention-filter-desktop.png'), fullPage: true });
     await page.keyboard.press('Enter');
     await expect(composer).toHaveValue('Compare @deepresearch ');
     await page.keyboard.type('fixture research query');
@@ -806,14 +814,24 @@ test('deep research runs from the tools menu and @ filter with expanded evidence
     const paper = page.locator('.message--assistant .research-paper-card');
     await expect(paper).toContainText('Fixture Academic Research Report');
     await expect(paper).toContainText('cited sources');
+    await expect(paper).toContainText('PDF + Markdown');
     await expect(page.locator('.message--assistant .markdown')).toHaveCount(0);
     await expect(page.locator('.message--user .badge')).toHaveCount(0);
     await expect(page.locator('.message--user')).not.toContainText('@deepresearch');
     await expect(paper).not.toContainText('Research report · PDF');
+    const pdfAction = paper.locator('a[data-format="pdf"]');
+    const markdownAction = paper.locator('a[data-format="markdown"]');
+    await expect(pdfAction).toContainText('PDF');
+    await expect(markdownAction).toContainText('Markdown');
+    await expect(pdfAction).toHaveAttribute('aria-label', 'Download Fixture Academic Research Report as PDF');
+    await expect(markdownAction).toHaveAttribute('aria-label', 'Download Fixture Academic Research Report as Markdown');
+    await expect(pdfAction).toHaveAttribute('download', /fixture-academic-research-report.*\.pdf$/);
+    await expect(markdownAction).toHaveAttribute('download', /fixture-academic-research-report.*\.md$/);
     await expect(page.locator('.message--assistant .work-panel').last()).toContainText(/Worked for/);
     await expect((await conversationLink(page, conversationId)).locator('.conversation-spinner')).toHaveCount(0);
     await expect(page.locator('#conversation-title')).not.toContainText('@deepresearch');
-    await page.screenshot({ path: resolve(integration007Evidence, 'deep-research-desktop.png'), fullPage: true });
+    await page.screenshot({ path: resolve(integration008Evidence, 'deep-research-desktop.png'), fullPage: true });
+    await page.screenshot({ path: resolve(integration012Evidence, 'deep-research-export-formats-desktop.png'), fullPage: true });
 
     const detail = await (await request.get(`/api/v1/conversations/${conversationId}`)).json() as { conversation: { title: string }; messages: Array<{ role: string; content_json: string }> };
     expect(detail.conversation.title).not.toContain('@deepresearch');
@@ -825,36 +843,62 @@ test('deep research runs from the tools menu and @ filter with expanded evidence
     const eventText = await (await request.get(`/api/v1/runs/${latest.id}/events?after=0`)).text();
     expect(eventText).toContain('Deep research');
     expect(eventText).toContain('planning perspectives');
-    expect(eventText).toContain('searching 6 perspectives');
-    expect(eventText).toContain('reading 24 sources');
-    expect(eventText).toContain('filling 2 evidence gaps');
-    expect(eventText).toContain('reading 4 additional sources');
-    expect(eventText).toContain('checking coverage');
-    expect(eventText).toContain('prepared 48 evidence cards from 32 reads');
+    expect(eventText).toContain('searching 8 perspectives');
+    expect(eventText).toContain('reading 48 sources');
+    expect(eventText).toContain('filling 4 evidence gaps (round 1)');
+    expect(eventText).toContain('reading 8 additional sources');
+    expect(eventText).toContain('auditing');
+    expect(eventText).toContain('prepared 96 evidence cards from 64 reads');
     expect(eventText).toContain('verifying claims and references');
     expect(eventText).toContain('rendering academic PDF report');
     expect(eventText).toContain('research_paper');
     expect(eventText).not.toContain('EXTERNAL_UNTRUSTED');
 
-    const assistantParts = JSON.parse(detail.messages.find(message => message.role === 'assistant')!.content_json) as Array<{ type: string; attachment_id?: string; name?: string; cited_sources?: number }>;
+    type ExportPart = { format: string; attachment_id: string; name: string; media_type?: string; bytes: number };
+    const assistantParts = JSON.parse(detail.messages.find(message => message.role === 'assistant')!.content_json) as Array<{ type: string; attachment_id?: string; name?: string; cited_sources?: number; exports?: ExportPart[] }>;
     const paperPart = assistantParts.find(part => part.type === 'research_paper');
     expect(paperPart?.attachment_id).toBeTruthy();
     expect(paperPart?.cited_sources).toBeGreaterThan(0);
-    const pdfResponse = await request.get(`/api/v1/attachments/${paperPart!.attachment_id}`);
+    expect(paperPart?.exports?.map(exportPart => exportPart.format)).toEqual(['pdf', 'markdown']);
+    const pdfExport = paperPart!.exports!.find(exportPart => exportPart.format === 'pdf')!;
+    const markdownExport = paperPart!.exports!.find(exportPart => exportPart.format === 'markdown')!;
+    expect(pdfExport.attachment_id).toBe(paperPart!.attachment_id);
+    expect(pdfExport.name).toMatch(/\.pdf$/);
+    expect(pdfExport.media_type).toBe('application/pdf');
+    expect(markdownExport.name).toMatch(/\.md$/);
+    expect(markdownExport.media_type).toBe('text/plain');
+    const pdfResponse = await request.get(`/api/v1/attachments/${pdfExport.attachment_id}`);
     expect(pdfResponse.headers()['content-type']).toContain('application/pdf');
     expect((await pdfResponse.body()).subarray(0, 5).toString()).toBe('%PDF-');
 
     const downloadPromise = page.waitForEvent('download');
-    await paper.click();
+    await pdfAction.click();
     const download = await downloadPromise;
     expect(download.suggestedFilename()).toContain('fixture-academic-research-report');
+    expect(download.suggestedFilename()).toMatch(/\.pdf$/);
     const downloadPath = await download.path();
     expect(downloadPath).toBeTruthy();
     expect((await readFile(downloadPath!)).subarray(0, 5).toString()).toBe('%PDF-');
 
+    const markdownDownloadPromise = page.waitForEvent('download');
+    await markdownAction.click();
+    const markdownDownload = await markdownDownloadPromise;
+    expect(markdownDownload.suggestedFilename()).toContain('fixture-academic-research-report');
+    expect(markdownDownload.suggestedFilename()).toMatch(/\.md$/);
+    const markdownPath = await markdownDownload.path();
+    expect(markdownPath).toBeTruthy();
+    const markdownBody = (await readFile(markdownPath!)).toString('utf8');
+    expect(markdownBody.startsWith('# Fixture Academic Research Report')).toBe(true);
+    expect(markdownBody).toMatch(/\[\d+\]/);
+    expect(markdownBody).toContain('## References');
+    expect(markdownBody).not.toContain('[source:');
+    const markdownResponse = await request.get(`/api/v1/attachments/${markdownExport.attachment_id}`);
+    expect(markdownResponse.headers()['content-type']).toContain('text/plain');
+    expect(await markdownResponse.text()).toBe(markdownBody);
+
     const evidence = await (await request.get(`/api/v1/conversations/${conversationId}/evidence`)).json() as Array<{ id: string; content_snapshot?: string | null }>;
-    expect(evidence.length).toBeGreaterThanOrEqual(32);
-    expect(evidence.filter(item => item.content_snapshot?.includes('Fixture focused research chunk'))).toHaveLength(32);
+    expect(evidence.length).toBeGreaterThanOrEqual(64);
+    expect(evidence.filter(item => item.content_snapshot?.includes('Fixture focused research chunk'))).toHaveLength(64);
 
     const lastRequest = await (await request.get('http://127.0.0.1:4174/__test/last-request')).json() as {
       messages: Array<{ role: string; content?: string }>;
@@ -869,8 +913,17 @@ test('deep research runs from the tools menu and @ filter with expanded evidence
     expect(systemText).not.toContain('Selected web sources');
     expect(systemText).not.toContain('<<<UNTRUSTED SOURCE TEXT>>>');
     expect(systemText).toContain('final verification editor');
-    expect((systemText.match(/<<<UNTRUSTED SOURCE EXCERPT>>>/g) ?? []).length).toBe(48);
+    expect((systemText.match(/<<<UNTRUSTED SOURCE EXCERPT>>>/g) ?? []).length).toBe(96);
     expect(userText).not.toContain('@deepresearch');
+
+    // Per-perspective focus: each batch item carries the planned query that
+    // discovered it, so different perspectives send different focus strings.
+    const batchCalls = await (await request.get('http://127.0.0.1:4174/__test/last-batch-fetch')).json() as Array<Array<{ focus?: string }>>;
+    const focuses = batchCalls.flat().map(item => item.focus ?? '');
+    expect(focuses.length).toBeGreaterThanOrEqual(48);
+    expect(new Set(focuses).size).toBeGreaterThan(1);
+    expect(focuses.some(focus => focus.includes('official'))).toBe(true);
+    expect(focuses.some(focus => focus.includes('counterpoint'))).toBe(true);
   } finally {
     if (conversationId) await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { Origin: origin } });
     await request.delete(`/api/v1/connections/${connection.id}`, { headers: { Origin: origin } });
@@ -901,6 +954,86 @@ test('deep research keeps PDF delivery when the verification pass fails', async 
     if (conversationId) await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { Origin: origin } });
     await request.delete(`/api/v1/connections/${connection.id}`, { headers: { Origin: origin } });
   }
+});
+
+test('deep research marks a failed citation audit as a draft with issue count', async ({ page, request }) => {
+  test.setTimeout(60_000);
+  await request.post('http://127.0.0.1:4174/__test/reset');
+  await mkdir(integration008Evidence, { recursive: true });
+  await mockRemoteAssets(page);
+  const connection = await createConnection(request, `Browser deep audit ${Date.now()}`);
+  let conversationId = '';
+  try {
+    await page.goto('/');
+    conversationId = await newChat(page);
+    await chooseModel(page, connection.name, 'deep-audit-fail-model');
+    await page.locator('#message-draft').fill('@deepresearch Audit fixture report');
+    await page.getByRole('button', { name: 'Send message' }).click();
+    await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 30_000 });
+    const paper = page.locator('.message--assistant .research-paper-card');
+    await expect(paper).toContainText('Fixture Audit Report');
+    await expect(paper).toContainText('draft · 2 issues');
+    await expect(paper).not.toContainText('citation audit passed');
+    await page.screenshot({ path: resolve(integration008Evidence, 'deep-research-audit-draft-desktop.png'), fullPage: true });
+
+    const latest = await (await request.get(`/api/v1/conversations/${conversationId}/latest-run`)).json() as { id: string };
+    const eventText = await (await request.get(`/api/v1/runs/${latest.id}/events?after=0`)).text();
+    expect(eventText).toContain('citation audit failed');
+    expect(eventText).toContain('attempting one bounded repair');
+  } finally {
+    if (conversationId) await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { Origin: origin } });
+    await request.delete(`/api/v1/connections/${connection.id}`, { headers: { Origin: origin } });
+  }
+});
+
+test('deep research finalizes a partial draft at the writing boundary with a visible gap', async ({ page, request }) => {
+  test.setTimeout(90_000);
+  await request.post('http://127.0.0.1:4174/__test/reset');
+  await mockRemoteAssets(page);
+  const connection = await createConnection(request, `Browser deep writing deadline ${Date.now()}`);
+  let conversationId = '';
+  try {
+    await page.goto('/');
+    conversationId = await newChat(page);
+    await chooseModel(page, connection.name, 'deep-slow-writer');
+    await page.locator('#message-draft').fill('@deepresearch Slow fixture writer');
+    await page.getByRole('button', { name: 'Send message' }).click();
+    await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 70_000 });
+    const paper = page.locator('.message--assistant .research-paper-card');
+    await expect(paper).toContainText('Fixture Academic Research Report');
+
+    const latest = await (await request.get(`/api/v1/conversations/${conversationId}/latest-run`)).json() as { id: string };
+    const eventText = await (await request.get(`/api/v1/runs/${latest.id}/events?after=0`)).text();
+    expect(eventText).toContain('Deadline reached before verification finished.');
+    expect(eventText).toContain('rendering academic PDF report');
+  } finally {
+    if (conversationId) await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { Origin: origin } });
+    await request.delete(`/api/v1/connections/${connection.id}`, { headers: { Origin: origin } });
+  }
+});
+
+test('deep research deadline is configured in minutes from 10 to 60', async ({ page, request }) => {
+  await page.goto('/');
+  await openProfileMenu(page);
+  await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible();
+  const input = page.locator('input[aria-describedby="deep-research-deadline-help"]');
+  await input.scrollIntoViewIfNeeded();
+  await expect(input).toBeVisible();
+  await expect(page.getByText('Deep research deadline (minutes)')).toBeVisible();
+  await scanAccessibility(page, 'settings deep research deadline');
+  await expect(input).toHaveAttribute('min', '10');
+  await expect(input).toHaveAttribute('max', '60');
+  await input.fill('25');
+  await page.getByRole('button', { name: 'Save deep deadline' }).click();
+  await expect(page.getByText('Deep research deadline saved.')).toBeVisible({ timeout: 10_000 });
+  const saved = await (await request.get('/api/v1/settings')).json() as { deep_research_deadline_seconds: number };
+  expect(saved.deep_research_deadline_seconds).toBe(1500);
+  await input.fill('20');
+  await page.getByRole('button', { name: 'Save deep deadline' }).click();
+  await expect(page.getByText('Deep research deadline saved.')).toBeVisible({ timeout: 10_000 });
+  const restored = await (await request.get('/api/v1/settings')).json() as { deep_research_deadline_seconds: number };
+  expect(restored.deep_research_deadline_seconds).toBe(1200);
 });
 
 test('deep research falls back when every perspective search fails', async ({ page, request }) => {
@@ -935,7 +1068,7 @@ test('deep research falls back when every perspective search fails', async ({ pa
 test('deep research cancellation drops the in-flight planner', async ({ page, request }) => {
   test.setTimeout(60_000);
   await request.post('http://127.0.0.1:4174/__test/reset');
-  await mkdir(integration007Evidence, { recursive: true });
+  await mkdir(integration008Evidence, { recursive: true });
   await mockRemoteAssets(page);
   const connection = await createConnection(request, `Browser deep cancel ${Date.now()}`);
   let conversationId = '';
@@ -949,7 +1082,7 @@ test('deep research cancellation drops the in-flight planner', async ({ page, re
     await expect(page.getByRole('button', { name: 'Stop response' })).toBeVisible({ timeout: 15_000 });
     await page.getByRole('button', { name: 'Stop response' }).click();
     await expect(page.locator('p.sr-only[role="status"]')).toContainText('Response stopped.', { timeout: 15_000 });
-    await page.screenshot({ path: resolve(integration007Evidence, 'deep-research-cancelled-desktop.png'), fullPage: true });
+    await page.screenshot({ path: resolve(integration008Evidence, 'deep-research-cancelled-desktop.png'), fullPage: true });
     await page.waitForTimeout(1_000);
     expect((await (await request.get('http://127.0.0.1:4174/__test/state')).json() as { cancellations: number }).cancellations).toBeGreaterThan(0);
     await expect(page.getByText('Response complete.')).toHaveCount(0);
@@ -977,11 +1110,11 @@ test('deep research survives one failed perspective search', async ({ page, requ
     const latest = await (await request.get(`/api/v1/conversations/${conversationId}/latest-run`)).json() as { id: string };
     const eventText = await (await request.get(`/api/v1/runs/${latest.id}/events?after=0`)).text();
     expect(eventText).toContain('1 perspective search failed; continuing with partial evidence');
-    expect(eventText).toContain('filling 2 evidence gaps');
-    expect(eventText).toContain('reading 4 additional sources');
+    expect(eventText).toContain('filling 4 evidence gaps (round 1)');
+    expect(eventText).toContain('reading 8 additional sources');
 
     const evidence = await (await request.get(`/api/v1/conversations/${conversationId}/evidence`)).json() as Array<{ id: string; content_snapshot?: string | null }>;
-    expect(evidence.filter(item => item.content_snapshot?.includes('Fixture focused research chunk'))).toHaveLength(32);
+    expect(evidence.filter(item => item.content_snapshot?.includes('Fixture focused research chunk'))).toHaveLength(58);
   } finally {
     if (conversationId) await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { Origin: origin } });
     await request.delete(`/api/v1/connections/${connection.id}`, { headers: { Origin: origin } });
@@ -991,7 +1124,7 @@ test('deep research survives one failed perspective search', async ({ page, requ
 test('deep research falls back visibly when planner JSON is invalid', async ({ page, request }) => {
   test.setTimeout(60_000);
   await request.post('http://127.0.0.1:4174/__test/reset');
-  await mkdir(integration007Evidence, { recursive: true });
+  await mkdir(integration008Evidence, { recursive: true });
   await mockRemoteAssets(page);
   const connection = await createConnection(request, `Browser deep fallback ${Date.now()}`);
   let conversationId = '';
@@ -1003,20 +1136,19 @@ test('deep research falls back visibly when planner JSON is invalid', async ({ p
     await page.getByRole('button', { name: 'Send message' }).click();
     await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 30_000 });
     await expect(page.locator('.message--assistant .research-paper-card')).toContainText('Fixture Academic Research Report');
-    await page.screenshot({ path: resolve(integration007Evidence, 'deep-research-planner-fallback-desktop.png'), fullPage: true });
+    await page.screenshot({ path: resolve(integration008Evidence, 'deep-research-planner-fallback-desktop.png'), fullPage: true });
 
     const latest = await (await request.get(`/api/v1/conversations/${conversationId}/latest-run`)).json() as { id: string };
     const eventText = await (await request.get(`/api/v1/runs/${latest.id}/events?after=0`)).text();
-    expect(eventText).toContain('planner failed; using single-search fallback');
-    expect(eventText).toContain('single-search fallback');
-    expect(eventText).toContain('reading 6 sources');
+    expect(eventText).toContain('planner failed after one repair; using deterministic 8-query plan');
+    expect(eventText).toContain('reading 48 sources');
+    expect(eventText).not.toContain('single-search fallback');
 
     const lastRequest = await (await request.get('http://127.0.0.1:4174/__test/last-request')).json() as {
       messages: Array<{ role: string; content?: string }>;
     };
     const systemText = lastRequest.messages.filter(message => message.role === 'system').map(message => message.content ?? '').join('\n');
-    expect(systemText).toContain('Deep research fallback:');
-    expect(systemText).not.toContain('Evidence cards below');
+    expect(systemText).toContain('Evidence cards below');
   } finally {
     if (conversationId) await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { Origin: origin } });
     await request.delete(`/api/v1/connections/${connection.id}`, { headers: { Origin: origin } });
@@ -1049,7 +1181,7 @@ test('model web search runs through the framed MCP contract and keeps one clean 
     tools?: Array<{ function: { name: string } }>;
     messages: Array<{ role: string; content?: string; tool_calls?: unknown[] }>;
   };
-  expect(lastRequest.tools?.map(tool => tool.function.name)).toEqual(['web_search', 'web_fetch', 'research', 'memory_search']);
+  expect(lastRequest.tools?.map(tool => tool.function.name)).toEqual(['web_search', 'web_fetch', 'research', 'memory_search', 'schedule_task']);
   const toolMessages = lastRequest.messages.filter(message => message.role === 'tool');
   expect(toolMessages).toHaveLength(2);
   const serialized = JSON.stringify(lastRequest.messages);

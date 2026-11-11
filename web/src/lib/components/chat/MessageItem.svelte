@@ -22,6 +22,7 @@
   const sourceContent = $derived(app.messageSourceText(content));
   const deepResearch = $derived(message.role === 'user' && (app.messageTools(message.content_json).includes('deepresearch') || hasDeepResearchMention(content)));
   const displayContent = $derived(deepResearch ? withoutDeepResearchMention(content) : content);
+  const isAssistant = $derived(message.role === 'assistant');
   const attachments = $derived(app.messageAttachments(message.content_json));
   const memorySources = $derived(app.messageMemories(message.content_json));
   const researchPaper = $derived(app.messageResearchPaper(message.content_json));
@@ -31,7 +32,25 @@
   const gaps = $derived(app.messageGaps(message.content_json));
   const incomplete = $derived(app.messageIncomplete(message.content_json));
   const work = $derived(app.messageWork(message.content_json));
-  const isAssistant = $derived(message.role === 'assistant');
+  const attachmentUsage = $derived(isAssistant ? app.messageAttachmentUsage(message.content_json) : null);
+  const attachmentUsageLabel = $derived((() => {
+    if (!attachmentUsage) return '';
+    const seen = new Set<string>();
+    const pages: number[] = [];
+    for (const file of attachmentUsage.files) {
+      if (seen.has(file.attachment_id)) continue;
+      seen.add(file.attachment_id);
+      if (file.page_start !== null) pages.push(file.page_start);
+      if (file.page_end !== null) pages.push(file.page_end);
+    }
+    const count = seen.size;
+    if (!count) return '';
+    const files = `Used ${count} file${count === 1 ? '' : 's'}`;
+    if (!pages.length) return files;
+    const min = Math.min(...pages);
+    const max = Math.max(...pages);
+    return `${files} · ${min === max ? `page ${min}` : `pages ${min}–${max}`}`;
+  })());
   const roleLabel = $derived(message.role === 'assistant' ? 'Assistant message' : message.role === 'user' ? 'User message' : message.role);
   const timestamp = $derived(formatAbsoluteTimestamp(message.created_at_ms));
 </script>
@@ -84,6 +103,11 @@
           </LazyMount>
         {/each}
       </div>
+    {/if}
+    {#if attachmentUsageLabel}
+      <p class="message-usage" role="note" title="Files whose excerpts were sent to the model for this answer.">
+        {attachmentUsageLabel}
+      </p>
     {/if}
     {#if isAssistant && gaps.length}
       <section class="message-notice" aria-label="Evidence gaps">

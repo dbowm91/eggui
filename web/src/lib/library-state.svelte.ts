@@ -1,0 +1,268 @@
+// Library M001 page state: server-side search/filter/pagination, storage
+// numbers and direct uploads. No conversation is required to use Library.
+
+import {
+  emptyLibraryTrash,
+  libraryAssets,
+  libraryStorage,
+  patchLibraryAsset as patchFavoriteApi,
+  purgeLibraryAsset,
+  restoreLibraryAsset,
+  saveLibraryAsset,
+  trashLibraryAsset,
+  uploadAttachment,
+  type LibraryAsset,
+  type LibraryStorage
+} from './api';
+import {
+  LIBRARY_PAGE_SIZE,
+  emptyLibraryView,
+  libraryQuery,
+  libraryRemainingSlots,
+  viewIsFiltered,
+  type LibraryView
+} from './library';
+import { toasts } from './toasts.svelte';
+
+export const libraryUploadConcurrency = 3;
+export const libraryUploadLimitBytes = 25 * 1024 * 1024;
+
+export type LibraryUpload = {
+  id: string;
+  name: string;
+  percent: number;
+  status: 'uploading' | 'failed';
+  error?: string;
+};
+
+function messageOf(cause: unknown, fallback: string): string {
+  return cause instanceof Error && cause.message ? cause.message : fallback;
+}
+
+function uploadId(): string {
+  return typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `library-upload-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+class LibraryState {
+  assets = $state<LibraryAsset[]>([]);
+  storage = $state<LibraryStorage | null>(null);
+  view = $state<LibraryView>(emptyLibraryView());
+  loading = $state(false);
+  loadingMore = $state(false);
+  error = $state('');
+  hasMore = $state(false);
+  selectedId = $state<string | null>(null);
+  busyId = $state('');
+  uploads = $state<LibraryUpload[]>([]);
+  private requestToken = 0;
+
+  get selected(): LibraryAsset | null {
+    return this.assets.find(asset => asset.id === this.selectedId) ?? null;
+  }
+
+  get filtered(): boolean {
+    return viewIsFiltered(this.view);
+  }
+
+  get uploading(): boolean {
+    return this.uploads.some(upload => upload.status === 'uploading');
+  }
+
+  async load(): Promise<void> {
+    const token = ++this.requestToken;
+    this.loading = true;
+    this.error = '';
+    try {
+      const [assets, storage] = await Promise.all([
+        libraryAssets(libraryQuery(this.view, 0)),
+        libraryStorage().catch(() => null)
+      ]);
+      if (token !== this.requestToken) return;
+      this.assets = assets;
+      this.hasMore = assets.length >= LIBRARY_PAGE_SIZE;
+      if (storage) this.storage = storage;
+      if (this.selectedId && !assets.some(asset => asset.id === this.selectedId)) {
+        this.selectedId = null;
+      }
+    } catch (cause) {
+      if (token !== this.requestToken) return;
+      this.error = messageOf(cause, 'Library could not be loaded.');
+    } finally {
+      if (token === this.requestToken) this.loading = false;
+    }
+  }
+
+  async loadMore(): Promise<void> {
+    if (this.loadingMore || !this.hasMore) return;
+    const token = this.requestToken;
+    this.loadingMore = true;
+    try {
+      const page = await libraryAssets(libraryQuery(this.view, this.assets.length));
+      if (token !== this.requestToken) return;
+      this.assets = [...this.assets, ...page];
+      this.hasMore = page.length >= LIBRARY_PAGE_SIZE;
+    } catch (cause) {
+      if (token === this.requestToken) {
+        toasts.error(messageOf(cause, 'More Library files could not be loaded.'));
+      }
+    } finally {
+      this.loadingMore = false;
+    }
+  }
+
+  async setView(patch: Partial<LibraryView>): Promise<void> {
+    this.view = { ...this.view, ...patch };
+    this.selectedId = null;
+    await this.load();
+  }
+
+  select(id: string | null): void {
+    this.selectedId = id;
+  }
+
+  async toggleFavorite(asset: LibraryAsset, favorite: boolean): Promise<void> {
+    this.busyId = asset.id;
+    try {
+      const updated = await patchFavoriteApi(asset.id, { favorite });
+      if (this.view.favorite && !updated.favorite) {
+        this.assets = this.assets.filter(item => item.id !== updated.id);
+      } else {
+        this.assets = this.assets.map(item => item.id === updated.id ? updated : item);
+      }
+    } catch (cause) {
+      toasts.error(messageOf(cause, 'The favorite could not be changed.'));
+    } finally {
+      this.busyId = '';
+    }
+  }
+
+  async trash(id: string): Promise<void> {
+    this.busyId = id;
+    try {
+      await trashLibraryAsset(id);
+      this.selectedId = null;
+      await this.load();
+      toasts.success('Moved to trash. Files stay until you delete them forever or after 30 days.');
+    } catch (cause) {
+      toasts.error(messageOf(cause, 'The file could not be moved to trash.'));
+    } finally {
+      this.busyId = '';
+    }
+  }
+
+  async restore(id: string): Promise<void> {
+    this.busyId = id;
+    try {
+      await restoreLibraryAsset(id);
+      this.selectedId = null;
+      await this.load();
+      toasts.success('Restored to Library.');
+    } catch (cause) {
+      toasts.error(messageOf(cause, 'The file could not be restored.'));
+    } finally {
+      this.busyId = '';
+    }
+  }
+
+  async purge(id: string): Promise<void> {
+    this.busyId = id;
+    try {
+      await purgeLibraryAsset(id);
+      this.selectedId = null;
+      await this.load();
+      toasts.success('Deleted forever.');
+    } catch (cause) {
+      toasts.error(messageOf(cause, 'The file could not be deleted.'));
+    } finally {
+      this.busyId = '';
+    }
+  }
+
+  async emptyTrash(): Promise<void> {
+    try {
+      const result = await emptyLibraryTrash();
+      await this.load();
+      toasts.success(
+        result.purged === 0
+          ? 'Trash is already empty.'
+          : `Deleted ${result.purged} file${result.purged === 1 ? '' : 's'} forever.`
+      );
+    } catch (cause) {
+      toasts.error(messageOf(cause, 'Trash could not be emptied.'));
+    }
+  }
+
+  async refreshStorage(): Promise<void> {
+    try {
+      this.storage = await libraryStorage();
+    } catch {
+      /* The dialog offers a retry; a stale number is never invented. */
+    }
+  }
+
+  dismissUpload(id: string): void {
+    this.uploads = this.uploads.filter(upload => upload.id !== id);
+  }
+
+  private updateUpload(id: string, patch: Partial<LibraryUpload>): void {
+    this.uploads = this.uploads.map(upload => upload.id === id ? { ...upload, ...patch } : upload);
+  }
+
+  /**
+   * Upload then save. The attachment row is created by the M002 client; the
+   * Library save references it, so no bytes are copied. A save failure keeps
+   * the error visible and relies on the M002 GC for the orphaned upload.
+   */
+  private async uploadOne(file: File): Promise<void> {
+    const id = uploadId();
+    this.uploads = [...this.uploads, { id, name: file.name, percent: 0, status: 'uploading' }];
+    try {
+      const attachment = await uploadAttachment(file, {
+        onProgress: percent => this.updateUpload(id, { percent: Math.min(percent, 95) })
+      });
+      this.updateUpload(id, { percent: 97 });
+      await saveLibraryAsset(attachment.id);
+      this.uploads = this.uploads.filter(upload => upload.id !== id);
+      await this.load();
+    } catch (cause) {
+      this.updateUpload(id, { status: 'failed', error: messageOf(cause, 'The file could not be saved.') });
+    }
+  }
+
+  async uploadFiles(files: FileList | File[]): Promise<void> {
+    const accepted: File[] = [];
+    for (const file of Array.from(files)) {
+      if (file.size === 0) {
+        toasts.warning(`${file.name} is empty. Choose a file that contains data.`);
+        continue;
+      }
+      if (file.size > libraryUploadLimitBytes) {
+        toasts.warning(`${file.name} is larger than the 25 MiB limit.`);
+        continue;
+      }
+      accepted.push(file);
+    }
+    let cursor = 0;
+    const workers = Array.from(
+      { length: Math.min(libraryUploadConcurrency, accepted.length) },
+      async () => {
+        while (cursor < accepted.length) {
+          const file = accepted[cursor];
+          cursor += 1;
+          await this.uploadOne(file);
+        }
+      }
+    );
+    await Promise.all(workers);
+    await this.refreshStorage();
+  }
+
+  /** Remaining composer slots for the "Use in chat" action. */
+  remainingComposerSlots(pendingCount: number): number {
+    return libraryRemainingSlots(pendingCount);
+  }
+}
+
+export const libraryState = new LibraryState();

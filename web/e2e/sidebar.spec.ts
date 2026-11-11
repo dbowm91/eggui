@@ -257,7 +257,8 @@ test.describe('touch layout', () => {
     await page.getByRole('button', { name: 'Open navigation' }).click();
     const drawer = page.locator('.drawer-content');
     await expect(drawer).toBeVisible();
-    expect((await drawer.boundingBox())!.width).toBeLessThanOrEqual(340);
+    // Chromium reports a subpixel fraction for a 340px CSS width.
+    expect((await drawer.boundingBox())!.width).toBeLessThanOrEqual(340.5);
 
     const pin = drawer.getByRole('button', { name: 'Pin chat' }).first();
     await expect(pin).toBeVisible();

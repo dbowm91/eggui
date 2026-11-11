@@ -1,15 +1,56 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import { Download, Globe2, Upload } from '@lucide/svelte';
-  import type { WebSearchTier } from '../../api';
+  import type { AttachmentCapabilityValue, WebSearchTier } from '../../api';
   import { app } from '../../app-state.svelte';
+  import { scheduledState } from '../../scheduled-state.svelte';
+  import { formatBytes } from '../../format';
   import { theme } from '../../theme.svelte';
   import Button from '../ui/Button.svelte';
   import ThemeControl from '../ui/ThemeControl.svelte';
   import MemoryManager from './MemoryManager.svelte';
   import PluginSettings from './PluginSettings.svelte';
 
+  let customCapabilityKey = $state('');
+  let customCapabilityValue = $state<AttachmentCapabilityValue>('images_allowed');
+
+  const capabilityRows = $derived(
+    app.connections.flatMap(connection =>
+      (app.modelsByConnection[connection.id] ?? []).map(model => {
+        const key = `${connection.id}:${model.id}`;
+        return {
+          key,
+          connection: connection.name,
+          model: model.id,
+          detected: model.image_capability ?? 'unknown',
+          source: model.capability_source ?? 'unknown',
+          override: app.attachmentCapabilities[key] ?? ''
+        };
+      })
+    )
+  );
+
+  function capabilityValue(event: Event, key: string) {
+    const value = (event.currentTarget as HTMLSelectElement).value;
+    void app.setAttachmentCapability(key, value === '' ? null : value as AttachmentCapabilityValue);
+  }
+
+  function addCapabilityOverride(event: SubmitEvent) {
+    event.preventDefault();
+    const key = customCapabilityKey.trim();
+    if (!key) return;
+    void app.setAttachmentCapability(key, customCapabilityValue).then(() => {
+      customCapabilityKey = '';
+    });
+  }
+
+  onMount(() => {
+    void app.loadAttachmentStorage();
+  });
+
   let standardDeadline = $state<number | undefined>(app.webSearchStandardDeadline);
   let thoroughDeadline = $state<number | undefined>(app.webSearchThoroughDeadline);
+  let deepDeadlineMinutes = $state<number | undefined>(app.deepResearchDeadlineMinutes);
   let resolverDomains = $state(app.webSearchResolverDomains);
   let subagentModel = $state(app.webSearchSubagentModel);
   let subagentMaxGlobal = $state<number | undefined>(app.webSearchSubagentMaxGlobal);
@@ -21,6 +62,10 @@
 
   $effect(() => {
     thoroughDeadline = app.webSearchThoroughDeadline;
+  });
+
+  $effect(() => {
+    deepDeadlineMinutes = app.deepResearchDeadlineMinutes;
   });
 
   $effect(() => {
@@ -48,6 +93,11 @@
   function saveWebSearchDeadlines(event: SubmitEvent) {
     event.preventDefault();
     void app.setWebSearchDeadlines(Number(standardDeadline), Number(thoroughDeadline));
+  }
+
+  function saveDeepResearchDeadline(event: SubmitEvent) {
+    event.preventDefault();
+    void app.setDeepResearchDeadline(Number(deepDeadlineMinutes));
   }
 
   function saveResolverDomains(event: SubmitEvent) {
@@ -116,6 +166,23 @@
           </Button>
         {/if}
 
+        <div class="settings-row">
+          <div class="settings-row-label">
+            <h3>Attachment file tools</h3>
+            <p>On by default. Models can list, search and read documents attached to the current conversation with three read-only local tools. Turning this off keeps the inline excerpts but stops the model from browsing files. Deep research never reads attachments.</p>
+          </div>
+          <label class="check-row">
+            <input
+              type="checkbox"
+              aria-label="Attachment file tools"
+              checked={app.attachmentToolsEnabled}
+              disabled={app.attachmentToolsBusy}
+              onchange={(event) => void app.setAttachmentToolsEnabled(event)}
+            />
+            <span>{app.attachmentToolsEnabled ? 'On' : 'Off'}</span>
+          </label>
+        </div>
+
         <div class="settings-subsection" aria-labelledby="research-depth-title">
           <div class="settings-row">
             <div class="settings-row-label">
@@ -176,6 +243,31 @@
           <p class="hint research-depth-note" id="research-deadline-help">
             Deadlines are wall-clock seconds for one regular-search run. Standard accepts 60–600; Thorough accepts
             300–1200. Values must be whole seconds.
+          </p>
+
+          <form class="deadline-controls" onsubmit={saveDeepResearchDeadline}>
+            <label class="field">
+              <span>Deep research deadline (minutes)</span>
+              <input
+                class="input"
+                type="number"
+                min="10"
+                max="60"
+                step="1"
+                inputmode="numeric"
+                bind:value={deepDeadlineMinutes}
+                disabled={app.deepResearchDeadlineBusy}
+                aria-describedby="deep-research-deadline-help"
+              />
+            </label>
+            <Button variant="secondary" type="submit" disabled={app.deepResearchDeadlineBusy}>
+              {app.deepResearchDeadlineBusy ? 'Saving…' : 'Save deep deadline'}
+            </Button>
+          </form>
+          <p class="hint research-depth-note" id="deep-research-deadline-help">
+            The explicit deep-research wall clock accepts 10–60 minutes (default 20). A run stops discovery, writing,
+            and verification at its stage deadlines and delivers the report it has, marked draft when the audit fails.
+            Deep runs can take 10–20+ minutes.
           </p>
 
           <form class="deadline-controls" onsubmit={saveResolverDomains}>
@@ -288,6 +380,148 @@
         </div>
       </section>
 
+      <section class="card settings-section" aria-labelledby="attachments-title">
+        <h2 id="attachments-title">Attachments</h2>
+        <p>Image sending is resolved per connection and model. Provider metadata and <code>EGGUI_VISION_MODELS</code> are used when present; an override here wins. Unknown blocks image attachment rather than failing after upload.</p>
+        {#each capabilityRows as row (row.key)}
+          <div class="settings-row">
+            <div class="settings-row-label">
+              <h3>{row.model}</h3>
+              <p>{row.connection} · detected: {row.detected} ({row.source})</p>
+            </div>
+            <label class="field">
+              <span>Image capability</span>
+              <select class="select" value={row.override} onchange={(event) => capabilityValue(event, row.key)}>
+                <option value="">Use detected ({row.detected})</option>
+                <option value="images_allowed">Allow images</option>
+                <option value="images_blocked">Block images</option>
+              </select>
+            </label>
+          </div>
+        {/each}
+        {#if !capabilityRows.length}
+          <p class="hint">Discover a connection's models to see their detected image capability. You can still add an override by ID.</p>
+        {/if}
+        <form class="import-controls" onsubmit={addCapabilityOverride}>
+          <label class="field">
+            <span>Connection:model override</span>
+            <input class="input" bind:value={customCapabilityKey} maxlength="300" placeholder="connection_id:model_id" />
+          </label>
+          <label class="field">
+            <span>Capability</span>
+            <select class="select" bind:value={customCapabilityValue}>
+              <option value="images_allowed">Allow images</option>
+              <option value="images_blocked">Block images</option>
+            </select>
+          </label>
+          <Button variant="secondary" type="submit" disabled={!customCapabilityKey.trim()}>Save override</Button>
+        </form>
+      </section>
+
+      <section class="card settings-section" aria-labelledby="storage-title">
+        <h2 id="storage-title">Storage</h2>
+        <p>Files live outside the web root in the local data directory. A message can include eight files; each file is limited to 25 MiB.</p>
+        {#if app.attachmentStorage}
+          <div class="settings-row">
+            <div class="settings-row-label">
+              <h3>Attachment objects</h3>
+              <p>
+                {app.attachmentStorage.objects.toLocaleString()} of {app.attachmentStorage.limit_objects.toLocaleString()} objects ·
+                {formatBytes(app.attachmentStorage.bytes)} of {formatBytes(app.attachmentStorage.limit_bytes)}
+              </p>
+            </div>
+            <Button variant="secondary" onclick={() => void app.removeUnusedAttachments()} disabled={app.attachmentStorageBusy}>
+              {app.attachmentStorageBusy ? 'Removing…' : 'Remove unused attachments'}
+            </Button>
+          </div>
+          <p class="hint">Removes only unreferenced objects older than 24 hours. Files a message references are never removed, and deleting the conversation frees its objects.</p>
+        {:else}
+          <Button variant="secondary" onclick={() => void app.loadAttachmentStorage()} disabled={app.attachmentStorageBusy}>
+            {app.attachmentStorageBusy ? 'Loading…' : 'Check storage'}
+          </Button>
+        {/if}
+      </section>
+
+      <section class="card settings-section" aria-labelledby="scheduled-title">
+        <h2 id="scheduled-title">Scheduled tasks</h2>
+        <p>Tasks run only while the EggUI server is running. No browser or system notification is delivered while this page is closed; the result and notification are waiting in the app and in the bell when you return.</p>
+        <label class="check-row">
+          <input
+            type="checkbox"
+            checked={app.scheduledTasksEnabled}
+            disabled={app.scheduledSettingsBusy === 'scheduled_tasks_enabled'}
+            onchange={event => void app.updateScheduledSettings(
+              { scheduled_tasks_enabled: (event.currentTarget as HTMLInputElement).checked },
+              (event.currentTarget as HTMLInputElement).checked ? 'Scheduled tasks enabled.' : 'Scheduled tasks turned off.'
+            )}
+          />
+          <span>Allow scheduled tasks<span class="hint">Turning this off keeps existing tasks visible and editable but starts nothing new.</span></span>
+        </label>
+        <label class="check-row">
+          <input
+            type="checkbox"
+            checked={app.scheduledTaskModelCreation}
+            disabled={app.scheduledSettingsBusy === 'scheduled_task_model_creation'}
+            onchange={event => void app.updateScheduledSettings(
+              { scheduled_task_model_creation: (event.currentTarget as HTMLInputElement).checked },
+              (event.currentTarget as HTMLInputElement).checked ? 'The model can create tasks.' : 'Task creation is owner-only.'
+            )}
+          />
+          <span>Let the model create tasks from chat<span class="hint">The model can create one task per message. It can never edit, pause or delete a task.</span></span>
+        </label>
+        <label class="check-row">
+          <input
+            type="checkbox"
+            checked={app.taskNotificationsEnabled}
+            disabled={app.scheduledSettingsBusy === 'task_notifications_enabled'}
+            onchange={event => void app.updateScheduledSettings(
+              { task_notifications_enabled: (event.currentTarget as HTMLInputElement).checked },
+              (event.currentTarget as HTMLInputElement).checked ? 'Task notifications enabled.' : 'Task notifications turned off.'
+            )}
+          />
+          <span>Task notifications<span class="hint">When off, scheduled runs cannot create notifications and are told so.</span></span>
+        </label>
+        <div class="settings-row">
+          <div class="settings-row-label">
+            <h3>Default timezone</h3>
+            <p>{app.taskTimezone || 'Not set yet — new tasks default to UTC until you choose.'}</p>
+          </div>
+          <div class="scheduled-settings-actions">
+            <Button variant="secondary" onclick={() => void app.useBrowserTimezone()} disabled={app.scheduledSettingsBusy === 'timezone'}>
+              Use browser timezone
+            </Button>
+          </div>
+        </div>
+        <div class="settings-row">
+          <div class="settings-row-label">
+            <h3>Browser notifications</h3>
+            <p>
+              {#if scheduledState.permission === 'unsupported'}
+                This browser does not support notifications. The in-app bell still works.
+              {:else if scheduledState.permission === 'granted'}
+                Permission granted. Browser notifications appear only while this page is open and hidden.
+              {:else if scheduledState.permission === 'denied'}
+                Permission denied. Notifications stay in the in-app bell; allow them in the browser's site settings to enable the popup.
+              {:else}
+                Permission not requested. The in-app bell works without it.
+              {/if}
+            </p>
+          </div>
+          <div class="scheduled-settings-actions">
+            {#if scheduledState.permission === 'default'}
+              <Button variant="secondary" onclick={() => void scheduledState.requestPermission()}>
+                Enable browser notifications
+              </Button>
+            {:else if scheduledState.permission === 'granted'}
+              <Button variant="secondary" onclick={() => scheduledState.showTestNotification()}>
+                Send a test notification
+              </Button>
+            {/if}
+          </div>
+        </div>
+        <p class="hint">Browser notifications need a secure context (loopback counts) and an open page. EggUI does not register a service worker, push subscription, email or mobile push.</p>
+      </section>
+
       <MemoryManager />
 
       <section class="card settings-section" aria-labelledby="plugins-title">
@@ -375,6 +609,12 @@
 </div>
 
 <style>
+  .scheduled-settings-actions {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
   .research-depth-select {
     min-width: 210px;
   }

@@ -1,21 +1,27 @@
 <script lang="ts">
   import { flushSync } from 'svelte';
   import { DropdownMenu, Tooltip } from 'bits-ui';
-  import { CircleStop, Globe2, Image, Paperclip, Plus, Send, Telescope, X } from '@lucide/svelte';
+  import { CircleStop, Globe2, Image, LibraryBig, Paperclip, Plus, Send, Telescope, X } from '@lucide/svelte';
   import { app } from '../../app-state.svelte';
+  import type { Attachment } from '../../api';
   import { formatBytes } from '../../format';
   import { composerTools, filterTools, mentionAt, toolMention, type ComposerTool } from '../../tools';
   import Button from '../ui/Button.svelte';
   import ModelPicker from './ModelPicker.svelte';
+  import AddFromLibraryDialog from './AddFromLibraryDialog.svelte';
 
   let textarea = $state<HTMLTextAreaElement | undefined>(undefined);
   let fileInput = $state<HTMLInputElement | undefined>(undefined);
   let dragging = $state(false);
   let toolMenuOpen = $state(false);
+  let libraryOpen = $state(false);
   let mention = $state<{ start: number; query: string } | null>(null);
   let mentionIndex = $state(0);
   const webSearchOn = $derived(Boolean(app.conversationDetail?.conversation.model_web_search));
   const mentionTools = $derived(mention ? filterTools(mention.query) : []);
+  const documentAccept = 'text/plain,text/markdown,text/csv,text/tab-separated-values,application/json,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/octet-stream,.txt,.md,.markdown,.csv,.tsv,.json,.pdf,.docx,.xlsx,.pptx';
+  const imageAccept = 'image/png,image/jpeg,image/gif,image/webp,.png,.jpg,.jpeg,.gif,.webp';
+  const attachmentAccept = $derived(app.canAttachImages ? `${documentAccept},${imageAccept}` : documentAccept);
 
   $effect(() => {
     app.messageDraft;
@@ -23,6 +29,66 @@
     textarea.style.height = 'auto';
     textarea.style.height = `${Math.min(textarea.scrollHeight, 220)}px`;
   });
+
+  const extractableKinds = new Set(['pdf', 'text', 'docx', 'xlsx']);
+
+  function attachmentState(attachment: Attachment): {
+    label: string;
+    title: string;
+    retry: boolean;
+  } {
+    const kind = attachment.kind ?? '';
+    if (kind.startsWith('image_') || attachment.media_type.startsWith('image/')) {
+      return {
+        label: 'Stored',
+        title: 'Images are sent to capable models and are not text-extracted.',
+        retry: false
+      };
+    }
+    const extraction = attachment.extraction ?? null;
+    if (!extraction) {
+      if (extractableKinds.has(kind)) {
+        return {
+          label: 'Reading…',
+          title: 'Extracting text locally. Large documents stop at 20 seconds.',
+          retry: false
+        };
+      }
+      return { label: 'Stored', title: 'The file is stored locally.', retry: false };
+    }
+    if (extraction.state === 'ready') {
+      const pages = extraction.page_count;
+      let title = `${extraction.char_count.toLocaleString()} characters in ${extraction.chunk_count} chunk${extraction.chunk_count === 1 ? '' : 's'}.`;
+      if (extraction.truncated) title += ' Extraction was truncated at the milestone limit.';
+      if (pages > 0 && extraction.char_count < pages * 40) {
+        title += ' Very little text was found; this PDF may be scanned.';
+      }
+      return {
+        label: pages > 0 ? `${pages} page${pages === 1 ? '' : 's'}` : 'Ready',
+        title,
+        retry: false
+      };
+    }
+    if (extraction.state === 'text_unavailable') {
+      return {
+        label: 'No text layer',
+        title: 'This file has no extractable text. OCR is not available in this milestone.',
+        retry: false
+      };
+    }
+    if (extraction.state === 'failed') {
+      return {
+        label: "Couldn't read text",
+        title: `Extraction failed (${extraction.error_code ?? 'unknown error'}). Retry after checking the file.`,
+        retry: true
+      };
+    }
+    return {
+      label: 'Not extractable',
+      title: 'This format is stored as an opaque download in this milestone.',
+      retry: false
+    };
+  }
 
   function drop(event: DragEvent) {
     event.preventDefault();
@@ -45,9 +111,8 @@
       return { available: true, reason: tool.description };
     }
     if (!app.online) return { available: false, reason: 'The local server is offline.' };
-    if (!app.selectedConversationId) return { available: false, reason: 'Start a chat before attaching files.' };
     if (app.editingMessageId) return { available: false, reason: 'Attachments are unavailable while editing.' };
-    if (app.pendingAttachments.length >= 8) return { available: false, reason: 'Remove a file before adding more.' };
+    if (app.attachmentChipsFull) return { available: false, reason: 'Remove a file before adding more.' };
     return { available: true, reason: tool.description };
   }
 
@@ -138,9 +203,10 @@
     toolMenuOpen = false;
     void app.sendMessage(event);
   }}
-  ondragover={(event) => { event.preventDefault(); dragging = true; }}
-  ondragleave={() => { dragging = false; }}
-  ondrop={drop}
+  ondragover={(event) => { event.preventDefault(); event.stopPropagation(); dragging = true; }}
+  ondragleave={(event) => { event.stopPropagation(); dragging = false; }}
+  ondrop={(event) => { event.stopPropagation(); drop(event); }}
+  onpaste={(event) => app.pasteAttachments(event)}
 >
   {#if mention}
     <div class="composer-tool-picker" role="listbox" aria-label="Tools" id="composer-tool-list">
@@ -186,12 +252,27 @@
     <div class="composer-attachments" aria-label="Pending attachments">
       {#each app.pendingAttachments as attachment (attachment.id)}
         <span class="attachment-chip">
-          {#if attachment.media_type.startsWith('image/')}
+          {#if (attachment.kind ?? '').startsWith('image_') || attachment.media_type.startsWith('image/')}
             <img class="pending-thumb" src="/api/v1/attachments/{encodeURIComponent(attachment.id)}" alt="" />
           {:else}
             <Image class="icon-sm" aria-hidden="true" />
           {/if}
           <span>{attachment.name} · {formatBytes(attachment.bytes)}</span>
+          <span
+            class="attachment-state attachment-state--{attachment.extraction?.state ?? (attachmentState(attachment).label === 'Reading…' ? 'reading' : 'stored')}"
+            title={attachmentState(attachment).title}
+          >{attachmentState(attachment).label}</span>
+          {#if attachmentState(attachment).retry}
+            <button
+              class="link-button"
+              type="button"
+              aria-label="Retry reading {attachment.name}"
+              onclick={() => void app.retryAttachmentExtraction(attachment.id)}
+            >Retry</button>
+          {/if}
+          {#if attachment.source === 'library'}
+            <span class="attachment-state" title="Reusing a file already saved in Library. Removing this chip does not delete it.">Saved</span>
+          {/if}
           <button type="button" aria-label="Remove {attachment.name}" onclick={() => void app.removePendingAttachment(attachment.id)}>
             <X class="icon-sm" aria-hidden="true" />
           </button>
@@ -200,9 +281,35 @@
     </div>
   {/if}
 
-  {#each Object.entries(app.uploadProgress) as [name, percent] (name)}
-    <p class="hint" role="status">Uploading {name} · {percent}%</p>
+  {#each app.attachmentUploads as upload (upload.id)}
+    <div class="hint attachment-upload" role="status">
+      <span>
+        {#if upload.status === 'failed'}
+          {upload.name}: {upload.error}
+        {:else if upload.status === 'reading'}
+          Reading {upload.name}…
+        {:else}
+          Uploading {upload.name} · {upload.percent}%
+        {/if}
+      </span>
+      {#if upload.status === 'failed'}
+        <button class="link-button" type="button" onclick={() => void app.retryUpload(upload.id)}>Retry</button>
+        <button class="link-button" type="button" onclick={() => app.dismissUpload(upload.id)}>Dismiss</button>
+      {:else}
+        <button class="link-button" type="button" onclick={() => app.abortUpload(upload.id)}>Cancel</button>
+      {/if}
+    </div>
   {/each}
+
+  {#if !app.canAttachImages && app.pendingAttachments.some(item => (item.kind ?? '').startsWith('image_') || item.media_type.startsWith('image/'))}
+    <p class="hint" role="alert">This model does not accept images. Remove the image or choose another model.</p>
+  {/if}
+  {#if !app.canAttachImages && app.selectedModelId}
+    <p class="hint attachment-capability-note">
+      {app.imageAttachmentMessage}
+      <a href="#/settings">Open Settings</a>
+    </p>
+  {/if}
 
   <label class="sr-only" for="message-draft">Message</label>
   <textarea
@@ -229,19 +336,17 @@
   {/if}
 
   <div class="composer-toolbar">
-    {#if app.selectedConversationId}
-      <input
-        id="attachment-input"
-        class="sr-only"
-        bind:this={fileInput}
-        type="file"
-        multiple
-        accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,text/plain,application/octet-stream"
-        aria-label="Attach files"
-        onchange={(event) => void app.addAttachments(event)}
-        disabled={!app.online || Boolean(app.editingMessageId) || app.pendingAttachments.length >= 8}
-      />
-    {/if}
+    <input
+      id="attachment-input"
+      class="sr-only"
+      bind:this={fileInput}
+      type="file"
+      multiple
+      accept={attachmentAccept}
+      aria-label="Attach files"
+      onchange={(event) => void app.addAttachments(event)}
+      disabled={!app.online || Boolean(app.editingMessageId) || app.attachmentChipsFull}
+    />
     <DropdownMenu.Root bind:open={toolMenuOpen}>
       <DropdownMenu.Trigger
         class="btn btn--ghost btn--icon btn--sm tool-menu-trigger"
@@ -272,6 +377,18 @@
             </DropdownMenu.Item>
           {/each}
         </DropdownMenu.Group>
+        <DropdownMenu.Separator class="menu-separator" />
+        <DropdownMenu.Item
+          class="menu-item tool-menu-item"
+          disabled={!app.online || Boolean(app.editingMessageId) || app.attachmentChipsFull}
+          onclick={() => { toolMenuOpen = false; libraryOpen = true; }}
+        >
+          <span class="tool-menu-icon"><LibraryBig class="icon-sm" aria-hidden="true" /></span>
+          <span class="tool-menu-copy">
+            <strong>Add from library</strong>
+            <small>Reuse a saved file without uploading it again.</small>
+          </span>
+        </DropdownMenu.Item>
       </DropdownMenu.Content>
     </DropdownMenu.Root>
     {#if app.eggsearchEnabled && app.webSearchEnabled && app.selectedConversationId}
@@ -356,3 +473,10 @@
     <p class="hint composer-connect">Choose a model to send this message.</p>
   {/if}
 </form>
+
+<AddFromLibraryDialog
+  open={libraryOpen}
+  pendingCount={app.pendingAttachments.length}
+  onClose={() => (libraryOpen = false)}
+  onAttach={(assets) => app.addLibraryAttachments(assets)}
+/>

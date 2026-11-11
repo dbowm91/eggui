@@ -149,6 +149,7 @@ describe('app settings API', () => {
     web_search_max_tier: 'thorough',
     web_search_standard_deadline_seconds: 180,
     web_search_thorough_deadline_seconds: 600,
+    deep_research_deadline_seconds: 1200,
     web_search_subagent_enabled: true,
     web_search_subagent_model: '',
     web_search_subagent_max_global: 10,

@@ -1,6 +1,6 @@
 # Memory M001 — Scoped memory foundation and explicit memories
 
-Status: **ready** — ADR-0008 accepted. Implementation may begin after Integration M007 commits/closes to avoid overlapping store, server and chat-surface work.
+Status: **closed** — see [the closure record](../../closure/memory/001-status.md). ADR-0008 accepted.
 Primary class: capability.
 Refs: ADR-0008, `plans/subsystems/memory-roadmap.md`, `plans/000-long-term-specification.md`, `plans/001-terminology-and-domain-model.md`, `plans/002-long-term-roadmap.md`.
 

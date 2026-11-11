@@ -74,6 +74,13 @@ pub enum GenerationEventKind {
         meta: serde_json::Value,
         ui_meta: WidgetUiMeta,
     },
+    /// Non-terminal: the attachment excerpts selected for this run. It is
+    /// derived metadata only (alias, id, name, page span), never attachment
+    /// text. The store turns it into the visible `attachment_usage` message
+    /// part at commit; provider content never reads that part.
+    AttachmentGrounding {
+        items: Vec<AttachmentGroundingItem>,
+    },
     /// Non-terminal: progress during model-invoked tool execution (Integration M002).
     ToolActivity {
         phase: String,
@@ -103,6 +110,20 @@ pub enum GenerationEventKind {
         message: String,
     },
     Interrupted,
+}
+
+/// One attachment that contributed an excerpt to a run. Aliases are stable
+/// for the run (`A1..An`) and page spans are omitted when the extractor has no
+/// real page anchors.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttachmentGroundingItem {
+    pub alias: String,
+    pub attachment_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_start: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_end: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -154,6 +175,15 @@ impl WidgetUiMeta {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResearchPaperExport {
+    pub format: String,
+    pub attachment_id: String,
+    pub name: String,
+    pub media_type: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResearchPaperArtifact {
     pub attachment_id: String,
     pub name: String,
@@ -163,6 +193,45 @@ pub struct ResearchPaperArtifact {
     pub source_count: u32,
     #[serde(default)]
     pub verification: ResearchPaperVerification,
+    /// Deterministic citation-audit result (M008). Optional so old artifacts
+    /// parse unchanged; `verified` now means the verifier returned and this
+    /// audit passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<ResearchAudit>,
+    /// Additional rendered formats beyond the primary PDF (M012). Optional so
+    /// old artifacts and old export bundles parse unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exports: Vec<ResearchPaperExport>,
+}
+
+/// Bounded citation-audit counters and short issue strings. Report text is
+/// never stored here.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResearchAudit {
+    #[serde(default)]
+    pub claims_checked: u32,
+    #[serde(default)]
+    pub claims_flagged: u32,
+    #[serde(default)]
+    pub unknown_citations: u32,
+    #[serde(default)]
+    pub uncited_paragraphs: u32,
+    #[serde(default)]
+    pub numeric_mismatches: u32,
+    #[serde(default)]
+    pub passed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<String>,
+}
+
+impl ResearchAudit {
+    /// Issues worth showing to the owner; the count is the audit's own.
+    pub fn issue_count(&self) -> u32 {
+        self.unknown_citations
+            .saturating_add(self.uncited_paragraphs)
+            .saturating_add(self.numeric_mismatches)
+            .max(self.issues.len() as u32)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -595,6 +664,96 @@ pub struct RunRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_research_paper_artifact_without_audit_still_parses() {
+        let value = serde_json::json!({
+            "attachment_id": "att_1",
+            "name": "report.pdf",
+            "bytes": 1024,
+            "title": "Old report",
+            "cited_sources": 3,
+            "source_count": 5,
+            "verification": "verified"
+        });
+        let artifact: ResearchPaperArtifact = serde_json::from_value(value).unwrap();
+        assert!(artifact.audit.is_none());
+        assert!(artifact.exports.is_empty());
+        assert_eq!(artifact.verification, ResearchPaperVerification::Verified);
+        let encoded = serde_json::to_value(&artifact).unwrap();
+        assert!(encoded.get("audit").is_none());
+        assert!(encoded.get("exports").is_none());
+    }
+
+    #[test]
+    fn research_paper_exports_round_trip_and_tolerate_unknown_formats() {
+        let artifact = ResearchPaperArtifact {
+            attachment_id: "att_pdf".into(),
+            name: "report.pdf".into(),
+            bytes: 1024,
+            title: "Report".into(),
+            cited_sources: 2,
+            source_count: 4,
+            verification: ResearchPaperVerification::Verified,
+            audit: None,
+            exports: vec![
+                ResearchPaperExport {
+                    format: "pdf".into(),
+                    attachment_id: "att_pdf".into(),
+                    name: "report.pdf".into(),
+                    media_type: "application/pdf".into(),
+                    bytes: 1024,
+                },
+                ResearchPaperExport {
+                    format: "markdown".into(),
+                    attachment_id: "att_md".into(),
+                    name: "report.md".into(),
+                    media_type: "text/plain".into(),
+                    bytes: 512,
+                },
+            ],
+        };
+        let value = serde_json::to_value(&artifact).unwrap();
+        assert_eq!(value["exports"][1]["format"], "markdown");
+        let decoded: ResearchPaperArtifact = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, artifact);
+
+        let unknown: ResearchPaperArtifact = serde_json::from_value(serde_json::json!({
+            "attachment_id": "att_pdf",
+            "name": "report.pdf",
+            "bytes": 1024,
+            "title": "Report",
+            "cited_sources": 0,
+            "source_count": 0,
+            "verification": "draft",
+            "exports": [{
+                "format": "html",
+                "attachment_id": "att_html",
+                "name": "report.html",
+                "media_type": "text/html",
+                "bytes": 10
+            }]
+        }))
+        .unwrap();
+        assert_eq!(unknown.exports[0].format, "html");
+    }
+
+    #[test]
+    fn audit_fields_round_trip_and_issue_count_is_bounded() {
+        let audit = ResearchAudit {
+            claims_checked: 4,
+            claims_flagged: 2,
+            unknown_citations: 1,
+            uncited_paragraphs: 1,
+            numeric_mismatches: 0,
+            passed: false,
+            issues: vec!["unknown citation: src_x".into()],
+        };
+        assert_eq!(audit.issue_count(), 2);
+        let value = serde_json::to_value(&audit).unwrap();
+        let decoded: ResearchAudit = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, audit);
+    }
 
     #[test]
     fn generation_event_v1_has_stable_versioned_envelope() {

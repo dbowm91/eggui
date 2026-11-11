@@ -1,0 +1,209 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('./api', async importOriginal => {
+  const actual = await importOriginal<typeof import('./api')>();
+  return {
+    ...actual,
+    notifications: vi.fn(),
+    unreadNotificationCount: vi.fn(),
+    markNotificationRead: vi.fn(),
+    markAllNotificationsRead: vi.fn(),
+    deleteNotification: vi.fn(),
+    scheduledTasks: vi.fn(),
+    scheduledTaskRuns: vi.fn()
+  };
+});
+
+import * as api from './api';
+import { scheduledState } from './scheduled-state.svelte';
+import type { NotificationRecord, ScheduledTask, ScheduledTaskRun } from './api';
+
+function notification(overrides: Partial<NotificationRecord> = {}): NotificationRecord {
+  return {
+    seq: 1,
+    id: 'n1',
+    kind: 'task',
+    task_id: 'task-1',
+    task_run_id: null,
+    conversation_id: 'conv-1',
+    run_id: null,
+    title: 'New reset',
+    body: 'A reset was announced.',
+    source_url: null,
+    dedupe_key: null,
+    created_at_ms: Date.now(),
+    read_at_ms: null,
+    task_title: 'Codex reset watch',
+    ...overrides
+  };
+}
+
+function task(overrides: Partial<ScheduledTask> = {}): ScheduledTask {
+  return {
+    id: 'task-1',
+    title: 'Codex reset watch',
+    instructions: 'Check the status page.',
+    conversation_id: 'conv-1',
+    schedule_kind: 'hourly',
+    timezone: 'America/New_York',
+    minute_of_hour: 0,
+    time_of_day_minutes: null,
+    weekday_mask: null,
+    day_of_month: null,
+    once_at_ms: null,
+    end_at_ms: null,
+    next_run_at_ms: null,
+    state: 'active',
+    pause_reason: null,
+    model_connection_id: 'conn',
+    model_id: 'model',
+    web_search: true,
+    notification_mode: 'model_decides',
+    consecutive_failures: 0,
+    run_count: 0,
+    last_run_at_ms: null,
+    last_success_at_ms: null,
+    created_at_ms: 0,
+    updated_at_ms: 0,
+    schedule_summary: 'Every hour at :00',
+    ...overrides
+  };
+}
+
+function run(overrides: Partial<ScheduledTaskRun> = {}): ScheduledTaskRun {
+  return {
+    id: 'run-1',
+    task_id: 'task-1',
+    scheduled_for_ms: 1,
+    trigger: 'schedule',
+    status: 'completed',
+    conversation_id: 'conv-1',
+    run_id: 'ordinary-run',
+    started_at_ms: 1,
+    finished_at_ms: 2,
+    timezone: 'America/New_York',
+    instructions_snapshot: 'Check.',
+    findings: 'Nothing new.',
+    error_code: null,
+    error_message: null,
+    missed_count: 0,
+    created_at_ms: 1,
+    ...overrides
+  };
+}
+
+beforeEach(() => {
+  vi.mocked(api.notifications).mockResolvedValue([]);
+  vi.mocked(api.unreadNotificationCount).mockResolvedValue(0);
+  vi.mocked(api.markNotificationRead).mockResolvedValue(undefined);
+  vi.mocked(api.markAllNotificationsRead).mockResolvedValue(undefined);
+  vi.mocked(api.deleteNotification).mockResolvedValue(undefined);
+  vi.mocked(api.scheduledTasks).mockResolvedValue([]);
+  vi.mocked(api.scheduledTaskRuns).mockResolvedValue([]);
+  scheduledState.notifications = [];
+  scheduledState.unread = 0;
+  scheduledState.tasks = [];
+  scheduledState.runs = [];
+  scheduledState.notificationPanelOpen = false;
+  scheduledState.browserNotifications = false;
+  window.location.hash = '';
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe('notification bell state', () => {
+  it('loads the unread count and refetches on a workspace change', async () => {
+    vi.mocked(api.notifications).mockResolvedValue([notification()]);
+    vi.mocked(api.unreadNotificationCount).mockResolvedValue(1);
+    await scheduledState.loadNotifications();
+    expect(scheduledState.unread).toBe(1);
+    expect(scheduledState.notifications).toHaveLength(1);
+    scheduledState.onWorkspaceChanged('notifications');
+    await vi.waitFor(() => expect(api.notifications).toHaveBeenCalledTimes(2));
+  });
+
+  it('marks one notification read and decrements the badge', async () => {
+    scheduledState.notifications = [notification()];
+    scheduledState.unread = 1;
+    await scheduledState.markRead(scheduledState.notifications[0]);
+    expect(api.markNotificationRead).toHaveBeenCalledWith('n1');
+    expect(scheduledState.unread).toBe(0);
+    expect(scheduledState.notifications[0].read_at_ms).not.toBeNull();
+  });
+
+  it('marks all read, deletes one, and opens the source conversation', async () => {
+    scheduledState.notifications = [notification(), notification({ id: 'n2', seq: 2 })];
+    scheduledState.unread = 2;
+    await scheduledState.markAllRead();
+    expect(api.markAllNotificationsRead).toHaveBeenCalled();
+    expect(scheduledState.unread).toBe(0);
+    await scheduledState.deleteNotification(scheduledState.notifications[1]);
+    expect(api.deleteNotification).toHaveBeenCalledWith('n2');
+    expect(scheduledState.notifications).toHaveLength(1);
+    scheduledState.openNotification({
+      ...scheduledState.notifications[0],
+      read_at_ms: null,
+      conversation_id: 'conv-9'
+    });
+    expect(window.location.hash).toBe('#/chat/conv-9');
+    expect(scheduledState.notificationPanelOpen).toBe(false);
+  });
+
+  it('falls back to the task detail when the conversation is gone', () => {
+    scheduledState.openNotification(notification({ conversation_id: null, read_at_ms: 1 }));
+    expect(window.location.hash).toBe('#/scheduled/task-1');
+  });
+});
+
+describe('browser notification permission', () => {
+  it('reports unsupported when the browser has no Notification API', async () => {
+    await scheduledState.requestPermission();
+    expect(scheduledState.permission).toBe('unsupported');
+  });
+
+  it('records a granted permission and opts in', async () => {
+    const requestPermission = vi.fn().mockResolvedValue('granted');
+    vi.stubGlobal('Notification', Object.assign(function Notification() {}, {
+      permission: 'default',
+      requestPermission
+    }));
+    await scheduledState.requestPermission();
+    expect(scheduledState.permission).toBe('granted');
+    expect(scheduledState.browserNotifications).toBe(true);
+    expect(requestPermission).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps opt-out state when the permission is denied', async () => {
+    const requestPermission = vi.fn().mockResolvedValue('denied');
+    vi.stubGlobal('Notification', Object.assign(function Notification() {}, {
+      permission: 'default',
+      requestPermission
+    }));
+    await scheduledState.requestPermission();
+    expect(scheduledState.permission).toBe('denied');
+    expect(scheduledState.browserNotifications).toBe(false);
+  });
+});
+
+describe('task selection', () => {
+  it('loads run history for the selected task', async () => {
+    vi.mocked(api.scheduledTaskRuns).mockResolvedValue([run()]);
+    await scheduledState.selectTask('task-1');
+    expect(scheduledState.selectedTaskId).toBe('task-1');
+    expect(scheduledState.runs).toHaveLength(1);
+    await scheduledState.selectTask(null);
+    expect(scheduledState.runs).toHaveLength(0);
+  });
+
+  it('loads the task that owns a conversation for the in-chat banner', async () => {
+    vi.mocked(api.scheduledTasks).mockResolvedValue([task()]);
+    await scheduledState.loadForConversation('conv-1');
+    expect(api.scheduledTasks).toHaveBeenCalledWith('conv-1');
+    expect(scheduledState.conversationTask?.id).toBe('task-1');
+    await scheduledState.loadForConversation(null);
+    expect(scheduledState.conversationTask).toBeNull();
+  });
+});

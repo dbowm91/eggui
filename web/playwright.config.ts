@@ -40,9 +40,10 @@ export default defineConfig({
       env: {
         EGGUI_CONFIG_DIR: 'target/e2e-config',
         EGGUI_DATA_DIR: 'target/e2e-data',
-        EGGUI_VISION_MODELS: '*:fixture-model',
         EGGUI_EGGSEARCH_URL: `http://127.0.0.1:${mockPort}/mcp`,
-        EGGUI_WIDGET_PORT: widgetPort
+        EGGUI_WIDGET_PORT: widgetPort,
+        // Test-fixtures-only deep deadline override (5-120s); not a Settings value.
+        EGGUI_TEST_DEEP_DEADLINE_SECONDS: process.env.EGGUI_TEST_DEEP_DEADLINE_SECONDS ?? '30'
       },
       url: `${origin}/api/v1/healthz`,
       reuseExistingServer: false,

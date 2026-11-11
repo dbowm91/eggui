@@ -25,9 +25,65 @@
   const messageCount = $derived(app.conversationDetail?.messages.length ?? 0);
   const branchCount = $derived(app.conversationDetail?.branches.length ?? 0);
   const conversationMemoryOn = $derived(app.currentConversation?.memory_enabled !== false);
+  let dragDepth = $state(0);
+  const dropActive = $derived(dragDepth > 0);
+
+  function hasFiles(event: DragEvent): boolean {
+    return Array.from(event.dataTransfer?.types ?? []).includes('Files');
+  }
+
+  function dragEnter(event: DragEvent) {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    dragDepth += 1;
+  }
+
+  function dragOver(event: DragEvent) {
+    if (hasFiles(event)) event.preventDefault();
+  }
+
+  function dragLeave(event: DragEvent) {
+    if (!hasFiles(event)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+  }
+
+  function drop(event: DragEvent) {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    dragDepth = 0;
+    if (event.dataTransfer?.files.length) void app.uploadFiles(event.dataTransfer.files);
+  }
+
+  $effect(() => {
+    // Keep a drop outside the chat panel from navigating the whole tab away.
+    const prevent = (event: DragEvent) => {
+      if (hasFiles(event)) event.preventDefault();
+    };
+    window.addEventListener('dragover', prevent);
+    window.addEventListener('drop', prevent);
+    return () => {
+      window.removeEventListener('dragover', prevent);
+      window.removeEventListener('drop', prevent);
+    };
+  });
 </script>
 
-<div class="chat-workspace" role="region" aria-label="Chat workspace">
+<div
+  class="chat-workspace"
+  class:is-drop-target={dropActive}
+  role="region"
+  aria-label="Chat workspace"
+  ondragenter={dragEnter}
+  ondragover={dragOver}
+  ondragleave={dragLeave}
+  ondrop={drop}
+>
+  {#if dropActive}
+    <div class="chat-drop-overlay" role="status">
+      <strong>Drop to attach</strong>
+      <span>Files are stored locally and sent with your next message.</span>
+    </div>
+  {/if}
   <div class="chat-shell" class:has-context={Boolean(app.selectedConversationId && app.contextPanel)}>
     <section class="chat-panel" aria-labelledby={app.selectedConversationId ? 'conversation-title' : undefined}>
       {#if app.selectedConversationId}

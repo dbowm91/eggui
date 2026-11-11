@@ -38,6 +38,30 @@ test('disable background memory extraction for deterministic browser fixtures', 
   for (const connection of connections) {
     await request.delete(`/api/v1/connections/${connection.id}`, { headers: { Origin: origin } });
   }
+  // Scheduled tasks are durable background work: delete them (which cancels an
+  // active run) and clear notifications so a failed prior run cannot drive the
+  // fixture provider while this one runs.
+  const tasks = await (await request.get('/api/v1/scheduled-tasks')).json() as Array<{ id: string }>;
+  for (const task of tasks) {
+    const deleted = await request.delete(`/api/v1/scheduled-tasks/${task.id}`, { headers: { Origin: origin } });
+    if (!deleted.ok() && deleted.status() !== 404) {
+      throw new Error(`Scheduled task cleanup failed for ${task.id}: ${deleted.status()}`);
+    }
+  }
+  const notifications = await (await request.get('/api/v1/notifications?limit=200&offset=0')).json() as Array<{ id: string }>;
+  for (const notification of notifications) {
+    await request.delete(`/api/v1/notifications/${notification.id}`, { headers: { Origin: origin } });
+  }
+  const scheduledSettings = await request.patch('/api/v1/settings', {
+    headers,
+    data: {
+      scheduled_tasks_enabled: true,
+      scheduled_task_model_creation: true,
+      task_notifications_enabled: true,
+      timezone: 'America/New_York'
+    }
+  });
+  expect(scheduledSettings.ok()).toBe(true);
   // Let a job recovered from a prior run finish before scripted provider fixtures start.
   await new Promise(resolve => setTimeout(resolve, 2_500));
 });

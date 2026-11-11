@@ -16,7 +16,14 @@ export type Connection = {
   send_opencode_session: boolean;
 };
 export type ConnectionInput = { name: string; base_url: string; models_url?: string; clear_models_url?: boolean; api_key_env?: string; api_key?: string; clear_credentials?: boolean; send_opencode_session?: boolean };
-export type Model = { id: string; owned_by: string | null };
+export type ImageCapability = 'allowed' | 'blocked' | 'unknown';
+export type Model = {
+  id: string;
+  owned_by: string | null;
+  input_modalities?: string[];
+  image_capability?: ImageCapability;
+  capability_source?: 'owner' | 'env' | 'provider' | 'unknown';
+};
 export type Conversation = { id: string; title: string; created_at_ms: number; updated_at_ms: number; selected_branch_id: string; archived: boolean; pinned: boolean; folder_id: string | null; folder_name: string | null; instructions?: string | null; model_web_search?: boolean; model_ui?: boolean; model_plugins?: boolean; memory_enabled?: boolean; generating?: boolean };
 export type Message = { id: string; conversation_id: string; branch_id: string; parent_id: string | null; role: string; content_json: string; created_at_ms: number };
 export type Branch = { id: string; conversation_id: string; name: string; tip_message_id: string | null; created_at_ms: number };
@@ -61,7 +68,38 @@ export type WidgetSnapshotInput = {
   row_count: number;
   truncated: boolean;
 };
-export type Attachment = { id: string; name: string; media_type: string; bytes: number; sha256: string };
+export type AttachmentKind = 'image_png' | 'image_jpeg' | 'image_gif' | 'image_webp' | 'pdf' | 'text' | 'docx' | 'xlsx' | 'pptx' | 'opaque';
+export type AttachmentExtractionState = 'ready' | 'text_unavailable' | 'failed' | 'unsupported';
+export type AttachmentExtraction = {
+  state: AttachmentExtractionState;
+  page_count: number;
+  char_count: number;
+  chunk_count: number;
+  truncated: boolean;
+  page_anchors: boolean;
+  error_code: string | null;
+};
+export type AttachmentSource = 'upload' | 'library';
+export type Attachment = {
+  id: string;
+  name: string;
+  media_type: string;
+  bytes: number;
+  sha256: string;
+  kind?: AttachmentKind;
+  extraction?: AttachmentExtraction | null;
+  /** Library M001: a chip reusing a saved file is never deleted with the chip. */
+  source?: AttachmentSource;
+};
+export type AttachmentMeta = Attachment & { extraction: AttachmentExtraction | null };
+export type AttachmentStorage = {
+  objects: number;
+  bytes: number;
+  oldest_ms: number | null;
+  limit_objects: number;
+  limit_bytes: number;
+};
+export type AttachmentCapabilityValue = 'images_allowed' | 'images_blocked';
 
 /** M004: a loopback MCP Apps plugin summary from the server registry. */
 export type PluginSummary = {
@@ -151,13 +189,108 @@ export type AppSettings = {
   web_search_max_tier: WebSearchTier;
   web_search_standard_deadline_seconds: number;
   web_search_thorough_deadline_seconds: number;
+  deep_research_deadline_seconds: number;
   web_search_resolver_domains?: string;
   web_search_subagent_enabled: boolean;
   web_search_subagent_model: string;
   web_search_subagent_max_global: number;
   web_search_subagent_max_per_run: number;
+  attachment_capabilities?: Record<string, AttachmentCapabilityValue>;
+  attachment_tools_enabled?: boolean;
+  scheduled_tasks_enabled?: boolean;
+  scheduled_task_model_creation?: boolean;
+  task_notifications_enabled?: boolean;
+  timezone?: string | null;
 };
-export type ResearchPaper = { attachment_id: string; name: string; media_type?: string; bytes: number; title: string; cited_sources: number; source_count: number; verification?: 'verified' | 'draft' };
+
+export type ScheduledTaskKind = 'once' | 'hourly' | 'daily' | 'weekdays' | 'weekly' | 'monthly';
+export type ScheduledTaskState = 'active' | 'paused' | 'needs_attention' | 'completed';
+export type ScheduledTaskTrigger = 'schedule' | 'manual' | 'catch_up';
+export type ScheduledTaskRunStatus = 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted' | 'skipped';
+export type ScheduledTaskNotificationMode = 'model_decides' | 'always';
+export type ScheduledTask = {
+  id: string;
+  title: string;
+  instructions: string;
+  conversation_id: string | null;
+  schedule_kind: ScheduledTaskKind;
+  timezone: string;
+  minute_of_hour: number | null;
+  time_of_day_minutes: number | null;
+  weekday_mask: number | null;
+  day_of_month: number | null;
+  once_at_ms: number | null;
+  end_at_ms: number | null;
+  next_run_at_ms: number | null;
+  state: ScheduledTaskState;
+  pause_reason: string | null;
+  model_connection_id: string;
+  model_id: string;
+  web_search: boolean;
+  notification_mode: ScheduledTaskNotificationMode;
+  consecutive_failures: number;
+  run_count: number;
+  last_run_at_ms: number | null;
+  last_success_at_ms: number | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+  schedule_summary: string;
+};
+export type ScheduledTaskRun = {
+  id: string;
+  task_id: string;
+  scheduled_for_ms: number;
+  trigger: ScheduledTaskTrigger;
+  status: ScheduledTaskRunStatus;
+  conversation_id: string | null;
+  run_id: string | null;
+  started_at_ms: number;
+  finished_at_ms: number | null;
+  timezone: string;
+  instructions_snapshot: string;
+  findings: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  missed_count: number;
+  created_at_ms: number;
+};
+export type ScheduledTaskInput = {
+  title: string;
+  instructions: string;
+  conversation_id?: string | null;
+  schedule_kind: ScheduledTaskKind;
+  timezone?: string | null;
+  time?: string | null;
+  weekdays?: number[] | null;
+  day_of_month?: number | null;
+  in_minutes?: number | null;
+  start_date?: string | null;
+  end_date?: string | null;
+  model_connection_id: string;
+  model_id: string;
+  web_search?: boolean;
+  notification_mode?: ScheduledTaskNotificationMode;
+};
+export type ScheduledTaskPatch = Partial<ScheduledTaskInput> & { state?: 'active' | 'paused' };
+export type NotificationRecord = {
+  seq: number;
+  id: string;
+  kind: 'task' | 'failure' | 'system';
+  task_id: string | null;
+  task_run_id: string | null;
+  conversation_id: string | null;
+  run_id: string | null;
+  title: string;
+  body: string;
+  source_url: string | null;
+  dedupe_key: string | null;
+  created_at_ms: number;
+  read_at_ms: number | null;
+  task_title: string | null;
+};
+export type ResearchAudit = { claims_checked: number; claims_flagged: number; unknown_citations: number; uncited_paragraphs: number; numeric_mismatches: number; passed: boolean; issues?: string[] };
+export type ResearchPaperExport = { format: string; attachment_id: string; name: string; media_type?: string; bytes: number };
+export type ResearchPaper = { attachment_id: string; name: string; media_type?: string; bytes: number; title: string; cited_sources: number; source_count: number; verification?: 'verified' | 'draft'; audit?: ResearchAudit | null; exports?: ResearchPaperExport[] };
 export type BundleClaim = { text: string; source_ids: string[]; confidence: string; conflicts?: string[] };
 export type BundleSource = { id: string; title: string; url: string; role: string; authority: string; confidence: string; relevance?: string; excerpt?: string };
 export type BundleCoverage = { aspect: string; status: 'covered' | 'partial' | 'missing' | string; note?: string };
@@ -183,8 +316,19 @@ export type MemoryKind = 'profile' | 'preference' | 'fact' | 'relationship' | 'g
 export type MemorySensitivity = 'normal' | 'sensitive';
 export type MemoryOrigin = 'manual' | 'explicit' | 'import' | 'inferred';
 export type MemoryStatus = 'active' | 'superseded';
+export type MemorySupersededReason = 'contradicted' | 'duplicate';
+export type MemoryEvidenceRole = 'owner' | 'assistant' | 'mixed' | 'unknown';
 export type MemoryJobState = 'queued' | 'running' | 'failed' | 'done' | 'cancelled';
 export type MemoryJobCounts = Partial<Record<MemoryJobState, number>>;
+export type MemoryMaintenanceCounts = {
+  scope: MemoryScope;
+  folder_id: string | null;
+  queued: number;
+  running: number;
+  done: number;
+  failed: number;
+  last_completed_at_ms: number | null;
+};
 export type MemoryStatusOverview = {
   memory_enabled: boolean;
   auto_capture: boolean;
@@ -192,6 +336,7 @@ export type MemoryStatusOverview = {
   global_items: number;
   project_items: number;
   jobs: MemoryJobCounts;
+  maintenance: MemoryMaintenanceCounts[];
 };
 export type MemoryItem = {
   id: string;
@@ -215,12 +360,42 @@ export type MemoryItem = {
   source_run_id: string | null;
   source_label: string | null;
   source_excerpt: string | null;
+  evidence_role: MemoryEvidenceRole;
   entities: string[];
   created_at_ms: number;
   updated_at_ms: number;
   last_used_at_ms: number | null;
   use_count: number;
   user_edited: boolean;
+};
+/** Manager response: the item plus its internal archive reason. */
+export type MemoryListEntry = MemoryItem & {
+  superseded_reason?: MemorySupersededReason | null;
+};
+export type MemorySummaryRecord = {
+  summary: string;
+  updated_at_ms: number;
+  previous_summary: string | null;
+  previous_updated_at_ms: number | null;
+  rejected_updates: number;
+  through_message_id?: string | null;
+  version?: number;
+  source_version?: number;
+  conversation_id?: string;
+  branch_id?: string;
+  folder_id?: string;
+};
+export type MemorySummariesOverview = {
+  scope: MemoryScope;
+  folder_id: string | null;
+  project_summary: MemorySummaryRecord | null;
+  conversation_summaries: MemorySummaryRecord[];
+};
+export type MemoryConsolidateResult = {
+  job_id: string;
+  state: MemoryJobState;
+  scope: MemoryScope;
+  folder_id: string | null;
 };
 export type MemorySourceKind = MemoryKind | 'summary';
 export type MemorySourceScope = MemoryScope | 'conversation';
@@ -270,7 +445,7 @@ export type MemoryClearResult = { cleared: number };
 export type MemoryRebuildResult = { rebuilt: boolean };
 export type PortableBundle = { format_version: number; sha256: string; data: Record<string, unknown> };
 export type Run = { id: string; conversation_id: string; branch_id: string; parent_message_id: string | null; model_connection_id: string; model_id: string; status: 'queued' | 'streaming' | 'completed' | 'cancelled' | 'failed' | 'interrupted'; last_sequence: number; partial_text: string; partial_reasoning: string; instructions_snapshot?: string | null; project_instructions_snapshot?: string | null; created_at_ms: number; updated_at_ms: number };
-export type GenerationEvent = { version: number; run_id: string; sequence: number; event: { type: 'text_delta'; text: string } | { type: 'reasoning_delta'; text: string } | { type: 'usage'; input_tokens: number | null; output_tokens: number | null } | { type: 'tool_calls_ready'; calls: { id: string; name: string; arguments: string }[] } | { type: 'tool_activity'; phase: string; label: string; evidence_id?: string | null; aspect_id?: string | null } | { type: 'widget_ready'; widget_id: string; plugin_id: string; resource_uri: string; tool_call_id: string; tool_name: string; input: Record<string, unknown>; content_text: string; structured_content: unknown; meta: Record<string, unknown>; ui_meta: { prefers_border?: boolean; domain?: string; csp?: unknown } } | { type: 'completed'; finish_reason: string | null; final_text?: string; research_paper?: ResearchPaper; gaps?: string[] } | { type: 'cancelled' } | { type: 'failed'; code: string; message: string } | { type: 'interrupted' } };
+export type GenerationEvent = { version: number; run_id: string; sequence: number; event: { type: 'text_delta'; text: string } | { type: 'reasoning_delta'; text: string } | { type: 'usage'; input_tokens: number | null; output_tokens: number | null } | { type: 'tool_calls_ready'; calls: { id: string; name: string; arguments: string }[] } | { type: 'tool_activity'; phase: string; label: string; evidence_id?: string | null; aspect_id?: string | null } | { type: 'attachment_grounding'; items: { alias: string; attachment_id: string; name: string; page_start?: number; page_end?: number }[] } | { type: 'widget_ready'; widget_id: string; plugin_id: string; resource_uri: string; tool_call_id: string; tool_name: string; input: Record<string, unknown>; content_text: string; structured_content: unknown; meta: Record<string, unknown>; ui_meta: { prefers_border?: boolean; domain?: string; csp?: unknown } } | { type: 'completed'; finish_reason: string | null; final_text?: string; research_paper?: ResearchPaper; gaps?: string[] } | { type: 'cancelled' } | { type: 'failed'; code: string; message: string } | { type: 'interrupted' } };
 
 export class ApiRequestError extends Error {
   readonly status: number;
@@ -419,7 +594,71 @@ export async function deleteConversation(id: string, deleteDerivedMemories = fal
   return request(`/api/v1/conversations/${encodeURIComponent(id)}${query}`, { method: 'DELETE' });
 }
 export async function latestRun(id: string): Promise<Run | null> { return request(`/api/v1/conversations/${encodeURIComponent(id)}/latest-run`); }
-export async function memories(query: MemoryListQuery = {}): Promise<MemoryItem[]> {
+
+// Scheduled tasks M001. All mutations stay JSON; no new raw-body route exists.
+export async function scheduledTasks(conversationId?: string): Promise<ScheduledTask[]> {
+  const suffix = conversationId ? `?conversation_id=${encodeURIComponent(conversationId)}` : '';
+  return request(`/api/v1/scheduled-tasks${suffix}`);
+}
+export async function scheduledTask(id: string): Promise<ScheduledTask> {
+  return request(`/api/v1/scheduled-tasks/${encodeURIComponent(id)}`);
+}
+export async function createScheduledTask(input: ScheduledTaskInput): Promise<ScheduledTask> {
+  return request('/api/v1/scheduled-tasks', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) });
+}
+export async function patchScheduledTask(id: string, input: ScheduledTaskPatch): Promise<ScheduledTask> {
+  return request(`/api/v1/scheduled-tasks/${encodeURIComponent(id)}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) });
+}
+export async function deleteScheduledTask(id: string): Promise<void> {
+  await request(`/api/v1/scheduled-tasks/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+export async function runScheduledTaskNow(id: string): Promise<ScheduledTaskRun> {
+  return request(`/api/v1/scheduled-tasks/${encodeURIComponent(id)}/run-now`, { method: 'POST' });
+}
+export async function cancelScheduledTaskRun(id: string): Promise<void> {
+  await request(`/api/v1/scheduled-tasks/${encodeURIComponent(id)}/cancel-run`, { method: 'POST' });
+}
+export async function scheduledTaskRuns(id: string): Promise<ScheduledTaskRun[]> {
+  return request(`/api/v1/scheduled-tasks/${encodeURIComponent(id)}/runs`);
+}
+export async function notifications(limit = 20): Promise<NotificationRecord[]> {
+  return request(`/api/v1/notifications?limit=${limit}&offset=0`);
+}
+export async function unreadNotificationCount(): Promise<number> {
+  const payload = await request<{ unread: number }>('/api/v1/notifications/unread-count');
+  return typeof payload.unread === 'number' ? payload.unread : 0;
+}
+export async function markNotificationRead(id: string): Promise<void> {
+  await request(`/api/v1/notifications/${encodeURIComponent(id)}/read`, { method: 'POST' });
+}
+export async function markAllNotificationsRead(): Promise<void> {
+  await request('/api/v1/notifications/read-all', { method: 'POST' });
+}
+export async function deleteNotification(id: string): Promise<void> {
+  await request(`/api/v1/notifications/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+/**
+ * Subscribe to the workspace change signal. It deliberately carries no rows:
+ * a reconnect (or a `changed` event) refetches the durable list API.
+ */
+export function subscribeToWorkspaceEvents(onChanged: (scope: string) => void): () => void {
+  if (typeof EventSource === 'undefined') return () => {};
+  const source = new EventSource('/api/v1/notifications/events');
+  const handler = (event: MessageEvent<string>) => {
+    try {
+      const payload = JSON.parse(event.data ?? '{}') as { scope?: string };
+      onChanged(typeof payload.scope === 'string' ? payload.scope : 'notifications');
+    } catch {
+      onChanged('notifications');
+    }
+  };
+  source.addEventListener('changed', handler as EventListener);
+  return () => {
+    source.removeEventListener('changed', handler as EventListener);
+    source.close();
+  };
+}
+export async function memories(query: MemoryListQuery = {}): Promise<MemoryListEntry[]> {
   const params = new URLSearchParams();
   if (query.q?.trim()) params.set('q', query.q.trim());
   if (query.scope) params.set('scope', query.scope);
@@ -433,6 +672,15 @@ export async function memories(query: MemoryListQuery = {}): Promise<MemoryItem[
 }
 export async function memoryStatus(): Promise<MemoryStatusOverview> {
   return request('/api/v1/memories/status');
+}
+export async function consolidateMemories(scope: MemoryScope, folderId?: string): Promise<MemoryConsolidateResult> {
+  const body = scope === 'project' ? { scope, folder_id: folderId } : { scope };
+  return request('/api/v1/memories/consolidate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+}
+export async function memorySummaries(scope: MemoryScope, folderId?: string): Promise<MemorySummariesOverview> {
+  const params = new URLSearchParams({ scope });
+  if (scope === 'project' && folderId) params.set('folder_id', folderId);
+  return request(`/api/v1/memories/summaries?${params.toString()}`);
 }
 export async function createMemory(input: MemoryInput): Promise<MemoryItem> {
   return request('/api/v1/memories', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) });
@@ -450,22 +698,150 @@ export async function clearMemories(scope: MemoryScope, folderId?: string): Prom
 export async function rebuildMemoryIndex(): Promise<MemoryRebuildResult> {
   return request('/api/v1/memories/rebuild', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
 }
-export async function uploadAttachment(file: File, onProgress?: (percent: number) => void): Promise<Attachment> {
+export async function uploadAttachment(
+  file: File,
+  options: { onProgress?: (percent: number) => void; signal?: AbortSignal } = {}
+): Promise<Attachment> {
   return new Promise((resolve, reject) => {
+    if (options.signal?.aborted) {
+      reject(new DOMException('Upload cancelled.', 'AbortError'));
+      return;
+    }
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/v1/attachments');
     xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
-    xhr.setRequestHeader('X-Eggui-Filename', file.name);
-    xhr.upload.onprogress = event => { if (event.lengthComputable) onProgress?.(Math.round((event.loaded / event.total) * 100)); };
-    xhr.onerror = () => reject(new Error('Upload could not reach the local server.'));
+    // XHR header values are ByteStrings; percent-encoding keeps every Unicode
+    // filename within that boundary and the server decodes it as UTF-8.
+    xhr.setRequestHeader('X-Eggui-Filename', encodeURIComponent(file.name));
+    const abort = () => xhr.abort();
+    options.signal?.addEventListener('abort', abort, { once: true });
+    const cleanup = () => options.signal?.removeEventListener('abort', abort);
+    xhr.upload.onprogress = event => { if (event.lengthComputable) options.onProgress?.(Math.round((event.loaded / event.total) * 100)); };
+    xhr.onerror = () => { cleanup(); reject(new Error('Upload could not reach the local server.')); };
+    xhr.onabort = () => { cleanup(); reject(new DOMException('Upload cancelled.', 'AbortError')); };
     xhr.onload = () => {
-      if (xhr.status < 200 || xhr.status >= 300) { try { const error = JSON.parse(xhr.responseText) as { message?: string }; reject(new Error(error.message ?? `Upload failed (${xhr.status}).`)); } catch { reject(new Error(`Upload failed (${xhr.status}).`)); } return; }
+      cleanup();
+      if (xhr.status < 200 || xhr.status >= 300) {
+        try {
+          const error = JSON.parse(xhr.responseText) as { message?: string };
+          reject(new ApiRequestError(xhr.status, 'upload_failed', error.message ?? `Upload failed (${xhr.status}).`));
+        } catch {
+          reject(new ApiRequestError(xhr.status, 'upload_failed', `Upload failed (${xhr.status}).`));
+        }
+        return;
+      }
       resolve(JSON.parse(xhr.responseText) as Attachment);
     };
     xhr.send(file);
   });
 }
+export async function attachmentMeta(id: string): Promise<AttachmentMeta> { return request(`/api/v1/attachments/${encodeURIComponent(id)}/meta`); }
+export async function attachmentStorage(): Promise<AttachmentStorage> { return request('/api/v1/attachments/storage'); }
+export async function runAttachmentGc(): Promise<AttachmentStorage> { return request('/api/v1/attachments/gc', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }); }
 export async function deleteAttachment(id: string): Promise<void> { await request(`/api/v1/attachments/${encodeURIComponent(id)}`, { method: 'DELETE' }); }
+export async function extractAttachment(id: string): Promise<{ extraction: AttachmentExtraction }> {
+  return request(`/api/v1/attachments/${encodeURIComponent(id)}/extract`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}'
+  });
+}
+
+/** Library M001: saved files. Bytes stay in the attachment store. */
+export type LibraryKind = 'image' | 'pdf' | 'document' | 'spreadsheet' | 'presentation' | 'text' | 'other';
+export type LibraryOrigin = 'uploaded' | 'generated';
+export type LibraryAsset = {
+  id: string;
+  attachment_id: string;
+  origin: LibraryOrigin;
+  kind: LibraryKind;
+  title: string;
+  source_conversation_id: string | null;
+  source_conversation_title: string | null;
+  source_message_id: string | null;
+  source_run_id: string | null;
+  favorite: boolean;
+  saved_at_ms: number;
+  deleted_at_ms: number | null;
+  name: string;
+  media_type: string;
+  bytes: number;
+  sha256: string;
+};
+export type LibraryStorage = {
+  library_bytes: number;
+  trash_bytes: number;
+  library_objects: number;
+  store_bytes: number;
+  store_objects: number;
+  limit_bytes: number;
+  limit_objects: number;
+};
+export type LibraryQuery = {
+  query?: string;
+  kind?: LibraryKind;
+  origin?: LibraryOrigin;
+  favorite?: boolean;
+  trashed?: boolean;
+  limit?: number;
+  offset?: number;
+};
+export type LibraryPurgeResult = { purged: boolean; freed_bytes: number };
+export type LibraryTrashResult = { purged: number; freed_bytes: number };
+
+export async function libraryAssets(query: LibraryQuery = {}): Promise<LibraryAsset[]> {
+  const params = new URLSearchParams();
+  if (query.query) params.set('query', query.query);
+  if (query.kind) params.set('kind', query.kind);
+  if (query.origin) params.set('origin', query.origin);
+  if (query.favorite) params.set('favorite', 'true');
+  if (query.trashed) params.set('trashed', 'true');
+  if (query.limit !== undefined) params.set('limit', String(query.limit));
+  if (query.offset !== undefined) params.set('offset', String(query.offset));
+  const suffix = params.toString();
+  return request(`/api/v1/library/assets${suffix ? `?${suffix}` : ''}`);
+}
+export async function saveLibraryAsset(
+  attachmentId: string
+): Promise<{ asset: LibraryAsset; created: boolean }> {
+  const response = await fetch('/api/v1/library/assets', {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ attachment_id: attachmentId })
+  });
+  if (!response.ok) throw await apiErrorFromResponse(response, `Library save failed (${response.status}).`);
+  return { asset: await response.json() as LibraryAsset, created: response.status === 201 };
+}
+export async function patchLibraryAsset(id: string, patch: { favorite: boolean }): Promise<LibraryAsset> {
+  return request(`/api/v1/library/assets/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch)
+  });
+}
+export async function trashLibraryAsset(id: string): Promise<LibraryAsset> {
+  return request(`/api/v1/library/assets/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+export async function restoreLibraryAsset(id: string): Promise<LibraryAsset> {
+  return request(`/api/v1/library/assets/${encodeURIComponent(id)}/restore`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}'
+  });
+}
+export async function purgeLibraryAsset(id: string): Promise<LibraryPurgeResult> {
+  return request(`/api/v1/library/assets/${encodeURIComponent(id)}/purge`, { method: 'DELETE' });
+}
+export async function emptyLibraryTrash(): Promise<LibraryTrashResult> {
+  return request('/api/v1/library/trash/empty', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}'
+  });
+}
+export async function libraryStorage(): Promise<LibraryStorage> {
+  return request('/api/v1/library/storage');
+}
 export async function eggsearchStatus(): Promise<EggsearchStatus> { return request('/api/v1/integrations/eggsearch'); }
 export async function appSettings(): Promise<AppSettings> { return request('/api/v1/settings'); }
 export async function updateAppSettings(input: Partial<AppSettings>): Promise<AppSettings> { return request('/api/v1/settings', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) }); }

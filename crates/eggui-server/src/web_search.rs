@@ -125,6 +125,24 @@ impl ResearchBudget {
         }
     }
 
+    /// Exhaustive explicit deep-research profile (ADR-0013 / Integration M008).
+    /// The deadline is the run's wall clock; the model-facing caps are ceilings,
+    /// not targets. Arithmetic invariant holds: 60 >= 50 + 2.
+    pub fn deep_exhaustive(deadline: Duration) -> Self {
+        Self {
+            tier: SearchTier::Thorough,
+            deadline,
+            provider_requests: 60,
+            tool_calls: 50,
+            searches: 40,
+            fetches: 60,
+            reserved_finalization: 2,
+            subagent_share: 0,
+            max_results: 12,
+            excerpt_count: 3,
+        }
+    }
+
     /// One-step escalation. Never called twice for a run.
     pub fn escalated(self) -> Self {
         Self::thorough(self.deadline)
@@ -136,7 +154,8 @@ impl ResearchBudget {
     }
 }
 
-/// Monotonic wall-clock budget for regular runs. Deep research has no clock.
+/// Monotonic wall-clock budget for regular runs. Deep research uses
+/// `DeepResearchClock`, which adds stage reserves on top of this idea.
 #[derive(Debug, Clone)]
 pub struct BudgetClock {
     start: Instant,

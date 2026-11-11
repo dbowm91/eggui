@@ -6,19 +6,24 @@
   import { formatAbsoluteTimestamp } from '../../format';
   import {
     automaticCaptureDescription,
+    hasVerbatimEvidence,
+    memoryEvidenceBadge,
     memoryJobStateLabels,
     memoryJobStateOrder,
     memoryKindLabels,
     memoryListLimit,
+    memoryMaintenanceStateLabel,
     memoryModeChangeNote,
     memoryModeExplanations,
     memoryModeLabels,
     memoryModeOptions,
     memoryOriginLabels,
     memoryScopeLabels,
-    memoryStatusLabels,
+    memorySupersededLabel,
     sensitiveAutoCaptureWarning,
     summarizeMemoryJobs,
+    unverifiedEvidenceNote,
+    verbatimEvidenceNote,
     type ProjectMemoryCount
   } from '../../memory';
   import Button from '../ui/Button.svelte';
@@ -31,6 +36,20 @@
     Boolean(app.memoryQuery.trim()) || app.memoryScopeFilter !== 'all' || app.memoryStatusFilter !== 'active'
   );
   const automaticCaptureInactive = $derived(!app.memoryEnabled || !app.memoryAutoCapture);
+  const maintenance = $derived(app.memoryMaintenanceForTarget);
+  const maintenanceState = $derived(memoryMaintenanceStateLabel(maintenance));
+  const maintenanceTargetLabel = $derived(
+    app.memoryConsolidateTarget === 'global'
+      ? 'global memory'
+      : `memory in “${app.memoryFolderName(app.memoryConsolidateTarget)}”`
+  );
+
+  const maintenanceStates: Array<'queued' | 'running' | 'failed' | 'done'> = [
+    'queued',
+    'running',
+    'failed',
+    'done'
+  ];
 
   let searchTimer: ReturnType<typeof setTimeout> | undefined;
   let loadRequested = false;
@@ -40,6 +59,7 @@
     loadRequested = true;
     void app.loadMemories();
     void app.loadMemoryStatus();
+    void app.loadMemorySummaries();
   });
 
   onDestroy(() => {
@@ -84,6 +104,28 @@
   function changeMode(folder: Folder, event: Event) {
     const mode = (event.currentTarget as HTMLSelectElement).value as MemoryMode;
     void app.updateFolderMemoryMode(folder.id, mode);
+  }
+
+  function changeMaintenanceTarget(event: Event) {
+    app.memoryConsolidateTarget = (event.currentTarget as HTMLSelectElement).value;
+    void app.loadMemorySummaries();
+  }
+
+  function lastCompletedLabel(ms: number | null | undefined): string {
+    return ms ? formatAbsoluteTimestamp(ms) : 'Never';
+  }
+
+  function rejectionLabel(count: number | null | undefined): string {
+    if (!count) return '';
+    return count === 1 ? '1 rejected update' : `${count} rejected updates`;
+  }
+
+  function maintenanceCount(
+    state: 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
+  ): number {
+    if (!maintenance) return 0;
+    if (state === 'cancelled') return 0;
+    return maintenance[state];
   }
 </script>
 
@@ -254,6 +296,160 @@
       <p class="hint" role="status">Loading extraction status…</p>
     {:else}
       <p class="hint">Extraction status has not loaded yet. Use “Refresh status” to try again.</p>
+    {/if}
+  </div>
+
+  <div class="settings-subsection" aria-labelledby="memory-maintenance-heading">
+    <div class="settings-row">
+      <div class="settings-row-label">
+        <h3 id="memory-maintenance-heading" tabindex="-1">Maintain memory</h3>
+        <p>
+          Consolidation finds memories that describe the same fact in different words and archives the
+          extras. Rows are archived, not deleted: one row in each group stays active and the others remain
+          in the library under Superseded.
+        </p>
+      </div>
+      <Button
+        variant="secondary"
+        size="sm"
+        disabled={app.memoryStatusLoading}
+        onclick={() => void app.loadMemoryStatus()}
+      >
+        <RefreshCw class="icon-sm {app.memoryStatusLoading ? 'memory-spin' : ''}" aria-hidden="true" />
+        {app.memoryStatusLoading ? 'Refreshing…' : 'Refresh maintenance'}
+      </Button>
+    </div>
+
+    {#if app.memoryStatusError}
+      <p class="alert alert--error" role="alert">{app.memoryStatusError}</p>
+    {:else}
+      <div class="memory-status-badges" role="list" aria-label="Maintenance job counts">
+        {#each maintenanceStates as state (state)}
+          <span
+            class="badge"
+            class:badge--warning={state === 'failed' && (maintenance?.failed ?? 0) > 0}
+            class:badge--accent={state === 'running' && (maintenance?.running ?? 0) > 0}
+            class:badge--success={state === 'done' && (maintenance?.done ?? 0) > 0}
+            role="listitem"
+          >
+            {memoryJobStateLabels[state]} {maintenanceCount(state)}
+          </span>
+        {/each}
+      </div>
+      <p class="hint">
+        {maintenanceState} Last completed {lastCompletedLabel(maintenance?.last_completed_at_ms)}.
+      </p>
+    {/if}
+
+    <div class="memory-clear-controls">
+      <label class="field">
+        <span>Target</span>
+        <select
+          class="select"
+          value={app.memoryConsolidateTarget}
+          aria-label="Memory scope to consolidate"
+          onchange={changeMaintenanceTarget}
+        >
+          {#each app.memoryMaintenanceTargets as target (target.value)}
+            <option value={target.value}>{target.label}</option>
+          {/each}
+        </select>
+      </label>
+      <Button
+        variant="secondary"
+        disabled={app.memoryConsolidateBusy || !app.memoryEnabled}
+        onclick={() => void app.consolidateMemory()}
+      >
+        {#if app.memoryConsolidateBusy}
+          <RefreshCw class="icon-sm memory-spin" aria-hidden="true" /> Consolidating…
+        {:else}
+          <Database class="icon-sm" aria-hidden="true" /> Consolidate duplicates
+        {/if}
+      </Button>
+    </div>
+    {#if !app.memoryEnabled}
+      <p class="hint" role="note">Consolidation needs memory resumed before it can run.</p>
+    {:else}
+      <p class="hint">
+        Consolidating {maintenanceTargetLabel} archives duplicates; it never deletes a row. Rerunning on an
+        already-consolidated scope changes nothing.
+      </p>
+    {/if}
+  </div>
+
+  <div class="settings-subsection" aria-labelledby="memory-summaries-heading">
+    <div class="settings-row">
+      <div class="settings-row-label">
+        <h3 id="memory-summaries-heading" tabindex="-1">Continuity summaries</h3>
+        <p>
+          Summaries are derived and may be rebuilt. A replacement keeps the previous text for review, and
+          an update that drops known names or identifiers is refused.
+        </p>
+      </div>
+      <Button
+        variant="secondary"
+        size="sm"
+        disabled={app.memorySummariesLoading}
+        onclick={() => void app.loadMemorySummaries()}
+      >
+        <RefreshCw class="icon-sm {app.memorySummariesLoading ? 'memory-spin' : ''}" aria-hidden="true" />
+        {app.memorySummariesLoading ? 'Refreshing…' : 'Refresh summaries'}
+      </Button>
+    </div>
+
+    {#if app.memorySummariesError}
+      <p class="alert alert--error" role="alert">{app.memorySummariesError}</p>
+    {:else if app.memorySummariesLoading && !app.memorySummaries}
+      <p class="hint" role="status">Loading summaries…</p>
+    {:else if app.memorySummaries}
+      {#if app.memorySummaries.project_summary}
+        <article class="memory-project-item">
+          <div class="memory-project-head">
+            <h4 class="memory-project-title">Project summary</h4>
+            {#if app.memorySummaries.project_summary.rejected_updates > 0}
+              <span class="badge badge--warning">
+                {rejectionLabel(app.memorySummaries.project_summary.rejected_updates)}
+              </span>
+            {/if}
+          </div>
+          <p>{app.memorySummaries.project_summary.summary}</p>
+          {#if app.memorySummaries.project_summary.previous_summary}
+            <details class="memory-source-excerpt">
+              <summary>Previous summary</summary>
+              <p>{app.memorySummaries.project_summary.previous_summary}</p>
+              <p class="hint">
+                Replaced {lastCompletedLabel(app.memorySummaries.project_summary.previous_updated_at_ms)}.
+              </p>
+            </details>
+          {/if}
+        </article>
+      {/if}
+      {#if app.memorySummaries.conversation_summaries.length}
+        {#each app.memorySummaries.conversation_summaries as summary (`${summary.conversation_id ?? 'conversation'}-${summary.branch_id ?? summary.updated_at_ms}`)}
+          <article class="memory-project-item">
+            <div class="memory-project-head">
+              <h4 class="memory-project-title">Conversation summary</h4>
+              {#if summary.rejected_updates > 0}
+                <span class="badge badge--warning">{rejectionLabel(summary.rejected_updates)}</span>
+              {/if}
+            </div>
+            <p>{summary.summary}</p>
+            {#if summary.previous_summary}
+              <details class="memory-source-excerpt">
+                <summary>Previous summary</summary>
+                <p>{summary.previous_summary}</p>
+                <p class="hint">Replaced {lastCompletedLabel(summary.previous_updated_at_ms)}.</p>
+              </details>
+            {/if}
+          </article>
+        {/each}
+      {:else if !app.memorySummaries.project_summary}
+        <p class="hint">
+          No summary exists for this scope yet. Summaries appear after an eligible chat completes extraction.
+        </p>
+      {/if}
+    {:else}
+      <p class="hint">Summaries have not loaded yet. Use “Refresh summaries” to try again.</p>
     {/if}
   </div>
 
@@ -471,9 +667,19 @@
             <span class="badge">{scopeName(item)}</span>
             <span class="badge">{memoryOriginLabels[item.origin]}</span>
             {#if item.user_edited}<span class="badge badge--accent">Owner-edited</span>{/if}
+            {#if memoryEvidenceBadge(item)}
+              {@const evidence = memoryEvidenceBadge(item)}
+              <span class="badge" class:badge--accent={evidence?.tone === 'accent'} class:badge--warning={evidence?.tone === 'warning'}>
+                {evidence?.label}
+              </span>
+            {/if}
             {#if item.pinned}<span class="badge badge--accent">Pinned</span>{/if}
             {#if item.sensitivity === 'sensitive'}<span class="badge badge--danger">Sensitive</span>{/if}
-            {#if item.status === 'superseded'}<span class="badge">{memoryStatusLabels.superseded}</span>{/if}
+            {#if item.status === 'superseded'}
+              <span class:badge--accent={item.superseded_reason === 'duplicate'} class:badge--warning={item.superseded_reason === 'contradicted'} class="badge">
+                {memorySupersededLabel(item)}
+              </span>
+            {/if}
           </div>
 
           <p class="memory-item-content">{item.content}</p>
@@ -486,7 +692,7 @@
             <span>Updated {formatAbsoluteTimestamp(item.updated_at_ms)}</span>
             {#if item.status === 'superseded'}
               <span>Valid until {item.valid_to_ms ? dateLabel(item.valid_to_ms) : 'unknown'}</span>
-              <span>Replaced by a newer memory</span>
+              <span>{memorySupersededLabel(item)}</span>
             {:else}
               <span>Valid since {dateLabel(item.valid_from_ms)}</span>
             {/if}
@@ -514,6 +720,9 @@
             <details class="memory-source-excerpt">
               <summary>Source excerpt</summary>
               <blockquote>{item.source_excerpt}</blockquote>
+              <p class="hint memory-evidence-note" role="note">
+                {hasVerbatimEvidence(item) ? verbatimEvidenceNote : unverifiedEvidenceNote}
+              </p>
             </details>
           {/if}
 

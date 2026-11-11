@@ -33,6 +33,8 @@ EggUI is a fast, comfortable, self-hostable **single-person** AI chat applicatio
 - Basic image/file attachments with verified modality support and constrained local file management.
 - Optional Eggsearch-backed web search with source citations.
 - Optional owner-controlled long-term memory, scoped globally or per project, with owner-visible sources, inspectable/editable/deleteable items, bounded automatic capture and a per-conversation incognito switch that neither reads nor creates memory.
+- Owner-scheduled durable tasks: a model-created or owner-created task with a bounded recurrence and IANA timezone, a fully editable Scheduled page, background runs that use bounded prior-run findings, and local notifications with per-event deduplication. Tasks run only while the EggUI server is running; they are not a general agent harness.
+- A local asset library: files committed to chats and generated research documents are saved automatically, can be searched, filtered, favorited, downloaded, reused in another chat, soft-deleted and restored, and survive deletion of their source conversation. Asset bytes remain in the existing local attachment store; there is no cloud connector.
 
 ## Ownership boundaries
 
@@ -47,7 +49,7 @@ Names are suggested ownership boundaries, not a command to split into more crate
 
 ## Non-goals
 
-No multi-tenant SaaS, mandatory account system, OAuth/SSO, team collaboration, distributed deployment, mandatory vector RAG, built-in inference engine, arbitrary shell execution, broad agent harness, public tool marketplace, cloud sync, cross-instance memory sync, team memory or exact Open WebUI parity. A local, explicitly enabled in-chat widget and MCP Apps plugin host is scoped by ADR-0010; it is not a marketplace and does not authorize remote/stdio plugins or general code execution. Advanced tools, document RAG, voice, and model comparisons are future separate tracks. Optional memory may use lexical search first; semantic embeddings, graph memory and a vector store are separate decisions and never mandatory. No copying Open WebUI branded assets or current licensed implementation.
+No multi-tenant SaaS, mandatory account system, OAuth/SSO, team collaboration, distributed deployment, mandatory vector RAG, built-in inference engine, arbitrary shell execution, broad agent harness, public tool marketplace, cloud sync, cross-instance memory sync, team memory or exact Open WebUI parity. No event-triggered tasks or webhooks, email/SMS/mobile push for task notifications, shared task links, cloud-drive Library connectors, Library sharing/public links, or image generation is authorized by the scheduled-task and library lines; each requires separate planning and, where credentials or remote delivery are involved, a new ADR. A local, explicitly enabled in-chat widget and MCP Apps plugin host is scoped by ADR-0010; it is not a marketplace and does not authorize remote/stdio plugins or general code execution. Advanced tools, document RAG, voice, and model comparisons are future separate tracks. Optional memory may use lexical search first; semantic embeddings, graph memory and a vector store are separate decisions and never mandatory. No copying Open WebUI branded assets or current licensed implementation.
 
 ## Completion standard
 

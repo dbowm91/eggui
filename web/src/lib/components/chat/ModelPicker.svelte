@@ -68,6 +68,13 @@
     open = false;
   }
 
+  function capability(row: Row): 'allowed' | 'blocked' | 'unknown' {
+    const owner = app.attachmentCapabilities[`${row.connectionId}:${row.modelId}`];
+    if (owner === 'images_allowed') return 'allowed';
+    if (owner === 'images_blocked') return 'blocked';
+    return (app.modelsByConnection[row.connectionId] ?? []).find(model => model.id === row.modelId)?.image_capability ?? 'unknown';
+  }
+
   function chooseCustom() {
     if (!customModel.trim() || !app.selectedConnectionId) return;
     app.selectedModelId = customModel.trim();
@@ -141,6 +148,7 @@
             <p class="model-picker-group">{group.name}</p>
             {#each group.items as row (row.key)}
               {@const index = filtered.indexOf(row)}
+              {@const imageState = capability(row)}
               <button
                 id="model-option-{index}"
                 class="model-option"
@@ -150,6 +158,13 @@
                 onclick={() => choose(row)}
               >
                 <span>{row.modelId}</span>
+                <span
+                  class="badge model-image-badge"
+                  class:badge--accent={imageState === 'allowed'}
+                  title={imageState === 'allowed' ? 'This model accepts images.' : imageState === 'blocked' ? 'This model does not accept images.' : 'Image support is unknown. Set it in Settings.'}
+                >
+                  {imageState === 'allowed' ? 'images' : imageState === 'blocked' ? 'no images' : 'images unknown'}
+                </span>
                 {#if row.favorite}<Star class="icon-sm" fill="currentColor" aria-hidden="true" />{/if}
                 {#if app.selectedConnectionId === row.connectionId && app.selectedModelId === row.modelId}
                   <span class="model-option-check" aria-hidden="true">✓</span>

@@ -4,11 +4,13 @@
     Archive,
     ArchiveRestore,
     Cable,
+    CalendarClock,
     ChevronDown,
     ChevronUp,
     Folder,
     FolderPlus,
     LayoutList,
+    Library,
     LoaderCircle,
     MoreHorizontal,
     Pencil,
@@ -23,6 +25,8 @@
   import { tick } from 'svelte';
   import { app } from '../../app-state.svelte';
   import { router } from '../../router.svelte';
+  import { scheduledState } from '../../scheduled-state.svelte';
+  import NotificationBell from './NotificationBell.svelte';
   import { formatAbsoluteTimestamp } from '../../format';
   import type { Conversation, Folder as Project } from '../../api';
   import {
@@ -408,6 +412,26 @@
   </div>
 
   <div class="sidebar-footer">
+    <button
+      class="nav-row"
+      class:is-current={router.route.name === 'library'}
+      type="button"
+      onclick={() => { app.closeSidebar(); window.location.hash = '/library'; }}
+    >
+      <Library class="icon-sm" aria-hidden="true" /> Library
+    </button>
+    <button
+      class="nav-row"
+      class:is-current={router.route.name === 'scheduled'}
+      type="button"
+      onclick={() => { app.closeSidebar(); window.location.hash = '/scheduled'; }}
+    >
+      <CalendarClock class="icon-sm" aria-hidden="true" /> Scheduled
+      {#if scheduledState.needsAttentionCount > 0}
+        <span class="nav-dot" aria-label="{scheduledState.needsAttentionCount} task needs attention"></span>
+      {/if}
+    </button>
+    <NotificationBell placement="sidebar" />
     <button class="nav-row" type="button" onclick={() => app.toggleShowArchived()}>
       {#if app.showArchived}
         <ArchiveRestore class="icon-sm" aria-hidden="true" /> Hide archive

@@ -764,10 +764,12 @@ mod tests {
                 "text/plain".into(),
                 bytes.len(),
                 hash,
+                "text".into(),
             )
             .await
             .unwrap();
         store.begin_run(BeginRun {
+                            scheduled_task_run_id: None,
             conversation_id: conversation.id.clone(), user_content: "include file".into(),
             tool: None,
             attachments: vec![serde_json::json!({"type":"attachment","attachment_id":id.clone(),"name":"note.txt","media_type":"text/plain","bytes":bytes.len()})],
@@ -806,10 +808,18 @@ mod tests {
         fs::write(dir.join(format!("{id}.blob")), bytes).unwrap();
         fs::write(dir.join(format!("{id}.json")), serde_json::to_vec(&serde_json::json!({"id":id.clone(),"name":"x.txt","media_type":"text/plain","bytes":1,"sha256":hash.clone()})).unwrap()).unwrap();
         store
-            .register_attachment(id.clone(), "x.txt".into(), "text/plain".into(), 1, hash)
+            .register_attachment(
+                id.clone(),
+                "x.txt".into(),
+                "text/plain".into(),
+                1,
+                hash,
+                "text".into(),
+            )
             .await
             .unwrap();
         store.begin_run(BeginRun {
+                            scheduled_task_run_id: None,
             conversation_id: conversation.id, user_content: "ref".into(),
             tool: None,
             attachments: vec![serde_json::json!({"type":"attachment","attachment_id":id.clone(),"name":"x.txt","media_type":"text/plain","bytes":1})],

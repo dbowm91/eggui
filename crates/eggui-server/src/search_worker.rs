@@ -3027,6 +3027,7 @@ mod tests {
         let conversation = store.create_conversation().await.unwrap();
         let started = store
             .begin_run(BeginRun {
+                scheduled_task_run_id: None,
                 conversation_id: conversation.id.clone(),
                 user_content: question.into(),
                 tool: None,

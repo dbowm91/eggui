@@ -1,6 +1,6 @@
 # Memory M002 — Automatic extraction, summaries and project memory policy
 
-Status: **blocked** — hard dependency Memory M001 is not closed.
+Status: **closed** — see [the closure record](../../closure/memory/002-status.md).
 Primary class: capability.
 Refs: ADR-0008, `plans/subsystems/memory-roadmap.md`, `plans/implementation/memory/001-scoped-memory-foundation.md`.
 

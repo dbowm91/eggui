@@ -7,7 +7,7 @@
 > work described here shipped and remains. The body below is the historical plan
 > and is not rewritten; see `plans/closure/memory/003-status.md` for what closed.
 
-Status: **blocked** — hard dependency Memory M001 is not closed; interface dependency on M002's extraction skip contract.
+Status: **closed** — see [the closure record](../../closure/memory/003-status.md); the ephemeral-incognito half was superseded by ADR-0011.
 Primary class: capability with privacy invariants.
 Refs: ADR-0008, `plans/subsystems/memory-roadmap.md`, `plans/implementation/memory/001-scoped-memory-foundation.md`, `plans/implementation/memory/002-automatic-memory-and-project-policy.md`.
 

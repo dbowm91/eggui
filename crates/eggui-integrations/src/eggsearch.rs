@@ -399,11 +399,25 @@ impl EggsearchClient {
         urls: &[String],
         focus: &str,
     ) -> Result<Vec<FetchedDocument>, String> {
-        let items: Vec<Value> = urls
+        let items = urls
             .iter()
-            .filter(|url| valid_source_url(url))
+            .map(|url| (url.clone(), focus.to_owned()))
+            .collect::<Vec<_>>();
+        self.batch_fetch_focused(&items).await
+    }
+
+    /// `batch_fetch` with a per-item focus query (M008). Each item keeps the
+    /// same URL validation, character caps, and focus chunk sizing as the
+    /// shared-focus form used by the search worker.
+    pub async fn batch_fetch_focused(
+        &self,
+        items: &[(String, String)],
+    ) -> Result<Vec<FetchedDocument>, String> {
+        let items: Vec<Value> = items
+            .iter()
+            .filter(|(url, _)| valid_source_url(url))
             .take(MAX_DEEP_FETCH_ITEMS)
-            .map(|url| {
+            .map(|(url, focus)| {
                 json!({
                     "type": "web",
                     "url": url,

@@ -7,7 +7,10 @@ import {
   emptyMemoryDraft,
   hasInheritedGlobalSources,
   hasSummarySources,
+  hasVerbatimEvidence,
   isSummarySource,
+  memoryEvidenceBadge,
+  memoryEvidenceRoleLabels,
   memoryDraftErrorMessages,
   memoryDraftErrors,
   memoryModeChangeNote,
@@ -17,6 +20,7 @@ import {
   memoryScopeForConversation,
   memorySourceKindLabel,
   memorySourceScopeLabel,
+  memorySupersededLabel,
   parseMemorySources,
   summarizeMemoryJobs,
   titleFromMessage,
@@ -50,6 +54,7 @@ function memoryItem(overrides: Partial<MemoryItem> = {}): MemoryItem {
     source_run_id: null,
     source_label: null,
     source_excerpt: null,
+    evidence_role: 'owner',
     entities: [],
     created_at_ms: 1,
     updated_at_ms: 1,
@@ -59,6 +64,21 @@ function memoryItem(overrides: Partial<MemoryItem> = {}): MemoryItem {
     ...overrides
   };
 }
+
+describe('sqlite-backed memory labels', () => {
+  it('archived_duplicate_label_renders', () => {
+    expect(memorySupersededLabel({ status: 'superseded', superseded_reason: 'duplicate' })).toBe(
+      'Archived as duplicate'
+    );
+    expect(memorySupersededLabel({ status: 'superseded', superseded_reason: 'contradicted' })).toBe(
+      'Replaced by a newer memory'
+    );
+    expect(memorySupersededLabel({ status: 'superseded', superseded_reason: null })).toBe(
+      'Replaced (reason not recorded)'
+    );
+    expect(memorySupersededLabel({ status: 'active' })).toBe('Active');
+  });
+});
 
 describe('message memory sources', () => {
   it('parses display-only memory source parts', () => {
@@ -279,5 +299,42 @@ describe('memory draft helpers', () => {
   it('accepts a complete manual draft', () => {
     const draft = { ...emptyMemoryDraft(), title: 'Time zone', content: 'The owner works in UTC.' };
     expect(memoryDraftErrorMessages(draft)).toEqual([]);
+  });
+});
+
+describe('memory evidence role', () => {
+  it('labels every role and badges only assistant and unknown items', () => {
+    expect(memoryEvidenceRoleLabels.owner).toBe('Owner-stated');
+    expect(memoryEvidenceRoleLabels.assistant).toBe('Assistant-inferred');
+    expect(memoryEvidenceRoleLabels.unknown).toBe('Unverified');
+    expect(memoryEvidenceBadge(memoryItem({ evidence_role: 'owner' }))).toBeNull();
+    expect(memoryEvidenceBadge(memoryItem({ evidence_role: 'mixed' }))).toBeNull();
+    expect(memoryEvidenceBadge(memoryItem({ evidence_role: 'assistant' }))).toEqual({
+      label: 'Assistant-inferred',
+      tone: 'accent'
+    });
+    expect(memoryEvidenceBadge(memoryItem({ evidence_role: 'unknown' }))).toEqual({
+      label: 'Unverified',
+      tone: 'warning'
+    });
+  });
+
+  it('never presents a pre-0016 excerpt as verified evidence', () => {
+    expect(
+      hasVerbatimEvidence(
+        memoryItem({ evidence_role: 'unknown', source_excerpt: 'tail of the transcript' })
+      )
+    ).toBe(false);
+    expect(
+      hasVerbatimEvidence(
+        memoryItem({ evidence_role: 'owner', source_excerpt: 'The owner deploys on Tuesdays.' })
+      )
+    ).toBe(true);
+    expect(
+      hasVerbatimEvidence(memoryItem({ evidence_role: 'assistant', source_excerpt: 'quoted' }))
+    ).toBe(true);
+    expect(hasVerbatimEvidence(memoryItem({ evidence_role: 'owner', source_excerpt: null }))).toBe(
+      false
+    );
   });
 });

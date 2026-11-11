@@ -216,7 +216,8 @@ async fn collect_bounded(
             }
             GenerationEventKind::ReasoningDelta { .. }
             | GenerationEventKind::ToolActivity { .. }
-            | GenerationEventKind::WidgetReady { .. } => {}
+            | GenerationEventKind::WidgetReady { .. }
+            | GenerationEventKind::AttachmentGrounding { .. } => {}
         }
     }
     if text.trim().is_empty() {

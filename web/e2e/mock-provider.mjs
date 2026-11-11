@@ -3,6 +3,9 @@ import { createServer } from 'node:http';
 let cancellations = 0;
 let retryAttempts = 0;
 let lastRequest = null;
+let lastAttachmentRequest = null;
+let batchFetchCalls = [];
+let fileToolsAdvertised = 0;
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function framed(field, id, body) {
@@ -24,15 +27,27 @@ function plannerQueries(model) {
   const allFail = model === 'deep-all-fail-model';
   const fail = query => allFail ? `${query} fail` : query;
   return {
+    questions: [
+      { id: 'q1', question: 'What do official fixture sources document?', importance: 'high' },
+      { id: 'q2', question: 'What do independent fixture evaluations measure?', importance: 'high' },
+      { id: 'q3', question: 'Where do fixture sources disagree?', importance: 'medium' }
+    ],
     queries: [
-      { perspective: 'official', target: 'Fixture docs', query: fail('fixture deep research official documentation source one') },
-      { perspective: 'independent', query: fail('fixture deep research independent benchmark comparison source two') },
-      { perspective: 'academic', query: fail('fixture deep research academic formal evidence source three') },
-      { perspective: 'counterpoint', query: model === 'deep-partial-model' ? 'fixture deep research counterpoint fail limitation security' : fail('fixture deep research counterpoint limitation security source four') },
-      { perspective: 'recent', query: fail('fixture deep research recent release notes source five') },
-      { perspective: 'target', target: 'Fixture reference', query: fail('fixture deep research target reference implementation source six') }
+      { perspective: 'official', target: 'Fixture docs', query: fail('fixture deep research official documentation source one'), covers: ['q1'] },
+      { perspective: 'independent', query: fail('fixture deep research independent benchmark comparison source two'), covers: ['q2'] },
+      { perspective: 'academic', query: fail('fixture deep research academic formal evidence source three'), covers: ['q2'] },
+      { perspective: 'counterpoint', query: model === 'deep-partial-model' ? 'fixture deep research counterpoint fail limitation security' : fail('fixture deep research counterpoint limitation security source four'), covers: ['q3'] },
+      { perspective: 'recent', query: fail('fixture deep research recent release notes source five'), covers: ['q3'] },
+      { perspective: 'target', target: 'Fixture reference', query: fail('fixture deep research target reference implementation source six'), covers: ['q1'] },
+      { perspective: 'independent', query: fail('fixture deep research independent measurement methodology source seven'), covers: ['q2'] },
+      { perspective: 'target', target: 'Fixture comparison', query: fail('fixture deep research target alternative comparison source eight'), covers: ['q3'] }
     ]
   };
+}
+
+function fixtureFocusText(index, url) {
+  const lead = `Fixture focused research chunk ${index + 1} ${url}`;
+  return `${lead} for the deep fixture query.\n\n## Fixture section for ${url}\n\n${lead}. ${`exact source excerpt ${url} `.repeat(10)}\n\n## Fixture analysis for ${url}\n\n${lead}. ${`measured fixture evidence ${url} `.repeat(9)}`;
 }
 
 function researchFixture(query) {
@@ -72,7 +87,7 @@ function researchFixture(query) {
             ? { kind: 'recent_news', label: 'Recent Releases' }
             : { kind: 'reference_implementations', label: 'Reference Implementations' };
   const results = Array.from({ length: 6 }, (_, index) => {
-    const id = `src_${slug.slice(0, 24)}_${index}`;
+    const id = `src_${slug.slice(0, 18)}_${hash.toString(36)}_${index}`;
     const host = `q${hash}-${index}.fixture${(hash + index) % 7}.example.com`;
     const url = `https://${host}/research/${slug}/${index}`;
     return {
@@ -151,7 +166,7 @@ const server = createServer(async (request, response) => {
             ? { isError: true, content: [{ type: 'text', text: 'fixture perspective failure' }] }
             : { structuredContent: researchFixture(rpc.params.arguments.query ?? '') })
         : rpc.method === 'tools/call' && rpc.params.name === 'batch_fetch'
-          ? { structuredContent: {
+          ? (batchFetchCalls.push(rpc.params.arguments.items ?? []), { structuredContent: {
             fetched: Array.isArray(rpc.params.arguments.items) ? rpc.params.arguments.items.length : 0,
             failed: 0,
             results: (rpc.params.arguments.items ?? []).map((item, index) => ({
@@ -161,12 +176,12 @@ const server = createServer(async (request, response) => {
               response: {
                 fetched: true,
                 final_url: item.url,
-                text: framed('text', item.url, `${`Fixture focused research chunk ${index + 1} `.repeat(90)}`),
-                focus: { chunks: [{ text: `Fixture focused research chunk ${index + 1} ${'exact source excerpt '.repeat(60)}` }] },
+                text: framed('text', item.url, `${`Fixture focused research chunk ${index + 1} ${item.url} `.repeat(45)}`),
+                focus: { chunks: [{ text: fixtureFocusText(index, item.url) }] },
                 trust_markers: { text_framed: true, text_sanitized: true, text_truncated: false, control_chars_removed: 0, injection_hits: 0 }
               }
             }))
-          } }
+          } })
         : rpc.method === 'tools/call' && rpc.params.name === 'web_search'
           ? { structuredContent: {
             query: rpc.params.arguments.query,
@@ -200,13 +215,23 @@ const server = createServer(async (request, response) => {
   }
   if (request.url === '/v1/models' && request.method === 'GET') {
     response.writeHead(200, { 'Content-Type': 'application/json' });
-    response.end(JSON.stringify({ data: ['fixture-model', 'slow-model', 'throttle-model', 'markdown-model', 'chart-model', 'chart-bad-model', 'chart-encode-model', 'widget-model', 'widget-form-model', 'widget-bad-model', 'ui-chart-model', 'query-chart-model', 'plugin-model', 'plugin-hostile-model', 'plugin-stream-model', 'plugin-chrome-model', 'plugin-unlisted-model', 'plugin-controls-model', 'tool-loop-model', 'multi-search-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-all-fail-model', 'deep-verifier-fail'].map(id => ({ id, owned_by: 'eggui-e2e' })) }));
+    const ids = ['fixture-model', 'vision-meta-model', 'text-meta-model', 'slow-model', 'throttle-model', 'markdown-model', 'chart-model', 'chart-bad-model', 'chart-encode-model', 'widget-model', 'widget-form-model', 'widget-bad-model', 'ui-chart-model', 'query-chart-model', 'plugin-model', 'plugin-hostile-model', 'plugin-stream-model', 'plugin-chrome-model', 'plugin-unlisted-model', 'plugin-controls-model', 'tool-loop-model', 'task-model', 'multi-search-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-all-fail-model', 'deep-verifier-fail', 'deep-audit-fail-model', 'deep-slow-writer', 'attachment-citation-model', 'attachment-no-text-model', 'file-tool-model', 'file-tool-budget-model', 'file-tool-scope-model', 'file-tool-off-model'];
+    response.end(JSON.stringify({
+      data: ids.map(id => id === 'vision-meta-model'
+        ? { id, owned_by: 'eggui-e2e', architecture: { input_modalities: ['text', 'image'] } }
+        : id === 'text-meta-model'
+          ? { id, owned_by: 'eggui-e2e', architecture: { input_modalities: ['text'] } }
+          : { id, owned_by: 'eggui-e2e' })
+    }));
     return;
   }
   if (request.url === '/__test/reset') {
     cancellations = 0;
     retryAttempts = 0;
     lastRequest = null;
+    lastAttachmentRequest = null;
+    batchFetchCalls = [];
+    fileToolsAdvertised = 0;
     response.writeHead(204).end();
     return;
   }
@@ -220,6 +245,21 @@ const server = createServer(async (request, response) => {
     response.end(JSON.stringify(lastRequest));
     return;
   }
+  if (request.url === '/__test/last-batch-fetch') {
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify(batchFetchCalls));
+    return;
+  }
+  if (request.url === '/__test/last-attachment-request') {
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify(lastAttachmentRequest));
+    return;
+  }
+  if (request.url === '/__test/file-tools-advertised') {
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify({ count: fileToolsAdvertised }));
+    return;
+  }
   if (request.url !== '/v1/chat/completions' || request.method !== 'POST') {
     response.writeHead(404).end();
     return;
@@ -228,8 +268,18 @@ const server = createServer(async (request, response) => {
   for await (const chunk of request) raw += chunk;
   const body = JSON.parse(raw);
   lastRequest = body;
+  const advertisedToolNames = Array.isArray(body.tools)
+    ? body.tools.map(tool => tool.function?.name ?? tool.name)
+    : [];
+  if (advertisedToolNames.some(name => ['list_attachments', 'search_attachments', 'read_attachment'].includes(name))) {
+    fileToolsAdvertised += 1;
+  }
+  if (body.messages?.some(message => String(message.content ?? '').includes('Attachments in this branch'))) {
+    lastAttachmentRequest = body;
+  }
   const plannerRequest = !body.tools && body.messages?.some(message => message.role === 'system' && String(message.content).includes('planning stage of a server-owned research fanout'));
-  const verifierRequest = body.messages?.some(message => message.role === 'system' && String(message.content).includes('final verification editor for an academic research report'));
+  const verifierRequest = body.messages?.some(message => message.role === 'system' && String(message.content).includes('final verification editor for an academic research report'))
+    || body.messages?.some(message => message.role === 'system' && String(message.content).includes('failed a deterministic citation audit'));
   if (verifierRequest) {
     if (body.model === 'deep-verifier-fail') {
       response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
@@ -239,9 +289,29 @@ const server = createServer(async (request, response) => {
       return;
     }
     const context = body.messages.map(message => String(message.content ?? '')).join('\n');
-    const ids = [...new Set([...context.matchAll(/\[source:([A-Za-z0-9_-]+)\]/g)].map(match => match[1]))];
+    const ids = [...new Set([...context.matchAll(/\[source:(src_[A-Za-z0-9_-]+)\]/g)].map(match => match[1]))];
     const citation = index => ids[index] ? ` [source:${ids[index]}]` : '';
-    const paper = `# Fixture Academic Research Report
+    const auditFail = body.model === 'deep-audit-fail-model';
+    const paper = auditFail ? `# Fixture Audit Report
+
+## Abstract
+
+This fixture report deliberately keeps an audit failure visible. [source:src_missing]
+
+**Keywords:** audit, fixture
+
+## 4. Findings and Analysis
+
+The fixture measured 9,999 requests per second across every deployment. [source:${ids[0] ?? 'src_missing'}]
+
+## 5. Discussion
+
+The fixture discussion repeats the same unsupported number. [source:${ids[1] ?? ids[0] ?? 'src_missing'}]
+
+## 7. Conclusion
+
+The report remains a draft because the deterministic audit still fails. [source:${ids[0] ?? 'src_missing'}]
+` : `# Fixture Academic Research Report
 
 ## Abstract
 
@@ -304,6 +374,130 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     const text = body.model === 'deep-invalid-model'
       ? 'This is not a planner JSON response.'
       : JSON.stringify(plannerQueries(body.model));
+    response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: text }, finish_reason: null }] })}\n\n`);
+    await wait(20);
+    response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+    response.end('data: [DONE]\n\n');
+    return;
+  }
+  if (['file-tool-model', 'file-tool-budget-model', 'file-tool-scope-model', 'file-tool-off-model'].includes(body.model)) {
+    const toolNames = Array.isArray(body.tools)
+      ? body.tools.map(tool => tool.function?.name ?? tool.name)
+      : [];
+    const fileNames = ['list_attachments', 'search_attachments', 'read_attachment'];
+    const anyFileAdvertised = fileNames.some(name => toolNames.includes(name));
+    const allFilesAdvertised = fileNames.every(name => toolNames.includes(name));
+    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    const lastUser = [...body.messages].reverse().find(message =>
+      message.role === 'user' && typeof message.content === 'string'
+    );
+    const userText = typeof lastUser?.content === 'string' ? lastUser.content : '';
+    const parse = message => {
+      try {
+        return JSON.parse(String(message?.content ?? ''));
+      } catch {
+        return null;
+      }
+    };
+    const inline = body.messages.some(message =>
+      message.role === 'user' && String(message.content ?? '').includes('"type":"eggui.attachment_context.v1"')
+    );
+    response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    response.flushHeaders();
+    const answer = async text => {
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: text }, finish_reason: null }] })}\n\n`);
+      await wait(20);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+    };
+    const call = async (name, argumentsJson) => {
+      const toolCall = {
+        id: `call_file_${name}_${toolMessages.length}`,
+        type: 'function',
+        function: { name, arguments: JSON.stringify(argumentsJson) }
+      };
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, ...toolCall }] } }] })}\n\n`);
+      await wait(20);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+    };
+    if (body.model === 'file-tool-off-model') {
+      await answer(`File tools are ${anyFileAdvertised ? 'available' : 'unavailable'}. Inline excerpts are present: ${inline ? 'yes' : 'no'}.`);
+      return;
+    }
+    if (!allFilesAdvertised) {
+      await answer('File tools are not available for this run.');
+      return;
+    }
+    if (body.model === 'file-tool-model') {
+      if (toolMessages.length === 0) {
+        await call('list_attachments', {});
+        return;
+      }
+      if (toolMessages.length === 1) {
+        await call('search_attachments', { query: 'budget' });
+        return;
+      }
+      const search = parse(toolMessages[1]);
+      const hits = Array.isArray(search?.results) ? search.results : [];
+      // The fixture report has a page-two budget line; prefer that precise
+      // excerpt over a page-one heading match.
+      const hit = hits.find(candidate => candidate.page_end === 2) ?? hits[0];
+      if (!hit) {
+        await answer('The search returned no excerpts.');
+        return;
+      }
+      if (toolMessages.length === 2) {
+        await call('read_attachment', {
+          attachment_id: hit.attachment_id,
+          page_start: hit.page_end ?? hit.page_start ?? 1
+        });
+        return;
+      }
+      const read = parse(toolMessages[2]);
+      const page = read?.page_end ?? hit.page_end ?? 1;
+      const alias = read?.alias ?? hit.alias ?? 'A1';
+      await answer(`The page two budget is 84 units. [${alias} p.${page}].`);
+      return;
+    }
+    if (body.model === 'file-tool-budget-model') {
+      if (toolMessages.length < 7) {
+        await call('list_attachments', {});
+        return;
+      }
+      const last = parse(toolMessages[toolMessages.length - 1]);
+      await answer(`The seventh file call was refused: ${last?.error ?? 'unknown'}.`);
+      return;
+    }
+    if (body.model === 'file-tool-scope-model') {
+      if (toolMessages.length === 0) {
+        const foreign = userText.match(/foreign-id:\s*([0-9a-fA-F-]{8,64})/)?.[1] ?? 'not-a-real-id';
+        await call('read_attachment', { attachment_id: foreign });
+        return;
+      }
+      const last = parse(toolMessages[toolMessages.length - 1]);
+      await answer(`The foreign file was rejected: ${last?.error ?? 'unknown'}.`);
+      return;
+    }
+    await answer('File tool fixture reached an unexpected state.');
+    return;
+  }
+  if (body.model === 'attachment-citation-model' || body.model === 'attachment-no-text-model') {
+    const dataMessage = body.messages.find(message => message.role === 'user'
+      && String(message.content).includes('"type":"eggui.attachment_context.v1"'));
+    let text = 'I could not find a grounded excerpt.';
+    if (body.model === 'attachment-citation-model' && dataMessage) {
+      const context = JSON.parse(String(dataMessage.content));
+      const item = context.items.find(candidate => candidate.page_start === 2) ?? context.items[0];
+      if (item) {
+        const page = item.page_end ?? item.page_start ?? 1;
+        text = `The page two budget is 84 units. [${item.alias} p.${page}]`;
+      }
+    } else if (body.model === 'attachment-no-text-model') {
+      text = 'This file has no text layer, so I cannot quote its contents.';
+    }
+    response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    response.flushHeaders();
     response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: text }, finish_reason: null }] })}\n\n`);
     await wait(20);
     response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
@@ -423,6 +617,80 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     response.end('data: [DONE]\n\n');
     return;
   }
+  if (body.model === 'task-model') {
+    const textOf = message => typeof message.content === 'string'
+      ? message.content
+      : Array.isArray(message.content)
+        ? message.content.map(part => typeof part?.text === 'string' ? part.text : '').join('')
+        : '';
+    const scheduledRun = body.messages.some(message =>
+      message.role === 'system' && textOf(message).includes('owner-created scheduled task run')
+    );
+    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    response.flushHeaders();
+    if (!scheduledRun) {
+      // Ordinary chat: create one hourly monitoring task, then confirm.
+      if (toolMessages.length === 0) {
+        const call = {
+          id: 'call_fixture_schedule_task',
+          type: 'function',
+          function: {
+            name: 'schedule_task',
+            arguments: JSON.stringify({
+              title: 'Codex reset watch',
+              instructions: 'Check https://example.com/status every hour for a new Codex reset announcement. Compare with the previous successful findings and notify only about a genuinely new item.',
+              schedule_kind: 'hourly',
+              time: '00',
+              timezone: 'America/New_York',
+              notification_mode: 'model_decides',
+              web_search: true
+            })
+          }
+        };
+        response.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, ...call }] } }] })}\n\n`);
+        await wait(30);
+        response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+        response.end('data: [DONE]\n\n');
+        return;
+      }
+      for (const piece of ['Scheduled the hourly reset watch. ', 'It runs in America/New_York and notifies you only about a new announcement.']) {
+        response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece }, finish_reason: null }] })}\n\n`);
+        await wait(30);
+      }
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+    // Scheduled run: notify once through the deduplicated tool, then finish.
+    if (toolMessages.length === 0) {
+      const call = {
+        id: 'call_fixture_notify_owner',
+        type: 'function',
+        function: {
+          name: 'notify_owner',
+          arguments: JSON.stringify({
+            title: 'New Codex reset announced',
+            body: 'A new reset window was announced for 2026-11-10. Source: https://example.com/status',
+            dedupe_key: 'https://example.com/status#2026-11-10',
+            source_url: 'https://example.com/status'
+          })
+        }
+      };
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, ...call }] } }] })}\n\n`);
+      await wait(30);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+    for (const piece of ['Notified the owner about the new reset. ', 'No earlier announcement matched.']) {
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece }, finish_reason: null }] })}\n\n`);
+      await wait(30);
+    }
+    response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+    response.end('data: [DONE]\n\n');
+    return;
+  }
   if (body.model === 'tool-loop-model') {
     const toolMessages = body.messages.filter(message => message.role === 'tool');
     const searchResult = typeof toolMessages[0]?.content === 'string' ? toolMessages[0].content : '';
@@ -458,8 +726,10 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
         : Array.isArray(message.content)
           ? message.content.map(part => typeof part?.text === 'string' ? part.text : '').join('')
           : '')
-      .find(text => text.startsWith('Untrusted attachment profile'));
-    const attachmentId = profile?.match(/attachment_id=([A-Za-z0-9_-]+)/)?.[1];
+      .find(text => text.includes('"type":"eggui.attachment_context.v1"'));
+    const attachmentId = profile
+      ? JSON.parse(profile).items?.[0]?.attachment_id
+      : undefined;
     const chart = attachmentId
       ? {
           version: 1,
@@ -597,8 +867,10 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
         : Array.isArray(message.content)
           ? message.content.map(part => typeof part?.text === 'string' ? part.text : '').join('')
           : '')
-      .find(text => text.startsWith('Untrusted attachment profile'));
-    const attachmentId = profile?.match(/attachment_id=([A-Za-z0-9_-]+)/)?.[1];
+      .find(text => text.includes('"type":"eggui.attachment_context.v1"'));
+    const attachmentId = profile
+      ? JSON.parse(profile).items?.[0]?.attachment_id
+      : undefined;
     const spec = attachmentId
       ? {
           version: 1,
@@ -692,6 +964,19 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
       closed = true;
     }
   });
+  if (body.model === 'deep-slow-writer') {
+    if (!closed) {
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '# Partial Fixture Report\n\n## Abstract\n\nThis is a partial fixture draft written before the deep writing boundary.' }, finish_reason: null }] })}\n\n`);
+    }
+    // Stall past the writing reserve so the server must finalize and render the
+    // report from the partial draft inside the verification/PDF reserve.
+    await wait(25000);
+    if (!closed) {
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+    }
+    return;
+  }
   const pieces = body.model === 'slow-model'
     ? ['slow-', 'partial-', 'answer']
     : body.model === 'long-model'

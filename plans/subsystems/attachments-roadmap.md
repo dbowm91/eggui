@@ -1,16 +1,22 @@
 # Attachments Roadmap
 
-Status: M001 closed.
-Refs: `plans/000-long-term-specification.md`, `plans/001-terminology-and-domain-model.md`, ADR-0001.
+Status: M001–M004 closed under ADR-0014; schema 21 is frozen. M003 is schema 21 because Scheduled Tasks M001 (schema 19) and Library M001 (schema 20) precede it.
+Refs: `plans/000-long-term-specification.md`, `plans/001-terminology-and-domain-model.md`, [ADR-0001](../adrs/ADR-0001-local-first-rust-server-and-compiled-web-ui.md), [ADR-0014](../adrs/ADR-0014-local-document-ingestion-and-file-tools.md).
 
 ## Owner / invariants
 
-Own local file ingestion, hash-based/confined storage, MIME verification, image/file UI affordances, quota enforcement and message-to-attachment references. Never assume provider multimodal support; never transmit unsupported files silently, store arbitrary paths, or allow executable/browser-active uploads to run.
+Own local file ingestion, hash-based/confined storage, MIME verification, image/file UI affordances, quota enforcement, local document extraction, lexical attachment retrieval, capability metadata and message-to-attachment references. Never assume provider multimodal support; never transmit unsupported files silently, store arbitrary paths, or allow executable/browser-active uploads to run. Extracted text is derived, rebuildable, never exported, and always treated as untrusted data.
 
 ## State and milestones
 
-**M001 — Bounded attachments and capability-gated image message path** (capability; closed). Upload/preview/remove images and basic files, attach to immutable message parts, support images only on explicitly qualified multimodal provider paths. Files not natively understood by a model remain downloadable local attachments, not silently injected in prompts. Attachment bytes remain deferred from JSON portability until a consistent Local Ops backup contract exists. See `plans/closure/attachments/001-status.md`.
+**M001 — Bounded attachments and capability-gated image message path** (capability; closed). Upload/preview/remove images and basic files, attach to immutable message parts, support images only on explicitly qualified multimodal provider paths. Files not natively understood by a model remained downloadable local attachments. Attachment bytes remain deferred from JSON portability until a consistent Local Ops backup contract exists. See `plans/closure/attachments/001-status.md`.
+
+**M002 — Working uploads, honest limits and explicit image capability** (capability; closed). Sniffed-kind classification, a 25 MiB/64 MiB upload envelope, schema 18, Unicode filenames, correct `413/415/422` mapping, parallel/abortable uploads, window drop and paste, attach-before-chat and attachment-only send, stale-chip recovery, provider-metadata plus owner-override image capability with no curated model list, storage quota and orphan GC. See [the M002 closure record](../closure/attachments/002-status.md).
+
+**M003 — Local extraction, lexical grounding and page citations** (capability; closed). Schema 21. Schema 21, bounded local extraction for text/Markdown/CSV/TSV/JSON/PDF text layers/DOCX/XLSX, page-anchored chunks, FTS5 BM25 retrieval with CJK normalization, aliases, a 12,000-character grounding block in untrusted user data, honest `text_unavailable` handling and citation links. No OCR, embeddings or vector store. See [the M003 plan](../implementation/attachments/003-document-extraction-and-lexical-grounding.md).
+
+**M004 — Read-only file tools** (capability; closed). `list_attachments`, `search_attachments` and `read_attachment` as provider-facing functions, advertised only for a branch with attachments and only in ordinary chat; branch-scoped, JSON-contained `tool` results, six calls/36,000 characters per run, and a Settings opt-out. No writes, OCR, grep, network or deep-research access. See [the M004 plan](../implementation/attachments/004-read-only-file-tools.md).
 
 ## Acceptance / risks
 
-Multipart limits, content sniffing, image size/dimension limits, safe filenames, file URL isolation, garbage-collection safety, capability negatives and restart consistency verified. General Office/PDF extraction and OCR are deferred to a separate knowledge roadmap.
+Multipart limits, content sniffing, image size/dimension limits, safe filenames, file URL isolation, garbage-collection safety, capability negatives and restart consistency must stay verified. The M002–M004 line adds schema 18 and 21 migrations (19 and 20 are owned by the scheduled-task and library lines), a local extraction pipeline, a derived FTS index, capability precedence and a new provider-facing tool surface; each needs its own closure record and browser evidence. M002, Scheduled Tasks M001, Library M001, M003 and M004 are closed. Promote each only after the preceding closure record exists. General OCR, scanned-PDF recovery, PPTX extraction, embeddings, provider-native document blocks and deep-research attachments remain out of scope.

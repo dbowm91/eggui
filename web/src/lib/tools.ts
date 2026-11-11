@@ -14,7 +14,7 @@ export const composerTools: ComposerTool[] = [
     id: 'deepresearch',
     mention: 'deepresearch',
     label: 'Deep research',
-    description: 'Multi-source research with broader search, deeper reading, and fact-checking guidance.',
+    description: 'Exhaustive multi-source research. Can take 10–20+ minutes; evidence breadth and citation auditing take priority over speed.',
     kind: 'research',
     default: true
   },

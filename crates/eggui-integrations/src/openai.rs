@@ -20,6 +20,13 @@ const MAX_TOOL_ARGUMENTS_BYTES: usize = 4096;
 pub struct ModelDescriptor {
     pub id: String,
     pub owned_by: Option<String>,
+    /// Provider-reported `architecture.input_modalities`, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_modalities: Option<Vec<String>>,
+    /// Provider-reported `capabilities` strings, when the endpoint returns an
+    /// array. Kept server-side; the app reads the resolved capability fields.
+    #[serde(default, skip_serializing)]
+    pub capabilities: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -178,6 +185,37 @@ struct ModelRecord {
     id: String,
     #[serde(default)]
     owned_by: Option<String>,
+    #[serde(default)]
+    architecture: Option<ModelArchitecture>,
+    #[serde(default)]
+    capabilities: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelArchitecture {
+    #[serde(default)]
+    input_modalities: Option<Vec<String>>,
+}
+
+fn bounded_string_list(value: Option<Vec<String>>) -> Option<Vec<String>> {
+    let values = value?;
+    let values = values
+        .into_iter()
+        .filter(|value| !value.trim().is_empty() && value.len() <= 64)
+        .take(64)
+        .collect::<Vec<_>>();
+    (!values.is_empty()).then_some(values)
+}
+
+fn capabilities_list(value: Option<serde_json::Value>) -> Option<Vec<String>> {
+    let array = value?.as_array()?.clone();
+    let values = array
+        .into_iter()
+        .filter_map(|item| item.as_str().map(str::to_owned))
+        .filter(|value| !value.trim().is_empty() && value.len() <= 64)
+        .take(64)
+        .collect::<Vec<_>>();
+    (!values.is_empty()).then_some(values)
 }
 
 #[derive(Debug, Serialize)]
@@ -236,6 +274,12 @@ impl OpenAiCompatible {
                 Ok(ModelDescriptor {
                     id: model.id,
                     owned_by: model.owned_by.filter(|value| value.len() <= 256),
+                    input_modalities: bounded_string_list(
+                        model
+                            .architecture
+                            .and_then(|architecture| architecture.input_modalities),
+                    ),
+                    capabilities: capabilities_list(model.capabilities),
                 })
             })
             .collect()
@@ -990,7 +1034,9 @@ mod tests {
             provider.list_models(&connection).await.unwrap(),
             vec![ModelDescriptor {
                 id: "small-model".into(),
-                owned_by: Some("test".into())
+                owned_by: Some("test".into()),
+                input_modalities: None,
+                capabilities: None
             }]
         );
 
@@ -1317,7 +1363,9 @@ mod tests {
             provider.list_models(&enabled).await.unwrap(),
             vec![ModelDescriptor {
                 id: "glm-5.3-flash".into(),
-                owned_by: None
+                owned_by: None,
+                input_modalities: None,
+                capabilities: None
             }]
         );
         assert_eq!(probe.lock().await.catalog_hits, 1);

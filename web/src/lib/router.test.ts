@@ -20,6 +20,17 @@ describe('hash router', () => {
     expect(routePath({ name: 'chat', conversationId: null })).toBe('/chat');
   });
 
+  it('parses and round-trips scheduled routes', () => {
+    expect(parseHash('#/scheduled')).toEqual({ name: 'scheduled', taskId: null });
+    expect(parseHash('#/scheduled/task-1')).toEqual({ name: 'scheduled', taskId: 'task-1' });
+    expect(parseHash('#/scheduled/a%20b')).toEqual({ name: 'scheduled', taskId: 'a b' });
+    expect(routePath({ name: 'scheduled', taskId: null })).toBe('/scheduled');
+    const route = { name: 'scheduled' as const, taskId: 'a b/c' };
+    expect(routePath(route)).toBe('/scheduled/a%20b%2Fc');
+    expect(parseHash(`#${routePath(route)}`)).toEqual(route);
+    expect(parseHash('#/scheduled/')).toEqual({ name: 'scheduled', taskId: null });
+  });
+
   it('parses and round-trips project home routes', () => {
     expect(parseHash('#/project/folder-1')).toEqual({ name: 'project', folderId: 'folder-1' });
     expect(parseHash('#/project/a%20b')).toEqual({ name: 'project', folderId: 'a b' });
@@ -27,5 +38,10 @@ describe('hash router', () => {
     const route = { name: 'project' as const, folderId: 'a b/c' };
     expect(routePath(route)).toBe('/project/a%20b%2Fc');
     expect(parseHash(`#${routePath(route)}`)).toEqual(route);
+  });
+
+  it('parses the Library route and round-trips it', () => {
+    expect(parseHash('#/library')).toEqual({ name: 'library' });
+    expect(routePath({ name: 'library' })).toBe('/library');
   });
 });

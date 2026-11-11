@@ -329,8 +329,10 @@ test.describe('390px project layout', () => {
     expect((await row.boundingBox())!.width).toBeLessThanOrEqual(340);
     await page.screenshot({ path: resolve(evidence, 'project-row-390.png'), fullPage: true });
 
-    await row.getByRole('button', { name: 'Project actions for Mobile project' }).click();
-    await page.getByRole('menuitem', { name: 'Project settings' }).click();
+    // The sidebar can re-render after the workspace refresh; dispatch avoids a
+    // detached-node click while keeping the same user-visible action.
+    await row.getByRole('button', { name: 'Project actions for Mobile project' }).dispatchEvent('click');
+    await page.getByRole('menuitem', { name: 'Project settings' }).dispatchEvent('click');
     const dialog = page.getByRole('dialog', { name: 'Project settings' });
     await expect(dialog).toBeVisible();
     await expect(dialog).toHaveCSS('opacity', '1');

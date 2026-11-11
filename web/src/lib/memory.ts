@@ -1,7 +1,10 @@
 import type {
+  MemoryEvidenceRole,
   MemoryItem,
   MemoryJobCounts,
   MemoryJobState,
+  MemoryMaintenanceCounts,
+  MemorySupersededReason,
   MemoryKind,
   MemoryMode,
   MemoryOrigin,
@@ -40,6 +43,47 @@ export const memoryOriginLabels: Record<MemoryOrigin, string> = {
   import: 'Imported',
   inferred: 'Automatic'
 };
+
+export const memoryEvidenceRoleLabels: Record<MemoryEvidenceRole, string> = {
+  owner: 'Owner-stated',
+  assistant: 'Assistant-inferred',
+  mixed: 'Owner and assistant',
+  unknown: 'Unverified'
+};
+
+/**
+ * The badge shown next to `Owner-edited`. Only `assistant` and `unknown` get one:
+ * an owner-stated item needs no extra label, and `mixed` already contains owner
+ * evidence.
+ */
+export function memoryEvidenceBadge(
+  item: Pick<MemoryItem, 'evidence_role'>
+): { label: string; tone: 'accent' | 'warning' } | null {
+  if (item.evidence_role === 'assistant') {
+    return { label: memoryEvidenceRoleLabels.assistant, tone: 'accent' };
+  }
+  if (item.evidence_role === 'unknown') {
+    return { label: memoryEvidenceRoleLabels.unknown, tone: 'warning' };
+  }
+  return null;
+}
+
+/**
+ * True when the stored excerpt is verifiable evidence rather than the generic
+ * transcript tail written before schema 16. Pre-0016 items are `unknown` and
+ * must never be presented as exact evidence.
+ */
+export function hasVerbatimEvidence(
+  item: Pick<MemoryItem, 'evidence_role' | 'source_excerpt'>
+): boolean {
+  return item.evidence_role !== 'unknown' && Boolean(item.source_excerpt);
+}
+
+export const verbatimEvidenceNote =
+  'Exact stored evidence: this quote is the verbatim sentence the memory was extracted from.';
+
+export const unverifiedEvidenceNote =
+  'Stored excerpt from an older capture. It was not verified against the quoted sentence, so treat it as unverified.';
 
 export const memoryModeLabels: Record<MemoryMode, string> = {
   project_only: 'Project only',
@@ -153,6 +197,33 @@ export const memoryStatusLabels: Record<MemoryStatus, string> = {
   active: 'Active',
   superseded: 'Superseded'
 };
+
+export type ArchivedMemory = Pick<MemoryItem, 'status'> & {
+  superseded_reason?: MemorySupersededReason | null;
+};
+
+/**
+ * Superseded rows keep a specific label when the archive reason is recorded.
+ * Historical rows predate the reason column and must say so rather than
+ * guessing why they were replaced.
+ */
+export function memorySupersededLabel(item: ArchivedMemory): string {
+  if (item.status !== 'superseded') return memoryStatusLabels.active;
+  if (item.superseded_reason === 'duplicate') return 'Archived as duplicate';
+  if (item.superseded_reason === 'contradicted') return 'Replaced by a newer memory';
+  return 'Replaced (reason not recorded)';
+}
+
+export function memoryMaintenanceStateLabel(
+  counts: MemoryMaintenanceCounts | null | undefined
+): string {
+  if (!counts) return 'No maintenance runs yet.';
+  if (counts.running > 0) return 'Consolidating…';
+  if (counts.queued > 0) return counts.done > 0 ? 'Queued after an earlier run.' : 'Queued.';
+  if (counts.failed > 0 && counts.done === 0) return 'The last run failed.';
+  if (counts.done > 0) return 'Idle.';
+  return 'No maintenance runs yet.';
+}
 
 export const memorySensitivityLabels: Record<MemorySensitivity, string> = {
   normal: 'Normal',

@@ -23,6 +23,24 @@ The app opens on the chat workspace. Provider setup is the Connections page.
 
 The data directory contains `eggui.sqlite3` and `attachments/`. Provider settings are in the separate config directory at `providers.toml`. On Unix, data/config directories are private (`0700`), the database, provider settings, attachment files, and lock files are private (`0600`). The Connections page can save a key in `providers.toml` or refer to an environment variable. Saved keys are unencrypted at rest and excluded from backups and conversation exports. Enter keys only from localhost or an HTTPS page; protect the config directory as you would any file containing credentials.
 
+## Attachments and storage
+
+Attachment objects are bounded to 25 MiB per file, 64 MiB per request, eight files per message, 512 objects and 1 GiB per data directory. `GET /api/v1/attachments/storage` reports current object/byte usage and both limits; **Settings → Storage → Remove unused attachments** calls `POST /api/v1/attachments/gc`, which removes only objects with no message and no Library reference that are older than 24 hours. Sending an attachment keeps its object and saves it to Library once; deleting the conversation keeps the Library asset, so the object is not freed. An explicit Library trash/delete-forever is required, and even that keeps the bytes while a message still references them. Dropped-but-never-sent uploads are still removed by startup reconciliation after seven days. Quota exhaustion returns `507` with current usage and a pointer to Settings → Storage. A backup includes only objects referenced by the database snapshot, so pending unsent uploads are not archived. Schema 18 rebuilds `attachments` with the `kind` column and the 25 MiB check; existing IDs, references, hashes and bytes are preserved, and `PRAGMA foreign_key_check` must stay empty after upgrade.
+
+## Library storage
+
+Schema 20 adds `library_assets` over the existing attachment rows; it adds no bytes and no second quota. `GET /api/v1/library/storage` reports Library bytes, trash bytes, Library object count and the all-attachment totals/limits. A Library row (live or trashed) blocks `DELETE /api/v1/attachments/{id}` with `409 attachment_in_use`; remove the Library asset first. Trashed assets count toward storage until they are purged. The server runs a six-hour in-process maintenance tick that purges assets trashed more than 30 days ago and repairs message-referenced assets; startup also runs one repair and one retention purge. A failed blob removal leaves an orphan file for the next startup reconcile, never a dangling database reference.
+
+## Local document extraction
+
+Schema 21 adds the derived extraction index: `attachment_documents` (one row per attachment, with state, page count, character count, chunk count, truncation, page-anchor flag, capped text and error code), `attachment_chunks` (page/heading-bounded slices) and the standalone `attachment_chunks_fts` FTS5 table. All three cascade from `attachments`; the FTS delete trigger removes rows when chunks are deleted, including cascade deletes. The tables are additive over schema 20: existing attachments have no derived row and report `extraction: null` until `POST /api/v1/attachments/{id}/extract` or the next send lazily extracts them. Re-extraction replaces the document and every chunk in one transaction, so a retry is idempotent and cannot leave an orphan FTS row. `PRAGMA foreign_key_check` must stay empty after the upgrade. A schema-21 database is refused by an older binary.
+
+Extraction is local, offline and bounded: 25 MiB input, 200 text-PDF pages, 200,000 characters, 400 chunks, a 20-second handler ceiling and a cancellation flag checked between pages and chunks. PDF page numbers come from `lopdf`'s page tree; a load failure falls back once to `pdf-extract` with `page_anchors=false`, and a page number is never inferred from a form feed. DOCX and XLSX are parsed only after ZIP entry-count, uncompressed-size and compression-ratio guards. The states are `ready`, `text_unavailable` (no text layer, including a scanned PDF), `failed` (corrupt, encrypted, invalid UTF-8, timeout or contained parser panic) and `unsupported` (PPTX/opaque). There is no OCR, page-image rendering, scanned-PDF recovery or PPTX extraction. A malformed file is still downloadable; only its derived state is `failed`, and the upload itself succeeds.
+
+Derived text and chunks are rebuildable and are excluded from portable export format 7. A local `eggui backup` snapshots the whole SQLite database, so it carries the derived rows as database content; restoring the database without the attachment objects leaves those rows unusable until the objects are restored and extraction is retried. Import of a portable bundle does not carry derived text; it rebuilds lazily from the locally present objects.
+
+`eggui backup` preserves `library_assets` with the database snapshot and includes its attachment objects through the existing reference scan. Portable export format 7 still carries no Library metadata or bytes; importing a bundle into a fresh data directory requires the local attachment objects for its message references and then rebuilds the Library rows from the imported messages and completed research events. Restoring only the database without the attachment directory leaves Library cards that cannot download; restore both together.
+
 ## OpenCode Go smoke
 
 This check is manual. It is not part of CI, and it needs an owner-supplied key that must not be committed, logged, or pasted into a closure record.
@@ -63,9 +81,16 @@ Regular chat search applies these settings at dispatch. Values are validated by 
 | `web_search_subagent_model` | empty | Empty uses the chat's model. A value may be a model ID or `connection:model`; an unavailable connection falls back with a visible warning. |
 | `web_search_subagent_max_global` | `10` | 1–20. Process-wide concurrent worker limit. |
 | `web_search_subagent_max_per_run` | `3` | 1–5. Concurrent workers per run; additional aspects return capacity gaps. |
+| `deep_research_deadline_seconds` | `1200` | 600–3600. The explicit deep-research wall clock in seconds; the Settings UI shows 10–60 minutes and defaults to 20. |
 | `web_search_resolver_domains` | empty | Up to 32 comma-separated hostnames, each at most 253 characters. Extends the curated resolver host allowlist; it does not authorize arbitrary URL fetching. |
 
 Standard uses 16 provider requests, 14 tool calls, 6 searches, and 8 fetches. Thorough uses 60, 50, 20, and 30. Each tier reserves two provider requests for finalization. There is no composer tier picker; escalation is automatic, visible, and capped by `web_search_max_tier`.
+
+### Deep research duration, cost, and provider timeout
+
+An explicit deep run uses the `deep_research_deadline_seconds` wall clock (default 20 minutes, 10–60 minutes in Settings) and stage reserves of 55% discovery, 75% writing, 95% verification, and 100% report delivery. It can spend tens of minutes and materially more provider and Eggsearch time than ordinary search: up to ten perspective searches, 48 initial and 96 total reads, plus a planner, verifier, and at most one audit repair. The run stops early when its rubric is covered. The answering model is capped at 40 searches, 60 fetches, 60 provider requests, and 50 tool calls, so cost stays bounded.
+
+Set the provider connection timeout to at least 180 seconds for live exhaustive runs. A shorter connection timeout cuts a writer or verifier call; EggUI then delivers the audited draft with a visible activity warning rather than silently truncating. Deep runs are not resumed after a server restart: they settle `interrupted`, and persisted evidence remains readable. Deep research never calls a live provider during the fixture test suite; use the `test-fixtures` feature for browser tests.
 
 Schema version 15 adds four additive `folders` columns (`pinned`, `icon`, `color`, `instructions`) and `runs.project_instructions_snapshot`. Existing projects receive `pinned = 0`, `icon = 'folder'`, `color = 'slate'`, and null instructions; existing runs receive a null project snapshot. The migration never rebuilds `folders` or `runs`, and a schema 15 database refuses to open under an older binary, so pair a restore with a schema-aware binary. Conversation export format 6 carries project identity and run project-instruction snapshots; formats 1–5 still import, and a below-6 bundle that carries project metadata is rejected rather than dropped. Deleting a project keeps its conversations as unfiled chats while its project memories, project summary, and instructions are deleted.
 
@@ -117,6 +142,18 @@ Troubleshooting:
 
 Browser qualification for this line is Chromium only; Firefox and Safari are not claimed. Live chart, query-chart, native-widget, and plugin-tool/widget smokes passed on the restarted server on 2026-11-08. Windows remains unsupported and unclaimed.
 
+## Scheduled tasks and notifications
+
+Scheduled tasks are stored in the same SQLite database (schema 19) and run inside the `eggui serve` process. **They do not run while the server is stopped.** There is no systemd unit, launch agent, external queue, email or push provider to install. On restart, a due occurrence at most 24 hours late runs once as a coalesced catch-up; a longer gap is recorded as a skipped run and the next future occurrence is scheduled.
+
+The scheduler ticks every 15 seconds, starts at most two task runs at a time, cancels a run that never settles after ten minutes, pauses a task after five consecutive failures, and pauses an active task that has had no successful run for 90 days. At most ten active tasks exist. A running task and its ordinary run share the existing eight-active-run limit. Run history keeps the 200 newest runs per task plus the most recent successful run, which is the next run's comparison baseline.
+
+Backups and portability: `eggui backup` copies `eggui.sqlite3`, so a local backup preserves tasks, task runs and notifications. The portable JSON export (format 7) does **not** include tasks, task runs or notifications, and importing a bundle into a fresh data directory leaves the Scheduled page empty. Attachment bytes and provider credentials are likewise excluded.
+
+Notifications are local records shown in the in-app bell. Browser notifications are opt-in under **Settings → Scheduled tasks → Browser notifications**; the browser asks for permission from the button click, and the popup appears only while the EggUI page is open and hidden. Loopback counts as a secure context. Denying permission keeps the in-app bell working. There is no service worker, push subscription, email or mobile push, and no notification is delivered while EggUI is stopped — the notification and result are waiting in the app on return. Read notifications older than 90 days are pruned; unread ones are never deleted silently.
+
+If a provider connection used by a task is removed, the next run is recorded as `skipped` with `connection_not_found` and does not count as a model failure. Deleting the task's chat pauses the task; deleting the task cancels an active run and keeps the chat.
+
 ## Diagnostics
 
 Run:
@@ -126,6 +163,8 @@ eggui doctor
 ```
 
 `doctor` checks data/config directory type and permissions, embedded web assets, SQLite integrity, referenced attachment objects and checksums, scoped-memory item/job counts and memory-index synchronization (rebuild from Settings → Memory if it reports drift), provider TOML/mode, missing provider-key environment variables, and the resolved Eggsearch endpoint. It validates the endpoint shape but does not make network calls or change data. A first-run installation with no database or provider settings is healthy. The live web-search capability check runs in the app and is exposed at `GET /api/v1/integrations/eggsearch`.
+
+Memory extraction jobs record per-candidate counters in `memory_jobs.last_error` — `stored`, `rejected_ungrounded`, `rejected_tainted`, `rejected_credential`, `rejected_sensitive`, `rejected_invalid`, `duplicate_noop` and `superseded` — so a rejected candidate is auditable rather than silent. A verbatim-quote failure is `rejected_ungrounded`; assistant text from a web- or tool-bearing run is `rejected_tainted`. `GET /api/v1/memories/status` reports the same job state plus per-scope maintenance counts (`queued`, `running`, `done`, `failed`, `last_completed_at_ms`) for diagnostics. Consolidation runs as serialised durable jobs (at most one at a time, three retries, 60-second timeout) and can be triggered manually with `POST /api/v1/memories/consolidate`; it archives by supersession and never deletes a row. A summary replacement rejected by the drift guard increments `rejected_updates` and records `summary_drift_rejected` on the job.
 
 ## Backup
 
