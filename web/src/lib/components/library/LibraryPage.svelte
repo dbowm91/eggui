@@ -1,11 +1,12 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { HardDrive, Library, Search, Star, Trash2, Upload } from '@lucide/svelte';
   import { runAttachmentGc } from '../../api';
   import { app } from '../../app-state.svelte';
   import { confirmDialog } from '../../confirm.svelte';
   import { libraryState } from '../../library-state.svelte';
   import { LIBRARY_KIND_FILTERS } from '../../library';
+  import { router } from '../../router.svelte';
   import { toasts } from '../../toasts.svelte';
   import Button from '../ui/Button.svelte';
   import LibraryCard from './LibraryCard.svelte';
@@ -20,9 +21,28 @@
 
   const selected = $derived(libraryState.selected);
   const view = $derived(libraryState.view);
+  // Coding M004: `#/library?asset=<id>` focuses and highlights one saved file.
+  const focusAssetId = $derived(router.route.name === 'library' ? router.route.assetId : null);
 
   onMount(() => {
     void libraryState.load();
+  });
+
+  $effect(() => {
+    const id = focusAssetId;
+    untrack(() => {
+      if (id) void libraryState.focusAsset(id);
+      else libraryState.clearFocus();
+    });
+  });
+
+  /** Keep the focused row in view without stealing keyboard focus. */
+  $effect(() => {
+    const id = libraryState.focusId;
+    if (!id) return;
+    const row = Array.from(document.querySelectorAll<HTMLElement>('[data-library-asset-id]'))
+      .find(element => element.dataset.libraryAssetId === id);
+    row?.scrollIntoView?.({ block: 'nearest' });
   });
 
   function onSearchInput(event: Event) {
@@ -195,6 +215,13 @@
     </div>
   {/if}
 
+  {#if libraryState.focusMissing}
+    <div class="library-state library-focus-missing" role="status">
+      <p>That file isn’t in your Library. It may have been deleted.</p>
+      <Button variant="secondary" size="sm" onclick={() => router.navigate('/library')}>Show all files</Button>
+    </div>
+  {/if}
+
   {#if libraryState.loading}
     <div class="library-state" role="status">
       <p>Loading Library…</p>
@@ -234,6 +261,7 @@
           <LibraryCard
             {asset}
             busy={libraryState.busyId === asset.id}
+            focused={libraryState.focusId === asset.id}
             onOpen={item => libraryState.select(item.id)}
             onFavorite={(item, favorite) => void libraryState.toggleFavorite(item, favorite)}
           />

@@ -33,6 +33,7 @@ uuid = { version = "1", features = ["v4"] }
 rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 reqwest.workspace = true
 tar = "0.4"
+zstd = "0.13"
 flate2 = "1"
 fs2 = "0.4"
 url = "2"

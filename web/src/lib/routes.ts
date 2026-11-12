@@ -4,12 +4,15 @@ export type Route =
   | { name: 'connections' }
   | { name: 'settings' }
   | { name: 'scheduled'; taskId: string | null }
-  | { name: 'library' };
+  | { name: 'library'; assetId: string | null };
 
 export function parseHash(hash: string): Route {
   const value = hash.replace(/^#/, '');
   const path = value.startsWith('/') ? value : `/${value}`;
-  const parts = path.split('/').filter(Boolean);
+  const queryStart = path.indexOf('?');
+  const pathname = queryStart >= 0 ? path.slice(0, queryStart) : path;
+  const search = queryStart >= 0 ? path.slice(queryStart + 1) : '';
+  const parts = pathname.split('/').filter(Boolean);
 
   if (parts.length === 0) return { name: 'chat', conversationId: null };
   if (parts[0] === 'chat') {
@@ -36,7 +39,11 @@ export function parseHash(hash: string): Route {
     return { name: 'chat', conversationId: null };
   }
   if (parts[0] === 'connections') return { name: 'connections' };
-  if (parts[0] === 'library') return { name: 'library' };
+  if (parts[0] === 'library') {
+    // Coding M004: `#/library?asset=<library_asset_id>` focuses one saved file.
+    const asset = new URLSearchParams(search).get('asset')?.trim() ?? '';
+    return { name: 'library', assetId: asset || null };
+  }
   if (parts[0] === 'settings') return { name: 'settings' };
   if (parts[0] === 'scheduled') {
     const raw = parts[1];
@@ -53,7 +60,9 @@ export function parseHash(hash: string): Route {
 export function routePath(route: Route): string {
   if (route.name === 'project') return `/project/${encodeURIComponent(route.folderId)}`;
   if (route.name === 'connections') return '/connections';
-  if (route.name === 'library') return '/library';
+  if (route.name === 'library') {
+    return route.assetId ? `/library?asset=${encodeURIComponent(route.assetId)}` : '/library';
+  }
   if (route.name === 'settings') return '/settings';
   if (route.name === 'scheduled') {
     return route.taskId ? `/scheduled/${encodeURIComponent(route.taskId)}` : '/scheduled';

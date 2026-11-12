@@ -30,3 +30,33 @@ Import accepts formats 1–6 and is capped at 32 MiB. Validation checks the form
 A snapshot is derived data: it is exported for render fidelity, never sent to the model, and never indexed for search. The `research_bundles` table remains derived and is not exported; its portable `research_bundle` part travels with the message. A plugin widget renders from its stored part after import; if the plugin is absent, the message shows the text/table fallback.
 
 There is no ZIP or generic archive support. Local Ops owns hot SQLite backups; copying a live database file is not a supported snapshot method.
+
+## Local Ops backup
+
+`eggui backup` takes the same attachment barrier as uploads, deletes and the
+Library maintenance loop, snapshots SQLite with the online backup API, verifies
+`PRAGMA integrity_check` and the schema version, then writes the database plus
+every referenced attachment (`{id}.blob` and `{id}.json`) and a checksummed
+manifest to one tar.zst archive. The 16 GiB archive cap is unchanged.
+
+The reference sweep is the union of:
+
+```sql
+SELECT DISTINCT attachment_id FROM message_attachments
+UNION
+SELECT DISTINCT attachment_id FROM library_assets WHERE attachment_id IS NOT NULL
+UNION
+SELECT DISTINCT attachment_id FROM coding_artifacts WHERE attachment_id IS NOT NULL
+```
+
+Coding M004 closes the standalone-generated-asset gap: a research PDF or a
+coding deliverable that no message references is still included, because its
+Library asset holds the reference. A message-referenced attachment appears
+exactly once because the union deduplicates. Restore verifies every referenced
+object's hash and metadata against the database and refuses a partial archive;
+`reconcile` then marks a workspace whose root is absent as `error`, so preview
+is unavailable after a restore while download and Library access still work.
+
+Portable export format 7 is unchanged. Workspace rows, coding artifact rows,
+Library metadata and artifact bytes are not exported; a future format may add
+them and must not silently change format 7.

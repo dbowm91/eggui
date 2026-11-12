@@ -21,7 +21,7 @@ use eggui_core::GenerationEventKind;
 use eggui_store::{
     BeginRun, NewNotification, NewScheduledTask, PatchScheduledTask, SCHEDULED_TASK_CATCH_UP_MS,
     SCHEDULED_TASK_INACTIVE_MS, SCHEDULED_TASK_MAX_CONCURRENT_RUNS, SCHEDULED_TASK_RUN_RETENTION,
-    SCHEDULED_TASK_RUN_WATCHDOG_MS, ScheduledTask, ScheduledTaskRun, ScheduledTaskRunFinish,
+    ScheduledTask, ScheduledTaskRun, ScheduledTaskRunFinish,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -286,7 +286,11 @@ pub(crate) async fn watchdog(state: &AppState) {
     };
     let now = now_ms();
     for task_run in running {
-        if now.saturating_sub(task_run.started_at_ms) < SCHEDULED_TASK_RUN_WATCHDOG_MS {
+        // Coding M003: a coding call extends the window to the deadline it set.
+        // A run that never calls coding keeps the ten-minute watchdog exactly.
+        let deadline =
+            crate::coding::coding_watchdog_at(task_run.started_at_ms, task_run.coding_deadline_ms);
+        if now < deadline {
             continue;
         }
         let Some(run_id) = task_run.run_id.clone() else {
@@ -309,7 +313,7 @@ pub(crate) async fn watchdog(state: &AppState) {
                 findings: None,
                 error_code: Some("watchdog".into()),
                 error_message: Some(
-                    "The run exceeded ten minutes without a terminal outcome.".into(),
+                    "The run exceeded its watchdog window without a terminal outcome.".into(),
                 ),
                 counts_as_failure: true,
                 finished_at_ms: now,
@@ -592,6 +596,15 @@ async fn finalize(state: &AppState, task_run: &ScheduledTaskRun, finish: Schedul
     else {
         return;
     };
+    // Coding M003: a settled run stops extending the watchdog. The workspace
+    // pointer stays as the durable record of what the run built.
+    let _ = state
+        .store
+        .clear_run_coding_deadline(task_run.id.clone())
+        .await;
+    let coding_line = state
+        .coding_notes
+        .get(finished.run_id.as_deref().unwrap_or_default());
     let failed = matches!(status.as_str(), "failed" | "interrupted")
         || (status == "cancelled" && finished.error_code.as_deref() == Some("watchdog"));
     if failed {
@@ -625,6 +638,7 @@ async fn finalize(state: &AppState, task_run: &ScheduledTaskRun, finish: Schedul
             let body = findings
                 .clone()
                 .unwrap_or_else(|| "The task completed without a report.".to_owned());
+            let body = with_coding_line(body, coding_line.as_deref());
             let _ = notify(
                 state,
                 NewNotification {
@@ -662,7 +676,22 @@ async fn finalize(state: &AppState, task_run: &ScheduledTaskRun, finish: Schedul
         )
         .await;
     }
+    if let Some(run_id) = finished.run_id.as_deref() {
+        state.coding_notes.clear(run_id);
+    }
     state.workspace_notify.notify_waiters();
+}
+
+/// Append the one-line coding summary to a notification body. The body keeps
+/// its existing 2,000-character bound; the coding line is added inside it.
+fn with_coding_line(body: String, coding_line: Option<&str>) -> String {
+    match coding_line {
+        Some(line) if !line.trim().is_empty() => {
+            let joined = format!("{}\n{}", body.trim_end(), line.trim());
+            truncate_chars(&joined, 2_000)
+        }
+        _ => body,
+    }
 }
 
 fn truncate_chars(value: &str, limit: usize) -> String {

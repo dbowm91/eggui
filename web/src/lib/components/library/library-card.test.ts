@@ -60,6 +60,19 @@ describe('LibraryCard', () => {
     expect(image?.getAttribute('alt')).toBe('报告 <final>.png');
   });
 
+  it('marks the deep-linked asset as focused', () => {
+    const { container } = render(LibraryCard, {
+      asset: asset(),
+      focused: true,
+      onOpen: vi.fn(),
+      onFavorite: vi.fn()
+    });
+    const card = container.querySelector('.library-card');
+    expect(card?.getAttribute('data-focused')).toBe('true');
+    expect(card?.classList.contains('is-focused')).toBe(true);
+    expect(container.querySelector('.library-card-open')?.getAttribute('aria-current')).toBe('true');
+  });
+
   it('hides favorite actions in trash and exposes the favorite state', async () => {
     const onFavorite = vi.fn();
     const first = render(LibraryCard, {

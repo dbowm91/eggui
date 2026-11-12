@@ -7,6 +7,7 @@
   import LibraryPage from './lib/components/library/LibraryPage.svelte';
   import CommandPalette from './lib/components/layout/CommandPalette.svelte';
   import ProjectSettingsDialog from './lib/components/layout/ProjectSettingsDialog.svelte';
+  import WorkspaceManagerDialog from './lib/components/workspaces/WorkspaceManagerDialog.svelte';
   import ProjectHome from './lib/components/project/ProjectHome.svelte';
   import SearchDialog from './lib/components/layout/SearchDialog.svelte';
   import Sidebar from './lib/components/layout/Sidebar.svelte';
@@ -98,6 +99,7 @@
 <CommandPalette />
 <SearchDialog />
 <ProjectSettingsDialog />
+<WorkspaceManagerDialog />
 <ToastRegion />
 <MemoryEditor />
 <ConfirmDialog />

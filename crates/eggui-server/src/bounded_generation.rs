@@ -207,6 +207,8 @@ async fn collect_bounded(
             GenerationEventKind::Interrupted => return Err(BoundedError::Interrupted),
             GenerationEventKind::Failed { .. } => return Err(BoundedError::ProviderFailed),
             GenerationEventKind::ToolCallsReady { .. } => return Err(BoundedError::ToolCalls),
+            // Coding M004: not part of a plain bounded provider stream.
+            GenerationEventKind::CodingArtifact { .. } => {}
             GenerationEventKind::Usage {
                 input_tokens: input,
                 output_tokens: output,

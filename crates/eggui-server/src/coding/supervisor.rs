@@ -1,0 +1,1505 @@
+//! The Coding M002 workspace supervisor.
+//!
+//! It owns the single helper process per workspace, the per-workspace mutex
+//! that serialises start, stop, probe, measure and file work, the active marker
+//! the maintenance loop respects, and the running limit with LRU idle stop. The
+//! last-used time is the row's `last_used_at_ms`, updated by every operation, so
+//! LRU order survives a restart.
+//!
+//! All VM work goes through M001's [`RuntimeManager::run`]. This module never
+//! spawns `eggui-vm` itself, never runs a workspace command as a host process
+//! and never formats a host path into a result.
+
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
+};
+
+use eggui_store::{CodingWorkspace, NewCodingWorkspace, Store};
+use serde::Serialize;
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+use super::runtime_manager::{NetworkMode, RunSpec, RunningHelper, RuntimeError, RuntimeManager};
+use super::workspace::{
+    self, ARTIFACT_DIRECTORIES, PROBE_COMMAND, PROBE_FILE_NAME, PROBE_MARKER, WORKSPACE_COMMAND,
+    WORKSPACE_IMAGE, WorkspaceEntry, WorkspaceLayout, WorkspacePaths,
+};
+
+/// How long a fresh helper may take to print `eggui-vm: ready`.
+pub const DEFAULT_BOOT_TIMEOUT: Duration = Duration::from_secs(120);
+/// Grace for an owner-requested stop.
+pub const STOP_GRACE: Duration = Duration::from_secs(10);
+/// Grace when the running limit or idle stop reclaims a helper.
+pub const IDLE_STOP_GRACE: Duration = Duration::from_secs(5);
+/// Grace during server shutdown.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// A one-shot probe may not hang forever.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Settle before retrying a VM create that Virtualization rejected while it was
+/// still releasing the previous VM's block devices.
+const BOOT_RETRY_SETTLE: Duration = Duration::from_millis(1_500);
+/// Writable rootfs layer for one workspace. Not owner configurable in M002.
+pub const DEFAULT_ROOTFS_MB: u64 = 8_192;
+/// The honest `last_error` when a workspace row outlived its files.
+pub const MISSING_FILES_CODE: &str = "workspace_files_missing";
+/// A single delete request is bounded like the listing.
+pub const MAX_DELETE_PATHS: usize = 500;
+const DEFAULT_TITLE: &str = "Coding workspace";
+
+/// Why a workspace operation failed. Routes map this to a stable status and
+/// code; no variant carries a host path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceError {
+    NotFound,
+    Busy,
+    Exists,
+    Limit,
+    RuntimeNotReady,
+    InvalidTitle(String),
+    InvalidPath(String),
+    InvalidConversation,
+    Runtime(String),
+}
+
+impl WorkspaceError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NotFound => "coding_workspace_not_found",
+            Self::Busy => "workspace_busy",
+            Self::Exists => "workspace_exists",
+            Self::Limit => "workspace_limit",
+            Self::RuntimeNotReady => "runtime_not_ready",
+            Self::InvalidTitle(_) => "invalid_workspace_title",
+            Self::InvalidPath(_) => "invalid_workspace_path",
+            Self::InvalidConversation => "invalid_workspace_conversation",
+            Self::Runtime(_) => "coding_runtime_error",
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            Self::NotFound => "That coding workspace was not found.".to_owned(),
+            Self::Busy => {
+                "That coding workspace is busy. Try again when the current operation finishes."
+                    .to_owned()
+            }
+            Self::Exists => "This conversation already has a coding workspace.".to_owned(),
+            Self::Limit => {
+                "The coding workspace limit is reached. Stop or delete a workspace first."
+                    .to_owned()
+            }
+            Self::RuntimeNotReady => {
+                "The coding runtime is not installed yet. Set it up in Settings → Coding."
+                    .to_owned()
+            }
+            Self::InvalidTitle(message) | Self::InvalidPath(message) | Self::Runtime(message) => {
+                message.clone()
+            }
+            Self::InvalidConversation => {
+                "That conversation was not found, so no workspace was created.".to_owned()
+            }
+        }
+    }
+}
+
+fn internal() -> WorkspaceError {
+    WorkspaceError::Runtime("The coding workspace could not be updated.".to_owned())
+}
+
+fn path_error(error: workspace::PathError) -> WorkspaceError {
+    WorkspaceError::InvalidPath(error.message().to_owned())
+}
+
+/// The wire shape the manager and settings screens read. `active` is derived
+/// from the in-flight operation marker, never from the row.
+#[derive(Debug, Clone, Serialize)]
+pub struct CodingWorkspaceView {
+    pub id: String,
+    pub title: String,
+    pub state: String,
+    pub conversation_id: Option<String>,
+    pub runtime_version: Option<String>,
+    pub bytes: i64,
+    pub bytes_measured_at_ms: Option<i64>,
+    pub created_at_ms: i64,
+    pub last_used_at_ms: i64,
+    pub deleted_at_ms: Option<i64>,
+    pub last_error: Option<String>,
+    pub active: bool,
+}
+
+impl CodingWorkspaceView {
+    pub fn new(workspace: &CodingWorkspace, active: bool) -> Self {
+        Self {
+            id: workspace.id.clone(),
+            title: workspace.title.clone(),
+            state: workspace.state.clone(),
+            conversation_id: workspace.conversation_id.clone(),
+            runtime_version: workspace.runtime_version.clone(),
+            bytes: workspace.bytes_used,
+            bytes_measured_at_ms: workspace.bytes_measured_at_ms,
+            created_at_ms: workspace.created_at_ms,
+            last_used_at_ms: workspace.last_used_at_ms,
+            deleted_at_ms: workspace.deleted_at_ms,
+            last_error: workspace.last_error.clone(),
+            active,
+        }
+    }
+}
+
+/// Teardown grace before a probe boots its own VM with the same home image.
+const PROBE_SETTLE: Duration = Duration::from_millis(500);
+
+/// The probe result. It never carries the probe file's host path.
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspaceProbeResult {
+    pub ok: bool,
+    pub verified: bool,
+    pub bytes: u64,
+    pub duration_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspaceListingView {
+    pub path: String,
+    pub entries: Vec<WorkspaceEntry>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspaceDeleteFailure {
+    pub path: String,
+    pub code: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspaceDeleteReport {
+    pub deleted: Vec<String>,
+    pub failed: Vec<WorkspaceDeleteFailure>,
+}
+
+/// Everything one coding VM start needs. Built by the host delegate, never by a
+/// route: the image is the pinned coding image, the command is `codegg host
+/// --stdio`, and the environment carries configuration only. There is no seed
+/// configuration file: the provider descriptor travels on the host's stdin.
+#[derive(Debug, Clone)]
+pub struct CodingLaunch {
+    pub image: String,
+    /// The digest the helper verifies before booting the coding image.
+    pub image_digest: Option<String>,
+    pub command: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub network: NetworkMode,
+}
+
+impl CodingLaunch {
+    /// The helper's stdin and stdout, handed to the host client. Dropping stdin
+    /// is the documented graceful stop.
+    pub fn pipes(
+        stdin: tokio::process::ChildStdin,
+        stdout: tokio::process::ChildStdout,
+        pid: Option<u32>,
+    ) -> CodingPipes {
+        CodingPipes { stdin, stdout, pid }
+    }
+}
+
+/// The live helper pipes owned by a host client.
+pub struct CodingPipes {
+    pub stdin: tokio::process::ChildStdin,
+    pub stdout: tokio::process::ChildStdout,
+    pub pid: Option<u32>,
+}
+
+struct Limits {
+    cpus: u32,
+    memory_mb: u64,
+    home_mb: u64,
+}
+
+struct Inner {
+    workspaces_dir: PathBuf,
+    store: Store,
+    runtime: RuntimeManager,
+    helpers: Mutex<HashMap<String, RunningHelper>>,
+    locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
+    active: StdMutex<HashSet<String>>,
+    create_lock: Mutex<()>,
+    start_lock: Mutex<()>,
+    boot_timeout: StdMutex<Duration>,
+}
+
+/// Cheap to clone; all lifecycle state is shared.
+#[derive(Clone)]
+pub struct WorkspaceSupervisor {
+    inner: Arc<Inner>,
+}
+
+impl WorkspaceSupervisor {
+    /// The runtime manager this supervisor starts every helper through. The
+    /// coding delegate uses it to check that the pinned image is actually in
+    /// the store before the tool is advertised.
+    pub fn runtime(&self) -> &RuntimeManager {
+        &self.inner.runtime
+    }
+
+    pub fn new(data_dir: &Path, store: Store, runtime: RuntimeManager) -> Self {
+        Self::at(data_dir.join("coding").join("workspaces"), store, runtime)
+    }
+
+    /// Explicit workspace root, used by tests and by a future `--data-dir`
+    /// variation without changing the layout.
+    pub fn at(workspaces_dir: PathBuf, store: Store, runtime: RuntimeManager) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                workspaces_dir,
+                store,
+                runtime,
+                helpers: Mutex::new(HashMap::new()),
+                locks: StdMutex::new(HashMap::new()),
+                active: StdMutex::new(HashSet::new()),
+                create_lock: Mutex::new(()),
+                start_lock: Mutex::new(()),
+                boot_timeout: StdMutex::new(DEFAULT_BOOT_TIMEOUT),
+            }),
+        }
+    }
+
+    /// Shorten the boot wait for tests and development.
+    pub fn with_boot_timeout(self, timeout: Duration) -> Self {
+        if let Ok(mut current) = self.inner.boot_timeout.lock() {
+            *current = timeout;
+        }
+        self
+    }
+
+    pub fn workspaces_dir(&self) -> &Path {
+        &self.inner.workspaces_dir
+    }
+
+    fn boot_timeout(&self) -> Duration {
+        self.inner
+            .boot_timeout
+            .lock()
+            .map(|timeout| *timeout)
+            .unwrap_or(DEFAULT_BOOT_TIMEOUT)
+    }
+
+    // ---- registry helpers -------------------------------------------------
+
+    fn lock_for(&self, id: &str) -> Arc<Mutex<()>> {
+        let mut locks = match self.inner.locks.lock() {
+            Ok(locks) => locks,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        Arc::clone(
+            locks
+                .entry(id.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    fn mark_active(&self, id: &str) -> WorkspaceActivity {
+        let mut active = match self.inner.active.lock() {
+            Ok(active) => active,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        active.insert(id.to_owned());
+        drop(active);
+        WorkspaceActivity {
+            inner: Arc::clone(&self.inner),
+            id: id.to_owned(),
+        }
+    }
+
+    /// Mark a workspace as in use for the duration of a coding turn and refresh
+    /// its last-used time. Idle stop, TTL pruning and LRU eviction all skip an
+    /// active workspace, so a long CodeGG call is never reclaimed mid-write.
+    pub async fn hold_active(&self, id: &str) -> WorkspaceActivity {
+        let _ = self.touch(id).await;
+        self.mark_active(id)
+    }
+
+    pub fn is_active(&self, id: &str) -> bool {
+        match self.inner.active.lock() {
+            Ok(active) => active.contains(id),
+            Err(poisoned) => poisoned.into_inner().contains(id),
+        }
+    }
+
+    async fn helper_ids(&self) -> Vec<String> {
+        self.inner.helpers.lock().await.keys().cloned().collect()
+    }
+
+    pub async fn running_count(&self) -> usize {
+        self.inner.helpers.lock().await.len()
+    }
+
+    async fn has_helper(&self, id: &str) -> bool {
+        self.inner.helpers.lock().await.contains_key(id)
+    }
+
+    async fn take_helper(&self, id: &str) -> Option<RunningHelper> {
+        self.inner.helpers.lock().await.remove(id)
+    }
+
+    async fn put_helper(&self, id: String, helper: RunningHelper) {
+        self.inner.helpers.lock().await.insert(id, helper);
+    }
+
+    /// Reap one helper that exited on its own. Returns its exit code.
+    async fn helper_exit(&self, id: &str) -> Option<i32> {
+        let mut helpers = self.inner.helpers.lock().await;
+        let helper = helpers.get_mut(id)?;
+        let code = match helper.try_wait() {
+            Ok(Some(status)) => status.code().unwrap_or(-1),
+            _ => return None,
+        };
+        helpers.remove(id);
+        Some(code)
+    }
+
+    /// Reap every dead helper and record the failure. Maintenance calls this so
+    /// a crashed VM surfaces without waiting for the next owner action.
+    pub async fn reap_exited_helpers(&self) -> usize {
+        let mut exited = Vec::new();
+        {
+            let mut helpers = self.inner.helpers.lock().await;
+            for (id, helper) in helpers.iter_mut() {
+                if let Ok(Some(status)) = helper.try_wait() {
+                    exited.push((id.clone(), status.code().unwrap_or(-1)));
+                }
+            }
+            for (id, _) in &exited {
+                helpers.remove(id);
+            }
+        }
+        for (id, code) in &exited {
+            self.record_failure(id, &format!("The coding VM exited with code {code}."))
+                .await;
+        }
+        exited.len()
+    }
+
+    async fn stop_helper(&self, id: &str, grace: Duration) -> Result<(), String> {
+        let Some(mut helper) = self.take_helper(id).await else {
+            return Ok(());
+        };
+        match helper.stop(grace).await {
+            Ok(_) => Ok(()),
+            Err(error) => Err(format!(
+                "The coding VM could not be stopped ({}).",
+                error.code()
+            )),
+        }
+    }
+
+    // ---- rows -------------------------------------------------------------
+
+    async fn live_workspace(&self, id: &str) -> Result<CodingWorkspace, WorkspaceError> {
+        match self
+            .inner
+            .store
+            .get_coding_workspace(id.to_owned())
+            .await
+            .map_err(|_| internal())?
+        {
+            Some(workspace) if workspace.deleted_at_ms.is_none() => Ok(workspace),
+            _ => Err(WorkspaceError::NotFound),
+        }
+    }
+
+    pub async fn view(&self, id: &str) -> Result<CodingWorkspaceView, WorkspaceError> {
+        let workspace = self
+            .inner
+            .store
+            .get_coding_workspace(id.to_owned())
+            .await
+            .map_err(|_| internal())?
+            .ok_or(WorkspaceError::NotFound)?;
+        Ok(CodingWorkspaceView::new(
+            &workspace,
+            self.is_active(&workspace.id),
+        ))
+    }
+
+    async fn refresh(&self, id: &str) -> Result<CodingWorkspaceView, WorkspaceError> {
+        self.view(id).await
+    }
+
+    pub async fn list(
+        &self,
+        include_deleted: bool,
+    ) -> Result<Vec<CodingWorkspaceView>, WorkspaceError> {
+        self.inner
+            .store
+            .list_coding_workspaces(include_deleted)
+            .await
+            .map_err(|_| internal())
+            .map(|workspaces| {
+                workspaces
+                    .iter()
+                    .map(|workspace| {
+                        CodingWorkspaceView::new(workspace, self.is_active(&workspace.id))
+                    })
+                    .collect()
+            })
+    }
+
+    async fn touch(&self, id: &str) -> Result<(), WorkspaceError> {
+        self.inner
+            .store
+            .touch_coding_workspace(id.to_owned(), now_ms())
+            .await
+            .map_err(|_| internal())
+    }
+
+    async fn record_failure(&self, id: &str, message: &str) {
+        let message = bounded(message, 300);
+        let _ = self
+            .inner
+            .store
+            .set_coding_workspace_state(id.to_owned(), "error", Some(message))
+            .await;
+    }
+
+    async fn record_missing_files(&self, id: &str) {
+        let _ = self
+            .inner
+            .store
+            .set_coding_workspace_state(id.to_owned(), "error", Some(MISSING_FILES_CODE.to_owned()))
+            .await;
+    }
+
+    async fn limits(&self) -> Result<Limits, WorkspaceError> {
+        let store = &self.inner.store;
+        Ok(Limits {
+            cpus: store
+                .coding_workspace_cpus()
+                .await
+                .map_err(|_| internal())? as u32,
+            memory_mb: store
+                .coding_workspace_memory_mb()
+                .await
+                .map_err(|_| internal())?,
+            home_mb: store
+                .coding_workspace_home_mb()
+                .await
+                .map_err(|_| internal())?,
+        })
+    }
+
+    fn layout(&self, id: &str) -> WorkspaceLayout {
+        WorkspaceLayout::new(&self.inner.workspaces_dir, id)
+    }
+
+    // ---- create / start / stop -------------------------------------------
+
+    pub async fn create(
+        &self,
+        title: Option<&str>,
+        conversation_id: Option<&str>,
+    ) -> Result<CodingWorkspaceView, WorkspaceError> {
+        let _create = self.inner.create_lock.lock().await;
+        let title = match title {
+            Some(value) => validate_title(value)?,
+            None => DEFAULT_TITLE.to_owned(),
+        };
+        let conversation_id = conversation_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        if let Some(conversation_id) = conversation_id.as_deref() {
+            let exists = self
+                .inner
+                .store
+                .get_conversation(conversation_id.to_owned())
+                .await
+                .map_err(|_| internal())?
+                .is_some();
+            if !exists {
+                return Err(WorkspaceError::InvalidConversation);
+            }
+        }
+        let live = self
+            .inner
+            .store
+            .list_coding_workspaces(false)
+            .await
+            .map_err(|_| internal())?;
+        if let Some(conversation_id) = conversation_id.as_deref()
+            && live
+                .iter()
+                .any(|workspace| workspace.conversation_id.as_deref() == Some(conversation_id))
+        {
+            return Err(WorkspaceError::Exists);
+        }
+        let max = self
+            .inner
+            .store
+            .coding_max_workspaces()
+            .await
+            .map_err(|_| internal())?;
+        if live.len() as u64 >= max {
+            return Err(WorkspaceError::Limit);
+        }
+
+        let id = Uuid::new_v4().to_string();
+        let layout = self.layout(&id);
+        layout.create().map_err(|_| {
+            WorkspaceError::Runtime("The workspace directory could not be created.".to_owned())
+        })?;
+        let runtime_version = self.inner.runtime.status().await.current;
+        let created = match self
+            .inner
+            .store
+            .create_coding_workspace(NewCodingWorkspace {
+                id: id.clone(),
+                title,
+                conversation_id,
+                root_path: layout.root().display().to_string(),
+                home_path: layout.home().display().to_string(),
+                runtime_version,
+            })
+            .await
+        {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                let _ = layout.remove();
+                let text = error.to_string();
+                if text.contains("already has a coding workspace") {
+                    return Err(WorkspaceError::Exists);
+                }
+                return Err(WorkspaceError::Runtime(
+                    "The coding workspace could not be created.".to_owned(),
+                ));
+            }
+        };
+        self.inner
+            .store
+            .set_coding_workspace_state(created.id.clone(), "stopped", None)
+            .await
+            .map_err(|_| internal())?;
+        self.refresh(&created.id).await
+    }
+
+    pub async fn start(&self, id: &str) -> Result<CodingWorkspaceView, WorkspaceError> {
+        // Serialise the limit decision with every other start.
+        let _start = self.inner.start_lock.lock().await;
+        let lock = self.lock_for(id);
+        let Ok(_guard) = lock.try_lock() else {
+            return Err(WorkspaceError::Busy);
+        };
+        let _active = self.mark_active(id);
+        let workspace = self.live_workspace(id).await?;
+        if workspace.state == "deleting" {
+            return Err(WorkspaceError::Busy);
+        }
+        if let Some(code) = self.helper_exit(id).await {
+            self.record_failure(id, &format!("The coding VM exited with code {code}."))
+                .await;
+        }
+        if self.has_helper(id).await && workspace.state == "running" {
+            self.touch(id).await?;
+            return self.refresh(id).await;
+        }
+        if self.has_helper(id).await {
+            self.stop_helper(id, STOP_GRACE)
+                .await
+                .map_err(WorkspaceError::Runtime)?;
+        }
+        self.ensure_running_slot(id).await?;
+
+        let layout = self.layout(id);
+        if !layout.root().is_dir() {
+            self.record_missing_files(id).await;
+            return Err(WorkspaceError::Runtime(
+                "The workspace files are missing.".to_owned(),
+            ));
+        }
+        let limits = self.limits().await?;
+        let spec = RunSpec {
+            image: WORKSPACE_IMAGE.to_owned(),
+            image_digest: None,
+            workspace_root: layout.root(),
+            home: layout.home(),
+            home_size_mb: limits.home_mb,
+            seed_dir: None,
+            cpus: limits.cpus,
+            memory_mb: limits.memory_mb,
+            rootfs_size_mb: DEFAULT_ROOTFS_MB,
+            network: NetworkMode::Nat,
+            user: "root".to_owned(),
+            // M003 populates the guest environment; until then the image
+            // default is preserved exactly.
+            env: Vec::new(),
+            command: WORKSPACE_COMMAND
+                .iter()
+                .map(|part| (*part).to_owned())
+                .collect(),
+        };
+        let helper = self
+            .spawn_ready(id, &layout, spec, self.boot_timeout())
+            .await?;
+        self.put_helper(id.to_owned(), helper).await;
+        self.inner
+            .store
+            .set_coding_workspace_state(id.to_owned(), "running", None)
+            .await
+            .map_err(|_| internal())?;
+        self.touch(id).await?;
+        self.refresh(id).await
+    }
+
+    async fn start_error(&self, id: &str, error: RuntimeError) -> WorkspaceError {
+        match error {
+            RuntimeError::NotInstalled | RuntimeError::Unsupported => {
+                self.record_failure(id, "The coding runtime is not installed.")
+                    .await;
+                WorkspaceError::RuntimeNotReady
+            }
+            other => {
+                let mut message = other.message();
+                let base = self.layout(id).base().display().to_string();
+                if !base.is_empty() {
+                    message = message.replace(&base, "");
+                }
+                let message = bounded(&message, 300);
+                self.record_failure(id, &message).await;
+                WorkspaceError::Runtime(message)
+            }
+        }
+    }
+
+    /// A path-free, bounded diagnostic for `last_error`.
+    fn detail(&self, helper: &RunningHelper, layout: &WorkspaceLayout) -> String {
+        let tail = helper.stderr_tail(8).join(" | ");
+        let mut text = tail;
+        for prefix in [
+            layout.base().display().to_string(),
+            layout.root().display().to_string(),
+        ] {
+            if !prefix.is_empty() {
+                text = text.replace(&prefix, "");
+            }
+        }
+        let text = bounded(&text, 300);
+        if text.is_empty() {
+            "The coding VM did not become ready.".to_owned()
+        } else {
+            text
+        }
+    }
+
+    /// Spawn one helper and wait for its ready marker.
+    ///
+    /// A VM stopped a moment ago can still hold its block devices while
+    /// Virtualization releases them; the next create then fails with an opaque
+    /// `VZErrorDomain Code=2`. Retry exactly once after a short settle when the
+    /// failure looks like that transient case, and never for a configuration,
+    /// path or image error.
+    async fn spawn_ready(
+        &self,
+        id: &str,
+        layout: &WorkspaceLayout,
+        spec: RunSpec,
+        timeout: Duration,
+    ) -> Result<RunningHelper, WorkspaceError> {
+        let mut last: Option<String> = None;
+        for attempt in 0..2 {
+            let mut helper = match self.inner.runtime.run(spec.clone()).await {
+                Ok(helper) => helper,
+                Err(error) => return Err(self.start_error(id, error).await),
+            };
+            if helper.wait_ready(timeout).await {
+                return Ok(helper);
+            }
+            let detail = self.detail(&helper, layout);
+            let transient = is_transient_boot_failure(&detail);
+            let _ = helper.stop(Duration::from_secs(2)).await;
+            last = Some(detail);
+            if attempt == 0 && transient {
+                tokio::time::sleep(BOOT_RETRY_SETTLE).await;
+                continue;
+            }
+            break;
+        }
+        let detail = last.unwrap_or_else(|| "The coding VM did not start.".to_owned());
+        self.record_failure(id, &detail).await;
+        Err(WorkspaceError::Runtime(detail))
+    }
+
+    /// Enforce `coding_max_running_workspaces` with an LRU idle stop. Never
+    /// stops an active workspace; when none is idle the start is refused.
+    async fn ensure_running_slot(&self, id: &str) -> Result<(), WorkspaceError> {
+        let max = self
+            .inner
+            .store
+            .coding_max_running_workspaces()
+            .await
+            .map_err(|_| internal())? as usize;
+        if self.running_count().await < max {
+            return Ok(());
+        }
+        let running: HashSet<String> = self.helper_ids().await.into_iter().collect();
+        let mut rows = self
+            .inner
+            .store
+            .list_coding_workspaces(false)
+            .await
+            .map_err(|_| internal())?;
+        rows.retain(|workspace| {
+            workspace.id != id && workspace.state == "running" && running.contains(&workspace.id)
+        });
+        rows.sort_by_key(|workspace| workspace.last_used_at_ms);
+        for candidate in rows {
+            if self.is_active(&candidate.id) {
+                continue;
+            }
+            let lock = self.lock_for(&candidate.id);
+            let Ok(_guard) = lock.try_lock() else {
+                continue;
+            };
+            let _active = self.mark_active(&candidate.id);
+            if !self.has_helper(&candidate.id).await {
+                continue;
+            }
+            if self
+                .stop_helper(&candidate.id, IDLE_STOP_GRACE)
+                .await
+                .is_ok()
+            {
+                let _ = self
+                    .inner
+                    .store
+                    .set_coding_workspace_state(candidate.id.clone(), "stopped", None)
+                    .await;
+                return Ok(());
+            }
+        }
+        Err(WorkspaceError::Limit)
+    }
+
+    pub async fn stop(&self, id: &str) -> Result<CodingWorkspaceView, WorkspaceError> {
+        let lock = self.lock_for(id);
+        let Ok(_guard) = lock.try_lock() else {
+            return Err(WorkspaceError::Busy);
+        };
+        let _active = self.mark_active(id);
+        let workspace = self.live_workspace(id).await?;
+        if workspace.state == "deleting" {
+            return Err(WorkspaceError::Busy);
+        }
+        if let Err(message) = self.stop_helper(id, STOP_GRACE).await {
+            self.record_failure(id, &message).await;
+            return Err(WorkspaceError::Runtime(message));
+        }
+        self.inner
+            .store
+            .set_coding_workspace_state(id.to_owned(), "stopped", None)
+            .await
+            .map_err(|_| internal())?;
+        self.touch(id).await?;
+        self.refresh(id).await
+    }
+
+    // ---- coding (M003) ----------------------------------------------------
+
+    /// Start (or restart) one workspace VM as CodeGG's embedding host.
+    ///
+    /// This is the only path that boots the pinned coding image. An M002
+    /// probe/sleep helper is stopped first, because one workspace runs one
+    /// guest process. The seed directory is created empty (the helper's
+    /// `--seed-dir` mount target) and nothing is written into it: the provider
+    /// descriptor travels on stdin only. The returned pipes belong to the host
+    /// client; the supervisor keeps the helper so stop, idle stop and shutdown
+    /// still reach it.
+    pub async fn start_coding(
+        &self,
+        id: &str,
+        launch: &CodingLaunch,
+    ) -> Result<CodingPipes, WorkspaceError> {
+        let lock = self.lock_for(id);
+        let Ok(_guard) = lock.try_lock() else {
+            return Err(WorkspaceError::Busy);
+        };
+        let _active = self.mark_active(id);
+        let workspace = self.live_workspace(id).await?;
+        if workspace.state == "deleting" {
+            return Err(WorkspaceError::Busy);
+        }
+        if let Some(code) = self.helper_exit(id).await {
+            self.record_failure(id, &format!("The coding VM exited with code {code}."))
+                .await;
+        }
+        // One guest process per workspace: the M002 sleep helper makes way for
+        // CodeGG, and a stale coding helper is replaced by a fresh one.
+        if self.has_helper(id).await {
+            self.stop_helper(id, STOP_GRACE)
+                .await
+                .map_err(WorkspaceError::Runtime)?;
+            let _ = self
+                .inner
+                .store
+                .set_coding_workspace_state(id.to_owned(), "stopped", None)
+                .await;
+        }
+        self.ensure_running_slot(id).await?;
+
+        let layout = self.layout(id);
+        if !layout.root().is_dir() {
+            self.record_missing_files(id).await;
+            return Err(WorkspaceError::Runtime(
+                "The workspace files are missing.".to_owned(),
+            ));
+        }
+
+        let limits = self.limits().await?;
+        let spec = RunSpec {
+            image: launch.image.clone(),
+            image_digest: launch.image_digest.clone(),
+            workspace_root: layout.root(),
+            home: layout.home(),
+            home_size_mb: limits.home_mb,
+            seed_dir: None,
+            cpus: limits.cpus,
+            memory_mb: limits.memory_mb,
+            rootfs_size_mb: DEFAULT_ROOTFS_MB,
+            network: launch.network,
+            user: "root".to_owned(),
+            env: launch.env.clone(),
+            command: launch.command.clone(),
+        };
+        let mut helper = match self
+            .spawn_ready(id, &layout, spec, self.boot_timeout())
+            .await
+        {
+            Ok(helper) => helper,
+            Err(error) => {
+                return Err(error);
+            }
+        };
+        let pid = helper.pid();
+        let stdin = helper.stdin.take();
+        let stdout = helper.stdout.take();
+        self.put_helper(id.to_owned(), helper).await;
+        let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
+            let _ = self.stop_helper(id, STOP_GRACE).await;
+            let message = "The coding VM did not expose its standard streams.".to_owned();
+            self.record_failure(id, &message).await;
+            return Err(WorkspaceError::Runtime(message));
+        };
+        self.inner
+            .store
+            .set_coding_workspace_state(id.to_owned(), "running", None)
+            .await
+            .map_err(|_| internal())?;
+        self.touch(id).await?;
+        Ok(CodingLaunch::pipes(stdin, stdout, pid))
+    }
+
+    /// True while the helper is present and has not exited. A dead helper is
+    /// removed so the next start does not wait on it.
+    pub async fn helper_is_alive(&self, id: &str) -> bool {
+        let mut helpers = self.inner.helpers.lock().await;
+        let Some(helper) = helpers.get_mut(id) else {
+            return false;
+        };
+        match helper.try_wait() {
+            Ok(Some(_)) | Err(_) => {
+                helpers.remove(id);
+                false
+            }
+            Ok(None) => true,
+        }
+    }
+
+    /// Bounded, path-free stderr tail for the crash diagnostic. It never enters
+    /// a tool result or a log line; the caller decides what to keep.
+    pub async fn helper_stderr_tail(&self, id: &str, lines: usize) -> Vec<String> {
+        let mut helpers = self.inner.helpers.lock().await;
+        helpers
+            .get_mut(id)
+            .map(|helper| helper.stderr_tail(lines))
+            .unwrap_or_default()
+    }
+
+    /// The helper exited on its own. Record `error` with a path-free message
+    /// and keep the workspace and its files.
+    pub async fn record_helper_crash(&self, id: &str, detail: &str) {
+        let message = bounded(detail, 300);
+        self.record_failure(id, &message).await;
+    }
+
+    /// Stop the coding VM and remove the seed directory. The workspace row and
+    /// its files remain; a later call starts a new helper.
+    pub async fn stop_coding(&self, id: &str) -> Result<(), WorkspaceError> {
+        let lock = self.lock_for(id);
+        let Ok(_guard) = lock.try_lock() else {
+            return Err(WorkspaceError::Busy);
+        };
+        let _active = self.mark_active(id);
+        let _ = self.live_workspace(id).await?;
+        if let Err(message) = self.stop_helper(id, STOP_GRACE).await {
+            self.record_failure(id, &message).await;
+            return Err(WorkspaceError::Runtime(message));
+        }
+        let _ = self
+            .inner
+            .store
+            .set_coding_workspace_state(id.to_owned(), "stopped", None)
+            .await;
+        let _ = self.touch(id).await;
+        Ok(())
+    }
+
+    // ---- probe / measure --------------------------------------------------
+
+    pub async fn probe(&self, id: &str) -> Result<WorkspaceProbeResult, WorkspaceError> {
+        let lock = self.lock_for(id);
+        let Ok(_guard) = lock.try_lock() else {
+            return Err(WorkspaceError::Busy);
+        };
+        let _active = self.mark_active(id);
+        let workspace = self.live_workspace(id).await?;
+        if workspace.state == "deleting" {
+            return Err(WorkspaceError::Busy);
+        }
+        if let Err(message) = self.stop_helper(id, IDLE_STOP_GRACE).await {
+            self.record_failure(id, &message).await;
+            return Err(WorkspaceError::Runtime(message));
+        }
+        // The helper process exits before its Virtualization XPC service
+        // releases the home image, so a probe started in the same tick can lose
+        // the lock and report a false failure. Let teardown settle first.
+        tokio::time::sleep(PROBE_SETTLE).await;
+        let layout = self.layout(id);
+        if !layout.root().is_dir() {
+            self.record_missing_files(id).await;
+            return Err(WorkspaceError::Runtime(
+                "The workspace files are missing.".to_owned(),
+            ));
+        }
+        // A probe helper counts against the running limit like any other.
+        self.ensure_running_slot(id).await?;
+        let probe_file = layout.root().join(PROBE_FILE_NAME);
+        let _ = std::fs::remove_file(&probe_file);
+        let limits = self.limits().await?;
+        let spec = RunSpec {
+            image: WORKSPACE_IMAGE.to_owned(),
+            image_digest: None,
+            workspace_root: layout.root(),
+            home: layout.home(),
+            home_size_mb: limits.home_mb,
+            seed_dir: None,
+            cpus: limits.cpus,
+            memory_mb: limits.memory_mb,
+            rootfs_size_mb: DEFAULT_ROOTFS_MB,
+            network: NetworkMode::Nat,
+            user: "root".to_owned(),
+            env: Vec::new(),
+            command: PROBE_COMMAND
+                .iter()
+                .map(|part| (*part).to_owned())
+                .collect(),
+        };
+        let started = std::time::Instant::now();
+        let mut exit_ok = false;
+        let mut failure: Option<String> = None;
+        let mut output = String::new();
+        for attempt in 0..2 {
+            output.clear();
+            let mut helper = match self.inner.runtime.run(spec.clone()).await {
+                Ok(helper) => helper,
+                Err(error) => return Err(self.start_error(id, error).await),
+            };
+            if let Some(mut stdout) = helper.stdout.take() {
+                let _ = tokio::time::timeout(
+                    PROBE_TIMEOUT,
+                    tokio::io::AsyncReadExt::read_to_string(&mut stdout, &mut output),
+                )
+                .await;
+            }
+            let status = tokio::time::timeout(PROBE_TIMEOUT, helper.wait()).await;
+            if status.is_err() {
+                let _ = helper.stop(Duration::from_secs(1)).await;
+                let message = "The workspace probe timed out.".to_owned();
+                self.record_failure(id, &message).await;
+                return Err(WorkspaceError::Runtime(message));
+            }
+            exit_ok = matches!(status, Ok(Ok(status)) if status.success());
+            failure = None;
+            if !exit_ok {
+                // A probe that fails must say why. The helper's bounded stderr
+                // is path-stripped, so the workspace row explains the failure
+                // without leaking a host path.
+                let detail = self.detail(&helper, &layout);
+                let transient = is_transient_boot_failure(&detail);
+                failure = Some(detail);
+                if attempt == 0 && transient {
+                    // The previous VM's block devices may still be releasing;
+                    // one bounded retry turns a transient create failure into a
+                    // real probe result.
+                    drop(helper);
+                    tokio::time::sleep(BOOT_RETRY_SETTLE).await;
+                    continue;
+                }
+            }
+            break;
+        }
+        let host_value = std::fs::read_to_string(&probe_file).unwrap_or_default();
+        let verified = host_value.trim_end() == PROBE_MARKER;
+        let ok = verified && exit_ok && workspace::parse_probe_output(&output);
+        let bytes = std::fs::metadata(&probe_file)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        self.inner
+            .store
+            .set_coding_workspace_state(id.to_owned(), "stopped", failure)
+            .await
+            .map_err(|_| internal())?;
+        self.touch(id).await?;
+        Ok(WorkspaceProbeResult {
+            ok,
+            verified,
+            bytes,
+            duration_ms: started.elapsed().as_millis() as i64,
+        })
+    }
+
+    pub async fn measure(&self, id: &str) -> Result<CodingWorkspaceView, WorkspaceError> {
+        let lock = self.lock_for(id);
+        let Ok(_guard) = lock.try_lock() else {
+            return Err(WorkspaceError::Busy);
+        };
+        let _active = self.mark_active(id);
+        let workspace = self.live_workspace(id).await?;
+        if workspace.state == "deleting" {
+            return Err(WorkspaceError::Busy);
+        }
+        let layout = self.layout(id);
+        if !layout.root().is_dir() {
+            self.record_missing_files(id).await;
+            return Err(WorkspaceError::Runtime(
+                "The workspace files are missing.".to_owned(),
+            ));
+        }
+        let bytes = workspace::directory_bytes(&layout.root())
+            .await
+            .saturating_add(workspace::home_bytes(&layout.home()).await);
+        self.inner
+            .store
+            .set_coding_workspace_size(id.to_owned(), bytes, now_ms())
+            .await
+            .map_err(|_| internal())?;
+        self.touch(id).await?;
+        self.refresh(id).await
+    }
+
+    // ---- files ------------------------------------------------------------
+
+    pub async fn files(
+        &self,
+        id: &str,
+        relative: &str,
+    ) -> Result<WorkspaceListingView, WorkspaceError> {
+        let lock = self.lock_for(id);
+        let Ok(_guard) = lock.try_lock() else {
+            return Err(WorkspaceError::Busy);
+        };
+        let _active = self.mark_active(id);
+        let workspace = self.live_workspace(id).await?;
+        if workspace.state == "deleting" {
+            return Err(WorkspaceError::Busy);
+        }
+        let layout = self.layout(id);
+        if !layout.root().is_dir() {
+            self.record_missing_files(id).await;
+            return Err(WorkspaceError::Runtime(
+                "The workspace files are missing.".to_owned(),
+            ));
+        }
+        let guard = WorkspacePaths::new(layout.root()).map_err(path_error)?;
+        let directory = guard.resolve(relative).map_err(path_error)?;
+        let metadata = std::fs::symlink_metadata(&directory).map_err(|_| {
+            WorkspaceError::InvalidPath("That path does not exist in the workspace.".to_owned())
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(WorkspaceError::InvalidPath(
+                "That path is not a directory.".to_owned(),
+            ));
+        }
+        let (entries, truncated) = workspace::list_directory(&directory).map_err(|_| {
+            WorkspaceError::Runtime("The workspace could not be listed.".to_owned())
+        })?;
+        self.touch(id).await?;
+        Ok(WorkspaceListingView {
+            path: normalize_relative(relative),
+            entries,
+            truncated,
+        })
+    }
+
+    pub async fn delete_files(
+        &self,
+        id: &str,
+        paths: &[String],
+    ) -> Result<WorkspaceDeleteReport, WorkspaceError> {
+        let lock = self.lock_for(id);
+        let Ok(_guard) = lock.try_lock() else {
+            return Err(WorkspaceError::Busy);
+        };
+        let _active = self.mark_active(id);
+        let workspace = self.live_workspace(id).await?;
+        if workspace.state == "deleting" {
+            return Err(WorkspaceError::Busy);
+        }
+        let layout = self.layout(id);
+        if !layout.root().is_dir() {
+            self.record_missing_files(id).await;
+            return Err(WorkspaceError::Runtime(
+                "The workspace files are missing.".to_owned(),
+            ));
+        }
+        let guard = WorkspacePaths::new(layout.root()).map_err(path_error)?;
+        let mut report = WorkspaceDeleteReport {
+            deleted: Vec::new(),
+            failed: Vec::new(),
+        };
+        for path in paths {
+            match guard.resolve_existing(path) {
+                Ok(target) => match workspace::delete_entry(&target) {
+                    Ok(()) => report.deleted.push(path.clone()),
+                    Err(_) => report.failed.push(WorkspaceDeleteFailure {
+                        path: path.clone(),
+                        code: "delete_failed",
+                    }),
+                },
+                Err(error) => report.failed.push(WorkspaceDeleteFailure {
+                    path: path.clone(),
+                    code: error.code(),
+                }),
+            }
+        }
+        self.touch(id).await?;
+        Ok(report)
+    }
+
+    /// Remove the standard build artifacts when present. Every path goes back
+    /// through the guard; nothing outside the root is touched.
+    pub async fn clean_artifacts(&self, id: &str) -> Result<Vec<String>, WorkspaceError> {
+        let lock = self.lock_for(id);
+        let Ok(_guard) = lock.try_lock() else {
+            return Err(WorkspaceError::Busy);
+        };
+        let _active = self.mark_active(id);
+        let workspace = self.live_workspace(id).await?;
+        if workspace.state == "deleting" {
+            return Err(WorkspaceError::Busy);
+        }
+        let layout = self.layout(id);
+        if !layout.root().is_dir() {
+            self.record_missing_files(id).await;
+            return Err(WorkspaceError::Runtime(
+                "The workspace files are missing.".to_owned(),
+            ));
+        }
+        let guard = WorkspacePaths::new(layout.root()).map_err(path_error)?;
+        let mut removed = Vec::new();
+        for name in ARTIFACT_DIRECTORIES {
+            let Ok(target) = guard.resolve_existing(name) else {
+                continue;
+            };
+            if workspace::delete_entry(&target).is_ok() {
+                removed.push(name.to_owned());
+            }
+        }
+        self.touch(id).await?;
+        Ok(removed)
+    }
+
+    // ---- delete -----------------------------------------------------------
+
+    /// Idempotent: a live workspace is stopped, its files removed and its row
+    /// tombstoned; an existing tombstone reports success without new work.
+    pub async fn delete(&self, id: &str) -> Result<bool, WorkspaceError> {
+        let Some(workspace) = self
+            .inner
+            .store
+            .get_coding_workspace(id.to_owned())
+            .await
+            .map_err(|_| internal())?
+        else {
+            return Err(WorkspaceError::NotFound);
+        };
+        if workspace.deleted_at_ms.is_some() {
+            return Ok(true);
+        }
+        let lock = self.lock_for(id);
+        let Ok(_guard) = lock.try_lock() else {
+            return Err(WorkspaceError::Busy);
+        };
+        let _active = self.mark_active(id);
+        let Some(workspace) = self
+            .inner
+            .store
+            .get_coding_workspace(id.to_owned())
+            .await
+            .map_err(|_| internal())?
+        else {
+            return Err(WorkspaceError::NotFound);
+        };
+        if workspace.deleted_at_ms.is_some() {
+            return Ok(true);
+        }
+        let _ = self
+            .inner
+            .store
+            .set_coding_workspace_state(id.to_owned(), "deleting", None)
+            .await;
+        if let Err(message) = self.stop_helper(id, STOP_GRACE).await {
+            self.record_failure(id, &message).await;
+            return Err(WorkspaceError::Runtime(message));
+        }
+        if self.layout(id).remove().is_err() {
+            let message = "The workspace files could not be removed.".to_owned();
+            self.record_failure(id, &message).await;
+            return Err(WorkspaceError::Runtime(message));
+        }
+        self.inner
+            .store
+            .soft_delete_coding_workspace(id.to_owned(), now_ms())
+            .await
+            .map_err(|_| internal())?;
+        Ok(true)
+    }
+
+    // ---- maintenance ------------------------------------------------------
+
+    /// Startup reconciliation: no helper survives the server, a `deleting` row
+    /// is retried, a missing root is honest `error`, and a stale `running` row
+    /// becomes `stopped`.
+    pub async fn reconcile(&self) -> Result<(), WorkspaceError> {
+        let workspaces = self
+            .inner
+            .store
+            .list_coding_workspaces(false)
+            .await
+            .map_err(|_| internal())?;
+        for workspace in workspaces {
+            let layout = self.layout(&workspace.id);
+            if workspace.state == "deleting" {
+                let _ = self.stop_helper(&workspace.id, SHUTDOWN_GRACE).await;
+                let _ = layout.remove();
+                let _ = self
+                    .inner
+                    .store
+                    .soft_delete_coding_workspace(workspace.id.clone(), now_ms())
+                    .await;
+                continue;
+            }
+            if !layout.root().is_dir() {
+                if workspace.state != "error"
+                    || workspace.last_error.as_deref() != Some(MISSING_FILES_CODE)
+                {
+                    self.record_missing_files(&workspace.id).await;
+                }
+                continue;
+            }
+            if matches!(workspace.state.as_str(), "running" | "creating") {
+                let _ = self
+                    .inner
+                    .store
+                    .set_coding_workspace_state(workspace.id.clone(), "stopped", None)
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Stop helpers that have been idle past the cutoff. Returns the count.
+    pub async fn idle_stop(&self, cutoff_ms: i64) -> usize {
+        let mut stopped = 0;
+        for id in self.helper_ids().await {
+            let Ok(Some(workspace)) = self.inner.store.get_coding_workspace(id.clone()).await
+            else {
+                continue;
+            };
+            if workspace.last_used_at_ms >= cutoff_ms || self.is_active(&id) {
+                continue;
+            }
+            let lock = self.lock_for(&id);
+            let Ok(_guard) = lock.try_lock() else {
+                continue;
+            };
+            let _active = self.mark_active(&id);
+            if self.stop_helper(&id, IDLE_STOP_GRACE).await.is_ok() {
+                let _ = self
+                    .inner
+                    .store
+                    .set_coding_workspace_state(id.clone(), "stopped", None)
+                    .await;
+                stopped += 1;
+            }
+        }
+        stopped
+    }
+
+    /// TTL pruning: only stopped or error platforms older than the cutoff. An
+    /// active workspace is always skipped.
+    pub async fn prune(&self, cutoff_ms: i64) -> usize {
+        let Ok(candidates) = self.inner.store.prunable_coding_workspaces(cutoff_ms).await else {
+            return 0;
+        };
+        let mut pruned = 0;
+        for workspace in candidates {
+            if self.is_active(&workspace.id) {
+                continue;
+            }
+            let lock = self.lock_for(&workspace.id);
+            let Ok(_guard) = lock.try_lock() else {
+                continue;
+            };
+            let _active = self.mark_active(&workspace.id);
+            if self
+                .stop_helper(&workspace.id, IDLE_STOP_GRACE)
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            if self.layout(&workspace.id).remove().is_err() {
+                let _ = self
+                    .inner
+                    .store
+                    .set_coding_workspace_state(
+                        workspace.id.clone(),
+                        "error",
+                        Some("The workspace files could not be removed.".to_owned()),
+                    )
+                    .await;
+                continue;
+            }
+            if self
+                .inner
+                .store
+                .soft_delete_coding_workspace(workspace.id.clone(), now_ms())
+                .await
+                .unwrap_or(false)
+            {
+                pruned += 1;
+            }
+        }
+        pruned
+    }
+
+    pub async fn storage(&self) -> Result<eggui_store::CodingWorkspaceStorage, WorkspaceError> {
+        self.inner
+            .store
+            .coding_workspace_storage_summary()
+            .await
+            .map_err(|_| internal())
+    }
+
+    /// Stop every helper. Called once on server shutdown; no VM survives.
+    pub async fn shutdown(&self) {
+        for id in self.helper_ids().await {
+            if self.stop_helper(&id, SHUTDOWN_GRACE).await.is_ok() {
+                let _ = self
+                    .inner
+                    .store
+                    .set_coding_workspace_state(id, "stopped", None)
+                    .await;
+            }
+        }
+    }
+
+    /// Test seam: hold the per-workspace mutex so a route can observe
+    /// `409 workspace_busy` without starting a real VM.
+    #[cfg(test)]
+    pub async fn hold_lock_for_test(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.lock_for(id).lock_owned().await
+    }
+}
+
+/// Keeps a workspace out of idle stop, TTL pruning and LRU eviction until it is
+/// dropped. One exists per in-flight operation; a coding turn holds one for the
+/// whole prompt.
+pub struct WorkspaceActivity {
+    inner: Arc<Inner>,
+    id: String,
+}
+
+impl Drop for WorkspaceActivity {
+    fn drop(&mut self) {
+        let mut active = match self.inner.active.lock() {
+            Ok(active) => active,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        active.remove(&self.id);
+    }
+}
+
+fn validate_title(title: &str) -> Result<String, WorkspaceError> {
+    let trimmed = title.trim();
+    let length = trimmed.chars().count();
+    if !(1..=eggui_store::CODING_WORKSPACE_TITLE_MAX_CHARS).contains(&length)
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(WorkspaceError::InvalidTitle(
+            "A workspace title must be 1 to 120 characters.".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn normalize_relative(relative: &str) -> String {
+    Path::new(relative)
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Strip control characters and cap a diagnostic. Never returns a path: the
+/// caller removes workspace prefixes first.
+fn bounded(text: &str, limit: usize) -> String {
+    text.chars()
+        .filter(|character| !character.is_control())
+        .take(limit)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Whether a helper failure is the transient VM-create race that a single
+/// retry can clear.
+///
+/// Virtualization releases a stopped VM's block devices asynchronously, so a
+/// create issued immediately afterwards fails with `VZErrorDomain Code=2` or an
+/// internal `configureDns`/`configureAndStart` error. A configuration, path or
+/// image failure is never retried.
+pub(crate) fn is_transient_boot_failure(detail: &str) -> bool {
+    let text = detail.to_ascii_lowercase();
+    [
+        "storage device attachment is invalid",
+        "cannot create vm",
+        "configuredns",
+        "configureandstart",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or_default()
+}

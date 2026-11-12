@@ -522,9 +522,20 @@ fn validate_staged(stage: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Every attachment the backup must include. Coding M004 unions three
+/// sources: a message reference, a Library asset (which may be a standalone
+/// generated research PDF or a coding deliverable) and a coding artifact. A
+/// message-referenced attachment still appears once because the set is
+/// deduplicated.
 fn referenced_ids(connection: &Connection) -> Result<BTreeSet<String>, String> {
     let mut statement = connection
-        .prepare("SELECT DISTINCT attachment_id FROM message_attachments")
+        .prepare(
+            "SELECT DISTINCT attachment_id FROM message_attachments \
+             UNION \
+             SELECT DISTINCT attachment_id FROM library_assets WHERE attachment_id IS NOT NULL \
+             UNION \
+             SELECT DISTINCT attachment_id FROM coding_artifacts WHERE attachment_id IS NOT NULL",
+        )
         .map_err(|_| "Attachment references could not be read.")?;
     statement
         .query_map([], |row| row.get::<_, String>(0))
@@ -792,6 +803,227 @@ mod tests {
             fs::read(restored_dir.join("attachments").join(format!("{id}.blob"))).unwrap(),
             bytes
         );
+    }
+
+    /// Coding M004 backup closure: a standalone generated Library asset and a
+    /// coding artifact are included even though no message references their
+    /// bytes, and a message-referenced attachment still appears exactly once.
+    #[tokio::test]
+    async fn backup_includes_standalone_library_assets_and_coding_artifacts_once() {
+        use eggui_store::{NewCodingArtifact, NewLibraryAsset};
+
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let store = Store::open(data.join("eggui.sqlite3")).await.unwrap();
+        let conversation = store.create_conversation().await.unwrap();
+        let dir = data.join("attachments");
+        fs::create_dir_all(&dir).unwrap();
+
+        let register_attachment = |name: &str, bytes: &[u8], media: &str| {
+            let id = Uuid::new_v4().to_string();
+            let hash = format!("{:x}", Sha256::digest(bytes));
+            fs::write(dir.join(format!("{id}.blob")), bytes).unwrap();
+            fs::write(
+                dir.join(format!("{id}.json")),
+                serde_json::to_vec(&serde_json::json!({
+                    "id": id.clone(),
+                    "name": name,
+                    "media_type": media,
+                    "bytes": bytes.len(),
+                    "sha256": hash.clone(),
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            (id, hash)
+        };
+
+        // A standalone generated Library asset: no message references it.
+        let (library_attachment, library_hash) = register_attachment(
+            "research.pdf",
+            b"%PDF-1.4 standalone %%EOF",
+            "application/pdf",
+        );
+        store
+            .register_attachment(
+                library_attachment.clone(),
+                "research.pdf".into(),
+                "application/pdf".into(),
+                25,
+                library_hash,
+                "pdf".into(),
+            )
+            .await
+            .unwrap();
+        let (library_asset, _) = store
+            .register_library_asset(NewLibraryAsset {
+                attachment_id: library_attachment.clone(),
+                origin: "generated".into(),
+                kind: Some("pdf".into()),
+                title: Some("Standalone research".into()),
+                source_conversation_id: None,
+                source_message_id: None,
+                source_run_id: None,
+            })
+            .await
+            .unwrap();
+
+        // A coding artifact: only the artifact row references its bytes.
+        let game = b"<!doctype html><html><body>game</body></html>";
+        let (artifact_attachment, artifact_hash) =
+            register_attachment("index.html", &game[..], "text/plain");
+        store
+            .register_attachment(
+                artifact_attachment.clone(),
+                "index.html".into(),
+                "text/plain".into(),
+                game.len(),
+                artifact_hash.clone(),
+                "text".into(),
+            )
+            .await
+            .unwrap();
+        let (artifact_asset, _) = store
+            .register_library_asset(NewLibraryAsset {
+                attachment_id: artifact_attachment.clone(),
+                origin: "generated".into(),
+                kind: Some("text".into()),
+                title: Some("Pizza game".into()),
+                source_conversation_id: Some(conversation.id.clone()),
+                source_message_id: None,
+                source_run_id: None,
+            })
+            .await
+            .unwrap();
+        let (artifact, _) = store
+            .insert_coding_artifact(NewCodingArtifact {
+                workspace_id: None,
+                run_id: None,
+                conversation_id: Some(conversation.id.clone()),
+                library_asset_id: Some(artifact_asset.id.clone()),
+                attachment_id: Some(artifact_attachment.clone()),
+                relative_path: "index.html".into(),
+                title: "Pizza game".into(),
+                kind: "html".into(),
+                entrypoint: true,
+                bytes: game.len() as u64,
+                sha256: artifact_hash,
+            })
+            .await
+            .unwrap();
+        assert_eq!(artifact.kind, "html");
+
+        // A message-referenced attachment, which the union must not duplicate.
+        let (message_attachment, message_hash) =
+            register_attachment("note.txt", b"a note", "text/plain");
+        store
+            .register_attachment(
+                message_attachment.clone(),
+                "note.txt".into(),
+                "text/plain".into(),
+                6,
+                message_hash,
+                "text".into(),
+            )
+            .await
+            .unwrap();
+        store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: conversation.id.clone(),
+                user_content: "include file".into(),
+                tool: None,
+                attachments: vec![serde_json::json!({
+                    "type": "attachment",
+                    "attachment_id": message_attachment.clone(),
+                    "name": "note.txt",
+                    "media_type": "text/plain",
+                    "bytes": 6,
+                })],
+                evidence_ids: vec![],
+                model_connection_id: "connection".into(),
+                model_id: "model".into(),
+            })
+            .await
+            .unwrap();
+        drop(store);
+
+        let archive = root.path().join("backup.tar.gz");
+        backup(&data, &archive).unwrap();
+        let mut entries = Vec::new();
+        {
+            let mut input = tar::Archive::new(GzDecoder::new(File::open(&archive).unwrap()));
+            for entry in input.entries().unwrap() {
+                entries.push(entry.unwrap().path().unwrap().into_owned());
+            }
+        }
+        for id in [
+            &library_attachment,
+            &artifact_attachment,
+            &message_attachment,
+        ] {
+            let blob = Path::new("attachments").join(format!("{id}.blob"));
+            assert_eq!(
+                entries.iter().filter(|entry| **entry == blob).count(),
+                1,
+                "{id} appears exactly once"
+            );
+        }
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| entry.to_string_lossy().ends_with(".blob"))
+                .count(),
+            3,
+            "no unreferenced attachment is included"
+        );
+
+        let restored_dir = root.path().join("restored");
+        restore(&archive, &restored_dir).unwrap();
+        let restored = Store::open(restored_dir.join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        assert!(restored.integrity_check().await.unwrap());
+        assert_eq!(
+            restored
+                .get_library_asset(library_asset.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .title,
+            "Standalone research"
+        );
+        let restored_artifact = restored
+            .get_coding_artifact(artifact.id)
+            .await
+            .unwrap()
+            .expect("the coding artifact survives a restore");
+        assert_eq!(
+            restored_artifact.attachment_id.as_deref(),
+            Some(artifact_attachment.as_str())
+        );
+        assert_eq!(
+            restored_artifact.library_asset_id.as_deref(),
+            Some(artifact_asset.id.as_str())
+        );
+        for (id, expected) in [
+            (&library_attachment, b"%PDF-1.4 standalone %%EOF".to_vec()),
+            (&artifact_attachment, game.to_vec()),
+            (&message_attachment, b"a note".to_vec()),
+        ] {
+            let bytes =
+                fs::read(restored_dir.join("attachments").join(format!("{id}.blob"))).unwrap();
+            assert_eq!(bytes, expected, "restored bytes for {id}");
+            let sidecar: serde_json::Value = serde_json::from_slice(
+                &fs::read(restored_dir.join("attachments").join(format!("{id}.json"))).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                sidecar["sha256"].as_str().unwrap(),
+                format!("{:x}", Sha256::digest(&bytes)),
+                "restored sha256 for {id}"
+            );
+        }
     }
 
     #[tokio::test]

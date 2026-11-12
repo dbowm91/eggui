@@ -15,6 +15,8 @@
   import ResearchBundleCard from './ResearchBundleCard.svelte';
   import ResearchPaperCard from './ResearchPaperCard.svelte';
   import WorkPanel from './WorkPanel.svelte';
+  import CodingResultCard from '../coding/CodingResultCard.svelte';
+  import CodingArtifactCard from '../coding/CodingArtifactCard.svelte';
 
   let { message }: { message: Message } = $props();
 
@@ -32,6 +34,8 @@
   const gaps = $derived(app.messageGaps(message.content_json));
   const incomplete = $derived(app.messageIncomplete(message.content_json));
   const work = $derived(app.messageWork(message.content_json));
+  const codingResult = $derived(isAssistant ? app.messageCodingResult(message.content_json) : null);
+  const codingArtifacts = $derived(isAssistant ? app.messageCodingArtifacts(message.content_json) : []);
   const attachmentUsage = $derived(isAssistant ? app.messageAttachmentUsage(message.content_json) : null);
   const attachmentUsageLabel = $derived((() => {
     if (!attachmentUsage) return '';
@@ -83,6 +87,16 @@
         attachments={branchAttachments}
         allowSnapshot={isAssistant && !incomplete}
       />
+    {/if}
+    {#if isAssistant && codingResult}
+      <CodingResultCard result={codingResult} />
+    {/if}
+    {#if isAssistant && codingArtifacts.length}
+      <div class="message-artifacts">
+        {#each codingArtifacts as artifact (artifact.artifact_id)}
+          <CodingArtifactCard {artifact} />
+        {/each}
+      </div>
     {/if}
     {#if isAssistant && researchBundles.length}
       <div class="message-bundles">
@@ -228,6 +242,10 @@
     display: grid;
     gap: 10px;
     margin-top: 12px;
+  }
+
+  .message-artifacts {
+    display: grid;
   }
 
   .message-plugins {

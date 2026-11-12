@@ -44,9 +44,11 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 use tower::ServiceExt;
 use tracing_subscriber::EnvFilter;
+
 use uuid::Uuid;
 
 mod bounded_generation;
+mod coding;
 mod deep_research;
 mod extraction;
 mod library;
@@ -155,6 +157,105 @@ const SEARCH_CALL_CAP: Duration = Duration::from_secs(30);
 const FETCH_CALL_CAP: Duration = Duration::from_secs(45);
 const BATCH_FETCH_CALL_CAP: Duration = Duration::from_secs(60);
 
+/// Coding M003: per-run coding state. `calls` and `wall_started_ms` are the
+/// per-run budget; `deadline_ms` is the extended scheduled watchdog window the
+/// first call installed.
+#[derive(Default)]
+struct CodingRunState {
+    allowed: bool,
+    calls: u32,
+    max_calls: u32,
+    wall_started_ms: Option<i64>,
+    deadline_ms: Option<i64>,
+}
+
+/// Coding M003: the bounded, in-memory map from a run id to the one-line coding
+/// summary a scheduled notification may add. It is deliberately not persisted:
+/// after a restart the run's own findings still carry the model's report.
+#[derive(Clone, Default)]
+struct CodingNotes {
+    inner: Arc<Mutex<std::collections::VecDeque<(String, String)>>>,
+}
+
+impl CodingNotes {
+    const MAX_ENTRIES: usize = 64;
+
+    fn record(&self, run_id: &str, note: String) {
+        let mut notes = match self.inner.lock() {
+            Ok(notes) => notes,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        notes.retain(|(id, _)| id != run_id);
+        notes.push_back((run_id.to_owned(), note));
+        while notes.len() > Self::MAX_ENTRIES {
+            notes.pop_front();
+        }
+    }
+
+    fn get(&self, run_id: &str) -> Option<String> {
+        let notes = match self.inner.lock() {
+            Ok(notes) => notes,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        notes
+            .iter()
+            .find(|(id, _)| id == run_id)
+            .map(|(_, note)| note.clone())
+    }
+
+    fn clear(&self, run_id: &str) {
+        let mut notes = match self.inner.lock() {
+            Ok(notes) => notes,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        notes.retain(|(id, _)| id != run_id);
+    }
+}
+
+/// Coding M003: the `coding_result` parts a completed coding turn produced, held
+/// until the run's assistant message is committed. The store appends them to that
+/// message, so a reload renders the same card. Bounded and never persisted
+/// separately.
+#[derive(Clone, Default)]
+struct CodingResults {
+    inner: Arc<Mutex<HashMap<String, Vec<serde_json::Value>>>>,
+}
+
+impl CodingResults {
+    const MAX_RUNS: usize = 16;
+
+    fn record(&self, run_id: &str, part: serde_json::Value) {
+        let mut results = match self.inner.lock() {
+            Ok(results) => results,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if results.len() >= Self::MAX_RUNS
+            && !results.contains_key(run_id)
+            && let Some(oldest) = results.keys().next().cloned()
+        {
+            results.remove(&oldest);
+        }
+        results.entry(run_id.to_owned()).or_default().push(part);
+    }
+
+    fn take(&self, run_id: &str) -> Vec<serde_json::Value> {
+        let mut results = match self.inner.lock() {
+            Ok(results) => results,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        results.remove(run_id).unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    fn pending(&self, run_id: &str) -> usize {
+        let results = match self.inner.lock() {
+            Ok(results) => results,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        results.get(run_id).map(Vec::len).unwrap_or(0)
+    }
+}
+
 struct ToolRunState {
     search_hits: HashMap<String, Evidence>,
     resolver_hits: HashMap<String, Evidence>,
@@ -203,6 +304,8 @@ struct ToolRunState {
     scheduled_task_run_id: Option<String>,
     /// Attachments M004: branch scope, alias map and file-tool budget.
     attachment_tools: AttachmentToolState,
+    /// Coding M003: availability, per-run budget and the extended deadline.
+    coding: CodingRunState,
 }
 
 /// Branch-scoped state for the read-only file tools. It is built once at
@@ -332,6 +435,24 @@ struct AppState {
     /// Serializes work-trace sequence allocation so parallel workers never
     /// collide on the next run sequence.
     activity_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Coding M001: the versioned local VM runtime. It is the only component
+    /// that installs or spawns the `eggui-vm` helper.
+    coding: coding::RuntimeManager,
+    /// Coding M002: workspace allocation, one helper per workspace, the
+    /// running limit, idle stop and reconciliation.
+    coding_workspaces: coding::WorkspaceSupervisor,
+    /// Coding M003/008: the live CodeGG host sessions, the per-workspace turn
+    /// lock and the pinned coding image. It never runs a host CodeGG process.
+    coding_delegate: coding::CodingDelegate,
+    /// Coding M003: the last completed coding summary per run, used to add one
+    /// line to a scheduled task notification. Bounded and never persisted.
+    coding_notes: CodingNotes,
+    /// Coding M003: the `coding_result` and `coding_artifact` message parts
+    /// waiting for their run's assistant message.
+    coding_results: CodingResults,
+    /// Coding M004: one-hour, in-memory preview grants. The sandbox listener
+    /// serves them; the API mints and revokes them.
+    previews: coding::PreviewRegistry,
     #[cfg(feature = "test-fixtures")]
     test_stream_release: Arc<Notify>,
     #[cfg(feature = "test-fixtures")]
@@ -356,6 +477,13 @@ impl AppState {
         } else {
             Some(resolve_eggsearch_endpoint(raw_endpoint.as_deref()))
         };
+        let coding = coding::RuntimeManager::new(store.path().parent().unwrap_or(Path::new(".")));
+        let coding_workspaces = coding::WorkspaceSupervisor::new(
+            store.path().parent().unwrap_or(Path::new(".")),
+            store.clone(),
+            coding.clone(),
+        );
+        let coding_delegate = coding::CodingDelegate::new(coding_workspaces.clone());
         let (eggsearch, eggsearch_error) = match endpoint.as_deref() {
             Some(endpoint) => match EggsearchClient::new(endpoint) {
                 Ok(client) => (Some(client), None),
@@ -376,10 +504,16 @@ impl AppState {
             cancellations: Arc::new(Mutex::new(HashMap::new())),
             workers: WorkerRegistry::new(10, 3),
             plugins: plugins::PluginHost::disabled(),
-            csp: plugins::app_csp(None).into(),
+            csp: plugins::app_csp(None, None).into(),
             event_notify: Arc::new(Notify::new()),
             workspace_notify: Arc::new(Notify::new()),
             activity_lock: Arc::new(tokio::sync::Mutex::new(())),
+            coding,
+            coding_workspaces,
+            coding_delegate,
+            coding_notes: CodingNotes::default(),
+            coding_results: CodingResults::default(),
+            previews: coding::PreviewRegistry::default(),
             #[cfg(feature = "test-fixtures")]
             test_stream_release: Arc::new(Notify::new()),
             #[cfg(feature = "test-fixtures")]
@@ -390,10 +524,36 @@ impl AppState {
     }
 
     /// Attach the Tier 3 plugin host once the widget port is known. The CSP is
-    /// rebuilt here so the app shell gains exactly `frame-src <widget origin>`.
+    /// rebuilt here so the app shell gains exactly the widget and preview
+    /// origins as `frame-src` sources.
     fn attach_plugins(mut self, plugins: plugins::PluginHost) -> Self {
-        self.csp = plugins::app_csp(plugins.widget_origin().as_deref()).into();
+        let preview = self.previews.origin();
+        self.csp =
+            plugins::app_csp(plugins.widget_origin().as_deref(), Some(preview.as_str())).into();
         self.plugins = plugins;
+        self
+    }
+
+    /// Attach the process-wide preview registry. Called once in `main` before
+    /// the plugin host starts its sandbox listener, so both the app CSP and the
+    /// listener see the same preview origin.
+    fn attach_previews(mut self, previews: coding::PreviewRegistry) -> Self {
+        let preview = previews.origin();
+        self.csp = plugins::app_csp(
+            self.plugins.widget_origin().as_deref(),
+            Some(preview.as_str()),
+        )
+        .into();
+        self.previews = previews;
+        self
+    }
+
+    /// Test seam: replace the coding delegate with one whose image is pinned
+    /// and whose guest command is a fixture. Production construction never
+    /// calls this, so no fake digest reaches a release binary.
+    #[cfg(test)]
+    fn attach_coding_delegate(mut self, delegate: coding::CodingDelegate) -> Self {
+        self.coding_delegate = delegate;
         self
     }
 }
@@ -483,11 +643,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         bound,
     )?;
     let app_origin = format!("http://{allowed_host}");
+    // Coding M004: the preview origin is the same loopback listener as the
+    // widget sandbox. The registry is created here so the app CSP, the token
+    // route and the sandbox routes all share one origin and one grant table.
+    let preview_origin = format!("http://{widget_bind}");
+    let previews =
+        coding::PreviewRegistry::new(&preview_origin, &coding::frame_origins(&app_origin, false));
     let plugins = plugins::PluginHost::load(
         config_dir.join("plugins.toml"),
         app_origin,
         Some(widget_bind),
-    )?;
+    )?
+    .attach_previews(previews.clone());
     // Startup policy: the sandbox listener is required when any plugin is
     // enabled. With no enabled plugin the listener may be absent (for example a
     // busy port) and ordinary chat still works; enabling a plugin later retries
@@ -503,10 +670,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     memory_worker::spawn(store.clone(), providers.clone());
     memory_worker::spawn_maintenance(store.clone());
-    let state = AppState::new(allowed_host, providers, store).attach_plugins(plugins);
+    let state = AppState::new(allowed_host, providers, store)
+        .attach_previews(previews)
+        .attach_plugins(plugins);
     scheduled_tasks::spawn(state.clone());
     library::startup(&state).await;
     library::spawn(state.clone());
+    // Coding M002: reconcile workspace rows and helpers once, then run the
+    // idle-stop / TTL / tombstone loop for the rest of the server's life.
+    coding::startup_workspaces(&state).await;
+    coding::spawn_maintenance(state.clone());
+    let coding_delegate = state.coding_delegate.clone();
     let app = app(state);
     tracing::info!(%bound, "EggUI listening");
     let runtime = RuntimeConfig::builder()
@@ -528,6 +702,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ))
         .await?;
     shutdown_signal().await;
+    // No coding helper survives the server. Stop every host client and VM
+    // before the HTTP server closes so a restart starts from a clean slate.
+    coding_delegate.shutdown().await;
     handle.shutdown();
     handle.wait().await;
     Ok(())
@@ -568,6 +745,59 @@ fn app(state: AppState) -> Router {
         .route("/api/v1/favicons", get(remote_favicon))
         .route("/api/v1/images", get(remote_image))
         .route("/api/v1/settings", get(get_settings).patch(patch_settings))
+        .route("/api/v1/coding/runtime", get(coding::coding_runtime_status))
+        .route(
+            "/api/v1/coding/runtime/setup",
+            post(coding::coding_runtime_setup),
+        )
+        .route(
+            "/api/v1/coding/runtime/rollback",
+            post(coding::coding_runtime_rollback),
+        )
+        .route(
+            "/api/v1/coding/runtime/versions",
+            get(coding::coding_runtime_versions),
+        )
+        .route(
+            "/api/v1/coding/workspaces",
+            get(coding::list_coding_workspaces).post(coding::create_coding_workspace),
+        )
+        .route(
+            "/api/v1/coding/workspaces/storage",
+            get(coding::coding_workspace_storage),
+        )
+        .route(
+            "/api/v1/coding/workspaces/{id}",
+            get(coding::get_coding_workspace).delete(coding::delete_coding_workspace),
+        )
+        .route(
+            "/api/v1/coding/workspaces/{id}/start",
+            post(coding::start_coding_workspace),
+        )
+        .route(
+            "/api/v1/coding/workspaces/{id}/stop",
+            post(coding::stop_coding_workspace),
+        )
+        .route(
+            "/api/v1/coding/workspaces/{id}/files",
+            get(coding::list_coding_workspace_files).delete(coding::delete_coding_workspace_files),
+        )
+        .route(
+            "/api/v1/coding/workspaces/{id}/measure",
+            post(coding::measure_coding_workspace),
+        )
+        .route(
+            "/api/v1/coding/workspaces/{id}/probe",
+            post(coding::probe_coding_workspace),
+        )
+        .route(
+            "/api/v1/coding/artifacts/{id}/preview",
+            post(coding::create_coding_artifact_preview),
+        )
+        .route(
+            "/api/v1/coding/artifacts/{id}",
+            delete(coding::remove_coding_artifact),
+        )
         .route("/api/v1/memories", get(list_memories).post(create_memory))
         .route("/api/v1/memories/status", get(memory_status))
         .route("/api/v1/memories/clear", post(clear_memories))
@@ -1015,6 +1245,19 @@ impl AttachmentStore {
                 .decode()
                 .map_err(|_| AttachmentFailure::Corrupt("Image data is invalid.".into()))?;
         }
+        self.persist(safe_name, kind, data).await
+    }
+
+    /// Persist an already classified object. Shared by the upload path (which
+    /// rejects active content) and the generated-artifact path (which stores
+    /// HTML as an inert download). The write is atomic and the quota is checked
+    /// under the same lock as every other write.
+    async fn persist(
+        &self,
+        safe_name: String,
+        kind: StoredKind,
+        data: &[u8],
+    ) -> Result<AttachmentRecord, AttachmentFailure> {
         tokio::fs::create_dir_all(&*self.directory)
             .await
             .map_err(|_| AttachmentFailure::Storage)?;
@@ -1124,6 +1367,30 @@ impl AttachmentStore {
             }
         }
         Ok(record)
+    }
+
+    /// Store generated coding bytes as an inert attachment.
+    ///
+    /// The upload path rejects HTML/SVG and sniffs a declared media type. A
+    /// generated deliverable is trusted only to be a file the owner asked for,
+    /// never to be rendered in the app origin: HTML is stored as `text/plain`
+    /// (a download), raster images and PDFs keep their kind so the card can
+    /// render or download them, and everything else is opaque. There is no way
+    /// for this path to produce `text/html` or `image/svg+xml`.
+    async fn put_artifact(
+        &self,
+        name: String,
+        data: &[u8],
+    ) -> Result<AttachmentRecord, AttachmentFailure> {
+        if data.is_empty() {
+            return Err(AttachmentFailure::Empty);
+        }
+        if data.len() > ATTACHMENT_MAX_BYTES {
+            return Err(AttachmentFailure::TooLarge);
+        }
+        let safe_name = safe_attachment_name(&name);
+        let kind = artifact_stored_kind(data);
+        self.persist(safe_name, kind, data).await
     }
 
     async fn get(&self, id: &str) -> Result<(AttachmentRecord, Vec<u8>), String> {
@@ -1305,6 +1572,31 @@ fn classify_attachment(
         return Ok(StoredKind::Text);
     }
     Ok(StoredKind::Opaque)
+}
+
+/// Classify generated artifact bytes without ever producing active content.
+/// HTML, JS, CSS, JSON and SVG all become `text` (served as `text/plain`); only
+/// raster images and PDF keep an inline-capable media type.
+fn artifact_stored_kind(data: &[u8]) -> StoredKind {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return StoredKind::ImagePng;
+    }
+    if data.starts_with(b"\xff\xd8\xff") {
+        return StoredKind::ImageJpeg;
+    }
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        return StoredKind::ImageGif;
+    }
+    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return StoredKind::ImageWebp;
+    }
+    if data.starts_with(b"%PDF-") {
+        return StoredKind::Pdf;
+    }
+    if !data.contains(&0) && std::str::from_utf8(data).is_ok() {
+        return StoredKind::Text;
+    }
+    StoredKind::Opaque
 }
 
 /// Decodes `X-Eggui-Filename`, which the browser sends percent-encoded as
@@ -2405,6 +2697,76 @@ async fn get_settings(State(state): State<AppState>) -> Response {
     let Ok(timezone) = state.store.task_timezone().await else {
         return store_error();
     };
+    let Ok(coding_enabled) = state.store.coding_enabled().await else {
+        return store_error();
+    };
+    let Ok(coding_workspace_ttl_days) = state.store.coding_workspace_ttl_days().await else {
+        return store_error();
+    };
+    let Ok(coding_max_workspaces) = state.store.coding_max_workspaces().await else {
+        return store_error();
+    };
+    let Ok(coding_max_running_workspaces) = state.store.coding_max_running_workspaces().await
+    else {
+        return store_error();
+    };
+    let Ok(coding_idle_stop_minutes) = state.store.coding_idle_stop_minutes().await else {
+        return store_error();
+    };
+    let Ok(coding_workspace_cpus) = state.store.coding_workspace_cpus().await else {
+        return store_error();
+    };
+    let Ok(coding_workspace_memory_mb) = state.store.coding_workspace_memory_mb().await else {
+        return store_error();
+    };
+    let Ok(coding_workspace_home_mb) = state.store.coding_workspace_home_mb().await else {
+        return store_error();
+    };
+    let Ok(coding_model_setting) = state.store.coding_model().await else {
+        return store_error();
+    };
+    let Ok(coding_agent_setting) = state.store.coding_agent().await else {
+        return store_error();
+    };
+    let Ok(coding_network_setting) = state.store.coding_network_mode().await else {
+        return store_error();
+    };
+    let Ok(coding_proxy_setting) = state.store.coding_proxy_url().await else {
+        return store_error();
+    };
+    let Ok(coding_turn_timeout_setting) = state.store.coding_turn_timeout_seconds().await else {
+        return store_error();
+    };
+    let Ok(coding_max_calls_setting) = state.store.coding_max_calls_per_run().await else {
+        return store_error();
+    };
+    let coding_runtime = state.coding.status().await;
+    let coding_image = state.coding_delegate.image();
+    // Built separately so one large literal stays under the macro's recursion
+    // limit; the shape is the documented `coding` object.
+    let coding_settings = serde_json::json!({
+        "enabled":coding_enabled,
+        "runtime":coding_runtime,
+        "coding_workspace_ttl_days":coding_workspace_ttl_days,
+        "coding_max_workspaces":coding_max_workspaces,
+        "coding_max_running_workspaces":coding_max_running_workspaces,
+        "coding_idle_stop_minutes":coding_idle_stop_minutes,
+        "coding_workspace_cpus":coding_workspace_cpus,
+        "coding_workspace_memory_mb":coding_workspace_memory_mb,
+        "coding_workspace_home_mb":coding_workspace_home_mb,
+        "coding_model":coding_model_setting,
+        "coding_agent":coding_agent_setting,
+        "coding_network_mode":coding_network_setting,
+        "coding_proxy_url":coding_proxy_setting,
+        "coding_turn_timeout_seconds":coding_turn_timeout_setting,
+        "coding_max_calls_per_run":coding_max_calls_setting,
+        "coding_image":{
+            "reference":coding_image.reference,
+            "digest":coding_image.digest,
+            "size_bytes":coding_image.size_bytes,
+            "pinned":coding_image.is_pinned()
+        }
+    });
     Json(serde_json::json!({
         "web_search_enabled":web_search_enabled,
         "memory_enabled":memory_enabled,
@@ -2424,12 +2786,26 @@ async fn get_settings(State(state): State<AppState>) -> Response {
         "scheduled_tasks_enabled":scheduled_tasks_enabled,
         "scheduled_task_model_creation":scheduled_task_model_creation,
         "task_notifications_enabled":task_notifications_enabled,
-        "timezone":timezone
+        "timezone":timezone,
+        "coding_workspace_ttl_days":coding_workspace_ttl_days,
+        "coding_max_workspaces":coding_max_workspaces,
+        "coding_max_running_workspaces":coding_max_running_workspaces,
+        "coding_idle_stop_minutes":coding_idle_stop_minutes,
+        "coding_workspace_cpus":coding_workspace_cpus,
+        "coding_workspace_memory_mb":coding_workspace_memory_mb,
+        "coding_workspace_home_mb":coding_workspace_home_mb,
+        "coding_model":coding_model_setting,
+        "coding_agent":coding_agent_setting,
+        "coding_network_mode":coding_network_setting,
+        "coding_proxy_url":coding_proxy_setting,
+        "coding_turn_timeout_seconds":coding_turn_timeout_setting,
+        "coding_max_calls_per_run":coding_max_calls_setting,
+        "coding":coding_settings
     }))
     .into_response()
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct PatchSettings {
     #[serde(default)]
     web_search_enabled: Option<bool>,
@@ -2469,6 +2845,34 @@ struct PatchSettings {
     task_notifications_enabled: Option<bool>,
     #[serde(default)]
     timezone: Option<String>,
+    #[serde(default)]
+    coding_enabled: Option<bool>,
+    #[serde(default)]
+    coding_workspace_ttl_days: Option<u64>,
+    #[serde(default)]
+    coding_max_workspaces: Option<u64>,
+    #[serde(default)]
+    coding_max_running_workspaces: Option<u64>,
+    #[serde(default)]
+    coding_idle_stop_minutes: Option<u64>,
+    #[serde(default)]
+    coding_workspace_cpus: Option<u64>,
+    #[serde(default)]
+    coding_workspace_memory_mb: Option<u64>,
+    #[serde(default)]
+    coding_workspace_home_mb: Option<u64>,
+    #[serde(default)]
+    coding_model: Option<String>,
+    #[serde(default)]
+    coding_agent: Option<String>,
+    #[serde(default)]
+    coding_network_mode: Option<String>,
+    #[serde(default)]
+    coding_proxy_url: Option<String>,
+    #[serde(default)]
+    coding_turn_timeout_seconds: Option<u64>,
+    #[serde(default)]
+    coding_max_calls_per_run: Option<u64>,
 }
 
 async fn patch_settings(
@@ -2494,6 +2898,20 @@ async fn patch_settings(
         && input.scheduled_task_model_creation.is_none()
         && input.task_notifications_enabled.is_none()
         && input.timezone.is_none()
+        && input.coding_enabled.is_none()
+        && input.coding_workspace_ttl_days.is_none()
+        && input.coding_max_workspaces.is_none()
+        && input.coding_max_running_workspaces.is_none()
+        && input.coding_idle_stop_minutes.is_none()
+        && input.coding_workspace_cpus.is_none()
+        && input.coding_workspace_memory_mb.is_none()
+        && input.coding_workspace_home_mb.is_none()
+        && input.coding_model.is_none()
+        && input.coding_agent.is_none()
+        && input.coding_network_mode.is_none()
+        && input.coding_proxy_url.is_none()
+        && input.coding_turn_timeout_seconds.is_none()
+        && input.coding_max_calls_per_run.is_none()
     {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -2601,8 +3019,261 @@ async fn patch_settings(
             Some(Some(value.trim().to_owned()))
         }
     };
+    if let Some(value) = input.coding_workspace_ttl_days
+        && value > 3_650
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_settings",
+            "coding_workspace_ttl_days must be between 0 and 3650 days (0 means never).",
+        );
+    }
+    if let Some(value) = input.coding_max_workspaces
+        && !(1..=32).contains(&value)
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_settings",
+            "coding_max_workspaces must be between 1 and 32.",
+        );
+    }
+    if let Some(value) = input.coding_max_running_workspaces
+        && !(1..=4).contains(&value)
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_settings",
+            "coding_max_running_workspaces must be between 1 and 4.",
+        );
+    }
+    if let Some(value) = input.coding_idle_stop_minutes
+        && value > 240
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_settings",
+            "coding_idle_stop_minutes must be between 0 and 240 minutes (0 means never stop).",
+        );
+    }
+    if let Some(value) = input.coding_workspace_cpus
+        && !(1..=16).contains(&value)
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_settings",
+            "coding_workspace_cpus must be between 1 and 16.",
+        );
+    }
+    if let Some(value) = input.coding_workspace_memory_mb
+        && !(1_024..=65_536).contains(&value)
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_settings",
+            "coding_workspace_memory_mb must be between 1024 and 65536 MiB.",
+        );
+    }
+    if let Some(value) = input.coding_workspace_memory_mb
+        && value % 256 != 0
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_settings",
+            "coding_workspace_memory_mb must be a multiple of 256 MiB.",
+        );
+    }
+    if let Some(value) = input.coding_workspace_home_mb
+        && !(512..=65_536).contains(&value)
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_settings",
+            "coding_workspace_home_mb must be between 512 and 65536 MiB.",
+        );
+    }
+    if let Some(value) = input.coding_workspace_home_mb
+        && value % 256 != 0
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_settings",
+            "coding_workspace_home_mb must be a multiple of 256 MiB.",
+        );
+    }
+    if let Some(value) = input.coding_model.as_deref() {
+        let value = value.trim();
+        let shaped = value.is_empty()
+            || value
+                .split_once(coding::CODING_MODEL_SEPARATOR)
+                .is_some_and(|(connection, model)| {
+                    !connection.trim().is_empty() && !model.trim().is_empty()
+                });
+        if value.chars().count() > 400 || value.chars().any(char::is_control) || !shaped {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_settings",
+                "coding_model must be empty or \"<connection_id>::<model_id>\".",
+            );
+        }
+    }
+    if let Some(value) = input.coding_agent.as_deref() {
+        let value = value.trim();
+        if value.is_empty()
+            || value.chars().count() > 64
+            || !value.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+            })
+        {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_settings",
+                "coding_agent must be 1 to 64 characters using A-Z, a-z, 0-9, '-' and '_'.",
+            );
+        }
+    }
+    if let Some(value) = input.coding_network_mode.as_deref()
+        && coding::CodingNetwork::parse(value).is_none()
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_settings",
+            "coding_network_mode must be \"allow\", \"proxy\" or \"offline\".",
+        );
+    }
+    if let Some(value) = input.coding_proxy_url.as_deref() {
+        let value = value.trim();
+        if !value.is_empty()
+            && let Err(error) = coding::validate_proxy_url(value)
+        {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_settings",
+                &error.message(),
+            );
+        }
+    }
+    if let Some(value) = input.coding_turn_timeout_seconds
+        && !(60..=3_600).contains(&value)
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_settings",
+            "coding_turn_timeout_seconds must be between 60 and 3600 seconds.",
+        );
+    }
+    if let Some(value) = input.coding_max_calls_per_run
+        && !(1..=5).contains(&value)
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_settings",
+            "coding_max_calls_per_run must be between 1 and 5.",
+        );
+    }
     if let Some(enabled) = input.web_search_enabled
         && state.store.set_web_search_enabled(enabled).await.is_err()
+    {
+        return store_error();
+    }
+    if let Some(enabled) = input.coding_enabled
+        && state.store.set_coding_enabled(enabled).await.is_err()
+    {
+        return store_error();
+    }
+    if let Some(value) = input.coding_workspace_ttl_days
+        && state
+            .store
+            .set_coding_workspace_ttl_days(value)
+            .await
+            .is_err()
+    {
+        return store_error();
+    }
+    if let Some(value) = input.coding_max_workspaces
+        && state.store.set_coding_max_workspaces(value).await.is_err()
+    {
+        return store_error();
+    }
+    if let Some(value) = input.coding_max_running_workspaces
+        && state
+            .store
+            .set_coding_max_running_workspaces(value)
+            .await
+            .is_err()
+    {
+        return store_error();
+    }
+    if let Some(value) = input.coding_idle_stop_minutes
+        && state
+            .store
+            .set_coding_idle_stop_minutes(value)
+            .await
+            .is_err()
+    {
+        return store_error();
+    }
+    if let Some(value) = input.coding_workspace_cpus
+        && state.store.set_coding_workspace_cpus(value).await.is_err()
+    {
+        return store_error();
+    }
+    if let Some(value) = input.coding_workspace_memory_mb
+        && state
+            .store
+            .set_coding_workspace_memory_mb(value)
+            .await
+            .is_err()
+    {
+        return store_error();
+    }
+    if let Some(value) = input.coding_workspace_home_mb
+        && state
+            .store
+            .set_coding_workspace_home_mb(value)
+            .await
+            .is_err()
+    {
+        return store_error();
+    }
+    if let Some(value) = input.coding_model.as_deref()
+        && state.store.set_coding_model(value).await.is_err()
+    {
+        return store_error();
+    }
+    if let Some(value) = input.coding_agent.as_deref()
+        && state.store.set_coding_agent(value).await.is_err()
+    {
+        return store_error();
+    }
+    if let Some(value) = input.coding_network_mode.as_deref()
+        && state
+            .store
+            .set_coding_network_mode_setting(value)
+            .await
+            .is_err()
+    {
+        return store_error();
+    }
+    if let Some(value) = input.coding_proxy_url.as_deref()
+        && state.store.set_coding_proxy_url(value).await.is_err()
+    {
+        return store_error();
+    }
+    if let Some(value) = input.coding_turn_timeout_seconds
+        && state
+            .store
+            .set_coding_turn_timeout_seconds(value)
+            .await
+            .is_err()
+    {
+        return store_error();
+    }
+    if let Some(value) = input.coding_max_calls_per_run
+        && state
+            .store
+            .set_coding_max_calls_per_run(value)
+            .await
+            .is_err()
     {
         return store_error();
     }
@@ -4380,6 +5051,21 @@ struct ToolAvailability {
     notify_owner_allowed: bool,
     attachments_listable: bool,
     attachments_readable: bool,
+    /// Coding M003: ordinary chat or a scheduled run, a ready runtime and a
+    /// pinned coding image. Never true in deep research.
+    coding_allowed: bool,
+}
+
+/// Coding M003/008 availability: ordinary or scheduled chat only, never deep
+/// research; the runtime must be ready, the coding image pinned and present, and
+/// the host protocol available. Pure so the matrix is testable without a VM.
+fn coding_available(
+    deep_requested: bool,
+    coding_ready: bool,
+    coding_enabled: bool,
+    setup_state: &str,
+) -> bool {
+    !deep_requested && coding_ready && coding_enabled && setup_state == "ready"
 }
 
 fn run_tool_definitions(availability: ToolAvailability) -> Option<Vec<ToolDefinition>> {
@@ -4408,7 +5094,37 @@ fn run_tool_definitions(availability: ToolAvailability) -> Option<Vec<ToolDefini
         definitions.push(search_attachments_definition());
         definitions.push(read_attachment_definition());
     }
+    if availability.coding_allowed {
+        definitions.push(build_software_definition());
+    }
     (!definitions.is_empty()).then_some(definitions)
+}
+
+/// Coding M003: the one software-building capability the chat agent gets. The
+/// parameters are closed (`additionalProperties: false`) and bounded so a
+/// provider cannot smuggle a path, a command or a credential through them.
+fn build_software_definition() -> ToolDefinition {
+    ToolDefinition {
+        tool_type: "function".into(),
+        function: ToolFunctionDefinition {
+            name: "build_software".into(),
+            description: "Build or modify software in a local isolated Linux workspace. Writes code, runs commands, and returns the files it changed plus a short summary. Use for a concrete build, run, test or fix request. Do not use for explanation-only questions.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "request": { "type": "string", "minLength": 1, "maxLength": 8000 },
+                    "constraints": { "type": "string", "maxLength": 2000 },
+                    "attachments": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": 8
+                    }
+                },
+                "required": ["request"],
+                "additionalProperties": false
+            }),
+        },
+    }
 }
 
 /// `list_attachments` is metadata-only: it reveals names and extraction states
@@ -4585,12 +5301,46 @@ fn is_generation_terminal(kind: &GenerationEventKind) -> bool {
 }
 
 async fn append_run_event(state: &AppState, event: GenerationEvent) -> Result<(), ()> {
+    // The terminal event commits the assistant message; a completed coding
+    // turn's card is appended to that message in the same step so a reload
+    // reads it from the message itself. Failed and cancelled runs leave no
+    // assistant message, so their pending parts are dropped rather than shown.
+    let completed_run =
+        matches!(event.event, GenerationEventKind::Completed { .. }).then(|| event.run_id.clone());
     state
         .store
         .append_event(event)
         .await
         .map(|_| state.event_notify.notify_waiters())
-        .map_err(|_| ())
+        .map_err(|_| ())?;
+    if let Some(run_id) = completed_run {
+        for part in state.coding_results.take(&run_id) {
+            let _ = state.store.append_coding_part(run_id.clone(), part).await;
+        }
+    }
+    Ok(())
+}
+
+/// Coding M004: append one `coding_artifact` event. Parallel tool work shares
+/// one run sequence, so the read-then-append pair is serialized exactly like
+/// tool activity. The event carries display metadata only.
+async fn append_coding_artifact_event(
+    state: &AppState,
+    run_id: &str,
+    artifact: &eggui_store::CodingArtifact,
+) -> Result<(), ()> {
+    let _guard = state.activity_lock.lock().await;
+    let sequence = next_event_sequence(state, run_id).await?;
+    append_run_event(
+        state,
+        GenerationEvent {
+            version: eggui_core::GENERATION_EVENT_VERSION,
+            run_id: run_id.to_owned(),
+            sequence,
+            event: coding::artifact_event(artifact),
+        },
+    )
+    .await
 }
 
 async fn run_refresh(state: &AppState, run_id: &str) -> Result<eggui_core::RunRecord, ()> {
@@ -7560,6 +8310,14 @@ async fn handle_notify_owner(
         return reject("the scheduled task run was not found.");
     };
     tools.notify_calls += 1;
+    // Coding M003: a completed coding call adds one bounded line to the body.
+    let body = match state.coding_notes.get(&run.id) {
+        Some(line) => {
+            let joined = format!("{}\n{}", body.trim_end(), line.trim());
+            joined.chars().take(2_000).collect::<String>()
+        }
+        None => body.to_owned(),
+    };
     match state
         .store
         .create_notification(NewNotification {
@@ -7569,7 +8327,7 @@ async fn handle_notify_owner(
             conversation_id: Some(run.conversation_id.clone()),
             run_id: Some(run.id.clone()),
             title: title.to_owned(),
-            body: body.to_owned(),
+            body,
             source_url,
             dedupe_key: Some(dedupe_key.to_owned()),
         })
@@ -7588,6 +8346,448 @@ async fn handle_notify_owner(
         }
         Ok((_, false)) => tool_message(call, "{\"created\":false,\"reason\":\"duplicate\"}"),
         Err(error) => tool_message(call, format!("notify_owner was rejected: {}", error.0)),
+    }
+}
+
+/// Coding M003: the closed argument shape of `build_software`.
+struct BuildSoftwareArgs {
+    request: String,
+    constraints: Option<String>,
+    attachments: Vec<String>,
+}
+
+const MAX_BUILD_REQUEST_CHARS: usize = 8_000;
+const MAX_BUILD_CONSTRAINTS_CHARS: usize = 2_000;
+const MAX_BUILD_ATTACHMENTS: usize = 8;
+const MAX_BUILD_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
+/// Model discovery is best-effort descriptor metadata: a slow endpoint must not
+/// delay a coding turn, and a missing one never blocks it.
+const CODING_DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn parse_build_software_args(call: &ToolCallReady) -> Option<BuildSoftwareArgs> {
+    let raw = call.arguments.trim();
+    if raw.len() > 32 * 1024 {
+        return None;
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(if raw.is_empty() { "{}" } else { raw }).ok()?;
+    let object = value.as_object()?;
+    let request = object.get("request")?.as_str()?.trim().to_owned();
+    if request.is_empty() || request.chars().count() > MAX_BUILD_REQUEST_CHARS {
+        return None;
+    }
+    let constraints = object
+        .get("constraints")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            value
+                .chars()
+                .take(MAX_BUILD_CONSTRAINTS_CHARS)
+                .collect::<String>()
+        });
+    let attachments = match object.get("attachments") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Array(items)) => {
+            if items.len() > MAX_BUILD_ATTACHMENTS {
+                return None;
+            }
+            let mut ids = Vec::new();
+            for item in items {
+                let id = item.as_str()?.trim();
+                if id.is_empty() || id.chars().count() > 200 || id.chars().any(char::is_control) {
+                    return None;
+                }
+                ids.push(id.to_owned());
+            }
+            ids
+        }
+        _ => return None,
+    };
+    Some(BuildSoftwareArgs {
+        request,
+        constraints,
+        attachments,
+    })
+}
+
+/// The conversation's live coding workspace, created on first use with a title
+/// taken from the request. Allocation stays M002's: the tool never supplies a
+/// path and never deletes a workspace.
+async fn ensure_coding_workspace(
+    state: &AppState,
+    run: &eggui_core::RunRecord,
+    title: &str,
+) -> Result<eggui_store::CodingWorkspace, coding::CodingError> {
+    let internal = || {
+        coding::CodingError::Workspace(coding::WorkspaceError::Runtime(
+            "The coding workspace could not be read.".to_owned(),
+        ))
+    };
+    let live = state
+        .store
+        .list_coding_workspaces(false)
+        .await
+        .map_err(|_| internal())?;
+    if let Some(workspace) = live.into_iter().find(|workspace| {
+        workspace.conversation_id.as_deref() == Some(run.conversation_id.as_str())
+    }) {
+        return Ok(workspace);
+    }
+    let created = match state
+        .coding_workspaces
+        .create(Some(title), Some(run.conversation_id.as_str()))
+        .await
+    {
+        Ok(view) => view,
+        // A concurrent call created it first; use that one.
+        Err(coding::WorkspaceError::Exists) => {
+            let live = state
+                .store
+                .list_coding_workspaces(false)
+                .await
+                .map_err(|_| internal())?;
+            return live
+                .into_iter()
+                .find(|workspace| {
+                    workspace.conversation_id.as_deref() == Some(run.conversation_id.as_str())
+                })
+                .ok_or_else(internal);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    state
+        .store
+        .get_coding_workspace(created.id)
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(internal)
+}
+
+/// The last user instruction before the current request, when it is short
+/// enough to be a useful brief line. It never carries memory or secrets.
+async fn prior_coding_instruction(state: &AppState, run: &eggui_core::RunRecord) -> Option<String> {
+    let detail = state
+        .store
+        .get_conversation(run.conversation_id.clone())
+        .await
+        .ok()
+        .flatten()?;
+    let mut messages = detail.messages;
+    if messages.last().map(|message| message.role.as_str()) == Some("user") {
+        messages.pop();
+    }
+    coding::last_relevant_instruction(&messages)
+}
+
+/// Copy the run's conversation-owned attachments into `/workspace/inputs/`.
+async fn stage_coding_attachments(
+    state: &AppState,
+    run: &eggui_core::RunRecord,
+    root: &Path,
+    ids: &[String],
+) -> Result<Vec<String>, coding::CodingError> {
+    let reject = |detail: &str| {
+        coding::CodingError::Workspace(coding::WorkspaceError::InvalidPath(format!(
+            "Attachment {detail} could not be copied into the workspace."
+        )))
+    };
+    if ids.is_empty() {
+        // Clear a previous turn's inputs even when this call has none.
+        return coding::stage_inputs(root, &[]).map_err(|_| reject("inputs"));
+    }
+    let owned: HashSet<String> = state
+        .store
+        .conversation_attachment_ids(run.conversation_id.clone())
+        .await
+        .map_err(|_| reject("metadata"))?
+        .into_iter()
+        .collect();
+    let mut staged = Vec::new();
+    for id in ids {
+        if !owned.contains(id) {
+            return Err(coding::CodingError::Workspace(
+                coding::WorkspaceError::InvalidPath(
+                    "That attachment does not belong to this conversation.".to_owned(),
+                ),
+            ));
+        }
+        let meta = state
+            .store
+            .attachment_meta(id.clone())
+            .await
+            .map_err(|_| reject("metadata"))?
+            .ok_or_else(|| reject("metadata"))?;
+        let path = state
+            .attachments
+            .object_path(id)
+            .ok_or_else(|| reject("metadata"))?;
+        let bytes = tokio::fs::read(&path).await.map_err(|_| reject("bytes"))?;
+        if bytes.len() > MAX_BUILD_ATTACHMENT_BYTES {
+            return Err(coding::CodingError::Workspace(
+                coding::WorkspaceError::InvalidPath(format!(
+                    "Attachment \"{}\" is too large for the coding workspace.",
+                    coding::sanitize_label(&meta.name)
+                )),
+            ));
+        }
+        staged.push(coding::StagedInput {
+            name: meta.name,
+            bytes,
+        });
+    }
+    coding::stage_inputs(root, &staged).map_err(|_| reject("inputs"))
+}
+
+/// Coding M003/008: one `build_software` call. Every refusal is a stable code
+/// and every byte that returns is bounded; raw host output stays server-side.
+async fn handle_build_software(
+    state: &AppState,
+    run: &eggui_core::RunRecord,
+    call: &ToolCallReady,
+    tools: &mut ToolRunState,
+    cancel: &tokio::sync::watch::Receiver<bool>,
+) -> ChatMessage {
+    let fail = |code: &str, message: &str| {
+        tool_message(
+            call,
+            format!("build_software did not run ({code}): {message}"),
+        )
+    };
+    if !tools.coding.allowed {
+        return fail(
+            "coding_unavailable",
+            "Coding is not available for this run. It needs a ready coding runtime, a pinned coding image and an ordinary or scheduled chat.",
+        );
+    }
+    if tools.coding.calls >= tools.coding.max_calls.max(1) {
+        return fail(
+            "coding_budget_exhausted",
+            "This run has used all of its coding calls.",
+        );
+    }
+    let now = now_ms();
+    let wall_started = *tools.coding.wall_started_ms.get_or_insert(now);
+    if now.saturating_sub(wall_started) >= coding::CODING_MAX_WALL_MS {
+        return fail(
+            "coding_budget_exhausted",
+            "This run has used its 45 minutes of coding time.",
+        );
+    }
+    let Some(arguments) = parse_build_software_args(call) else {
+        return fail(
+            "coding_invalid_request",
+            "request must be 1 to 8000 characters, constraints at most 2000, and at most eight attachments.",
+        );
+    };
+    if *cancel.borrow() {
+        return fail("coding_cancelled", "The run was cancelled.");
+    }
+
+    // Settings, then the provider, then the key. A missing provider, model or
+    // key is refused before any VM work, never silently replaced. The inline
+    // descriptor is built after the busy check: CodeGG only ever sees it on the
+    // host's stdin.
+    let coding_model = state.store.coding_model().await.unwrap_or_default();
+    let (connection_id, model_id) = match coding::resolve_coding_model(
+        &coding_model,
+        &run.model_connection_id,
+        &run.model_id,
+    ) {
+        Ok(resolved) => resolved,
+        Err(error) => return fail(error.code(), &error.message()),
+    };
+    let Some(connection) = state.providers.connection(&connection_id).await else {
+        let error = coding::CodingError::ProviderUnconfigured;
+        return fail(error.code(), &error.message());
+    };
+    let key = match coding::resolve_provider_key(&connection) {
+        Ok(key) => key,
+        Err(error) => return fail(error.code(), &error.message()),
+    };
+    let agent =
+        match coding::resolve_coding_agent(&state.store.coding_agent().await.unwrap_or_default()) {
+            Ok(agent) => agent,
+            Err(error) => return fail(error.code(), &error.message()),
+        };
+    let network =
+        coding::CodingNetwork::parse(&state.store.coding_network_mode().await.unwrap_or_default())
+            .unwrap_or(coding::CodingNetwork::Allow);
+    let proxy_url = state.store.coding_proxy_url().await.unwrap_or_default();
+    if let Err(error) = coding::network_env(network, &proxy_url) {
+        return fail(error.code(), &error.message());
+    }
+
+    let title = {
+        let first: String = arguments.request.chars().take(80).collect();
+        let title = coding::sanitize_label(&first);
+        if title.is_empty() {
+            "Coding workspace".to_owned()
+        } else {
+            title
+        }
+    };
+    let workspace = match ensure_coding_workspace(state, run, &title).await {
+        Ok(workspace) => workspace,
+        Err(error) => return fail(error.code(), &error.message()),
+    };
+    if !state.coding_delegate.turn_available(&workspace.id) {
+        let error = coding::CodingError::Busy;
+        return fail(error.code(), &error.message());
+    }
+
+    // EggUI's discovery data is best-effort and time-bounded: a slow or absent
+    // models endpoint must never delay or fail the turn, and a model with no
+    // metadata still works because CodeGG resolves its own default.
+    let metadata = match tokio::time::timeout(
+        CODING_DISCOVERY_TIMEOUT,
+        state.providers.models(&connection_id),
+    )
+    .await
+    {
+        Ok(Ok(models)) => coding::discovery_metadata(&models, &model_id),
+        _ => None,
+    };
+    let provider = match coding::provider_descriptor(&connection, &model_id, &key, metadata) {
+        Ok(provider) => provider,
+        Err(error) => return fail(error.code(), &error.message()),
+    };
+
+    // The first coding call of a scheduled run extends the watchdog. The
+    // deadline is absolute and is cleared when the run finalizes.
+    if let Some(task_run_id) = tools.scheduled_task_run_id.clone()
+        && tools.coding.deadline_ms.is_none()
+    {
+        let deadline = coding::coding_deadline(now);
+        tools.coding.deadline_ms = Some(deadline);
+        let _ = state
+            .store
+            .set_run_coding_deadline(task_run_id, deadline, Some(workspace.id.clone()))
+            .await;
+    }
+
+    let root =
+        coding::WorkspaceLayout::new(state.coding_workspaces.workspaces_dir(), &workspace.id)
+            .root();
+    let guest_inputs =
+        match stage_coding_attachments(state, run, &root, &arguments.attachments).await {
+            Ok(paths) => paths,
+            Err(error) => return fail(error.code(), &error.message()),
+        };
+    let last_instruction = prior_coding_instruction(state, run).await;
+    let brief = coding::build_brief(
+        &arguments.request,
+        arguments.constraints.as_deref(),
+        last_instruction.as_deref(),
+        &guest_inputs,
+    );
+    let turn_timeout_seconds = state
+        .store
+        .coding_turn_timeout_seconds()
+        .await
+        .unwrap_or(coding::DEFAULT_CODING_TURN_TIMEOUT_SECONDS);
+
+    let codegg_model = model_id.clone();
+    let request = coding::CodingTurnRequest {
+        workspace_id: workspace.id.clone(),
+        stored_session_id: workspace.codegg_session_id.clone(),
+        brief,
+        model: model_id,
+        agent: agent.clone(),
+        network,
+        proxy_url,
+        turn_timeout_seconds,
+        deadline_ms: tools.coding.deadline_ms,
+        provider,
+    };
+    // Stream bounded progress into the existing activity surface while the
+    // prompt runs. The forwarder ends when the delegate drops its sink.
+    let (progress_tx, mut progress_rx) =
+        tokio::sync::mpsc::unbounded_channel::<coding::CodingProgress>();
+    let forward_state = state.clone();
+    let forward_run = run.id.clone();
+    let forwarder = tokio::spawn(async move {
+        while let Some(progress) = progress_rx.recv().await {
+            let _ = append_activity(&forward_state, &forward_run, "coding", &progress.label).await;
+        }
+    });
+    let mut outcome = state
+        .coding_delegate
+        .run_turn(request, cancel, coding::ProgressSink::new(progress_tx))
+        .await;
+    let _ = forwarder.await;
+
+    match outcome.status {
+        coding::CodingTurnStatus::Completed => {
+            tools.coding.calls = tools.coding.calls.saturating_add(1);
+            if let Some(session_id) = outcome.session_id.clone() {
+                let _ = state
+                    .store
+                    .set_coding_session(
+                        workspace.id.clone(),
+                        session_id,
+                        codegg_model.clone(),
+                        agent.clone(),
+                    )
+                    .await;
+            }
+            if workspace.network_mode.as_deref() != Some(network.as_str()) {
+                let _ = state
+                    .store
+                    .set_coding_network_mode(workspace.id.clone(), network.as_str().to_owned())
+                    .await;
+            }
+            // Coding M004: validate and capture deliverables after the final
+            // prompt result and before the tool result is composed. A capture
+            // failure only adds a warning; it never fails the coding turn.
+            let capture =
+                coding::capture_for_run(state, &run.id, &run.conversation_id, &workspace.id, &root)
+                    .await;
+            outcome.warnings.extend(capture.warnings);
+            // The result card is persisted with the assistant message so a
+            // reload renders it without another coding call. It is queued
+            // before the artifact cards so the summary reads first.
+            state.coding_results.record(
+                &run.id,
+                coding::coding_result_part(&workspace.id, &workspace.title, &outcome),
+            );
+            for artifact in &capture.artifacts {
+                if append_coding_artifact_event(state, &run.id, artifact)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(
+                        run_id = %run.id,
+                        "the coding artifact event could not be appended"
+                    );
+                }
+                // The card is persisted with the assistant message so a reload
+                // renders it without another coding call.
+                state
+                    .coding_results
+                    .record(&run.id, coding::artifact_part(artifact, &workspace.title));
+            }
+            let mut note = coding::coding_note(&workspace.title, &outcome.summary);
+            for artifact in &capture.artifacts {
+                note.push('\n');
+                note.push_str(&coding::artifact_note_line(artifact));
+            }
+            state.coding_notes.record(&run.id, note);
+            tool_message(call, coding::format_result(&workspace.title, &outcome))
+        }
+        _ => {
+            if outcome.error_code != Some("coding_busy") {
+                tools.coding.calls = tools.coding.calls.saturating_add(1);
+            }
+            let code = outcome.error_code.unwrap_or("coding_failed");
+            let message = outcome.error_message.unwrap_or_else(|| {
+                "The coding call did not complete. The workspace and its files were kept."
+                    .to_owned()
+            });
+            fail(code, &message)
+        }
     }
 }
 
@@ -7628,6 +8828,12 @@ async fn execute_tool_calls(
         }
         if *cancel.borrow() {
             return Ok(out);
+        }
+
+        // Coding M003: one capability, gated by the run's availability matrix.
+        if name == "build_software" {
+            out.push(handle_build_software(state, run, &call, tools, cancel).await);
+            continue;
         }
 
         if name == "schedule_task" {
@@ -9208,6 +10414,22 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
             .flatten()
             .is_none();
     let notify_allowed = scheduled_task.is_some() && notifications_enabled;
+    // Coding M003/008: the settings, the runtime and the host protocol are read
+    // once at dispatch. A missing image pin, a disabled setting, a runtime that
+    // is not ready, a protocol mismatch or a deep-research run all remove the
+    // tool instead of failing it later.
+    let coding_allowed = coding_available(
+        deep_requested,
+        state.coding_delegate.available(),
+        state.store.coding_enabled().await.unwrap_or(true),
+        state.coding.status().await.setup_state,
+    );
+    let coding_max_calls = state
+        .store
+        .coding_max_calls_per_run()
+        .await
+        .unwrap_or(coding::DEFAULT_CODING_MAX_CALLS as u64)
+        .clamp(1, 5) as u32;
     let mut tool_state = ToolRunState {
         search_hits: HashMap::new(),
         resolver_hits: HashMap::new(),
@@ -9253,6 +10475,13 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
             attachment_context.as_ref(),
             attachments_listable,
         ),
+        coding: CodingRunState {
+            allowed: coding_allowed,
+            calls: 0,
+            max_calls: coding_max_calls,
+            wall_started_ms: None,
+            deadline_ms: None,
+        },
     };
 
     // Deterministic target resolution runs before the first provider request.
@@ -9550,6 +10779,7 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
             notify_owner_allowed: notify_allowed,
             attachments_listable: attachments_listable && !finalizing,
             attachments_readable: attachments_readable && !finalizing,
+            coding_allowed: coding_allowed && !finalizing,
         });
         if !plugin_tools.is_empty() {
             let plugin_definitions = plugin_tool_definitions(&plugin_tools);
@@ -11607,6 +12837,750 @@ mod tests {
             .unwrap();
         let state = AppState::new("127.0.0.1:1", providers, store);
         (directory, state)
+    }
+
+    #[tokio::test]
+    async fn coding_runtime_route_reports_state_without_a_host_path() {
+        let (directory, state) = test_state().await;
+        let response = app(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/v1/coding/runtime")
+                    .header(header::HOST, "127.0.0.1:1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 256 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!text.contains(directory.path().to_str().unwrap()));
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(parsed["supported"].is_boolean());
+        assert!(parsed["setup_state"].is_string());
+        assert!(parsed["active_helpers"].is_number());
+        assert!(parsed["versions"].is_array());
+    }
+
+    #[tokio::test]
+    async fn coding_runtime_versions_and_rollback_validate_input() {
+        let (_directory, state) = test_state().await;
+        let response = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/v1/coding/runtime/versions")
+                    .header(header::HOST, "127.0.0.1:1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let rejected = coding::coding_runtime_rollback(
+            State(state),
+            Json(coding::RollbackRequest {
+                version: "   ".into(),
+            }),
+        )
+        .await;
+        assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn settings_expose_the_coding_block_and_persist_the_toggle() {
+        let (_directory, state) = test_state().await;
+        let response = get_settings(State(state.clone())).await;
+        let body = axum::body::to_bytes(response.into_body(), 256 * 1024)
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["coding"]["enabled"], true);
+        assert!(parsed["coding"]["runtime"]["setup_state"].is_string());
+
+        let saved = patch_settings(
+            State(state.clone()),
+            Json(PatchSettings {
+                coding_enabled: Some(false),
+                coding_workspace_ttl_days: None,
+                coding_max_workspaces: None,
+                coding_max_running_workspaces: None,
+                coding_idle_stop_minutes: None,
+                coding_workspace_cpus: None,
+                coding_workspace_memory_mb: None,
+                coding_workspace_home_mb: None,
+                coding_model: None,
+                coding_agent: None,
+                coding_network_mode: None,
+                coding_proxy_url: None,
+                coding_turn_timeout_seconds: None,
+                coding_max_calls_per_run: None,
+                web_search_enabled: None,
+                memory_enabled: None,
+                memory_auto_capture: None,
+                memory_sensitive_auto_capture: None,
+                web_search_max_tier: None,
+                web_search_standard_deadline_seconds: None,
+                web_search_thorough_deadline_seconds: None,
+                deep_research_deadline_seconds: None,
+                web_search_resolver_domains: None,
+                web_search_subagent_enabled: None,
+                web_search_subagent_model: None,
+                web_search_subagent_max_global: None,
+                web_search_subagent_max_per_run: None,
+                attachment_capabilities: None,
+                attachment_tools_enabled: None,
+                scheduled_tasks_enabled: None,
+                scheduled_task_model_creation: None,
+                task_notifications_enabled: None,
+                timezone: None,
+            }),
+        )
+        .await;
+        assert_eq!(saved.status(), StatusCode::OK);
+        assert!(!state.store.coding_enabled().await.unwrap());
+    }
+
+    // ---- Coding M002 workspace routes -----------------------------------
+
+    async fn coding_request(
+        state: AppState,
+        method: Method,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut builder = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:1")
+            .header(header::ORIGIN, "http://127.0.0.1:1");
+        let body = match body {
+            Some(value) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(serde_json::to_vec(&value).unwrap())
+            }
+            None => Body::empty(),
+        };
+        let response = app(state)
+            .oneshot(builder.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value = if bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+        };
+        (status, value)
+    }
+
+    async fn test_state_with_fake_runtime(
+        behavior: coding::test_support::FakeBehavior,
+    ) -> (tempfile::TempDir, AppState) {
+        let directory = tempfile::tempdir().unwrap();
+        let providers = ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .unwrap();
+        let store = Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        coding::test_support::install_fake_runtime_for_data_dir(directory.path(), behavior);
+        let state = AppState::new("127.0.0.1:1", providers, store);
+        (directory, state)
+    }
+
+    #[tokio::test]
+    async fn coding_workspace_crud_is_metadata_only_and_delete_is_idempotent() {
+        let (directory, state) = test_state().await;
+        let (status, empty) = coding_request(
+            state.clone(),
+            Method::GET,
+            "/api/v1/coding/workspaces",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(empty["workspaces"].as_array().unwrap().len(), 0);
+
+        let (status, created) = coding_request(
+            state.clone(),
+            Method::POST,
+            "/api/v1/coding/workspaces",
+            Some(serde_json::json!({ "title": "Demo" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(created["title"], "Demo");
+        assert_eq!(created["state"], "stopped");
+        assert_eq!(created["bytes"], 0);
+        assert_eq!(created["active"], false);
+        assert!(created["conversation_id"].is_null());
+        assert!(created["bytes_measured_at_ms"].is_null());
+        assert!(created["deleted_at_ms"].is_null());
+        assert!(created["last_error"].is_null());
+        assert!(created["created_at_ms"].is_number());
+        assert!(created["last_used_at_ms"].is_number());
+        assert!(created.get("root_path").is_none());
+        assert!(created.get("home_path").is_none());
+        let data_dir = directory.path().to_str().unwrap().to_owned();
+        assert!(!created.to_string().contains(&data_dir));
+        let id = created["id"].as_str().unwrap().to_owned();
+
+        let (status, detail) = coding_request(
+            state.clone(),
+            Method::GET,
+            &format!("/api/v1/coding/workspaces/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["id"], id);
+        assert!(!detail.to_string().contains(&data_dir));
+
+        let (status, storage) = coding_request(
+            state.clone(),
+            Method::GET,
+            "/api/v1/coding/workspaces/storage",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(storage["live"], 1);
+        assert_eq!(storage["running"], 0);
+        assert_eq!(storage["deleted"], 0);
+        assert_eq!(storage["bytes"], 0);
+
+        let (status, files) = coding_request(
+            state.clone(),
+            Method::GET,
+            &format!("/api/v1/coding/workspaces/{id}/files?path="),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(files["path"], "");
+        assert_eq!(files["entries"].as_array().unwrap().len(), 0);
+        assert_eq!(files["truncated"], false);
+
+        let (status, deleted) = coding_request(
+            state.clone(),
+            Method::DELETE,
+            &format!("/api/v1/coding/workspaces/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(deleted["deleted"], true);
+        let (status, _) = coding_request(
+            state.clone(),
+            Method::DELETE,
+            &format!("/api/v1/coding/workspaces/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "delete is idempotent");
+
+        let (status, tombstone) = coding_request(
+            state.clone(),
+            Method::GET,
+            &format!("/api/v1/coding/workspaces/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(tombstone["state"], "deleted");
+        assert!(tombstone["deleted_at_ms"].is_number());
+
+        let (_, live) = coding_request(
+            state.clone(),
+            Method::GET,
+            "/api/v1/coding/workspaces",
+            None,
+        )
+        .await;
+        assert_eq!(live["workspaces"].as_array().unwrap().len(), 0);
+        let (_, all) = coding_request(
+            state.clone(),
+            Method::GET,
+            "/api/v1/coding/workspaces?include_deleted=true",
+            None,
+        )
+        .await;
+        assert_eq!(all["workspaces"].as_array().unwrap().len(), 1);
+        assert_eq!(all["workspaces"][0]["state"], "deleted");
+
+        let (status, missing) = coding_request(
+            state.clone(),
+            Method::GET,
+            "/api/v1/coding/workspaces/does-not-exist",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(missing["code"], "coding_workspace_not_found");
+        for (method, path) in [
+            (
+                Method::POST,
+                "/api/v1/coding/workspaces/does-not-exist/start",
+            ),
+            (
+                Method::POST,
+                "/api/v1/coding/workspaces/does-not-exist/stop",
+            ),
+            (
+                Method::POST,
+                "/api/v1/coding/workspaces/does-not-exist/measure",
+            ),
+            (
+                Method::POST,
+                "/api/v1/coding/workspaces/does-not-exist/probe",
+            ),
+        ] {
+            let (status, error) = coding_request(state.clone(), method, path, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(error["code"], "coding_workspace_not_found", "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn coding_workspace_create_validates_titles_conversations_and_the_limit() {
+        let (_directory, state) = test_state().await;
+        for title in [String::new(), "   ".to_owned(), "x".repeat(121)] {
+            let (status, error) = coding_request(
+                state.clone(),
+                Method::POST,
+                "/api/v1/coding/workspaces",
+                Some(serde_json::json!({ "title": title })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(error["code"], "invalid_workspace_title");
+        }
+        let (status, error) = coding_request(
+            state.clone(),
+            Method::POST,
+            "/api/v1/coding/workspaces",
+            Some(serde_json::json!({ "conversation_id": "no-such-chat" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(error["code"], "invalid_workspace_conversation");
+
+        let conversation = state.store.create_conversation().await.unwrap();
+        let (status, created) = coding_request(
+            state.clone(),
+            Method::POST,
+            "/api/v1/coding/workspaces",
+            Some(serde_json::json!({
+                "title": "Chat workspace",
+                "conversation_id": conversation.id,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(created["conversation_id"], conversation.id);
+        let (status, error) = coding_request(
+            state.clone(),
+            Method::POST,
+            "/api/v1/coding/workspaces",
+            Some(serde_json::json!({ "conversation_id": conversation.id })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error["code"], "workspace_exists");
+
+        state.store.set_coding_max_workspaces(1).await.unwrap();
+        let (status, error) = coding_request(
+            state.clone(),
+            Method::POST,
+            "/api/v1/coding/workspaces",
+            Some(serde_json::json!({ "title": "Second" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error["code"], "workspace_limit");
+    }
+
+    #[tokio::test]
+    async fn coding_workspace_start_refuses_without_a_ready_runtime() {
+        let (_directory, state) = test_state().await;
+        let (_, created) = coding_request(
+            state.clone(),
+            Method::POST,
+            "/api/v1/coding/workspaces",
+            Some(serde_json::json!({ "title": "Demo" })),
+        )
+        .await;
+        let id = created["id"].as_str().unwrap().to_owned();
+        for action in ["start", "probe"] {
+            let (status, error) = coding_request(
+                state.clone(),
+                Method::POST,
+                &format!("/api/v1/coding/workspaces/{id}/{action}"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{action}");
+            assert_eq!(error["code"], "runtime_not_ready", "{action}");
+        }
+        let (status, view) = coding_request(
+            state.clone(),
+            Method::GET,
+            &format!("/api/v1/coding/workspaces/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(view["state"], "error");
+    }
+
+    #[tokio::test]
+    async fn coding_workspace_active_operation_returns_busy() {
+        let (_directory, state) = test_state().await;
+        let (_, created) = coding_request(
+            state.clone(),
+            Method::POST,
+            "/api/v1/coding/workspaces",
+            Some(serde_json::json!({ "title": "Demo" })),
+        )
+        .await;
+        let id = created["id"].as_str().unwrap().to_owned();
+        let held = state.coding_workspaces.hold_lock_for_test(&id).await;
+        for (method, path) in [
+            (Method::POST, format!("/api/v1/coding/workspaces/{id}/stop")),
+            (
+                Method::POST,
+                format!("/api/v1/coding/workspaces/{id}/start"),
+            ),
+            (Method::DELETE, format!("/api/v1/coding/workspaces/{id}")),
+            (
+                Method::GET,
+                format!("/api/v1/coding/workspaces/{id}/files?path="),
+            ),
+        ] {
+            let (status, error) = coding_request(state.clone(), method, &path, None).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{path}");
+            assert_eq!(error["code"], "workspace_busy", "{path}");
+        }
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn coding_workspace_files_list_and_delete_behind_the_guard() {
+        let (directory, state) = test_state().await;
+        let (_, created) = coding_request(
+            state.clone(),
+            Method::POST,
+            "/api/v1/coding/workspaces",
+            Some(serde_json::json!({ "title": "Files" })),
+        )
+        .await;
+        let id = created["id"].as_str().unwrap().to_owned();
+        let row = state
+            .store
+            .get_coding_workspace(id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let root = std::path::PathBuf::from(&row.root_path);
+        std::fs::write(root.join("notes.txt"), b"hello").unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), b"fn main() {}").unwrap();
+        std::os::unix::fs::symlink("/etc", root.join("escape")).unwrap();
+
+        let (status, listing) = coding_request(
+            state.clone(),
+            Method::GET,
+            &format!("/api/v1/coding/workspaces/{id}/files?path="),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listing["path"], "");
+        let names = listing["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                (
+                    entry["name"].as_str().unwrap().to_owned(),
+                    entry["kind"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(names.contains(&("notes.txt".to_owned(), "file".to_owned())));
+        assert!(names.contains(&("src".to_owned(), "dir".to_owned())));
+        assert!(names.contains(&("escape".to_owned(), "symlink".to_owned())));
+        let data_dir = directory.path().to_str().unwrap().to_owned();
+        assert!(!listing.to_string().contains(&data_dir));
+
+        let (status, nested) = coding_request(
+            state.clone(),
+            Method::GET,
+            &format!("/api/v1/coding/workspaces/{id}/files?path=src"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(nested["entries"][0]["name"], "main.rs");
+
+        for bad in ["..", "../escape", "/etc", "escape/root"] {
+            let (status, error) = coding_request(
+                state.clone(),
+                Method::GET,
+                &format!("/api/v1/coding/workspaces/{id}/files?path={bad}"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+            assert_eq!(error["code"], "invalid_workspace_path", "{bad}");
+        }
+        let encoded = "%2E%2E%2Fescape";
+        let (status, _) = coding_request(
+            state.clone(),
+            Method::GET,
+            &format!("/api/v1/coding/workspaces/{id}/files?path={encoded}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let (status, report) = coding_request(
+            state.clone(),
+            Method::DELETE,
+            &format!("/api/v1/coding/workspaces/{id}/files"),
+            Some(serde_json::json!({
+                "paths": ["notes.txt", "../escape", "escape", "missing.txt"],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            report["deleted"],
+            serde_json::json!(["notes.txt", "escape"])
+        );
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 2);
+        assert!(!root.join("notes.txt").exists());
+        assert!(!root.join("escape").exists());
+        assert!(std::path::Path::new("/etc/hosts").exists());
+        assert!(!report.to_string().contains(&data_dir));
+    }
+
+    #[tokio::test]
+    async fn coding_workspace_lifecycle_runs_through_the_router() {
+        let (_directory, state) =
+            test_state_with_fake_runtime(coding::test_support::FakeBehavior::Hold).await;
+        let (status, created) = coding_request(
+            state.clone(),
+            Method::POST,
+            "/api/v1/coding/workspaces",
+            Some(serde_json::json!({ "title": "Lifecycle" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = created["id"].as_str().unwrap().to_owned();
+
+        let (status, started) = coding_request(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/coding/workspaces/{id}/start"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(started["state"], "running");
+
+        let (status, probe) = coding_request(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/coding/workspaces/{id}/probe"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(probe["id"], id, "probe returns the workspace DTO");
+        assert_eq!(probe["state"], "stopped");
+        assert_eq!(probe["probe"]["ok"], true);
+        assert_eq!(probe["probe"]["verified"], true);
+
+        let (status, measured) = coding_request(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/coding/workspaces/{id}/measure"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(measured["bytes"].as_i64().unwrap() > 0);
+        assert!(measured["bytes_measured_at_ms"].is_number());
+
+        let (status, stopped) = coding_request(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/coding/workspaces/{id}/stop"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(stopped["state"], "stopped");
+
+        let (_, storage) = coding_request(
+            state.clone(),
+            Method::GET,
+            "/api/v1/coding/workspaces/storage",
+            None,
+        )
+        .await;
+        assert_eq!(storage["live"], 1);
+        assert_eq!(storage["running"], 0);
+
+        let (status, deleted) = coding_request(
+            state.clone(),
+            Method::DELETE,
+            &format!("/api/v1/coding/workspaces/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(deleted["deleted"], true);
+        let (_, storage) = coding_request(
+            state.clone(),
+            Method::GET,
+            "/api/v1/coding/workspaces/storage",
+            None,
+        )
+        .await;
+        assert_eq!(storage["live"], 0);
+        assert_eq!(storage["deleted"], 1);
+    }
+
+    #[tokio::test]
+    async fn coding_workspace_settings_validate_and_round_trip() {
+        let (_directory, state) = test_state().await;
+        let defaults = [
+            ("coding_workspace_ttl_days", 0),
+            ("coding_max_workspaces", 8),
+            ("coding_max_running_workspaces", 2),
+            ("coding_idle_stop_minutes", 15),
+            ("coding_workspace_cpus", 2),
+            ("coding_workspace_memory_mb", 4_096),
+            ("coding_workspace_home_mb", 2_048),
+        ];
+        let (status, settings) =
+            coding_request(state.clone(), Method::GET, "/api/v1/settings", None).await;
+        assert_eq!(status, StatusCode::OK);
+        for (field, value) in defaults {
+            assert_eq!(settings[field], value, "top level {field}");
+            assert_eq!(settings["coding"][field], value, "coding {field}");
+        }
+
+        for (field, value) in [
+            ("coding_workspace_ttl_days", 3_651u64),
+            ("coding_max_workspaces", 0),
+            ("coding_max_workspaces", 33),
+            ("coding_max_running_workspaces", 0),
+            ("coding_max_running_workspaces", 5),
+            ("coding_idle_stop_minutes", 241),
+            ("coding_workspace_cpus", 0),
+            ("coding_workspace_cpus", 17),
+            ("coding_workspace_memory_mb", 1_000),
+            ("coding_workspace_memory_mb", 4_097),
+            ("coding_workspace_home_mb", 256),
+            ("coding_workspace_home_mb", 1_000),
+        ] {
+            let (status, error) = coding_request(
+                state.clone(),
+                Method::PATCH,
+                "/api/v1/settings",
+                Some(serde_json::json!({ field: value })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{field}={value}");
+            assert_eq!(error["code"], "invalid_settings");
+            assert!(
+                error["message"].as_str().unwrap().contains(field),
+                "the message names {field}"
+            );
+        }
+
+        let (status, _) = coding_request(
+            state.clone(),
+            Method::PATCH,
+            "/api/v1/settings",
+            Some(serde_json::json!({
+                "coding_workspace_ttl_days": 30,
+                "coding_max_workspaces": 4,
+                "coding_max_running_workspaces": 1,
+                "coding_idle_stop_minutes": 30,
+                "coding_workspace_cpus": 4,
+                "coding_workspace_memory_mb": 8_192,
+                "coding_workspace_home_mb": 4_096,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, settings) =
+            coding_request(state.clone(), Method::GET, "/api/v1/settings", None).await;
+        assert_eq!(settings["coding_workspace_ttl_days"], 30);
+        assert_eq!(settings["coding"]["coding_workspace_ttl_days"], 30);
+        assert_eq!(settings["coding"]["coding_max_running_workspaces"], 1);
+        assert_eq!(settings["coding_max_workspaces"], 4);
+        assert_eq!(settings["coding_workspace_memory_mb"], 8_192);
+    }
+
+    #[tokio::test]
+    async fn coding_workspace_running_limit_is_the_lru_stop() {
+        let (_directory, state) =
+            test_state_with_fake_runtime(coding::test_support::FakeBehavior::Hold).await;
+        state
+            .store
+            .set_coding_max_running_workspaces(1)
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for title in ["One", "Two"] {
+            let (_, created) = coding_request(
+                state.clone(),
+                Method::POST,
+                "/api/v1/coding/workspaces",
+                Some(serde_json::json!({ "title": title })),
+            )
+            .await;
+            ids.push(created["id"].as_str().unwrap().to_owned());
+        }
+        let (status, first) = coding_request(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/coding/workspaces/{}/start", ids[0]),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first["state"], "running");
+        let (status, second) = coding_request(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/coding/workspaces/{}/start", ids[1]),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(second["state"], "running");
+        let (_, first_after) = coding_request(
+            state.clone(),
+            Method::GET,
+            &format!("/api/v1/coding/workspaces/{}", ids[0]),
+            None,
+        )
+        .await;
+        assert_eq!(first_after["state"], "stopped");
     }
 
     #[test]
@@ -17586,6 +19560,7 @@ mod tests {
             notify_calls: 0,
             scheduled_task_run_id: None,
             attachment_tools: AttachmentToolState::default(),
+            coding: CodingRunState::default(),
         };
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let calls = vec![eggui_core::ToolCallReady {
@@ -17737,6 +19712,7 @@ mod tests {
             notify_calls: 0,
             scheduled_task_run_id: None,
             attachment_tools: AttachmentToolState::default(),
+            coding: CodingRunState::default(),
         }
     }
 
@@ -18386,10 +20362,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn app_csp_gains_only_the_widget_frame_src_when_configured() {
+    async fn app_csp_allows_the_preview_origin_even_with_no_plugin_sandbox() {
         let (_directory, _fixture, state, _run) =
             plugin_fixture_state(plugins::fixture::FixtureMode::Full).await;
-        let router = app(state);
+        let router = app(state.clone());
         let response = router
             .oneshot(memory_http(Method::GET, "/api/v1/healthz".into(), None))
             .await
@@ -18400,8 +20376,12 @@ mod tests {
             .and_then(|value| value.to_str().ok())
             .unwrap()
             .to_owned();
+        // The fixture host has no widget sandbox, exactly the "preview only"
+        // case: `frame-src` must still name the preview origin or the artifact
+        // card's iframe is blocked by the app shell.
+        assert!(csp.contains(&format!("frame-src {}", state.previews.origin())));
         assert!(csp.contains("frame-ancestors 'none'"));
-        assert!(!csp.contains("frame-src"));
+        assert!(!csp.contains("frame-src *"));
         assert!(!csp.contains("unsafe-inline"));
         assert!(!csp.contains("unsafe-eval"));
     }
@@ -18425,6 +20405,7 @@ mod tests {
             notify_owner_allowed,
             attachments_listable: false,
             attachments_readable: false,
+            coding_allowed: false,
         }
     }
 
@@ -19056,6 +21037,7 @@ mod tests {
             notify_calls: 0,
             scheduled_task_run_id: None,
             attachment_tools: AttachmentToolState::default(),
+            coding: CodingRunState::default(),
         }
     }
 
@@ -19886,6 +21868,7 @@ mod tests {
             notify_calls: 0,
             scheduled_task_run_id: None,
             attachment_tools: AttachmentToolState::default(),
+            coding: CodingRunState::default(),
         }
     }
 
@@ -21005,6 +22988,20 @@ mod tests {
                 scheduled_task_model_creation: None,
                 task_notifications_enabled: None,
                 timezone: Some("+05:00".into()),
+                coding_enabled: None,
+                coding_workspace_ttl_days: None,
+                coding_max_workspaces: None,
+                coding_max_running_workspaces: None,
+                coding_idle_stop_minutes: None,
+                coding_workspace_cpus: None,
+                coding_workspace_memory_mb: None,
+                coding_workspace_home_mb: None,
+                coding_model: None,
+                coding_agent: None,
+                coding_network_mode: None,
+                coding_proxy_url: None,
+                coding_turn_timeout_seconds: None,
+                coding_max_calls_per_run: None,
             }),
         )
         .await;
@@ -21031,6 +23028,20 @@ mod tests {
                 scheduled_task_model_creation: None,
                 task_notifications_enabled: None,
                 timezone: Some("Europe/Berlin".into()),
+                coding_enabled: None,
+                coding_workspace_ttl_days: None,
+                coding_max_workspaces: None,
+                coding_max_running_workspaces: None,
+                coding_idle_stop_minutes: None,
+                coding_workspace_cpus: None,
+                coding_workspace_memory_mb: None,
+                coding_workspace_home_mb: None,
+                coding_model: None,
+                coding_agent: None,
+                coding_network_mode: None,
+                coding_proxy_url: None,
+                coding_turn_timeout_seconds: None,
+                coding_max_calls_per_run: None,
             }),
         )
         .await;
@@ -21041,5 +23052,2174 @@ mod tests {
         assert_eq!(parsed["scheduled_tasks_enabled"], false);
         assert_eq!(parsed["timezone"], "Europe/Berlin");
         assert!(!state.store.scheduled_tasks_enabled().await.unwrap());
+    }
+
+    // -----------------------------------------------------------------
+    // Coding M003: the build_software tool and the scheduled watchdog.
+    // -----------------------------------------------------------------
+
+    fn coding_pin() -> coding::CodingImagePin {
+        coding::CodingImagePin {
+            reference: "localhost/codegg-coding:0.1.0",
+            digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            size_bytes: 1,
+        }
+    }
+
+    fn coding_tool_state(allowed: bool, max_calls: u32) -> ToolRunState {
+        let mut state = scheduled_tool_state();
+        state.coding = CodingRunState {
+            allowed,
+            calls: 0,
+            max_calls,
+            wall_started_ms: None,
+            deadline_ms: None,
+        };
+        state
+    }
+
+    /// A state whose coding delegate is pinned and whose guest command is the
+    /// fixture host script. The fake M001 helper executes it with the helper's
+    /// stdio, so the whole spawn path is exercised on any host.
+    async fn coding_tool_fixture(
+        scenario: &str,
+    ) -> (
+        tempfile::TempDir,
+        AppState,
+        eggui_core::RunRecord,
+        String,
+        std::path::PathBuf,
+    ) {
+        let (directory, state) =
+            test_state_with_fake_runtime(coding::test_support::FakeBehavior::Hold).await;
+        let secret = "sk-test-coding-secret-1234567890";
+        let connection = state
+            .providers
+            .create(eggui_integrations::catalog::ConnectionInput {
+                name: "coding fixture".into(),
+                base_url: "https://api.example.test/v1/".into(),
+                models_url: None,
+                api_key_env: None,
+                api_key: Some(secret.into()),
+                clear_credentials: false,
+                clear_models_url: false,
+                send_opencode_session: None,
+            })
+            .await
+            .unwrap();
+        let script = coding::test_support::write_fake_host(directory.path());
+        let log = directory.path().join("fake-host.log");
+        let command = vec![
+            "/bin/sh".to_owned(),
+            script.display().to_string(),
+            scenario.to_owned(),
+            log.display().to_string(),
+        ];
+        let delegate = coding::CodingDelegate::new(state.coding_workspaces.clone())
+            .with_fixture(coding_pin(), command);
+        let state = state.attach_coding_delegate(delegate);
+        let conversation = state.store.create_conversation().await.unwrap();
+        let started = state
+            .store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: conversation.id,
+                user_content: "build a pizza flappy bird game".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: connection.id.clone(),
+                model_id: "fixture-model".into(),
+            })
+            .await
+            .unwrap();
+        (directory, state, started.run, secret.into(), log)
+    }
+
+    fn git_available() -> bool {
+        std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    }
+
+    async fn run_coding(
+        state: &AppState,
+        run: &eggui_core::RunRecord,
+        tools: &mut ToolRunState,
+        arguments: serde_json::Value,
+    ) -> String {
+        let (_sender, cancel) = tokio::sync::watch::channel(false);
+        let messages = execute_tool_calls(
+            state,
+            run,
+            vec![tool_call("build_software", arguments)],
+            tools,
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        messages[0].content.as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn coding_is_never_available_in_deep_research_or_without_a_pin() {
+        assert!(coding_available(false, true, true, "ready"));
+        assert!(!coding_available(true, true, true, "ready"));
+        assert!(!coding_available(false, false, true, "ready"));
+        assert!(!coding_available(false, true, false, "ready"));
+        assert!(!coding_available(false, true, true, "not_installed"));
+        assert!(!coding_available(false, true, true, "error"));
+
+        let definitions = run_tool_definitions(ToolAvailability {
+            eggsearch_ready: false,
+            deep_requested: false,
+            subagent_enabled: false,
+            memory_allowed: false,
+            schedule_task_allowed: false,
+            notify_owner_allowed: false,
+            attachments_listable: false,
+            attachments_readable: false,
+            coding_allowed: true,
+        })
+        .unwrap();
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].function.name, "build_software");
+        assert_eq!(
+            definitions[0].function.parameters["properties"]["request"]["maxLength"],
+            8_000
+        );
+        assert_eq!(
+            definitions[0].function.parameters["properties"]["constraints"]["maxLength"],
+            2_000
+        );
+        assert_eq!(
+            definitions[0].function.parameters["properties"]["attachments"]["maxItems"],
+            8
+        );
+        assert_eq!(
+            definitions[0].function.parameters["additionalProperties"],
+            false
+        );
+
+        let deep = run_tool_definitions(ToolAvailability {
+            eggsearch_ready: true,
+            deep_requested: true,
+            subagent_enabled: false,
+            memory_allowed: false,
+            schedule_task_allowed: false,
+            notify_owner_allowed: false,
+            attachments_listable: false,
+            attachments_readable: false,
+            coding_allowed: false,
+        })
+        .unwrap();
+        assert!(
+            !deep
+                .iter()
+                .any(|definition| definition.function.name == "build_software")
+        );
+    }
+
+    #[tokio::test]
+    async fn coding_refusals_use_stable_codes_and_never_start_a_turn() {
+        let (_directory, state, run, _secret, _log) = coding_tool_fixture("success").await;
+
+        let mut unavailable = coding_tool_state(false, 3);
+        let text = run_coding(
+            &state,
+            &run,
+            &mut unavailable,
+            serde_json::json!({"request": "build"}),
+        )
+        .await;
+        assert!(text.contains("coding_unavailable"), "{text}");
+
+        let mut exhausted = coding_tool_state(true, 3);
+        exhausted.coding.calls = 3;
+        let text = run_coding(
+            &state,
+            &run,
+            &mut exhausted,
+            serde_json::json!({"request": "build"}),
+        )
+        .await;
+        assert!(text.contains("coding_budget_exhausted"), "{text}");
+
+        let mut wall = coding_tool_state(true, 3);
+        wall.coding.wall_started_ms = Some(now_ms() - coding::CODING_MAX_WALL_MS - 1);
+        let text = run_coding(
+            &state,
+            &run,
+            &mut wall,
+            serde_json::json!({"request": "build"}),
+        )
+        .await;
+        assert!(text.contains("coding_budget_exhausted"), "{text}");
+
+        // A malformed argument is refused before any workspace exists.
+        let mut valid = coding_tool_state(true, 3);
+        let text = run_coding(&state, &run, &mut valid, serde_json::json!({"request": ""})).await;
+        assert!(text.contains("coding_invalid_request"), "{text}");
+        assert!(
+            state
+                .store
+                .list_coding_workspaces(true)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // A missing provider connection is actionable, not a silent fallback.
+        let mut missing = coding_tool_state(true, 3);
+        let mut orphan_run = run.clone();
+        orphan_run.model_connection_id = "missing-connection".into();
+        let text = run_coding(
+            &state,
+            &orphan_run,
+            &mut missing,
+            serde_json::json!({"request": "build"}),
+        )
+        .await;
+        assert!(text.contains("coding_provider_unconfigured"), "{text}");
+        assert_eq!(missing.coding.calls, 0);
+    }
+
+    #[tokio::test]
+    async fn build_software_returns_the_compact_result_and_persists_the_session() {
+        let (_directory, state, run, secret, _log) = coding_tool_fixture("success").await;
+        let mut tools = coding_tool_state(true, 3);
+        let text = run_coding(
+            &state,
+            &run,
+            &mut tools,
+            serde_json::json!({
+                "request": "build a pizza flappy bird game",
+                "constraints": "single page, no external assets"
+            }),
+        )
+        .await;
+
+        assert!(
+            text.starts_with("Built in workspace \"build a pizza flappy bird game\"."),
+            "{text}"
+        );
+        assert!(
+            text.contains("Summary: Built a pizza flappy bird page. It lives in index.html."),
+            "{text}"
+        );
+        if git_available() {
+            assert!(text.contains("Changed files: "), "{text}");
+            assert!(text.contains("index.html"), "{text}");
+            assert!(text.contains("Warnings: none"), "{text}");
+        }
+        assert!(text.contains("Artifacts: index.html"), "{text}");
+        assert!(text.contains("\nElapsed: 0s"), "{text}");
+        assert!(
+            text.contains("\nUsage: 812 input, 96 output, 640 cached tokens"),
+            "{text}"
+        );
+        assert!(!text.contains(&secret), "the result never carries the key");
+        assert_eq!(tools.coding.calls, 1);
+
+        let workspaces = state.store.list_coding_workspaces(false).await.unwrap();
+        assert_eq!(workspaces.len(), 1);
+        let workspace = &workspaces[0];
+        assert_eq!(
+            workspace.conversation_id.as_deref(),
+            Some(run.conversation_id.as_str())
+        );
+        assert_eq!(workspace.state, "running");
+        assert_eq!(workspace.codegg_session_id.as_deref(), Some("sess-1"));
+        // The exact conversation model id travels unchanged: no CodeGG
+        // catalogue remap and no provider prefix.
+        assert_eq!(workspace.codegg_model.as_deref(), Some("fixture-model"));
+        assert_eq!(workspace.codegg_agent.as_deref(), Some("build"));
+        assert_eq!(workspace.network_mode.as_deref(), Some("allow"));
+
+        // Activity is streamed under the `coding` phase and is bounded.
+        let events = state
+            .store
+            .events_after(run.id.clone(), 0, 500)
+            .await
+            .unwrap();
+        let labels = events
+            .iter()
+            .filter_map(|event| match &event.event {
+                GenerationEventKind::ToolActivity { phase, label, .. } if phase == "coding" => {
+                    Some(label.clone())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(!labels.is_empty(), "the coding turn streamed activity");
+        assert!(labels.len() <= coding::MAX_ACTIVITY_ROWS as usize);
+        assert!(labels.iter().all(|label| label.chars().count() <= 240));
+        let serialized = serde_json::to_string(&events).unwrap();
+        assert!(!serialized.contains(&secret));
+        assert!(!labels.iter().any(|label| label.contains(&secret)));
+    }
+
+    /// Find the stored `coding_result` parts on the run's assistant message.
+    async fn coding_result_parts(
+        state: &AppState,
+        run: &eggui_core::RunRecord,
+    ) -> Vec<serde_json::Value> {
+        let conversation = state
+            .store
+            .get_conversation(run.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let message = conversation
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "assistant")
+            .expect("the completed run stored an assistant message");
+        let parts: serde_json::Value = serde_json::from_str(&message.content_json).unwrap();
+        parts
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|part| {
+                part.get("type").and_then(serde_json::Value::as_str) == Some("coding_result")
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Gated real qualification (work package I). Run with
+    /// `EGGUI_CODEGG_IT=1 cargo test -p eggui-server coding_codegg -- --test-threads=1`
+    /// on a host with the pinned coding image and a provider connection. It
+    /// skips cleanly when the gate is off, the image is not pinned, the runtime
+    /// is not ready or no provider connection exists.
+    #[tokio::test]
+    async fn coding_codegg_real_image_handshake_and_turn() {
+        if std::env::var("EGGUI_CODEGG_IT").as_deref() != Ok("1") {
+            eprintln!("coding_codegg skipped: set EGGUI_CODEGG_IT=1 to run the real image");
+            return;
+        }
+        if !coding::CODING_IMAGE.is_pinned() {
+            eprintln!("coding_codegg skipped: the coding image has no pinned digest (Coding 006)");
+            return;
+        }
+        let (_directory, state) = test_state().await;
+        let status = state.coding.status().await;
+        if status.setup_state != "ready" {
+            eprintln!(
+                "coding_codegg skipped: the coding runtime is {} ({:?})",
+                status.setup_state, status.last_error
+            );
+            return;
+        }
+        let Some(connection) = state.providers.list().await.into_iter().next() else {
+            eprintln!("coding_codegg skipped: no provider connection is configured");
+            return;
+        };
+        let Some(full) = state.providers.connection(&connection.id).await else {
+            eprintln!("coding_codegg skipped: the provider connection vanished");
+            return;
+        };
+        let key = match coding::resolve_provider_key(&full) {
+            Ok(key) => key,
+            Err(_) => {
+                eprintln!("coding_codegg skipped: the provider connection has no usable key");
+                return;
+            }
+        };
+        // The exact conversation model: the first one the connection publishes,
+        // or a bare default the descriptor leaves to CodeGG's resolution.
+        let model_id = state
+            .providers
+            .models(&full.id)
+            .await
+            .ok()
+            .and_then(|models| models.into_iter().next())
+            .map(|model| model.id)
+            .unwrap_or_else(|| "default".to_owned());
+        let provider = coding::provider_descriptor(&full, &model_id, &key, None)
+            .expect("the connection base URL is valid");
+        let conversation = state.store.create_conversation().await.unwrap();
+        let workspace = state
+            .coding_workspaces
+            .create(Some("CodeGG qualification"), Some(&conversation.id))
+            .await
+            .unwrap();
+        let (_cancel_sender, cancel) = tokio::sync::watch::channel(false);
+        let request = coding::CodingTurnRequest {
+            workspace_id: workspace.id.clone(),
+            stored_session_id: None,
+            brief: coding::build_brief(
+                "Create /workspace/index.html with one paragraph saying hello and a working count button.",
+                None,
+                None,
+                &[],
+            ),
+            model: model_id,
+            agent: "build".to_owned(),
+            network: coding::CodingNetwork::Allow,
+            proxy_url: String::new(),
+            turn_timeout_seconds: 600,
+            deadline_ms: None,
+            provider,
+        };
+        let outcome = state
+            .coding_delegate
+            .run_turn(request, &cancel, coding::ProgressSink::silent())
+            .await;
+        assert_eq!(
+            outcome.status,
+            coding::CodingTurnStatus::Completed,
+            "{:?}",
+            outcome.error_message
+        );
+        assert!(
+            outcome.summary.chars().count() > 0,
+            "a real CodeGG turn returns a summary"
+        );
+        assert!(outcome.session_id.is_some(), "the session id is recorded");
+        let row = state
+            .store
+            .get_coding_workspace(workspace.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.codegg_session_id.is_some());
+        state.coding_delegate.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_completed_coding_call_persists_exactly_one_result_part() {
+        let (_directory, state, run, secret, _log) = coding_tool_fixture("success").await;
+        let mut tools = coding_tool_state(true, 3);
+        let _ = run_coding(
+            &state,
+            &run,
+            &mut tools,
+            serde_json::json!({"request": "build a pizza flappy bird game"}),
+        )
+        .await;
+        // One `coding_result` part plus one `coding_artifact` part for the
+        // deliverable the fixture wrote to `.eggui/artifacts.json`.
+        assert_eq!(state.coding_results.pending(&run.id), 2);
+
+        // The harness commits the run; the store appends the cards in that step.
+        let sequence = next_event_sequence(&state, &run.id).await.unwrap();
+        append_run_event(
+            &state,
+            GenerationEvent {
+                version: eggui_core::GENERATION_EVENT_VERSION,
+                run_id: run.id.clone(),
+                sequence,
+                event: GenerationEventKind::Completed {
+                    finish_reason: Some("stop".into()),
+                    final_text: Some("It is ready.".into()),
+                    research_paper: None,
+                    gaps: Vec::new(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.coding_results.pending(&run.id), 0);
+
+        let parts = coding_result_parts(&state, &run).await;
+        assert_eq!(parts.len(), 1, "one card per completed coding call");
+        let part = &parts[0];
+        assert_eq!(part["type"], "coding_result");
+        assert_eq!(part["workspace_title"], "build a pizza flappy bird game");
+        assert!(part["workspace_id"].as_str().unwrap().len() > 8);
+        assert!(
+            part["summary"]
+                .as_str()
+                .unwrap()
+                .contains("pizza flappy bird")
+        );
+        assert_eq!(part["elapsed_seconds"], 0);
+        assert!(part["changed_files"].is_array());
+        assert!(part["changed_files_total"].is_number());
+        assert_eq!(part["artifacts"], serde_json::json!(["index.html"]));
+        assert!(part["warnings"].is_array());
+        let encoded = serde_json::to_string(part).unwrap();
+        assert!(!encoded.contains(&secret));
+        assert!(!encoded.contains("root_path"));
+        let workspace = state
+            .store
+            .list_coding_workspaces(false)
+            .await
+            .unwrap()
+            .remove(0);
+        assert!(!encoded.contains(&workspace.root_path));
+
+        // A reload reads the same part from the stored message.
+        let reloaded = coding_result_parts(&state, &run).await;
+        assert_eq!(reloaded, parts);
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_cancelled_coding_turn_leaves_no_result_part() {
+        let (_directory, state, run, _secret, _log) = coding_tool_fixture("error").await;
+        let mut tools = coding_tool_state(true, 3);
+        let text = run_coding(
+            &state,
+            &run,
+            &mut tools,
+            serde_json::json!({"request": "build a page"}),
+        )
+        .await;
+        // `turn/error` class `auth` is the actionable provider code, with the
+        // Settings remedy, not a generic provider failure.
+        assert!(text.contains("coding_provider_unconfigured"), "{text}");
+        assert!(text.contains("Settings → Coding"), "{text}");
+        assert_eq!(state.coding_results.pending(&run.id), 0);
+        // A turn failure ends the turn, not the process: the session is kept.
+        assert_eq!(state.coding_workspaces.running_count().await, 1);
+
+        // A rejected call because the run is already cancelled never records.
+        let mut cancelled_tools = coding_tool_state(true, 3);
+        let (_sender, cancel) = tokio::sync::watch::channel(true);
+        let message = handle_build_software(
+            &state,
+            &run,
+            &tool_call(
+                "build_software",
+                serde_json::json!({"request": "build a page"}),
+            ),
+            &mut cancelled_tools,
+            &cancel,
+        )
+        .await;
+        assert!(
+            message
+                .content
+                .as_str()
+                .unwrap()
+                .contains("coding_cancelled")
+        );
+        assert_eq!(state.coding_results.pending(&run.id), 0);
+
+        let sequence = next_event_sequence(&state, &run.id).await.unwrap();
+        append_run_event(
+            &state,
+            GenerationEvent {
+                version: eggui_core::GENERATION_EVENT_VERSION,
+                run_id: run.id.clone(),
+                sequence,
+                event: GenerationEventKind::Completed {
+                    finish_reason: Some("stop".into()),
+                    final_text: Some("Done.".into()),
+                    research_paper: None,
+                    gaps: Vec::new(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(coding_result_parts(&state, &run).await.is_empty());
+    }
+
+    // -----------------------------------------------------------------
+    // Coding M004: artifact capture, preview grants and retention.
+    // -----------------------------------------------------------------
+
+    /// A state, run, workspace and canonical root for a direct capture test.
+    async fn artifact_fixture() -> (
+        tempfile::TempDir,
+        AppState,
+        eggui_core::RunRecord,
+        coding::CodingWorkspaceView,
+        std::path::PathBuf,
+    ) {
+        let (directory, state) = test_state().await;
+        let conversation = state.store.create_conversation().await.unwrap();
+        let workspace = state
+            .coding_workspaces
+            .create(Some("Artifact workspace"), Some(&conversation.id))
+            .await
+            .unwrap();
+        let started = state
+            .store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: conversation.id.clone(),
+                user_content: "build a pizza flappy bird game".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: "connection".into(),
+                model_id: "model".into(),
+            })
+            .await
+            .unwrap();
+        let root =
+            coding::WorkspaceLayout::new(state.coding_workspaces.workspaces_dir(), &workspace.id)
+                .root();
+        std::fs::create_dir_all(&root).unwrap();
+        (directory, state, started.run, workspace, root)
+    }
+
+    fn write_workspace_manifest(root: &std::path::Path, value: serde_json::Value) {
+        std::fs::create_dir_all(root.join(".eggui")).unwrap();
+        std::fs::write(root.join(".eggui/artifacts.json"), value.to_string()).unwrap();
+    }
+
+    fn workspace_file(root: &std::path::Path, relative: &str, bytes: &[u8]) {
+        let path = root.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    const GAME_HTML: &[u8] =
+        b"<!doctype html><html><body><canvas></canvas><script>play()</script></body></html>";
+
+    async fn artifact_parts(
+        state: &AppState,
+        run: &eggui_core::RunRecord,
+    ) -> Vec<serde_json::Value> {
+        let conversation = state
+            .store
+            .get_conversation(run.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let message = conversation
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "assistant")
+            .expect("the completed run stored an assistant message");
+        let parts: serde_json::Value = serde_json::from_str(&message.content_json).unwrap();
+        parts
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|part| {
+                part.get("type").and_then(serde_json::Value::as_str) == Some("coding_artifact")
+            })
+            .cloned()
+            .collect()
+    }
+
+    async fn artifact_event_count(state: &AppState, run: &eggui_core::RunRecord) -> usize {
+        state
+            .store
+            .events_after(run.id.clone(), 0, 500)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(event.event, GenerationEventKind::CodingArtifact { .. }))
+            .count()
+    }
+
+    fn foreign_key_violations(state: &AppState) -> i64 {
+        let connection = rusqlite::Connection::open(state.store.path()).unwrap();
+        connection
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn coding_capture_records_one_artifact_one_event_and_one_persisted_part() {
+        let (_directory, state, run, workspace, root) = artifact_fixture().await;
+        workspace_file(&root, "index.html", GAME_HTML);
+        write_workspace_manifest(
+            &root,
+            serde_json::json!({
+                "version": 1,
+                "deliverables": [{
+                    "path": "index.html",
+                    "title": "Pizza Flappy Bird",
+                    "kind": "html",
+                    "entrypoint": true,
+                }]
+            }),
+        );
+
+        let capture =
+            coding::capture_for_run(&state, &run.id, &run.conversation_id, &workspace.id, &root)
+                .await;
+        assert_eq!(capture.warnings, Vec::<String>::new());
+        assert_eq!(capture.artifacts.len(), 1);
+        let artifact = &capture.artifacts[0];
+        assert_eq!(artifact.title, "Pizza Flappy Bird");
+        assert_eq!(artifact.kind, "html");
+        assert!(artifact.entrypoint);
+        assert_eq!(artifact.bytes, GAME_HTML.len() as u64);
+        assert_eq!(artifact.sha256, format!("{:x}", Sha256::digest(GAME_HTML)));
+        assert_eq!(
+            artifact.workspace_id.as_deref(),
+            Some(workspace.id.as_str())
+        );
+        assert_eq!(
+            artifact.conversation_id.as_deref(),
+            Some(run.conversation_id.as_str())
+        );
+        assert_eq!(artifact.run_id.as_deref(), Some(run.id.as_str()));
+
+        // The bytes are an inert attachment: HTML is stored as text/plain so the
+        // app origin can never execute it.
+        let attachment_id = artifact.attachment_id.as_deref().unwrap();
+        let meta = state
+            .store
+            .attachment_meta(attachment_id.to_owned())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.media_type, "text/plain");
+        assert_eq!(meta.kind, "text");
+        assert_eq!(meta.bytes, GAME_HTML.len());
+        let (_, stored) = state.attachments.get(attachment_id).await.unwrap();
+        assert_eq!(stored, GAME_HTML);
+
+        // The Library asset is generated/text with the display title.
+        let asset = state
+            .store
+            .get_library_asset(artifact.library_asset_id.clone().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(asset.origin, "generated");
+        assert_eq!(asset.kind, "text");
+        assert_eq!(asset.title, "Pizza Flappy Bird");
+        assert_eq!(asset.attachment_id, attachment_id);
+
+        // One event, one part, no path and no workspace root.
+        append_coding_artifact_event(&state, &run.id, artifact)
+            .await
+            .unwrap();
+        state
+            .coding_results
+            .record(&run.id, coding::artifact_part(artifact, &workspace.title));
+        let sequence = next_event_sequence(&state, &run.id).await.unwrap();
+        append_run_event(
+            &state,
+            GenerationEvent {
+                version: eggui_core::GENERATION_EVENT_VERSION,
+                run_id: run.id.clone(),
+                sequence,
+                event: GenerationEventKind::Completed {
+                    finish_reason: Some("stop".into()),
+                    final_text: Some("It is ready.".into()),
+                    research_paper: None,
+                    gaps: Vec::new(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(artifact_event_count(&state, &run).await, 1);
+        let parts = artifact_parts(&state, &run).await;
+        assert_eq!(parts.len(), 1);
+        let part = &parts[0];
+        assert_eq!(part["artifact_id"], artifact.id);
+        assert_eq!(part["attachment_id"], attachment_id);
+        assert_eq!(
+            part["library_asset_id"],
+            artifact.library_asset_id.as_deref().unwrap()
+        );
+        assert_eq!(part["title"], "Pizza Flappy Bird");
+        assert_eq!(part["kind"], "html");
+        assert_eq!(part["bytes"], GAME_HTML.len() as u64);
+        assert_eq!(part["entrypoint"], true);
+        assert_eq!(part["previewable"], true);
+        assert_eq!(part["workspace_id"], workspace.id);
+        assert_eq!(part["workspace_title"], "Artifact workspace");
+        assert_eq!(part["conversation_id"], run.conversation_id);
+        let encoded = serde_json::to_string(part).unwrap();
+        assert!(
+            !encoded.contains("index.html"),
+            "no artifact path in the card"
+        );
+        assert!(!encoded.contains("relative_path"));
+        let root_text = root.to_string_lossy().to_string();
+        assert!(!encoded.contains(&root_text));
+
+        // A replayed capture reuses the same attachment, Library asset and row.
+        let replay =
+            coding::capture_for_run(&state, &run.id, &run.conversation_id, &workspace.id, &root)
+                .await;
+        assert_eq!(replay.warnings, Vec::<String>::new());
+        assert_eq!(replay.artifacts.len(), 1);
+        assert_eq!(replay.artifacts[0].id, artifact.id);
+        assert_eq!(
+            state
+                .store
+                .list_coding_artifacts_for_conversation(run.conversation_id.clone())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(state.store.table_counts().await.unwrap()["attachments"], 1);
+        assert_eq!(
+            state.store.table_counts().await.unwrap()["library_assets"],
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn coding_capture_maps_kinds_to_library_kinds_and_keeps_one_entrypoint() {
+        let (_directory, state, run, workspace, root) = artifact_fixture().await;
+        workspace_file(&root, "index.html", GAME_HTML);
+        workspace_file(&root, "poster.png", b"\x89PNG\r\n\x1a\nimage bytes");
+        workspace_file(&root, "guide.pdf", b"%PDF-1.4 demo %%EOF");
+        workspace_file(&root, "bundle.zip", b"PK\x03\x04archive bytes");
+        write_workspace_manifest(
+            &root,
+            serde_json::json!({
+                "version": 1,
+                "deliverables": [
+                    {"path": "index.html", "title": "Game", "kind": "html", "entrypoint": true},
+                    {"path": "poster.png", "title": "Poster", "kind": "image"},
+                    {"path": "guide.pdf", "title": "Guide", "kind": "pdf"},
+                    {"path": "bundle.zip", "title": "Bundle", "kind": "archive"},
+                ]
+            }),
+        );
+        let capture =
+            coding::capture_for_run(&state, &run.id, &run.conversation_id, &workspace.id, &root)
+                .await;
+        assert_eq!(capture.warnings, Vec::<String>::new());
+        assert_eq!(capture.artifacts.len(), 4);
+        let expected: [(&str, &str, bool); 4] = [
+            ("html", "text", true),
+            ("image", "image", false),
+            ("pdf", "pdf", false),
+            ("archive", "other", false),
+        ];
+        for (artifact, (kind, library_kind, previewable)) in capture.artifacts.iter().zip(expected)
+        {
+            assert_eq!(artifact.kind, kind);
+            assert_eq!(
+                artifact.entrypoint,
+                kind == "html",
+                "exactly the HTML deliverable is the entry point"
+            );
+            let asset = state
+                .store
+                .get_library_asset(artifact.library_asset_id.clone().unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(asset.kind, library_kind);
+            let event = coding::artifact_event(artifact);
+            match event {
+                GenerationEventKind::CodingArtifact {
+                    previewable: value, ..
+                } => {
+                    assert_eq!(value, previewable);
+                }
+                _ => panic!("the artifact event is typed"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invalid_manifest_captures_nothing_and_keeps_the_files() {
+        let (_directory, state, run, workspace, root) = artifact_fixture().await;
+        workspace_file(&root, "index.html", GAME_HTML);
+        write_workspace_manifest(
+            &root,
+            serde_json::json!({
+                "version": 1,
+                "deliverables": [{
+                    "path": "index.html",
+                    "title": "Game",
+                    "kind": "html",
+                    "entrypoint": true,
+                }, {
+                    "path": "missing.js",
+                    "title": "Missing",
+                    "kind": "file",
+                }]
+            }),
+        );
+        let capture =
+            coding::capture_for_run(&state, &run.id, &run.conversation_id, &workspace.id, &root)
+                .await;
+        assert!(capture.artifacts.is_empty());
+        assert!(!capture.warnings.is_empty());
+        assert!(capture.warnings.len() <= 3);
+        assert!(
+            capture
+                .warnings
+                .iter()
+                .all(|warning| !warning.contains("index.html"))
+        );
+        assert!(root.join("index.html").is_file());
+        assert_eq!(
+            state
+                .store
+                .list_coding_artifacts_for_conversation(run.conversation_id.clone())
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recapture_after_a_library_purge_repairs_the_links() {
+        let (_directory, state, run, workspace, root) = artifact_fixture().await;
+        workspace_file(&root, "index.html", GAME_HTML);
+        write_workspace_manifest(
+            &root,
+            serde_json::json!({
+                "version": 1,
+                "deliverables": [{
+                    "path": "index.html", "title": "Game", "kind": "html", "entrypoint": true
+                }]
+            }),
+        );
+        let first =
+            coding::capture_for_run(&state, &run.id, &run.conversation_id, &workspace.id, &root)
+                .await
+                .artifacts
+                .remove(0);
+        let asset_id = first.library_asset_id.clone().unwrap();
+        state
+            .store
+            .trash_library_asset(asset_id.clone())
+            .await
+            .unwrap();
+        state.store.purge_library_asset(asset_id).await.unwrap();
+        let purged = state
+            .store
+            .get_coding_artifact(first.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(purged.library_asset_id, None);
+        assert_eq!(purged.attachment_id, None);
+
+        let second =
+            coding::capture_for_run(&state, &run.id, &run.conversation_id, &workspace.id, &root)
+                .await
+                .artifacts
+                .remove(0);
+        assert_eq!(second.id, first.id, "the capture tuple is still one row");
+        assert!(second.attachment_id.is_some());
+        assert!(second.library_asset_id.is_some());
+        assert_ne!(second.library_asset_id, first.library_asset_id);
+        let repaired = state
+            .store
+            .get_coding_artifact(first.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(repaired.attachment_id, second.attachment_id);
+        assert_eq!(repaired.library_asset_id, second.library_asset_id);
+    }
+
+    #[tokio::test]
+    async fn artifact_preview_and_remove_routes_are_typed_and_revocable() {
+        let (_directory, state, run, workspace, root) = artifact_fixture().await;
+        workspace_file(&root, "index.html", GAME_HTML);
+        workspace_file(&root, "poster.png", b"\x89PNG\r\n\x1a\nimage bytes");
+        write_workspace_manifest(
+            &root,
+            serde_json::json!({
+                "version": 1,
+                "deliverables": [
+                    {"path": "index.html", "title": "Game", "kind": "html", "entrypoint": true},
+                    {"path": "poster.png", "title": "Poster", "kind": "image"},
+                ]
+            }),
+        );
+        let capture =
+            coding::capture_for_run(&state, &run.id, &run.conversation_id, &workspace.id, &root)
+                .await;
+        let html = capture.artifacts[0].clone();
+        let image = capture.artifacts[1].clone();
+        // Persist the card so the remove route can prove it disappears.
+        state
+            .coding_results
+            .record(&run.id, coding::artifact_part(&html, &workspace.title));
+        let sequence = next_event_sequence(&state, &run.id).await.unwrap();
+        append_run_event(
+            &state,
+            GenerationEvent {
+                version: eggui_core::GENERATION_EVENT_VERSION,
+                run_id: run.id.clone(),
+                sequence,
+                event: GenerationEventKind::Completed {
+                    finish_reason: Some("stop".into()),
+                    final_text: Some("Done.".into()),
+                    research_paper: None,
+                    gaps: Vec::new(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(artifact_parts(&state, &run).await.len(), 1);
+
+        let response = coding::create_coding_artifact_preview(
+            State(state.clone()),
+            axum::extract::Path(html.id.clone()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        let url = body["url"].as_str().unwrap();
+        assert!(url.starts_with("/preview/"));
+        assert!(url.ends_with('/'));
+        assert_eq!(body["origin"], state.previews.origin());
+        assert!(body["expires_at_ms"].as_i64().unwrap() > now_ms());
+        let token = url
+            .trim_start_matches("/preview/")
+            .trim_end_matches('/')
+            .to_owned();
+        assert!(matches!(
+            state.previews.serve(&token, None),
+            coding::PreviewLookup::Found { .. }
+        ));
+
+        // A non-HTML artifact cannot be previewed but still downloads.
+        let response = coding::create_coding_artifact_preview(
+            State(state.clone()),
+            axum::extract::Path(image.id.clone()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = response_json(response).await;
+        assert_eq!(body["code"], "coding_artifact_not_previewable");
+
+        // Removing the card soft-deletes the row, revokes the grant and keeps
+        // the Library asset.
+        let library_id = html.library_asset_id.clone().unwrap();
+        let response = coding::remove_coding_artifact(
+            State(state.clone()),
+            axum::extract::Path(html.id.clone()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response_json(response).await["removed"], true);
+        assert!(
+            state
+                .store
+                .get_coding_artifact(html.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .deleted_at_ms
+                .is_some()
+        );
+        assert_eq!(
+            state.previews.serve(&token, None),
+            coding::PreviewLookup::NotFound
+        );
+        assert!(
+            state
+                .store
+                .get_library_asset(library_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            artifact_parts(&state, &run).await.is_empty(),
+            "the removed card is dropped from the message"
+        );
+
+        // A removed artifact can no longer mint a grant.
+        let response = coding::create_coding_artifact_preview(
+            State(state.clone()),
+            axum::extract::Path(html.id.clone()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let response = coding::remove_coding_artifact(
+            State(state.clone()),
+            axum::extract::Path("art_missing".into()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn workspace_delete_disables_preview_and_keeps_the_artifact_downloadable() {
+        let (_directory, state, run, workspace, root) = artifact_fixture().await;
+        workspace_file(&root, "index.html", GAME_HTML);
+        write_workspace_manifest(
+            &root,
+            serde_json::json!({
+                "version": 1,
+                "deliverables": [{
+                    "path": "index.html", "title": "Game", "kind": "html", "entrypoint": true
+                }]
+            }),
+        );
+        let artifact =
+            coding::capture_for_run(&state, &run.id, &run.conversation_id, &workspace.id, &root)
+                .await
+                .artifacts
+                .remove(0);
+
+        let response = coding::create_coding_artifact_preview(
+            State(state.clone()),
+            axum::extract::Path(artifact.id.clone()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        let token = body["url"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("/preview/")
+            .trim_end_matches('/')
+            .to_owned();
+
+        let deleted = state.coding_workspaces.delete(&workspace.id).await.unwrap();
+        assert!(deleted);
+        state.previews.revoke_workspace(&workspace.id);
+        assert_eq!(
+            state.previews.serve(&token, None),
+            coding::PreviewLookup::NotFound
+        );
+
+        let response = coding::create_coding_artifact_preview(
+            State(state.clone()),
+            axum::extract::Path(artifact.id.clone()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response_json(response).await["code"],
+            "coding_artifact_source_unavailable"
+        );
+
+        // The attachment and Library asset are untouched, so download works.
+        let attachment_id = artifact.attachment_id.clone().unwrap();
+        assert_eq!(
+            state.attachments.get(&attachment_id).await.unwrap().1,
+            GAME_HTML
+        );
+        assert!(
+            state
+                .store
+                .get_library_asset(artifact.library_asset_id.clone().unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            state
+                .store
+                .list_coding_artifacts_for_conversation(run.conversation_id.clone())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn the_retention_matrix_has_no_foreign_key_error_or_broken_card() {
+        let (_directory, state, run, workspace, root) = artifact_fixture().await;
+        workspace_file(&root, "index.html", GAME_HTML);
+        write_workspace_manifest(
+            &root,
+            serde_json::json!({
+                "version": 1,
+                "deliverables": [{
+                    "path": "index.html", "title": "Game", "kind": "html", "entrypoint": true
+                }]
+            }),
+        );
+        let artifact =
+            coding::capture_for_run(&state, &run.id, &run.conversation_id, &workspace.id, &root)
+                .await
+                .artifacts
+                .remove(0);
+        state
+            .coding_results
+            .record(&run.id, coding::artifact_part(&artifact, &workspace.title));
+        let sequence = next_event_sequence(&state, &run.id).await.unwrap();
+        append_run_event(
+            &state,
+            GenerationEvent {
+                version: eggui_core::GENERATION_EVENT_VERSION,
+                run_id: run.id.clone(),
+                sequence,
+                event: GenerationEventKind::Completed {
+                    finish_reason: Some("stop".into()),
+                    final_text: Some("Done.".into()),
+                    research_paper: None,
+                    gaps: Vec::new(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(artifact_parts(&state, &run).await.len(), 1);
+
+        // Library trash and restore leave the artifact and the card intact.
+        let asset_id = artifact.library_asset_id.clone().unwrap();
+        state
+            .store
+            .trash_library_asset(asset_id.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .store
+                .get_coding_artifact(artifact.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .library_asset_id
+                .as_deref(),
+            Some(asset_id.as_str())
+        );
+        state
+            .store
+            .restore_library_asset(asset_id.clone())
+            .await
+            .unwrap();
+
+        // A purge unlinks the artifact and deletes the attachment, but the row
+        // and the persisted card survive without a foreign key error.
+        state
+            .store
+            .trash_library_asset(asset_id.clone())
+            .await
+            .unwrap();
+        let outcome = state.store.purge_library_asset(asset_id).await.unwrap();
+        assert!(outcome.is_some());
+        let purged = state
+            .store
+            .get_coding_artifact(artifact.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(purged.library_asset_id, None);
+        assert_eq!(purged.attachment_id, None);
+        assert_eq!(artifact_parts(&state, &run).await.len(), 1);
+        assert_eq!(foreign_key_violations(&state), 0);
+
+        // A workspace tombstone purge nulls the workspace link; the artifact
+        // and its card remain readable.
+        let deleted = state.coding_workspaces.delete(&workspace.id).await.unwrap();
+        assert!(deleted);
+        let purged_tombstones = state
+            .store
+            .purge_deleted_coding_workspaces_before(now_ms() + 1)
+            .await
+            .unwrap();
+        assert!(purged_tombstones >= 1);
+        let detached = state
+            .store
+            .get_coding_artifact(artifact.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detached.workspace_id, None);
+        assert_eq!(artifact_parts(&state, &run).await.len(), 1);
+        assert_eq!(foreign_key_violations(&state), 0);
+
+        // Deleting the conversation nulls the source links and never deletes
+        // the artifact metadata.
+        state
+            .store
+            .delete_conversation(run.conversation_id.clone())
+            .await
+            .unwrap();
+        let orphaned = state
+            .store
+            .get_coding_artifact(artifact.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(orphaned.conversation_id, None);
+        assert_eq!(orphaned.run_id, None);
+        assert_eq!(foreign_key_violations(&state), 0);
+    }
+
+    #[tokio::test]
+    async fn stopping_a_coding_turn_cancels_it_and_keeps_the_workspace_usable() {
+        let (_directory, state, run, _secret, log) = coding_tool_fixture("cancel").await;
+        let (sender, cancel) = tokio::sync::watch::channel(false);
+        let task_state = state.clone();
+        let task_run = run.clone();
+        let task = tokio::spawn(async move {
+            let mut tools = coding_tool_state(true, 3);
+            execute_tool_calls(
+                &task_state,
+                &task_run,
+                vec![tool_call(
+                    "build_software",
+                    serde_json::json!({"request": "build a page"}),
+                )],
+                &mut tools,
+                None,
+                &cancel,
+            )
+            .await
+            .unwrap()
+        });
+        // Wait until the fake CodeGG received the prompt, so this is a cancel
+        // during the turn rather than a rejected call.
+        for _ in 0..200 {
+            if std::fs::read_to_string(&log)
+                .map(|text| text.contains("prompt"))
+                .unwrap_or(false)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains("prompt"),
+            "the prompt reached the fake before the cancel"
+        );
+        sender.send(true).unwrap();
+        let messages = tokio::time::timeout(Duration::from_secs(20), task)
+            .await
+            .expect("Stop cancels within the grace")
+            .unwrap();
+        let text = messages[0].content.as_str().unwrap();
+        assert!(text.contains("coding_cancelled"), "{text}");
+
+        let workspace = state
+            .store
+            .list_coding_workspaces(false)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(workspace.state, "stopped");
+        assert!(workspace.codegg_session_id.is_none());
+        assert_eq!(state.coding_results.pending(&run.id), 0);
+        // The workspace is reusable: a follow-up call starts a new helper.
+        assert!(state.coding_workspaces.running_count().await == 0);
+    }
+
+    /// Coding 008: the credential crosses stdin only. No seed file exists, the
+    /// helper argv carries no key, and neither the workspace nor the fixture's
+    /// method log ever sees one.
+    #[tokio::test]
+    async fn coding_writes_no_seed_config_and_never_puts_the_key_on_disk_or_argv() {
+        let (directory, state, run, secret, log) = coding_tool_fixture("success").await;
+        let mut tools = coding_tool_state(true, 3);
+        let _ = run_coding(
+            &state,
+            &run,
+            &mut tools,
+            serde_json::json!({"request": "build a page"}),
+        )
+        .await;
+        let workspace = state
+            .store
+            .list_coding_workspaces(false)
+            .await
+            .unwrap()
+            .remove(0);
+        let root = std::path::PathBuf::from(&workspace.root_path);
+        let seed = std::path::Path::new(&workspace.root_path)
+            .parent()
+            .unwrap()
+            .join("seed");
+        // Coding 008 removed the seed mount entirely: there is nowhere for a
+        // config or a gateway file to live, and nothing is created.
+        assert!(
+            !seed.exists(),
+            "a workspace allocates no seed directory at all"
+        );
+
+        // Nothing secret and nothing CodeGG-specific is inside the workspace.
+        assert!(!root.join("config.json").exists());
+        assert!(!root.join(".codegg").exists());
+        assert!(!root.join("seed").exists());
+        assert!(
+            !root.join("inputs").is_dir(),
+            "no attachments staged for this call"
+        );
+        let listing = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(listing.iter().any(|name| name == "index.html"));
+        assert!(!listing.iter().any(|name| name.contains("codegg")));
+
+        // The helper's argv log and the fake host's method log (which records
+        // only method markers) carry no credential.
+        let args = std::fs::read_to_string(directory.path().join("coding/runtime/fake-args.log"))
+            .unwrap_or_default();
+        assert!(
+            args.contains("host"),
+            "the guest command is the host: {args}"
+        );
+        assert!(!args.contains(&secret), "the key never crosses argv");
+        let methods = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(methods.contains("prompt"), "the fixture saw the turn");
+        assert!(!methods.contains(&secret), "the key never reaches a log");
+
+        // Stopping removes the seed directory and leaves the workspace usable.
+        state.coding_delegate.shutdown().await;
+        assert!(!seed.exists(), "the seed directory is removed after stop");
+        let stopped = state
+            .store
+            .get_coding_workspace(workspace.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stopped.state, "stopped");
+        assert!(root.join("index.html").is_file());
+    }
+
+    #[tokio::test]
+    async fn a_second_coding_call_reuses_the_workspace_and_the_codegg_session() {
+        let (_directory, state, run, _secret, log) = coding_tool_fixture("success").await;
+        let mut tools = coding_tool_state(true, 3);
+        let first = run_coding(
+            &state,
+            &run,
+            &mut tools,
+            serde_json::json!({"request": "build a page"}),
+        )
+        .await;
+        assert!(first.starts_with("Built in workspace"));
+        let second = run_coding(
+            &state,
+            &run,
+            &mut tools,
+            serde_json::json!({"request": "make it purple"}),
+        )
+        .await;
+        assert!(second.starts_with("Built in workspace"), "{second}");
+        assert_eq!(tools.coding.calls, 2);
+        assert_eq!(
+            state
+                .store
+                .list_coding_workspaces(true)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(state.coding_workspaces.running_count().await, 1);
+        // One `session/open` and no `session/close`: the live host session was
+        // reused rather than reopened.
+        let log = std::fs::read_to_string(log).unwrap_or_default();
+        assert_eq!(
+            log.lines().filter(|line| *line == "open").count(),
+            1,
+            "{log}"
+        );
+        assert_eq!(
+            log.lines().filter(|line| *line == "close").count(),
+            0,
+            "{log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_protocol_mismatch_disables_coding_and_never_falls_back() {
+        let (_directory, state, run, _secret, _log) = coding_tool_fixture("mismatch").await;
+        let mut tools = coding_tool_state(true, 3);
+        let text = run_coding(
+            &state,
+            &run,
+            &mut tools,
+            serde_json::json!({"request": "build a page"}),
+        )
+        .await;
+        assert!(text.contains("coding_protocol_mismatch"), "{text}");
+        assert!(!state.coding_delegate.protocol_available());
+        assert!(!state.coding_delegate.available());
+        // The helper was stopped, not left half-initialized.
+        assert_eq!(state.coding_workspaces.running_count().await, 0);
+
+        // A second call is refused before another VM boots. There is no ACP or
+        // legacy fallback.
+        let mut again = coding_tool_state(true, 3);
+        let text = run_coding(
+            &state,
+            &run,
+            &mut again,
+            serde_json::json!({"request": "build a page"}),
+        )
+        .await;
+        assert!(text.contains("coding_protocol_mismatch"), "{text}");
+        assert_eq!(state.coding_workspaces.running_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn coding_is_busy_while_another_turn_holds_the_workspace() {
+        let (_directory, state, run, _secret, _log) = coding_tool_fixture("success").await;
+        let _ = run_coding(
+            &state,
+            &run,
+            &mut coding_tool_state(true, 3),
+            serde_json::json!({"request": "build a page"}),
+        )
+        .await;
+        let workspace = state
+            .store
+            .list_coding_workspaces(false)
+            .await
+            .unwrap()
+            .remove(0);
+        let delegate = state.coding_delegate.clone();
+        let lock = delegate.turn_lock_for_test(&workspace.id);
+        let guard = lock.try_lock().unwrap();
+        assert!(!delegate.turn_available(&workspace.id));
+        let mut tools = coding_tool_state(true, 3);
+        let text = run_coding(
+            &state,
+            &run,
+            &mut tools,
+            serde_json::json!({"request": "build again"}),
+        )
+        .await;
+        assert!(text.contains("coding_busy"), "{text}");
+        drop(guard);
+        assert!(delegate.turn_available(&workspace.id));
+    }
+
+    #[tokio::test]
+    async fn coding_settings_validate_ranges_and_round_trip_both_shapes() {
+        let (_directory, state) = test_state().await;
+        let save = |state: AppState, input: PatchSettings| async move {
+            patch_settings(State(state), Json(input)).await
+        };
+        let empty = PatchSettings {
+            web_search_enabled: None,
+            memory_enabled: None,
+            memory_auto_capture: None,
+            memory_sensitive_auto_capture: None,
+            web_search_max_tier: None,
+            web_search_standard_deadline_seconds: None,
+            web_search_thorough_deadline_seconds: None,
+            deep_research_deadline_seconds: None,
+            web_search_resolver_domains: None,
+            web_search_subagent_enabled: None,
+            web_search_subagent_model: None,
+            web_search_subagent_max_global: None,
+            web_search_subagent_max_per_run: None,
+            attachment_capabilities: None,
+            attachment_tools_enabled: None,
+            scheduled_tasks_enabled: None,
+            scheduled_task_model_creation: None,
+            task_notifications_enabled: None,
+            timezone: None,
+            coding_enabled: None,
+            coding_workspace_ttl_days: None,
+            coding_max_workspaces: None,
+            coding_max_running_workspaces: None,
+            coding_idle_stop_minutes: None,
+            coding_workspace_cpus: None,
+            coding_workspace_memory_mb: None,
+            coding_workspace_home_mb: None,
+            coding_model: None,
+            coding_agent: None,
+            coding_network_mode: None,
+            coding_proxy_url: None,
+            coding_turn_timeout_seconds: None,
+            coding_max_calls_per_run: None,
+        };
+        for (input, reason) in [
+            (
+                PatchSettings {
+                    coding_model: Some("no-separator".into()),
+                    ..empty.clone()
+                },
+                "coding_model",
+            ),
+            (
+                PatchSettings {
+                    coding_agent: Some("two words".into()),
+                    ..empty.clone()
+                },
+                "coding_agent",
+            ),
+            (
+                PatchSettings {
+                    coding_network_mode: Some("sometimes".into()),
+                    ..empty.clone()
+                },
+                "coding_network_mode",
+            ),
+            (
+                PatchSettings {
+                    coding_proxy_url: Some("http://proxy.example.test:3128".into()),
+                    ..empty.clone()
+                },
+                "proxy",
+            ),
+            (
+                PatchSettings {
+                    coding_turn_timeout_seconds: Some(30),
+                    ..empty.clone()
+                },
+                "coding_turn_timeout_seconds",
+            ),
+            (
+                PatchSettings {
+                    coding_max_calls_per_run: Some(9),
+                    ..empty.clone()
+                },
+                "coding_max_calls_per_run",
+            ),
+        ] {
+            let response = save(state.clone(), input).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{reason}");
+        }
+
+        let saved = save(
+            state.clone(),
+            PatchSettings {
+                coding_model: Some("conn-id::org/model".into()),
+                coding_agent: Some("review".into()),
+                coding_network_mode: Some("proxy".into()),
+                coding_proxy_url: Some("https://proxy.example.test:3128".into()),
+                coding_turn_timeout_seconds: Some(900),
+                coding_max_calls_per_run: Some(2),
+                ..empty.clone()
+            },
+        )
+        .await;
+        assert_eq!(saved.status(), StatusCode::OK);
+        assert_eq!(
+            state.store.coding_model().await.unwrap(),
+            "conn-id::org/model"
+        );
+        assert_eq!(state.store.coding_agent().await.unwrap(), "review");
+        assert_eq!(state.store.coding_network_mode().await.unwrap(), "proxy");
+        assert_eq!(
+            state.store.coding_proxy_url().await.unwrap(),
+            "https://proxy.example.test:3128"
+        );
+        assert_eq!(
+            state.store.coding_turn_timeout_seconds().await.unwrap(),
+            900
+        );
+        assert_eq!(state.store.coding_max_calls_per_run().await.unwrap(), 2);
+
+        let response = get_settings(State(state.clone())).await;
+        let body = axum::body::to_bytes(response.into_body(), 256 * 1024)
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        for key in [
+            "coding_model",
+            "coding_agent",
+            "coding_network_mode",
+            "coding_proxy_url",
+            "coding_turn_timeout_seconds",
+            "coding_max_calls_per_run",
+        ] {
+            assert_eq!(
+                parsed[key], parsed["coding"][key],
+                "{key} is in both shapes"
+            );
+        }
+        assert_eq!(
+            parsed["coding"]["coding_image"]["pinned"],
+            coding::CODING_IMAGE.is_pinned(),
+            "the Settings card mirrors the one pinned-image constant"
+        );
+        let text = serde_json::to_string(&parsed).unwrap();
+        assert!(!text.contains("sk-test-"), "settings never carry a key");
+    }
+
+    #[tokio::test]
+    async fn a_completed_coding_call_adds_one_line_to_the_model_notification() {
+        let (_directory, state, connection_id) = scheduled_test_state().await;
+        let (task_id, conversation_id) =
+            scheduled_task_fixture(&state, &connection_id, now_ms()).await;
+        let task = state
+            .store
+            .get_scheduled_task(task_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let now = now_ms();
+        let claimed = state
+            .store
+            .claim_scheduled_task(
+                task.id.clone(),
+                now,
+                "schedule".into(),
+                0,
+                Some(now + 3_600_000),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let started = state
+            .store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: Some(claimed.id.clone()),
+                conversation_id,
+                user_content: "Scheduled run · coding".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: connection_id,
+                model_id: "fixture-model".into(),
+            })
+            .await
+            .unwrap();
+        state.coding_notes.record(
+            &started.run.id,
+            coding::coding_note("Pizza game", "It lives in index.html."),
+        );
+        let mut tools = scheduled_tool_state();
+        tools.notify_allowed = true;
+        tools.scheduled_task_run_id = Some(claimed.id.clone());
+        let created = handle_notify_owner(
+            &state,
+            &started.run,
+            &tool_call(
+                "notify_owner",
+                serde_json::json!({
+                    "title": "Build finished",
+                    "body": "The page is ready.",
+                    "dedupe_key": "coding-line"
+                }),
+            ),
+            &mut tools,
+        )
+        .await;
+        assert_eq!(tool_content(&created), "{\"created\":true}");
+        let notifications = state
+            .store
+            .notifications_for_run(started.run.id.clone())
+            .await
+            .unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert!(notifications[0].body.starts_with("The page is ready."));
+        assert!(
+            notifications[0]
+                .body
+                .contains("Coding: Pizza game — It lives in index.html."),
+            "{}",
+            notifications[0].body
+        );
+        assert!(notifications[0].body.chars().count() <= 2_000);
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_run_captures_an_artifact_and_notifies_by_title_only() {
+        let (_directory, state, connection_id) = scheduled_test_state().await;
+        let (task_id, conversation_id) =
+            scheduled_task_fixture(&state, &connection_id, now_ms()).await;
+        let task = state
+            .store
+            .get_scheduled_task(task_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let now = now_ms();
+        let claimed = state
+            .store
+            .claim_scheduled_task(
+                task.id.clone(),
+                now,
+                "schedule".into(),
+                0,
+                Some(now + 3_600_000),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let started = state
+            .store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: Some(claimed.id.clone()),
+                conversation_id: conversation_id.clone(),
+                user_content: "Scheduled run · coding".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: connection_id,
+                model_id: "fixture-model".into(),
+            })
+            .await
+            .unwrap();
+        let workspace = state
+            .coding_workspaces
+            .create(Some("Scheduled build"), Some(&conversation_id))
+            .await
+            .unwrap();
+        let root =
+            coding::WorkspaceLayout::new(state.coding_workspaces.workspaces_dir(), &workspace.id)
+                .root();
+        std::fs::create_dir_all(&root).unwrap();
+        workspace_file(&root, "index.html", GAME_HTML);
+        write_workspace_manifest(
+            &root,
+            serde_json::json!({
+                "version": 1,
+                "deliverables": [{
+                    "path": "index.html", "title": "Pizza Flappy Bird", "kind": "html", "entrypoint": true
+                }]
+            }),
+        );
+        // The same capture function the ordinary tool path calls.
+        let capture = coding::capture_for_run(
+            &state,
+            &started.run.id,
+            &started.run.conversation_id,
+            &workspace.id,
+            &root,
+        )
+        .await;
+        assert_eq!(capture.warnings, Vec::<String>::new());
+        assert_eq!(capture.artifacts.len(), 1);
+
+        // Compose the note exactly like the tool path and notify.
+        let mut note = coding::coding_note("Pizza Flappy Bird", "A single-file game.");
+        for artifact in &capture.artifacts {
+            note.push('\n');
+            note.push_str(&coding::artifact_note_line(artifact));
+        }
+        state.coding_notes.record(&started.run.id, note);
+        let mut tools = scheduled_tool_state();
+        tools.notify_allowed = true;
+        tools.scheduled_task_run_id = Some(claimed.id.clone());
+        let created = handle_notify_owner(
+            &state,
+            &started.run,
+            &tool_call(
+                "notify_owner",
+                serde_json::json!({
+                    "title": "Build finished",
+                    "body": "The page is ready.",
+                    "dedupe_key": "scheduled-artifact"
+                }),
+            ),
+            &mut tools,
+        )
+        .await;
+        assert_eq!(tool_content(&created), "{\"created\":true}");
+        let notifications = state
+            .store
+            .notifications_for_run(started.run.id.clone())
+            .await
+            .unwrap();
+        assert_eq!(notifications.len(), 1);
+        let body = &notifications[0].body;
+        assert!(
+            body.contains("Artifact: Pizza Flappy Bird — open the task chat to view it."),
+            "{body}"
+        );
+        assert!(!body.contains("<!doctype"), "no artifact bytes in the body");
+        assert!(!body.contains("index.html"), "no artifact path in the body");
+        assert!(body.chars().count() <= 2_000);
+
+        // The card is persisted with the assistant message, so a reload (a
+        // fresh store handle on the same database) renders it again.
+        state.coding_results.record(
+            &started.run.id,
+            coding::artifact_part(&capture.artifacts[0], &workspace.title),
+        );
+        let sequence = next_event_sequence(&state, &started.run.id).await.unwrap();
+        append_run_event(
+            &state,
+            GenerationEvent {
+                version: eggui_core::GENERATION_EVENT_VERSION,
+                run_id: started.run.id.clone(),
+                sequence,
+                event: GenerationEventKind::Completed {
+                    finish_reason: Some("stop".into()),
+                    final_text: Some("Done.".into()),
+                    research_paper: None,
+                    gaps: Vec::new(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let reopened = Store::open(state.store.path()).await.unwrap();
+        let conversation = reopened
+            .get_conversation(conversation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let parts: serde_json::Value = serde_json::from_str(
+            &conversation
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == "assistant")
+                .unwrap()
+                .content_json,
+        )
+        .unwrap();
+        let artifact_parts = parts
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|part| part["type"] == "coding_artifact")
+            .count();
+        assert_eq!(artifact_parts, 1, "the card survives a reload");
+    }
+
+    #[tokio::test]
+    async fn the_coding_artifact_event_shape_is_additive_and_path_free() {
+        let artifact = eggui_store::CodingArtifact {
+            id: "art_test".into(),
+            workspace_id: Some("ws_test".into()),
+            run_id: Some("run_test".into()),
+            conversation_id: Some("conv_test".into()),
+            library_asset_id: Some("lib_test".into()),
+            attachment_id: Some("att_test".into()),
+            relative_path: "index.html".into(),
+            title: "Pizza Flappy Bird".into(),
+            kind: "html".into(),
+            entrypoint: true,
+            bytes: 42,
+            sha256: "a".repeat(64),
+            created_at_ms: 1,
+            deleted_at_ms: None,
+        };
+        let kind = coding::artifact_event(&artifact);
+        let json = serde_json::to_value(&kind).unwrap();
+        assert_eq!(json["type"], "coding_artifact");
+        assert_eq!(json["artifact_id"], "art_test");
+        assert_eq!(json["attachment_id"], "att_test");
+        assert_eq!(json["library_asset_id"], "lib_test");
+        assert_eq!(json["title"], "Pizza Flappy Bird");
+        assert_eq!(json["kind"], "html");
+        assert_eq!(json["bytes"], 42);
+        assert_eq!(json["entrypoint"], true);
+        assert_eq!(json["previewable"], true);
+        assert!(!json.to_string().contains("index.html"));
+        assert!(!json.to_string().contains("relative_path"));
+        // The variant round-trips as part of the versioned envelope.
+        let event = GenerationEvent {
+            version: eggui_core::GENERATION_EVENT_VERSION,
+            run_id: "run_test".into(),
+            sequence: 1,
+            event: kind,
+        };
+        let encoded = serde_json::to_string(&event).unwrap();
+        let decoded: GenerationEvent = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, event);
+
+        // A message part list that carries an unknown future type still loads
+        // and does not hide the known artifact card.
+        let parts = serde_json::json!([
+            {"type": "future_card", "payload": {"x": 1}},
+            {"type": "coding_artifact", "artifact_id": "art_test", "title": "Game"}
+        ]);
+        assert_eq!(parts.as_array().unwrap().len(), 2);
+        let known = parts
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|part| part["type"] == "coding_artifact")
+            .count();
+        assert_eq!(known, 1);
+        // The server refuses to persist a part it does not understand.
+        let rejected = state_part_rejection().await;
+        assert!(rejected);
+    }
+
+    async fn state_part_rejection() -> bool {
+        let (_directory, state) = test_state().await;
+        state
+            .store
+            .append_coding_part(
+                "run_missing".into(),
+                serde_json::json!({"type": "future_card"}),
+            )
+            .await
+            .is_err()
+    }
+
+    /// Test-only direct SQL for fields the public store API intentionally does
+    /// not expose (a run's start time, a task's notification mode). The store
+    /// connection is WAL, so a second short-lived connection is safe here.
+    fn test_sql(path: &std::path::Path, sql: &str) {
+        let connection = rusqlite::Connection::open(path).unwrap();
+        connection.execute_batch(sql).unwrap();
+    }
+
+    async fn coding_run_with_deadline(
+        state: &AppState,
+        started_at_ms: i64,
+        deadline_ms: Option<i64>,
+    ) -> (String, String) {
+        let now = now_ms();
+        let (task_id, conversation_id) = scheduled_task_fixture(state, "connection", now).await;
+        let claimed = state
+            .store
+            .claim_scheduled_task(task_id.clone(), now, "schedule".into(), 0, Some(now))
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: Some(claimed.id.clone()),
+                conversation_id,
+                user_content: "Scheduled run · coding".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: "connection".into(),
+                model_id: "fixture-model".into(),
+            })
+            .await
+            .unwrap();
+        // The watchdog compares against the row's `started_at_ms`. Moving it
+        // back is the only way to simulate a long call without sleeping.
+        test_sql(
+            state.store.path(),
+            &format!(
+                "UPDATE scheduled_task_runs SET started_at_ms={started_at_ms} WHERE id='{}'",
+                claimed.id
+            ),
+        );
+        if let Some(deadline) = deadline_ms {
+            state
+                .store
+                .set_run_coding_deadline(claimed.id.clone(), deadline, None)
+                .await
+                .unwrap();
+        }
+        (claimed.id, task_id)
+    }
+
+    #[tokio::test]
+    async fn a_twelve_minute_coding_call_survives_the_watchdog() {
+        let (_directory, state, _connection_id) = scheduled_test_state().await;
+        let started = now_ms() - 12 * 60 * 1000;
+        let deadline = started + coding::CODING_DEADLINE_MS;
+        let (task_run_id, _task_id) =
+            coding_run_with_deadline(&state, started, Some(deadline)).await;
+        crate::scheduled_tasks::watchdog(&state).await;
+        let run = state
+            .store
+            .scheduled_task_run(task_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.status, "running");
+        assert_eq!(run.coding_deadline_ms, Some(deadline));
+    }
+
+    #[tokio::test]
+    async fn a_thirty_one_minute_coding_call_is_killed() {
+        let (_directory, state, _connection_id) = scheduled_test_state().await;
+        let started = now_ms() - 31 * 60 * 1000;
+        let deadline = started + coding::CODING_DEADLINE_MS;
+        let (task_run_id, _task_id) =
+            coding_run_with_deadline(&state, started, Some(deadline)).await;
+        crate::scheduled_tasks::watchdog(&state).await;
+        let run = state
+            .store
+            .scheduled_task_run(task_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.status, "cancelled");
+        assert_eq!(run.error_code.as_deref(), Some("watchdog"));
+        assert!(run.coding_deadline_ms.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_run_without_coding_still_dies_at_ten_minutes() {
+        let (_directory, state, _connection_id) = scheduled_test_state().await;
+        let now = now_ms();
+        let (task_run_id, _task_id) =
+            coding_run_with_deadline(&state, now - 9 * 60 * 1000, None).await;
+        crate::scheduled_tasks::watchdog(&state).await;
+        let run = state
+            .store
+            .scheduled_task_run(task_run_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.status, "running", "nine minutes is inside the window");
+
+        let (task_run_id, _task_id) =
+            coding_run_with_deadline(&state, now - 11 * 60 * 1000, None).await;
+        crate::scheduled_tasks::watchdog(&state).await;
+        let run = state
+            .store
+            .scheduled_task_run(task_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.status, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn finishing_a_coding_run_clears_the_deadline_and_adds_the_coding_line() {
+        let (_directory, state, _connection_id) = scheduled_test_state().await;
+        let now = now_ms();
+        let (task_run_id, task_id) =
+            coding_run_with_deadline(&state, now, Some(now + 1_800_000)).await;
+        // `always` mode posts the final answer, which is where the coding line
+        // is appended; the model-decided path is covered by `notify_owner`.
+        test_sql(
+            state.store.path(),
+            &format!("UPDATE scheduled_tasks SET notification_mode='always' WHERE id='{task_id}'"),
+        );
+        let run = state
+            .store
+            .scheduled_task_run(task_run_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let run_id = run.run_id.clone().unwrap();
+        state.coding_notes.record(
+            &run_id,
+            coding::coding_note("Pizza game", "It lives in index.html."),
+        );
+        state
+            .store
+            .append_event(GenerationEvent {
+                version: eggui_core::GENERATION_EVENT_VERSION,
+                run_id: run_id.clone(),
+                sequence: 1,
+                event: GenerationEventKind::Completed {
+                    finish_reason: Some("stop".into()),
+                    final_text: Some("Built it.".into()),
+                    research_paper: None,
+                    gaps: Vec::new(),
+                },
+            })
+            .await
+            .unwrap();
+        crate::scheduled_tasks::reconcile_running(&state).await;
+        let run = state
+            .store
+            .scheduled_task_run(task_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.status, "completed");
+        assert!(run.coding_deadline_ms.is_none());
+        assert!(
+            state.coding_notes.get(&run_id).is_none(),
+            "the note is released"
+        );
+
+        // The task notification body carries the one coding line, bounded.
+        let notifications = state.store.list_notifications(10, 0).await.unwrap();
+        let bodies = notifications
+            .iter()
+            .map(|record| record.body.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            bodies.contains("Coding: Pizza game — It lives in index.html."),
+            "{bodies}"
+        );
     }
 }

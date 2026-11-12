@@ -3,6 +3,7 @@
   import {
     Archive,
     ArchiveRestore,
+    Boxes,
     Cable,
     CalendarClock,
     ChevronDown,
@@ -48,6 +49,9 @@
   let renameEl = $state<HTMLInputElement | null>(null);
   let recentsExpanded = $state(false);
   let expandedFor: string | null = null;
+  // The menu content is portaled, so the trigger is captured when it is clicked;
+  // the workspace manager returns focus to this exact element.
+  let profileTrigger: HTMLElement | null = null;
 
   const recents = $derived(app.recentConversations);
   const visible = $derived(visibleRecents(recents, recentsExpanded));
@@ -444,8 +448,11 @@
 
   <div class="sidebar-footer">
     <div class="profile-menu-anchor">
-      <DropdownMenu.Root>
-        <DropdownMenu.Trigger class="profile-trigger">
+      <DropdownMenu.Root onOpenChange={(open) => { if (open) void app.refreshCodingWorkspaceStorage(); }}>
+        <DropdownMenu.Trigger
+          class="profile-trigger"
+          onclick={(event: MouseEvent) => { profileTrigger = event.currentTarget as HTMLElement; }}
+        >
           <span class="profile-avatar" aria-hidden="true">Y<span class="profile-status-dot" class:ready={app.online}></span></span>
           <span class="profile-copy">
             <span class="profile-name">You</span>
@@ -468,6 +475,18 @@
           <DropdownMenu.Item class="menu-item" onclick={() => { app.closeSidebar(); window.location.hash = '/connections'; }}>
             <Cable class="icon-sm" aria-hidden="true" /> Connections
             {#if app.connections.length}<span class="menu-meta">{app.connections.length}</span>{/if}
+          </DropdownMenu.Item>
+          <DropdownMenu.Item
+            class="menu-item"
+            onclick={() => {
+              app.closeSidebar();
+              app.openCodingWorkspaceManager(profileTrigger);
+            }}
+          >
+            <Boxes class="icon-sm" aria-hidden="true" /> Workspaces
+            {#if app.codingWorkspaceLiveCount > 0}
+              <span class="menu-meta">{app.codingWorkspaceLiveCount}</span>
+            {/if}
           </DropdownMenu.Item>
         </DropdownMenu.ContentStatic>
       </DropdownMenu.Root>

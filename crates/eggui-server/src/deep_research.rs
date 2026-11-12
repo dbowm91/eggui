@@ -822,6 +822,8 @@ async fn planner_call(
                 GenerationEventKind::Interrupted => {
                     return Err("The planner stream ended before completion.".to_string());
                 }
+                // Coding M004: not part of a planner/verifier provider stream.
+                GenerationEventKind::CodingArtifact { .. } => {}
                 GenerationEventKind::Failed { .. } => {
                     return Err("The planner provider request failed.".to_string());
                 }
@@ -1058,6 +1060,8 @@ async fn report_model_call(
                 GenerationEventKind::Interrupted => {
                     return Err("The report stream ended before completion.".to_string());
                 }
+                // Coding M004: not part of a planner/verifier provider stream.
+                GenerationEventKind::CodingArtifact { .. } => {}
                 GenerationEventKind::Failed { .. } => {
                     return Err("The report provider request failed.".to_string());
                 }

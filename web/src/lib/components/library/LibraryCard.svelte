@@ -13,18 +13,27 @@
   type Props = {
     asset: LibraryAsset;
     busy?: boolean;
+    /** Coding M004: the `?asset=` deep-link target is highlighted, not just selected. */
+    focused?: boolean;
     onOpen: (asset: LibraryAsset) => void;
     onFavorite: (asset: LibraryAsset, favorite: boolean) => void;
   };
 
-  let { asset, busy = false, onOpen, onFavorite }: Props = $props();
+  let { asset, busy = false, focused = false, onOpen, onFavorite }: Props = $props();
 </script>
 
-<article class="library-card" class:is-trashed={Boolean(asset.deleted_at_ms)}>
+<article
+  class="library-card"
+  class:is-trashed={Boolean(asset.deleted_at_ms)}
+  class:is-focused={focused}
+  data-library-asset-id={asset.id}
+  data-focused={focused ? 'true' : undefined}
+>
   <button
     class="library-card-open"
     type="button"
     aria-label="Open {asset.title}"
+    aria-current={focused ? 'true' : undefined}
     onclick={() => onOpen(asset)}
   >
     <span class="library-card-preview">
@@ -75,3 +84,12 @@
     </button>
   {/if}
 </article>
+
+<style>
+  /* Coding M004: the deep-linked asset is visibly focused, not only selected. */
+  .library-card.is-focused {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+    box-shadow: 0 0 0 1px var(--accent);
+  }
+</style>

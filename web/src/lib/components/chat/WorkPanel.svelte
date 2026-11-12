@@ -1,6 +1,7 @@
 <script lang="ts">
   import { ChevronRight, LoaderCircle } from '@lucide/svelte';
   import type { WorkEvent } from '../../api';
+  import { presentWorkEvents } from '../../coding-delegation';
   import { formatDuration } from '../../format';
   import { workEventsByAspect, type WorkAspectGroup } from '../../work-events';
 
@@ -38,10 +39,12 @@
     durationMs ?? Math.max(0, (finishedAt ?? (streaming ? now : startedAt ?? now)) - (startedAt ?? now))
   );
   const label = $derived(streaming ? `Working · ${formatDuration(elapsed)}` : `Worked for ${formatDuration(elapsed)}`);
-  const hasDetails = $derived(Boolean(reasoning.trim()) || events.length > 0);
+  const presentation = $derived(presentWorkEvents(events));
+  const hasDetails = $derived(Boolean(reasoning.trim()) || presentation.events.length > 0);
   const visibleReasoning = $derived(reasoning.trim());
-  const hasAspects = $derived(events.some(event => Boolean(event.aspect_id?.trim())));
-  const groups = $derived(workEventsByAspect(events));
+  const hasAspects = $derived(presentation.events.some(event => Boolean(event.aspect_id?.trim())));
+  const groups = $derived(workEventsByAspect(presentation.events));
+  const stepsTruncated = $derived(eventsTruncated || presentation.omitted > 0);
 
   function cleanLabel(label: string): string {
     return label
@@ -68,8 +71,9 @@
 {#snippet eventList(items: WorkEvent[])}
   <ol class="work-events">
     {#each items as event, index (index)}
-      <li>
+      <li class:is-coding={event.phase === 'coding'}>
         <time>{formatDuration(event.at_ms)}</time>
+        {#if event.phase === 'coding'}<span class="work-phase">Coding</span>{/if}
         <span>{cleanLabel(event.label)}</span>
       </li>
     {/each}
@@ -110,9 +114,9 @@
               {/each}
             </div>
           {:else}
-            {@render eventList(events)}
+            {@render eventList(presentation.events)}
           {/if}
-          {#if eventsTruncated}<p class="work-truncated">Additional steps are omitted.</p>{/if}
+          {#if stepsTruncated}<p class="work-truncated">Additional steps are omitted.</p>{/if}
         </section>
       {/if}
     </div>
@@ -155,6 +159,22 @@
     color: var(--faint);
     font: 10.5px/1.4 var(--font-mono);
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .work-events li.is-coding {
+    grid-template-columns: auto auto minmax(0, 1fr);
+  }
+
+  .work-phase {
+    border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+    border-radius: 999px;
+    padding: 0 6px;
+    color: var(--accent-text);
+    font-size: 10px;
+    font-weight: 650;
+    letter-spacing: 0.02em;
+    line-height: 1.6;
     white-space: nowrap;
   }
 </style>

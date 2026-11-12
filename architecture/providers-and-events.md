@@ -12,6 +12,58 @@ HTTP is accepted only for loopback provider hosts; all remote endpoints must use
 
 The adapter sends a single attempt; it does not retry. Model discovery is explicit, and manually entered model IDs are sent unchanged after a visible warning. `stream_options.include_usage` is requested, but usage is recorded only when the server returns it. Reasoning is emitted only when `reasoning_content` or `reasoning` appears in a delta. `tool_calls` are ignored and are not assistant text. The request does not advertise tools. The fixture server qualifies model discovery, a separate catalog URL, the opt-in session header, successful incremental output, 401 and non-SSE failures, EOF without `[DONE]` as `interrupted`, 429 reporting, terminal completion and cancellation. No real hosted provider is contacted by the automated checks.
 
+## CodeGG provider configuration (Coding 008)
+
+`build_software` does not call the provider directly. It hands CodeGG an inline
+provider descriptor inside the host session, and CodeGG inside the VM calls the
+same connection:
+
+```json
+{
+  "id": "eggui",
+  "displayName": "EggUI",
+  "baseUrl": "<connection base URL>",
+  "protocol": "chat_completions",
+  "headers": [{ "name": "x-opencode-session", "value": "<conversation id>" }],
+  "credential": { "kind": "api_key", "value": "<resolved key>" },
+  "models": [{ "id": "<model>", "contextWindow": 128000, "maxOutputTokens": 8192, "supportsTools": true }]
+}
+```
+
+The descriptor travels on the child's **stdin** as the `provider` field of
+`session/open`. There is no config file, no `CODEGG_TUI_CONFIG`, no seed
+directory and no relay: Coding 008 replaced all three. Field names are camelCase
+because they are CodeGG's wire spelling, and the contract of record is CodeGG's
+`docs/embedding.md`.
+
+The provider id is the constant `eggui`, registered for that session only, so a
+connection id never has to exist in CodeGG's registry and the reviewed-model
+restriction does not apply. The model id is sent **unchanged** — no remap to a
+CodeGG catalogue. `headers` carries `x-opencode-session` only when the connection
+sets `send_opencode_session`; the value is the conversation id, not a credential.
+CodeGG validates header names, refuses reserved families and rejects CR/LF, so a
+descriptor cannot split a request. `models` is filled from EggUI's discovery data
+when it has facts CodeGG would otherwise guess; EggUI's discovery publishes no
+context window, so the entry usually carries `id` and `supportsTools` and is
+omitted entirely when there is nothing to declare.
+
+The key is resolved exactly as the OpenAI-compatible client resolves it: a saved
+API key wins, otherwise the environment variable named by `api_key_env`. It
+exists only in the frame that carries it: it is not written to disk, not
+persisted in the database, not returned by any API, not logged, and redacted out
+of helper stderr, activity rows, events and results. The server's own provider
+connection summary still exposes only `authentication_configured`.
+
+A missing connection or key aborts the tool with `coding_provider_unconfigured`
+and a Settings link; a model or agent that cannot be resolved aborts with
+`coding_model_unavailable` or `coding_agent_unavailable`. A provider failure
+surfaces as the class-mapped code from [`coding-workspaces`](coding-workspaces.md#host-transport)
+— `auth` → `coding_provider_unconfigured`, `model_not_found`/`model_not_supported`
+→ `coding_model_unavailable`, `context_length` → `coding_context_too_large`,
+`rate_limit` → `coding_rate_limited`, `transport`/`protocol` →
+`coding_runtime_crashed`. There is no silent fallback to another provider, host
+process or model.
+
 ## OpenCode Go
 
 EggUI can use OpenCode Go only as an OpenAI Chat Completions connection. This does not cover Go models whose documented native API is Responses, Anthropic Messages, or Gemini, and it does not rely on Console translating those families. A completion still requires a `[DONE]` frame. EOF after `finish_reason` stays `interrupted`.
