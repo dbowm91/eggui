@@ -2,16 +2,21 @@
 //!
 //! This is a second HTTP listener with its own header builder. It deliberately
 //! shares no middleware, router, SPA, attachment store, provider route, or
-//! plugin API with the application origin. It serves exactly three routes:
+//! plugin API with the application origin. It serves the widget proxy plus the
+//! Coding M004 preview origin:
 //!
 //! - `GET /sandbox.html?session=<token>` — the proxy page plus a server-rendered
 //!   session descriptor (HTML-escaped meta tags, never query text or referrer)
 //! - `GET /sandbox.js` — the static proxy script
+//! - `GET/HEAD /preview/{token}` and `/preview/{token}/{path}` — one validated
+//!   coding artifact and its sibling files, under a one-hour grant
 //! - `GET /healthz` — liveness
 //!
-//! Sessions are in-memory, expire after five minutes, and are bound to one
-//! iframe: the first `sandbox.html` load marks the session active and a second
-//! concurrent load is rejected with 409.
+//! Widget sessions are in-memory, expire after five minutes, and are bound to
+//! one iframe: the first `sandbox.html` load marks the session active and a
+//! second concurrent load is rejected with 409. Preview grants are a separate
+//! in-memory table owned by `coding::PreviewRegistry`; the same listener serves
+//! both so one `frame-src` origin covers widgets and coding previews.
 
 use std::{
     collections::HashMap,
@@ -22,8 +27,9 @@ use std::{
 
 use axum::{
     Router,
-    extract::{Query, State},
-    http::{HeaderValue, StatusCode, header},
+    body::Body,
+    extract::{Path as AxumPath, Query, State},
+    http::{HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
@@ -32,7 +38,10 @@ use eggserve_server::{Server, config::RuntimeConfig, tower::TowerToEggserve};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::AxumService;
+use crate::{
+    AxumService,
+    coding::{PreviewLookup, PreviewRegistry},
+};
 
 /// A sandbox session lives for five minutes and is consumed by one iframe.
 pub const SESSION_TTL_MS: i64 = 5 * 60 * 1000;
@@ -368,7 +377,11 @@ pub struct SandboxListener {
 ///
 /// Binding happens synchronously so `main` can fail startup with a clear error
 /// when plugins are enabled and the port is unavailable.
-pub async fn start(addr: SocketAddr, sessions: SandboxSessions) -> Result<SandboxListener, String> {
+pub async fn start(
+    addr: SocketAddr,
+    sessions: SandboxSessions,
+    previews: PreviewRegistry,
+) -> Result<SandboxListener, String> {
     if !addr.ip().is_loopback() {
         return Err("the sandbox listener must bind to a loopback address".into());
     }
@@ -381,11 +394,15 @@ pub async fn start(addr: SocketAddr, sessions: SandboxSessions) -> Result<Sandbo
     let allowed_host: Arc<str> = bound.to_string().into();
     let state = SandboxState {
         sessions,
+        previews,
         allowed_host,
     };
     let router = Router::new()
         .route("/sandbox.html", get(sandbox_page))
         .route("/sandbox.js", get(sandbox_script))
+        .route("/preview/{token}", get(preview_entry))
+        .route("/preview/{token}/", get(preview_entry))
+        .route("/preview/{token}/{*path}", get(preview_file))
         .route("/healthz", get(health))
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(
@@ -423,6 +440,8 @@ pub async fn start(addr: SocketAddr, sessions: SandboxSessions) -> Result<Sandbo
 #[derive(Clone)]
 struct SandboxState {
     sessions: SandboxSessions,
+    /// Coding M004: the same in-memory grant table the API mints into.
+    previews: PreviewRegistry,
     allowed_host: Arc<str>,
 }
 
@@ -529,6 +548,111 @@ async fn sandbox_page(
             )
         }
     }
+}
+
+/// `GET/HEAD /preview/{token}` — the artifact's own file.
+async fn preview_entry(
+    State(state): State<SandboxState>,
+    AxumPath(token): AxumPath<String>,
+    method: Method,
+) -> Response {
+    preview_response(&state, token, None, method == Method::HEAD)
+}
+
+/// `GET/HEAD /preview/{token}/{path}` — a sibling file under the artifact's
+/// parent directory.
+async fn preview_file(
+    State(state): State<SandboxState>,
+    AxumPath((token, path)): AxumPath<(String, String)>,
+    method: Method,
+) -> Response {
+    // A trailing slash (`/preview/<token>/`) addresses the artifact's own
+    // file, exactly like the URL the token route returns.
+    let path = if path.is_empty() {
+        None
+    } else {
+        Some(path.as_str())
+    };
+    preview_response(&state, token, path, method == Method::HEAD)
+}
+
+fn preview_response(
+    state: &SandboxState,
+    token: String,
+    path: Option<&str>,
+    head: bool,
+) -> Response {
+    let csp = state.previews.csp();
+    let mut response = match state.previews.serve(&token, path) {
+        PreviewLookup::NotFound => sandbox_response(
+            StatusCode::NOT_FOUND,
+            "text/plain; charset=utf-8",
+            "Preview not found.",
+            &csp,
+        ),
+        PreviewLookup::TooLarge => sandbox_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "text/plain; charset=utf-8",
+            "Preview file is too large.",
+            &csp,
+        ),
+        PreviewLookup::Found {
+            bytes,
+            media_type,
+            download,
+        } => {
+            let length = bytes.len();
+            let body = if head {
+                Body::empty()
+            } else {
+                Body::from(bytes)
+            };
+            let mut found = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, media_type)
+                .header(header::CONTENT_LENGTH, length)
+                .body(body)
+                .unwrap_or_else(|_| {
+                    sandbox_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "text/plain; charset=utf-8",
+                        "Preview is unavailable.",
+                        &csp,
+                    )
+                });
+            if download {
+                found.headers_mut().insert(
+                    header::CONTENT_DISPOSITION,
+                    HeaderValue::from_static("attachment"),
+                );
+            }
+            found
+        }
+    };
+    // Every preview response carries the exact preview CSP and never a cookie.
+    // The CSP is set again (rather than via the middleware's `entry`) because
+    // the iframe is sandboxed to an opaque origin and needs the literal
+    // preview origin.
+    {
+        let headers = response.headers_mut();
+        if let Ok(value) = HeaderValue::from_str(&csp) {
+            headers.insert(header::CONTENT_SECURITY_POLICY, value);
+        }
+        headers.insert(
+            HeaderName::from_static("cross-origin-resource-policy"),
+            HeaderValue::from_static("cross-origin"),
+        );
+        headers
+            .entry(header::X_CONTENT_TYPE_OPTIONS)
+            .or_insert_with(|| HeaderValue::from_static("nosniff"));
+        headers
+            .entry(header::REFERRER_POLICY)
+            .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+        headers
+            .entry(header::CACHE_CONTROL)
+            .or_insert_with(|| HeaderValue::from_static("no-store"));
+    }
+    response
 }
 
 async fn sandbox_script() -> Response {
@@ -794,12 +918,20 @@ process.stdout.write(JSON.stringify({
         }
     }
 
-    async fn start_test_listener() -> (SocketAddr, SandboxSessions) {
+    async fn start_test_listener() -> (SocketAddr, SandboxSessions, PreviewRegistry) {
         let sessions = SandboxSessions::new();
-        let listener = start("127.0.0.1:0".parse().unwrap(), sessions.clone())
-            .await
-            .unwrap();
-        (listener.addr, sessions)
+        let previews = PreviewRegistry::new(
+            "http://127.0.0.1:4175",
+            &["http://127.0.0.1:4173".to_owned()],
+        );
+        let listener = start(
+            "127.0.0.1:0".parse().unwrap(),
+            sessions.clone(),
+            previews.clone(),
+        )
+        .await
+        .unwrap();
+        (listener.addr, sessions, previews)
     }
 
     fn test_client() -> reqwest::Client {
@@ -808,7 +940,7 @@ process.stdout.write(JSON.stringify({
 
     #[tokio::test]
     async fn sandbox_origin_serves_only_three_routes_and_rejects_a_foreign_host() {
-        let (addr, _sessions) = start_test_listener().await;
+        let (addr, _sessions, _previews) = start_test_listener().await;
         let client = test_client();
         let health = client
             .get(format!("http://{addr}/healthz"))
@@ -859,7 +991,7 @@ process.stdout.write(JSON.stringify({
 
     #[tokio::test]
     async fn sandbox_page_is_one_session_with_the_session_csp() {
-        let (addr, sessions) = start_test_listener().await;
+        let (addr, sessions, _previews) = start_test_listener().await;
         let client = test_client();
         let descriptor = descriptor();
         let token = sessions.create(descriptor.clone()).unwrap();
@@ -1003,5 +1135,168 @@ process.stdout.write(JSON.stringify({
         assert_eq!(sessions.claim(&token), ClaimOutcome::Missing);
         sessions.create(descriptor()).unwrap();
         assert_eq!(sessions.active_tokens(), 1);
+    }
+
+    #[tokio::test]
+    async fn preview_routes_serve_files_with_the_exact_security_headers() {
+        let (addr, _sessions, previews) = start_test_listener().await;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("root");
+        std::fs::create_dir_all(root.join("dist")).unwrap();
+        std::fs::write(
+            root.join("dist/index.html"),
+            b"<!doctype html><html><body>game</body></html>",
+        )
+        .unwrap();
+        std::fs::write(root.join("dist/app.js"), b"console.log('ok');").unwrap();
+        std::fs::write(root.join("dist/data.xyz"), b"opaque").unwrap();
+        let grant = previews
+            .create_grant(
+                "art_1",
+                "ws_1",
+                Some("lib_1"),
+                Some("att_1"),
+                "dist/index.html",
+                &root,
+            )
+            .unwrap();
+        let client = test_client();
+        let entry = client
+            .get(format!("http://{addr}{}", grant.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(entry.status(), StatusCode::OK);
+        let headers = entry.headers();
+        assert_eq!(
+            headers
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|value| value.to_str().ok()),
+            Some(previews.csp().as_str())
+        );
+        let csp = previews.csp();
+        assert!(csp.contains("frame-ancestors http://127.0.0.1:4173;"));
+        assert!(!csp.contains("frame-ancestors *"));
+        assert_eq!(
+            headers
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|value| value.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            headers
+                .get(header::REFERRER_POLICY)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert_eq!(
+            headers
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            headers
+                .get(HeaderName::from_static("cross-origin-resource-policy"))
+                .and_then(|value| value.to_str().ok()),
+            Some("cross-origin")
+        );
+        assert!(
+            !headers.contains_key(header::SET_COOKIE),
+            "the preview origin never sets a cookie"
+        );
+        assert_eq!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        let body = entry.text().await.unwrap();
+        assert!(body.contains("game"));
+
+        // A sibling is served; an unknown extension becomes a download.
+        let script = client
+            .get(format!("http://{addr}/preview/{}/app.js", grant.token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(script.status(), StatusCode::OK);
+        assert!(!script.headers().contains_key(header::CONTENT_DISPOSITION));
+        let opaque = client
+            .get(format!("http://{addr}/preview/{}/data.xyz", grant.token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(opaque.status(), StatusCode::OK);
+        assert_eq!(
+            opaque
+                .headers()
+                .get(header::CONTENT_DISPOSITION)
+                .and_then(|value| value.to_str().ok()),
+            Some("attachment")
+        );
+
+        // HEAD carries the headers and no body.
+        let head = client
+            .head(format!("http://{addr}{}", grant.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(
+            head.headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|value| value.to_str().ok()),
+            Some(previews.csp().as_str())
+        );
+        assert!(head.bytes().await.unwrap().is_empty());
+
+        // A revoked token is a 404, never a redirect.
+        previews.revoke_artifact("art_1");
+        let revoked = client
+            .get(format!("http://{addr}{}", grant.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), StatusCode::NOT_FOUND);
+        assert!(revoked.headers().get(header::LOCATION).is_none());
+        assert!(!revoked.headers().contains_key(header::SET_COOKIE));
+    }
+
+    #[tokio::test]
+    async fn preview_route_rejects_traversal_and_oversized_files() {
+        let (addr, _sessions, previews) = start_test_listener().await;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("root");
+        std::fs::create_dir_all(root.join("dist")).unwrap();
+        std::fs::write(
+            root.join("dist/index.html"),
+            b"<!doctype html><html></html>",
+        )
+        .unwrap();
+        std::fs::write(root.join("secret.txt"), b"outside").unwrap();
+        let big = std::fs::File::create(root.join("dist/big.bin")).unwrap();
+        big.set_len(crate::coding::MAX_PREVIEW_BYTES + 1).unwrap();
+        drop(big);
+        let grant = previews
+            .create_grant("art_1", "ws_1", None, None, "dist/index.html", &root)
+            .unwrap();
+        let client = test_client();
+        let escaped = client
+            .get(format!(
+                "http://{addr}/preview/{}/..%2Fsecret.txt",
+                grant.token
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(escaped.status(), StatusCode::NOT_FOUND);
+        let too_large = client
+            .get(format!("http://{addr}/preview/{}/big.bin", grant.token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(!too_large.headers().contains_key(header::SET_COOKIE));
     }
 }

@@ -2,7 +2,9 @@
 // numbers and direct uploads. No conversation is required to use Library.
 
 import {
+  ApiRequestError,
   emptyLibraryTrash,
+  libraryAsset as fetchLibraryAsset,
   libraryAssets,
   libraryStorage,
   patchLibraryAsset as patchFavoriteApi,
@@ -56,6 +58,12 @@ class LibraryState {
   selectedId = $state<string | null>(null);
   busyId = $state('');
   uploads = $state<LibraryUpload[]>([]);
+  /** Coding M004: the `?asset=` deep-link focus; the matched row is highlighted. */
+  focusId = $state<string | null>(null);
+  /** A focus id the server does not know. Neutral, never an error. */
+  focusMissing = $state(false);
+  focusBusy = $state(false);
+  private focusToken = 0;
   private requestToken = 0;
 
   get selected(): LibraryAsset | null {
@@ -115,11 +123,66 @@ class LibraryState {
   async setView(patch: Partial<LibraryView>): Promise<void> {
     this.view = { ...this.view, ...patch };
     this.selectedId = null;
+    this.clearFocus();
     await this.load();
   }
 
   select(id: string | null): void {
     this.selectedId = id;
+    if (id !== this.focusId) this.clearFocus();
+  }
+
+  /**
+   * Coding M004: focus one saved file from `#/library?asset=<id>`. The id is
+   * resolved by the server first, so filters and pagination cannot hide it and
+   * an unknown id becomes the neutral "not found" state instead of a 500.
+   */
+  async focusAsset(id: string): Promise<void> {
+    const target = id.trim();
+    if (!target) {
+      this.clearFocus();
+      return;
+    }
+    const token = ++this.focusToken;
+    this.focusId = target;
+    this.focusMissing = false;
+    this.focusBusy = true;
+    try {
+      const asset = await fetchLibraryAsset(target);
+      if (token !== this.focusToken) return;
+      // A trashed asset is only visible in the trash view.
+      this.view = { ...emptyLibraryView(), trashed: Boolean(asset.deleted_at_ms) };
+      this.selectedId = null;
+      await this.load();
+      if (token !== this.focusToken) return;
+      // Walk pages only as far as needed; the first page covers the common case.
+      let pages = 0;
+      while (!this.assets.some(item => item.id === asset.id) && this.hasMore && pages < 8) {
+        pages += 1;
+        await this.loadMore();
+        if (token !== this.focusToken) return;
+      }
+      this.selectedId = asset.id;
+      this.focusMissing = false;
+    } catch (cause) {
+      if (token !== this.focusToken) return;
+      if (cause instanceof ApiRequestError && cause.status === 404) {
+        this.selectedId = null;
+        this.focusMissing = true;
+      } else {
+        this.error = messageOf(cause, 'The requested Library file could not be opened.');
+      }
+    } finally {
+      if (token === this.focusToken) this.focusBusy = false;
+    }
+  }
+
+  /** Drop the deep-link highlight without touching the current selection. */
+  clearFocus(): void {
+    this.focusToken += 1;
+    this.focusId = null;
+    this.focusMissing = false;
+    this.focusBusy = false;
   }
 
   async toggleFavorite(asset: LibraryAsset, favorite: boolean): Promise<void> {

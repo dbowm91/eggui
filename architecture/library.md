@@ -25,6 +25,8 @@ Capture is automatic and idempotent:
 - **Historical rows.** Schema 20 backfills attachments referenced by `message_attachments` and attachments referenced by a completed research-paper event. Both statements are idempotent and only insert; they never delete or rewrite an attachment. The uploaded pass skips the primary PDF, so it is classified from the event rather than as an uploaded file; a Markdown export whose direct capture failed is recovered by the uploaded pass as a text asset.
 - **Import and startup.** A successful import runs the full two-statement backfill. Startup runs only the message-referenced repair, so startup never scans every run event; a report whose direct capture failed is recoverable from its card or the next import.
 
+- **Coding deliverables.** Coding M004 validates the workspace manifest, stores each captured file as an inert attachment and registers a `generated` asset: `html` → `text`, `image` → `image`, `pdf` → `pdf`, `archive`/`file` → `other`. The title is the manifest title, the source is the conversation and run, and the capture tuple is idempotent. The `coding_artifacts` row carries the asset id so the chat card's “Open in Library” action needs no search.
+
 The backfill uses the attachment's historical `created_at_ms` as `saved_at_ms`; live capture uses the commit time.
 
 ## Trash, purge and reference safety
@@ -40,7 +42,7 @@ Deleting forever runs in one `BEGIN IMMEDIATE` transaction:
 
 A failed file delete leaves an orphan blob for the startup reconcile; the database never points at a missing file. Empty trash and the 30-day retention purge use the same ordering. Trashed assets count toward storage until their row is purged.
 
-Any Library row — live or trashed — is an attachment reference. `attachment_is_referenced`, `unregister_attachment`, the M002 orphan-GC queries and the conversation-delete cleanup all treat it as a reference. `DELETE /api/v1/attachments/{id}` therefore returns `409 attachment_in_use` with "This file is saved in Library. Delete it there first." while a Library row exists. Deleting a source chat or message never deletes an asset; the nullable provenance foreign keys clear instead.
+Any Library row — live or trashed — is an attachment reference. `attachment_is_referenced`, `unregister_attachment`, the M002 orphan-GC queries and the conversation-delete cleanup all treat it as a reference. A live or soft-deleted `coding_artifacts` row is also an attachment reference for backup inclusion, but it never blocks a purge: the schema's `ON DELETE SET NULL` clears the artifact's `attachment_id` and `library_asset_id`, and the card degrades to “Removed from Library” without a 500 or a broken message. A purge also revokes any preview grant minted for that asset. `DELETE /api/v1/attachments/{id}` therefore returns `409 attachment_in_use` with "This file is saved in Library. Delete it there first." while a Library row exists. Deleting a source chat or message never deletes an asset; the nullable provenance foreign keys clear instead.
 
 This intentionally supersedes the M002 assumption that deleting a conversation frees a sent file. The sent file is now a Library asset and survives; a dropped, never-sent upload is still reclaimed by the metadata TTL. The M002 closure record stays historical; Library M001 records the replacement tests.
 
@@ -78,6 +80,6 @@ The composer's tools menu adds "Add from library". Selection is a reference: the
 
 ## Limits and non-goals
 
-Library is storage, not memory: incognito or memory-off chats still capture sent files. Export format stays 7 and does not carry Library metadata or bytes; a portable bundle still requires the local attachment objects for its message references, and after import the backfill rebuilds the Library rows. Local Ops backup covers the SQLite database and attachment directory together.
+Library is storage, not memory: incognito or memory-off chats still capture sent files. Export format stays 7 and does not carry Library metadata or bytes; a portable bundle still requires the local attachment objects for its message references, and after import the backfill rebuilds the Library rows. Local Ops backup covers the SQLite database and attachment directory together, and its reference union includes `message_attachments`, every `library_assets` row and every `coding_artifacts` row, so a standalone generated PDF or coding deliverable is never omitted.
 
 Not in M001: image generation, OCR or full-text extraction, folders/rename/tags/sharing, cloud-drive connectors, public links, multi-file zip download, in-app PDF preview, chart/widget/image export as assets, portable Library export/import, a second quota, and deleting a chat's messages from Library. Library M002 would need its own plan and ADR.

@@ -1401,6 +1401,9 @@ pub struct PluginHostInner {
     resources: RwLock<ResourceCache>,
     sandbox: RwLock<Option<SandboxRuntime>>,
     sessions: crate::sandbox::SandboxSessions,
+    /// Coding M004: the shared preview grant table. The sandbox listener gets a
+    /// clone; the API mints and revokes grants on the same table.
+    previews: RwLock<crate::coding::PreviewRegistry>,
 }
 
 /// Cloned handles share one registry, one resource cache, and one sandbox.
@@ -1423,6 +1426,7 @@ impl PluginHost {
                 resources: RwLock::new(ResourceCache::default()),
                 sandbox: RwLock::new(None),
                 sessions: crate::sandbox::SandboxSessions::new(),
+                previews: RwLock::new(crate::coding::PreviewRegistry::default()),
             }),
         }
     }
@@ -1452,6 +1456,7 @@ impl PluginHost {
                 resources: RwLock::new(ResourceCache::default()),
                 sandbox: RwLock::new(None),
                 sessions: crate::sandbox::SandboxSessions::new(),
+                previews: RwLock::new(crate::coding::PreviewRegistry::default()),
             }),
         })
     }
@@ -1468,6 +1473,13 @@ impl PluginHost {
 
     pub fn widget_origin(&self) -> Option<String> {
         self.inner.widget_bind.map(|bind| format!("http://{bind}"))
+    }
+
+    /// Replace the preview registry before the sandbox listener starts. The
+    /// app returns a new host handle; cloned hosts share the inner state.
+    pub fn attach_previews(self, previews: crate::coding::PreviewRegistry) -> Self {
+        *self.inner.previews.write().expect("preview lock poisoned") = previews;
+        self
     }
 
     pub fn has_sandbox(&self) -> bool {
@@ -1487,7 +1499,13 @@ impl PluginHost {
         let Some(bind) = self.inner.widget_bind else {
             return Err("no widget sandbox port is configured".into());
         };
-        let listener = crate::sandbox::start(bind, self.inner.sessions.clone()).await?;
+        let previews = self
+            .inner
+            .previews
+            .read()
+            .expect("preview lock poisoned")
+            .clone();
+        let listener = crate::sandbox::start(bind, self.inner.sessions.clone(), previews).await?;
         *self.inner.sandbox.write().expect("sandbox lock poisoned") =
             Some(SandboxRuntime { listener });
         Ok(())
@@ -2253,14 +2271,24 @@ fn truncate_bytes(value: &str, limit: usize) -> String {
 pub(crate) const BASE_APP_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 /// The app shell is unchanged except for `frame-src` naming the exact loopback
-/// sandbox origin. No wildcard, no `'unsafe-inline'`, no nonce.
-pub fn app_csp(widget_origin: Option<&str>) -> String {
-    match widget_origin {
-        Some(origin) => format!(
-            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src {origin}; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
-        ),
-        None => BASE_APP_CSP.to_owned(),
+/// sandbox origins. Both the widget sandbox and the coding preview use the same
+/// listener by default, so the list is deduplicated; no wildcard, no
+/// `'unsafe-inline'`, no nonce.
+pub fn app_csp(widget_origin: Option<&str>, preview_origin: Option<&str>) -> String {
+    let mut frames: Vec<&str> = Vec::new();
+    for origin in [widget_origin, preview_origin].into_iter().flatten() {
+        let origin = origin.trim();
+        if !origin.is_empty() && !frames.contains(&origin) {
+            frames.push(origin);
+        }
     }
+    if frames.is_empty() {
+        return BASE_APP_CSP.to_owned();
+    }
+    format!(
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src {}; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        frames.join(" ")
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2985,16 +3013,34 @@ mod tests {
     }
 
     #[test]
-    fn app_csp_adds_only_frame_src_for_the_exact_widget_origin() {
-        let base = app_csp(None);
+    fn app_csp_adds_only_the_exact_frame_origins() {
+        // No widget, no preview: the base policy and no `frame-src` at all.
+        let base = app_csp(None, None);
         assert!(!base.contains("frame-src"));
         assert!(base.contains("frame-ancestors 'none'"));
-        let framed = app_csp(Some("http://127.0.0.1:4174"));
-        assert!(framed.contains("frame-src http://127.0.0.1:4174;"));
-        assert!(!framed.contains("frame-src *"));
-        assert!(framed.contains("frame-ancestors 'none'"));
-        assert!(!framed.contains("unsafe-inline"));
         assert_eq!(base, BASE_APP_CSP);
+
+        // Plugins only.
+        let plugins_only = app_csp(Some("http://127.0.0.1:4174"), None);
+        assert!(plugins_only.contains("frame-src http://127.0.0.1:4174;"));
+        assert!(!plugins_only.contains("frame-src *"));
+        assert!(plugins_only.contains("frame-ancestors 'none'"));
+        assert!(!plugins_only.contains("unsafe-inline"));
+
+        // Preview only. This is the case the M004 plan calls out: the app
+        // shell must allow the preview origin even with no plugin configured.
+        let preview_only = app_csp(None, Some("http://127.0.0.1:4175"));
+        assert!(preview_only.contains("frame-src http://127.0.0.1:4175;"));
+        assert!(preview_only.contains("frame-ancestors 'none'"));
+        assert_ne!(preview_only, BASE_APP_CSP);
+
+        // Both, including the production default where the widget sandbox and
+        // the preview share one listener: the origin appears exactly once.
+        let both = app_csp(Some("http://127.0.0.1:4174"), Some("http://127.0.0.1:4175"));
+        assert!(both.contains("frame-src http://127.0.0.1:4174 http://127.0.0.1:4175;"));
+        let shared = app_csp(Some("http://127.0.0.1:4174"), Some("http://127.0.0.1:4174"));
+        assert!(shared.contains("frame-src http://127.0.0.1:4174;"));
+        assert_eq!(shared.matches("http://127.0.0.1:4174").count(), 1);
     }
 
     #[test]
@@ -3528,7 +3574,8 @@ mod tests {
             Some(format!("http://{addr}").as_str())
         );
         assert!(
-            app_csp(host.widget_origin().as_deref()).contains(&format!("frame-src http://{addr}"))
+            app_csp(host.widget_origin().as_deref(), None)
+                .contains(&format!("frame-src http://{addr}"))
         );
 
         let session = host

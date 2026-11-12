@@ -41,7 +41,17 @@ describe('hash router', () => {
   });
 
   it('parses the Library route and round-trips it', () => {
-    expect(parseHash('#/library')).toEqual({ name: 'library' });
-    expect(routePath({ name: 'library' })).toBe('/library');
+    expect(parseHash('#/library')).toEqual({ name: 'library', assetId: null });
+    expect(routePath({ name: 'library', assetId: null })).toBe('/library');
+  });
+
+  it('carries the Library asset focus query', () => {
+    expect(parseHash('#/library?asset=lib_1')).toEqual({ name: 'library', assetId: 'lib_1' });
+    expect(parseHash('#/library?asset=a%20b')).toEqual({ name: 'library', assetId: 'a b' });
+    expect(parseHash('#/library?asset=')).toEqual({ name: 'library', assetId: null });
+    expect(parseHash('#/library?other=1')).toEqual({ name: 'library', assetId: null });
+    const route = { name: 'library' as const, assetId: 'a b/c' };
+    expect(routePath(route)).toBe('/library?asset=a%20b%2Fc');
+    expect(parseHash(`#${routePath(route)}`)).toEqual(route);
   });
 });

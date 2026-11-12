@@ -1,8 +1,20 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { Download, Globe2, Upload } from '@lucide/svelte';
-  import type { AttachmentCapabilityValue, WebSearchTier } from '../../api';
+  import type { AttachmentCapabilityValue, CodingNetworkMode, WebSearchTier } from '../../api';
   import { app } from '../../app-state.svelte';
+  import {
+    codingDelegationRanges,
+    codingDelegationSettingsPatch,
+    codingModelGroups,
+    codingNetworkModes,
+    validateCodingDelegationSettings
+  } from '../../coding-delegation';
+  import {
+    codingWorkspaceSettingRanges,
+    codingWorkspaceSettingsPatch,
+    validateCodingWorkspaceSettings
+  } from '../../coding-workspaces';
   import { scheduledState } from '../../scheduled-state.svelte';
   import { formatBytes } from '../../format';
   import { theme } from '../../theme.svelte';
@@ -13,6 +25,12 @@
 
   let customCapabilityKey = $state('');
   let customCapabilityValue = $state<AttachmentCapabilityValue>('images_allowed');
+
+  const codingRollbackTarget = $derived.by(() => {
+    const versions = app.codingRuntime?.versions ?? [];
+    const others = versions.filter(version => version !== app.codingRuntime?.current);
+    return others.length ? others[others.length - 1] : '';
+  });
 
   const capabilityRows = $derived(
     app.connections.flatMap(connection =>
@@ -55,6 +73,80 @@
   let subagentModel = $state(app.webSearchSubagentModel);
   let subagentMaxGlobal = $state<number | undefined>(app.webSearchSubagentMaxGlobal);
   let subagentMaxPerRun = $state<number | undefined>(app.webSearchSubagentMaxPerRun);
+
+  // Coding M002: workspace limits. The draft mirrors the server values until the owner edits it.
+  let workspaceTtlDays = $state<number | undefined>(app.codingWorkspaceTtlDays);
+  let workspaceMaxWorkspaces = $state<number | undefined>(app.codingMaxWorkspaces);
+  let workspaceMaxRunning = $state<number | undefined>(app.codingMaxRunningWorkspaces);
+  let workspaceIdleStopMinutes = $state<number | undefined>(app.codingIdleStopMinutes);
+  let workspaceCpus = $state<number | undefined>(app.codingWorkspaceCpus);
+  let workspaceMemoryMb = $state<number | undefined>(app.codingWorkspaceMemoryMb);
+  let workspaceHomeMb = $state<number | undefined>(app.codingWorkspaceHomeMb);
+
+  const workspaceDraft = $derived({
+    ttlDays: workspaceTtlDays,
+    maxWorkspaces: workspaceMaxWorkspaces,
+    maxRunning: workspaceMaxRunning,
+    idleStopMinutes: workspaceIdleStopMinutes,
+    cpus: workspaceCpus,
+    memoryMb: workspaceMemoryMb,
+    homeMb: workspaceHomeMb
+  });
+
+  const workspaceErrors = $derived(validateCodingWorkspaceSettings(workspaceDraft));
+  const workspaceSaving = $derived(app.codingWorkspaceSettingsBusy !== '');
+
+  // Coding M003: CodeGG delegation. The draft mirrors the server values until the owner edits it.
+  let codingModel = $state(app.codingModel);
+  let codingAgent = $state(app.codingAgent);
+  let codingNetworkMode = $state<CodingNetworkMode>(app.codingNetworkMode);
+  let codingProxyUrl = $state(app.codingProxyUrl);
+  let codingTurnTimeoutSeconds = $state<number | undefined>(app.codingTurnTimeoutSeconds);
+  let codingMaxCallsPerRun = $state<number | undefined>(app.codingMaxCallsPerRun);
+
+  const codingDraft = $derived({
+    model: codingModel,
+    agent: codingAgent,
+    networkMode: codingNetworkMode,
+    proxyUrl: codingProxyUrl,
+    turnTimeoutSeconds: codingTurnTimeoutSeconds,
+    maxCallsPerRun: codingMaxCallsPerRun
+  });
+
+  const codingErrors = $derived(validateCodingDelegationSettings(codingDraft));
+  const codingSaving = $derived(app.codingDelegationSettingsBusy !== '');
+  const codingModelChoices = $derived(
+    codingModelGroups(app.connections, app.modelsByConnection, codingModel)
+  );
+  const codingNetworkHint = $derived(
+    codingNetworkModes.find(mode => mode.value === codingNetworkMode)?.hint ?? ''
+  );
+  const codingImageDigest = $derived((app.codingImage?.digest ?? app.codingRuntime?.image_digest ?? '').trim());
+  const codingImageReference = $derived((app.codingImage?.reference ?? app.codingRuntime?.image_reference ?? '').trim());
+  const codingImagePinned = $derived(
+    app.codingImage ? app.codingImage.pinned : Boolean(codingImageDigest)
+  );
+  const codingHelperVersion = $derived(app.codingRuntime?.helper_version ?? '—');
+  const codingKernelVersion = $derived(app.codingRuntime?.kernel_version ?? '—');
+
+  $effect(() => {
+    workspaceTtlDays = app.codingWorkspaceTtlDays;
+    workspaceMaxWorkspaces = app.codingMaxWorkspaces;
+    workspaceMaxRunning = app.codingMaxRunningWorkspaces;
+    workspaceIdleStopMinutes = app.codingIdleStopMinutes;
+    workspaceCpus = app.codingWorkspaceCpus;
+    workspaceMemoryMb = app.codingWorkspaceMemoryMb;
+    workspaceHomeMb = app.codingWorkspaceHomeMb;
+  });
+
+  $effect(() => {
+    codingModel = app.codingModel;
+    codingAgent = app.codingAgent;
+    codingNetworkMode = app.codingNetworkMode;
+    codingProxyUrl = app.codingProxyUrl;
+    codingTurnTimeoutSeconds = app.codingTurnTimeoutSeconds;
+    codingMaxCallsPerRun = app.codingMaxCallsPerRun;
+  });
 
   $effect(() => {
     standardDeadline = app.webSearchStandardDeadline;
@@ -113,6 +205,41 @@
   function saveSubagentConcurrency(event: SubmitEvent) {
     event.preventDefault();
     void app.setWebSearchConcurrency(Number(subagentMaxGlobal), Number(subagentMaxPerRun));
+  }
+
+  async function saveCodingWorkspaceSettings(event: SubmitEvent) {
+    event.preventDefault();
+    if (workspaceSaving) return;
+    if (Object.keys(workspaceErrors).length) return;
+    const current = {
+      ttlDays: app.codingWorkspaceTtlDays,
+      maxWorkspaces: app.codingMaxWorkspaces,
+      maxRunning: app.codingMaxRunningWorkspaces,
+      idleStopMinutes: app.codingIdleStopMinutes,
+      cpus: app.codingWorkspaceCpus,
+      memoryMb: app.codingWorkspaceMemoryMb,
+      homeMb: app.codingWorkspaceHomeMb
+    };
+    const patch = codingWorkspaceSettingsPatch(workspaceDraft, current);
+    if (!Object.keys(patch).length) return;
+    await app.updateCodingWorkspaceSettings(patch, 'Workspace limits saved.');
+  }
+
+  async function saveCodingDelegationSettings(event: SubmitEvent) {
+    event.preventDefault();
+    if (codingSaving) return;
+    if (Object.keys(codingErrors).length) return;
+    const current = {
+      model: app.codingModel,
+      agent: app.codingAgent,
+      networkMode: app.codingNetworkMode,
+      proxyUrl: app.codingProxyUrl,
+      turnTimeoutSeconds: app.codingTurnTimeoutSeconds,
+      maxCallsPerRun: app.codingMaxCallsPerRun
+    };
+    const patch = codingDelegationSettingsPatch(codingDraft, current);
+    if (!Object.keys(patch).length) return;
+    await app.updateCodingDelegationSettings(patch, 'Coding settings saved.');
   }
 </script>
 
@@ -418,6 +545,394 @@
         </form>
       </section>
 
+      <section class="card settings-section" aria-labelledby="coding-title">
+        <h2 id="coding-title">Coding</h2>
+        <p>Coding runs in a local Linux VM on this Mac, started by EggUI's own runtime. Generated code can read files inside its own workspace VM; it cannot read the rest of your machine. Network access is allowed by default.</p>
+        <label class="check-row">
+          <input
+            type="checkbox"
+            checked={app.codingEnabled}
+            disabled={app.codingBusy === 'coding_enabled'}
+            onchange={event => void app.setCodingEnabled((event.currentTarget as HTMLInputElement).checked)}
+          />
+          <span>Allow coding in chat<span class="hint">The model builds software in a workspace VM. Turning this off hides the coding tool.</span></span>
+        </label>
+        {#if app.codingRuntime}
+          {@const runtime = app.codingRuntime}
+          <div class="settings-row">
+            <div class="settings-row-label">
+              <h3>Runtime</h3>
+              <p>
+                {#if runtime.setup_state === 'unsupported'}
+                  This Mac cannot run the coding runtime. It needs macOS 26 on Apple silicon.
+                {:else if runtime.setup_state === 'ready'}
+                  Ready{runtime.helper_version ? ` · helper ${runtime.helper_version}` : ''}
+                {:else if runtime.setup_state === 'updating' || runtime.setup_state === 'verifying'}
+                  Setting up the runtime…
+                {:else if runtime.setup_state === 'error'}
+                  Setup failed
+                {:else}
+                  Not set up yet
+                {/if}
+              </p>
+            </div>
+            <div class="import-controls">
+              <Button
+                variant="secondary"
+                disabled={runtime.setup_state === 'unsupported'
+                  || app.codingBusy === 'setup'
+                  || runtime.setup_state === 'updating'
+                  || runtime.setup_state === 'verifying'}
+                onclick={() => void app.setupCodingRuntime()}
+              >
+                {runtime.setup_state === 'ready' ? 'Verify runtime' : 'Set up runtime'}
+              </Button>
+              {#if codingRollbackTarget}
+                <Button
+                  variant="ghost"
+                  disabled={app.codingBusy === 'rollback' || runtime.active_helpers > 0}
+                  onclick={() => void app.rollbackCodingRuntime(codingRollbackTarget)}
+                >
+                  Roll back to {codingRollbackTarget}
+                </Button>
+              {/if}
+            </div>
+          </div>
+          {#if runtime.kernel_version || runtime.initfs_version}
+            <p class="hint">
+              Kernel {runtime.kernel_version ?? '—'} · initfs {runtime.initfs_version ?? '—'} · {formatBytes(runtime.bytes)} on disk
+              {#if runtime.active_helpers > 0}· {runtime.active_helpers} running{/if}
+            </p>
+          {/if}
+          {#if app.codingError || runtime.last_error}
+            <p class="error-text" role="alert">{app.codingError || runtime.last_error}</p>
+          {/if}
+        {/if}
+
+        <div class="settings-subsection coding-workspaces-settings" aria-labelledby="coding-workspaces-title">
+          <div class="settings-row">
+            <div class="settings-row-label">
+              <h3 id="coding-workspaces-title">Workspaces</h3>
+              <p>
+                Each workspace is its own local Linux VM with a private home image. EggUI allocates it under its
+                data directory; you never choose a path, and the API never returns one.
+              </p>
+            </div>
+            <div class="import-controls">
+              <Button
+                variant="secondary"
+                onclick={(event) => app.openCodingWorkspaceManager(event.currentTarget as HTMLElement)}
+              >
+                Manage workspaces
+              </Button>
+            </div>
+          </div>
+
+          <form class="deadline-controls" onsubmit={(event) => void saveCodingWorkspaceSettings(event)} novalidate>
+            <label class="field">
+              <span>Workspace lifetime (days)</span>
+              <input
+                class="input"
+                type="number"
+                min={codingWorkspaceSettingRanges.ttlDays.min}
+                max={codingWorkspaceSettingRanges.ttlDays.max}
+                step="1"
+                inputmode="numeric"
+                bind:value={workspaceTtlDays}
+                disabled={workspaceSaving}
+                aria-invalid={Boolean(workspaceErrors.ttlDays)}
+                aria-describedby="coding-workspace-ttl-help"
+              />
+              <span class="hint" class:is-error={Boolean(workspaceErrors.ttlDays)} id="coding-workspace-ttl-help">
+                {workspaceErrors.ttlDays ?? '0–3650 days. 0 never prunes a workspace; deletion is manual.'}
+              </span>
+            </label>
+            <label class="field">
+              <span>Maximum workspaces</span>
+              <input
+                class="input"
+                type="number"
+                min={codingWorkspaceSettingRanges.maxWorkspaces.min}
+                max={codingWorkspaceSettingRanges.maxWorkspaces.max}
+                step="1"
+                inputmode="numeric"
+                bind:value={workspaceMaxWorkspaces}
+                disabled={workspaceSaving}
+                aria-invalid={Boolean(workspaceErrors.maxWorkspaces)}
+                aria-describedby="coding-workspace-max-help"
+              />
+              <span class="hint" class:is-error={Boolean(workspaceErrors.maxWorkspaces)} id="coding-workspace-max-help">
+                {workspaceErrors.maxWorkspaces ?? '1–32 live workspaces. Create is refused above the limit.'}
+              </span>
+            </label>
+            <label class="field">
+              <span>Maximum running VMs</span>
+              <input
+                class="input"
+                type="number"
+                min={codingWorkspaceSettingRanges.maxRunning.min}
+                max={codingWorkspaceSettingRanges.maxRunning.max}
+                step="1"
+                inputmode="numeric"
+                bind:value={workspaceMaxRunning}
+                disabled={workspaceSaving}
+                aria-invalid={Boolean(workspaceErrors.maxRunning)}
+                aria-describedby="coding-workspace-running-help"
+              />
+              <span class="hint" class:is-error={Boolean(workspaceErrors.maxRunning)} id="coding-workspace-running-help">
+                {workspaceErrors.maxRunning ?? '1–4 at once. Starting another stops the least recently used idle VM.'}
+              </span>
+            </label>
+            <label class="field">
+              <span>Idle stop (minutes)</span>
+              <input
+                class="input"
+                type="number"
+                min={codingWorkspaceSettingRanges.idleStopMinutes.min}
+                max={codingWorkspaceSettingRanges.idleStopMinutes.max}
+                step="1"
+                inputmode="numeric"
+                bind:value={workspaceIdleStopMinutes}
+                disabled={workspaceSaving}
+                aria-invalid={Boolean(workspaceErrors.idleStopMinutes)}
+                aria-describedby="coding-workspace-idle-help"
+              />
+              <span class="hint" class:is-error={Boolean(workspaceErrors.idleStopMinutes)} id="coding-workspace-idle-help">
+                {workspaceErrors.idleStopMinutes ?? '0–240 minutes. 0 never stops an idle VM; files are always kept.'}
+              </span>
+            </label>
+            <label class="field">
+              <span>CPUs per workspace</span>
+              <input
+                class="input"
+                type="number"
+                min={codingWorkspaceSettingRanges.cpus.min}
+                max={codingWorkspaceSettingRanges.cpus.max}
+                step="1"
+                inputmode="numeric"
+                bind:value={workspaceCpus}
+                disabled={workspaceSaving}
+                aria-invalid={Boolean(workspaceErrors.cpus)}
+                aria-describedby="coding-workspace-cpus-help"
+              />
+              <span class="hint" class:is-error={Boolean(workspaceErrors.cpus)} id="coding-workspace-cpus-help">
+                {workspaceErrors.cpus ?? '1–16 virtual CPUs for each workspace VM.'}
+              </span>
+            </label>
+            <label class="field">
+              <span>Memory (MiB)</span>
+              <input
+                class="input"
+                type="number"
+                min={codingWorkspaceSettingRanges.memoryMb.min}
+                max={codingWorkspaceSettingRanges.memoryMb.max}
+                step={codingWorkspaceSettingRanges.memoryMb.step}
+                inputmode="numeric"
+                bind:value={workspaceMemoryMb}
+                disabled={workspaceSaving}
+                aria-invalid={Boolean(workspaceErrors.memoryMb)}
+                aria-describedby="coding-workspace-memory-help"
+              />
+              <span class="hint" class:is-error={Boolean(workspaceErrors.memoryMb)} id="coding-workspace-memory-help">
+                {workspaceErrors.memoryMb ?? '1024–65536 MiB in steps of 256.'}
+              </span>
+            </label>
+            <label class="field">
+              <span>Home image (MiB)</span>
+              <input
+                class="input"
+                type="number"
+                min={codingWorkspaceSettingRanges.homeMb.min}
+                max={codingWorkspaceSettingRanges.homeMb.max}
+                step={codingWorkspaceSettingRanges.homeMb.step}
+                inputmode="numeric"
+                bind:value={workspaceHomeMb}
+                disabled={workspaceSaving}
+                aria-invalid={Boolean(workspaceErrors.homeMb)}
+                aria-describedby="coding-workspace-home-help"
+              />
+              <span class="hint" class:is-error={Boolean(workspaceErrors.homeMb)} id="coding-workspace-home-help">
+                {workspaceErrors.homeMb ?? '512–65536 MiB in steps of 256. The home is created on first start.'}
+              </span>
+            </label>
+            <Button variant="secondary" type="submit" disabled={workspaceSaving}>
+              {workspaceSaving ? 'Saving…' : 'Save workspace limits'}
+            </Button>
+          </form>
+
+          <p class="hint" id="coding-workspace-disclosure">
+            Coding runs in a local Linux VM. Network is allowed unless you change it in the coding settings. Generated code can read files inside its own VM.
+          </p>
+        </div>
+
+        <div class="settings-subsection coding-delegation-settings" aria-labelledby="coding-delegation-title">
+          <div class="settings-row">
+            <div class="settings-row-label">
+              <h3 id="coding-delegation-title">Agent and network</h3>
+              <p>
+                The model CodeGG uses inside the workspace VM and how the VM reaches the network. Changes apply to
+                the next coding call; a network mode change stops and restarts the workspace VM.
+              </p>
+            </div>
+          </div>
+
+          <form class="coding-delegation-form" onsubmit={(event) => void saveCodingDelegationSettings(event)} novalidate>
+            <label class="field coding-model-field">
+              <span>Coding model</span>
+              <select
+                class="select"
+                bind:value={codingModel}
+                disabled={codingSaving}
+                aria-describedby="coding-model-help"
+              >
+                <option value="">Same as chat</option>
+                {#each codingModelChoices as group (group.connectionId)}
+                  <optgroup label={group.connectionName}>
+                    {#each group.options as option (option.value)}
+                      <option value={option.value}>{option.label}</option>
+                    {/each}
+                  </optgroup>
+                {/each}
+              </select>
+              <span class="hint" class:is-error={Boolean(codingErrors.model)} id="coding-model-help">
+                {codingErrors.model ?? (codingModelChoices.length
+                  ? 'A connection-scoped model ID. Same as chat uses this conversation’s model.'
+                  : 'Discover a connection’s models in the chat model picker to list them here. Same as chat uses this conversation’s model.')}
+              </span>
+            </label>
+
+            <div class="settings-row coding-network-row">
+              <div class="settings-row-label">
+                <h3>Network</h3>
+                <p id="coding-network-help">{codingNetworkHint}</p>
+              </div>
+              <div class="segmented" role="group" aria-label="Coding network mode" aria-describedby="coding-network-help">
+                {#each codingNetworkModes as mode (mode.value)}
+                  <button
+                    type="button"
+                    aria-pressed={codingNetworkMode === mode.value}
+                    disabled={codingSaving}
+                    onclick={() => (codingNetworkMode = mode.value)}
+                  >
+                    {mode.label}
+                  </button>
+                {/each}
+              </div>
+            </div>
+
+            {#if codingNetworkMode === 'proxy'}
+              <label class="field coding-proxy-field">
+                <span>Proxy URL</span>
+                <input
+                  class="input"
+                  type="url"
+                  maxlength="2000"
+                  placeholder="https://proxy.example:8443"
+                  bind:value={codingProxyUrl}
+                  disabled={codingSaving}
+                  aria-invalid={Boolean(codingErrors.proxyUrl)}
+                  aria-describedby="coding-proxy-help"
+                />
+                <span class="hint" class:is-error={Boolean(codingErrors.proxyUrl)} id="coding-proxy-help">
+                  {codingErrors.proxyUrl ?? 'https for a remote proxy; http only for localhost or a loopback address. Credentials are not allowed in the URL.'}
+                </span>
+              </label>
+            {:else if codingErrors.proxyUrl}
+              <p class="hint is-error" role="alert">{codingErrors.proxyUrl} Clear it or choose Proxy.</p>
+            {/if}
+
+            <div class="coding-number-row">
+              <label class="field">
+                <span>Turn timeout (seconds)</span>
+                <input
+                  class="input"
+                  type="number"
+                  min={codingDelegationRanges.turnTimeoutSeconds.min}
+                  max={codingDelegationRanges.turnTimeoutSeconds.max}
+                  step="1"
+                  inputmode="numeric"
+                  bind:value={codingTurnTimeoutSeconds}
+                  disabled={codingSaving}
+                  aria-invalid={Boolean(codingErrors.turnTimeoutSeconds)}
+                  aria-describedby="coding-timeout-help"
+                />
+                <span class="hint" class:is-error={Boolean(codingErrors.turnTimeoutSeconds)} id="coding-timeout-help">
+                  {codingErrors.turnTimeoutSeconds ?? '60–3600 seconds for one coding turn. The default is 1800.'}
+                </span>
+              </label>
+              <label class="field">
+                <span>Maximum calls per run</span>
+                <input
+                  class="input"
+                  type="number"
+                  min={codingDelegationRanges.maxCallsPerRun.min}
+                  max={codingDelegationRanges.maxCallsPerRun.max}
+                  step="1"
+                  inputmode="numeric"
+                  bind:value={codingMaxCallsPerRun}
+                  disabled={codingSaving}
+                  aria-invalid={Boolean(codingErrors.maxCallsPerRun)}
+                  aria-describedby="coding-calls-help"
+                />
+                <span class="hint" class:is-error={Boolean(codingErrors.maxCallsPerRun)} id="coding-calls-help">
+                  {codingErrors.maxCallsPerRun ?? '1–5 coding calls per chat or scheduled run. The default is 3.'}
+                </span>
+              </label>
+            </div>
+
+            <details class="coding-advanced">
+              <summary>Advanced</summary>
+              <div class="coding-advanced-body">
+                <label class="field">
+                  <span>Coding agent</span>
+                  <input
+                    class="input"
+                    type="text"
+                    maxlength="64"
+                    placeholder="build"
+                    bind:value={codingAgent}
+                    disabled={codingSaving}
+                    aria-invalid={Boolean(codingErrors.agent)}
+                    aria-describedby="coding-agent-help"
+                  />
+                  <span class="hint" class:is-error={Boolean(codingErrors.agent)} id="coding-agent-help">
+                    {codingErrors.agent ?? 'The CodeGG agent name. The default is build.'}
+                  </span>
+                </label>
+
+                <div class="settings-row coding-image-row">
+                  <div class="settings-row-label">
+                    <h4>Coding image</h4>
+                    <p>
+                      {#if codingImageDigest}
+                        <code>{codingImageDigest}</code>
+                        {#if codingImageReference}<span class="hint"> · {codingImageReference}</span>{/if}
+                        {#if !codingImagePinned}<span class="badge">Not pinned</span>{/if}
+                      {:else}
+                        <span class="badge">Not pinned</span>
+                        No coding image digest is installed or pinned yet.
+                      {/if}
+                    </p>
+                    <p class="hint">Helper {codingHelperVersion} · Kernel {codingKernelVersion}</p>
+                  </div>
+                </div>
+              </div>
+            </details>
+
+            <div class="coding-delegation-actions">
+              <Button variant="secondary" type="submit" disabled={codingSaving}>
+                {codingSaving ? 'Saving…' : 'Save coding settings'}
+              </Button>
+            </div>
+          </form>
+
+          <p class="hint coding-delegation-disclosure">
+            Provider keys are available inside the workspace VM only; they are not shown in chat, activity, tool
+            results or logs. Network access is allowed by default. Choosing Offline prevents package installation.
+          </p>
+        </div>
+      </section>
+
       <section class="card settings-section" aria-labelledby="storage-title">
         <h2 id="storage-title">Storage</h2>
         <p>Files live outside the web root in the local data directory. A message can include eight files; each file is limited to 25 MiB.</p>
@@ -665,5 +1180,98 @@
 
   .subagent-note {
     margin: 8px 0 0;
+  }
+
+  .coding-workspaces-settings {
+    margin-top: 18px;
+  }
+
+  .coding-workspaces-settings .field {
+    min-width: 170px;
+    flex: 1;
+  }
+
+  .coding-workspaces-settings .field > span.is-error {
+    color: var(--danger);
+  }
+
+  .coding-workspaces-settings > p {
+    margin: 12px 0 0;
+  }
+
+  .coding-delegation-form {
+    display: grid;
+    gap: 12px;
+    margin-top: 12px;
+  }
+
+  .coding-model-field {
+    max-width: 460px;
+  }
+
+  .coding-network-row {
+    align-items: center;
+  }
+
+  .coding-proxy-field {
+    max-width: 460px;
+  }
+
+  .coding-number-row {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .coding-number-row .field {
+    min-width: 210px;
+    flex: 1;
+  }
+
+  .coding-advanced {
+    border: 1px dashed var(--border);
+    border-radius: var(--radius-md);
+    padding: 6px 10px;
+  }
+
+  .coding-advanced summary {
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 650;
+    cursor: pointer;
+  }
+
+  .coding-advanced summary:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+
+  .coding-advanced-body {
+    display: grid;
+    gap: 10px;
+    margin-top: 8px;
+  }
+
+  .coding-advanced-body .field {
+    max-width: 460px;
+  }
+
+  .coding-image-row {
+    margin-top: 0;
+  }
+
+  .coding-image-row h4 {
+    margin: 0;
+    font-size: 13px;
+  }
+
+  .coding-delegation-actions {
+    display: flex;
+    justify-content: flex-start;
+  }
+
+  .coding-delegation-disclosure {
+    margin: 12px 0 0;
   }
 </style>

@@ -42,6 +42,8 @@ Tier 1 and Tier 2 are **first-party** and available without a plugin. Tier 3 is 
 
 `messageContent` joins only `text` parts; `messageAttachments` filters `type === "attachment"` (`web/src/lib/app-state.svelte.ts:961`). `messageWidgets` filters `type === "widget"` and caps the list at four; both text and attachment helpers ignore it.
 
+Coding M004 adds `coding_result` and `coding_artifact` parts. Both are display metadata; the artifact part is described in section 7.12 and its event in [generation-event-v1](generation-event-v1.md). A client that does not know either type must ignore it, and the card helpers must not treat it as text or as an attachment.
+
 ### 2.2 Tier 3 widget part
 
 A plugin widget is persisted as:
@@ -554,6 +556,7 @@ The proxy is a separate loopback listener (default `127.0.0.1:<app-port + 1>`, c
 
 - `GET /sandbox.html?session=<opaque>` — the proxy page (static shell plus a server-rendered session meta), with a `Content-Security-Policy` header built from the server-side session's CSP descriptor, not from arbitrary query text.
 - `GET /sandbox.js` — a static same-origin script.
+- `GET`/`HEAD /preview/<token>` and `/preview/<token>/<path>` — the Coding M004 artifact preview (section 7.12), guarded by an in-memory one-hour grant, the artifact's canonical parent directory, an 8 MiB cap and the fixed extension allow-list.
 - `GET /healthz` — optional liveness.
 
 It serves no app API, no SPA, no attachments, and no provider routes.
@@ -576,6 +579,28 @@ frame-ancestors http://127.0.0.1:<app-port>
 ```
 
 `'unsafe-inline'` is deliberate and scoped to the sandbox origin. It is what allows a plugin's bundled HTML/JS to run. It is not added to the app origin.
+
+Preview CSP (per response, header-based). The preview origin is written
+literally rather than as `'self'`, because the iframe is sandboxed to an opaque
+origin:
+
+```text
+default-src http://127.0.0.1:<sandbox-port> 'unsafe-inline' data: blob:;
+script-src http://127.0.0.1:<sandbox-port> 'unsafe-inline' blob:;
+style-src http://127.0.0.1:<sandbox-port> 'unsafe-inline';
+img-src http://127.0.0.1:<sandbox-port> data: blob:;
+media-src http://127.0.0.1:<sandbox-port> data: blob:;
+connect-src http://127.0.0.1:<sandbox-port>;
+frame-ancestors http://127.0.0.1:<app-port>;
+base-uri 'none';
+form-action 'none'
+```
+
+Every preview response also carries `X-Content-Type-Options: nosniff`,
+`Referrer-Policy: no-referrer`, `Cache-Control: no-store` and
+`Cross-Origin-Resource-Policy: cross-origin`, and never a `Set-Cookie`. A
+revoked or expired token is 404, never a redirect; an unknown extension is an
+`application/octet-stream` attachment.
 
 The Chromium Playwright suite verifies that the per-widget `frame-src` permits the inner `srcdoc` frame and that the hostile fixture cannot reach the app origin or the top window. Firefox and Safari were not run; this is a known limit. If a browser blocks the inner frame, use the reference host's no-`src` + `document.write` pattern inside the proxy and keep the opaque-origin requirement, or require a per-plugin `allow-same-origin` opt-in with a warning. Do not relax `frame-src` to `*`.
 
@@ -709,6 +734,55 @@ While it is open:
   name. Focus inside the cross-origin iframe is controlled by the widget and
   cannot be trapped by the host.
 
+### 7.12 Coding artifact card
+
+Coding M004 adds a second kind of generated card, rendered from the persisted
+`coding_artifact` part (section 2.2 and
+[generation-event-v1](generation-event-v1.md)):
+
+```json
+{
+  "type": "coding_artifact",
+  "artifact_id": "art_...",
+  "attachment_id": "...",
+  "library_asset_id": "lib_...",
+  "title": "Pizza Flappy Bird",
+  "kind": "html",
+  "bytes": 12345,
+  "entrypoint": true,
+  "previewable": true,
+  "workspace_id": "...",
+  "workspace_title": "Pizza game",
+  "conversation_id": "..."
+}
+```
+
+The card shows the title, kind and size. Actions:
+
+- **Preview** (HTML only): on demand, never automatically. The card calls
+  `POST /api/v1/coding/artifacts/{id}/preview`, receives a relative
+  `url` and the preview `origin`, and mounts
+  `<iframe sandbox="allow-scripts allow-pointer-lock" title="…">` pointing at
+  `origin + url`. No `allow-same-origin`, `allow-forms`, `allow-popups` or
+  `allow-top-navigation`. The iframe is lazy: a loading state, an error state
+  and “Open in new tab” sit above it. Grants last one hour; a 404 replaces the
+  iframe with the error state and the download action.
+- **Download**: `/api/v1/attachments/{id}` (forced download for non-images).
+  Works after a restart and when the workspace root is gone.
+- **Open in Library**: `#/library?asset=<library_asset_id>`; Library focuses and
+  highlights that row. A missing asset renders “Removed from Library”.
+- **Continue editing**: prefills the composer with “Continue editing <title> in
+  its workspace: ”. The next `build_software` call reuses the conversation
+  workspace.
+- **Open workspace**: the M002 manager at `workspace_id`.
+- **Remove from chat**: `DELETE /api/v1/coding/artifacts/{id}`; the row is
+  soft-deleted, previews are revoked and the Library asset remains.
+
+A missing workspace root shows “Source unavailable; download still works”. The
+card is keyboard-operable and never autoplays; images render through the
+attachment URL, while PDFs and archives are download-only. No model-authored
+HTML is ever rendered in the app origin.
+
 ## 8. Security model
 
 | Threat | Mitigation |
@@ -723,6 +797,8 @@ While it is open:
 | Widget approves its own destructive action | Host consent; `destructiveHint` forces confirmation and is never remembered for the chat |
 | Widget floods links or hides a destination | `http`/`https` only; five opens per minute per widget; first-open origin toast and log line |
 | Malicious local page embeds the proxy | Server-issued session token, host origin/source validation, `window.top` self-test, `frame-ancestors` |
+| Generated coding HTML escapes its preview | Separate sandbox origin, opaque-origin iframe without `allow-same-origin`, one-hour per-artifact token, canonical parent-only path guard, no symlinks, 8 MiB cap, exact CSP and `frame-ancestors` app-only, no cookie |
+| Preview token is replayed or guessed | 32 random bytes, in-memory, one live grant per artifact, revoked on remove/workspace delete/Library purge/restart, 404 for wrong or expired |
 | Message spoofing on `postMessage` | `event.source` in the transport; host messages also by `event.origin`; inner messages by source because the opaque origin is `null` |
 | Data exfil from a chart | No network from declarative charts; attachment bytes stay local; snapshots are local |
 | Secret leakage | No plugin/provider credentials in browser, events, exports, logs, or screenshots |
@@ -747,6 +823,8 @@ The application-shell CSP is unchanged except for `frame-src` on the proxy origi
 | Chart/widget snapshot | `message_widget_snapshots` | Yes | Derived data; no attachment bytes; format 4+ |
 | Tier 3 `widget_ready` | `run_events` | Yes | Non-terminal event; format 5 |
 | Tier 3 `widget` part | `messages.content_json` | Yes | Metadata + `structuredContent`; no HTML/credentials; format 5 |
+| Coding `coding_result` part | `messages.content_json` | Yes | Summary, changed-file names and warnings from M003 |
+| Coding `coding_artifact` part | `messages.content_json` | Yes | Display metadata + ids; no artifact path, workspace path or bytes; format 7 unchanged |
 | Plugin config | `plugins.toml` | No | Like provider config; 0600 |
 | Widget HTML | In-memory cache | No | Fetched from the plugin at render time |
 | Attachment bytes | Attachment store | No | Existing behavior |

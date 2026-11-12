@@ -4,12 +4,26 @@ import {
   addPlugin,
   callPluginTool,
   clearMemories,
+  codingRuntime,
+  codingRuntimeRollback,
+  codingRuntimeSetup,
+  codingArtifactPreview,
+  removeCodingArtifact,
+  libraryAsset,
+  codingWorkspace,
+  codingWorkspaceFiles,
+  codingWorkspaces,
+  codingWorkspaceStorage,
   conversations,
   createMemory,
   createPluginUiSession,
+  createCodingWorkspace,
   deleteConversation,
+  deleteCodingWorkspace,
+  deleteCodingWorkspaceFiles,
   deletePlugin,
   health,
+  measureCodingWorkspace,
   memories,
   memoryStatus,
   patchConversation,
@@ -17,8 +31,11 @@ import {
   pluginTools,
   pluginUiResource,
   plugins,
+  probeCodingWorkspace,
   releasePluginUiSession,
   saveConnection,
+  startCodingWorkspace,
+  stopCodingWorkspace,
   testPlugin,
   updateAppSettings,
   updateFolder,
@@ -368,5 +385,235 @@ describe('plugin API', () => {
     await patchConversation('c1', { model_plugins: true });
     expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/conversations/c1');
     expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({ model_plugins: true });
+  });
+});
+
+describe('coding runtime API', () => {
+  it('reads the runtime status without a host path', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({
+        supported: true,
+        setup_state: 'ready',
+        helper_version: '0.1.0',
+        containerization_commit: '7723232',
+        kernel_version: '6.18.56',
+        initfs_version: '0.54.0',
+        image_store_ok: true,
+        active_helpers: 0,
+        bytes: 1024,
+        current: '0.1.0',
+        versions: ['0.1.0'],
+        issues: [],
+        last_error: null,
+        os_version: '26.6.2'
+      }))
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const status = await codingRuntime();
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/coding/runtime');
+    expect(status.setup_state).toBe('ready');
+    expect(JSON.stringify(status)).not.toContain('/Users/');
+  });
+
+  it('starts setup with a POST and no body', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ setup_state: 'updating' })));
+    vi.stubGlobal('fetch', fetchMock);
+    await codingRuntimeSetup();
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/coding/runtime/setup');
+    expect(fetchMock.mock.calls[0][1].method).toBe('POST');
+  });
+
+  it('sends the rollback version as JSON', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ setup_state: 'not_installed' })));
+    vi.stubGlobal('fetch', fetchMock);
+    await codingRuntimeRollback('0.1.0');
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/coding/runtime/rollback');
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({ version: '0.1.0' });
+  });
+});
+
+describe('coding workspace API', () => {
+  const workspace = {
+    id: 'ws_1',
+    title: 'Payments prototype',
+    state: 'stopped',
+    conversation_id: null,
+    runtime_version: null,
+    bytes: 2048,
+    bytes_measured_at_ms: null,
+    created_at_ms: 1,
+    last_used_at_ms: 2,
+    deleted_at_ms: null,
+    last_error: null,
+    active: false
+  };
+
+  it('lists workspaces with the include_deleted flag and no host path', async () => {
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(
+      new Response(JSON.stringify({ workspaces: [workspace] }))
+    ));
+    vi.stubGlobal('fetch', fetchMock);
+    const list = await codingWorkspaces();
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/coding/workspaces?include_deleted=false');
+    expect(list.workspaces[0].title).toBe('Payments prototype');
+    expect(JSON.stringify(list)).not.toContain('/Users/');
+    await codingWorkspaces(true);
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/coding/workspaces?include_deleted=true');
+  });
+
+  it('creates a workspace without a path field', async () => {
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(
+      new Response(JSON.stringify(workspace), { status: 201 })
+    ));
+    vi.stubGlobal('fetch', fetchMock);
+    await createCodingWorkspace({ title: 'Payments prototype' });
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/coding/workspaces');
+    expect(fetchMock.mock.calls[0][1].method).toBe('POST');
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({ title: 'Payments prototype' });
+    await createCodingWorkspace();
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body as string)).toEqual({});
+  });
+
+  it('reads, starts, stops, measures and probes one workspace', async () => {
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(
+      new Response(JSON.stringify(workspace))
+    ));
+    vi.stubGlobal('fetch', fetchMock);
+    await codingWorkspace('ws 1');
+    await startCodingWorkspace('ws 1');
+    await stopCodingWorkspace('ws 1');
+    await measureCodingWorkspace('ws 1');
+    await probeCodingWorkspace('ws 1');
+    expect(fetchMock.mock.calls.map(call => call[0])).toEqual([
+      '/api/v1/coding/workspaces/ws%201',
+      '/api/v1/coding/workspaces/ws%201/start',
+      '/api/v1/coding/workspaces/ws%201/stop',
+      '/api/v1/coding/workspaces/ws%201/measure',
+      '/api/v1/coding/workspaces/ws%201/probe'
+    ]);
+    expect(fetchMock.mock.calls[0][1].method).toBeUndefined();
+    expect(fetchMock.mock.calls.slice(1).every(call => call[1].method === 'POST')).toBe(true);
+  });
+
+  it('deletes a workspace and reports the tombstone', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ deleted: true })));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(deleteCodingWorkspace('ws_1')).resolves.toEqual({ deleted: true });
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/coding/workspaces/ws_1');
+    expect(fetchMock.mock.calls[0][1].method).toBe('DELETE');
+  });
+
+  it('lists files with an encoded relative path', async () => {
+    const files = {
+      path: 'project',
+      entries: [{ name: 'node_modules', kind: 'dir', bytes: 0, modified_at_ms: null }],
+      truncated: false
+    };
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(
+      new Response(JSON.stringify(files))
+    ));
+    vi.stubGlobal('fetch', fetchMock);
+    const listing = await codingWorkspaceFiles('ws_1', 'project');
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/coding/workspaces/ws_1/files?path=project');
+    expect(listing.entries[0].kind).toBe('dir');
+    await codingWorkspaceFiles('ws_1');
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/coding/workspaces/ws_1/files?path=');
+  });
+
+  it('deletes relative file paths and surfaces per-path failures', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      deleted: ['dist'],
+      failed: [{ path: '../etc', code: 'invalid_workspace_path' }]
+    })));
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await deleteCodingWorkspaceFiles('ws_1', ['dist', '../etc']);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/coding/workspaces/ws_1/files');
+    expect(fetchMock.mock.calls[0][1].method).toBe('DELETE');
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({ paths: ['dist', '../etc'] });
+    expect(result.failed[0].code).toBe('invalid_workspace_path');
+  });
+
+  it('reads the storage summary', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ live: 2, running: 1, deleted: 1, bytes: 4096 })));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(codingWorkspaceStorage()).resolves.toEqual({ live: 2, running: 1, deleted: 1, bytes: 4096 });
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/coding/workspaces/storage');
+  });
+
+  it('sends the workspace limits in the settings patch', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      web_search_enabled: true,
+      coding_workspace_ttl_days: 30
+    })));
+    vi.stubGlobal('fetch', fetchMock);
+    await updateAppSettings({ coding_workspace_ttl_days: 30, coding_max_workspaces: 4 });
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/settings');
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({
+      coding_workspace_ttl_days: 30,
+      coding_max_workspaces: 4
+    });
+  });
+
+  it('sends the CodeGG delegation settings in the settings patch', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      web_search_enabled: true,
+      coding_model: 'c1::model',
+      coding_agent: 'build',
+      coding_network_mode: 'proxy',
+      coding_proxy_url: 'https://proxy.example',
+      coding_turn_timeout_seconds: 1800,
+      coding_max_calls_per_run: 3
+    })));
+    vi.stubGlobal('fetch', fetchMock);
+    await updateAppSettings({
+      coding_model: 'c1::model',
+      coding_agent: 'build',
+      coding_network_mode: 'proxy',
+      coding_proxy_url: 'https://proxy.example',
+      coding_turn_timeout_seconds: 1800,
+      coding_max_calls_per_run: 3
+    });
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/settings');
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({
+      coding_model: 'c1::model',
+      coding_agent: 'build',
+      coding_network_mode: 'proxy',
+      coding_proxy_url: 'https://proxy.example',
+      coding_turn_timeout_seconds: 1800,
+      coding_max_calls_per_run: 3
+    });
+  });
+});
+
+describe('coding artifact API', () => {
+  it('creates a preview grant with POST and returns the relative URL', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({ url: '/preview/token/', origin: 'http://127.0.0.1:4175', expires_at_ms: 1_900_000_000_000 })
+    ));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(codingArtifactPreview('art/1')).resolves.toEqual({
+      url: '/preview/token/',
+      origin: 'http://127.0.0.1:4175',
+      expires_at_ms: 1_900_000_000_000
+    });
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/coding/artifacts/art%2F1/preview');
+    expect(fetchMock.mock.calls[0][1].method).toBe('POST');
+  });
+
+  it('removes an artifact from chat with DELETE', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(removeCodingArtifact('art_1')).resolves.toBeUndefined();
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/coding/artifacts/art_1');
+    expect(fetchMock.mock.calls[0][1].method).toBe('DELETE');
+  });
+
+  it('reads one Library asset for the focus query', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({ id: 'lib_1', title: 'Pizza Flappy Bird' })
+    ));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(libraryAsset('lib/1')).resolves.toEqual({ id: 'lib_1', title: 'Pizza Flappy Bird' });
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/library/assets/lib%2F1');
   });
 });

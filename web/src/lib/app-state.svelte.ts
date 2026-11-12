@@ -1,6 +1,21 @@
 import { tick } from 'svelte';
 import {
   checkConnection,
+  codingRuntime as fetchCodingRuntime,
+  codingRuntimeSetup,
+  codingRuntimeRollback,
+  codingWorkspaceFiles as fetchCodingWorkspaceFiles,
+  codingWorkspaces as fetchCodingWorkspaces,
+  codingWorkspaceStorage as fetchCodingWorkspaceStorage,
+  codingArtifactPreview as fetchCodingArtifactPreview,
+  removeCodingArtifact as removeCodingArtifactApi,
+  createCodingWorkspace as createCodingWorkspaceApi,
+  deleteCodingWorkspace as deleteCodingWorkspaceApi,
+  deleteCodingWorkspaceFiles as deleteCodingWorkspaceFilesApi,
+  measureCodingWorkspace as measureCodingWorkspaceApi,
+  probeCodingWorkspace as probeCodingWorkspaceApi,
+  startCodingWorkspace as startCodingWorkspaceApi,
+  stopCodingWorkspace as stopCodingWorkspaceApi,
   clearMemories as clearMemoriesApi,
   connections as fetchConnections,
   conversations as fetchConversations,
@@ -75,6 +90,18 @@ import {
   type ConversationDetail,
   type EggsearchStatus,
   type AppSettings,
+  type CodingRuntimeStatus,
+  type CodingDelegationSettings,
+  type CodingImageStatus,
+  type CodingNetworkMode,
+  type CodingArtifactPart,
+  type CodingPreviewGrant,
+  type CodingResultPart,
+  type CodingWorkspace,
+  type CodingWorkspaceFiles,
+  type CodingWorkspaceFilesDeleteResult,
+  type CodingWorkspaceSettings,
+  type CodingWorkspaceStorage,
   type Connection,
   type GenerationEvent,
   type Model,
@@ -126,6 +153,14 @@ import {
 import { toasts } from './toasts.svelte';
 import { scheduledState } from './scheduled-state.svelte';
 import { confirmDialog } from './confirm.svelte';
+import { codingWorkspaceErrorMessage } from './coding-workspaces';
+import { codingResultFromContent } from './coding-delegation';
+import {
+  codingArtifactContinuePrompt,
+  codingArtifactsFromContent,
+  normalizePreviewOrigin,
+  parsePreviewGrant
+} from './coding-artifacts';
 import { router, type Route } from './router.svelte';
 import { theme } from './theme.svelte';
 import { libraryAttachment } from './library';
@@ -227,6 +262,23 @@ function isImageFile(file: File): boolean {
 
 function boundedInteger(value: number, minimum: number, maximum: number, fallback: number): number {
   return Number.isInteger(value) && value >= minimum && value <= maximum ? value : fallback;
+}
+
+/** Coding M002 settings may arrive as absent, so the bound accepts an unknown value. */
+function boundedSetting(value: unknown, minimum: number, maximum: number, fallback: number): number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= minimum && value <= maximum ? value : fallback;
+}
+
+function boundedMultipleOf256(value: unknown, minimum: number, maximum: number, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isInteger(value)) return fallback;
+  return value >= minimum && value <= maximum && value % 256 === 0 ? value : fallback;
+}
+
+/** Coding M003 string settings may arrive absent or malformed. */
+function boundedTextSetting(value: unknown, fallback: string, maximum: number): string {
+  if (typeof value !== 'string') return fallback;
+  const characters = Array.from(value.trim());
+  return characters.length > maximum ? characters.slice(0, maximum).join('') : characters.join('');
 }
 const emptyConnectionForm = (): ConnectionForm => ({
   name: '',
@@ -398,6 +450,49 @@ export class AppState {
   taskNotificationsEnabled = $state(true);
   taskTimezone = $state('');
   scheduledSettingsBusy = $state('');
+  // Coding M001: the local VM runtime, mirrored from the server.
+  codingEnabled = $state(true);
+  codingRuntime = $state<CodingRuntimeStatus | null>(null);
+  codingBusy = $state('');
+  codingError = $state('');
+  // Coding M002: the workspace manager. Loaded when the dialog opens, never at boot.
+  codingWorkspaces = $state<CodingWorkspace[]>([]);
+  codingWorkspacesIncludeDeleted = $state(false);
+  codingWorkspacesLoading = $state(false);
+  codingWorkspacesLoaded = $state(false);
+  codingWorkspacesError = $state('');
+  codingWorkspaceStorage = $state<CodingWorkspaceStorage | null>(null);
+  codingWorkspaceBusy = $state('');
+  codingWorkspaceManagerOpen = $state(false);
+  codingWorkspaceFiles = $state<CodingWorkspaceFiles | null>(null);
+  codingWorkspaceFilesPath = $state('');
+  codingWorkspaceFilesBusy = $state(false);
+  codingWorkspaceFilesError = $state('');
+  codingWorkspaceSettingsBusy = $state('');
+  codingWorkspaceTtlDays = $state(0);
+  codingMaxWorkspaces = $state(8);
+  codingMaxRunningWorkspaces = $state(2);
+  codingIdleStopMinutes = $state(15);
+  codingWorkspaceCpus = $state(2);
+  codingWorkspaceMemoryMb = $state(4096);
+  codingWorkspaceHomeMb = $state(2048);
+  /** Coding M003: CodeGG delegation. Mirrored from the server settings block. */
+  codingDelegationSettingsBusy = $state('');
+  codingModel = $state('');
+  codingAgent = $state('build');
+  codingNetworkMode = $state<CodingNetworkMode>('allow');
+  codingProxyUrl = $state('');
+  codingTurnTimeoutSeconds = $state(1_800);
+  codingMaxCallsPerRun = $state(3);
+  codingImage = $state<CodingImageStatus | null>(null);
+  /**
+   * Coding M004: artifact ids the owner removed from chat in this session. The
+   * server soft-deletes the row; the card hides immediately without a reload.
+   */
+  hiddenCodingArtifactIds = $state<string[]>([]);
+  /** Set before opening the manager so the requested workspace row receives focus. */
+  codingWorkspaceFocusId = $state('');
+  private codingWorkspaceManagerTrigger: HTMLElement | null = null;
   memorySettingBusy = $state(false);
   memoryAutoCapture = $state(true);
   memorySensitiveAutoCapture = $state(false);
@@ -483,6 +578,17 @@ export class AppState {
 
   get isGenerating(): boolean {
     return Boolean(this.activeRun && !terminalStatuses.includes(this.activeRun.status));
+  }
+
+  /** The live workspace count: the server summary when known, otherwise the loaded rows. */
+  get codingWorkspaceLiveCount(): number {
+    return this.codingWorkspaceStorage?.live
+      ?? this.codingWorkspaces.filter(item => item.state !== 'deleted').length;
+  }
+
+  get codingWorkspaceRunningCount(): number {
+    return this.codingWorkspaceStorage?.running
+      ?? this.codingWorkspaces.filter(item => item.state === 'running').length;
   }
 
   get selectedConnection(): Connection | undefined {
@@ -738,6 +844,46 @@ export class AppState {
 
   applyAppSettings(settings: AppSettings) {
     this.webSearchEnabled = settings.web_search_enabled;
+    const coding = settings.coding;
+    if (coding) {
+      this.codingEnabled = coding.enabled;
+      this.codingRuntime = coding.runtime;
+      const image = coding.coding_image;
+      this.codingImage = image
+        ? {
+            reference: boundedTextSetting(image.reference, '', 500) || null,
+            digest: boundedTextSetting(image.digest, '', 200) || null,
+            size_bytes: typeof image.size_bytes === 'number' && Number.isFinite(image.size_bytes) && image.size_bytes > 0
+              ? Math.floor(image.size_bytes)
+              : 0,
+            pinned: image.pinned === true
+          }
+        : null;
+    }
+    // The server returns the workspace limits at the top level and inside `coding`.
+    const workspaceSetting = (key: keyof CodingWorkspaceSettings) => settings[key] ?? coding?.[key];
+    this.codingWorkspaceTtlDays = boundedSetting(workspaceSetting('coding_workspace_ttl_days'), 0, 3650, 0);
+    this.codingMaxWorkspaces = boundedSetting(workspaceSetting('coding_max_workspaces'), 1, 32, 8);
+    this.codingMaxRunningWorkspaces = boundedSetting(workspaceSetting('coding_max_running_workspaces'), 1, 4, 2);
+    this.codingIdleStopMinutes = boundedSetting(workspaceSetting('coding_idle_stop_minutes'), 0, 240, 15);
+    this.codingWorkspaceCpus = boundedSetting(workspaceSetting('coding_workspace_cpus'), 1, 16, 2);
+    this.codingWorkspaceMemoryMb = boundedMultipleOf256(workspaceSetting('coding_workspace_memory_mb'), 1024, 65536, 4096);
+    this.codingWorkspaceHomeMb = boundedMultipleOf256(workspaceSetting('coding_workspace_home_mb'), 512, 65536, 2048);
+    // The server returns the coding delegation settings at the top level and inside `coding`.
+    const delegationSetting = (key: keyof CodingDelegationSettings) => settings[key] ?? coding?.[key];
+    this.codingModel = boundedTextSetting(delegationSetting('coding_model'), '', 300);
+    const agent = boundedTextSetting(delegationSetting('coding_agent'), 'build', 64);
+    this.codingAgent = agent || 'build';
+    const network = delegationSetting('coding_network_mode');
+    this.codingNetworkMode = network === 'proxy' || network === 'offline' ? network : 'allow';
+    this.codingProxyUrl = boundedTextSetting(delegationSetting('coding_proxy_url'), '', 2_000);
+    this.codingTurnTimeoutSeconds = boundedSetting(
+      delegationSetting('coding_turn_timeout_seconds'),
+      60,
+      3_600,
+      1_800
+    );
+    this.codingMaxCallsPerRun = boundedSetting(delegationSetting('coding_max_calls_per_run'), 1, 5, 3);
     this.webSearchMaxTier = settings.web_search_max_tier === 'standard' ? 'standard' : defaultWebSearchMaxTier;
     this.webSearchStandardDeadline = boundedInteger(
       settings.web_search_standard_deadline_seconds,
@@ -840,6 +986,292 @@ export class AppState {
     } finally {
       this.scheduledSettingsBusy = '';
     }
+  }
+
+  async setCodingEnabled(enabled: boolean) {
+    this.codingBusy = 'coding_enabled';
+    try {
+      this.applyAppSettings(await updateAppSettings({ coding_enabled: enabled }));
+      toasts.success(enabled ? 'Coding enabled.' : 'Coding turned off.');
+      return true;
+    } catch (cause) {
+      this.fail(cause);
+      return false;
+    } finally {
+      this.codingBusy = '';
+    }
+  }
+
+  async refreshCodingRuntime() {
+    try {
+      this.codingRuntime = await fetchCodingRuntime();
+    } catch {
+      // A status refresh never blocks the settings page.
+    }
+  }
+
+  async setupCodingRuntime() {
+    this.codingBusy = 'setup';
+    this.codingError = '';
+    try {
+      this.codingRuntime = await codingRuntimeSetup();
+      // Install and verification run in the background; poll until it settles.
+      for (let attempt = 0; attempt < 120; attempt += 1) {
+        const state = this.codingRuntime?.setup_state;
+        if (state !== 'updating' && state !== 'verifying') break;
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        this.codingRuntime = await fetchCodingRuntime();
+      }
+      if (this.codingRuntime?.setup_state === 'ready') {
+        toasts.success('Coding runtime ready.');
+      } else if (this.codingRuntime?.last_error) {
+        this.codingError = this.codingRuntime.last_error;
+      }
+      return this.codingRuntime?.setup_state === 'ready';
+    } catch (cause) {
+      this.codingError = this.message(cause);
+      this.fail(cause);
+      return false;
+    } finally {
+      this.codingBusy = '';
+    }
+  }
+
+  async rollbackCodingRuntime(version: string) {
+    this.codingBusy = 'rollback';
+    this.codingError = '';
+    try {
+      this.codingRuntime = await codingRuntimeRollback(version);
+      toasts.success(`Using coding runtime ${version}.`);
+      return true;
+    } catch (cause) {
+      this.codingError = this.message(cause);
+      this.fail(cause);
+      return false;
+    } finally {
+      this.codingBusy = '';
+    }
+  }
+
+  /** Open the workspace manager from the profile menu or Settings. */
+  openCodingWorkspaceManager(trigger: HTMLElement | null = null) {
+    this.codingWorkspaceManagerTrigger = trigger;
+    this.codingWorkspaceManagerOpen = true;
+  }
+
+  /** Open the manager focused on one workspace, from a coding tool result. */
+  openCodingWorkspace(workspaceId: string, trigger: HTMLElement | null = null) {
+    this.codingWorkspaceFocusId = workspaceId.trim();
+    this.openCodingWorkspaceManager(trigger);
+  }
+
+  closeCodingWorkspaceManager() {
+    this.codingWorkspaceManagerOpen = false;
+    this.codingWorkspaceFocusId = '';
+    const target = this.codingWorkspaceManagerTrigger;
+    this.codingWorkspaceManagerTrigger = null;
+    if (!target) return;
+    const focus = () => {
+      if (target.isConnected) target.focus();
+    };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focus);
+    else setTimeout(focus, 0);
+  }
+
+  /** Load the list and the storage summary together; both are cheap local reads. */
+  async loadCodingWorkspaces(includeDeleted = this.codingWorkspacesIncludeDeleted) {
+    this.codingWorkspacesIncludeDeleted = includeDeleted;
+    this.codingWorkspacesLoading = true;
+    this.codingWorkspacesError = '';
+    try {
+      const [list, storage] = await Promise.all([
+        fetchCodingWorkspaces(includeDeleted),
+        fetchCodingWorkspaceStorage().catch(() => null)
+      ]);
+      this.codingWorkspaces = list.workspaces ?? [];
+      if (storage) this.codingWorkspaceStorage = storage;
+      this.codingWorkspacesLoaded = true;
+    } catch (cause) {
+      this.codingWorkspacesError = codingWorkspaceErrorMessage(cause);
+    } finally {
+      this.codingWorkspacesLoading = false;
+    }
+  }
+
+  /** Refresh only the summary, for the profile-menu badge; failures keep the last value. */
+  async refreshCodingWorkspaceStorage() {
+    try {
+      this.codingWorkspaceStorage = await fetchCodingWorkspaceStorage();
+    } catch {
+      // The manager shows its own error when it opens.
+    }
+  }
+
+  async createCodingWorkspace(title?: string): Promise<CodingWorkspace | null> {
+    this.codingWorkspaceBusy = 'create';
+    this.codingWorkspacesError = '';
+    try {
+      const value = title?.trim().slice(0, 120) ?? '';
+      const created = await createCodingWorkspaceApi(value ? { title: value } : {});
+      await this.loadCodingWorkspaces();
+      toasts.success(`Workspace “${created.title}” created.`);
+      return created;
+    } catch (cause) {
+      this.codingWorkspacesError = codingWorkspaceErrorMessage(cause);
+      return null;
+    } finally {
+      this.codingWorkspaceBusy = '';
+    }
+  }
+
+  async startCodingWorkspace(id: string): Promise<boolean> {
+    return this.runCodingWorkspaceAction(`start:${id}`, id, async () => {
+      this.replaceCodingWorkspace(await startCodingWorkspaceApi(id));
+      toasts.success('Workspace started.');
+    });
+  }
+
+  async stopCodingWorkspace(id: string): Promise<boolean> {
+    return this.runCodingWorkspaceAction(`stop:${id}`, id, async () => {
+      this.replaceCodingWorkspace(await stopCodingWorkspaceApi(id));
+      toasts.success('Workspace stopped.');
+    });
+  }
+
+  async deleteCodingWorkspace(id: string): Promise<boolean> {
+    return this.runCodingWorkspaceAction(`delete:${id}`, id, async () => {
+      await deleteCodingWorkspaceApi(id);
+      toasts.success('Workspace deleted.');
+    });
+  }
+
+  async measureCodingWorkspace(id: string): Promise<boolean> {
+    return this.runCodingWorkspaceAction(`measure:${id}`, id, async () => {
+      this.replaceCodingWorkspace(await measureCodingWorkspaceApi(id));
+      await this.refreshCodingWorkspaceStorage();
+    });
+  }
+
+  async probeCodingWorkspace(id: string): Promise<boolean> {
+    this.codingWorkspaceBusy = `probe:${id}`;
+    this.codingWorkspacesError = '';
+    try {
+      const report = await probeCodingWorkspaceApi(id);
+      // The route returns the refreshed workspace row plus the probe result.
+      this.replaceCodingWorkspace(report);
+      const ok = report.probe?.ok === true;
+      if (ok) {
+        toasts.success('Workspace probe passed: the VM mounted its workspace and wrote a file.');
+      } else {
+        toasts.error('The workspace probe failed: the VM did not write and read its probe file.');
+      }
+      return ok;
+    } catch (cause) {
+      this.codingWorkspacesError = codingWorkspaceErrorMessage(cause);
+      return false;
+    } finally {
+      this.codingWorkspaceBusy = '';
+    }
+  }
+
+  async loadCodingWorkspaceFiles(id: string, path = ''): Promise<CodingWorkspaceFiles | null> {
+    this.codingWorkspaceFilesBusy = true;
+    this.codingWorkspaceFilesError = '';
+    try {
+      const files = await fetchCodingWorkspaceFiles(id, path);
+      this.codingWorkspaceFiles = files;
+      this.codingWorkspaceFilesPath = path;
+      return files;
+    } catch (cause) {
+      this.codingWorkspaceFilesError = codingWorkspaceErrorMessage(cause);
+      return null;
+    } finally {
+      this.codingWorkspaceFilesBusy = false;
+    }
+  }
+
+  resetCodingWorkspaceFiles() {
+    this.codingWorkspaceFiles = null;
+    this.codingWorkspaceFilesPath = '';
+    this.codingWorkspaceFilesError = '';
+  }
+
+  async deleteCodingWorkspaceFiles(id: string, paths: string[]): Promise<CodingWorkspaceFilesDeleteResult | null> {
+    if (!paths.length) return { deleted: [], failed: [] };
+    this.codingWorkspaceBusy = `files:${id}`;
+    this.codingWorkspaceFilesError = '';
+    try {
+      const result = await deleteCodingWorkspaceFilesApi(id, paths);
+      const failed = result.failed ?? [];
+      const deleted = result.deleted ?? [];
+      if (failed.length) {
+        // The server re-validates every path; surface each rejection by relative path.
+        this.codingWorkspaceFilesError = failed.map(item => `${item.path} (${item.code})`).join(' · ');
+        toasts.error(failed.length === 1 ? 'One path could not be deleted.' : `${failed.length} paths could not be deleted.`);
+      } else {
+        toasts.success(deleted.length === 1 ? 'Deleted.' : `${deleted.length} paths deleted.`);
+      }
+      if (deleted.length) await this.refreshCodingWorkspaceStorage();
+      return { deleted, failed };
+    } catch (cause) {
+      this.codingWorkspaceFilesError = codingWorkspaceErrorMessage(cause);
+      return null;
+    } finally {
+      this.codingWorkspaceBusy = '';
+    }
+  }
+
+  async updateCodingWorkspaceSettings(patch: CodingWorkspaceSettings, message = ''): Promise<boolean> {
+    if (!Object.keys(patch).length) return true;
+    this.codingWorkspaceSettingsBusy = Object.keys(patch)[0] ?? '';
+    try {
+      this.applyAppSettings(await updateAppSettings(patch));
+      if (message) toasts.success(message);
+      return true;
+    } catch (cause) {
+      this.fail(cause);
+      return false;
+    } finally {
+      this.codingWorkspaceSettingsBusy = '';
+    }
+  }
+
+  async updateCodingDelegationSettings(patch: CodingDelegationSettings, message = ''): Promise<boolean> {
+    if (!Object.keys(patch).length) return true;
+    this.codingDelegationSettingsBusy = Object.keys(patch)[0] ?? '';
+    try {
+      this.applyAppSettings(await updateAppSettings(patch));
+      if (message) toasts.success(message);
+      return true;
+    } catch (cause) {
+      this.fail(cause);
+      return false;
+    } finally {
+      this.codingDelegationSettingsBusy = '';
+    }
+  }
+
+  private async runCodingWorkspaceAction(key: string, id: string, action: () => Promise<void>): Promise<boolean> {
+    this.codingWorkspaceBusy = key;
+    this.codingWorkspacesError = '';
+    try {
+      await action();
+      await this.loadCodingWorkspaces();
+      return true;
+    } catch (cause) {
+      // Refresh first so a failed start/stop still shows the server's honest state.
+      await this.loadCodingWorkspaces();
+      this.codingWorkspacesError = codingWorkspaceErrorMessage(cause);
+      return false;
+    } finally {
+      this.codingWorkspaceBusy = '';
+    }
+  }
+
+  private replaceCodingWorkspace(workspace: CodingWorkspace) {
+    this.codingWorkspaces = this.codingWorkspaces.some(item => item.id === workspace.id)
+      ? this.codingWorkspaces.map(item => (item.id === workspace.id ? workspace : item))
+      : [...this.codingWorkspaces, workspace];
   }
 
   async useBrowserTimezone() {
@@ -2971,6 +3403,70 @@ export class AppState {
 
   workEventsByAspect(events: WorkEvent[]) {
     return groupWorkEventsByAspect(events);
+  }
+
+  /** Coding M003: the bounded result part, if this message carries one. */
+  messageCodingResult(contentJson: string): CodingResultPart | null {
+    return codingResultFromContent(contentJson);
+  }
+
+  /**
+   * Coding M004: every visible artifact part in a message. Removed artifacts
+   * stay hidden for the session without a conversation reload.
+   */
+  messageCodingArtifacts(contentJson: string): CodingArtifactPart[] {
+    return codingArtifactsFromContent(contentJson).filter(
+      part => !this.hiddenCodingArtifactIds.includes(part.artifact_id)
+    );
+  }
+
+  /**
+   * The loopback sandbox origin that serves preview grants. The app never
+   * guesses a port: absent or non-loopback values disable preview.
+   */
+  get codingPreviewOrigin(): string {
+    return normalizePreviewOrigin(this.codingRuntime?.preview_origin ?? '');
+  }
+
+  /** Request a fresh one-hour preview grant for one artifact. */
+  async requestCodingArtifactPreview(artifactId: string): Promise<CodingPreviewGrant> {
+    const grant = parsePreviewGrant(await fetchCodingArtifactPreview(artifactId));
+    if (!grant) throw new Error('The preview link could not be read.');
+    return grant;
+  }
+
+  /**
+   * Coding M004: remove one card from chat. The Library asset and its bytes
+   * remain; a 404 means the row is already gone, which is the same outcome.
+   */
+  async removeCodingArtifact(artifactId: string): Promise<boolean> {
+    try {
+      await removeCodingArtifactApi(artifactId);
+    } catch (cause) {
+      if (!(cause instanceof ApiRequestError && cause.status === 404)) {
+        toasts.error(this.message(cause));
+        return false;
+      }
+    }
+    if (!this.hiddenCodingArtifactIds.includes(artifactId)) {
+      this.hiddenCodingArtifactIds = [...this.hiddenCodingArtifactIds, artifactId];
+    }
+    toasts.success('Removed from chat. The Library copy is unchanged.');
+    return true;
+  }
+
+  /**
+   * Coding M004: prefill the composer and leave the owner to finish the
+   * instruction. The next build reuses the conversation workspace.
+   */
+  async continueEditingCodingArtifact(artifact: CodingArtifactPart): Promise<void> {
+    const prompt = codingArtifactContinuePrompt(artifact.title);
+    this.editingMessageId = '';
+    this.messageDraft = prompt;
+    await tick();
+    const input = document.getElementById('message-draft') as HTMLTextAreaElement | null;
+    input?.focus();
+    input?.setSelectionRange(prompt.length, prompt.length);
   }
 
   messageResearchPaper(contentJson: string) {

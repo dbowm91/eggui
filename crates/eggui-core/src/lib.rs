@@ -92,6 +92,22 @@ pub enum GenerationEventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         aspect_id: Option<String>,
     },
+    /// Non-terminal: one validated coding deliverable captured after a
+    /// completed `build_software` call (Coding M004). Additive over event
+    /// version 1; a client that does not know the kind ignores it. The event
+    /// carries display metadata only: no workspace path, no artifact path and
+    /// no file bytes. The persisted `coding_artifact` message part is the
+    /// reload source of truth; this event is the live stream row.
+    CodingArtifact {
+        artifact_id: String,
+        attachment_id: String,
+        library_asset_id: String,
+        title: String,
+        kind: String,
+        bytes: u64,
+        entrypoint: bool,
+        previewable: bool,
+    },
     Completed {
         finish_reason: Option<String>,
         /// Final assistant text when server post-processing replaces the streamed draft.

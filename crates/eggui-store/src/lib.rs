@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio::task;
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: i64 = 22;
+pub const SCHEMA_VERSION: i64 = 25;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -53,6 +53,8 @@ const MAX_WIDGET_SNAPSHOT_ROWS: usize = 2_000;
 const MAX_WIDGET_SNAPSHOT_COLUMNS: usize = 64;
 const MAX_WIDGET_SNAPSHOT_ROW_COUNT: i64 = 10_000_000;
 const MAX_EXPORT_WIDGET_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
+/// One `coding_result` part is small: a bounded summary, 50 paths and names.
+const MAX_CODING_RESULT_PART_BYTES: usize = 32 * 1024;
 const MAX_SUBAGENT_MODEL_CHARS: usize = 300;
 const MAX_RESOLVER_DOMAIN_HOSTS: usize = 32;
 const MAX_RESOLVER_DOMAIN_HOST_CHARS: usize = 253;
@@ -424,6 +426,11 @@ pub struct ScheduledTaskRun {
     pub error_message: Option<String>,
     pub missed_count: i64,
     pub created_at_ms: i64,
+    /// Coding M003: the extended watchdog deadline a coding call requested.
+    /// `None` keeps the ten-minute watchdog.
+    pub coding_deadline_ms: Option<i64>,
+    /// Coding M003: the workspace this run built in, if it made a coding call.
+    pub coding_workspace_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -445,6 +452,157 @@ pub struct NotificationRecord {
     /// second request. `None` for owner/system notifications.
     #[serde(default)]
     pub task_title: Option<String>,
+}
+
+/// A Coding M002 local workspace. `root_path` and `home_path` are server
+/// allocated and never serialized into an API response.
+///
+/// Coding M003 adds the CodeGG binding: the daemon-side session id, the model
+/// and agent the session was last prompted with, and the network mode the
+/// running VM was started with. All four are nullable for a workspace that has
+/// never run CodeGG.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodingWorkspace {
+    pub id: String,
+    pub conversation_id: Option<String>,
+    pub title: String,
+    pub backend: String,
+    pub state: String,
+    pub root_path: String,
+    pub home_path: String,
+    pub runtime_version: Option<String>,
+    pub bytes_used: i64,
+    pub bytes_measured_at_ms: Option<i64>,
+    pub created_at_ms: i64,
+    pub last_used_at_ms: i64,
+    pub deleted_at_ms: Option<i64>,
+    pub last_error: Option<String>,
+    pub codegg_session_id: Option<String>,
+    pub codegg_model: Option<String>,
+    pub codegg_agent: Option<String>,
+    pub network_mode: Option<String>,
+}
+
+/// The states a coding workspace may occupy.
+pub const CODING_WORKSPACE_STATES: [&str; 6] = [
+    "creating", "stopped", "running", "error", "deleting", "deleted",
+];
+
+/// Only the documented transitions are accepted; everything else is a bug in
+/// the caller rather than a row update, so the store refuses it.
+pub fn coding_workspace_transition_allowed(from: &str, to: &str) -> bool {
+    from == to
+        || matches!(
+            (from, to),
+            ("creating", "stopped" | "error" | "deleting")
+                | ("stopped", "running" | "error" | "deleting")
+                | ("running", "stopped" | "error" | "deleting")
+                | ("error", "stopped" | "running" | "deleting")
+                | ("deleting", "error" | "deleted")
+        )
+}
+
+/// A newly allocated workspace row. The server allocates the ID and the two
+/// host paths; the store validates and inserts the row.
+#[derive(Debug, Clone)]
+pub struct NewCodingWorkspace {
+    pub id: String,
+    pub title: String,
+    pub conversation_id: Option<String>,
+    pub root_path: String,
+    pub home_path: String,
+    pub runtime_version: Option<String>,
+}
+
+/// Aggregate workspace bytes and counts for the manager header.
+#[derive(Debug, Clone, Serialize)]
+pub struct CodingWorkspaceStorage {
+    pub live: i64,
+    pub running: i64,
+    pub deleted: i64,
+    pub bytes: i64,
+}
+
+/// One validated Coding M004 deliverable.
+///
+/// `relative_path` is workspace-relative and is never serialized into an API
+/// response, an event or an export. The bytes live in the attachment store;
+/// `attachment_id` and `library_asset_id` are the references the card uses. A
+/// purged Library asset or a removed attachment sets the link to NULL through
+/// the schema's `ON DELETE SET NULL`, so a card never breaks a message.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CodingArtifact {
+    pub id: String,
+    pub workspace_id: Option<String>,
+    pub run_id: Option<String>,
+    pub conversation_id: Option<String>,
+    pub library_asset_id: Option<String>,
+    pub attachment_id: Option<String>,
+    pub relative_path: String,
+    pub title: String,
+    pub kind: String,
+    pub entrypoint: bool,
+    pub bytes: u64,
+    pub sha256: String,
+    pub created_at_ms: i64,
+    pub deleted_at_ms: Option<i64>,
+}
+
+/// Input for an idempotent artifact insert. The server validates every field
+/// before it reaches the store; the partial unique index is the final guard.
+#[derive(Debug, Clone)]
+pub struct NewCodingArtifact {
+    pub workspace_id: Option<String>,
+    pub run_id: Option<String>,
+    pub conversation_id: Option<String>,
+    pub library_asset_id: Option<String>,
+    pub attachment_id: Option<String>,
+    pub relative_path: String,
+    pub title: String,
+    pub kind: String,
+    pub entrypoint: bool,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+/// The display kinds a coding artifact may have. The schema enforces the same
+/// list; this constant is used by the server before insert.
+pub const CODING_ARTIFACT_KINDS: [&str; 5] = ["html", "image", "pdf", "file", "archive"];
+
+const CODING_ARTIFACT_COLUMNS: &str = "id,workspace_id,run_id,conversation_id,library_asset_id,attachment_id,relative_path,title,kind,entrypoint,bytes,sha256,created_at_ms,deleted_at_ms";
+
+fn row_coding_artifact(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodingArtifact> {
+    Ok(CodingArtifact {
+        id: row.get(0)?,
+        workspace_id: row.get(1)?,
+        run_id: row.get(2)?,
+        conversation_id: row.get(3)?,
+        library_asset_id: row.get(4)?,
+        attachment_id: row.get(5)?,
+        relative_path: row.get(6)?,
+        title: row.get(7)?,
+        kind: row.get(8)?,
+        entrypoint: row.get::<_, i64>(9)? == 1,
+        bytes: row.get::<_, i64>(10)? as u64,
+        sha256: row.get(11)?,
+        created_at_ms: row.get(12)?,
+        deleted_at_ms: row.get(13)?,
+    })
+}
+
+pub const CODING_WORKSPACE_TITLE_MAX_CHARS: usize = 120;
+
+fn validate_coding_workspace_title(title: &str) -> Result<String, StoreError> {
+    let title = title.trim();
+    let length = title.chars().count();
+    if !(1..=CODING_WORKSPACE_TITLE_MAX_CHARS).contains(&length)
+        || title.chars().any(|character| character.is_control())
+    {
+        return Err(StoreError(
+            "A coding workspace title must be 1 to 120 characters.".into(),
+        ));
+    }
+    Ok(title.to_owned())
 }
 
 #[derive(Debug, Clone)]
@@ -502,7 +660,7 @@ pub struct NewNotification {
 
 const SCHEDULED_TASK_COLUMNS: &str = "id,title,instructions,conversation_id,schedule_kind,timezone,minute_of_hour,time_of_day_minutes,weekday_mask,day_of_month,once_at_ms,end_at_ms,next_run_at_ms,state,pause_reason,model_connection_id,model_id,web_search,notification_mode,consecutive_failures,run_count,last_run_at_ms,last_success_at_ms,created_at_ms,updated_at_ms";
 
-const SCHEDULED_TASK_RUN_COLUMNS: &str = "id,task_id,scheduled_for_ms,trigger,status,conversation_id,run_id,started_at_ms,finished_at_ms,timezone,instructions_snapshot,findings,error_code,error_message,missed_count,created_at_ms";
+const SCHEDULED_TASK_RUN_COLUMNS: &str = "id,task_id,scheduled_for_ms,trigger,status,conversation_id,run_id,started_at_ms,finished_at_ms,timezone,instructions_snapshot,findings,error_code,error_message,missed_count,created_at_ms,coding_deadline_ms,coding_workspace_id";
 
 const NOTIFICATION_COLUMNS: &str = "seq,id,kind,task_id,task_run_id,conversation_id,run_id,title,body,source_url,dedupe_key,created_at_ms,read_at_ms";
 
@@ -554,6 +712,8 @@ fn row_scheduled_task_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<Scheduled
         error_message: row.get(13)?,
         missed_count: row.get(14)?,
         created_at_ms: row.get(15)?,
+        coding_deadline_ms: row.get(16)?,
+        coding_workspace_id: row.get(17)?,
     })
 }
 
@@ -573,6 +733,31 @@ fn row_notification(row: &rusqlite::Row<'_>) -> rusqlite::Result<NotificationRec
         created_at_ms: row.get(11)?,
         read_at_ms: row.get(12)?,
         task_title: None,
+    })
+}
+
+const CODING_WORKSPACE_COLUMNS: &str = "id,conversation_id,title,backend,state,root_path,home_path,runtime_version,bytes_used,bytes_measured_at_ms,created_at_ms,last_used_at_ms,deleted_at_ms,last_error,codegg_session_id,codegg_model,codegg_agent,network_mode";
+
+fn row_coding_workspace(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodingWorkspace> {
+    Ok(CodingWorkspace {
+        id: row.get(0)?,
+        conversation_id: row.get(1)?,
+        title: row.get(2)?,
+        backend: row.get(3)?,
+        state: row.get(4)?,
+        root_path: row.get(5)?,
+        home_path: row.get(6)?,
+        runtime_version: row.get(7)?,
+        bytes_used: row.get(8)?,
+        bytes_measured_at_ms: row.get(9)?,
+        created_at_ms: row.get(10)?,
+        last_used_at_ms: row.get(11)?,
+        deleted_at_ms: row.get(12)?,
+        last_error: row.get(13)?,
+        codegg_session_id: row.get(14)?,
+        codegg_model: row.get(15)?,
+        codegg_agent: row.get(16)?,
+        network_mode: row.get(17)?,
     })
 }
 
@@ -1320,6 +1505,815 @@ impl Store {
                 [if enabled { "1" } else { "0" }],
             )?;
             Ok(())
+        })
+        .await
+    }
+
+    /// Coding M001: the workspace feature switch. On by default; the runtime
+    /// itself is reported separately by the server because it is files, not a
+    /// database row. No schema change is involved.
+    pub async fn coding_enabled(&self) -> Result<bool, StoreError> {
+        self.call(|connection| {
+            let value: Option<String> = connection
+                .query_row(
+                    "SELECT value FROM app_settings WHERE key='coding_enabled'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(value.as_deref() != Some("0"))
+        })
+        .await
+    }
+
+    pub async fn set_coding_enabled(&self, enabled: bool) -> Result<(), StoreError> {
+        self.call(move |connection| {
+            connection.execute(
+                "INSERT INTO app_settings(key,value) VALUES('coding_enabled',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [if enabled { "1" } else { "0" }],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    // Coding M002 workspace settings. Defaults are deliberately conservative:
+    // the TTL never prunes, the idle stop is 15 minutes, and the running limit
+    // is two helpers. The accessors clamp as a backstop; `patch_settings`
+    // owns the range, step and message contract.
+    pub async fn coding_workspace_ttl_days(&self) -> Result<u64, StoreError> {
+        Ok(self
+            .setting_u64("coding_workspace_ttl_days", 0)
+            .await?
+            .min(3_650))
+    }
+
+    pub async fn set_coding_workspace_ttl_days(&self, value: u64) -> Result<(), StoreError> {
+        self.set_setting_u64("coding_workspace_ttl_days", value)
+            .await
+    }
+
+    pub async fn coding_max_workspaces(&self) -> Result<u64, StoreError> {
+        Ok(self
+            .setting_u64("coding_max_workspaces", 8)
+            .await?
+            .clamp(1, 32))
+    }
+
+    pub async fn set_coding_max_workspaces(&self, value: u64) -> Result<(), StoreError> {
+        self.set_setting_u64("coding_max_workspaces", value).await
+    }
+
+    pub async fn coding_max_running_workspaces(&self) -> Result<u64, StoreError> {
+        Ok(self
+            .setting_u64("coding_max_running_workspaces", 2)
+            .await?
+            .clamp(1, 4))
+    }
+
+    pub async fn set_coding_max_running_workspaces(&self, value: u64) -> Result<(), StoreError> {
+        self.set_setting_u64("coding_max_running_workspaces", value)
+            .await
+    }
+
+    pub async fn coding_idle_stop_minutes(&self) -> Result<u64, StoreError> {
+        Ok(self
+            .setting_u64("coding_idle_stop_minutes", 15)
+            .await?
+            .min(240))
+    }
+
+    pub async fn set_coding_idle_stop_minutes(&self, value: u64) -> Result<(), StoreError> {
+        self.set_setting_u64("coding_idle_stop_minutes", value)
+            .await
+    }
+
+    pub async fn coding_workspace_cpus(&self) -> Result<u64, StoreError> {
+        Ok(self
+            .setting_u64("coding_workspace_cpus", 2)
+            .await?
+            .clamp(1, 16))
+    }
+
+    pub async fn set_coding_workspace_cpus(&self, value: u64) -> Result<(), StoreError> {
+        self.set_setting_u64("coding_workspace_cpus", value).await
+    }
+
+    pub async fn coding_workspace_memory_mb(&self) -> Result<u64, StoreError> {
+        Ok(self
+            .setting_u64("coding_workspace_memory_mb", 4_096)
+            .await?
+            .clamp(1_024, 65_536))
+    }
+
+    pub async fn set_coding_workspace_memory_mb(&self, value: u64) -> Result<(), StoreError> {
+        self.set_setting_u64("coding_workspace_memory_mb", value)
+            .await
+    }
+
+    pub async fn coding_workspace_home_mb(&self) -> Result<u64, StoreError> {
+        Ok(self
+            .setting_u64("coding_workspace_home_mb", 2_048)
+            .await?
+            .clamp(512, 65_536))
+    }
+
+    pub async fn set_coding_workspace_home_mb(&self, value: u64) -> Result<(), StoreError> {
+        self.set_setting_u64("coding_workspace_home_mb", value)
+            .await
+    }
+
+    // Coding M003 CodeGG settings. The server owns the ranges and messages;
+    // the accessors clamp so an old or hand-edited row cannot disable a bound.
+    pub async fn coding_model(&self) -> Result<String, StoreError> {
+        Ok(self
+            .setting_string("coding_model", "")
+            .await?
+            .trim()
+            .to_owned())
+    }
+
+    pub async fn set_coding_model(&self, value: &str) -> Result<(), StoreError> {
+        let value = value.trim();
+        if value.chars().count() > 400 || value.chars().any(char::is_control) {
+            return Err(StoreError(
+                "coding_model must be at most 400 printable characters.".into(),
+            ));
+        }
+        self.set_setting_string("coding_model", value.to_owned())
+            .await
+    }
+
+    pub async fn coding_agent(&self) -> Result<String, StoreError> {
+        Ok(self
+            .setting_string("coding_agent", "build")
+            .await?
+            .trim()
+            .to_owned())
+    }
+
+    pub async fn set_coding_agent(&self, value: &str) -> Result<(), StoreError> {
+        let value = value.trim();
+        if value.is_empty()
+            || value.chars().count() > 64
+            || !value.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+            })
+        {
+            return Err(StoreError(
+                "coding_agent must be 1 to 64 characters using A-Z, a-z, 0-9, '-' and '_'.".into(),
+            ));
+        }
+        self.set_setting_string("coding_agent", value.to_owned())
+            .await
+    }
+
+    pub async fn coding_network_mode(&self) -> Result<String, StoreError> {
+        let value = self.setting_string("coding_network_mode", "allow").await?;
+        Ok(if matches!(value.as_str(), "allow" | "proxy" | "offline") {
+            value
+        } else {
+            "allow".to_owned()
+        })
+    }
+
+    pub async fn set_coding_network_mode_setting(&self, value: &str) -> Result<(), StoreError> {
+        if !matches!(value, "allow" | "proxy" | "offline") {
+            return Err(StoreError("Unsupported coding network mode.".into()));
+        }
+        self.set_setting_string("coding_network_mode", value.to_owned())
+            .await
+    }
+
+    pub async fn coding_proxy_url(&self) -> Result<String, StoreError> {
+        Ok(self
+            .setting_string("coding_proxy_url", "")
+            .await?
+            .trim()
+            .to_owned())
+    }
+
+    pub async fn set_coding_proxy_url(&self, value: &str) -> Result<(), StoreError> {
+        let value = value.trim();
+        if value.chars().count() > 2_048 || value.chars().any(char::is_control) {
+            return Err(StoreError(
+                "coding_proxy_url must be at most 2048 printable characters.".into(),
+            ));
+        }
+        self.set_setting_string("coding_proxy_url", value.to_owned())
+            .await
+    }
+
+    pub async fn coding_turn_timeout_seconds(&self) -> Result<u64, StoreError> {
+        Ok(self
+            .setting_u64("coding_turn_timeout_seconds", 1_800)
+            .await?
+            .clamp(60, 3_600))
+    }
+
+    pub async fn set_coding_turn_timeout_seconds(&self, value: u64) -> Result<(), StoreError> {
+        if !(60..=3_600).contains(&value) {
+            return Err(StoreError(
+                "coding_turn_timeout_seconds must be between 60 and 3600 seconds.".into(),
+            ));
+        }
+        self.set_setting_u64("coding_turn_timeout_seconds", value)
+            .await
+    }
+
+    pub async fn coding_max_calls_per_run(&self) -> Result<u64, StoreError> {
+        Ok(self
+            .setting_u64("coding_max_calls_per_run", 3)
+            .await?
+            .clamp(1, 5))
+    }
+
+    pub async fn set_coding_max_calls_per_run(&self, value: u64) -> Result<(), StoreError> {
+        if !(1..=5).contains(&value) {
+            return Err(StoreError(
+                "coding_max_calls_per_run must be between 1 and 5.".into(),
+            ));
+        }
+        self.set_setting_u64("coding_max_calls_per_run", value)
+            .await
+    }
+
+    // Coding M002 workspace rows. The server allocates the ID and both host
+    // paths; nothing here returns or formats a path for a response.
+
+    pub async fn create_coding_workspace(
+        &self,
+        input: NewCodingWorkspace,
+    ) -> Result<CodingWorkspace, StoreError> {
+        let title = validate_coding_workspace_title(&input.title)?;
+        if input.id.trim().is_empty() || input.root_path.is_empty() || input.home_path.is_empty() {
+            return Err(StoreError("Invalid coding workspace.".into()));
+        }
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(conversation_id) = input.conversation_id.as_deref() {
+                let exists: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM conversations WHERE id=?1)",
+                    [conversation_id],
+                    |row| row.get(0),
+                )?;
+                if !exists {
+                    return Err(StoreError("Conversation was not found.".into()));
+                }
+                let live: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM coding_workspaces WHERE conversation_id=?1 AND deleted_at_ms IS NULL)",
+                    [conversation_id],
+                    |row| row.get(0),
+                )?;
+                if live {
+                    return Err(StoreError(
+                        "This conversation already has a coding workspace.".into(),
+                    ));
+                }
+            }
+            let now = now_ms();
+            transaction.execute(
+                "INSERT INTO coding_workspaces(id,conversation_id,title,backend,state,root_path,home_path,runtime_version,bytes_used,bytes_measured_at_ms,created_at_ms,last_used_at_ms,deleted_at_ms,last_error) VALUES(?1,?2,?3,'eggui_vm','creating',?4,?5,?6,0,NULL,?7,?7,NULL,NULL)",
+                params![
+                    input.id,
+                    input.conversation_id,
+                    title,
+                    input.root_path,
+                    input.home_path,
+                    input.runtime_version,
+                    now,
+                ],
+            )?;
+            let workspace = transaction.query_row(
+                &format!("SELECT {CODING_WORKSPACE_COLUMNS} FROM coding_workspaces WHERE id=?1"),
+                [&input.id],
+                row_coding_workspace,
+            )?;
+            transaction.commit()?;
+            Ok(workspace)
+        })
+        .await
+    }
+
+    pub async fn get_coding_workspace(
+        &self,
+        id: String,
+    ) -> Result<Option<CodingWorkspace>, StoreError> {
+        self.call(move |connection| {
+            Ok(connection
+                .query_row(
+                    &format!(
+                        "SELECT {CODING_WORKSPACE_COLUMNS} FROM coding_workspaces WHERE id=?1"
+                    ),
+                    [&id],
+                    row_coding_workspace,
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    pub async fn list_coding_workspaces(
+        &self,
+        include_deleted: bool,
+    ) -> Result<Vec<CodingWorkspace>, StoreError> {
+        self.call(move |connection| {
+            let mut statement = connection.prepare(&format!(
+                "SELECT {CODING_WORKSPACE_COLUMNS} FROM coding_workspaces \
+                 WHERE (?1 OR deleted_at_ms IS NULL) \
+                 ORDER BY last_used_at_ms DESC,id"
+            ))?;
+            statement
+                .query_map([include_deleted], row_coding_workspace)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
+        .await
+    }
+
+    pub async fn set_coding_workspace_state(
+        &self,
+        id: String,
+        state: &str,
+        last_error: Option<String>,
+    ) -> Result<CodingWorkspace, StoreError> {
+        if !CODING_WORKSPACE_STATES.contains(&state) {
+            return Err(StoreError("Invalid coding workspace state.".into()));
+        }
+        let next = state.to_owned();
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current: String = transaction
+                .query_row(
+                    "SELECT state FROM coding_workspaces WHERE id=?1",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| StoreError("Coding workspace was not found.".into()))?;
+            if !coding_workspace_transition_allowed(&current, &next) {
+                return Err(StoreError(
+                    "That coding workspace state transition is not allowed.".into(),
+                ));
+            }
+            transaction.execute(
+                "UPDATE coding_workspaces SET state=?2,last_error=?3 WHERE id=?1",
+                params![id, next, last_error],
+            )?;
+            let workspace = transaction.query_row(
+                &format!("SELECT {CODING_WORKSPACE_COLUMNS} FROM coding_workspaces WHERE id=?1"),
+                [&id],
+                row_coding_workspace,
+            )?;
+            transaction.commit()?;
+            Ok(workspace)
+        })
+        .await
+    }
+
+    pub async fn touch_coding_workspace(&self, id: String, at_ms: i64) -> Result<(), StoreError> {
+        self.call(move |connection| {
+            connection.execute(
+                "UPDATE coding_workspaces SET last_used_at_ms=?2 WHERE id=?1 AND deleted_at_ms IS NULL",
+                params![id, at_ms],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn set_coding_workspace_size(
+        &self,
+        id: String,
+        bytes: u64,
+        measured_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let bytes = bytes.min(i64::MAX as u64) as i64;
+        self.call(move |connection| {
+            connection.execute(
+                "UPDATE coding_workspaces SET bytes_used=?2,bytes_measured_at_ms=?3 WHERE id=?1",
+                params![id, bytes, measured_at_ms],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Bind a workspace to the CodeGG ACP session it last used, together with
+    /// the model and agent that session was prompted with. Coding M003 stores
+    /// no prompt text and no credential here.
+    pub async fn set_coding_session(
+        &self,
+        id: String,
+        session_id: String,
+        model: String,
+        agent: String,
+    ) -> Result<CodingWorkspace, StoreError> {
+        for value in [&session_id, &model, &agent] {
+            if value.trim().is_empty()
+                || value.chars().count() > 300
+                || value.chars().any(char::is_control)
+            {
+                return Err(StoreError(
+                    "A CodeGG session id, model and agent must be 1 to 300 printable characters."
+                        .into(),
+                ));
+            }
+        }
+        self.call(move |connection| {
+            connection.execute(
+                "UPDATE coding_workspaces SET codegg_session_id=?2,codegg_model=?3,codegg_agent=?4 WHERE id=?1",
+                params![id, session_id, model, agent],
+            )?;
+            Ok(connection.query_row(
+                &format!("SELECT {CODING_WORKSPACE_COLUMNS} FROM coding_workspaces WHERE id=?1"),
+                [&id],
+                row_coding_workspace,
+            )?)
+        })
+        .await
+    }
+
+    /// Record the network mode the VM was started with. Changing it never
+    /// mutates a live VM; the supervisor stops and starts instead.
+    pub async fn set_coding_network_mode(
+        &self,
+        id: String,
+        mode: String,
+    ) -> Result<CodingWorkspace, StoreError> {
+        if !matches!(mode.as_str(), "allow" | "proxy" | "offline") {
+            return Err(StoreError("Unsupported coding network mode.".into()));
+        }
+        self.call(move |connection| {
+            connection.execute(
+                "UPDATE coding_workspaces SET network_mode=?2 WHERE id=?1",
+                params![id, mode],
+            )?;
+            Ok(connection.query_row(
+                &format!("SELECT {CODING_WORKSPACE_COLUMNS} FROM coding_workspaces WHERE id=?1"),
+                [&id],
+                row_coding_workspace,
+            )?)
+        })
+        .await
+    }
+
+    /// Mark a workspace deleted. Idempotent: an existing tombstone keeps its
+    /// original timestamp and the call still reports success.
+    pub async fn soft_delete_coding_workspace(
+        &self,
+        id: String,
+        deleted_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        self.call(move |connection| {
+            let changed = connection.execute(
+                "UPDATE coding_workspaces SET state='deleted',deleted_at_ms=?2,last_error=NULL WHERE id=?1 AND deleted_at_ms IS NULL",
+                params![id, deleted_at_ms],
+            )?;
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM coding_workspaces WHERE id=?1)",
+                [&id],
+                |row| row.get(0),
+            )?;
+            Ok(changed > 0 || exists)
+        })
+        .await
+    }
+
+    /// Remove tombstones older than the cutoff. Returns the removed count.
+    pub async fn purge_deleted_coding_workspaces_before(
+        &self,
+        cutoff_ms: i64,
+    ) -> Result<u64, StoreError> {
+        self.call(move |connection| {
+            let removed = connection.execute(
+                "DELETE FROM coding_workspaces WHERE deleted_at_ms IS NOT NULL AND deleted_at_ms < ?1",
+                [cutoff_ms],
+            )?;
+            Ok(removed as u64)
+        })
+        .await
+    }
+
+    /// Stopped or error workspaces that are not tombstones and have not been
+    /// used since the cutoff. Running, deleting and creating rows never appear.
+    pub async fn prunable_coding_workspaces(
+        &self,
+        ttl_cutoff_ms: i64,
+    ) -> Result<Vec<CodingWorkspace>, StoreError> {
+        self.call(move |connection| {
+            let mut statement = connection.prepare(&format!(
+                "SELECT {CODING_WORKSPACE_COLUMNS} FROM coding_workspaces \
+                 WHERE deleted_at_ms IS NULL AND state IN ('stopped','error') AND last_used_at_ms < ?1 \
+                 ORDER BY last_used_at_ms,id"
+            ))?;
+            statement
+                .query_map([ttl_cutoff_ms], row_coding_workspace)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
+        .await
+    }
+
+    pub async fn coding_workspace_storage_summary(
+        &self,
+    ) -> Result<CodingWorkspaceStorage, StoreError> {
+        self.call(|connection| {
+            Ok(connection.query_row(
+                "SELECT \
+                   coalesce(sum(CASE WHEN deleted_at_ms IS NULL THEN 1 ELSE 0 END),0), \
+                   coalesce(sum(CASE WHEN deleted_at_ms IS NULL AND state='running' THEN 1 ELSE 0 END),0), \
+                   coalesce(sum(CASE WHEN deleted_at_ms IS NOT NULL THEN 1 ELSE 0 END),0), \
+                   coalesce(sum(CASE WHEN deleted_at_ms IS NULL THEN bytes_used ELSE 0 END),0) \
+                 FROM coding_workspaces",
+                [],
+                |row| {
+                    Ok(CodingWorkspaceStorage {
+                        live: row.get(0)?,
+                        running: row.get(1)?,
+                        deleted: row.get(2)?,
+                        bytes: row.get(3)?,
+                    })
+                },
+            )?)
+        })
+        .await
+    }
+
+    // ---------------------------------------------------------------
+    // Coding M004 artifacts
+    // ---------------------------------------------------------------
+
+    /// Insert one captured artifact, idempotently. The partial unique index on
+    /// `(workspace_id, relative_path, sha256)` is the final guard: a replayed
+    /// capture returns the live row instead of creating a second attachment,
+    /// Library asset or card. `created` is false for that reuse.
+    pub async fn insert_coding_artifact(
+        &self,
+        input: NewCodingArtifact,
+    ) -> Result<(CodingArtifact, bool), StoreError> {
+        if !CODING_ARTIFACT_KINDS.contains(&input.kind.as_str()) {
+            return Err(StoreError("Invalid coding artifact kind.".into()));
+        }
+        let title = input.title.trim();
+        let title_length = title.chars().count();
+        if title_length == 0 || title_length > 120 {
+            return Err(StoreError(
+                "A coding artifact title must be 1 to 120 characters.".into(),
+            ));
+        }
+        let title = title.to_owned();
+        if input.relative_path.trim().is_empty()
+            || input.relative_path.chars().count() > 240
+            || input.sha256.trim().is_empty()
+        {
+            return Err(StoreError("Invalid coding artifact metadata.".into()));
+        }
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let id = format!("art_{}", Uuid::new_v4().simple());
+            let inserted = transaction.execute(
+                "INSERT INTO coding_artifacts(id,workspace_id,run_id,conversation_id,library_asset_id,attachment_id,relative_path,title,kind,entrypoint,bytes,sha256,created_at_ms,deleted_at_ms) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,NULL) \
+                 ON CONFLICT(workspace_id,relative_path,sha256) WHERE deleted_at_ms IS NULL DO NOTHING",
+                params![
+                    id,
+                    input.workspace_id,
+                    input.run_id,
+                    input.conversation_id,
+                    input.library_asset_id,
+                    input.attachment_id,
+                    input.relative_path,
+                    title,
+                    input.kind,
+                    input.entrypoint as i64,
+                    input.bytes as i64,
+                    input.sha256,
+                    now_ms()
+                ],
+            )? == 1;
+            let row = transaction
+                .query_row(
+                    &format!(
+                        "SELECT {CODING_ARTIFACT_COLUMNS} FROM coding_artifacts \
+                         WHERE deleted_at_ms IS NULL AND workspace_id IS ?1 AND relative_path=?2 AND sha256=?3 \
+                         ORDER BY created_at_ms DESC,id LIMIT 1"
+                    ),
+                    params![input.workspace_id, input.relative_path, input.sha256],
+                    row_coding_artifact,
+                )
+                .optional()?
+                .ok_or_else(|| StoreError("The coding artifact could not be read.".into()))?;
+            transaction.commit()?;
+            Ok((row, inserted))
+        })
+        .await
+    }
+
+    pub async fn get_coding_artifact(
+        &self,
+        id: String,
+    ) -> Result<Option<CodingArtifact>, StoreError> {
+        self.call(move |connection| {
+            Ok(connection
+                .query_row(
+                    &format!("SELECT {CODING_ARTIFACT_COLUMNS} FROM coding_artifacts WHERE id=?1"),
+                    [id],
+                    row_coding_artifact,
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    /// The live row for one capture tuple, if a retry already created it.
+    pub async fn find_live_coding_artifact(
+        &self,
+        workspace_id: String,
+        relative_path: String,
+        sha256: String,
+    ) -> Result<Option<CodingArtifact>, StoreError> {
+        self.call(move |connection| {
+            Ok(connection
+                .query_row(
+                    &format!(
+                        "SELECT {CODING_ARTIFACT_COLUMNS} FROM coding_artifacts \
+                         WHERE deleted_at_ms IS NULL AND workspace_id=?1 AND relative_path=?2 AND sha256=?3 \
+                         ORDER BY created_at_ms DESC,id LIMIT 1"
+                    ),
+                    params![workspace_id, relative_path, sha256],
+                    row_coding_artifact,
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    pub async fn list_coding_artifacts_for_conversation(
+        &self,
+        conversation_id: String,
+    ) -> Result<Vec<CodingArtifact>, StoreError> {
+        self.call(move |connection| {
+            let mut statement = connection.prepare(&format!(
+                "SELECT {CODING_ARTIFACT_COLUMNS} FROM coding_artifacts \
+                 WHERE deleted_at_ms IS NULL AND conversation_id=?1 \
+                 ORDER BY created_at_ms DESC,id"
+            ))?;
+            statement
+                .query_map([conversation_id], row_coding_artifact)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
+        .await
+    }
+
+    pub async fn list_coding_artifacts_for_workspace(
+        &self,
+        workspace_id: String,
+    ) -> Result<Vec<CodingArtifact>, StoreError> {
+        self.call(move |connection| {
+            let mut statement = connection.prepare(&format!(
+                "SELECT {CODING_ARTIFACT_COLUMNS} FROM coding_artifacts \
+                 WHERE deleted_at_ms IS NULL AND workspace_id=?1 \
+                 ORDER BY created_at_ms DESC,id"
+            ))?;
+            statement
+                .query_map([workspace_id], row_coding_artifact)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Soft delete one artifact. Idempotent: a repeated call keeps the original
+    /// timestamp and returns the row. The attachment and Library asset are
+    /// untouched; removing a card never removes the owner's file.
+    pub async fn soft_delete_coding_artifact(
+        &self,
+        id: String,
+    ) -> Result<Option<CodingArtifact>, StoreError> {
+        self.call(move |connection| {
+            let changed = connection.execute(
+                "UPDATE coding_artifacts SET deleted_at_ms=coalesce(deleted_at_ms,?2) WHERE id=?1",
+                params![id, now_ms()],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            Ok(connection
+                .query_row(
+                    &format!("SELECT {CODING_ARTIFACT_COLUMNS} FROM coding_artifacts WHERE id=?1"),
+                    [&id],
+                    row_coding_artifact,
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    /// Remove one persisted `coding_artifact` part from its conversation when
+    /// the owner removes the card. The artifact row stays soft-deleted and the
+    /// Library asset is untouched; only the visible card is dropped, so a
+    /// reload no longer renders it. Unknown part types are preserved.
+    pub async fn remove_coding_artifact_part(
+        &self,
+        conversation_id: String,
+        artifact_id: String,
+    ) -> Result<bool, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut statement = transaction.prepare(
+                "SELECT id,content_json FROM messages                  WHERE conversation_id=?1 AND content_json LIKE '%coding_artifact%'                  ORDER BY created_at_ms DESC,id LIMIT 500",
+            )?;
+            let rows = statement
+                .query_map([&conversation_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(statement);
+            for (message_id, content) in rows {
+                let Ok(serde_json::Value::Array(parts)) =
+                    serde_json::from_str::<serde_json::Value>(&content)
+                else {
+                    continue;
+                };
+                let original = parts.len();
+                let filtered = parts
+                    .into_iter()
+                    .filter(|part| {
+                        !(part.get("type").and_then(serde_json::Value::as_str)
+                            == Some("coding_artifact")
+                            && part.get("artifact_id").and_then(serde_json::Value::as_str)
+                                == Some(artifact_id.as_str()))
+                    })
+                    .collect::<Vec<_>>();
+                if filtered.len() == original {
+                    continue;
+                }
+                transaction.execute(
+                    "UPDATE messages SET content_json=?2 WHERE id=?1",
+                    params![message_id, serde_json::Value::Array(filtered).to_string()],
+                )?;
+                transaction.commit()?;
+                return Ok(true);
+            }
+            transaction.commit()?;
+            Ok(false)
+        })
+        .await
+    }
+
+    /// Replace the Library link after a re-capture recreated the asset.
+    pub async fn set_coding_artifact_library_asset(
+        &self,
+        id: String,
+        library_asset_id: String,
+    ) -> Result<Option<CodingArtifact>, StoreError> {
+        self.call(move |connection| {
+            let changed = connection.execute(
+                "UPDATE coding_artifacts SET library_asset_id=?2 WHERE id=?1",
+                params![id, library_asset_id],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            Ok(connection
+                .query_row(
+                    &format!("SELECT {CODING_ARTIFACT_COLUMNS} FROM coding_artifacts WHERE id=?1"),
+                    [&id],
+                    row_coding_artifact,
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    /// Repair both links after a purge unlinked them and a re-capture recreated
+    /// the attachment and Library asset.
+    pub async fn set_coding_artifact_links(
+        &self,
+        id: String,
+        attachment_id: Option<String>,
+        library_asset_id: Option<String>,
+    ) -> Result<Option<CodingArtifact>, StoreError> {
+        self.call(move |connection| {
+            let changed = connection.execute(
+                "UPDATE coding_artifacts SET attachment_id=?2, library_asset_id=?3 WHERE id=?1",
+                params![id, attachment_id, library_asset_id],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            Ok(connection
+                .query_row(
+                    &format!("SELECT {CODING_ARTIFACT_COLUMNS} FROM coding_artifacts WHERE id=?1"),
+                    [&id],
+                    row_coding_artifact,
+                )
+                .optional()?)
         })
         .await
     }
@@ -2482,6 +3476,8 @@ impl Store {
                 "scheduled_tasks",
                 "scheduled_task_runs",
                 "notifications",
+                "coding_workspaces",
+                "coding_artifacts",
             ] {
                 let count: i64 =
                     connection.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
@@ -6568,6 +7564,119 @@ impl Store {
         .await
     }
 
+    /// Coding M003: extend the watchdog for one running task run. The deadline
+    /// is absolute (`now + 30 minutes` at the first coding call); a run that
+    /// never calls coding keeps a NULL deadline and the ten-minute watchdog.
+    /// A run that already settled is left alone rather than resurrected.
+    pub async fn set_run_coding_deadline(
+        &self,
+        task_run_id: String,
+        deadline_ms: i64,
+        workspace_id: Option<String>,
+    ) -> Result<(), StoreError> {
+        self.call(move |connection| {
+            connection.execute(
+                "UPDATE scheduled_task_runs SET coding_deadline_ms=?2,coding_workspace_id=COALESCE(?3,coding_workspace_id) WHERE id=?1 AND status='running'",
+                params![task_run_id, deadline_ms, workspace_id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Coding M003/M004: append a visible `coding_result` or `coding_artifact`
+    /// part to the assistant message the run just committed. The part is
+    /// derived from the coding turn, bounded, and carries no host path,
+    /// artifact path or credential. Returns `false` when the run has no
+    /// assistant message yet (a failed or cancelled run), so a card is never
+    /// rendered for a turn that did not complete.
+    pub async fn append_coding_part(
+        &self,
+        run_id: String,
+        part: serde_json::Value,
+    ) -> Result<bool, StoreError> {
+        let part_type = part
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .filter(|kind| matches!(*kind, "coding_result" | "coding_artifact"))
+            .ok_or_else(|| StoreError("A coding part must carry a known type.".into()))?
+            .to_owned();
+        let encoded = serde_json::to_string(&part)
+            .map_err(|_| StoreError("The coding part could not be encoded.".into()))?;
+        if encoded.len() > MAX_CODING_RESULT_PART_BYTES {
+            return Err(StoreError("The coding part is too large.".into()));
+        }
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some((branch_id, content_json)) = transaction
+                .query_row(
+                    "SELECT b.id, m.content_json FROM runs r \
+                     JOIN branches b ON b.id=r.branch_id \
+                     JOIN messages m ON m.id=b.tip_message_id \
+                     WHERE r.id=?1 AND m.role='assistant'",
+                    [&run_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .optional()?
+            else {
+                transaction.commit()?;
+                return Ok(false);
+            };
+            let mut parts = match serde_json::from_str::<serde_json::Value>(&content_json) {
+                Ok(serde_json::Value::Array(parts)) => parts,
+                _ => return Err(StoreError("The assistant message is not a part list.".into())),
+            };
+            // One card per completed coding call and one card per captured
+            // artifact; a repeated flush is a no-op. The artifact identity is
+            // its row id; the result identity is the M003 signature.
+            let artifact_identity = part.get("artifact_id").cloned();
+            let duplicate = parts.iter().any(|existing| {
+                if existing.get("type").and_then(serde_json::Value::as_str) != Some(part_type.as_str()) {
+                    return false;
+                }
+                if part_type == "coding_artifact" {
+                    existing.get("artifact_id").cloned() == artifact_identity
+                } else {
+                    (
+                        existing.get("workspace_id").cloned(),
+                        existing.get("elapsed_seconds").cloned(),
+                        existing.get("summary").cloned(),
+                    ) == (
+                        part.get("workspace_id").cloned(),
+                        part.get("elapsed_seconds").cloned(),
+                        part.get("summary").cloned(),
+                    )
+                }
+            });
+            if duplicate {
+                transaction.commit()?;
+                return Ok(false);
+            }
+            parts.push(part);
+            let updated = serde_json::Value::Array(parts).to_string();
+            transaction.execute(
+                "UPDATE messages SET content_json=?2 WHERE id=(SELECT tip_message_id FROM branches WHERE id=?1)",
+                params![branch_id, updated],
+            )?;
+            transaction.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Coding M003: drop the extension when the run finishes, is cancelled or
+    /// fails, so a later run never inherits a stale deadline.
+    pub async fn clear_run_coding_deadline(&self, task_run_id: String) -> Result<(), StoreError> {
+        self.call(move |connection| {
+            connection.execute(
+                "UPDATE scheduled_task_runs SET coding_deadline_ms=NULL WHERE id=?1",
+                [&task_run_id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Attach the lazily created conversation to a task that was created from
     /// the Scheduled page. The unique partial index still forbids two tasks on
     /// one conversation.
@@ -7093,6 +8202,18 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
                 "../migrations/0022_model_plugins_default_on.sql"
             ))?;
             migrated = 22;
+        }
+        if migrated == 22 {
+            transaction.execute_batch(include_str!("../migrations/0023_coding_workspaces.sql"))?;
+            migrated = 23;
+        }
+        if migrated == 23 {
+            transaction.execute_batch(include_str!("../migrations/0024_coding_codegg.sql"))?;
+            migrated = 24;
+        }
+        if migrated == 24 {
+            transaction.execute_batch(include_str!("../migrations/0025_coding_artifacts.sql"))?;
+            migrated = 25;
         }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
@@ -10285,6 +11406,21 @@ mod tests {
                 0o700
             );
         }
+    }
+
+    #[tokio::test]
+    async fn coding_is_on_by_default_and_the_setting_persists() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("coding.sqlite3");
+        let store = Store::open(path.clone()).await.unwrap();
+        assert!(store.coding_enabled().await.unwrap());
+        store.set_coding_enabled(false).await.unwrap();
+        assert!(!store.coding_enabled().await.unwrap());
+        drop(store);
+        let reopened = Store::open(path).await.unwrap();
+        assert!(!reopened.coding_enabled().await.unwrap());
+        reopened.set_coding_enabled(true).await.unwrap();
+        assert!(reopened.coding_enabled().await.unwrap());
     }
 
     #[tokio::test]
@@ -18347,6 +19483,867 @@ mod tests {
             .unwrap()
     }
 
+    fn schema_through_twenty_two() -> Vec<&'static str> {
+        let mut migrations = schema_through_sixteen();
+        migrations.extend([
+            include_str!("../migrations/0017_consolidation_and_summary_drift.sql"),
+            include_str!("../migrations/0018_attachment_kinds_and_limits.sql"),
+            include_str!("../migrations/0019_scheduled_tasks.sql"),
+            include_str!("../migrations/0020_library_assets.sql"),
+            include_str!("../migrations/0021_attachment_extraction.sql"),
+            include_str!("../migrations/0022_model_plugins_default_on.sql"),
+        ]);
+        migrations
+    }
+
+    /// A schema-23 database with a workspace and a running task run in it, so
+    /// the M003 migration is proven against populated tables rather than empty
+    /// ones.
+    fn open_schema_23_replica(path: &Path) -> i64 {
+        let connection = open_connection(path).unwrap();
+        for migration in schema_through_twenty_two() {
+            connection.execute_batch(migration).unwrap();
+        }
+        connection
+            .execute_batch(include_str!("../migrations/0023_coding_workspaces.sql"))
+            .unwrap();
+        assert_eq!(
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            23
+        );
+        let now = now_ms();
+        connection
+            .execute_batch(&format!(
+                "BEGIN;\
+                 INSERT INTO coding_workspaces(id,conversation_id,title,backend,state,root_path,home_path,runtime_version,bytes_used,bytes_measured_at_ms,created_at_ms,last_used_at_ms,deleted_at_ms,last_error) \
+                   VALUES('ws-legacy',NULL,'Legacy workspace','eggui_vm','stopped','/private/ws/root','/private/ws/home.ext4','0.1.0',0,NULL,{now},{now},NULL,NULL);\
+                 INSERT INTO scheduled_tasks(id,title,instructions,schedule_kind,timezone,state,model_connection_id,model_id,created_at_ms,updated_at_ms) \
+                   VALUES('task-legacy','Legacy task','Build something','daily','UTC','active','connection','model',{now},{now});\
+                 INSERT INTO scheduled_task_runs(id,task_id,scheduled_for_ms,trigger,status,conversation_id,run_id,started_at_ms,finished_at_ms,timezone,instructions_snapshot,findings,error_code,error_message,missed_count,created_at_ms) \
+                   VALUES('tr-legacy','task-legacy',{now},'schedule','running',NULL,NULL,{now},NULL,'UTC','Build something',NULL,NULL,NULL,0,{now});\
+                 COMMIT;"
+            ))
+            .unwrap();
+        assert_eq!(
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            23
+        );
+        now
+    }
+
+    fn schema_through_twenty_four() -> Vec<&'static str> {
+        let mut migrations = schema_through_twenty_two();
+        migrations.extend([
+            include_str!("../migrations/0023_coding_workspaces.sql"),
+            include_str!("../migrations/0024_coding_codegg.sql"),
+        ]);
+        migrations
+    }
+
+    /// A schema-24 database with a conversation, a run, a message, one
+    /// attachment, one Library asset and one workspace, so the M004 migration
+    /// is proven against populated tables rather than empty ones.
+    fn open_schema_24_replica(path: &Path) -> i64 {
+        let connection = open_connection(path).unwrap();
+        for migration in schema_through_twenty_four() {
+            connection.execute_batch(migration).unwrap();
+        }
+        assert_eq!(
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            24
+        );
+        let now = now_ms();
+        connection
+            .execute_batch(&format!(
+                "BEGIN;\
+                 INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search,memory_enabled,model_ui,model_plugins) VALUES('art-chat','Artifact chat',{now},{now},'art-branch',0,0,NULL,1,1,1,1);\
+                 INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES('art-branch','art-chat','Main',NULL,{now});\
+                 INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES('art-message','art-chat','art-branch',NULL,'user','[{{\"type\":\"text\",\"text\":\"build a game\"}}]',{now});\
+                 UPDATE branches SET tip_message_id='art-message' WHERE id='art-branch';\
+                 INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,created_at_ms,updated_at_ms) VALUES('art-run','art-chat','art-branch','art-message','connection','model','completed',1,'','',0,{now},{now});\
+                 INSERT INTO attachments(id,name,media_type,byte_length,sha256,created_at_ms,kind) VALUES('aaaaaaaa-0000-4000-8000-000000000001','game.html','text/plain',10,'{hash}','{now}','text');\
+                 INSERT INTO library_assets(id,attachment_id,origin,kind,title,source_conversation_id,source_message_id,source_run_id,favorite,saved_at_ms,deleted_at_ms) VALUES('art-lib','aaaaaaaa-0000-4000-8000-000000000001','generated','text','Pizza game','art-chat',NULL,'art-run',0,{now},NULL);\
+                 INSERT INTO coding_workspaces(id,conversation_id,title,backend,state,root_path,home_path,runtime_version,bytes_used,bytes_measured_at_ms,created_at_ms,last_used_at_ms,deleted_at_ms,last_error) VALUES('art-ws','art-chat','Artifact workspace','eggui_vm','stopped','/private/ws/root','/private/ws/home.ext4','0.1.0',0,NULL,{now},{now},NULL,NULL);\
+                 COMMIT;",
+                hash = "a".repeat(64)
+            ))
+            .unwrap();
+        assert_eq!(
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            24
+        );
+        now
+    }
+
+    fn open_schema_22_replica(path: &Path) -> (Connection, i64) {
+        let connection = open_connection(path).unwrap();
+        for migration in schema_through_twenty_two() {
+            connection.execute_batch(migration).unwrap();
+        }
+        assert_eq!(
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            22
+        );
+        let now = now_ms();
+        connection
+            .execute_batch(&format!(
+                "BEGIN;\
+                 INSERT INTO folders(id,name,created_at_ms) VALUES('folder','Legacy project',{now});\
+                 INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search,memory_enabled,model_ui,model_plugins) VALUES('chat','Legacy chat',{now},{now},'branch',0,0,NULL,1,1,1,0);\
+                 INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES('branch','chat','Main','message',{now});\
+                 INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES('message','chat','branch',NULL,'user','[{{\"type\":\"text\",\"text\":\"hello\"}}]',{now});\
+                 COMMIT;"
+            ))
+            .unwrap();
+        (connection, now)
+    }
+
+    #[tokio::test]
+    async fn coding_workspace_schema_24_applies_to_a_populated_replica() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v22.sqlite3");
+        let (connection, now) = open_schema_22_replica(&path);
+        drop(connection);
+
+        let store = Store::open(path).await.unwrap();
+        assert!(store.integrity_check().await.unwrap());
+        let version: i64 = store
+            .call(|connection| {
+                Ok(connection.pragma_query_value(None, "user_version", |row| row.get(0))?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(version, 25);
+        assert_eq!(SCHEMA_VERSION, 25);
+        let violations: i64 = store
+            .call(|connection| {
+                Ok(connection.query_row(
+                    "SELECT count(*) FROM pragma_foreign_key_check",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(violations, 0, "the additive migration keeps every FK valid");
+
+        let conversation = store
+            .get_conversation("chat".into())
+            .await
+            .unwrap()
+            .expect("the legacy conversation survives");
+        assert_eq!(conversation.conversation.title, "Legacy chat");
+        assert_eq!(
+            conversation.conversation.updated_at_ms, now,
+            "the migration does not touch an existing row"
+        );
+        assert_eq!(conversation.conversation.selected_branch_id, "branch");
+        assert_eq!(conversation.messages.len(), 1);
+        assert_eq!(conversation.messages[0].id, "message");
+        assert_eq!(conversation.branches.len(), 1);
+        assert_eq!(conversation.branches[0].id, "branch");
+        let counts = store.table_counts().await.unwrap();
+        assert_eq!(counts["coding_workspaces"], 0);
+        assert_eq!(counts["messages"], 1);
+        assert_eq!(counts["folders"], 1);
+        assert_eq!(counts["branches"], 1);
+        assert_eq!(
+            store.coding_workspace_storage_summary().await.unwrap().live,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn coding_codegg_schema_24_applies_to_a_populated_schema_23_replica() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v23.sqlite3");
+        let now = open_schema_23_replica(&path);
+        let store = Store::open(path.clone()).await.unwrap();
+        assert!(store.integrity_check().await.unwrap());
+        let version: i64 = store
+            .call(|connection| {
+                Ok(connection.pragma_query_value(None, "user_version", |row| row.get(0))?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(version, 25);
+        assert_eq!(SCHEMA_VERSION, 25);
+        let violations: i64 = store
+            .call(|connection| {
+                Ok(connection.query_row(
+                    "SELECT count(*) FROM pragma_foreign_key_check",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(violations, 0, "the additive migration keeps every FK valid");
+
+        // A workspace that predates M003 keeps its lifecycle and gains four
+        // nullable CodeGG fields.
+        let workspace = store
+            .get_coding_workspace("ws-legacy".into())
+            .await
+            .unwrap()
+            .expect("the legacy workspace survives");
+        assert_eq!(workspace.state, "stopped");
+        assert_eq!(workspace.last_used_at_ms, now);
+        assert!(workspace.codegg_session_id.is_none());
+        assert!(workspace.codegg_model.is_none());
+        assert!(workspace.codegg_agent.is_none());
+        assert!(workspace.network_mode.is_none());
+
+        // An existing run keeps a NULL deadline, so the ten-minute watchdog is
+        // unchanged for every run that predates M003.
+        let run = store
+            .scheduled_task_run("tr-legacy".into())
+            .await
+            .unwrap()
+            .expect("the legacy task run survives");
+        assert_eq!(run.status, "running");
+        assert_eq!(run.coding_deadline_ms, None);
+        assert_eq!(run.coding_workspace_id, None);
+
+        // Session persistence and the network mode.
+        let bound = store
+            .set_coding_session(
+                "ws-legacy".into(),
+                "session-abc".into(),
+                "eggui_connection/model/one".into(),
+                "build".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bound.codegg_session_id.as_deref(), Some("session-abc"));
+        assert_eq!(
+            bound.codegg_model.as_deref(),
+            Some("eggui_connection/model/one")
+        );
+        assert_eq!(bound.codegg_agent.as_deref(), Some("build"));
+        assert!(
+            store
+                .set_coding_session("ws-legacy".into(), String::new(), "m".into(), "a".into())
+                .await
+                .is_err()
+        );
+        let proxied = store
+            .set_coding_network_mode("ws-legacy".into(), "proxy".into())
+            .await
+            .unwrap();
+        assert_eq!(proxied.network_mode.as_deref(), Some("proxy"));
+        assert!(
+            store
+                .set_coding_network_mode("ws-legacy".into(), "bogus".into())
+                .await
+                .is_err()
+        );
+
+        // The deadline is absolute, survives a restart and is cleared on finish.
+        store
+            .set_run_coding_deadline(
+                "tr-legacy".into(),
+                now + 1_800_000,
+                Some("ws-legacy".into()),
+            )
+            .await
+            .unwrap();
+        let reopened = Store::open(path.clone()).await.unwrap();
+        let run = reopened
+            .scheduled_task_run("tr-legacy".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.coding_deadline_ms, Some(now + 1_800_000));
+        assert_eq!(run.coding_workspace_id.as_deref(), Some("ws-legacy"));
+        reopened
+            .clear_run_coding_deadline("tr-legacy".into())
+            .await
+            .unwrap();
+        let run = reopened
+            .scheduled_task_run("tr-legacy".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.coding_deadline_ms, None);
+        assert_eq!(
+            run.coding_workspace_id.as_deref(),
+            Some("ws-legacy"),
+            "clearing the deadline keeps the workspace pointer"
+        );
+
+        // A tombstoned workspace still satisfies the reference.
+        reopened
+            .soft_delete_coding_workspace("ws-legacy".into(), now + 1)
+            .await
+            .unwrap();
+        let violations: i64 = reopened
+            .call(|connection| {
+                Ok(connection.query_row(
+                    "SELECT count(*) FROM pragma_foreign_key_check",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(violations, 0);
+
+        // A hard delete of the workspace nulls the pointer instead of deleting
+        // the run history.
+        reopened
+            .call(|connection| {
+                connection.execute("DELETE FROM coding_workspaces WHERE id='ws-legacy'", [])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let run = reopened
+            .scheduled_task_run("tr-legacy".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.coding_workspace_id, None);
+        assert!(run.coding_deadline_ms.is_none());
+    }
+
+    fn new_artifact(relative_path: &str, sha256: &str) -> NewCodingArtifact {
+        NewCodingArtifact {
+            workspace_id: Some("art-ws".into()),
+            run_id: Some("art-run".into()),
+            conversation_id: Some("art-chat".into()),
+            library_asset_id: Some("art-lib".into()),
+            attachment_id: Some("aaaaaaaa-0000-4000-8000-000000000001".into()),
+            relative_path: relative_path.into(),
+            title: "Pizza Flappy Bird".into(),
+            kind: "html".into(),
+            entrypoint: true,
+            bytes: 10,
+            sha256: sha256.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn coding_artifact_schema_25_applies_to_a_populated_schema_24_replica() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v24.sqlite3");
+        let now = open_schema_24_replica(&path);
+        let store = Store::open(path).await.unwrap();
+        assert!(store.integrity_check().await.unwrap());
+        let version: i64 = store
+            .call(|connection| {
+                Ok(connection.pragma_query_value(None, "user_version", |row| row.get(0))?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(version, 25);
+        assert_eq!(SCHEMA_VERSION, 25);
+        let violations: i64 = store
+            .call(|connection| {
+                Ok(connection.query_row(
+                    "SELECT count(*) FROM pragma_foreign_key_check",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(violations, 0, "the additive migration keeps every FK valid");
+
+        // The existing rows survive untouched.
+        let conversation = store
+            .get_conversation("art-chat".into())
+            .await
+            .unwrap()
+            .expect("the legacy conversation survives");
+        assert_eq!(conversation.messages.len(), 1);
+        let asset = store
+            .get_library_asset("art-lib".into())
+            .await
+            .unwrap()
+            .expect("the legacy Library asset survives");
+        assert_eq!(asset.title, "Pizza game");
+        assert_eq!(asset.saved_at_ms, now);
+
+        let indexes: i64 = store
+            .call(|connection| {
+                Ok(connection.query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='index' AND tbl_name='coding_artifacts' AND name IN ('coding_artifacts_capture','coding_artifacts_message','coding_artifacts_live')",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(indexes, 3);
+        assert_eq!(store.table_counts().await.unwrap()["coding_artifacts"], 0);
+    }
+
+    #[tokio::test]
+    async fn coding_artifact_capture_is_idempotent_and_references_degrade_to_null() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v24.sqlite3");
+        open_schema_24_replica(&path);
+        let store = Store::open(path).await.unwrap();
+        let hash = "b".repeat(64);
+
+        let (artifact, created) = store
+            .insert_coding_artifact(new_artifact("index.html", &hash))
+            .await
+            .unwrap();
+        assert!(created);
+        assert_eq!(artifact.kind, "html");
+        assert!(artifact.entrypoint);
+        assert_eq!(artifact.bytes, 10);
+        assert_eq!(artifact.deleted_at_ms, None);
+        assert_eq!(artifact.workspace_id.as_deref(), Some("art-ws"));
+        assert_eq!(artifact.run_id.as_deref(), Some("art-run"));
+        assert_eq!(artifact.conversation_id.as_deref(), Some("art-chat"));
+        assert_eq!(artifact.library_asset_id.as_deref(), Some("art-lib"));
+        assert_eq!(
+            artifact.attachment_id.as_deref(),
+            Some("aaaaaaaa-0000-4000-8000-000000000001")
+        );
+
+        // The same capture tuple returns the live row instead of a second one.
+        let (reused, created) = store
+            .insert_coding_artifact(new_artifact("index.html", &hash))
+            .await
+            .unwrap();
+        assert!(!created);
+        assert_eq!(reused.id, artifact.id);
+        assert_eq!(
+            store
+                .find_live_coding_artifact("art-ws".into(), "index.html".into(), hash.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            artifact.id
+        );
+
+        // Different bytes at the same path is a different deliverable.
+        let (second, created) = store
+            .insert_coding_artifact(new_artifact("index.html", &"c".repeat(64)))
+            .await
+            .unwrap();
+        assert!(created);
+        assert_ne!(second.id, artifact.id);
+        assert_eq!(
+            store
+                .list_coding_artifacts_for_workspace("art-ws".into())
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            store
+                .list_coding_artifacts_for_conversation("art-chat".into())
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Invalid rows are refused before they reach SQLite.
+        let mut bad_kind = new_artifact("game.bin", &"d".repeat(64));
+        bad_kind.kind = "executable".into();
+        assert!(store.insert_coding_artifact(bad_kind).await.is_err());
+        let mut bad_title = new_artifact("game2.bin", &"d".repeat(64));
+        bad_title.title = "   ".into();
+        assert!(store.insert_coding_artifact(bad_title).await.is_err());
+
+        // Soft delete is idempotent and frees the capture tuple for a retry.
+        let deleted = store
+            .soft_delete_coding_artifact(artifact.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(deleted.deleted_at_ms.is_some());
+        let again = store
+            .soft_delete_coding_artifact(artifact.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.deleted_at_ms, deleted.deleted_at_ms);
+        assert!(
+            store
+                .get_coding_artifact(artifact.id.clone())
+                .await
+                .unwrap()
+                .is_some(),
+            "a soft-deleted row remains readable for the removal path"
+        );
+        let (recaptured, created) = store
+            .insert_coding_artifact(new_artifact("index.html", &hash))
+            .await
+            .unwrap();
+        assert!(created, "a soft-deleted capture does not block a retry");
+        assert_ne!(recaptured.id, artifact.id);
+
+        // Relinking after a purge repair.
+        let linked = store
+            .set_coding_artifact_library_asset(recaptured.id.clone(), "art-lib".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(linked.library_asset_id.as_deref(), Some("art-lib"));
+        let relinked = store
+            .set_coding_artifact_links(
+                recaptured.id.clone(),
+                Some("aaaaaaaa-0000-4000-8000-000000000001".into()),
+                Some("art-lib".into()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(relinked.attachment_id, recaptured.attachment_id);
+
+        // Deleting the Library asset and attachment nulls the links without a
+        // foreign key error, exactly like a Library purge.
+        let purged = store
+            .trash_library_asset("art-lib".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(purged.deleted_at_ms.is_some());
+        let outcome = store
+            .purge_library_asset("art-lib".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(outcome, PurgeLibraryOutcome::Purged(ref row) if row.attachment_id.is_some())
+        );
+        let unlinked = store
+            .get_coding_artifact(recaptured.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unlinked.library_asset_id, None);
+        assert_eq!(unlinked.attachment_id, None);
+        assert_eq!(unlinked.relative_path, "index.html");
+        assert_eq!(unlinked.title, "Pizza Flappy Bird");
+
+        // Conversation deletion cascades the run, sets both source links to
+        // NULL and keeps the artifact metadata.
+        store
+            .call(|connection| {
+                connection.execute("DELETE FROM conversations WHERE id='art-chat'", [])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let orphaned = store
+            .get_coding_artifact(recaptured.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(orphaned.conversation_id, None);
+        assert_eq!(orphaned.run_id, None);
+
+        // Workspace hard delete sets workspace_id to NULL.
+        store
+            .call(|connection| {
+                connection.execute("DELETE FROM coding_workspaces WHERE id='art-ws'", [])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let detached = store
+            .get_coding_artifact(recaptured.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detached.workspace_id, None);
+        let violations: i64 = store
+            .call(|connection| {
+                Ok(connection.query_row(
+                    "SELECT count(*) FROM pragma_foreign_key_check",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(violations, 0);
+    }
+
+    #[tokio::test]
+    async fn removing_a_coding_artifact_part_keeps_unknown_parts() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v24.sqlite3");
+        open_schema_24_replica(&path);
+        let store = Store::open(path).await.unwrap();
+        store
+            .call(|connection| {
+                connection.execute(
+                    "UPDATE messages SET role='assistant',content_json=?1 WHERE id='art-message'",
+                    params![
+                        serde_json::json!([
+                            {"type": "future_card", "payload": {"x": 1}},
+                            {"type": "coding_artifact", "artifact_id": "art_1", "title": "Game"},
+                            {"type": "text", "text": "kept"}
+                        ])
+                        .to_string()
+                    ],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(
+            store
+                .remove_coding_artifact_part("art-chat".into(), "art_1".into())
+                .await
+                .unwrap()
+        );
+        let parts: serde_json::Value = store
+            .call(|connection| {
+                let raw: String = connection.query_row(
+                    "SELECT content_json FROM messages WHERE id='art-message'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                serde_json::from_str(&raw)
+                    .map_err(|_| StoreError("The part list is invalid.".into()))
+            })
+            .await
+            .unwrap();
+        let array = parts.as_array().unwrap();
+        assert_eq!(array.len(), 2);
+        assert_eq!(array[0]["type"], "future_card");
+        assert_eq!(array[1]["type"], "text");
+        // A repeated removal is a no-op, not an error.
+        assert!(
+            !store
+                .remove_coding_artifact_part("art-chat".into(), "art_1".into())
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn coding_workspace_rows_follow_fk_unique_and_tombstone_rules() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v22.sqlite3");
+        drop(open_schema_22_replica(&path).0);
+        let store = Store::open(path).await.unwrap();
+        let created = store
+            .create_coding_workspace(NewCodingWorkspace {
+                id: "ws-1".into(),
+                title: "  Demo workspace  ".into(),
+                conversation_id: Some("chat".into()),
+                root_path: "/private/data/coding/workspaces/ws-1/root".into(),
+                home_path: "/private/data/coding/workspaces/ws-1/home.ext4".into(),
+                runtime_version: Some("0.1.0".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.title, "Demo workspace");
+        assert_eq!(created.state, "creating");
+        assert_eq!(created.backend, "eggui_vm");
+        assert_eq!(created.bytes_used, 0);
+        assert_eq!(created.last_error, None);
+
+        // The documented transition graph is enforced.
+        assert!(
+            store
+                .set_coding_workspace_state("ws-1".into(), "running", None)
+                .await
+                .is_err(),
+            "creating cannot jump straight to running"
+        );
+        let stopped = store
+            .set_coding_workspace_state("ws-1".into(), "stopped", None)
+            .await
+            .unwrap();
+        assert_eq!(stopped.state, "stopped");
+        assert!(
+            store
+                .set_coding_workspace_state("ws-1".into(), "bogus", None)
+                .await
+                .is_err()
+        );
+
+        // One live workspace per conversation.
+        let duplicate = store
+            .create_coding_workspace(NewCodingWorkspace {
+                id: "ws-duplicate".into(),
+                title: "Second".into(),
+                conversation_id: Some("chat".into()),
+                root_path: "/tmp/duplicate-root".into(),
+                home_path: "/tmp/duplicate-home".into(),
+                runtime_version: None,
+            })
+            .await;
+        assert!(duplicate.is_err());
+
+        // The partial unique index is the backstop even if the pre-check is skipped.
+        let raw = store
+            .call(|connection| {
+                connection
+                    .execute(
+                        "INSERT INTO coding_workspaces(id,conversation_id,title,backend,state,root_path,home_path,created_at_ms,last_used_at_ms) VALUES('ws-raw','chat','Raw','eggui_vm','stopped','/tmp/raw-root','/tmp/raw-home',0,0)",
+                        [],
+                    )
+                    .map_err(StoreError::from)
+            })
+            .await;
+        assert!(raw.is_err(), "the unique live-conversation index holds");
+
+        // A tombstone keeps the row, is idempotent, and frees the conversation.
+        let now = now_ms();
+        assert!(
+            store
+                .soft_delete_coding_workspace("ws-1".into(), now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .soft_delete_coding_workspace("ws-1".into(), now + 1_000)
+                .await
+                .unwrap()
+        );
+        let tombstone = store
+            .get_coding_workspace("ws-1".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tombstone.state, "deleted");
+        assert_eq!(tombstone.deleted_at_ms, Some(now));
+        let replacement = store
+            .create_coding_workspace(NewCodingWorkspace {
+                id: "ws-2".into(),
+                title: "Replacement".into(),
+                conversation_id: Some("chat".into()),
+                root_path: "/tmp/replacement-root".into(),
+                home_path: "/tmp/replacement-home".into(),
+                runtime_version: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(replacement.conversation_id.as_deref(), Some("chat"));
+
+        // Deleting the conversation nulls the link and keeps the workspace.
+        assert!(store.delete_conversation("chat".into()).await.unwrap());
+        let orphan = store
+            .get_coding_workspace("ws-2".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(orphan.conversation_id, None);
+        assert_eq!(
+            store
+                .list_coding_workspaces(false)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|workspace| workspace.id)
+                .collect::<Vec<_>>(),
+            vec!["ws-2".to_owned()]
+        );
+        assert_eq!(store.list_coding_workspaces(true).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn coding_workspace_pruning_is_bounded_to_stale_live_rows() {
+        let (_directory, store) = new_store().await;
+        for (id, state, last_used) in [
+            ("idle-old", "stopped", 1_000),
+            ("idle-new", "stopped", 9_000),
+            ("broken-old", "error", 500),
+            ("busy-old", "running", 500),
+        ] {
+            store
+                .create_coding_workspace(NewCodingWorkspace {
+                    id: id.into(),
+                    title: id.into(),
+                    conversation_id: None,
+                    root_path: format!("/tmp/{id}/root"),
+                    home_path: format!("/tmp/{id}/home.ext4"),
+                    runtime_version: None,
+                })
+                .await
+                .unwrap();
+            store
+                .set_coding_workspace_state(id.into(), "stopped", None)
+                .await
+                .unwrap();
+            if state != "stopped" {
+                store
+                    .set_coding_workspace_state(id.into(), state, None)
+                    .await
+                    .unwrap();
+            }
+            store
+                .touch_coding_workspace(id.into(), last_used)
+                .await
+                .unwrap();
+        }
+        store
+            .set_coding_workspace_size("idle-old".into(), 2_048, 2_000)
+            .await
+            .unwrap();
+        store
+            .set_coding_workspace_size("idle-new".into(), 4_096, 2_000)
+            .await
+            .unwrap();
+
+        let prunable = store.prunable_coding_workspaces(5_000).await.unwrap();
+        let ids = prunable
+            .iter()
+            .map(|workspace| workspace.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["broken-old", "idle-old"]);
+        assert!(
+            !ids.contains(&"busy-old"),
+            "a running workspace is never pruned"
+        );
+
+        let summary = store.coding_workspace_storage_summary().await.unwrap();
+        assert_eq!(summary.live, 4);
+        assert_eq!(summary.running, 1);
+        assert_eq!(summary.deleted, 0);
+        assert_eq!(summary.bytes, 6_144);
+
+        // Tombstones age out only when they are older than the cutoff.
+        store
+            .soft_delete_coding_workspace("idle-old".into(), 10_000)
+            .await
+            .unwrap();
+        store
+            .soft_delete_coding_workspace("idle-new".into(), 20_000)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .purge_deleted_coding_workspaces_before(15_000)
+                .await
+                .unwrap(),
+            1
+        );
+        let remaining = store.list_coding_workspaces(true).await.unwrap();
+        assert!(remaining.iter().any(|workspace| workspace.id == "idle-new"));
+        assert!(!remaining.iter().any(|workspace| workspace.id == "idle-old"));
+        let summary = store.coding_workspace_storage_summary().await.unwrap();
+        assert_eq!(summary.live, 2);
+        assert_eq!(summary.deleted, 1);
+        assert_eq!(store.table_counts().await.unwrap()["coding_workspaces"], 3);
+    }
+
     fn schema_through_sixteen() -> Vec<&'static str> {
         vec![
             include_str!("../migrations/0001_initial.sql"),
@@ -18462,7 +20459,7 @@ mod tests {
                 .unwrap(),
             SCHEMA_VERSION
         );
-        assert_eq!(SCHEMA_VERSION, 22);
+        assert_eq!(SCHEMA_VERSION, 25);
         let items = store.list_memories(MemoryQuery::default()).await.unwrap();
         assert_eq!(items.len(), 2, "no memory is lost by migration 0017");
         let active = items

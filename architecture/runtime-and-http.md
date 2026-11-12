@@ -22,6 +22,46 @@ The private SQLite database is `eggui.sqlite3` under `$EGGUI_DATA_DIR`, `$XDG_DA
 
 The listener accepts only loopback socket addresses. Every request must carry the exact Host authority of that listener. State-changing methods additionally require the matching same-origin HTTP Origin; requests with bodies require `application/json`. CORS is not enabled. CSP permits only same-origin scripts/styles/connections, disallows objects, and keeps `frame-ancestors 'none'`; when plugins are configured it allows exactly one loopback frame origin (see below). Provider key values stay in the server environment and are never returned to the browser.
 
+## Coding runtime boundary
+
+Coding does not run in this process. The router exposes four metadata routes —
+`GET /api/v1/coding/runtime`, `POST /api/v1/coding/runtime/setup`,
+`POST /api/v1/coding/runtime/rollback` and `GET /api/v1/coding/runtime/versions` —
+and `crates/eggui-server/src/coding/runtime_manager.rs` is the only component
+that installs or spawns the `eggui-vm` Swift helper. The helper boots one Linux
+VM per workspace through Virtualization.framework and speaks over pipes; nothing
+in this boundary invokes Apple's `container`, a launchd service or an XPC name.
+Every response is metadata only: no filesystem path, no helper stderr and no
+secret. See [coding-workspaces](coding-workspaces.md).
+
+Coding M002 adds eleven workspace routes under `/api/v1/coding/workspaces`:
+list with `?include_deleted=`, create, detail, `start`, `stop`, `DELETE`,
+`files` (GET and DELETE), `measure`, `probe`, and `storage`. They are served by
+`coding/workspace_routes.rs`; `coding/supervisor.rs` owns the helper per
+workspace and `coding/workspace.rs` owns allocation and the path guard. The
+start and probe routes require a ready M001 runtime (`409 runtime_not_ready`);
+create, list, files and delete work without it. Error bodies are the ordinary
+versioned `ApiError` with stable codes (`coding_workspace_not_found`,
+`workspace_busy`, `workspace_exists`, `workspace_limit`, `runtime_not_ready`,
+`invalid_workspace_path`, `invalid_workspace_title`,
+`invalid_workspace_conversation`, `coding_runtime_error`). No response carries
+`root_path` or `home_path`.
+
+`coding::spawn_maintenance` starts one in-process loop after `AppState::new`,
+next to the Library and scheduled-task loops. It reconciles workspace rows once
+at startup, then runs an idle-stop and dead-helper pass every five minutes and
+the TTL prune plus tombstone purge every six hours. `coding_workspaces.shutdown`
+runs after `shutdown_signal` and before the HTTP server closes, so no helper VM
+survives the server.
+
+The seven M002 workspace settings (`coding_workspace_ttl_days`,
+`coding_max_workspaces`, `coding_max_running_workspaces`,
+`coding_idle_stop_minutes`, `coding_workspace_cpus`,
+`coding_workspace_memory_mb`, `coding_workspace_home_mb`) are flat keys in the
+existing `GET/PATCH /api/v1/settings` payload. They appear at the top level and
+inside the `coding` object; `PATCH` rejects an out-of-range value with
+`invalid_settings` and a message naming the field and range.
+
 ## Scheduled tasks and notification streaming
 
 `scheduled_tasks::spawn` starts one in-process loop after `AppState::new`. It ticks every 15 seconds and, in order, reconciles `running` task runs against their ordinary run's stored terminal event, applies the ten-minute watchdog, runs bounded maintenance about every six hours, and starts due tasks while fewer than two task runs are active and the global eight-run limit has room. Startup recovery first reconciles orphaned claims and then restores a missing next occurrence for an active task with no run in flight. Claims are transactional in SQLite, so a restart can lose an occurrence but never duplicate one. There is no external daemon, system call, queue or scheduler service; tasks do not run while the server is stopped.

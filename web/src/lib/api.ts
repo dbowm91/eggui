@@ -181,6 +181,164 @@ export type WidgetPart = {
 export type WebEvidence = { id: string; conversation_id: string; title: string; url: string; snippet: string; trust: string; content_snapshot: string | null; snapshot_sha256: string | null; created_at_ms: number; fetched_at_ms: number | null };
 export type EggsearchStatus = { enabled: boolean; configured: boolean; message: string; configuration_error: string | null; endpoint: string | null; server_name: string | null; server_version: string | null; protocol: string | null; tools: string[] };
 export type WebSearchTier = 'standard' | 'thorough';
+export type CodingRuntimeState = 'unsupported' | 'not_installed' | 'verifying' | 'ready' | 'updating' | 'error';
+export type CodingRuntimeIssue = { code: string; message: string };
+export type CodingRuntimeStatus = {
+  supported: boolean;
+  setup_state: CodingRuntimeState;
+  helper_version: string | null;
+  containerization_commit: string | null;
+  kernel_version: string | null;
+  initfs_version: string | null;
+  image_store_ok: boolean;
+  active_helpers: number;
+  bytes: number;
+  current: string | null;
+  versions: string[];
+  issues: CodingRuntimeIssue[];
+  last_error: string | null;
+  os_version: string;
+  /** Coding M003: the pinned coding image, reported only once it is installed. */
+  image_reference?: string | null;
+  image_digest?: string | null;
+  /**
+   * Coding M004: the loopback sandbox origin that serves preview grants, for
+   * example `http://127.0.0.1:4175`. The preview route returns a URL relative
+   * to this origin. Absent or null when the server cannot preview.
+   */
+  preview_origin?: string | null;
+};
+
+/** Coding M002: one opaque local workspace. The API never returns a host path. */
+export type CodingWorkspaceState = 'creating' | 'stopped' | 'running' | 'error' | 'deleting' | 'deleted';
+export type CodingWorkspace = {
+  id: string;
+  title: string;
+  state: CodingWorkspaceState;
+  conversation_id: string | null;
+  runtime_version: string | null;
+  bytes: number;
+  bytes_measured_at_ms: number | null;
+  created_at_ms: number;
+  last_used_at_ms: number;
+  deleted_at_ms: number | null;
+  last_error: string | null;
+  /** True while a start, stop, probe, measure or file operation holds the workspace. */
+  active: boolean;
+};
+export type CodingWorkspaceList = { workspaces: CodingWorkspace[] };
+export type CodingWorkspaceFileKind = 'file' | 'dir' | 'symlink';
+export type CodingWorkspaceFileEntry = {
+  name: string;
+  kind: CodingWorkspaceFileKind;
+  bytes: number;
+  modified_at_ms: number | null;
+};
+export type CodingWorkspaceFiles = {
+  /** The relative directory that was listed; `''` is the workspace root. */
+  path: string;
+  entries: CodingWorkspaceFileEntry[];
+  truncated: boolean;
+};
+export type CodingWorkspaceFilesDeleteFailure = { path: string; code: string };
+export type CodingWorkspaceFilesDeleteResult = {
+  deleted: string[];
+  failed: CodingWorkspaceFilesDeleteFailure[];
+};
+export type CodingWorkspaceStorage = { live: number; running: number; deleted: number; bytes: number };
+/**
+ * `POST /api/v1/coding/workspaces/{id}/probe` starts `/bin/sh` in the VM, writes and reads
+ * `/workspace/.eggui-probe`, and returns the refreshed workspace row plus the probe result.
+ */
+export type CodingWorkspaceProbeResult = {
+  ok: boolean;
+  verified: boolean;
+  bytes: number;
+  duration_ms: number;
+};
+export type CodingWorkspaceProbe = CodingWorkspace & { probe: CodingWorkspaceProbeResult };
+
+/** The workspace limits inside the `coding` settings block. */
+export type CodingWorkspaceSettings = {
+  coding_workspace_ttl_days?: number;
+  coding_max_workspaces?: number;
+  coding_max_running_workspaces?: number;
+  coding_idle_stop_minutes?: number;
+  coding_workspace_cpus?: number;
+  coding_workspace_memory_mb?: number;
+  coding_workspace_home_mb?: number;
+};
+
+/** Coding M003: how the chat agent delegates a build to CodeGG inside the VM. */
+export type CodingNetworkMode = 'allow' | 'proxy' | 'offline';
+export type CodingDelegationSettings = {
+  /** Empty means the conversation's model; otherwise `<connection_id>::<model_id>`. */
+  coding_model?: string;
+  coding_agent?: string;
+  coding_network_mode?: CodingNetworkMode;
+  coding_proxy_url?: string;
+  coding_turn_timeout_seconds?: number;
+  coding_max_calls_per_run?: number;
+};
+
+/** The pinned coding image as reported inside the `coding` settings block. */
+export type CodingImageStatus = {
+  reference: string | null;
+  digest: string | null;
+  size_bytes: number;
+  pinned: boolean;
+};
+
+/**
+ * Coding M003: the bounded result of one `build_software` call, stored as a
+ * message part. Every field is untrusted text and is bounded again in the UI.
+ */
+export type CodingResultPart = {
+  type: 'coding_result';
+  workspace_id: string;
+  workspace_title: string;
+  summary: string;
+  summary_truncated: boolean;
+  changed_files: string[];
+  changed_files_total: number | null;
+  changed_files_truncated: boolean;
+  artifacts: string[];
+  artifacts_truncated: boolean;
+  elapsed_seconds: number | null;
+  warnings: string[];
+  warnings_truncated: boolean;
+};
+
+/** Coding M004: one persisted deliverable shown as an artifact card. */
+export type CodingArtifactKind = 'html' | 'image' | 'pdf' | 'file' | 'archive';
+export type CodingArtifactPart = {
+  type: 'coding_artifact';
+  artifact_id: string;
+  attachment_id: string;
+  /** Null once the Library asset was purged; the card shows the removed state. */
+  library_asset_id: string | null;
+  /** Null once the workspace was deleted; preview is unavailable, download is not. */
+  workspace_id: string | null;
+  workspace_title: string;
+  title: string;
+  kind: CodingArtifactKind;
+  bytes: number;
+  entrypoint: boolean;
+  previewable: boolean;
+};
+
+/** Coding M004: a one-hour preview grant on the sandbox origin. */
+export type CodingPreviewGrant = {
+  /** Relative to `origin`, for example `/preview/<token>/`. */
+  url: string;
+  /**
+   * The loopback sandbox origin advertised with the grant. Empty when a server
+   * does not state it; the runtime status fallback is used then.
+   */
+  origin: string;
+  expires_at_ms: number;
+};
+
 export type AppSettings = {
   web_search_enabled: boolean;
   memory_enabled: boolean;
@@ -201,6 +359,25 @@ export type AppSettings = {
   scheduled_task_model_creation?: boolean;
   task_notifications_enabled?: boolean;
   timezone?: string | null;
+  coding?: { enabled: boolean; runtime: CodingRuntimeStatus } & CodingWorkspaceSettings & CodingDelegationSettings & {
+    coding_image?: CodingImageStatus;
+  };
+  coding_enabled?: boolean;
+  /** Coding M002 workspace limits; the server also mirrors them inside `coding`. */
+  coding_workspace_ttl_days?: number;
+  coding_max_workspaces?: number;
+  coding_max_running_workspaces?: number;
+  coding_idle_stop_minutes?: number;
+  coding_workspace_cpus?: number;
+  coding_workspace_memory_mb?: number;
+  coding_workspace_home_mb?: number;
+  /** Coding M003 delegation settings; the server also mirrors them inside `coding`. */
+  coding_model?: string;
+  coding_agent?: string;
+  coding_network_mode?: CodingNetworkMode;
+  coding_proxy_url?: string;
+  coding_turn_timeout_seconds?: number;
+  coding_max_calls_per_run?: number;
 };
 
 export type ScheduledTaskKind = 'once' | 'hourly' | 'daily' | 'weekdays' | 'weekly' | 'monthly';
@@ -789,8 +966,7 @@ export type LibraryQuery = {
 export type LibraryPurgeResult = { purged: boolean; freed_bytes: number };
 export type LibraryTrashResult = { purged: number; freed_bytes: number };
 
-export async function libraryAssets(query: LibraryQuery = {}): Promise<LibraryAsset[]> {
-  const params = new URLSearchParams();
+export async function libraryAssets(query: LibraryQuery = {}): Promise<LibraryAsset[]> {  const params = new URLSearchParams();
   if (query.query) params.set('query', query.query);
   if (query.kind) params.set('kind', query.kind);
   if (query.origin) params.set('origin', query.origin);
@@ -800,6 +976,10 @@ export async function libraryAssets(query: LibraryQuery = {}): Promise<LibraryAs
   if (query.offset !== undefined) params.set('offset', String(query.offset));
   const suffix = params.toString();
   return request(`/api/v1/library/assets${suffix ? `?${suffix}` : ''}`);
+}
+/** Coding M004: one Library asset by id, for the `?asset=` focus link. */
+export async function libraryAsset(id: string): Promise<LibraryAsset> {
+  return request(`/api/v1/library/assets/${encodeURIComponent(id)}`);
 }
 export async function saveLibraryAsset(
   attachmentId: string
@@ -845,6 +1025,31 @@ export async function libraryStorage(): Promise<LibraryStorage> {
 export async function eggsearchStatus(): Promise<EggsearchStatus> { return request('/api/v1/integrations/eggsearch'); }
 export async function appSettings(): Promise<AppSettings> { return request('/api/v1/settings'); }
 export async function updateAppSettings(input: Partial<AppSettings>): Promise<AppSettings> { return request('/api/v1/settings', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) }); }
+export async function codingRuntime(): Promise<CodingRuntimeStatus> { return request('/api/v1/coding/runtime'); }
+export async function codingRuntimeSetup(): Promise<CodingRuntimeStatus> { return request('/api/v1/coding/runtime/setup', { method: 'POST' }); }
+export async function codingRuntimeRollback(version: string): Promise<CodingRuntimeStatus> { return request('/api/v1/coding/runtime/rollback', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ version }) }); }
+export async function codingWorkspaces(includeDeleted = false): Promise<CodingWorkspaceList> { return request(`/api/v1/coding/workspaces?include_deleted=${includeDeleted ? 'true' : 'false'}`); }
+export async function createCodingWorkspace(input: { title?: string; conversation_id?: string } = {}): Promise<CodingWorkspace> { return request('/api/v1/coding/workspaces', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) }); }
+export async function codingWorkspace(id: string): Promise<CodingWorkspace> { return request(`/api/v1/coding/workspaces/${encodeURIComponent(id)}`); }
+export async function startCodingWorkspace(id: string): Promise<CodingWorkspace> { return request(`/api/v1/coding/workspaces/${encodeURIComponent(id)}/start`, { method: 'POST' }); }
+export async function stopCodingWorkspace(id: string): Promise<CodingWorkspace> { return request(`/api/v1/coding/workspaces/${encodeURIComponent(id)}/stop`, { method: 'POST' }); }
+export async function deleteCodingWorkspace(id: string): Promise<{ deleted: boolean }> { return request(`/api/v1/coding/workspaces/${encodeURIComponent(id)}`, { method: 'DELETE' }); }
+export async function codingWorkspaceFiles(id: string, path = ''): Promise<CodingWorkspaceFiles> { return request(`/api/v1/coding/workspaces/${encodeURIComponent(id)}/files?path=${encodeURIComponent(path)}`); }
+export async function deleteCodingWorkspaceFiles(id: string, paths: string[]): Promise<CodingWorkspaceFilesDeleteResult> { return request(`/api/v1/coding/workspaces/${encodeURIComponent(id)}/files`, { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ paths }) }); }
+export async function measureCodingWorkspace(id: string): Promise<CodingWorkspace> { return request(`/api/v1/coding/workspaces/${encodeURIComponent(id)}/measure`, { method: 'POST' }); }
+export async function probeCodingWorkspace(id: string): Promise<CodingWorkspaceProbe> { return request(`/api/v1/coding/workspaces/${encodeURIComponent(id)}/probe`, { method: 'POST' }); }
+export async function codingWorkspaceStorage(): Promise<CodingWorkspaceStorage> { return request('/api/v1/coding/workspaces/storage'); }
+/**
+ * Coding M004: mint a one-hour preview grant. The returned `url` is relative to
+ * the sandbox preview origin advertised by `CodingRuntimeStatus.preview_origin`.
+ */
+export async function codingArtifactPreview(id: string): Promise<CodingPreviewGrant> {
+  return request(`/api/v1/coding/artifacts/${encodeURIComponent(id)}/preview`, { method: 'POST' });
+}
+/** Coding M004: soft-delete the artifact row from chat and revoke its previews. */
+export async function removeCodingArtifact(id: string): Promise<{ removed: boolean }> {
+  return request(`/api/v1/coding/artifacts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
 export async function searchWeb(id: string, query: string): Promise<{ results: WebEvidence[]; warnings: string[] }> { return request(`/api/v1/conversations/${encodeURIComponent(id)}/web-search`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ query, max_results: 5 }) }); }
 export async function conversationEvidence(id: string): Promise<WebEvidence[]> { return request(`/api/v1/conversations/${encodeURIComponent(id)}/evidence`); }
 export async function fetchEvidence(id: string, evidenceId: string): Promise<WebEvidence> { return request(`/api/v1/conversations/${encodeURIComponent(id)}/evidence/${encodeURIComponent(evidenceId)}/fetch`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }); }

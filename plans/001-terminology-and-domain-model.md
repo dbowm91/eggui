@@ -59,6 +59,13 @@ Status: normative terms for planning and implementation.
 - **Library asset**: a durable reference from the Library to exactly one attachment, with an origin, display kind, title, optional source conversation/message/run, favorite flag, saved timestamp and soft-delete timestamp. Bytes remain in the attachment store.
 - **Asset origin**: the provenance of a Library asset — `uploaded` for a file committed to a message or uploaded directly in Library, `generated` for a server-produced artifact such as an academic research PDF.
 - **Library trash**: the soft-deleted state of a Library asset. A trashed asset is hidden from the main Library, remains restorable for 30 days, still counts toward storage, and still counts as an attachment reference until purged.
+- **Coding workspace**: an opaque, server-provisioned local Linux VM plus its private root and CodeGG home, owned by EggUI and used by a delegated coding agent. It is not a project, folder or conversation; it is an execution environment that persists until deleted.
+- **Coding runtime backend**: the local mechanism that hosts a coding workspace. It is EggUI's `eggui-vm` helper, a signed Swift process built on Apple's `Containerization` framework; it is not Apple's `container` daemon. The backend and the underlying filesystem paths are implementation details, never part of the workspace's user-facing identity.
+- **Runtime helper (`eggui-vm`)**: the per-workspace process that boots one Linux VM, mounts the workspace over virtiofs, provides outbound VZ NAT, and starts a command with piped stdio. One helper owns one VM; it exits when its stdin closes or the server stops.
+- **Coding run**: one delegated CodeGG prompt turn inside a coding workspace, observed over ACP. It is not an EggUI generation run; it is a nested agent turn initiated by the `build_software` tool inside an ordinary or scheduled run.
+- **Coding artifact**: a single-file deliverable declared by a coding run, captured as a generated Library asset and rendered as a chat part. It is metadata over attachment bytes, not a second blob store.
+- **Workspace activity**: the `active`/idle state of a coding workspace while an exec or coding turn holds its mutex. An active workspace cannot be deleted or pruned.
+- **Delegated coding tool**: `build_software`, the only coding-facing function advertised to the general harness. It returns a bounded summary, changed-file list and artifact metadata; it does not expose CodeGG's internal tools.
 
 ## Run states
 

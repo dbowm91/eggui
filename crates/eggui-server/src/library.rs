@@ -253,8 +253,16 @@ pub(crate) async fn purge_asset(
         Ok(lock) => lock,
         Err(_) => return store_error(),
     };
-    match state.store.purge_library_asset(id).await {
+    match state.store.purge_library_asset(id.clone()).await {
         Ok(Some(PurgeLibraryOutcome::Purged(purged))) => {
+            // A purge unlinks and may delete the attachment; any preview grant
+            // that pointed at these bytes must 404 on the next request.
+            state.previews.revoke_library_asset(&id);
+            if let Some(attachment_id) = &purged.attachment_id {
+                state
+                    .previews
+                    .revoke_attachments(std::slice::from_ref(attachment_id));
+            }
             if let Some(attachment_id) = purged.attachment_id {
                 let _ = state.attachments.delete(&attachment_id).await;
             }
@@ -286,6 +294,9 @@ pub(crate) async fn empty_trash(State(state): State<AppState>) -> Response {
     };
     match state.store.empty_library_trash().await {
         Ok(batch) => {
+            // An empty-trash batch reports attachment ids, not Library asset
+            // ids, so drop every grant; a preview is cheap to re-mint.
+            state.previews.revoke_all();
             delete_blobs(&state, &batch).await;
             Json(json!({
                 "purged": batch.purged,
@@ -322,7 +333,26 @@ pub(crate) async fn capture_generated_asset(
     title: &str,
     kind: &str,
 ) {
-    if let Err(error) = state
+    if capture_generated_asset_with_row(state, run_id, conversation_id, attachment_id, title, kind)
+        .await
+        .is_err()
+    {
+        tracing::warn!(%run_id, "research report Library capture failed");
+    }
+}
+
+/// The returning variant Coding M004 uses: a captured artifact needs the
+/// Library row id for its card and its `coding_artifacts` reference. The
+/// existing best-effort wrapper keeps the research path unchanged.
+pub(crate) async fn capture_generated_asset_with_row(
+    state: &AppState,
+    run_id: &str,
+    conversation_id: &str,
+    attachment_id: &str,
+    title: &str,
+    kind: &str,
+) -> Result<eggui_store::LibraryAsset, ()> {
+    state
         .store
         .register_library_asset(NewLibraryAsset {
             attachment_id: attachment_id.to_owned(),
@@ -334,9 +364,8 @@ pub(crate) async fn capture_generated_asset(
             source_run_id: Some(run_id.to_owned()),
         })
         .await
-    {
-        tracing::warn!(%run_id, error = %error, "research report Library capture failed");
-    }
+        .map(|(asset, _)| asset)
+        .map_err(|_| ())
 }
 
 /// Startup: repair message-referenced assets (never scans every run event) and
