@@ -27,7 +27,7 @@ async fn fixture(behavior: FakeBehavior) -> Fixture {
     let store = Store::open(data_dir.join("eggui.sqlite3")).await.unwrap();
     let runtime_root = data_dir.join("coding").join("runtime");
     let args_log = install_fake_runtime(&runtime_root, behavior);
-    let runtime = RuntimeManager::at(runtime_root);
+    let runtime = RuntimeManager::for_tests(runtime_root);
     let supervisor = WorkspaceSupervisor::new(&data_dir, store.clone(), runtime)
         .with_boot_timeout(Duration::from_secs(10));
     (directory, data_dir, store, supervisor, args_log)
@@ -193,7 +193,7 @@ async fn restart_reconciles_running_rows_and_missing_roots() {
     supervisor.start(&workspace.id).await.unwrap();
     // A server restart leaves no helper and no in-memory registry.
     drop(supervisor);
-    let runtime = RuntimeManager::at(data_dir.join("coding").join("runtime"));
+    let runtime = RuntimeManager::for_tests(data_dir.join("coding").join("runtime"));
     let restarted = WorkspaceSupervisor::new(&data_dir, store.clone(), runtime);
     restarted.reconcile().await.unwrap();
     let view = restarted.view(&workspace.id).await.unwrap();

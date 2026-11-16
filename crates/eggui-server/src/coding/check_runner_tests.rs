@@ -27,7 +27,7 @@ async fn fixture() -> Fixture {
     let store = Store::open(data_dir.join("eggui.sqlite3")).await.unwrap();
     let runtime_root = data_dir.join("coding").join("runtime");
     install_fake_runtime(&runtime_root, FakeBehavior::Hold);
-    let runtime = RuntimeManager::at(runtime_root);
+    let runtime = RuntimeManager::for_tests(runtime_root);
     let supervisor = WorkspaceSupervisor::new(&data_dir, store.clone(), runtime)
         .with_boot_timeout(Duration::from_secs(2));
     (directory, store, supervisor)
@@ -213,7 +213,7 @@ async fn a_missing_runtime_is_reported_as_unavailable() {
     let supervisor = WorkspaceSupervisor::new(
         &data_dir,
         store.clone(),
-        RuntimeManager::at(data_dir.join("coding").join("runtime")),
+        RuntimeManager::for_tests(data_dir.join("coding").join("runtime")),
     );
     let bot = store.create_bot(Some("Alpha".into())).await.unwrap();
     let workspace = supervisor

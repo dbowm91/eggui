@@ -479,13 +479,26 @@ impl RuntimeManager {
 
     /// A manager rooted at an explicit directory, bypassing the environment.
     pub fn at(root: PathBuf) -> Self {
+        Self::with_support(root, host_is_supported())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests(root: PathBuf) -> Self {
+        Self::with_support(root, true)
+    }
+
+    fn with_support(root: PathBuf, supported: bool) -> Self {
         let manager = Self {
             inner: Arc::new(Inner {
                 root,
-                supported: host_is_supported(),
+                supported,
                 os_version: host_os_version(),
                 phase: Mutex::new(Phase {
-                    state: SetupState::NotInstalled,
+                    state: if supported {
+                        SetupState::NotInstalled
+                    } else {
+                        SetupState::Unsupported
+                    },
                     last_error: None,
                     issues: Vec::new(),
                 }),
@@ -1293,7 +1306,7 @@ mod tests {
         let helper = write_fake_helper(artifacts.path(), &args_log, hold);
         let kernel = artifacts.path().join("kernel");
         std::fs::write(&kernel, b"kernel-bytes").unwrap();
-        let manager = RuntimeManager::at(root.path().join("runtime"));
+        let manager = RuntimeManager::for_tests(root.path().join("runtime"));
         Fixture {
             _root: root,
             _artifacts: artifacts,
@@ -1342,7 +1355,7 @@ mod tests {
             .await
             .unwrap();
 
-        let restarted = RuntimeManager::at(fixture.manager.inner.root.clone());
+        let restarted = RuntimeManager::for_tests(fixture.manager.inner.root.clone());
         assert_eq!(restarted.status().await.setup_state, "not_installed");
         assert!(restarted.restore_installed().await);
         assert_eq!(restarted.status().await.setup_state, "ready");
@@ -1555,7 +1568,7 @@ mod tests {
     #[test]
     fn an_image_is_present_only_at_the_pinned_digest() {
         let root = tempfile::tempdir().unwrap();
-        let manager = RuntimeManager::at(root.path().to_path_buf());
+        let manager = RuntimeManager::for_tests(root.path().to_path_buf());
         let images = root.path().join("images");
         std::fs::create_dir_all(&images).unwrap();
         let reference = "localhost/codegg-coding:0.1.0";
