@@ -321,6 +321,7 @@ test.describe('390px project layout', () => {
     await createProject(request, 'Mobile project', 'MOBILE-INSTRUCTIONS-MARKER');
 
     await page.goto('/');
+    await expect(page.locator('.app-shell')).toHaveAttribute('aria-busy', 'false');
     await page.getByRole('button', { name: 'Open navigation' }).click();
     const drawer = page.locator('.drawer-content');
     await expect(drawer).toBeVisible();
@@ -329,10 +330,12 @@ test.describe('390px project layout', () => {
     expect((await row.boundingBox())!.width).toBeLessThanOrEqual(340);
     await page.screenshot({ path: resolve(evidence, 'project-row-390.png'), fullPage: true });
 
-    // The sidebar can re-render after the workspace refresh; dispatch avoids a
-    // detached-node click while keeping the same user-visible action.
-    await row.getByRole('button', { name: 'Project actions for Mobile project' }).dispatchEvent('click');
-    await page.getByRole('menuitem', { name: 'Project settings' }).dispatchEvent('click');
+    // Locator clicks re-resolve the target if the sidebar re-renders, and use
+    // the same pointer events as a user opening the project menu.
+    await row.getByRole('button', { name: 'Project actions for Mobile project' }).click();
+    const settingsItem = page.getByRole('menuitem', { name: 'Project settings' });
+    await expect(settingsItem).toBeVisible();
+    await settingsItem.click();
     const dialog = page.getByRole('dialog', { name: 'Project settings' });
     await expect(dialog).toBeVisible();
     await expect(dialog).toHaveCSS('opacity', '1');

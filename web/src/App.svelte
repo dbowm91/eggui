@@ -61,7 +61,7 @@
 
 <a class="skip-link" href="#main-content">Skip to content</a>
 
-<div class="app-shell">
+<div class="app-shell" aria-busy={app.booting ? 'true' : 'false'}>
   <Sidebar />
   <div class="app-main">
     <TopBar />
