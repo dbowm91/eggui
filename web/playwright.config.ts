@@ -38,12 +38,14 @@ export default defineConfig({
       command: `cargo run -p eggui-server --features test-fixtures -- serve --bind 127.0.0.1:${port}`,
       cwd: '..',
       env: {
-        EGGUI_CONFIG_DIR: 'target/e2e-config',
-        EGGUI_DATA_DIR: 'target/e2e-data',
+        EGGUI_CONFIG_DIR: process.env.EGGUI_E2E_CONFIG_DIR ?? 'target/e2e-config',
+        EGGUI_DATA_DIR: process.env.EGGUI_E2E_DATA_DIR ?? 'target/e2e-data',
         EGGUI_EGGSEARCH_URL: `http://127.0.0.1:${mockPort}/mcp`,
         EGGUI_WIDGET_PORT: widgetPort,
         // Test-fixtures-only deep deadline override (5-120s); not a Settings value.
-        EGGUI_TEST_DEEP_DEADLINE_SECONDS: process.env.EGGUI_TEST_DEEP_DEADLINE_SECONDS ?? '30'
+        EGGUI_TEST_DEEP_DEADLINE_SECONDS: process.env.EGGUI_TEST_DEEP_DEADLINE_SECONDS ?? '30',
+        // Bots M011: deterministic check runs without booting a VM in the gate.
+        EGGUI_TEST_CHECK_RUNNER: 'fixture'
       },
       url: `${origin}/api/v1/healthz`,
       reuseExistingServer: false,

@@ -168,6 +168,9 @@ pub struct WorkerRequest<'a> {
     pub deadline: Duration,
     /// Owner-configured extra resolver hosts from Settings.
     pub resolver_domains: Vec<String>,
+    /// Bots M007: the ledger handle for the bot run that owns this worker. It
+    /// is a no-op whenever the run is not a bot's.
+    pub bot_sink: crate::bots::budget::BotUsageSink,
 }
 
 pub struct WorkerOutcome {
@@ -236,6 +239,8 @@ struct Worker {
     output_tokens: u64,
     aborted: bool,
     started: Instant,
+    /// Bots M007: one ledger handle for the run that owns this worker.
+    bot_sink: crate::bots::budget::BotUsageSink,
 }
 
 /// Runs one bounded worker. Provider, search, and fetch failures degrade to
@@ -288,6 +293,7 @@ pub async fn run(
         output_tokens: 0,
         aborted: *cancel.borrow(),
         started,
+        bot_sink: request.bot_sink,
     };
     let bundle = worker.execute(request.question, request.aspect).await;
     let aborted = worker.aborted || *worker.cancel.borrow();
@@ -1413,7 +1419,14 @@ impl Worker {
         )
         .await
         {
-            Ok(text) => Ok(text),
+            Ok(text) => {
+                // Bots M007: every provider request this worker actually made
+                // appends one Usage event and is charged once by its sequence.
+                self.bot_sink
+                    .record(&self.state, text.input_tokens, text.output_tokens)
+                    .await;
+                Ok(text)
+            }
             Err(first) if !first.retryable() => Err(ProviderCallError::Bounded(first)),
             Err(first) => {
                 if *self.cancel.borrow() {
@@ -1450,7 +1463,12 @@ impl Worker {
                 )
                 .await
                 {
-                    Ok(text) => Ok(text),
+                    Ok(text) => {
+                        self.bot_sink
+                            .record(&self.state, text.input_tokens, text.output_tokens)
+                            .await;
+                        Ok(text)
+                    }
                     Err(_) => Err(ProviderCallError::Bounded(first)),
                 }
             }
@@ -2983,6 +3001,7 @@ mod tests {
         state: AppState,
         run: eggui_core::RunRecord,
         question: String,
+        bot_id: Option<String>,
         server: tokio::task::JoinHandle<()>,
     }
 
@@ -2991,6 +3010,20 @@ mod tests {
     }
 
     async fn fixture_worker_for(mode: FixtureMode, question: &str) -> FixtureWorker {
+        fixture_worker_with(mode, question, false).await
+    }
+
+    /// The same fixture worker, but its run belongs to a bot, so a sink records
+    /// every provider call on the bot ledger.
+    async fn fixture_bot_worker(mode: FixtureMode, question: &str) -> FixtureWorker {
+        fixture_worker_with(mode, question, true).await
+    }
+
+    async fn fixture_worker_with(
+        mode: FixtureMode,
+        question: &str,
+        with_bot: bool,
+    ) -> FixtureWorker {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -3024,11 +3057,16 @@ mod tests {
         let store = Store::open(directory.path().join("eggui.sqlite3"))
             .await
             .unwrap();
-        let conversation = store.create_conversation().await.unwrap();
+        let (conversation_id, bot_id) = if with_bot {
+            let bot = store.create_bot(Some("Scout".into())).await.unwrap();
+            (bot.conversation_id, Some(bot.id))
+        } else {
+            (store.create_conversation().await.unwrap().id, None)
+        };
         let started = store
             .begin_run(BeginRun {
                 scheduled_task_run_id: None,
-                conversation_id: conversation.id.clone(),
+                conversation_id: conversation_id.clone(),
                 user_content: question.into(),
                 tool: None,
                 attachments: vec![],
@@ -3047,11 +3085,19 @@ mod tests {
             state,
             run: started.run,
             question: question.to_owned(),
+            bot_id,
             server,
         }
     }
 
     async fn run_fixture_worker(fixture: &FixtureWorker) -> WorkerOutcome {
+        run_fixture_worker_with_sink(fixture, crate::bots::budget::BotUsageSink::disabled()).await
+    }
+
+    async fn run_fixture_worker_with_sink(
+        fixture: &FixtureWorker,
+        bot_sink: crate::bots::budget::BotUsageSink,
+    ) -> WorkerOutcome {
         let (_cancel_sender, mut cancel) = watch::channel(false);
         run(
             &fixture.state,
@@ -3062,6 +3108,7 @@ mod tests {
                 tier: SearchTier::Standard,
                 deadline: Duration::from_secs(30),
                 resolver_domains: Vec::new(),
+                bot_sink,
             },
             &mut cancel,
         )
@@ -3157,6 +3204,7 @@ mod tests {
                 tier: SearchTier::Standard,
                 deadline: Duration::from_secs(30),
                 resolver_domains: Vec::new(),
+                bot_sink: crate::bots::budget::BotUsageSink::disabled(),
             },
             &mut cancel,
         )
@@ -3270,6 +3318,7 @@ mod tests {
                 tier: SearchTier::Standard,
                 deadline: Duration::ZERO,
                 resolver_domains: Vec::new(),
+                bot_sink: crate::bots::budget::BotUsageSink::disabled(),
             },
             &mut cancel,
         )
@@ -3316,6 +3365,7 @@ mod tests {
                 tier: SearchTier::Standard,
                 deadline: Duration::from_secs(30),
                 resolver_domains: Vec::new(),
+                bot_sink: crate::bots::budget::BotUsageSink::disabled(),
             },
             &mut cancel,
         )
@@ -3351,6 +3401,7 @@ mod tests {
                 tier: SearchTier::Standard,
                 deadline: Duration::from_secs(30),
                 resolver_domains: vec!["code.acme.test".into()],
+                bot_sink: crate::bots::budget::BotUsageSink::disabled(),
             },
             &mut cancel,
         )
@@ -3378,6 +3429,89 @@ mod tests {
                 .any(|warning| warning.contains("not in the resolver allowlist")),
             "{:?}",
             outcome.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn an_aspect_call_inside_a_bot_run_is_charged_exactly_once() {
+        let fixture = fixture_bot_worker(
+            FixtureMode::Happy,
+            "Review https://github.com/acme/cargo-cleanme",
+        )
+        .await;
+        let bot_id = fixture
+            .bot_id
+            .clone()
+            .expect("the fixture run belongs to a bot");
+        let sink =
+            crate::bots::budget::BotUsageSink::for_run(Some(bot_id.as_str()), &fixture.run.id);
+        let outcome = run_fixture_worker_with_sink(&fixture, sink).await;
+        fixture.server.abort();
+
+        let bundle = outcome.bundle.expect("research bundle");
+        assert!(
+            bundle.provider_failures.is_empty(),
+            "{:?}",
+            bundle.provider_failures
+        );
+
+        let usage_events: Vec<_> = fixture
+            .store
+            .events_after(fixture.run.id.clone(), 0, 500)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| matches!(event.event, GenerationEventKind::Usage { .. }))
+            .collect();
+        assert!(
+            !usage_events.is_empty(),
+            "each worker provider call appends exactly one Usage event"
+        );
+        let expected: i64 = usage_events
+            .iter()
+            .map(|event| match &event.event {
+                GenerationEventKind::Usage {
+                    input_tokens,
+                    output_tokens,
+                } => input_tokens.unwrap_or(0) as i64 + output_tokens.unwrap_or(0) as i64,
+                _ => 0,
+            })
+            .sum();
+        assert_equal_charged(&fixture, &bot_id, expected, usage_events.len() as i64).await;
+        // A replay recovers nothing: every call was charged by its own sequence.
+        assert_eq!(
+            crate::bots::budget::reconcile_all_bot_charges(&fixture.state).await,
+            0
+        );
+    }
+
+    async fn assert_equal_charged(
+        fixture: &FixtureWorker,
+        bot_id: &str,
+        expected_tokens: i64,
+        expected_calls: i64,
+    ) {
+        let zone = crate::bots::budget::LocalDay::for_state(&fixture.state).await;
+        let budget = fixture
+            .store
+            .bot_budget(
+                bot_id.to_owned(),
+                zone.day_key(crate::now_ms()),
+                crate::now_ms(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(budget.used_today, expected_tokens);
+        let usage = fixture
+            .store
+            .list_bot_usage(bot_id.to_owned(), 1)
+            .await
+            .unwrap();
+        assert_eq!(usage[0].model_calls, expected_calls);
+        assert_eq!(
+            usage[0].unmetered_calls, 0,
+            "the fixture provider always reports usage"
         );
     }
 }

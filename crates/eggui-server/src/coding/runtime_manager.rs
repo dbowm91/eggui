@@ -744,6 +744,31 @@ impl RuntimeManager {
         Ok(())
     }
 
+    /// True when the current version directory holds both the manifest and the
+    /// helper. Boot restore keys on this: a partial or missing runtime is left
+    /// for the owner's Setup click, because installing may need the network.
+    fn has_installed_runtime(&self) -> bool {
+        let Some(version) = self.inner.current_version() else {
+            return false;
+        };
+        let dir = self.inner.version_dir(&version);
+        dir.join(MANIFEST_FILE).is_file() && dir.join(HELPER_FILE).is_file()
+    }
+
+    /// Verify and probe an installed runtime without reinstalling anything.
+    ///
+    /// Called once at boot so a restart does not silently disable coding until
+    /// the owner clicks Setup. It never downloads: with the manifest and helper
+    /// present, `install` selects the version and returns, and the probe is
+    /// local. Returns true when the runtime is ready afterwards.
+    pub async fn restore_installed(&self) -> bool {
+        if !self.inner.supported || !self.has_installed_runtime() {
+            return false;
+        }
+        self.install_and_probe().await;
+        self.status().await.setup_state == "ready"
+    }
+
     /// Run the helper's `probe --json` against the current version.
     pub async fn probe(&self) -> Result<ProbeReport, RuntimeError> {
         let version = self
@@ -1304,6 +1329,32 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_restart_restores_an_installed_runtime_without_setup() {
+        let fixture = fixture(false);
+        fixture
+            .manager
+            .install_manifest(
+                manifest_for(&fixture.kernel),
+                Some(fixture.helper.clone()),
+                Some(fixture.kernel.clone()),
+            )
+            .await
+            .unwrap();
+
+        let restarted = RuntimeManager::at(fixture.manager.inner.root.clone());
+        assert_eq!(restarted.status().await.setup_state, "not_installed");
+        assert!(restarted.restore_installed().await);
+        assert_eq!(restarted.status().await.setup_state, "ready");
+    }
+
+    #[tokio::test]
+    async fn a_restart_leaves_a_missing_runtime_for_setup() {
+        let fixture = fixture(false);
+        assert!(!fixture.manager.restore_installed().await);
+        assert_eq!(fixture.manager.status().await.setup_state, "not_installed");
+    }
+
     #[test]
     fn the_default_manifest_round_trips_and_pins_the_verified_artifacts() {
         let manifest = crate::coding::default_manifest();
@@ -1331,11 +1382,12 @@ mod tests {
             .await
             .unwrap();
 
+        let version = crate::coding::default_manifest().helper_version;
         assert_eq!(
             fixture.manager.inner.current_version().as_deref(),
-            Some("0.1.0")
+            Some(version.as_str())
         );
-        assert_eq!(fixture.manager.versions(), vec!["0.1.0".to_string()]);
+        assert_eq!(fixture.manager.versions(), vec![version]);
 
         let report = fixture.manager.probe().await.unwrap();
         assert!(report.ok);
@@ -1446,13 +1498,14 @@ mod tests {
         let mut helper = fixture.manager.run(run_spec(&workspace)).await.unwrap();
         assert!(helper.wait_ready(Duration::from_secs(10)).await);
         assert_eq!(fixture.manager.active_helpers(), 1);
+        let version = crate::coding::default_manifest().helper_version;
         assert_eq!(
-            fixture.manager.rollback("0.1.0").await.unwrap_err(),
+            fixture.manager.rollback(&version).await.unwrap_err(),
             RuntimeError::Busy
         );
         helper.stop(Duration::from_secs(10)).await.unwrap();
         assert_eq!(fixture.manager.active_helpers(), 0);
-        fixture.manager.rollback("0.1.0").await.unwrap();
+        fixture.manager.rollback(&version).await.unwrap();
     }
 
     #[tokio::test]
@@ -1473,7 +1526,10 @@ mod tests {
         assert!(!json.contains(&fixture._root.path().display().to_string()));
         assert!(!json.contains(&fixture._artifacts.path().display().to_string()));
         assert_eq!(status.setup_state, "not_installed");
-        assert_eq!(status.current.as_deref(), Some("0.1.0"));
+        assert_eq!(
+            status.current.as_deref(),
+            Some(crate::coding::default_manifest().helper_version.as_str())
+        );
     }
 
     #[tokio::test]

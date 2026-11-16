@@ -304,12 +304,6 @@
   {#if !app.canAttachImages && app.pendingAttachments.some(item => (item.kind ?? '').startsWith('image_') || item.media_type.startsWith('image/'))}
     <p class="hint" role="alert">This model does not accept images. Remove the image or choose another model.</p>
   {/if}
-  {#if !app.canAttachImages && app.selectedModelId}
-    <p class="hint attachment-capability-note">
-      {app.imageAttachmentMessage}
-      <a href="#/settings">Open Settings</a>
-    </p>
-  {/if}
 
   <label class="sr-only" for="message-draft">Message</label>
   <textarea

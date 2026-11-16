@@ -158,6 +158,22 @@ runs.
 development and tests never download. `EGGUI_CODING_HELPER_BIN` and
 `EGGUI_CODING_KERNEL_FILE` supply artifacts directly for a development install.
 
+On boot the manager verifies and probes an already installed runtime, so a
+restart does not silently disable coding until someone clicks Setup; the tool is
+advertised again within a second or two. A runtime that is not installed is left
+for Setup, because installing may need the network.
+
+Each workspace boots with its own copy of the base image. The helper unpacks the
+pinned image once into `images/eggui/base/<digest>/rootfs.ext4`, then clones it
+with `clonefile` into
+`images/eggui/workspaces/<workspace-key>/<image-token>/base.ext4` for that
+workspace. The clone is not an optimisation only: the pinned Containerization
+build strips `ro` from the rootfs mount before the disk attachment, so the base
+is attached read-write and Virtualization.framework refuses a second VM on the
+same file. An APFS clone shares blocks with the original, so concurrent
+workspaces cost no extra image bytes, and the two-workspace default
+(`coding_max_running_workspaces = 2`) is reachable on an ordinary host.
+
 Pinned in `coding/mod.rs::default_manifest`:
 
 - kernel `6.18.56` from the Kata `4.3.1` arm64 release, extracted member
@@ -354,15 +370,24 @@ response and no info log carries a workspace path, helper stderr or a secret.
 |---|---|---|
 | `coding_workspace_ttl_days` | 0 | 0–3650; 0 means never |
 | `coding_max_workspaces` | 8 | 1–32 |
-| `coding_max_running_workspaces` | 2 | 1–4 |
+| `coding_max_running_workspaces` | 2 | 1–8; one VM per running workspace |
 | `coding_idle_stop_minutes` | 15 | 0–240; 0 means never stop |
 | `coding_workspace_cpus` | 2 | 1–16 |
-| `coding_workspace_memory_mb` | 4096 | 1024–65536, multiple of 256 |
+| `coding_workspace_memory_mb` | 2048 | 1024–65536, multiple of 256 |
 | `coding_workspace_home_mb` | 2048 | 512–65536, multiple of 256 |
 
 `GET /api/v1/settings` returns them at the top level and inside the existing
 `coding` object; `PATCH` rejects an out-of-range value with `invalid_settings`
 and a message naming the field and range.
+
+One running workspace is one VM, so `coding_max_running_workspaces` is the
+number of VMs that may run at once. The defaults (2048 MiB, 2 VMs) let two light
+builds run side by side at about 4.3 GiB of guest memory in total; a workspace
+is isolated in its own VM, with its own CPU and memory. A turn for a workspace
+whose VM was stopped boots a fresh one in about a second on warm layers, so
+there is no placement or migration machinery: when the cap is reached the least
+recently used idle VM is stopped, and the next turn for that workspace starts a
+new VM. Workspace files live on the host, so stopping a VM never loses them.
 
 ### Known limits
 
@@ -419,11 +444,14 @@ sequenceDiagram
 ```
 
 There are no policy flags on the command: approval and sandbox travel per session
-in `session/open` (`approval: "yolo"`, `sandbox: "full-host"`). `yolo` skips
-permission prompts while explicit denies and the sandbox still apply; `full-host`
-is contained by the VM, so a turn never reaches a permission cancellation. The
-guest environment travels on `RunSpec.env` and therefore on the helper's `--env`
-argv:
+in `session/open` (`approval: "yolo"`, `sandbox: "workspace-write"`). `yolo` skips
+permission prompts while explicit denies and the sandbox still apply.
+`workspace-write` is the profile the guest's tool registry is built with, so the
+accepted policy and the executor agree; a session that asked for `full-host`
+while the tools were built for `workspace-write` was refused by the tool's policy
+guard on every call. The VM is still the outer containment boundary, and the
+agent's writes stay inside `/workspace`. The guest environment travels on
+`RunSpec.env` and therefore on the helper's `--env` argv:
 
 | Variable | Value |
 |---|---|
@@ -593,8 +621,8 @@ CodeGG transcript, prompt or credential is stored or exported.
 | Field | Value |
 |---|---|
 | reference | `localhost/codegg-coding:0.1.0` |
-| digest | `sha256:ec847fd27c895f95b7ddd35c3226e8a3d503c1d12e74a55a35f27199cbaca9c9` |
-| size | 262,855,091 bytes |
+| digest | `sha256:901a13881679693b906058ce17c0947f782deb7e180d1e21e092c6cdfac97c34` |
+| size | 264,663,323 bytes |
 
 The image is built by `runtime/eggui-coding-image/build.sh` (CodeGG commit
 `089f9479c`, `cargo --release --locked` with `lto=false` and

@@ -139,43 +139,46 @@
           role="combobox"
           aria-autocomplete="list"
           aria-expanded="true"
-          aria-controls="model-picker-list"
+          aria-controls={filtered.length ? 'model-picker-list' : undefined}
           aria-activedescendant={filtered[activeIndex] ? `model-option-${activeIndex}` : undefined}
           placeholder="Search models…"
         />
-        <div class="model-picker-list" id="model-picker-list" role="listbox" aria-label="Models">
-          {#each groups as group (group.name)}
-            <p class="model-picker-group">{group.name}</p>
-            {#each group.items as row (row.key)}
-              {@const index = filtered.indexOf(row)}
-              {@const imageState = capability(row)}
-              <button
-                id="model-option-{index}"
-                class="model-option"
-                type="button"
-                role="option"
-                aria-selected={app.selectedConnectionId === row.connectionId && app.selectedModelId === row.modelId}
-                onclick={() => choose(row)}
-              >
-                <span>{row.modelId}</span>
-                <span
-                  class="badge model-image-badge"
-                  class:badge--accent={imageState === 'allowed'}
-                  title={imageState === 'allowed' ? 'This model accepts images.' : imageState === 'blocked' ? 'This model does not accept images.' : 'Image support is unknown. Set it in Settings.'}
+        {#if filtered.length}
+          <div class="model-picker-list" id="model-picker-list" role="listbox" aria-label="Models">
+            {#each groups as group (group.name)}
+              <p class="model-picker-group">{group.name}</p>
+              {#each group.items as row (row.key)}
+                {@const index = filtered.indexOf(row)}
+                {@const imageState = capability(row)}
+                <button
+                  id="model-option-{index}"
+                  class="model-option"
+                  type="button"
+                  role="option"
+                  aria-selected={app.selectedConnectionId === row.connectionId && app.selectedModelId === row.modelId}
+                  onclick={() => choose(row)}
                 >
-                  {imageState === 'allowed' ? 'images' : imageState === 'blocked' ? 'no images' : 'images unknown'}
-                </span>
-                {#if row.favorite}<Star class="icon-sm" fill="currentColor" aria-hidden="true" />{/if}
-                {#if app.selectedConnectionId === row.connectionId && app.selectedModelId === row.modelId}
-                  <span class="model-option-check" aria-hidden="true">✓</span>
-                {/if}
-              </button>
+                  <span>{row.modelId}</span>
+                  {#if imageState !== 'unknown'}
+                    <span
+                      class="badge model-image-badge"
+                      class:badge--accent={imageState === 'allowed'}
+                      title={imageState === 'allowed' ? 'This model accepts images.' : 'This model does not accept images.'}
+                    >
+                      {imageState === 'allowed' ? 'images' : 'no images'}
+                    </span>
+                  {/if}
+                  {#if row.favorite}<Star class="icon-sm" fill="currentColor" aria-hidden="true" />{/if}
+                  {#if app.selectedConnectionId === row.connectionId && app.selectedModelId === row.modelId}
+                    <span class="model-option-check" aria-hidden="true">✓</span>
+                  {/if}
+                </button>
+              {/each}
             {/each}
-          {/each}
-          {#if !filtered.length}
-            <p class="hint model-picker-empty">{rows.length ? 'No discovered models match. You can enter a model ID below.' : 'No models discovered for this connection yet. Use Discover models or enter an ID below.'}</p>
-          {/if}
-        </div>
+          </div>
+        {:else}
+          <p class="hint model-picker-empty" role="status">{rows.length ? 'No discovered models match. You can enter a model ID below.' : 'No models discovered for this connection yet. Use Discover models or enter an ID below.'}</p>
+        {/if}
         <div class="model-picker-footer">
           <div class="inline-actions">
             <span class="hint">Connection: {app.selectedConnection?.name ?? 'none'}</span>

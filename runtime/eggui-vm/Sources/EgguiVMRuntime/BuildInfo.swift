@@ -7,7 +7,7 @@ import Foundation
 /// helper. Bump `helperVersion` only with a matching manifest.
 public enum BuildInfo {
     /// Semantic version of this helper.
-    public static let helperVersion = "0.1.0"
+    public static let helperVersion = "0.1.1"
 
     /// Pinned Apple Containerization commit (see `Package.swift`).
     public static let containerizationCommit = "7723232d1832e059f2a092bc3377f844ec7b3803"

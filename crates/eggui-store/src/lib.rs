@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio::task;
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: i64 = 25;
+pub const SCHEMA_VERSION: i64 = 33;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -481,7 +481,17 @@ pub struct CodingWorkspace {
     pub codegg_model: Option<String>,
     pub codegg_agent: Option<String>,
     pub network_mode: Option<String>,
+    /// Bots M011: `coding` for an owner workspace, `check` for the dedicated
+    /// offline workspace a bot check runs in. Existing rows read `coding`; the
+    /// coding manager filters `check` out of the owner's list.
+    pub kind: String,
 }
+
+/// The workspace kinds the schema accepts. A check workspace is an ordinary
+/// workspace row with `kind='check'`; it never appears in the coding list.
+pub const CODING_WORKSPACE_KINDS: [&str; 2] = ["coding", "check"];
+pub const CODING_WORKSPACE_KIND: &str = "coding";
+pub const CHECK_WORKSPACE_KIND: &str = "check";
 
 /// The states a coding workspace may occupy.
 pub const CODING_WORKSPACE_STATES: [&str; 6] = [
@@ -503,7 +513,9 @@ pub fn coding_workspace_transition_allowed(from: &str, to: &str) -> bool {
 }
 
 /// A newly allocated workspace row. The server allocates the ID and the two
-/// host paths; the store validates and inserts the row.
+/// host paths; the store validates and inserts the row. The same input serves
+/// an owner coding workspace (`create_coding_workspace`, kind `coding`) and a
+/// bot's dedicated check workspace (`create_check_workspace`, kind `check`).
 #[derive(Debug, Clone)]
 pub struct NewCodingWorkspace {
     pub id: String,
@@ -736,7 +748,7 @@ fn row_notification(row: &rusqlite::Row<'_>) -> rusqlite::Result<NotificationRec
     })
 }
 
-const CODING_WORKSPACE_COLUMNS: &str = "id,conversation_id,title,backend,state,root_path,home_path,runtime_version,bytes_used,bytes_measured_at_ms,created_at_ms,last_used_at_ms,deleted_at_ms,last_error,codegg_session_id,codegg_model,codegg_agent,network_mode";
+const CODING_WORKSPACE_COLUMNS: &str = "id,conversation_id,title,backend,state,root_path,home_path,runtime_version,bytes_used,bytes_measured_at_ms,created_at_ms,last_used_at_ms,deleted_at_ms,last_error,codegg_session_id,codegg_model,codegg_agent,network_mode,kind";
 
 fn row_coding_workspace(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodingWorkspace> {
     Ok(CodingWorkspace {
@@ -758,6 +770,7 @@ fn row_coding_workspace(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodingWorks
         codegg_model: row.get(15)?,
         codegg_agent: row.get(16)?,
         network_mode: row.get(17)?,
+        kind: row.get(18)?,
     })
 }
 
@@ -893,6 +906,402 @@ pub struct FolderRecord {
     pub instructions: Option<String>,
 }
 
+/// One bot as the owner API exposes it. `unread_count` and
+/// `last_activity_at_ms` are computed by the query, never stored, so they stay
+/// correct when notifications are read or the conversation changes.
+///
+/// `usage_today`, `allowance_today` and `remaining_today` depend on the
+/// owner's local calendar day, which the store deliberately does not compute
+/// (the timezone lives in Settings and is parsed by the server). The HTTP layer
+/// fills them for every bot response through `Store::bot_budget`; do not use
+/// the zeroes from a fresh row for enforcement.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BotRecord {
+    pub id: String,
+    pub name: String,
+    pub icon: String,
+    pub color: String,
+    pub conversation_id: String,
+    pub folder_id: String,
+    pub instructions: Option<String>,
+    pub onboarding: String,
+    pub state: String,
+    pub pause_reason: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub retired_at_ms: Option<i64>,
+    pub unread_count: i64,
+    pub last_activity_at_ms: Option<i64>,
+    pub daily_token_budget: i64,
+    pub temp_budget_extra: i64,
+    pub temp_budget_until_ms: Option<i64>,
+    pub budget_paused: bool,
+    pub usage_today: i64,
+    pub allowance_today: i64,
+    pub remaining_today: i64,
+    /// Bots M007: charged calls today whose provider reported no usage. Filled
+    /// at the HTTP boundary like `usage_today`; a fresh row reads zero.
+    #[serde(default)]
+    pub unmetered_today: i64,
+    /// Bots M003: the next wake the owner or the bot scheduled, for display.
+    /// The wake queue, not this column, is the claim source.
+    #[serde(default)]
+    pub next_wake_at_ms: Option<i64>,
+    #[serde(default)]
+    pub wake_cap_per_day: i64,
+    /// Consecutive completed wakes that did no work (no tool call other than
+    /// `bot_schedule_wake`). The materialized successor backs off exponentially
+    /// with it, so a useless loop fades out instead of running to the cap.
+    #[serde(default)]
+    pub idle_wake_streak: i64,
+    /// Wakes created on the owner's current local day. Like the budget fields,
+    /// the store cannot compute the owner's local day and the HTTP layer fills
+    /// it; a fresh row reads zero.
+    #[serde(default)]
+    pub wakes_today: i64,
+    /// A wake in claimed or running for this bot. Stored as a computed column
+    /// so every bot read agrees without a second query.
+    #[serde(default)]
+    pub wake_running: bool,
+    /// Bots M004: the version of the installed continuity note; 0 when none.
+    #[serde(default)]
+    pub continuity_version: i64,
+    /// The local hour (0..23) of the daily dream.
+    #[serde(default = "default_bot_dream_hour")]
+    pub dream_hour: i64,
+    /// When a dream last completed; stays unchanged for a failed or cancelled
+    /// dream, so the owner can tell a real cycle from an attempt.
+    #[serde(default)]
+    pub last_dream_at_ms: Option<i64>,
+    /// The installed rolling summary's version for the bot's selected branch;
+    /// 0 when no summary is installed.
+    #[serde(default)]
+    pub summary_version: i64,
+    #[serde(default)]
+    pub summary_updated_at_ms: Option<i64>,
+    /// The newest message the installed summary covers, or null.
+    #[serde(default)]
+    pub summary_through_message_id: Option<String>,
+    /// Bots M010: the explicit provider binding a wake uses. The pair is either
+    /// both set or both null; a connection id and a model id are not secrets,
+    /// so both are part of the payload and the Settings row.
+    #[serde(default)]
+    pub model_connection_id: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+}
+
+fn default_bot_dream_hour() -> i64 {
+    DEFAULT_BOT_DREAM_HOUR
+}
+
+/// The continuity note and dream controls that are too large for every bot
+/// list row. `continuity` itself is never part of `BotRecord`: a list response
+/// must not carry an 8 KiB prompt per bot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotMemoryState {
+    pub continuity: Option<String>,
+    pub continuity_version: i64,
+    pub dream_hour: i64,
+    pub last_dream_at_ms: Option<i64>,
+    pub dream_token_cap: i64,
+}
+
+impl BotRecord {
+    /// The allowance in force at an instant: the daily budget plus the
+    /// temporary increase only while its expiry is still in the future.
+    pub fn allowance_at(&self, now_ms: i64) -> i64 {
+        let temporary = self
+            .temp_budget_until_ms
+            .is_some_and(|until_ms| until_ms > now_ms);
+        self.daily_token_budget
+            .saturating_add(if temporary { self.temp_budget_extra } else { 0 })
+    }
+}
+
+/// The budget numbers the server needs for one local day. All arithmetic is
+/// done from the stored columns so the pre-call check and the HTTP payload can
+/// never disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BotBudget {
+    pub daily_token_budget: i64,
+    pub temp_budget_extra: i64,
+    pub temp_budget_until_ms: Option<i64>,
+    pub allowance_today: i64,
+    pub used_today: i64,
+    pub remaining_today: i64,
+    pub budget_paused: bool,
+}
+
+/// Where a charge's token counters came from. Bots M007: `Provider` means the
+/// provider reported at least one counter; `None` means it reported no usage at
+/// all, so the call is recorded with zero tokens and counted as unmetered
+/// rather than vanishing. A `none` charge is never upgraded to tokens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BotUsageSource {
+    #[default]
+    Provider,
+    None,
+}
+
+impl BotUsageSource {
+    /// The schema-30 column value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Provider => "provider",
+            Self::None => "none",
+        }
+    }
+
+    /// The source implied by a Usage event: either counter present means the
+    /// provider reported usage; both absent means it reported nothing.
+    pub fn for_counters(input_tokens: Option<i64>, output_tokens: Option<i64>) -> Self {
+        if input_tokens.is_some() || output_tokens.is_some() {
+            Self::Provider
+        } else {
+            Self::None
+        }
+    }
+}
+
+/// Token counters for one charge. Cached tokens are stored for display and
+/// never included in `used_today` (ADR-0019).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BotUsageCharge {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cached_tokens: i64,
+    pub source: BotUsageSource,
+}
+
+impl BotUsageCharge {
+    /// Build a charge from provider-reported counters. A call whose provider
+    /// reported neither counter is recorded with zero tokens and
+    /// `usage_source = 'none'`; nothing is ever estimated locally.
+    pub fn reported(
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        cached_tokens: Option<u64>,
+    ) -> Self {
+        Self {
+            input_tokens: clamp_tokens(input_tokens),
+            output_tokens: clamp_tokens(output_tokens),
+            cached_tokens: clamp_tokens(cached_tokens),
+            source: if input_tokens.is_some() || output_tokens.is_some() {
+                BotUsageSource::Provider
+            } else {
+                BotUsageSource::None
+            },
+        }
+    }
+
+    /// The charged metric is input plus output; cached tokens are recorded but
+    /// never charged twice.
+    pub fn charged_tokens(&self) -> i64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+}
+
+fn clamp_tokens(value: Option<u64>) -> i64 {
+    value.map_or(0, |value| {
+        i64::try_from(value).unwrap_or(MAX_BOT_TOKEN_BUDGET)
+    })
+}
+
+/// Optional budget fields for `PATCH /api/v1/bots/{id}`. `temp_budget_until_ms`
+/// is three-state so the route can set the next-local-midnight expiry, clear it
+/// with the extra, or leave both untouched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BotBudgetPatch {
+    pub daily_token_budget: Option<i64>,
+    pub temp_budget_extra: Option<i64>,
+    pub temp_budget_until_ms: Option<Option<i64>>,
+}
+
+/// Bots M003: one wake as the owner API exposes it. The JSON field names are
+/// part of the wake contract; `attempts` and `lease_token` are scheduler state
+/// and deliberately stay out of the payload.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BotWakeRecord {
+    pub id: String,
+    pub bot_id: String,
+    pub trigger: String,
+    pub reason: String,
+    pub state: String,
+    pub scheduled_for_ms: i64,
+    pub claimed_at_ms: Option<i64>,
+    pub started_at_ms: Option<i64>,
+    /// Bots M009: the newest proof of life from the run that holds the lease.
+    /// The panel measures a running wake from it and the watchdog reclaims a
+    /// run whose heartbeat is older than the lease TTL.
+    pub heartbeat_at_ms: Option<i64>,
+    pub finished_at_ms: Option<i64>,
+    pub run_id: Option<String>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub created_at_ms: i64,
+    /// Bots M009: the fencing token the current claim holds. A settle with any
+    /// other token is ignored, and the token is never part of the payload.
+    #[serde(skip)]
+    pub lease_token: i64,
+}
+
+/// Bots M009: the outcome of a fenced settle. `stale` is true only when the
+/// row belongs to a different claim, so an idempotent replay is not mistaken
+/// for a stale owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeSettlement {
+    /// The row after the attempt, or `None` when the wake does not exist.
+    pub wake: Option<BotWakeRecord>,
+    /// The update changed the row.
+    pub applied: bool,
+    /// The token did not match the row's current claim; nothing changed.
+    pub stale: bool,
+}
+
+/// The model binding a wake needs to start a run. It is recorded from the
+/// owner's last ordinary run in the bot conversation and is never inferred.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotModelBinding {
+    pub model_connection_id: String,
+    pub model_id: String,
+}
+
+/// Bots M011: one deterministic check owned by a bot.
+///
+/// The check makes no model call. `script_path` is workspace-relative and is
+/// always `checks/<id>.sh`; the store refuses any other value. `next_run_at_ms`
+/// is the claim source: a runner advances it before it starts, so two passes
+/// cannot run the same check. `consecutive_failures` drives the first-failure
+/// wake rule and resets on a matched or quiet run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BotCheck {
+    pub id: String,
+    pub bot_id: String,
+    pub name: String,
+    pub script_path: String,
+    pub interval_seconds: i64,
+    pub condition: String,
+    pub state: String,
+    pub next_run_at_ms: Option<i64>,
+    pub last_run_at_ms: Option<i64>,
+    pub last_exit_code: Option<i64>,
+    pub last_output_digest: Option<String>,
+    pub consecutive_failures: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// A new check. The server allocates `id` and derives `script_path` from it;
+/// the store re-checks the derivation and the schema bounds. When
+/// `next_run_at_ms` is `None` the first run is scheduled one interval out, so
+/// a new check can never sit forever without a due time.
+#[derive(Debug, Clone)]
+pub struct NewBotCheck {
+    pub id: String,
+    pub bot_id: String,
+    pub name: String,
+    pub script_path: String,
+    pub interval_seconds: i64,
+    pub condition: String,
+    pub next_run_at_ms: Option<i64>,
+}
+
+/// Owner/bot edits to one check. `next_run_at_ms` is a triple state: `None`
+/// leaves it alone, `Some(None)` clears it and `Some(Some(ms))` sets it.
+#[derive(Debug, Clone, Default)]
+pub struct BotCheckPatch {
+    pub name: Option<String>,
+    pub script_path: Option<String>,
+    pub interval_seconds: Option<i64>,
+    pub condition: Option<String>,
+    pub state: Option<String>,
+    pub next_run_at_ms: Option<Option<i64>>,
+}
+
+/// One attempt to run a check. The row is inserted before the VM command
+/// starts; `finished_at_ms IS NULL` marks an in-flight run and the startup
+/// recovery rewrites it exactly once. `outcome` is a provisional `failed`
+/// until `finish_bot_check_run` sets the real terminal value.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BotCheckRun {
+    pub id: String,
+    pub check_id: String,
+    pub started_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+    pub exit_code: Option<i64>,
+    pub output_digest: Option<String>,
+    pub output_excerpt: Option<String>,
+    pub outcome: String,
+    pub wake_id: Option<String>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+}
+
+/// Input for the in-flight run row. The store generates `id` and inserts the
+/// provisional outcome; the runner finishes the row with `BotCheckRunFinish`.
+#[derive(Debug, Clone)]
+pub struct NewBotCheckRun {
+    pub check_id: String,
+    pub started_at_ms: i64,
+}
+
+/// The terminal values of one run. The finish path also updates the check's
+/// summary (`last_run_at_ms`, `last_exit_code`, `last_output_digest` and
+/// `consecutive_failures`) in the same transaction.
+#[derive(Debug, Clone)]
+pub struct BotCheckRunFinish {
+    pub exit_code: Option<i64>,
+    pub output_digest: Option<String>,
+    pub output_excerpt: Option<String>,
+    pub outcome: String,
+    pub wake_id: Option<String>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub finished_at_ms: i64,
+}
+
+/// The bot's check-workspace mapping joined to the workspace row. The bot
+/// delete route reads the paths and state here before the bot row (and the
+/// mapping) are removed; the workspace row itself stays until the server has
+/// stopped the VM and removed its files.
+#[derive(Debug, Clone)]
+pub struct BotCheckWorkspace {
+    pub bot_id: String,
+    pub workspace: CodingWorkspace,
+    pub created_at_ms: i64,
+}
+
+/// One day of charged usage. This is exactly the payload the usage route
+/// returns, newest first. `unmetered_calls` counts the charged calls whose
+/// provider reported no usage (Bots M007); they charge zero tokens.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BotUsageDay {
+    pub day: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cached_tokens: i64,
+    pub model_calls: i64,
+    #[serde(default)]
+    pub unmetered_calls: i64,
+}
+
+/// A durable `Usage` event whose charge row is missing. The run event sequence
+/// is the charge key, so reconciliation can recover the exact row a crash
+/// would otherwise have lost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotUsageEventRecord {
+    pub bot_id: String,
+    pub run_id: String,
+    pub call_index: i64,
+    pub created_at_ms: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    /// The provenance the durable event implies, recovered with the charge so a
+    /// `none` event is never turned into a token charge.
+    pub source: BotUsageSource,
+}
+
 fn default_project_only() -> String {
     "project_only".into()
 }
@@ -927,6 +1336,126 @@ pub const DEFAULT_PROJECT_COLOR: &str = "slate";
 /// New projects inherit eligible global memory. Project-only isolation stays an
 /// explicit choice so a fresh project never silently loses global context.
 pub const DEFAULT_PROJECT_MEMORY_MODE: &str = "inherit_global";
+
+// Bots M001. A bot is an identity around one conversation and one hidden
+// project folder; the store owns the lifecycle invariants below, and the HTTP
+// layer maps these exact messages to typed error codes.
+pub const BOT_NAME_INVALID: &str = "Bot name must contain 1 to 60 characters.";
+pub const BOT_NAME_TAKEN: &str = "Another bot already uses that name.";
+pub const BOT_LIMIT_REACHED: &str =
+    "You can have at most three bots. Retire one before adding another.";
+pub const BOT_NOT_FOUND: &str = "That bot was not found.";
+pub const BOT_NOT_ACTIVE: &str = "That bot is not active.";
+pub const BOT_NOT_PAUSED: &str = "That bot is not paused.";
+pub const BOT_NOT_RETIRED: &str = "That bot is not retired.";
+pub const BOT_ICON_INVALID: &str = "Bot icon must be a lowercase key of at most 32 characters.";
+pub const BOT_COLOR_INVALID: &str = "Bot color must be a lowercase key of at most 32 characters.";
+pub const BOT_INSTRUCTIONS_INVALID: &str =
+    "Bot instructions must be at most 8000 bytes after trimming.";
+pub const BOT_PAUSE_REASON_INVALID: &str = "Pause reason must be at most 200 characters.";
+
+pub const MAX_BOT_NAME_CHARS: usize = 60;
+pub const MAX_BOT_INSTRUCTIONS_BYTES: usize = 8000;
+pub const MAX_BOT_PAUSE_REASON_CHARS: usize = 200;
+/// Bots M002 budget bounds. The route and the store share one message so an
+/// out-of-range value is refused before any SQL runs.
+pub const BOT_BUDGET_INVALID: &str =
+    "Bot token budget must be a whole number between 0 and 10,000,000,000.";
+pub const BOT_BUDGET_EXHAUSTED: &str =
+    "This bot has used its daily token budget. Raise it or add a temporary increase to continue.";
+pub const DEFAULT_BOT_DAILY_TOKEN_BUDGET: i64 = 500_000_000;
+pub const MAX_BOT_TOKEN_BUDGET: i64 = 10_000_000_000;
+/// ADR-0019: at most three non-retired bots, so a runaway configuration cannot
+/// multiply the token budget.
+pub const MAX_NON_RETIRED_BOTS: i64 = 3;
+
+// Bots M003 wakes. The trigger list is the schema CHECK; the state list is the
+// complete lifecycle. A wake is open while it is queued, claimed or running.
+pub const BOT_WAKE_TRIGGERS: [&str; 7] = [
+    "timer",
+    "standing",
+    "task",
+    "notification",
+    "owner",
+    "manual",
+    "dream",
+];
+pub const BOT_WAKE_OPEN_STATES: [&str; 3] = ["queued", "claimed", "running"];
+pub const BOT_WAKE_TERMINAL_STATES: [&str; 4] = ["completed", "failed", "cancelled", "skipped"];
+pub const MAX_BOT_WAKE_REASON_CHARS: usize = 2000;
+/// The wake policy is tokens-first: the daily count is a safety rail, and 288
+/// is the most a five-minute floor allows in one day. The owner can lower it.
+pub const DEFAULT_BOT_WAKE_CAP_PER_DAY: i64 = 288;
+pub const MIN_BOT_WAKE_CAP_PER_DAY: i64 = 1;
+pub const MAX_BOT_WAKE_CAP_PER_DAY: i64 = 288;
+pub const BOT_WAKE_CAP_INVALID: &str = "The daily wake ceiling must be between 1 and 288.";
+pub const BOT_WAKE_REASON_INVALID: &str = "A wake reason must contain 1 to 2000 characters.";
+pub const BOT_WAKE_LIMIT: &str =
+    "This bot has reached its daily wake limit and will not wake again today.";
+pub const BOT_WAKE_NOT_FOUND: &str = "That wake was not found.";
+pub const BOT_WAKE_TRIGGER_INVALID: &str = "Unsupported wake trigger.";
+pub const BOT_WAKE_STATE_INVALID: &str = "A wake can only finish with a terminal state.";
+/// The claimed-without-run grace: a crash between claim and run start recovers
+/// exactly once, then fails rather than retrying forever.
+pub const BOT_WAKE_CLAIM_GRACE_MS: i64 = 60 * 1000;
+
+// Bots M011 checks. A check is a deterministic script in the bot's offline
+// check workspace. The interval floor is the maintenance cadence, the ceiling
+// one day; the condition and state lists are the schema CHECKs.
+pub const BOT_CHECK_CONDITIONS: [&str; 3] = ["nonzero", "changed", "always"];
+pub const BOT_CHECK_STATES: [&str; 2] = ["active", "paused"];
+pub const BOT_CHECK_RUN_OUTCOMES: [&str; 4] = ["matched", "quiet", "failed", "skipped"];
+pub const MIN_BOT_CHECK_INTERVAL_SECONDS: i64 = 300;
+pub const MAX_BOT_CHECK_INTERVAL_SECONDS: i64 = 86_400;
+pub const MAX_BOT_CHECK_NAME_CHARS: usize = 60;
+pub const MAX_BOT_CHECK_SCRIPT_PATH_CHARS: usize = 512;
+/// The stored excerpt is bounded so a chatty script can never grow a run row
+/// or a wake reason without limit.
+pub const MAX_BOT_CHECK_EXCERPT_BYTES: usize = 2048;
+pub const BOT_CHECK_NAME_INVALID: &str = "A check name must contain 1 to 60 characters.";
+pub const BOT_CHECK_NAME_TAKEN: &str = "This bot already has a check with that name.";
+pub const BOT_CHECK_NOT_FOUND: &str = "That check was not found.";
+pub const BOT_CHECK_INTERVAL_INVALID: &str =
+    "A check interval must be a whole number of seconds between 300 and 86400.";
+pub const BOT_CHECK_CONDITION_INVALID: &str =
+    "A check condition must be nonzero, changed or always.";
+pub const BOT_CHECK_STATE_INVALID: &str = "A check can only be active or paused.";
+pub const BOT_CHECK_SCRIPT_PATH_INVALID: &str =
+    "A check script path must be the workspace-relative checks/<check id>.sh.";
+pub const BOT_CHECK_RUN_NOT_FOUND: &str = "That check run was not found.";
+pub const BOT_CHECK_RUN_IN_FLIGHT: &str = "This check already has a run in flight.";
+pub const BOT_CHECK_RUN_OUTCOME_INVALID: &str =
+    "A check run outcome must be matched, quiet, failed or skipped.";
+pub const BOT_CHECK_WORKSPACE_INVALID: &str = "That workspace is not a check workspace.";
+
+// Bots M004 memory, context and dreaming. The bot's hidden folder stays its
+// memory scope; these bounds only constrain the continuity note and one dream.
+pub const MAX_BOT_CONTINUITY_BYTES: usize = 8192;
+pub const BOT_CONTINUITY_INVALID: &str =
+    "The continuity note must be at most 8192 bytes. Shorten it and try again.";
+pub const BOT_DREAM_HOUR_INVALID: &str = "The dream hour must be a whole number between 0 and 23.";
+pub const DEFAULT_BOT_DREAM_HOUR: i64 = 3;
+pub const DEFAULT_BOT_DREAM_TOKEN_CAP: i64 = 5_000_000;
+pub const BOT_DREAM_BUDGET_EXHAUSTED: &str =
+    "This dream reached its per-dream token cap. The rest of the bot's daily budget is untouched.";
+pub const DEFAULT_BOT_ICON: &str = "egg";
+pub const DEFAULT_BOT_COLOR: &str = "slate";
+
+// Bots M010 identity. The owner sets or clears the wake binding through the bot
+// patch; the pair is never half-set and a model id never becomes an unbounded
+// column value.
+pub const BOT_MODEL_BINDING_INVALID: &str =
+    "Send both a provider connection and a model id, or neither.";
+pub const BOT_MODEL_ID_INVALID: &str = "A model id must contain 1 to 200 characters.";
+pub const MAX_BOT_MODEL_ID_CHARS: usize = 200;
+pub const MAX_BOT_MODEL_CONNECTION_CHARS: usize = 128;
+/// The folder name prefix keeps a bot's memory project recognizable while the
+/// folder stays hidden from the Projects UI.
+pub const BOT_FOLDER_PREFIX: &str = "Bot · ";
+/// The seeded assistant message in a new bot conversation. It is ordinary
+/// conversation content, not a system prompt: the owner can answer it in a
+/// normal run.
+pub const BOT_ONBOARDING_MESSAGE: &str = "Hello — I'm your new bot, Eggbot for now. Before we begin, could you tell me three things?\n\n1. What you would like to call me.\n2. A short profile of you: what you do, what you care about, and anything I should keep in mind.\n3. The kinds of tasks you would like help with.\n\nI'll save your answers in my own project memory so they are there next time.";
 
 pub const MEMORY_SCOPES: [&str; 2] = ["global", "project"];
 pub const MEMORY_KINDS: [&str; 8] = [
@@ -1468,6 +1997,11 @@ impl Store {
             .map_err(|_| StoreError("Cannot secure conversation database.".into()))?;
         let store = Self { path };
         store.recover_incomplete_runs().await?;
+        // Bots M011: a check run row outlives a crash, so startup turns every
+        // unfinished row into one failed/interrupted result. The update is
+        // idempotent, and the check's next due time was already advanced at
+        // claim time, so a restart neither duplicates nor loses a run.
+        store.recover_interrupted_bot_check_runs(now_ms()).await?;
         Ok(store)
     }
 
@@ -1568,7 +2102,7 @@ impl Store {
         Ok(self
             .setting_u64("coding_max_running_workspaces", 2)
             .await?
-            .clamp(1, 4))
+            .clamp(1, 8))
     }
 
     pub async fn set_coding_max_running_workspaces(&self, value: u64) -> Result<(), StoreError> {
@@ -1601,7 +2135,7 @@ impl Store {
 
     pub async fn coding_workspace_memory_mb(&self) -> Result<u64, StoreError> {
         Ok(self
-            .setting_u64("coding_workspace_memory_mb", 4_096)
+            .setting_u64("coding_workspace_memory_mb", 2_048)
             .await?
             .clamp(1_024, 65_536))
     }
@@ -1741,13 +2275,44 @@ impl Store {
     // Coding M002 workspace rows. The server allocates the ID and both host
     // paths; nothing here returns or formats a path for a response.
 
+    /// Create an owner coding workspace (`kind='coding'`). Existing callers
+    /// keep their input type and get the schema default, so this stays
+    /// source-compatible.
     pub async fn create_coding_workspace(
         &self,
         input: NewCodingWorkspace,
     ) -> Result<CodingWorkspace, StoreError> {
+        self.create_workspace_of_kind(input, CODING_WORKSPACE_KIND)
+            .await
+    }
+
+    /// Create the bot's dedicated check workspace (`kind='check'`). It never
+    /// belongs to a conversation, is not listed as a coding workspace and is
+    /// reached only through `bot_check_workspaces`.
+    pub async fn create_check_workspace(
+        &self,
+        input: NewCodingWorkspace,
+    ) -> Result<CodingWorkspace, StoreError> {
+        self.create_workspace_of_kind(input, CHECK_WORKSPACE_KIND)
+            .await
+    }
+
+    async fn create_workspace_of_kind(
+        &self,
+        input: NewCodingWorkspace,
+        kind: &'static str,
+    ) -> Result<CodingWorkspace, StoreError> {
+        if !CODING_WORKSPACE_KINDS.contains(&kind) {
+            return Err(StoreError("Unsupported coding workspace kind.".into()));
+        }
         let title = validate_coding_workspace_title(&input.title)?;
         if input.id.trim().is_empty() || input.root_path.is_empty() || input.home_path.is_empty() {
             return Err(StoreError("Invalid coding workspace.".into()));
+        }
+        if kind == CHECK_WORKSPACE_KIND && input.conversation_id.is_some() {
+            return Err(StoreError(
+                "A check workspace cannot belong to a conversation.".into(),
+            ));
         }
         self.call(move |connection| {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1773,7 +2338,7 @@ impl Store {
             }
             let now = now_ms();
             transaction.execute(
-                "INSERT INTO coding_workspaces(id,conversation_id,title,backend,state,root_path,home_path,runtime_version,bytes_used,bytes_measured_at_ms,created_at_ms,last_used_at_ms,deleted_at_ms,last_error) VALUES(?1,?2,?3,'eggui_vm','creating',?4,?5,?6,0,NULL,?7,?7,NULL,NULL)",
+                "INSERT INTO coding_workspaces(id,conversation_id,title,backend,state,root_path,home_path,runtime_version,bytes_used,bytes_measured_at_ms,created_at_ms,last_used_at_ms,deleted_at_ms,last_error,kind) VALUES(?1,?2,?3,'eggui_vm','creating',?4,?5,?6,0,NULL,?7,?7,NULL,NULL,?8)",
                 params![
                     input.id,
                     input.conversation_id,
@@ -1782,6 +2347,7 @@ impl Store {
                     input.home_path,
                     input.runtime_version,
                     now,
+                    kind,
                 ],
             )?;
             let workspace = transaction.query_row(
@@ -1791,6 +2357,26 @@ impl Store {
             )?;
             transaction.commit()?;
             Ok(workspace)
+        })
+        .await
+    }
+
+    /// The live workspace for a conversation, if one was ever created. Used by
+    /// bot deletion to stop the helper and remove files before the rows go.
+    pub async fn live_coding_workspace_for_conversation(
+        &self,
+        conversation_id: String,
+    ) -> Result<Option<CodingWorkspace>, StoreError> {
+        self.call(move |connection| {
+            Ok(connection
+                .query_row(
+                    &format!(
+                        "SELECT {CODING_WORKSPACE_COLUMNS} FROM coding_workspaces WHERE conversation_id=?1 AND deleted_at_ms IS NULL ORDER BY created_at_ms DESC LIMIT 1"
+                    ),
+                    [&conversation_id],
+                    row_coding_workspace,
+                )
+                .optional()?)
         })
         .await
     }
@@ -3397,6 +3983,2532 @@ impl Store {
         .await
     }
 
+    // ---------------------------------------------------------------------
+    // Bots M001
+    // ---------------------------------------------------------------------
+
+    /// Active first, then paused, then retired; oldest first inside a group.
+    pub async fn list_bots(&self) -> Result<Vec<BotRecord>, StoreError> {
+        self.call(|connection| {
+            let mut statement = connection.prepare(&bot_select(
+                "",
+                "ORDER BY CASE b.state WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END,b.created_at_ms,b.rowid",
+            ))?;
+            statement
+                .query_map([], row_bot)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
+        .await
+    }
+
+    pub async fn get_bot(&self, id: String) -> Result<Option<BotRecord>, StoreError> {
+        self.call(move |connection| {
+            Ok(connection
+                .query_row(&bot_select("WHERE b.id=?1", ""), [&id], row_bot)
+                .optional()?)
+        })
+        .await
+    }
+
+    /// The bot that owns a conversation, if any. Dispatch uses this to decide
+    /// whether `set_bot_name` is advertised and executed.
+    pub async fn bot_for_conversation(
+        &self,
+        conversation_id: String,
+    ) -> Result<Option<BotRecord>, StoreError> {
+        self.call(move |connection| {
+            Ok(connection
+                .query_row(
+                    &bot_select("WHERE b.conversation_id=?1", ""),
+                    [&conversation_id],
+                    row_bot,
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    /// Create the conversation, its hidden folder, the link, the bot and the
+    /// seeded onboarding message in one transaction. A failure leaves no part
+    /// behind, so a bot can never exist without a conversation or folder.
+    pub async fn create_bot(
+        &self,
+        requested_name: Option<String>,
+    ) -> Result<BotRecord, StoreError> {
+        let requested_name = match requested_name {
+            Some(raw) => Some(validate_bot_name(&raw)?),
+            None => None,
+        };
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let non_retired: i64 = transaction.query_row(
+                "SELECT count(*) FROM bots WHERE state<>'retired'",
+                [],
+                |row| row.get(0),
+            )?;
+            if non_retired >= MAX_NON_RETIRED_BOTS {
+                return Err(StoreError(BOT_LIMIT_REACHED.into()));
+            }
+            let name = match requested_name {
+                Some(name) => {
+                    if bot_name_taken(&transaction, &name)? {
+                        return Err(StoreError(BOT_NAME_TAKEN.into()));
+                    }
+                    name
+                }
+                None => next_default_bot_name(&transaction)?,
+            };
+            let folder_name = free_bot_folder_name(&transaction, &name, None)?;
+            let now = now_ms();
+            let conversation_id = Uuid::new_v4().to_string();
+            let branch_id = Uuid::new_v4().to_string();
+            let bot_id = Uuid::new_v4().to_string();
+            let folder_id = Uuid::new_v4().to_string();
+            let message_id = Uuid::new_v4().to_string();
+            // A bot's title is manual from creation so `begin_run` never
+            // replaces the name the owner chose.
+            transaction.execute(
+                "INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search,model_plugins,title_is_manual) VALUES(?1,?2,?3,?3,?4,0,0,NULL,1,1,1)",
+                params![conversation_id, name, now, branch_id],
+            )?;
+            transaction.execute(
+                "INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES(?1,?2,'Main',NULL,?3)",
+                params![branch_id, conversation_id, now],
+            )?;
+            // The column default in migration 0028 stays 48 for the upgrade
+            // path; a new bot gets the tokens-first ceiling here.
+            transaction.execute(
+                "INSERT INTO bots(id,name,icon,color,conversation_id,instructions,onboarding,state,pause_reason,created_at_ms,updated_at_ms,retired_at_ms,wake_cap_per_day) VALUES(?1,?2,?3,?4,?5,NULL,'pending','active',NULL,?6,?6,NULL,?7)",
+                params![
+                    bot_id,
+                    name,
+                    DEFAULT_BOT_ICON,
+                    DEFAULT_BOT_COLOR,
+                    conversation_id,
+                    now,
+                    DEFAULT_BOT_WAKE_CAP_PER_DAY
+                ],
+            )?;
+            transaction.execute(
+                "INSERT INTO folders(id,name,created_at_ms,memory_mode,pinned,icon,color,instructions,bot_id) VALUES(?1,?2,?3,'inherit_global',0,?4,?5,NULL,?6)",
+                params![
+                    folder_id,
+                    folder_name,
+                    now,
+                    DEFAULT_BOT_ICON,
+                    DEFAULT_BOT_COLOR,
+                    bot_id
+                ],
+            )?;
+            transaction.execute(
+                "INSERT INTO conversation_folders(conversation_id,folder_id) VALUES(?1,?2)",
+                params![conversation_id, folder_id],
+            )?;
+            let seed =
+                serde_json::json!([{ "type": "text", "text": BOT_ONBOARDING_MESSAGE }]).to_string();
+            transaction.execute(
+                "INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES(?1,?2,?3,NULL,'assistant',?4,?5)",
+                params![message_id, conversation_id, branch_id, seed, now],
+            )?;
+            transaction.execute(
+                "UPDATE branches SET tip_message_id=?2 WHERE id=?1",
+                params![branch_id, message_id],
+            )?;
+            transaction.execute(
+                "UPDATE conversations SET updated_at_ms=?2 WHERE id=?1",
+                params![conversation_id, now],
+            )?;
+            let bot = transaction.query_row(
+                &bot_select("WHERE b.id=?1", ""),
+                [&bot_id],
+                row_bot,
+            )?;
+            transaction.commit()?;
+            Ok(bot)
+        })
+        .await
+    }
+
+    /// Patch presentation fields. A rename also renames the hidden folder so
+    /// memory and the Projects UI can never show two different names.
+    /// `instructions` is a triple state: `None` leaves the column alone,
+    /// `Some(None)` clears it, and `Some(Some(text))` replaces it. The HTTP
+    /// layer maps JSON `null` to `Some(None)` so a nullable field can be
+    /// cleared; an empty string clears it too.
+    ///
+    /// Bots M010: `binding` uses the same triple state for the explicit model
+    /// pair. `Some(None)` clears both columns together, so a half binding can
+    /// never be written; `Some(Some(pair))` replaces both.
+    ///
+    /// Wake pacing: `wake_cap_per_day` is the owner-settable daily wake
+    /// ceiling, validated to 1..=288; `None` leaves it untouched.
+    // One optional field per column keeps the HTTP patch and the store patch in
+    // the same order; splitting it into a struct would only move the argument
+    // list one layer up.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_bot(
+        &self,
+        id: String,
+        name: Option<String>,
+        icon: Option<String>,
+        color: Option<String>,
+        instructions: Option<Option<String>>,
+        binding: Option<Option<BotModelBinding>>,
+        budget: BotBudgetPatch,
+        dream_hour: Option<i64>,
+        wake_cap_per_day: Option<i64>,
+    ) -> Result<Option<BotRecord>, StoreError> {
+        let name = match name {
+            Some(raw) => Some(validate_bot_name(&raw)?),
+            None => None,
+        };
+        let binding = match binding {
+            Some(Some(pair)) => {
+                let connection_id = pair.model_connection_id.trim();
+                if connection_id.is_empty() || connection_id.len() > MAX_BOT_MODEL_CONNECTION_CHARS
+                {
+                    return Err(StoreError(BOT_MODEL_BINDING_INVALID.into()));
+                }
+                let model_id = pair.model_id.trim();
+                if model_id.is_empty() || char_len(model_id) > MAX_BOT_MODEL_ID_CHARS {
+                    return Err(StoreError(BOT_MODEL_ID_INVALID.into()));
+                }
+                Some(Some(BotModelBinding {
+                    model_connection_id: connection_id.to_owned(),
+                    model_id: model_id.to_owned(),
+                }))
+            }
+            other => other,
+        };
+        let daily_token_budget = match budget.daily_token_budget {
+            Some(value) => Some(validate_bot_token_budget(value)?),
+            None => None,
+        };
+        let temp_budget_extra = match budget.temp_budget_extra {
+            Some(value) => Some(validate_bot_token_budget(value)?),
+            None => None,
+        };
+        // Three states: set the expiry, clear it, or leave it untouched. The
+        // route always sets it with a positive extra and clears it with zero,
+        // so a patch can never widen a budget permanently.
+        let temp_budget_until_ms = budget.temp_budget_until_ms;
+        if dream_hour.is_some_and(|hour| !(0..=23).contains(&hour)) {
+            return Err(StoreError(BOT_DREAM_HOUR_INVALID.into()));
+        }
+        let wake_cap_per_day = match wake_cap_per_day {
+            Some(value) => Some(validate_bot_wake_cap(value)?),
+            None => None,
+        };
+        if let Some(icon) = icon.as_deref()
+            && !valid_project_key(icon)
+        {
+            return Err(StoreError(BOT_ICON_INVALID.into()));
+        }
+        if let Some(color) = color.as_deref()
+            && !valid_project_key(color)
+        {
+            return Err(StoreError(BOT_COLOR_INVALID.into()));
+        }
+        let instructions = match instructions {
+            Some(Some(raw)) => {
+                let trimmed = trimmed_instruction(&raw);
+                if trimmed
+                    .as_ref()
+                    .is_some_and(|text| text.len() > MAX_BOT_INSTRUCTIONS_BYTES)
+                {
+                    return Err(StoreError(BOT_INSTRUCTIONS_INVALID.into()));
+                }
+                Some(trimmed)
+            }
+            Some(None) => Some(None),
+            None => None,
+        };
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let folder_id: Option<String> = transaction
+                .query_row(
+                    "SELECT f.id FROM bots b JOIN folders f ON f.bot_id=b.id WHERE b.id=?1",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(folder_id) = folder_id else {
+                return Ok(None);
+            };
+            let now = now_ms();
+            if let Some(name) = name.as_deref() {
+                if bot_name_taken_by_other(&transaction, name, &id)? {
+                    return Err(StoreError(BOT_NAME_TAKEN.into()));
+                }
+                let folder_name = free_bot_folder_name(&transaction, name, Some(&folder_id))?;
+                transaction
+                    .execute(
+                        "UPDATE folders SET name=?2 WHERE id=?1",
+                        params![folder_id, folder_name],
+                    )
+                    .map_err(|_| StoreError(BOT_NAME_TAKEN.into()))?;
+                transaction.execute("UPDATE bots SET name=?2 WHERE id=?1", params![id, name])?;
+            }
+            if let Some(icon) = icon.as_deref() {
+                transaction.execute("UPDATE bots SET icon=?2 WHERE id=?1", params![id, icon])?;
+            }
+            if let Some(color) = color.as_deref() {
+                transaction.execute("UPDATE bots SET color=?2 WHERE id=?1", params![id, color])?;
+            }
+            if let Some(value) = instructions.as_ref() {
+                transaction.execute(
+                    "UPDATE bots SET instructions=?2 WHERE id=?1",
+                    params![id, value.as_deref()],
+                )?;
+            }
+            if let Some(value) = binding.as_ref() {
+                // Both columns move in one statement, so a reader never sees a
+                // connection without its model or the reverse.
+                let (connection_id, model_id) = match value {
+                    Some(pair) => (
+                        Some(pair.model_connection_id.as_str()),
+                        Some(pair.model_id.as_str()),
+                    ),
+                    None => (None, None),
+                };
+                transaction.execute(
+                    "UPDATE bots SET model_connection_id=?2,model_id=?3 WHERE id=?1",
+                    params![id, connection_id, model_id],
+                )?;
+            }
+            if let Some(value) = daily_token_budget {
+                transaction.execute(
+                    "UPDATE bots SET daily_token_budget=?2 WHERE id=?1",
+                    params![id, value],
+                )?;
+            }
+            if let Some(value) = temp_budget_extra {
+                transaction.execute(
+                    "UPDATE bots SET temp_budget_extra=?2 WHERE id=?1",
+                    params![id, value],
+                )?;
+            }
+            if let Some(value) = temp_budget_until_ms {
+                transaction.execute(
+                    "UPDATE bots SET temp_budget_until_ms=?2 WHERE id=?1",
+                    params![id, value],
+                )?;
+            }
+            if let Some(value) = dream_hour {
+                transaction.execute(
+                    "UPDATE bots SET dream_hour=?2 WHERE id=?1",
+                    params![id, value],
+                )?;
+            }
+            if let Some(value) = wake_cap_per_day {
+                transaction.execute(
+                    "UPDATE bots SET wake_cap_per_day=?2 WHERE id=?1",
+                    params![id, value],
+                )?;
+            }
+            transaction.execute(
+                "UPDATE bots SET updated_at_ms=?2 WHERE id=?1",
+                params![id, now],
+            )?;
+            let bot = transaction
+                .query_row(&bot_select("WHERE b.id=?1", ""), [&id], row_bot)
+                .optional()?;
+            transaction.commit()?;
+            Ok(bot)
+        })
+        .await
+    }
+
+    pub async fn pause_bot(
+        &self,
+        id: String,
+        reason: Option<String>,
+    ) -> Result<BotRecord, StoreError> {
+        let reason = match reason {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    "owner".to_owned()
+                } else if char_len(trimmed) > MAX_BOT_PAUSE_REASON_CHARS {
+                    return Err(StoreError(BOT_PAUSE_REASON_INVALID.into()));
+                } else {
+                    trimmed.to_owned()
+                }
+            }
+            None => "owner".to_owned(),
+        };
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let state: Option<String> = transaction
+                .query_row("SELECT state FROM bots WHERE id=?1", [&id], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            let Some(state) = state else {
+                return Err(StoreError(BOT_NOT_FOUND.into()));
+            };
+            if state != "active" {
+                return Err(StoreError(BOT_NOT_ACTIVE.into()));
+            }
+            transaction.execute(
+                "UPDATE bots SET state='paused',pause_reason=?2,updated_at_ms=?3 WHERE id=?1",
+                params![id, reason, now_ms()],
+            )?;
+            let bot = transaction.query_row(&bot_select("WHERE b.id=?1", ""), [&id], row_bot)?;
+            transaction.commit()?;
+            Ok(bot)
+        })
+        .await
+    }
+
+    pub async fn resume_bot(&self, id: String) -> Result<BotRecord, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let state: Option<String> = transaction
+                .query_row("SELECT state FROM bots WHERE id=?1", [&id], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            let Some(state) = state else {
+                return Err(StoreError(BOT_NOT_FOUND.into()));
+            };
+            if state != "paused" {
+                return Err(StoreError(BOT_NOT_PAUSED.into()));
+            }
+            transaction.execute(
+                "UPDATE bots SET state='active',pause_reason=NULL,updated_at_ms=?2 WHERE id=?1",
+                params![id, now_ms()],
+            )?;
+            let bot = transaction.query_row(&bot_select("WHERE b.id=?1", ""), [&id], row_bot)?;
+            transaction.commit()?;
+            Ok(bot)
+        })
+        .await
+    }
+
+    /// Idempotent: retiring an already retired bot returns its row unchanged
+    /// and never deletes anything.
+    pub async fn retire_bot(&self, id: String) -> Result<BotRecord, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let state: Option<String> = transaction
+                .query_row("SELECT state FROM bots WHERE id=?1", [&id], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            let Some(state) = state else {
+                return Err(StoreError(BOT_NOT_FOUND.into()));
+            };
+            if state == "retired" {
+                let bot =
+                    transaction.query_row(&bot_select("WHERE b.id=?1", ""), [&id], row_bot)?;
+                transaction.commit()?;
+                return Ok(bot);
+            }
+            let now = now_ms();
+            transaction.execute(
+                "UPDATE bots SET state='retired',pause_reason=NULL,retired_at_ms=?2,updated_at_ms=?2 WHERE id=?1",
+                params![id, now],
+            )?;
+            let bot = transaction.query_row(&bot_select("WHERE b.id=?1", ""), [&id], row_bot)?;
+            transaction.commit()?;
+            Ok(bot)
+        })
+        .await
+    }
+
+    /// Restore a retired bot. The name may have been reused while it was
+    /// retired, so the store picks the next free suffix rather than violating
+    /// the uniqueness invariant. The cap counts active and paused bots.
+    pub async fn reenlist_bot(&self, id: String) -> Result<BotRecord, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let row: Option<(String, String)> = transaction
+                .query_row("SELECT state,name FROM bots WHERE id=?1", [&id], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()?;
+            let Some((state, current_name)) = row else {
+                return Err(StoreError(BOT_NOT_FOUND.into()));
+            };
+            if state != "retired" {
+                return Err(StoreError(BOT_NOT_RETIRED.into()));
+            }
+            let non_retired: i64 = transaction.query_row(
+                "SELECT count(*) FROM bots WHERE state<>'retired'",
+                [],
+                |row| row.get(0),
+            )?;
+            if non_retired >= MAX_NON_RETIRED_BOTS {
+                return Err(StoreError(BOT_LIMIT_REACHED.into()));
+            }
+            let name = free_bot_name(&transaction, &current_name, &id)?;
+            let folder_id: String = transaction.query_row(
+                "SELECT id FROM folders WHERE bot_id=?1",
+                [&id],
+                |row| row.get(0),
+            )?;
+            let folder_name = free_bot_folder_name(&transaction, &name, Some(&folder_id))?;
+            if name != current_name {
+                transaction.execute(
+                    "UPDATE bots SET name=?2 WHERE id=?1",
+                    params![id, name],
+                )?;
+            }
+            transaction
+                .execute(
+                    "UPDATE folders SET name=?2 WHERE id=?1",
+                    params![folder_id, folder_name],
+                )
+                .map_err(|_| StoreError(BOT_NAME_TAKEN.into()))?;
+            transaction.execute(
+                "UPDATE bots SET state='active',pause_reason=NULL,retired_at_ms=NULL,updated_at_ms=?2 WHERE id=?1",
+                params![id, now_ms()],
+            )?;
+            let bot = transaction.query_row(&bot_select("WHERE b.id=?1", ""), [&id], row_bot)?;
+            transaction.commit()?;
+            Ok(bot)
+        })
+        .await
+    }
+
+    /// Permanently delete a bot's rows: the hidden folder (memories and
+    /// summaries cascade), the bot, then the conversation (branches, messages,
+    /// runs and the folder link cascade). Workspace files are removed by the
+    /// server through the coding supervisor before this call.
+    pub async fn delete_bot(&self, id: String) -> Result<bool, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let row: Option<(String, String)> = transaction
+                .query_row(
+                    "SELECT b.conversation_id,f.id FROM bots b JOIN folders f ON f.bot_id=b.id WHERE b.id=?1",
+                    [&id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((conversation_id, folder_id)) = row else {
+                return Ok(false);
+            };
+            Self::pause_task_for_conversation(
+                &transaction,
+                &conversation_id,
+                "conversation_deleted",
+            )?;
+            transaction.execute(
+                "UPDATE memory_jobs SET state='cancelled',last_error=?2,updated_at_ms=?3
+                 WHERE state IN ('queued','running') AND conversation_id=?1",
+                params![conversation_id, PROJECT_DELETED, now_ms()],
+            )?;
+            // A global or other-project memory that cited this chat keeps the
+            // fact but loses the conversation reference, as ordinary chat
+            // deletion does. Folder-scoped bot memories are removed below.
+            transaction.execute(
+                "UPDATE memories SET source_conversation_id=NULL,source_message_id=NULL,source_run_id=NULL WHERE source_conversation_id=?1",
+                [&conversation_id],
+            )?;
+            transaction.execute("DELETE FROM folders WHERE id=?1", [&folder_id])?;
+            transaction.execute("DELETE FROM bots WHERE id=?1", [&id])?;
+            transaction.execute("DELETE FROM conversations WHERE id=?1", [&conversation_id])?;
+            transaction.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Rename from the `set_bot_name` tool: the bot row, its folder, the
+    /// onboarding flag and the profile memory are one transaction, and the run
+    /// conversation must be the bot's own conversation.
+    ///
+    /// Bots M010: exactly one profile note stays live. A rename supersedes the
+    /// previous `Bot name` note with `valid_to_ms` and `superseded_by` before
+    /// the new note is inserted; the old row is history and is never deleted or
+    /// rewritten.
+    pub async fn set_bot_name(
+        &self,
+        bot_id: String,
+        raw_name: String,
+        conversation_id: String,
+        run_id: Option<String>,
+    ) -> Result<BotRecord, StoreError> {
+        let name = validate_bot_name(&raw_name)?;
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // Bots M010: the superseded note names the new memory id before that
+            // row exists. Deferring the foreign-key check to commit keeps the
+            // "supersede, then insert" order without a half-written link.
+            transaction.execute_batch("PRAGMA defer_foreign_keys=ON")?;
+            let row: Option<(String, String)> = transaction
+                .query_row(
+                    "SELECT b.conversation_id,f.id FROM bots b JOIN folders f ON f.bot_id=b.id WHERE b.id=?1",
+                    [&bot_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((bot_conversation_id, folder_id)) = row else {
+                return Err(StoreError(BOT_NOT_FOUND.into()));
+            };
+            // A tool call can name any bot id it invents; only the bot that
+            // owns this run's conversation may change.
+            if bot_conversation_id != conversation_id {
+                return Err(StoreError(BOT_NOT_FOUND.into()));
+            }
+            if bot_name_taken_by_other(&transaction, &name, &bot_id)? {
+                return Err(StoreError(BOT_NAME_TAKEN.into()));
+            }
+            let folder_name = free_bot_folder_name(&transaction, &name, Some(&folder_id))?;
+            transaction
+                .execute(
+                    "UPDATE folders SET name=?2 WHERE id=?1",
+                    params![folder_id, folder_name],
+                )
+                .map_err(|_| StoreError(BOT_NAME_TAKEN.into()))?;
+            let now = now_ms();
+            transaction.execute(
+                "UPDATE bots SET name=?2,onboarding='complete',updated_at_ms=?3 WHERE id=?1",
+                params![bot_id, name, now],
+            )?;
+            let memory = NewMemory {
+                scope: "project".into(),
+                folder_id: Some(folder_id.clone()),
+                kind: "profile".into(),
+                title: "Bot name".into(),
+                content: format!("This bot's name is {name}."),
+                retrieval_keys: Some(format!("bot name, assistant name, {name}")),
+                confidence: Some(1.0),
+                importance: Some(4),
+                sensitivity: Some("normal".into()),
+                pinned: Some(true),
+                origin: Some("explicit".into()),
+                entities: vec![name.clone()],
+                source_conversation_id: Some(conversation_id.clone()),
+                source_message_id: None,
+                source_run_id: run_id,
+                source_label: Some("Bot onboarding".into()),
+                source_excerpt: Some(format!("The owner named this bot {name}.")),
+                evidence_role: Some("owner".into()),
+            };
+            // Same validation as the owner-facing memory API, including the
+            // credential-like and size checks.
+            validate_new_memory(&memory)?;
+            let entities = normalize_memory_entities(&memory.entities)?;
+            let memory_id = Uuid::new_v4().to_string();
+            // Bots M010: supersede every live profile note before inserting the
+            // new one, inside the same transaction. The invariant is "at most
+            // one live note", so a folder that accumulated notes before this
+            // fix converges on the next rename. Old rows keep their content and
+            // become history; only status, end and link move.
+            transaction.execute(
+                "UPDATE memories SET status='superseded',valid_to_ms=?2,superseded_by=?3,updated_at_ms=?2
+                 WHERE scope='project' AND folder_id=?1 AND kind='profile'
+                   AND status='active' AND title='Bot name'",
+                params![folder_id, now, memory_id],
+            )?;
+            let content_hash = memory_content_hash(&memory.title, &memory.content);
+            transaction.execute(
+                "INSERT INTO memories(id,scope,folder_id,kind,title,content,retrieval_keys,confidence,importance,sensitivity,pinned,origin,status,valid_from_ms,valid_to_ms,superseded_by,source_conversation_id,source_message_id,source_run_id,source_label,source_excerpt,created_at_ms,updated_at_ms,last_used_at_ms,use_count,user_edited,content_hash,evidence_role) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'explicit','active',?12,NULL,NULL,?13,NULL,?14,?15,?16,?12,?12,NULL,0,0,?17,?18)",
+                params![
+                    memory_id,
+                    memory.scope,
+                    memory.folder_id,
+                    memory.kind,
+                    memory.title,
+                    memory.content,
+                    memory.retrieval_keys.unwrap_or_default(),
+                    memory.confidence.unwrap_or(0.9),
+                    memory.importance.unwrap_or(3),
+                    memory.sensitivity.unwrap_or_else(|| "normal".into()),
+                    i64::from(memory.pinned.unwrap_or(true)),
+                    now,
+                    memory.source_conversation_id,
+                    memory.source_run_id,
+                    memory.source_label,
+                    memory.source_excerpt,
+                    content_hash,
+                    memory.evidence_role,
+                ],
+            )?;
+            insert_memory_entities(&transaction, &memory_id, &entities)?;
+            let bot = transaction.query_row(
+                &bot_select("WHERE b.id=?1", ""),
+                [&bot_id],
+                row_bot,
+            )?;
+            transaction.commit()?;
+            Ok(bot)
+        })
+        .await
+    }
+
+    // ---------------------------------------------------------------------
+    // Bots M002: token budget, usage ledger and pause flags
+    // ---------------------------------------------------------------------
+
+    /// The allowance and charged usage for one local day, computed from the
+    /// stored columns. The day string is the owner's local `YYYY-MM-DD`,
+    /// supplied by the server so the store never guesses a timezone.
+    pub async fn bot_budget(
+        &self,
+        id: String,
+        day: String,
+        now_ms: i64,
+    ) -> Result<Option<BotBudget>, StoreError> {
+        self.call(move |connection| {
+            let row: Option<(i64, i64, Option<i64>, i64, i64)> = connection
+                .query_row(
+                    "SELECT b.daily_token_budget,b.temp_budget_extra,b.temp_budget_until_ms,b.budget_paused,
+                            COALESCE((SELECT u.input_tokens+u.output_tokens FROM bot_usage_days u WHERE u.bot_id=b.id AND u.day=?2),0)
+                     FROM bots b WHERE b.id=?1",
+                    params![id, day],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            Ok(row.map(|(daily, extra, until, paused, used)| {
+                let temporary = until.is_some_and(|until| until > now_ms);
+                let allowance = daily.saturating_add(if temporary { extra } else { 0 });
+                BotBudget {
+                    daily_token_budget: daily,
+                    temp_budget_extra: extra,
+                    temp_budget_until_ms: until,
+                    allowance_today: allowance,
+                    used_today: used,
+                    remaining_today: allowance.saturating_sub(used).max(0),
+                    budget_paused: paused != 0,
+                }
+            }))
+        })
+        .await
+    }
+
+    /// Charged tokens for every bot on one day, in one query, so the list
+    /// route never runs a query per row.
+    pub async fn bot_usage_today_by_bot(
+        &self,
+        day: String,
+    ) -> Result<HashMap<String, i64>, StoreError> {
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT bot_id,input_tokens+output_tokens FROM bot_usage_days WHERE day=?1",
+            )?;
+            let rows = statement.query_map([&day], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            let mut usage = HashMap::new();
+            for row in rows {
+                let (bot_id, tokens) = row?;
+                usage.insert(bot_id, tokens);
+            }
+            Ok(usage)
+        })
+        .await
+    }
+
+    /// Charge one provider call. Idempotent by `(run_id, call_index)`: a replay
+    /// or a restart that re-sends the same call does not change the day row,
+    /// and an existing `none` charge is never upgraded to a token charge.
+    /// Returns whether this call inserted a new charge.
+    pub async fn charge_bot_call(
+        &self,
+        bot_id: String,
+        run_id: String,
+        call_index: i64,
+        day: String,
+        usage: BotUsageCharge,
+    ) -> Result<bool, StoreError> {
+        if call_index <= 0 {
+            return Err(StoreError("Bot usage call index must be positive.".into()));
+        }
+        if day.trim().is_empty() {
+            return Err(StoreError("Bot usage day must not be empty.".into()));
+        }
+        // A charge is either provider-reported or explicitly unmetered. A
+        // half-populated charge is refused rather than guessed.
+        let source = usage.source;
+        if source == BotUsageSource::None && usage.charged_tokens() != 0 {
+            return Err(StoreError(
+                "An unmetered bot usage charge must not carry tokens.".into(),
+            ));
+        }
+        let input_tokens = usage.input_tokens.max(0);
+        let output_tokens = usage.output_tokens.max(0);
+        let cached_tokens = usage.cached_tokens.max(0);
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let inserted = transaction.execute(
+                "INSERT OR IGNORE INTO bot_usage_calls(bot_id,run_id,call_index,day,input_tokens,output_tokens,cached_tokens,usage_source,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    bot_id,
+                    run_id,
+                    call_index,
+                    day,
+                    input_tokens,
+                    output_tokens,
+                    cached_tokens,
+                    source.as_str(),
+                    now_ms()
+                ],
+            )?;
+            if inserted == 0 {
+                transaction.commit()?;
+                return Ok(false);
+            }
+            transaction.execute(
+                "INSERT INTO bot_usage_days(bot_id,day,input_tokens,output_tokens,cached_tokens,model_calls,updated_at_ms)
+                 VALUES(?1,?2,?3,?4,?5,1,?6)
+                 ON CONFLICT(bot_id,day) DO UPDATE SET
+                   input_tokens=input_tokens+excluded.input_tokens,
+                   output_tokens=output_tokens+excluded.output_tokens,
+                   cached_tokens=cached_tokens+excluded.cached_tokens,
+                   model_calls=model_calls+1,
+                   updated_at_ms=excluded.updated_at_ms",
+                params![
+                    bot_id,
+                    day,
+                    input_tokens,
+                    output_tokens,
+                    cached_tokens,
+                    now_ms()
+                ],
+            )?;
+            transaction.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Day rows for the usage route, newest first. `days` is clamped to the
+    /// route's documented 1..=90 range.
+    pub async fn list_bot_usage(
+        &self,
+        bot_id: String,
+        days: i64,
+    ) -> Result<Vec<BotUsageDay>, StoreError> {
+        let limit = days.clamp(1, 90);
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT d.day,d.input_tokens,d.output_tokens,d.cached_tokens,d.model_calls,
+                        (SELECT COUNT(*) FROM bot_usage_calls c
+                          WHERE c.bot_id=d.bot_id AND c.day=d.day AND c.usage_source='none')
+                 FROM bot_usage_days d WHERE d.bot_id=?1 ORDER BY d.day DESC LIMIT ?2",
+            )?;
+            statement
+                .query_map(params![bot_id, limit], |row| {
+                    Ok(BotUsageDay {
+                        day: row.get(0)?,
+                        input_tokens: row.get(1)?,
+                        output_tokens: row.get(2)?,
+                        cached_tokens: row.get(3)?,
+                        model_calls: row.get(4)?,
+                        unmetered_calls: row.get(5)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Unmetered calls recorded for one bot on one local day.
+    pub async fn bot_unmetered_calls(
+        &self,
+        bot_id: String,
+        day: String,
+    ) -> Result<i64, StoreError> {
+        self.call(move |connection| {
+            Ok(connection.query_row(
+                "SELECT COUNT(*) FROM bot_usage_calls WHERE bot_id=?1 AND day=?2 AND usage_source='none'",
+                params![bot_id, day],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+    }
+
+    /// Unmetered calls for every bot on one day, in one query, so the list
+    /// route never runs a query per row.
+    pub async fn bot_unmetered_calls_by_bot(
+        &self,
+        day: String,
+    ) -> Result<HashMap<String, i64>, StoreError> {
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT bot_id,COUNT(*) FROM bot_usage_calls WHERE day=?1 AND usage_source='none' GROUP BY bot_id",
+            )?;
+            let rows = statement.query_map([&day], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            let mut counts = HashMap::new();
+            for row in rows {
+                let (bot_id, count) = row?;
+                counts.insert(bot_id, count);
+            }
+            Ok(counts)
+        })
+        .await
+    }
+
+    /// Update the permanent allowance and the (inert without an expiry)
+    /// temporary increase. Validation and the write are one step so an
+    /// out-of-range value can never be stored.
+    pub async fn set_bot_budget(
+        &self,
+        id: String,
+        daily_token_budget: Option<i64>,
+        temp_budget_extra: Option<i64>,
+    ) -> Result<Option<BotRecord>, StoreError> {
+        let daily_token_budget = match daily_token_budget {
+            Some(value) => Some(validate_bot_token_budget(value)?),
+            None => None,
+        };
+        let temp_budget_extra = match temp_budget_extra {
+            Some(value) => Some(validate_bot_token_budget(value)?),
+            None => None,
+        };
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bots WHERE id=?1)",
+                [&id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Ok(None);
+            }
+            if let Some(value) = daily_token_budget {
+                transaction.execute(
+                    "UPDATE bots SET daily_token_budget=?2,updated_at_ms=?3 WHERE id=?1",
+                    params![id, value, now_ms()],
+                )?;
+            }
+            if let Some(value) = temp_budget_extra {
+                transaction.execute(
+                    "UPDATE bots SET temp_budget_extra=?2,updated_at_ms=?3 WHERE id=?1",
+                    params![id, value, now_ms()],
+                )?;
+            }
+            let bot = transaction
+                .query_row(&bot_select("WHERE b.id=?1", ""), [&id], row_bot)
+                .optional()?;
+            transaction.commit()?;
+            Ok(bot)
+        })
+        .await
+    }
+
+    /// Set the temporary increase and its expiry. The expiry is the next local
+    /// midnight, computed by the server and evaluated from the timestamp.
+    pub async fn set_bot_temp_increase(
+        &self,
+        id: String,
+        extra: i64,
+        until_ms: i64,
+    ) -> Result<BotRecord, StoreError> {
+        let extra = validate_bot_token_budget(extra)?;
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let state: Option<String> = transaction
+                .query_row("SELECT state FROM bots WHERE id=?1", [&id], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            let Some(state) = state else {
+                return Err(StoreError(BOT_NOT_FOUND.into()));
+            };
+            if state == "retired" {
+                return Err(StoreError(BOT_NOT_ACTIVE.into()));
+            }
+            transaction.execute(
+                "UPDATE bots SET temp_budget_extra=?2,temp_budget_until_ms=?3,updated_at_ms=?4 WHERE id=?1",
+                params![id, extra, until_ms, now_ms()],
+            )?;
+            let bot = transaction.query_row(&bot_select("WHERE b.id=?1", ""), [&id], row_bot)?;
+            transaction.commit()?;
+            Ok(bot)
+        })
+        .await
+    }
+
+    /// System transition for the budget pause. The owner pause is `state`, and
+    /// the two never overwrite each other.
+    pub async fn set_bot_budget_paused(
+        &self,
+        id: String,
+        paused: bool,
+    ) -> Result<bool, StoreError> {
+        self.call(move |connection| {
+            let updated = connection.execute(
+                "UPDATE bots SET budget_paused=?2,updated_at_ms=?3 WHERE id=?1",
+                params![id, i64::from(paused), now_ms()],
+            )?;
+            Ok(updated == 1)
+        })
+        .await
+    }
+
+    /// Active bots the system paused for budget. Owner-paused and retired bots
+    /// are deliberately excluded so auto-resume can never touch them.
+    pub async fn budget_paused_bots(&self) -> Result<Vec<BotRecord>, StoreError> {
+        self.call(|connection| {
+            let mut statement = connection.prepare(&bot_select(
+                "WHERE b.budget_paused=1 AND b.state='active'",
+                "ORDER BY b.created_at_ms,b.rowid",
+            ))?;
+            statement
+                .query_map([], row_bot)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// The continuity note and dream controls for one bot. Kept out of
+    /// `BotRecord` so a list response never carries an 8 KiB prompt per row.
+    pub async fn bot_memory_state(&self, id: String) -> Result<Option<BotMemoryState>, StoreError> {
+        self.call(move |connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT continuity,continuity_version,dream_hour,last_dream_at_ms,dream_token_cap FROM bots WHERE id=?1",
+                    [&id],
+                    |row| {
+                        Ok(BotMemoryState {
+                            continuity: row.get(0)?,
+                            continuity_version: row.get(1)?,
+                            dream_hour: row.get(2)?,
+                            last_dream_at_ms: row.get(3)?,
+                            dream_token_cap: row.get(4)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    /// Replace the continuity note. The text is accepted verbatim or refused;
+    /// it is never silently truncated. Every accepted write increments the
+    /// version so the owner and a wake can tell notes apart.
+    pub async fn set_bot_continuity(
+        &self,
+        id: String,
+        text: String,
+    ) -> Result<Option<BotMemoryState>, StoreError> {
+        if text.len() > MAX_BOT_CONTINUITY_BYTES {
+            return Err(StoreError(BOT_CONTINUITY_INVALID.into()));
+        }
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let updated = transaction.execute(
+                "UPDATE bots SET continuity=?2,continuity_version=continuity_version+1,updated_at_ms=?3 WHERE id=?1",
+                params![id, text, now_ms()],
+            )?;
+            if updated == 0 {
+                transaction.commit()?;
+                return Ok(None);
+            }
+            let state = transaction.query_row(
+                "SELECT continuity,continuity_version,dream_hour,last_dream_at_ms,dream_token_cap FROM bots WHERE id=?1",
+                [&id],
+                |row| {
+                    Ok(BotMemoryState {
+                        continuity: row.get(0)?,
+                        continuity_version: row.get(1)?,
+                        dream_hour: row.get(2)?,
+                        last_dream_at_ms: row.get(3)?,
+                        dream_token_cap: row.get(4)?,
+                    })
+                },
+            )?;
+            transaction.commit()?;
+            Ok(Some(state))
+        })
+        .await
+    }
+
+    /// Whether the bot has any open wake. Dream scheduling uses this to avoid
+    /// coalescing a dream into a wake whose trigger would be kept instead.
+    pub async fn bot_has_open_wake(&self, bot_id: String) -> Result<bool, StoreError> {
+        self.call(move |connection| {
+            Ok(connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_wakes WHERE bot_id=?1 AND state IN ('queued','claimed','running'))",
+                [&bot_id],
+                |row| row.get::<_, i64>(0),
+            )? != 0)
+        })
+        .await
+    }
+
+    /// Bots M009: completed wakes whose outcome landed after `since_ms`. This
+    /// is the third dream trigger: twelve completed wakes since the last dream
+    /// make the next pass due. A completed dream moves `last_dream_at_ms` to
+    /// its own finish instant, so it never counts itself.
+    pub async fn count_bot_completed_wakes_since(
+        &self,
+        bot_id: String,
+        since_ms: i64,
+    ) -> Result<i64, StoreError> {
+        self.call(move |connection| {
+            Ok(connection.query_row(
+                "SELECT count(*) FROM bot_wakes
+                 WHERE bot_id=?1 AND state='completed' AND COALESCE(finished_at_ms,0)>?2",
+                params![bot_id, since_ms],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+    }
+
+    /// Tokens charged to one run so far. The per-dream cap compares this with
+    /// `min(remaining_today, dream_token_cap)` before every provider call.
+    pub async fn bot_run_usage(&self, run_id: String) -> Result<i64, StoreError> {
+        self.call(move |connection| {
+            Ok(connection.query_row(
+                "SELECT COALESCE(SUM(input_tokens+output_tokens),0) FROM bot_usage_calls WHERE run_id=?1",
+                [&run_id],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+    }
+
+    /// The bot id that owns a hidden folder, if any. The folder delete route
+    /// uses this to keep a bot's memory scope out of the generic project path.
+    pub async fn bot_for_folder(&self, folder_id: String) -> Result<Option<String>, StoreError> {
+        self.call(move |connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT bot_id FROM folders WHERE id=?1 AND bot_id IS NOT NULL",
+                    [&folder_id],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    /// Runs that still have a durable `Usage` event without a matching charge.
+    /// The startup/maintenance recovery pass uses this to close the gap a crash
+    /// between the event append and the charge leaves behind.
+    pub async fn runs_with_uncharged_bot_usage(&self) -> Result<Vec<String>, StoreError> {
+        self.call(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT DISTINCT e.run_id
+                 FROM run_events e
+                 JOIN runs r ON r.id=e.run_id
+                 JOIN bots b ON b.conversation_id=r.conversation_id
+                 WHERE json_extract(e.event_json,'$.event.type')='usage'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM bot_usage_calls c
+                     WHERE c.run_id=e.run_id AND c.call_index=e.sequence
+                   )
+                 ORDER BY e.run_id",
+            )?;
+            statement
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Durable `Usage` events in one run that have no matching charge row.
+    /// Oldest first. The run event sequence is the charge key, so a caller can
+    /// charge exactly the row a crash lost and nothing else.
+    pub async fn uncharged_bot_usage(
+        &self,
+        run_id: String,
+    ) -> Result<Vec<BotUsageEventRecord>, StoreError> {
+        self.call(move |connection| {
+            let bot_id: Option<String> = connection
+                .query_row(
+                    "SELECT b.id FROM runs r JOIN bots b ON b.conversation_id=r.conversation_id WHERE r.id=?1",
+                    [&run_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(bot_id) = bot_id else {
+                return Ok(Vec::new());
+            };
+            let mut statement = connection.prepare(
+                "SELECT e.sequence,e.created_at_ms,
+                        COALESCE(json_extract(e.event_json,'$.event.input_tokens'),0),
+                        COALESCE(json_extract(e.event_json,'$.event.output_tokens'),0),
+                        (json_extract(e.event_json,'$.event.input_tokens') IS NOT NULL
+                         OR json_extract(e.event_json,'$.event.output_tokens') IS NOT NULL)
+                 FROM run_events e
+                 WHERE e.run_id=?1
+                   AND json_extract(e.event_json,'$.event.type')='usage'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM bot_usage_calls c
+                     WHERE c.run_id=e.run_id AND c.call_index=e.sequence
+                   )
+                 ORDER BY e.sequence",
+            )?;
+            statement
+                .query_map([&run_id], |row| {
+                    let reported: i64 = row.get(4)?;
+                    let input_tokens: i64 = row.get(2)?;
+                    let output_tokens: i64 = row.get(3)?;
+                    Ok(BotUsageEventRecord {
+                        bot_id: bot_id.clone(),
+                        run_id: run_id.clone(),
+                        call_index: row.get(0)?,
+                        created_at_ms: row.get(1)?,
+                        input_tokens,
+                        output_tokens,
+                        source: if reported != 0 {
+                            BotUsageSource::Provider
+                        } else {
+                            BotUsageSource::None
+                        },
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
+        .await
+    }
+
+    // ---------------------------------------------------------------------
+    // Bots M003: wakes, the model binding and the one-open-wake invariant
+    // ---------------------------------------------------------------------
+
+    /// Enqueue one trigger for a bot. Coalescing is the normal path: any later
+    /// trigger merges into the bot's open wake by appending its reason and
+    /// keeping the earlier scheduled instant. The check and the write are one
+    /// immediate transaction, so two callers cannot create two open wakes; the
+    /// partial unique index is the final guard. `day_start_ms`/`day_end_ms` are
+    /// the owner's local day bounds, supplied by the server, and bound the
+    /// daily wake cap.
+    pub async fn enqueue_bot_wake(
+        &self,
+        bot_id: String,
+        trigger: String,
+        reason: String,
+        scheduled_for_ms: i64,
+        day_start_ms: i64,
+        day_end_ms: i64,
+    ) -> Result<BotWakeRecord, StoreError> {
+        validate_wake_trigger(&trigger)?;
+        let reason = validate_wake_reason(&reason)?;
+        if day_end_ms <= day_start_ms {
+            return Err(StoreError("The wake day bounds are invalid.".into()));
+        }
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let state: Option<String> = transaction
+                .query_row("SELECT state FROM bots WHERE id=?1", [&bot_id], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            let Some(state) = state else {
+                return Err(StoreError(BOT_NOT_FOUND.into()));
+            };
+            if state != "active" {
+                return Err(StoreError(BOT_NOT_ACTIVE.into()));
+            }
+            let open: Option<(String, String, String, String, i64)> = transaction
+                .query_row(
+                    "SELECT id,state,trigger,reason,scheduled_for_ms FROM bot_wakes
+                     WHERE bot_id=?1 AND state IN ('queued','claimed','running')
+                     ORDER BY created_at_ms,rowid LIMIT 1",
+                    [&bot_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            // Bots M004: a dream request is the one trigger that may replace an
+            // open wake's trigger. Coalescing it into a timer wake while
+            // keeping `timer` would silently drop the dream brief and its
+            // completion semantics; the reason still merges, so nothing is lost.
+            let upgrade_to_dream = trigger == "dream";
+            if let Some((id, state, existing_trigger, existing_reason, existing_at)) = open {
+                // Only a running wake can own the open slot while its successor
+                // is requested from inside the run. The successor cannot be
+                // inserted without breaking the one-open-wake index, so it is
+                // parked on the bot row and materialized when this wake
+                // settles. Queued and claimed wakes merge as usual.
+                if state == "running" {
+                    let (cap, created_today, plan) = bot_wake_cap_and_plan(
+                        &transaction,
+                        &bot_id,
+                        day_start_ms,
+                        day_end_ms,
+                    )?;
+                    let (plan_at, plan_reason, plan_trigger) = match plan {
+                        Some((at, planned_reason, planned_trigger)) => (
+                            at.min(scheduled_for_ms),
+                            merge_wake_reason(&planned_reason, &reason),
+                            if upgrade_to_dream {
+                                trigger.clone()
+                            } else {
+                                planned_trigger
+                            },
+                        ),
+                        None => {
+                            if created_today >= cap {
+                                return Err(StoreError(BOT_WAKE_LIMIT.into()));
+                            }
+                            (scheduled_for_ms, reason.clone(), trigger.clone())
+                        }
+                    };
+                    transaction.execute(
+                        "UPDATE bots SET next_wake_at_ms=?2,next_wake_reason=?3,next_wake_trigger=?4,updated_at_ms=?5 WHERE id=?1",
+                        params![bot_id, plan_at, plan_reason, plan_trigger, now_ms()],
+                    )?;
+                    let wake = transaction.query_row(
+                        &format!("SELECT {BOT_WAKE_COLUMNS} FROM bot_wakes WHERE id=?1"),
+                        [&id],
+                        row_bot_wake,
+                    )?;
+                    transaction.commit()?;
+                    return Ok(wake);
+                }
+                let merged = merge_wake_reason(&existing_reason, &reason);
+                let scheduled = existing_at.min(scheduled_for_ms);
+                let merged_trigger = if upgrade_to_dream {
+                    trigger.clone()
+                } else {
+                    existing_trigger
+                };
+                transaction.execute(
+                    "UPDATE bot_wakes SET trigger=?2,reason=?3,scheduled_for_ms=?4 WHERE id=?1",
+                    params![id, merged_trigger, merged, scheduled],
+                )?;
+                transaction.execute(
+                    "UPDATE bots SET next_wake_at_ms=CASE
+                         WHEN next_wake_at_ms IS NULL OR next_wake_at_ms>?2 THEN ?2
+                         ELSE next_wake_at_ms END
+                     WHERE id=?1",
+                    params![bot_id, scheduled],
+                )?;
+                let wake = transaction.query_row(
+                    &format!("SELECT {BOT_WAKE_COLUMNS} FROM bot_wakes WHERE id=?1"),
+                    [&id],
+                    row_bot_wake,
+                )?;
+                transaction.commit()?;
+                return Ok(wake);
+            }
+            let (cap, created_today): (i64, i64) = transaction.query_row(
+                "SELECT b.wake_cap_per_day,
+                        (SELECT count(*) FROM bot_wakes w
+                         WHERE w.bot_id=b.id AND w.created_at_ms>=?2 AND w.created_at_ms<?3)
+                 FROM bots b WHERE b.id=?1",
+                params![bot_id, day_start_ms, day_end_ms],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if created_today >= cap {
+                return Err(StoreError(BOT_WAKE_LIMIT.into()));
+            }
+            let id = Uuid::new_v4().to_string();
+            let now = now_ms();
+            transaction.execute(
+                "INSERT INTO bot_wakes(id,bot_id,trigger,reason,state,scheduled_for_ms,created_at_ms) VALUES(?1,?2,?3,?4,'queued',?5,?6)",
+                params![id, bot_id, trigger, reason, scheduled_for_ms, now],
+            )?;
+            transaction.execute(
+                "UPDATE bots SET next_wake_at_ms=CASE
+                     WHEN next_wake_at_ms IS NULL OR next_wake_at_ms>?2 THEN ?2
+                     ELSE next_wake_at_ms END
+                 WHERE id=?1",
+                params![bot_id, scheduled_for_ms],
+            )?;
+            let wake = transaction.query_row(
+                &format!("SELECT {BOT_WAKE_COLUMNS} FROM bot_wakes WHERE id=?1"),
+                [&id],
+                row_bot_wake,
+            )?;
+            transaction.commit()?;
+            Ok(wake)
+        })
+        .await
+    }
+
+    /// Recent wakes, newest first. `limit` is clamped to 1..=100 by the route.
+    pub async fn list_bot_wakes(
+        &self,
+        bot_id: String,
+        limit: i64,
+    ) -> Result<Vec<BotWakeRecord>, StoreError> {
+        let limit = limit.clamp(1, 100);
+        self.call(move |connection| {
+            let mut statement = connection.prepare(&format!(
+                "SELECT {BOT_WAKE_COLUMNS} FROM bot_wakes
+                 WHERE bot_id=?1 ORDER BY created_at_ms DESC,rowid DESC LIMIT ?2"
+            ))?;
+            statement
+                .query_map(params![bot_id, limit], row_bot_wake)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
+        .await
+    }
+
+    pub async fn get_bot_wake(&self, id: String) -> Result<Option<BotWakeRecord>, StoreError> {
+        self.call(move |connection| {
+            Ok(connection
+                .query_row(
+                    &format!("SELECT {BOT_WAKE_COLUMNS} FROM bot_wakes WHERE id=?1"),
+                    [&id],
+                    row_bot_wake,
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    /// The wake an ordinary run belongs to, if any. Dispatch uses it to settle
+    /// exactly one wake when the run reaches its terminal event.
+    pub async fn bot_wake_for_run(
+        &self,
+        run_id: String,
+    ) -> Result<Option<BotWakeRecord>, StoreError> {
+        self.call(move |connection| {
+            Ok(connection
+                .query_row(
+                    &format!("SELECT {BOT_WAKE_COLUMNS} FROM bot_wakes WHERE run_id=?1"),
+                    [&run_id],
+                    row_bot_wake,
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    /// Wake pacing: a tool call that is not `bot_schedule_wake` proves the
+    /// wake did something, so its row is marked productive before the call
+    /// runs. A run that is not a claimed or running wake changes nothing, so
+    /// an owner turn and a settled wake are both no-ops.
+    pub async fn mark_bot_wake_productive(&self, run_id: String) -> Result<(), StoreError> {
+        self.call(move |connection| {
+            connection.execute(
+                "UPDATE bot_wakes SET productive=1
+                 WHERE run_id=?1 AND state IN ('claimed','running') AND productive=0",
+                [&run_id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// The owner's turn resets the no-progress streak: an engaged bot gets a
+    /// clean cadence again, regardless of whether the run also writes a model
+    /// binding.
+    pub async fn reset_bot_idle_wakes(&self, bot_id: String) -> Result<(), StoreError> {
+        self.call(move |connection| {
+            connection.execute("UPDATE bots SET idle_wake_streak=0 WHERE id=?1", [&bot_id])?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Wakes created on one local day, for `BotRecord.wakes_today`.
+    pub async fn count_bot_wakes_created_between(
+        &self,
+        bot_id: String,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<i64, StoreError> {
+        self.call(move |connection| {
+            Ok(connection.query_row(
+                "SELECT count(*) FROM bot_wakes WHERE bot_id=?1 AND created_at_ms>=?2 AND created_at_ms<?3",
+                params![bot_id, start_ms, end_ms],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+    }
+
+    /// Created wakes per bot on one local day, in one query for the list route.
+    pub async fn bot_wake_counts_by_bot(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<HashMap<String, i64>, StoreError> {
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT bot_id,count(*) FROM bot_wakes
+                 WHERE created_at_ms>=?1 AND created_at_ms<?2 GROUP BY bot_id",
+            )?;
+            let rows = statement.query_map(params![start_ms, end_ms], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            let mut counts = HashMap::new();
+            for row in rows {
+                let (bot_id, count) = row?;
+                counts.insert(bot_id, count);
+            }
+            Ok(counts)
+        })
+        .await
+    }
+
+    /// Record the model of the owner's last ordinary run in the bot
+    /// conversation. A wake never calls this, so it can never rebind itself.
+    pub async fn set_bot_model_binding(
+        &self,
+        bot_id: String,
+        model_connection_id: String,
+        model_id: String,
+    ) -> Result<bool, StoreError> {
+        if model_connection_id.trim().is_empty()
+            || model_connection_id.len() > 128
+            || model_id.trim().is_empty()
+            || model_id.len() > 512
+        {
+            return Err(StoreError(
+                "The bot model binding exceeds its configured limit.".into(),
+            ));
+        }
+        self.call(move |connection| {
+            let updated = connection.execute(
+                "UPDATE bots SET model_connection_id=?2,model_id=?3,updated_at_ms=?4 WHERE id=?1",
+                params![bot_id, model_connection_id, model_id, now_ms()],
+            )?;
+            Ok(updated == 1)
+        })
+        .await
+    }
+
+    pub async fn bot_model_binding(
+        &self,
+        bot_id: String,
+    ) -> Result<Option<BotModelBinding>, StoreError> {
+        self.call(move |connection| {
+            let row: Option<(Option<String>, Option<String>)> = connection
+                .query_row(
+                    "SELECT model_connection_id,model_id FROM bots WHERE id=?1",
+                    [&bot_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            Ok(row.and_then(|(connection_id, model_id)| {
+                let connection_id = connection_id.filter(|value| !value.trim().is_empty())?;
+                let model_id = model_id.filter(|value| !value.trim().is_empty())?;
+                Some(BotModelBinding {
+                    model_connection_id: connection_id,
+                    model_id,
+                })
+            }))
+        })
+        .await
+    }
+
+    /// Claim the oldest due wake that can run. The single conditional update is
+    /// the exclusivity guarantee: two ticks cannot claim the same row, and the
+    /// global cap is evaluated in the same transaction.
+    pub async fn claim_due_bot_wake(
+        &self,
+        now_ms: i64,
+        today: String,
+        global_cap: i64,
+    ) -> Result<Option<BotWakeRecord>, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let id: Option<String> = transaction
+                .query_row(
+                    "SELECT w.id FROM bot_wakes w JOIN bots b ON b.id=w.bot_id
+                     WHERE w.state='queued'
+                       AND w.scheduled_for_ms<=?1
+                       AND b.state='active'
+                       AND b.budget_paused=0
+                       AND b.model_connection_id IS NOT NULL
+                       AND trim(b.model_connection_id)<>''
+                       AND b.model_id IS NOT NULL
+                       AND trim(b.model_id)<>''
+                       AND b.daily_token_budget
+                           + CASE WHEN b.temp_budget_until_ms IS NOT NULL
+                                       AND b.temp_budget_until_ms>?1
+                                  THEN b.temp_budget_extra ELSE 0 END
+                           - COALESCE((SELECT u.input_tokens+u.output_tokens
+                                       FROM bot_usage_days u
+                                       WHERE u.bot_id=b.id AND u.day=?2),0) > 0
+                       AND NOT EXISTS (
+                         SELECT 1 FROM runs r
+                         WHERE r.conversation_id=b.conversation_id
+                           AND r.status IN ('queued','streaming'))
+                       AND (SELECT count(*) FROM bot_wakes c
+                            WHERE c.state IN ('claimed','running')) < ?3
+                     ORDER BY w.scheduled_for_ms,w.created_at_ms,w.rowid
+                     LIMIT 1",
+                    params![now_ms, today, global_cap.max(1)],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(id) = id else {
+                transaction.commit()?;
+                return Ok(None);
+            };
+            let claimed = transaction.execute(
+                "UPDATE bot_wakes SET state='claimed',claimed_at_ms=?2,
+                    lease_token=lease_token+1,heartbeat_at_ms=?2
+                 WHERE id=?1 AND state='queued'",
+                params![id, now_ms],
+            )?;
+            if claimed != 1 {
+                transaction.commit()?;
+                return Ok(None);
+            }
+            let wake = transaction.query_row(
+                &format!("SELECT {BOT_WAKE_COLUMNS} FROM bot_wakes WHERE id=?1"),
+                [&id],
+                row_bot_wake,
+            )?;
+            transaction.commit()?;
+            Ok(Some(wake))
+        })
+        .await
+    }
+
+    /// Skip due wakes whose bot has no model binding, so they never start a run
+    /// with a guessed model. Returns the settled rows for the owner notice.
+    pub async fn skip_due_bot_wakes_without_model(
+        &self,
+        now_ms: i64,
+    ) -> Result<Vec<BotWakeRecord>, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut statement = transaction.prepare(
+                "SELECT w.id FROM bot_wakes w JOIN bots b ON b.id=w.bot_id
+                 WHERE w.state='queued' AND w.scheduled_for_ms<=?1
+                   AND b.state='active'
+                   AND (b.model_connection_id IS NULL OR trim(b.model_connection_id)=''
+                        OR b.model_id IS NULL OR trim(b.model_id)='')",
+            )?;
+            let ids = statement
+                .query_map([now_ms], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(statement);
+            let mut settled = Vec::new();
+            for id in ids {
+                let updated = transaction.execute(
+                    "UPDATE bot_wakes SET state='skipped',finished_at_ms=?2,
+                        error_code='no_model',
+                        error_message='This bot has no model binding yet. Send it a message first.'
+                     WHERE id=?1 AND state='queued'",
+                    params![id, now_ms],
+                )?;
+                if updated == 1 {
+                    clear_next_wake_for_settled(&transaction, &id)?;
+                    settled.push(transaction.query_row(
+                        &format!("SELECT {BOT_WAKE_COLUMNS} FROM bot_wakes WHERE id=?1"),
+                        [&id],
+                        row_bot_wake,
+                    )?);
+                }
+            }
+            transaction.commit()?;
+            Ok(settled)
+        })
+        .await
+    }
+
+    /// Skip due wakes for a bot with no allowance left, or one still flagged
+    /// budget-paused. A skipped wake never starts a run.
+    pub async fn skip_due_bot_wakes_without_budget(
+        &self,
+        today: String,
+        now_ms: i64,
+    ) -> Result<Vec<BotWakeRecord>, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut statement = transaction.prepare(
+                "SELECT w.id FROM bot_wakes w JOIN bots b ON b.id=w.bot_id
+                 WHERE w.state='queued' AND w.scheduled_for_ms<=?1
+                   AND b.state='active'
+                   AND (b.budget_paused=1
+                        OR b.daily_token_budget
+                           + CASE WHEN b.temp_budget_until_ms IS NOT NULL
+                                       AND b.temp_budget_until_ms>?1
+                                  THEN b.temp_budget_extra ELSE 0 END
+                           - COALESCE((SELECT u.input_tokens+u.output_tokens
+                                       FROM bot_usage_days u
+                                       WHERE u.bot_id=b.id AND u.day=?2),0) <= 0)",
+            )?;
+            let ids = statement
+                .query_map(params![now_ms, today], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(statement);
+            let mut settled = Vec::new();
+            for id in ids {
+                let updated = transaction.execute(
+                    "UPDATE bot_wakes SET state='skipped',finished_at_ms=?2,
+                        error_code='budget',
+                        error_message='The bot has no token budget left today, so this wake was skipped.'
+                     WHERE id=?1 AND state='queued'",
+                    params![id, now_ms],
+                )?;
+                if updated == 1 {
+                    clear_next_wake_for_settled(&transaction, &id)?;
+                    settled.push(transaction.query_row(
+                        &format!("SELECT {BOT_WAKE_COLUMNS} FROM bot_wakes WHERE id=?1"),
+                        [&id],
+                        row_bot_wake,
+                    )?);
+                }
+            }
+            transaction.commit()?;
+            Ok(settled)
+        })
+        .await
+    }
+
+    /// Requeue a claimed wake that never got a run, exactly once. The second
+    /// stale observation fails it, so a crash cannot retry forever.
+    pub async fn reconcile_stale_claimed_bot_wakes(
+        &self,
+        now_ms: i64,
+        grace_ms: i64,
+    ) -> Result<Vec<BotWakeRecord>, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let cutoff = now_ms.saturating_sub(grace_ms);
+            let mut statement = transaction.prepare(
+                "SELECT id,attempts FROM bot_wakes
+                 WHERE state='claimed' AND run_id IS NULL
+                   AND (claimed_at_ms IS NULL OR claimed_at_ms<=?1)
+                 ORDER BY claimed_at_ms,rowid",
+            )?;
+            let rows = statement
+                .query_map([cutoff], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(statement);
+            let mut settled = Vec::new();
+            for (id, attempts) in rows {
+                let attempt = attempts.saturating_add(1);
+                if attempt <= 1 {
+                    transaction.execute(
+                        "UPDATE bot_wakes SET state='queued',attempts=?2,claimed_at_ms=NULL,started_at_ms=NULL
+                         WHERE id=?1 AND state='claimed' AND run_id IS NULL",
+                        params![id, attempt],
+                    )?;
+                } else {
+                    transaction.execute(
+                        "UPDATE bot_wakes SET state='failed',attempts=?2,finished_at_ms=?3,
+                            error_code='reconcile',
+                            error_message='The wake was claimed twice and its run never started.'
+                         WHERE id=?1 AND state='claimed' AND run_id IS NULL",
+                        params![id, attempt, now_ms],
+                    )?;
+                }
+                settled.push(transaction.query_row(
+                    &format!("SELECT {BOT_WAKE_COLUMNS} FROM bot_wakes WHERE id=?1"),
+                    [&id],
+                    row_bot_wake,
+                )?);
+            }
+            transaction.commit()?;
+            Ok(settled)
+        })
+        .await
+    }
+
+    /// Cancel every queued wake for a bot that is no longer active.
+    pub async fn cancel_open_bot_wakes_for_inactive_bots(
+        &self,
+        now_ms: i64,
+    ) -> Result<Vec<BotWakeRecord>, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut statement = transaction.prepare(
+                "SELECT w.id FROM bot_wakes w JOIN bots b ON b.id=w.bot_id
+                 WHERE w.state='queued' AND b.state<>'active'",
+            )?;
+            let ids = statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(statement);
+            let mut settled = Vec::new();
+            for id in ids {
+                let updated = transaction.execute(
+                    "UPDATE bot_wakes SET state='cancelled',finished_at_ms=?2,
+                        error_code='bot_inactive',
+                        error_message='The bot is not active, so this wake was cancelled.'
+                     WHERE id=?1 AND state='queued'",
+                    params![id, now_ms],
+                )?;
+                if updated == 1 {
+                    clear_next_wake_for_settled(&transaction, &id)?;
+                    settled.push(transaction.query_row(
+                        &format!("SELECT {BOT_WAKE_COLUMNS} FROM bot_wakes WHERE id=?1"),
+                        [&id],
+                        row_bot_wake,
+                    )?);
+                }
+            }
+            transaction.commit()?;
+            Ok(settled)
+        })
+        .await
+    }
+
+    pub async fn running_bot_wakes(&self) -> Result<Vec<BotWakeRecord>, StoreError> {
+        self.call(|connection| {
+            let mut statement = connection.prepare(&format!(
+                "SELECT {BOT_WAKE_COLUMNS} FROM bot_wakes WHERE state='running' ORDER BY started_at_ms,rowid"
+            ))?;
+            statement
+                .query_map([], row_bot_wake)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Bots M009: running wakes whose lease has expired. A wake is expired when
+    /// its newest heartbeat is older than the lease TTL, or when its start is
+    /// older than the hard maximum runtime. A row that never recorded a
+    /// heartbeat falls back to its start (or claim) so an upgrade cannot strand
+    /// a live wake. The caller cancels each run through the ordinary
+    /// cancellation path and never fabricates a result.
+    pub async fn running_bot_wakes_past_lease(
+        &self,
+        now_ms: i64,
+        lease_ttl_ms: i64,
+        max_runtime_ms: i64,
+    ) -> Result<Vec<BotWakeRecord>, StoreError> {
+        self.call(move |connection| {
+            let heartbeat_cutoff = now_ms.saturating_sub(lease_ttl_ms.max(0));
+            let runtime_cutoff = now_ms.saturating_sub(max_runtime_ms.max(0));
+            let mut statement = connection.prepare(&format!(
+                "SELECT {BOT_WAKE_COLUMNS} FROM bot_wakes
+                 WHERE state='running'
+                   AND (COALESCE(heartbeat_at_ms,started_at_ms,claimed_at_ms,0)<=?1
+                        OR COALESCE(started_at_ms,claimed_at_ms,0)<=?2)
+                 ORDER BY started_at_ms,rowid"
+            ))?;
+            statement
+                .query_map(params![heartbeat_cutoff, runtime_cutoff], row_bot_wake)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Bots M009: extend the lease of the run that holds it. Fenced by the
+    /// token, so a superseded owner cannot keep a wake alive; `false` means the
+    /// lease is no longer current and the caller should stop heartbeating.
+    pub async fn heartbeat_bot_wake(
+        &self,
+        wake_id: String,
+        lease_token: i64,
+    ) -> Result<bool, StoreError> {
+        self.call(move |connection| {
+            let updated = connection.execute(
+                "UPDATE bot_wakes SET heartbeat_at_ms=?3
+                 WHERE id=?1 AND lease_token=?2 AND state='running'",
+                params![wake_id, lease_token, now_ms()],
+            )?;
+            Ok(updated == 1)
+        })
+        .await
+    }
+
+    /// Link a claimed wake to the run that will execute it. The run must belong
+    /// to the wake's bot conversation, so a cross-bot link is impossible.
+    pub async fn start_bot_wake(
+        &self,
+        wake_id: String,
+        run_id: String,
+        started_at_ms: i64,
+    ) -> Result<BotWakeRecord, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let updated = transaction.execute(
+                "UPDATE bot_wakes SET state='running',run_id=?2,started_at_ms=?3,heartbeat_at_ms=?3
+                 WHERE id=?1 AND state='claimed' AND run_id IS NULL
+                   AND EXISTS (
+                     SELECT 1 FROM runs r JOIN bots b ON b.conversation_id=r.conversation_id
+                     WHERE r.id=?2 AND b.id=bot_wakes.bot_id)",
+                params![wake_id, run_id, started_at_ms],
+            )?;
+            if updated != 1 {
+                return Err(StoreError(
+                    "The wake could not be linked to its run.".into(),
+                ));
+            }
+            // The wake that just started is no longer the bot's next wake.
+            clear_next_wake_for_settled(&transaction, &wake_id)?;
+            let wake = transaction.query_row(
+                &format!("SELECT {BOT_WAKE_COLUMNS} FROM bot_wakes WHERE id=?1"),
+                [&wake_id],
+                row_bot_wake,
+            )?;
+            transaction.commit()?;
+            Ok(wake)
+        })
+        .await
+    }
+
+    /// Settle a claimed or running wake with exactly one terminal outcome.
+    ///
+    /// Bots M009: the settle is fenced by the lease token the claim holds. A
+    /// finish with any other token changes nothing and reports `stale`; an
+    /// idempotent replay of the current token reports `applied = false` but is
+    /// not stale. A completed dream moves `last_dream_at_ms` in the same
+    /// transaction, so a crash can never leave a completed dream looking unrun
+    /// while a failed or cancelled dream leaves the previous value.
+    pub async fn finish_bot_wake(
+        &self,
+        wake_id: String,
+        lease_token: i64,
+        state: String,
+        run_id: Option<String>,
+        error_code: Option<String>,
+        error_message: Option<String>,
+    ) -> Result<WakeSettlement, StoreError> {
+        if !BOT_WAKE_TERMINAL_STATES.contains(&state.as_str()) {
+            return Err(StoreError(BOT_WAKE_STATE_INVALID.into()));
+        }
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let now = now_ms();
+            let updated = transaction.execute(
+                "UPDATE bot_wakes SET state=?2,finished_at_ms=?3,
+                    run_id=COALESCE(?4,run_id),error_code=?5,error_message=?6
+                 WHERE id=?1 AND lease_token=?7 AND state IN ('claimed','running')",
+                params![
+                    wake_id,
+                    state,
+                    now,
+                    run_id,
+                    error_code,
+                    error_message,
+                    lease_token
+                ],
+            )?;
+            if updated == 1 {
+                // Wake pacing: a completed non-dream wake moves the no-progress
+                // streak. The settle just wrote the terminal state, so the
+                // subqueries read this wake's own trigger and productive flag.
+                // A productive wake resets the streak; an idle one extends it.
+                // Every other outcome and every dream leave it unchanged.
+                if state == "completed" {
+                    transaction.execute(
+                        "UPDATE bots SET idle_wake_streak=CASE
+                             WHEN (SELECT productive FROM bot_wakes WHERE id=?1)=1 THEN 0
+                             ELSE idle_wake_streak+1 END
+                         WHERE id=(SELECT bot_id FROM bot_wakes
+                                   WHERE id=?1 AND trigger<>'dream')",
+                        [&wake_id],
+                    )?;
+                }
+                materialize_wake_plan(&transaction, &wake_id)?;
+                if state == "completed" {
+                    transaction.execute(
+                        "UPDATE bots SET last_dream_at_ms=?2
+                         WHERE id=(SELECT bot_id FROM bot_wakes
+                                   WHERE id=?1 AND trigger='dream')",
+                        params![wake_id, now],
+                    )?;
+                }
+            }
+            let wake = transaction
+                .query_row(
+                    &format!("SELECT {BOT_WAKE_COLUMNS} FROM bot_wakes WHERE id=?1"),
+                    [&wake_id],
+                    row_bot_wake,
+                )
+                .optional()?;
+            let stale = updated == 0
+                && wake
+                    .as_ref()
+                    .is_some_and(|wake| wake.lease_token != lease_token);
+            transaction.commit()?;
+            Ok(WakeSettlement {
+                wake,
+                applied: updated == 1,
+                stale,
+            })
+        })
+        .await
+    }
+
+    /// The owner's message always wins: cancel a queued wake for the bot that
+    /// owns this conversation and record `owner` as the cause. A claimed or
+    /// running wake is left to its run; the owner cannot overlap it anyway.
+    pub async fn cancel_queued_bot_wakes_for_conversation(
+        &self,
+        conversation_id: String,
+    ) -> Result<i64, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let updated = transaction.execute(
+                "UPDATE bot_wakes SET state='cancelled',finished_at_ms=?2,
+                    error_code='owner',
+                    error_message='The owner sent a message, so the queued wake was cancelled.'
+                 WHERE state='queued'
+                   AND bot_id=(SELECT id FROM bots WHERE conversation_id=?1)",
+                params![conversation_id, now_ms()],
+            )?;
+            if updated > 0 {
+                transaction.execute(
+                    "UPDATE bots SET next_wake_at_ms=NULL,next_wake_reason=NULL,next_wake_trigger=NULL
+                     WHERE conversation_id=?1",
+                    [&conversation_id],
+                )?;
+            }
+            transaction.commit()?;
+            Ok(updated as i64)
+        })
+        .await
+    }
+
+    // ---------------------------------------------------------------------
+    // Bots M011 checks
+    // ---------------------------------------------------------------------
+
+    /// Create one check. The name is unique per bot and the script path must
+    /// be the derived `checks/<id>.sh`, so a check can never address a path
+    /// outside its workspace. A missing `next_run_at_ms` schedules the first
+    /// run one interval out.
+    pub async fn create_bot_check(&self, input: NewBotCheck) -> Result<BotCheck, StoreError> {
+        let name = validate_bot_check_name(&input.name)?;
+        validate_bot_check_interval(input.interval_seconds)?;
+        validate_bot_check_condition(&input.condition)?;
+        let script_path = validate_bot_check_script_path(&input.id, &input.script_path)?;
+        if input.id.trim().is_empty() || input.bot_id.trim().is_empty() {
+            return Err(StoreError("Invalid check.".into()));
+        }
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let bot_exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bots WHERE id=?1)",
+                [&input.bot_id],
+                |row| row.get(0),
+            )?;
+            if !bot_exists {
+                return Err(StoreError(BOT_NOT_FOUND.into()));
+            }
+            let taken: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_checks WHERE bot_id=?1 AND name=?2)",
+                params![input.bot_id, name],
+                |row| row.get(0),
+            )?;
+            if taken {
+                return Err(StoreError(BOT_CHECK_NAME_TAKEN.into()));
+            }
+            let now = now_ms();
+            let next_run_at_ms = input.next_run_at_ms.unwrap_or_else(|| {
+                now.saturating_add(input.interval_seconds.saturating_mul(1000))
+            });
+            transaction.execute(
+                "INSERT INTO bot_checks(id,bot_id,name,script_path,interval_seconds,condition,state,next_run_at_ms,last_run_at_ms,last_exit_code,last_output_digest,consecutive_failures,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'active',?7,NULL,NULL,NULL,0,?8,?8)",
+                params![
+                    input.id,
+                    input.bot_id,
+                    name,
+                    script_path,
+                    input.interval_seconds,
+                    input.condition,
+                    next_run_at_ms,
+                    now,
+                ],
+            )?;
+            let check = transaction.query_row(
+                &format!("SELECT {BOT_CHECK_COLUMNS} FROM bot_checks WHERE id=?1"),
+                [&input.id],
+                row_bot_check,
+            )?;
+            transaction.commit()?;
+            Ok(check)
+        })
+        .await
+    }
+
+    pub async fn get_bot_check(&self, id: String) -> Result<Option<BotCheck>, StoreError> {
+        self.call(move |connection| {
+            Ok(connection
+                .query_row(
+                    &format!("SELECT {BOT_CHECK_COLUMNS} FROM bot_checks WHERE id=?1"),
+                    [&id],
+                    row_bot_check,
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    /// Every check a bot owns, oldest first. The owner route and the bot tool
+    /// both use this order, so a stable list needs no extra client sorting.
+    pub async fn list_bot_checks(&self, bot_id: String) -> Result<Vec<BotCheck>, StoreError> {
+        self.call(move |connection| {
+            let mut statement = connection.prepare(&format!(
+                "SELECT {BOT_CHECK_COLUMNS} FROM bot_checks WHERE bot_id=?1 \
+                 ORDER BY created_at_ms,rowid"
+            ))?;
+            statement
+                .query_map([bot_id], row_bot_check)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Edit one check. A rename must stay unique per bot; a script path must
+    /// stay the derived path for this check. `updated_at_ms` moves only for a
+    /// configuration edit, not for a run.
+    pub async fn update_bot_check(
+        &self,
+        id: String,
+        patch: BotCheckPatch,
+    ) -> Result<BotCheck, StoreError> {
+        let name = match patch.name.as_deref() {
+            Some(name) => Some(validate_bot_check_name(name)?),
+            None => None,
+        };
+        let script_path = match patch.script_path.as_deref() {
+            Some(path) => Some(validate_bot_check_script_path(&id, path)?),
+            None => None,
+        };
+        if let Some(interval_seconds) = patch.interval_seconds {
+            validate_bot_check_interval(interval_seconds)?;
+        }
+        if let Some(condition) = patch.condition.as_deref() {
+            validate_bot_check_condition(condition)?;
+        }
+        if let Some(state) = patch.state.as_deref() {
+            validate_bot_check_state(state)?;
+        }
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current = transaction
+                .query_row(
+                    &format!("SELECT {BOT_CHECK_COLUMNS} FROM bot_checks WHERE id=?1"),
+                    [&id],
+                    row_bot_check,
+                )
+                .optional()?
+                .ok_or_else(|| StoreError(BOT_CHECK_NOT_FOUND.into()))?;
+            let name = name.unwrap_or(current.name.clone());
+            if name != current.name {
+                let taken: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM bot_checks WHERE bot_id=?1 AND name=?2 AND id<>?3)",
+                    params![current.bot_id, name, id],
+                    |row| row.get(0),
+                )?;
+                if taken {
+                    return Err(StoreError(BOT_CHECK_NAME_TAKEN.into()));
+                }
+            }
+            let script_path = script_path.unwrap_or(current.script_path.clone());
+            let interval_seconds = patch.interval_seconds.unwrap_or(current.interval_seconds);
+            let condition = patch.condition.unwrap_or(current.condition.clone());
+            let state = patch.state.unwrap_or(current.state.clone());
+            let next_run_at_ms = match patch.next_run_at_ms {
+                Some(value) => value,
+                None => current.next_run_at_ms,
+            };
+            transaction.execute(
+                "UPDATE bot_checks SET name=?2,script_path=?3,interval_seconds=?4,condition=?5,state=?6,next_run_at_ms=?7,updated_at_ms=?8 WHERE id=?1",
+                params![
+                    id,
+                    name,
+                    script_path,
+                    interval_seconds,
+                    condition,
+                    state,
+                    next_run_at_ms,
+                    now_ms(),
+                ],
+            )?;
+            let check = transaction.query_row(
+                &format!("SELECT {BOT_CHECK_COLUMNS} FROM bot_checks WHERE id=?1"),
+                [&id],
+                row_bot_check,
+            )?;
+            transaction.commit()?;
+            Ok(check)
+        })
+        .await
+    }
+
+    /// Delete a check. Its runs are removed by the schema's cascade, so an
+    /// in-flight run leaves no row behind.
+    pub async fn delete_bot_check(&self, id: String) -> Result<bool, StoreError> {
+        self.call(move |connection| {
+            let deleted = connection.execute("DELETE FROM bot_checks WHERE id=?1", [&id])?;
+            Ok(deleted > 0)
+        })
+        .await
+    }
+
+    /// Active checks whose next run is due for an active bot, oldest due time
+    /// first. The bot-state filter is what keeps a paused or retired bot's
+    /// checks quiet.
+    pub async fn due_bot_checks(
+        &self,
+        now_ms: i64,
+        limit: i64,
+    ) -> Result<Vec<BotCheck>, StoreError> {
+        let limit = limit.clamp(1, 100);
+        self.call(move |connection| {
+            let mut statement = connection.prepare(&format!(
+                "SELECT {BOT_CHECK_COLUMNS} FROM bot_checks c \
+                 WHERE c.state='active' \
+                   AND c.next_run_at_ms IS NOT NULL AND c.next_run_at_ms<=?1 \
+                   AND EXISTS(SELECT 1 FROM bots b
+                              WHERE b.id=c.bot_id AND b.state='active') \
+                 ORDER BY c.next_run_at_ms,c.created_at_ms,c.rowid LIMIT ?2"
+            ))?;
+            statement
+                .query_map(params![now_ms, limit], row_bot_check)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Claim one due check for a pass by advancing `next_run_at_ms` in the
+    /// same conditional update. The update is the exclusivity guarantee: a
+    /// second pass sees a future due time and gets `None`. The caller supplies
+    /// `now_ms + interval_seconds` as the next due time.
+    pub async fn claim_bot_check(
+        &self,
+        id: String,
+        now_ms: i64,
+        next_run_at_ms: i64,
+    ) -> Result<Option<BotCheck>, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let claimed = transaction.execute(
+                "UPDATE bot_checks SET next_run_at_ms=?3
+                 WHERE id=?1 AND state='active'
+                   AND next_run_at_ms IS NOT NULL AND next_run_at_ms<=?2
+                   AND EXISTS(SELECT 1 FROM bots b
+                              WHERE b.id=bot_checks.bot_id AND b.state='active')",
+                params![id, now_ms, next_run_at_ms],
+            )?;
+            if claimed != 1 {
+                transaction.commit()?;
+                return Ok(None);
+            }
+            let check = transaction.query_row(
+                &format!("SELECT {BOT_CHECK_COLUMNS} FROM bot_checks WHERE id=?1"),
+                [&id],
+                row_bot_check,
+            )?;
+            transaction.commit()?;
+            Ok(Some(check))
+        })
+        .await
+    }
+
+    /// Insert the in-flight run row before the VM command starts. At most one
+    /// run per check may be in flight; the claim already prevents a second
+    /// pass, and this check prevents a retry from hiding the unfinished row.
+    pub async fn insert_bot_check_run(
+        &self,
+        input: NewBotCheckRun,
+    ) -> Result<BotCheckRun, StoreError> {
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_checks WHERE id=?1)",
+                [&input.check_id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(StoreError(BOT_CHECK_NOT_FOUND.into()));
+            }
+            let in_flight: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_check_runs WHERE check_id=?1 AND finished_at_ms IS NULL)",
+                [&input.check_id],
+                |row| row.get(0),
+            )?;
+            if in_flight {
+                return Err(StoreError(BOT_CHECK_RUN_IN_FLIGHT.into()));
+            }
+            let id = Uuid::new_v4().to_string();
+            // `outcome` is NOT NULL and has no `running` member. The
+            // provisional value is overwritten by `finish_bot_check_run`; an
+            // unfinished row is recognized by `finished_at_ms IS NULL` and is
+            // rewritten to failed/interrupted at startup.
+            transaction.execute(
+                "INSERT INTO bot_check_runs(id,check_id,started_at_ms,finished_at_ms,exit_code,output_digest,output_excerpt,outcome,wake_id,error_code,error_message) VALUES(?1,?2,?3,NULL,NULL,NULL,NULL,'failed',NULL,NULL,NULL)",
+                params![id, input.check_id, input.started_at_ms],
+            )?;
+            let run = transaction.query_row(
+                &format!("SELECT {BOT_CHECK_RUN_COLUMNS} FROM bot_check_runs WHERE id=?1"),
+                [&id],
+                row_bot_check_run,
+            )?;
+            transaction.commit()?;
+            Ok(run)
+        })
+        .await
+    }
+
+    /// Finish one run and update the check summary in the same transaction.
+    /// A repeated finish is idempotent: the row keeps its first terminal
+    /// values and `consecutive_failures` is not incremented twice. The one
+    /// exception is `wake_id`: a retry that enqueued the wake after the first
+    /// finish may fill a NULL link once, which is what makes the per-run wake
+    /// idempotency durable without rewriting the result.
+    pub async fn finish_bot_check_run(
+        &self,
+        run_id: String,
+        finish: BotCheckRunFinish,
+    ) -> Result<BotCheckRun, StoreError> {
+        if !BOT_CHECK_RUN_OUTCOMES.contains(&finish.outcome.as_str()) {
+            return Err(StoreError(BOT_CHECK_RUN_OUTCOME_INVALID.into()));
+        }
+        let output_excerpt = bounded_bot_check_excerpt(finish.output_excerpt);
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current: Option<(String, Option<i64>)> = transaction
+                .query_row(
+                    "SELECT check_id,finished_at_ms FROM bot_check_runs WHERE id=?1",
+                    [&run_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((check_id, finished_at_ms)) = current else {
+                return Err(StoreError(BOT_CHECK_RUN_NOT_FOUND.into()));
+            };
+            if finished_at_ms.is_some() {
+                if let Some(wake_id) = finish.wake_id.as_deref() {
+                    transaction.execute(
+                        "UPDATE bot_check_runs SET wake_id=?2 WHERE id=?1 AND wake_id IS NULL",
+                        params![run_id, wake_id],
+                    )?;
+                }
+                let run = transaction.query_row(
+                    &format!("SELECT {BOT_CHECK_RUN_COLUMNS} FROM bot_check_runs WHERE id=?1"),
+                    [&run_id],
+                    row_bot_check_run,
+                )?;
+                transaction.commit()?;
+                return Ok(run);
+            }
+            transaction.execute(
+                "UPDATE bot_check_runs SET finished_at_ms=?2,exit_code=?3,output_digest=?4,output_excerpt=?5,outcome=?6,wake_id=?7,error_code=?8,error_message=?9 WHERE id=?1 AND finished_at_ms IS NULL",
+                params![
+                    run_id,
+                    finish.finished_at_ms,
+                    finish.exit_code,
+                    finish.output_digest,
+                    output_excerpt,
+                    finish.outcome,
+                    finish.wake_id,
+                    finish.error_code,
+                    finish.error_message,
+                ],
+            )?;
+            // A skipped attempt never executed, so the last real result stays
+            // visible. A matched or quiet run resets the streak; a failed run
+            // grows it, which is the first-failure wake rule's input.
+            transaction.execute(
+                "UPDATE bot_checks SET
+                   last_run_at_ms=CASE WHEN ?2='skipped' THEN last_run_at_ms ELSE ?3 END,
+                   last_exit_code=CASE WHEN ?2='skipped' THEN last_exit_code ELSE ?4 END,
+                   last_output_digest=CASE WHEN ?2='skipped' THEN last_output_digest ELSE ?5 END,
+                   consecutive_failures=CASE
+                     WHEN ?2='failed' THEN consecutive_failures+1
+                     WHEN ?2 IN ('matched','quiet') THEN 0
+                     ELSE consecutive_failures END
+                 WHERE id=?1",
+                params![
+                    check_id,
+                    finish.outcome,
+                    finish.finished_at_ms,
+                    finish.exit_code,
+                    finish.output_digest,
+                ],
+            )?;
+            let run = transaction.query_row(
+                &format!("SELECT {BOT_CHECK_RUN_COLUMNS} FROM bot_check_runs WHERE id=?1"),
+                [&run_id],
+                row_bot_check_run,
+            )?;
+            transaction.commit()?;
+            Ok(run)
+        })
+        .await
+    }
+
+    /// Recent runs for one check, newest first; the route clamps the limit.
+    pub async fn list_bot_check_runs(
+        &self,
+        check_id: String,
+        limit: i64,
+    ) -> Result<Vec<BotCheckRun>, StoreError> {
+        let limit = limit.clamp(1, 100);
+        self.call(move |connection| {
+            let mut statement = connection.prepare(&format!(
+                "SELECT {BOT_CHECK_RUN_COLUMNS} FROM bot_check_runs \
+                 WHERE check_id=?1 ORDER BY started_at_ms DESC,rowid DESC LIMIT ?2"
+            ))?;
+            statement
+                .query_map(params![check_id, limit], row_bot_check_run)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Startup recovery: mark every in-flight run `failed/interrupted` once.
+    /// The `finished_at_ms IS NULL` predicate makes a second call a no-op, so
+    /// a restart never rewrites a settled run or duplicates work.
+    pub async fn recover_interrupted_bot_check_runs(
+        &self,
+        finished_at_ms: i64,
+    ) -> Result<u64, StoreError> {
+        self.call(move |connection| {
+            let recovered = connection.execute(
+                "UPDATE bot_check_runs SET finished_at_ms=?1,outcome='failed',
+                    error_code='interrupted',
+                    error_message='EggUI restarted before this check run finished.'
+                 WHERE finished_at_ms IS NULL",
+                [finished_at_ms],
+            )?;
+            Ok(recovered as u64)
+        })
+        .await
+    }
+
+    /// The bot's check workspace, joined to the workspace row. The bot delete
+    /// route reads this before deleting the bot so the server can stop the VM
+    /// and remove the files; the mapping cascades with the bot row.
+    pub async fn bot_check_workspace(
+        &self,
+        bot_id: String,
+    ) -> Result<Option<BotCheckWorkspace>, StoreError> {
+        self.call(move |connection| {
+            let mapping: Option<(String, i64)> = connection
+                .query_row(
+                    "SELECT workspace_id,created_at_ms FROM bot_check_workspaces WHERE bot_id=?1",
+                    [&bot_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((workspace_id, created_at_ms)) = mapping else {
+                return Ok(None);
+            };
+            let workspace = connection
+                .query_row(
+                    &format!(
+                        "SELECT {CODING_WORKSPACE_COLUMNS} FROM coding_workspaces WHERE id=?1"
+                    ),
+                    [&workspace_id],
+                    row_coding_workspace,
+                )
+                .optional()?;
+            Ok(workspace.map(|workspace| BotCheckWorkspace {
+                bot_id,
+                workspace,
+                created_at_ms,
+            }))
+        })
+        .await
+    }
+
+    /// Bind the bot to its one check workspace. The workspace must already be
+    /// a `kind='check'` row; a coding workspace is refused so the two kinds
+    /// can never be confused.
+    pub async fn set_bot_check_workspace(
+        &self,
+        bot_id: String,
+        workspace_id: String,
+    ) -> Result<BotCheckWorkspace, StoreError> {
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let bot_exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bots WHERE id=?1)",
+                [&bot_id],
+                |row| row.get(0),
+            )?;
+            if !bot_exists {
+                return Err(StoreError(BOT_NOT_FOUND.into()));
+            }
+            let kind: Option<String> = transaction
+                .query_row(
+                    "SELECT kind FROM coding_workspaces WHERE id=?1",
+                    [&workspace_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if kind.as_deref() != Some(CHECK_WORKSPACE_KIND) {
+                return Err(StoreError(BOT_CHECK_WORKSPACE_INVALID.into()));
+            }
+            let now = now_ms();
+            transaction.execute(
+                "INSERT INTO bot_check_workspaces(bot_id,workspace_id,created_at_ms) VALUES(?1,?2,?3)
+                 ON CONFLICT(bot_id) DO UPDATE SET workspace_id=excluded.workspace_id",
+                params![bot_id, workspace_id, now],
+            )?;
+            let created_at_ms: i64 = transaction.query_row(
+                "SELECT created_at_ms FROM bot_check_workspaces WHERE bot_id=?1",
+                [&bot_id],
+                |row| row.get(0),
+            )?;
+            let workspace = transaction.query_row(
+                &format!("SELECT {CODING_WORKSPACE_COLUMNS} FROM coding_workspaces WHERE id=?1"),
+                [&workspace_id],
+                row_coding_workspace,
+            )?;
+            transaction.commit()?;
+            Ok(BotCheckWorkspace {
+                bot_id,
+                workspace,
+                created_at_ms,
+            })
+        })
+        .await
+    }
+
+    /// Remove the bot's check-workspace mapping. The workspace row itself is
+    /// owned by the coding supervisor; the caller removes its files.
+    pub async fn delete_bot_check_workspace(&self, bot_id: String) -> Result<bool, StoreError> {
+        self.call(move |connection| {
+            let deleted = connection.execute(
+                "DELETE FROM bot_check_workspaces WHERE bot_id=?1",
+                [&bot_id],
+            )?;
+            Ok(deleted > 0)
+        })
+        .await
+    }
+
     pub async fn folder_memory_mode(
         &self,
         folder_id: String,
@@ -3476,6 +6588,12 @@ impl Store {
                 "scheduled_tasks",
                 "scheduled_task_runs",
                 "notifications",
+                "bots",
+                "bot_usage_days",
+                "bot_wakes",
+                "bot_checks",
+                "bot_check_runs",
+                "bot_check_workspaces",
                 "coding_workspaces",
                 "coding_artifacts",
             ] {
@@ -4614,8 +7732,11 @@ impl Store {
 
     pub async fn list_folders(&self) -> Result<Vec<FolderRecord>, StoreError> {
         self.call(|connection| {
+            // A bot's folder is its memory scope, not a project: it never
+            // appears in the Projects UI or a folder picker. It stays reachable
+            // by id for memory reads and writes.
             let mut statement = connection.prepare(&format!(
-                "SELECT {FOLDER_COLUMNS} FROM folders ORDER BY pinned DESC,name COLLATE NOCASE,id"
+                "SELECT {FOLDER_COLUMNS} FROM folders WHERE bot_id IS NULL ORDER BY pinned DESC,name COLLATE NOCASE,id"
             ))?;
             statement
                 .query_map([], row_folder)?
@@ -8215,6 +11336,38 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
             transaction.execute_batch(include_str!("../migrations/0025_coding_artifacts.sql"))?;
             migrated = 25;
         }
+        if migrated == 25 {
+            transaction.execute_batch(include_str!("../migrations/0026_bots.sql"))?;
+            migrated = 26;
+        }
+        if migrated == 26 {
+            transaction.execute_batch(include_str!("../migrations/0027_bot_budget.sql"))?;
+            migrated = 27;
+        }
+        if migrated == 27 {
+            transaction.execute_batch(include_str!("../migrations/0028_bot_wakes.sql"))?;
+            migrated = 28;
+        }
+        if migrated == 28 {
+            transaction.execute_batch(include_str!("../migrations/0029_bot_memory.sql"))?;
+            migrated = 29;
+        }
+        if migrated == 29 {
+            transaction.execute_batch(include_str!("../migrations/0030_bot_usage_source.sql"))?;
+            migrated = 30;
+        }
+        if migrated == 30 {
+            transaction.execute_batch(include_str!("../migrations/0031_bot_wake_leases.sql"))?;
+            migrated = 31;
+        }
+        if migrated == 31 {
+            transaction.execute_batch(include_str!("../migrations/0032_bot_wake_pacing.sql"))?;
+            migrated = 32;
+        }
+        if migrated == 32 {
+            transaction.execute_batch(include_str!("../migrations/0033_bot_checks.sql"))?;
+            migrated = 33;
+        }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
                 "No migration path exists for this database schema.".into(),
@@ -11020,6 +14173,503 @@ fn row_folder(row: &rusqlite::Row<'_>) -> rusqlite::Result<FolderRecord> {
     })
 }
 
+/// Every bot read joins its hidden folder and conversation so a half-created
+/// bot is impossible to observe. The two trailing values are derived: unread
+/// notifications for the bot conversation and the conversation's last write.
+const BOT_COLUMNS: &str = "b.id,b.name,b.icon,b.color,b.conversation_id,f.id,b.instructions,b.onboarding,b.state,b.pause_reason,b.created_at_ms,b.updated_at_ms,b.retired_at_ms,(SELECT count(*) FROM notifications n WHERE n.conversation_id=b.conversation_id AND n.read_at_ms IS NULL),c.updated_at_ms,b.daily_token_budget,b.temp_budget_extra,b.temp_budget_until_ms,b.budget_paused,b.next_wake_at_ms,b.wake_cap_per_day,(SELECT count(*) FROM bot_wakes w WHERE w.bot_id=b.id AND w.state IN ('claimed','running')),b.continuity_version,b.dream_hour,b.last_dream_at_ms,(SELECT cs.version FROM conversation_summaries cs WHERE cs.conversation_id=b.conversation_id AND cs.branch_id=c.selected_branch_id),(SELECT cs.updated_at_ms FROM conversation_summaries cs WHERE cs.conversation_id=b.conversation_id AND cs.branch_id=c.selected_branch_id),(SELECT cs.through_message_id FROM conversation_summaries cs WHERE cs.conversation_id=b.conversation_id AND cs.branch_id=c.selected_branch_id),b.model_connection_id,b.model_id,b.idle_wake_streak";
+
+fn row_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotRecord> {
+    Ok(BotRecord {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        icon: row.get(2)?,
+        color: row.get(3)?,
+        conversation_id: row.get(4)?,
+        folder_id: row.get(5)?,
+        instructions: row.get(6)?,
+        onboarding: row.get(7)?,
+        state: row.get(8)?,
+        pause_reason: row.get(9)?,
+        created_at_ms: row.get(10)?,
+        updated_at_ms: row.get(11)?,
+        retired_at_ms: row.get(12)?,
+        unread_count: row.get(13)?,
+        last_activity_at_ms: row.get(14)?,
+        daily_token_budget: row.get(15)?,
+        temp_budget_extra: row.get(16)?,
+        temp_budget_until_ms: row.get(17)?,
+        budget_paused: row.get::<_, i64>(18)? != 0,
+        // The store cannot know the owner's local day; the server fills these
+        // three fields from `bot_budget` at the HTTP boundary.
+        usage_today: 0,
+        allowance_today: 0,
+        remaining_today: 0,
+        unmetered_today: 0,
+        next_wake_at_ms: row.get(19)?,
+        wake_cap_per_day: row.get(20)?,
+        wakes_today: 0,
+        wake_running: row.get::<_, i64>(21)? != 0,
+        continuity_version: row.get(22)?,
+        dream_hour: row.get(23)?,
+        last_dream_at_ms: row.get(24)?,
+        summary_version: row.get::<_, Option<i64>>(25)?.unwrap_or(0),
+        summary_updated_at_ms: row.get(26)?,
+        summary_through_message_id: row.get(27)?,
+        model_connection_id: row.get(28)?,
+        model_id: row.get(29)?,
+        idle_wake_streak: row.get(30)?,
+    })
+}
+
+fn bot_select(where_clause: &str, order: &str) -> String {
+    format!(
+        "SELECT {BOT_COLUMNS} FROM bots b JOIN folders f ON f.bot_id=b.id JOIN conversations c ON c.id=b.conversation_id {where_clause} {order}"
+    )
+}
+
+/// The wake payload columns, in the exact order `row_bot_wake` reads them.
+const BOT_WAKE_COLUMNS: &str = "id,bot_id,trigger,reason,state,scheduled_for_ms,claimed_at_ms,started_at_ms,heartbeat_at_ms,finished_at_ms,run_id,error_code,error_message,created_at_ms,lease_token";
+
+fn row_bot_wake(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotWakeRecord> {
+    Ok(BotWakeRecord {
+        id: row.get(0)?,
+        bot_id: row.get(1)?,
+        trigger: row.get(2)?,
+        reason: row.get(3)?,
+        state: row.get(4)?,
+        scheduled_for_ms: row.get(5)?,
+        claimed_at_ms: row.get(6)?,
+        started_at_ms: row.get(7)?,
+        heartbeat_at_ms: row.get(8)?,
+        finished_at_ms: row.get(9)?,
+        run_id: row.get(10)?,
+        error_code: row.get(11)?,
+        error_message: row.get(12)?,
+        created_at_ms: row.get(13)?,
+        lease_token: row.get(14)?,
+    })
+}
+
+/// The check payload columns, in the exact order `row_bot_check` reads them.
+const BOT_CHECK_COLUMNS: &str = "id,bot_id,name,script_path,interval_seconds,condition,state,next_run_at_ms,last_run_at_ms,last_exit_code,last_output_digest,consecutive_failures,created_at_ms,updated_at_ms";
+
+fn row_bot_check(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotCheck> {
+    Ok(BotCheck {
+        id: row.get(0)?,
+        bot_id: row.get(1)?,
+        name: row.get(2)?,
+        script_path: row.get(3)?,
+        interval_seconds: row.get(4)?,
+        condition: row.get(5)?,
+        state: row.get(6)?,
+        next_run_at_ms: row.get(7)?,
+        last_run_at_ms: row.get(8)?,
+        last_exit_code: row.get(9)?,
+        last_output_digest: row.get(10)?,
+        consecutive_failures: row.get(11)?,
+        created_at_ms: row.get(12)?,
+        updated_at_ms: row.get(13)?,
+    })
+}
+
+/// The check-run payload columns, in the exact order `row_bot_check_run`
+/// reads them.
+const BOT_CHECK_RUN_COLUMNS: &str = "id,check_id,started_at_ms,finished_at_ms,exit_code,output_digest,output_excerpt,outcome,wake_id,error_code,error_message";
+
+fn row_bot_check_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotCheckRun> {
+    Ok(BotCheckRun {
+        id: row.get(0)?,
+        check_id: row.get(1)?,
+        started_at_ms: row.get(2)?,
+        finished_at_ms: row.get(3)?,
+        exit_code: row.get(4)?,
+        output_digest: row.get(5)?,
+        output_excerpt: row.get(6)?,
+        outcome: row.get(7)?,
+        wake_id: row.get(8)?,
+        error_code: row.get(9)?,
+        error_message: row.get(10)?,
+    })
+}
+
+/// Clear the display time when the settled wake was the bot's next wake. The
+/// subquery keeps this correct without loading the bot row first.
+fn clear_next_wake_for_settled(
+    transaction: &rusqlite::Transaction<'_>,
+    wake_id: &str,
+) -> Result<(), StoreError> {
+    transaction.execute(
+        "UPDATE bots SET next_wake_at_ms=NULL,next_wake_reason=NULL,next_wake_trigger=NULL
+         WHERE id=(SELECT bot_id FROM bot_wakes WHERE id=?1)
+           AND next_wake_at_ms=(SELECT scheduled_for_ms FROM bot_wakes WHERE id=?1)",
+        [wake_id],
+    )?;
+    Ok(())
+}
+
+/// A new reason never replaces the one it coalesces with; the open wake keeps
+/// both, bounded to the schema's 2,000 characters.
+fn merge_wake_reason(existing: &str, addition: &str) -> String {
+    let joined = format!("{} · {}", existing.trim(), addition.trim());
+    joined.chars().take(MAX_BOT_WAKE_REASON_CHARS).collect()
+}
+
+fn validate_wake_trigger(trigger: &str) -> Result<(), StoreError> {
+    if BOT_WAKE_TRIGGERS.contains(&trigger) {
+        Ok(())
+    } else {
+        Err(StoreError(BOT_WAKE_TRIGGER_INVALID.into()))
+    }
+}
+
+fn validate_wake_reason(reason: &str) -> Result<String, StoreError> {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() || char_len(trimmed) > MAX_BOT_WAKE_REASON_CHARS {
+        return Err(StoreError(BOT_WAKE_REASON_INVALID.into()));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_bot_check_name(name: &str) -> Result<String, StoreError> {
+    let name = name.trim();
+    let length = char_len(name);
+    if length == 0
+        || length > MAX_BOT_CHECK_NAME_CHARS
+        || name.chars().any(|character| character.is_control())
+    {
+        return Err(StoreError(BOT_CHECK_NAME_INVALID.into()));
+    }
+    Ok(name.to_owned())
+}
+
+fn validate_bot_check_interval(interval_seconds: i64) -> Result<(), StoreError> {
+    if (MIN_BOT_CHECK_INTERVAL_SECONDS..=MAX_BOT_CHECK_INTERVAL_SECONDS).contains(&interval_seconds)
+    {
+        Ok(())
+    } else {
+        Err(StoreError(BOT_CHECK_INTERVAL_INVALID.into()))
+    }
+}
+
+fn validate_bot_check_condition(condition: &str) -> Result<(), StoreError> {
+    if BOT_CHECK_CONDITIONS.contains(&condition) {
+        Ok(())
+    } else {
+        Err(StoreError(BOT_CHECK_CONDITION_INVALID.into()))
+    }
+}
+
+fn validate_bot_check_state(state: &str) -> Result<(), StoreError> {
+    if BOT_CHECK_STATES.contains(&state) {
+        Ok(())
+    } else {
+        Err(StoreError(BOT_CHECK_STATE_INVALID.into()))
+    }
+}
+
+/// The one script path a check may use. It is derived from the check id, so a
+/// model-supplied path can never reach outside the workspace.
+fn bot_check_script_path(id: &str) -> String {
+    format!("checks/{id}.sh")
+}
+
+fn validate_bot_check_script_path(id: &str, path: &str) -> Result<String, StoreError> {
+    let expected = bot_check_script_path(id);
+    if path != expected
+        || char_len(path) > MAX_BOT_CHECK_SCRIPT_PATH_CHARS
+        || path.chars().any(|character| character.is_control())
+    {
+        return Err(StoreError(BOT_CHECK_SCRIPT_PATH_INVALID.into()));
+    }
+    Ok(path.to_owned())
+}
+
+/// The stored excerpt is bounded at 2 KiB. The runner already sanitizes and
+/// truncates; the store repeats the bound so a caller cannot grow a run row
+/// without limit.
+fn bounded_bot_check_excerpt(excerpt: Option<String>) -> Option<String> {
+    excerpt.map(|text| {
+        if text.len() <= MAX_BOT_CHECK_EXCERPT_BYTES {
+            return text;
+        }
+        let mut end = MAX_BOT_CHECK_EXCERPT_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text[..end].to_owned()
+    })
+}
+
+/// A parked successor wake `(scheduled_for_ms, reason, trigger)`, stored on the
+/// bot while its current wake is running.
+type WakePlan = (i64, String, String);
+
+/// The bot row a settled wake reads to materialize its parked successor.
+type WakePlanRow = (
+    String,
+    String,
+    i64,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+);
+
+/// The no-progress backoff: five minutes, doubling per consecutive idle wake,
+/// capped at six hours. The exponent is clamped at seven because 5 min × 2^7
+/// already exceeds the cap. A streak of zero adds no delay, so the first
+/// productive wake after a busy spell schedules exactly what the model asked.
+const BOT_IDLE_WAKE_BACKOFF_BASE_MS: i64 = 5 * 60 * 1000;
+const BOT_IDLE_WAKE_BACKOFF_CAP_MS: i64 = 6 * 60 * 60 * 1000;
+
+fn idle_wake_backoff_ms(streak: i64) -> i64 {
+    if streak <= 0 {
+        return 0;
+    }
+    let exponent = u32::try_from(streak.min(7)).unwrap_or(7);
+    BOT_IDLE_WAKE_BACKOFF_BASE_MS
+        .saturating_mul(1i64 << exponent)
+        .min(BOT_IDLE_WAKE_BACKOFF_CAP_MS)
+}
+
+/// The wake cap, the wakes already created on this local day, and the parked
+/// successor plan if one exists. One query keeps the three readings coherent.
+fn bot_wake_cap_and_plan(
+    transaction: &rusqlite::Transaction<'_>,
+    bot_id: &str,
+    day_start_ms: i64,
+    day_end_ms: i64,
+) -> Result<(i64, i64, Option<WakePlan>), StoreError> {
+    let (cap, created_today, at, reason, trigger): (
+        i64,
+        i64,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    ) = transaction.query_row(
+        "SELECT b.wake_cap_per_day,
+                    (SELECT count(*) FROM bot_wakes w
+                     WHERE w.bot_id=b.id AND w.created_at_ms>=?2 AND w.created_at_ms<?3),
+                    b.next_wake_at_ms,b.next_wake_reason,b.next_wake_trigger
+             FROM bots b WHERE b.id=?1",
+        params![bot_id, day_start_ms, day_end_ms],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
+    )?;
+    let plan = match (at, reason, trigger) {
+        (Some(at), Some(reason), Some(trigger)) => Some((at, reason, trigger)),
+        _ => None,
+    };
+    Ok((cap, created_today, plan))
+}
+
+/// Turn a parked successor into the bot's one queued wake when the running
+/// wake settles. The plan is consumed exactly once, inside the same transaction
+/// that makes the finished wake terminal, so a crash cannot materialize it
+/// twice. A bot that is no longer active discards its plan.
+///
+/// The successor is never earlier than the bot's no-progress backoff, computed
+/// from the streak the settle just wrote. A longer interval the model asked for
+/// is kept; only an earlier one is pushed out.
+fn materialize_wake_plan(
+    transaction: &rusqlite::Transaction<'_>,
+    finished_wake_id: &str,
+) -> Result<(), StoreError> {
+    let row: Option<WakePlanRow> = transaction
+        .query_row(
+            "SELECT b.id,b.state,b.idle_wake_streak,b.next_wake_at_ms,b.next_wake_reason,b.next_wake_trigger
+             FROM bots b JOIN bot_wakes w ON w.bot_id=b.id WHERE w.id=?1",
+            [finished_wake_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((bot_id, bot_state, idle_wake_streak, at, reason, trigger)) = row else {
+        return Ok(());
+    };
+    let (Some(at), Some(reason), Some(trigger)) = (at, reason, trigger) else {
+        return Ok(());
+    };
+    if bot_state != "active" {
+        transaction.execute(
+            "UPDATE bots SET next_wake_reason=NULL,next_wake_trigger=NULL,
+                next_wake_at_ms=CASE WHEN next_wake_at_ms=?2 THEN NULL ELSE next_wake_at_ms END
+             WHERE id=?1",
+            params![bot_id, at],
+        )?;
+        return Ok(());
+    }
+    let now = now_ms();
+    let at = at.max(now.saturating_add(idle_wake_backoff_ms(idle_wake_streak)));
+    transaction.execute(
+        "UPDATE bots SET next_wake_reason=NULL,next_wake_trigger=NULL WHERE id=?1",
+        [&bot_id],
+    )?;
+    let open: Option<(String, String, i64)> = transaction
+        .query_row(
+            "SELECT id,reason,scheduled_for_ms FROM bot_wakes
+             WHERE bot_id=?1 AND state IN ('queued','claimed','running')
+             ORDER BY created_at_ms,rowid LIMIT 1",
+            [&bot_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let scheduled = if let Some((id, existing_reason, existing_at)) = open {
+        let merged = merge_wake_reason(&existing_reason, &reason);
+        transaction.execute(
+            "UPDATE bot_wakes SET reason=?2,scheduled_for_ms=?3 WHERE id=?1",
+            params![id, merged, existing_at.min(at)],
+        )?;
+        existing_at.min(at)
+    } else {
+        let id = Uuid::new_v4().to_string();
+        transaction.execute(
+            "INSERT INTO bot_wakes(id,bot_id,trigger,reason,state,scheduled_for_ms,created_at_ms) VALUES(?1,?2,?3,?4,'queued',?5,?6)",
+            params![id, bot_id, trigger, reason, at, now],
+        )?;
+        at
+    };
+    transaction.execute(
+        "UPDATE bots SET next_wake_at_ms=CASE
+             WHEN next_wake_at_ms IS NULL OR next_wake_at_ms>?2 THEN ?2
+             ELSE next_wake_at_ms END
+         WHERE id=?1",
+        params![bot_id, scheduled],
+    )?;
+    Ok(())
+}
+
+fn validate_bot_name(raw: &str) -> Result<String, StoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || char_len(trimmed) > MAX_BOT_NAME_CHARS {
+        return Err(StoreError(BOT_NAME_INVALID.into()));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_bot_token_budget(value: i64) -> Result<i64, StoreError> {
+    if !(0..=MAX_BOT_TOKEN_BUDGET).contains(&value) {
+        return Err(StoreError(BOT_BUDGET_INVALID.into()));
+    }
+    Ok(value)
+}
+
+/// The daily wake ceiling is owner-set but bounded: a value below one would
+/// stop the bot silently, and above 288 would ask for more than the five-minute
+/// floor can deliver in a day.
+pub fn validate_bot_wake_cap(value: i64) -> Result<i64, StoreError> {
+    if (MIN_BOT_WAKE_CAP_PER_DAY..=MAX_BOT_WAKE_CAP_PER_DAY).contains(&value) {
+        Ok(value)
+    } else {
+        Err(StoreError(BOT_WAKE_CAP_INVALID.into()))
+    }
+}
+
+fn bot_folder_name(name: &str) -> String {
+    format!("{BOT_FOLDER_PREFIX}{name}")
+}
+
+fn bot_name_taken(transaction: &rusqlite::Transaction<'_>, name: &str) -> Result<bool, StoreError> {
+    Ok(transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bots WHERE state<>'retired' AND name=?1 COLLATE NOCASE)",
+        [name],
+        |row| row.get(0),
+    )?)
+}
+
+fn bot_name_taken_by_other(
+    transaction: &rusqlite::Transaction<'_>,
+    name: &str,
+    bot_id: &str,
+) -> Result<bool, StoreError> {
+    Ok(transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bots WHERE state<>'retired' AND name=?1 COLLATE NOCASE AND id<>?2)",
+        params![name, bot_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// The canonical folder name, with a numeric suffix only when an unrelated
+/// project or another bot's folder already owns `Bot · <name>`. Folders share a
+/// global unique name, while bot names are unique only among non-retired bots,
+/// so a reused retired name can legitimately need this fallback.
+fn free_bot_folder_name(
+    transaction: &rusqlite::Transaction<'_>,
+    name: &str,
+    own_folder_id: Option<&str>,
+) -> Result<String, StoreError> {
+    let folder_id = own_folder_id.unwrap_or_default();
+    for index in 1..=100 {
+        let candidate = if index == 1 {
+            bot_folder_name(name)
+        } else {
+            format!("{} ({index})", bot_folder_name(name))
+        };
+        let taken: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM folders WHERE name=?1 AND (?2='' OR id<>?2))",
+            params![candidate, folder_id],
+            |row| row.get(0),
+        )?;
+        if !taken {
+            return Ok(candidate);
+        }
+    }
+    Err(StoreError(BOT_NAME_TAKEN.into()))
+}
+
+/// The first free `Eggbot`, `Eggbot 2`, ... name. Bot names are unique
+/// among non-retired bots only, so a retired name can be reused.
+fn next_default_bot_name(transaction: &rusqlite::Transaction<'_>) -> Result<String, StoreError> {
+    for index in 1..=100 {
+        let candidate = if index == 1 {
+            "Eggbot".to_owned()
+        } else {
+            format!("Eggbot {index}")
+        };
+        if !bot_name_taken(transaction, &candidate)? {
+            return Ok(candidate);
+        }
+    }
+    Err(StoreError(BOT_LIMIT_REACHED.into()))
+}
+
+/// Suffix a re-enlisted bot's name when a live bot took it while it was
+/// retired. Keeping the invariant (unique among non-retired) matters more than
+/// keeping the exact string, and the owner sees the new name immediately.
+fn free_bot_name(
+    transaction: &rusqlite::Transaction<'_>,
+    preferred: &str,
+    bot_id: &str,
+) -> Result<String, StoreError> {
+    if !bot_name_taken_by_other(transaction, preferred, bot_id)? {
+        return Ok(preferred.to_owned());
+    }
+    for index in 2..=100 {
+        let suffix = format!(" {index}");
+        let keep = MAX_BOT_NAME_CHARS.saturating_sub(suffix.chars().count());
+        let base: String = preferred.chars().take(keep).collect();
+        let candidate = format!("{}{suffix}", base.trim_end());
+        if !bot_name_taken_by_other(transaction, &candidate, bot_id)? {
+            return Ok(candidate);
+        }
+    }
+    Err(StoreError(BOT_NAME_TAKEN.into()))
+}
+
 /// `^[a-z][a-z0-9-]{0,31}$`. The store validates shape only; the client owns
 /// the renderable catalog and falls back on an unknown but well-formed key.
 fn valid_project_key(value: &str) -> bool {
@@ -11866,6 +15516,250 @@ mod tests {
             )
             .unwrap();
         assert_eq!(column_default, "1");
+    }
+
+    #[tokio::test]
+    async fn schema_thirty_upgrades_a_running_wake_without_failing_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v30.sqlite3");
+        let connection = open_connection(&path).unwrap();
+        // The fixture inserts the conversation and its branch as one pair; the
+        // FKs are checked once the pair exists, and the store reopens after.
+        connection
+            .pragma_update(None, "foreign_keys", false)
+            .unwrap();
+        for migration in [
+            include_str!("../migrations/0001_initial.sql"),
+            include_str!("../migrations/0002_message_branches.sql"),
+            include_str!("../migrations/0003_search_organization_drafts.sql"),
+            include_str!("../migrations/0004_attachments.sql"),
+            include_str!("../migrations/0005_web_evidence.sql"),
+            include_str!("../migrations/0006_conversation_instructions.sql"),
+            include_str!("../migrations/0007_run_instructions_snapshot.sql"),
+            include_str!("../migrations/0008_web_search_defaults.sql"),
+            include_str!("../migrations/0009_scoped_memory.sql"),
+            include_str!("../migrations/0010_memory_extraction.sql"),
+            include_str!("../migrations/0011_research_bundles.sql"),
+            include_str!("../migrations/0012_conversation_model_ui.sql"),
+            include_str!("../migrations/0013_widget_snapshots.sql"),
+            include_str!("../migrations/0014_conversation_model_plugins.sql"),
+            include_str!("../migrations/0015_project_identity_and_instructions.sql"),
+            include_str!("../migrations/0016_evidence_grounded_writes.sql"),
+            include_str!("../migrations/0017_consolidation_and_summary_drift.sql"),
+            include_str!("../migrations/0018_attachment_kinds_and_limits.sql"),
+            include_str!("../migrations/0019_scheduled_tasks.sql"),
+            include_str!("../migrations/0020_library_assets.sql"),
+            include_str!("../migrations/0021_attachment_extraction.sql"),
+            include_str!("../migrations/0022_model_plugins_default_on.sql"),
+            include_str!("../migrations/0023_coding_workspaces.sql"),
+            include_str!("../migrations/0024_coding_codegg.sql"),
+            include_str!("../migrations/0025_coding_artifacts.sql"),
+            include_str!("../migrations/0026_bots.sql"),
+            include_str!("../migrations/0027_bot_budget.sql"),
+            include_str!("../migrations/0028_bot_wakes.sql"),
+            include_str!("../migrations/0029_bot_memory.sql"),
+            include_str!("../migrations/0030_bot_usage_source.sql"),
+        ] {
+            connection.execute_batch(migration).unwrap();
+        }
+        let before: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(before, 30, "the fixture stops one schema short");
+        let now = now_ms();
+        connection
+            .execute(
+                "INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id) VALUES('conv-lease','lease chat',?1,?1,'branch-lease')",
+                [now],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES('branch-lease','conv-lease','Main',NULL,?1)",
+                [now],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO bots(id,name,conversation_id,state,created_at_ms,updated_at_ms)
+                 VALUES('bot-lease','Lease','conv-lease','active',?1,?1)",
+                [now],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO bot_wakes(id,bot_id,trigger,reason,state,scheduled_for_ms,claimed_at_ms,started_at_ms,run_id,created_at_ms)
+                 VALUES('wake-lease','bot-lease','timer','In flight.','running',?1,?1,?1,NULL,?1)",
+                [now],
+            )
+            .unwrap();
+        drop(connection);
+
+        let store = Store::open(path).await.unwrap();
+        assert!(store.integrity_check().await.unwrap());
+        let wake = store
+            .get_bot_wake("wake-lease".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wake.state, "running");
+        assert_eq!(
+            wake.heartbeat_at_ms,
+            Some(now),
+            "the upgrade seeds the heartbeat from the start it recorded"
+        );
+        assert_eq!(wake.lease_token, 0, "a pre-lease claim reads token zero");
+        assert!(
+            store
+                .running_bot_wakes_past_lease(now, 5 * 60 * 1000, 2 * 60 * 60 * 1000)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the first watchdog pass after the upgrade must not fail a live wake"
+        );
+
+        let connection = open_connection(store.path()).unwrap();
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let index_count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='bot_wakes_lease'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index_count, 1);
+    }
+
+    #[tokio::test]
+    async fn schema_thirty_one_backfills_the_wake_ceiling_and_adds_wake_pacing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v31.sqlite3");
+        let connection = open_connection(&path).unwrap();
+        connection
+            .pragma_update(None, "foreign_keys", false)
+            .unwrap();
+        for migration in [
+            include_str!("../migrations/0001_initial.sql"),
+            include_str!("../migrations/0002_message_branches.sql"),
+            include_str!("../migrations/0003_search_organization_drafts.sql"),
+            include_str!("../migrations/0004_attachments.sql"),
+            include_str!("../migrations/0005_web_evidence.sql"),
+            include_str!("../migrations/0006_conversation_instructions.sql"),
+            include_str!("../migrations/0007_run_instructions_snapshot.sql"),
+            include_str!("../migrations/0008_web_search_defaults.sql"),
+            include_str!("../migrations/0009_scoped_memory.sql"),
+            include_str!("../migrations/0010_memory_extraction.sql"),
+            include_str!("../migrations/0011_research_bundles.sql"),
+            include_str!("../migrations/0012_conversation_model_ui.sql"),
+            include_str!("../migrations/0013_widget_snapshots.sql"),
+            include_str!("../migrations/0014_conversation_model_plugins.sql"),
+            include_str!("../migrations/0015_project_identity_and_instructions.sql"),
+            include_str!("../migrations/0016_evidence_grounded_writes.sql"),
+            include_str!("../migrations/0017_consolidation_and_summary_drift.sql"),
+            include_str!("../migrations/0018_attachment_kinds_and_limits.sql"),
+            include_str!("../migrations/0019_scheduled_tasks.sql"),
+            include_str!("../migrations/0020_library_assets.sql"),
+            include_str!("../migrations/0021_attachment_extraction.sql"),
+            include_str!("../migrations/0022_model_plugins_default_on.sql"),
+            include_str!("../migrations/0023_coding_workspaces.sql"),
+            include_str!("../migrations/0024_coding_codegg.sql"),
+            include_str!("../migrations/0025_coding_artifacts.sql"),
+            include_str!("../migrations/0026_bots.sql"),
+            include_str!("../migrations/0027_bot_budget.sql"),
+            include_str!("../migrations/0028_bot_wakes.sql"),
+            include_str!("../migrations/0029_bot_memory.sql"),
+            include_str!("../migrations/0030_bot_usage_source.sql"),
+            include_str!("../migrations/0031_bot_wake_leases.sql"),
+        ] {
+            connection.execute_batch(migration).unwrap();
+        }
+        let before: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(before, 31, "the fixture stops one schema short");
+        let now = now_ms();
+        connection
+            .execute(
+                "INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id) VALUES('conv-pacing','pacing chat',?1,?1,'branch-pacing')",
+                [now],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES('branch-pacing','conv-pacing','Main',NULL,?1)",
+                [now],
+            )
+            .unwrap();
+        // The old default: migration 0028 gives every bot 48 and there was no
+        // control, so the upgrade treats every 48 as the default.
+        connection
+            .execute(
+                "INSERT INTO bots(id,name,conversation_id,state,created_at_ms,updated_at_ms)
+                 VALUES('bot-pacing','Legacy','conv-pacing','active',?1,?1)",
+                [now],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO folders(id,name,created_at_ms,memory_mode,pinned,icon,color,instructions,bot_id)
+                 VALUES('folder-pacing','Bot · Legacy',?1,'inherit_global',0,'sparkles','slate',NULL,'bot-pacing')",
+                [now],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO bot_wakes(id,bot_id,trigger,reason,state,scheduled_for_ms,created_at_ms)
+                 VALUES('wake-pacing','bot-pacing','timer','Queued before the upgrade.','queued',?1,?1)",
+                [now],
+            )
+            .unwrap();
+        drop(connection);
+
+        let store = Store::open(path).await.unwrap();
+        assert!(store.integrity_check().await.unwrap());
+        let bot = store
+            .get_bot("bot-pacing".into())
+            .await
+            .unwrap()
+            .expect("the populated bot survives the upgrade");
+        assert_eq!(
+            bot.wake_cap_per_day, DEFAULT_BOT_WAKE_CAP_PER_DAY,
+            "the old 48 default is backfilled to 288"
+        );
+        assert_eq!(bot.wake_cap_per_day, 288);
+        assert_eq!(bot.idle_wake_streak, 0);
+        let wake = store
+            .get_bot_wake("wake-pacing".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wake.state, "queued");
+        assert_eq!(wake.lease_token, 0);
+
+        let connection = open_connection(store.path()).unwrap();
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let productive: i64 = connection
+            .query_row(
+                "SELECT productive FROM bot_wakes WHERE id='wake-pacing'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(productive, 0, "an existing wake is not retroactively busy");
+        let columns: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('bots') WHERE name='idle_wake_streak'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 1);
     }
 
     #[tokio::test]
@@ -19623,8 +23517,8 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(version, 25);
-        assert_eq!(SCHEMA_VERSION, 25);
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(SCHEMA_VERSION, 33);
         let violations: i64 = store
             .call(|connection| {
                 Ok(connection.query_row(
@@ -19636,6 +23530,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(violations, 0, "the additive migration keeps every FK valid");
+
+        // Bots 0026 is additive: every pre-existing project keeps bot_id NULL
+        // and the partial unique index exists after the real migration path.
+        let (legacy_bot_links, index_sql): (i64, String) = store
+            .call(|connection| {
+                Ok((
+                    connection.query_row(
+                        "SELECT count(*) FROM folders WHERE bot_id IS NOT NULL",
+                        [],
+                        |row| row.get(0),
+                    )?,
+                    connection.query_row(
+                        "SELECT sql FROM sqlite_master WHERE type='index' AND name='folders_bot'",
+                        [],
+                        |row| row.get(0),
+                    )?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(legacy_bot_links, 0);
+        assert!(index_sql.contains("WHERE bot_id IS NOT NULL"));
 
         let conversation = store
             .get_conversation("chat".into())
@@ -19676,8 +23592,8 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(version, 25);
-        assert_eq!(SCHEMA_VERSION, 25);
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(SCHEMA_VERSION, 33);
         let violations: i64 = store
             .call(|connection| {
                 Ok(connection.query_row(
@@ -19846,8 +23762,8 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(version, 25);
-        assert_eq!(SCHEMA_VERSION, 25);
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(SCHEMA_VERSION, 33);
         let violations: i64 = store
             .call(|connection| {
                 Ok(connection.query_row(
@@ -20459,7 +24375,7 @@ mod tests {
                 .unwrap(),
             SCHEMA_VERSION
         );
-        assert_eq!(SCHEMA_VERSION, 25);
+        assert_eq!(SCHEMA_VERSION, 33);
         let items = store.list_memories(MemoryQuery::default()).await.unwrap();
         assert_eq!(items.len(), 2, "no memory is lost by migration 0017");
         let active = items
@@ -22312,6 +26228,2850 @@ mod tests {
                 .unwrap()
                 .map(|event| event.event),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_create_writes_conversation_folder_link_bot_and_seed_in_one_transaction() {
+        let (_directory, store) = new_store().await;
+        let ordinary = store.create_folder("Ordinary".into()).await.unwrap();
+        let bot = store.create_bot(Some("Scout".into())).await.unwrap();
+
+        assert_eq!(bot.name, "Scout");
+        assert_eq!(bot.icon, DEFAULT_BOT_ICON);
+        assert_eq!(bot.color, DEFAULT_BOT_COLOR);
+        assert_eq!(bot.state, "active");
+        assert_eq!(bot.onboarding, "pending");
+        assert!(bot.pause_reason.is_none());
+        assert!(bot.retired_at_ms.is_none());
+        assert_eq!(bot.unread_count, 0);
+        assert!(bot.last_activity_at_ms.is_some());
+
+        // The conversation exists with a manual title, one branch and the
+        // seeded assistant message at the branch tip.
+        let detail = store
+            .get_conversation(bot.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.conversation.title, "Scout");
+        assert_eq!(
+            detail.conversation.folder_id.as_deref(),
+            Some(bot.folder_id.as_str())
+        );
+        assert_eq!(detail.messages.len(), 1);
+        assert_eq!(detail.messages[0].role, "assistant");
+        assert!(detail.messages[0].content_json.contains("call me"));
+        assert!(detail.messages[0].content_json.contains("short profile"));
+        assert!(detail.messages[0].content_json.contains("tasks"));
+        assert_eq!(detail.branches.len(), 1);
+        assert_eq!(
+            detail.branches[0].tip_message_id.as_deref(),
+            Some(detail.messages[0].id.as_str())
+        );
+        // `begin_run` must never replace the name the owner chose.
+        drop(begin(&store, &bot.conversation_id).await);
+        assert_eq!(
+            store
+                .get_conversation(bot.conversation_id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .conversation
+                .title,
+            "Scout"
+        );
+
+        // The folder is the bot's memory scope and stays out of the Projects
+        // list; an ordinary project keeps `bot_id` NULL.
+        let folders = store.list_folders().await.unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].id, ordinary.id);
+        let connection = open_connection(store.path()).unwrap();
+        let (name, memory_mode, folder_bot): (String, String, Option<String>) = connection
+            .query_row(
+                "SELECT name,memory_mode,bot_id FROM folders WHERE id=?1",
+                [&bot.folder_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(name, format!("{BOT_FOLDER_PREFIX}Scout"));
+        assert_eq!(memory_mode, "inherit_global");
+        assert_eq!(folder_bot.as_deref(), Some(bot.id.as_str()));
+        let ordinary_bot: Option<String> = connection
+            .query_row(
+                "SELECT bot_id FROM folders WHERE id=?1",
+                [&ordinary.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(ordinary_bot.is_none());
+        let linked: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM conversation_folders WHERE conversation_id=?1 AND folder_id=?2",
+                params![bot.conversation_id, bot.folder_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(linked, 1);
+
+        // The partial unique index exists and refuses a second folder for the
+        // same bot while leaving ordinary folders unconstrained.
+        let index_sql: String = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='folders_bot'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(index_sql.contains("WHERE bot_id IS NOT NULL"));
+        assert!(
+            connection
+                .execute(
+                    "INSERT INTO folders(id,name,created_at_ms,memory_mode,pinned,icon,color,instructions,bot_id) VALUES('dup-folder','Bot · Other',0,'project_only',0,'folder','slate',NULL,?1)",
+                    [&bot.id],
+                )
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_default_names_skip_taken_names_and_duplicates_are_refused() {
+        let (_directory, store) = new_store().await;
+        let first = store.create_bot(None).await.unwrap();
+        assert_eq!(first.name, "Eggbot");
+        let second = store.create_bot(None).await.unwrap();
+        assert_eq!(second.name, "Eggbot 2");
+
+        // Uniqueness is case-insensitive and applies only to non-retired bots.
+        let duplicate = store.create_bot(Some("eggbot".into())).await.unwrap_err();
+        assert_eq!(duplicate.0, BOT_NAME_TAKEN);
+        assert_eq!(
+            store.create_bot(Some("   ".into())).await.unwrap_err().0,
+            BOT_NAME_INVALID
+        );
+        assert_eq!(
+            store
+                .create_bot(Some("x".repeat(MAX_BOT_NAME_CHARS + 1)))
+                .await
+                .unwrap_err()
+                .0,
+            BOT_NAME_INVALID
+        );
+
+        store.retire_bot(second.id.clone()).await.unwrap();
+        let third = store.create_bot(Some("Eggbot 2".into())).await.unwrap();
+        assert_eq!(third.name, "Eggbot 2");
+        let fourth = store.create_bot(None).await.unwrap();
+        assert_eq!(fourth.name, "Eggbot 3");
+    }
+
+    #[tokio::test]
+    async fn bot_cap_counts_active_and_paused_but_not_retired() {
+        let (_directory, store) = new_store().await;
+        let alpha = store.create_bot(Some("Alpha".into())).await.unwrap();
+        let beta = store.create_bot(Some("Beta".into())).await.unwrap();
+        let gamma = store.create_bot(Some("Gamma".into())).await.unwrap();
+
+        // A paused bot still consumes a slot.
+        store.pause_bot(beta.id.clone(), None).await.unwrap();
+        let refused = store.create_bot(Some("Delta".into())).await.unwrap_err();
+        assert_eq!(refused.0, BOT_LIMIT_REACHED);
+
+        // Retiring frees the slot; re-enlisting needs it back.
+        store.retire_bot(gamma.id.clone()).await.unwrap();
+        let delta = store.create_bot(Some("Delta".into())).await.unwrap();
+        assert_eq!(delta.name, "Delta");
+        let restored = store.reenlist_bot(gamma.id.clone()).await.unwrap_err();
+        assert_eq!(restored.0, BOT_LIMIT_REACHED);
+        assert_eq!(
+            store.get_bot(gamma.id).await.unwrap().unwrap().state,
+            "retired"
+        );
+        assert_eq!(
+            store.get_bot(alpha.id).await.unwrap().unwrap().state,
+            "active"
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_retire_keeps_every_row_and_reenlist_restores_identity() {
+        let (_directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Scout".into())).await.unwrap();
+        store
+            .create_memory(memory_input(
+                "project",
+                Some(&bot.folder_id),
+                "profile",
+                "Owner profile",
+                "The owner builds local-first software.",
+                true,
+            ))
+            .await
+            .unwrap();
+
+        let retired = store.retire_bot(bot.id.clone()).await.unwrap();
+        assert_eq!(retired.state, "retired");
+        assert!(retired.retired_at_ms.is_some());
+        assert!(retired.pause_reason.is_none());
+        // Retirement is a state, never a delete.
+        assert!(store.get_bot(bot.id.clone()).await.unwrap().is_some());
+        assert!(
+            store
+                .get_conversation(bot.conversation_id.clone())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            store
+                .list_memories(MemoryQuery {
+                    folder_id: Some(bot.folder_id.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            store
+                .retire_bot(bot.id.clone())
+                .await
+                .unwrap()
+                .retired_at_ms
+                .is_some()
+        );
+
+        let restored = store.reenlist_bot(bot.id.clone()).await.unwrap();
+        assert_eq!(restored.state, "active");
+        assert!(restored.retired_at_ms.is_none());
+        assert!(restored.pause_reason.is_none());
+        assert_eq!(restored.name, "Scout");
+        assert_eq!(restored.folder_id, bot.folder_id);
+        assert_eq!(
+            store
+                .list_memories(MemoryQuery {
+                    folder_id: Some(bot.folder_id),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_reenlist_suffixes_a_name_taken_while_retired() {
+        let (_directory, store) = new_store().await;
+        let first = store.create_bot(Some("Scout".into())).await.unwrap();
+        store.retire_bot(first.id.clone()).await.unwrap();
+        let second = store.create_bot(Some("Scout".into())).await.unwrap();
+        assert_eq!(second.name, "Scout");
+
+        let restored = store.reenlist_bot(first.id.clone()).await.unwrap();
+        assert_eq!(restored.state, "active");
+        assert_eq!(restored.name, "Scout 2");
+        let connection = open_connection(store.path()).unwrap();
+        let folder_name: String = connection
+            .query_row(
+                "SELECT name FROM folders WHERE id=?1",
+                [&restored.folder_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(folder_name, format!("{BOT_FOLDER_PREFIX}Scout 2"));
+    }
+
+    #[tokio::test]
+    async fn bot_delete_cascades_folder_memories_and_conversation() {
+        let (_directory, store) = new_store().await;
+        let ordinary = store.create_folder("Ordinary".into()).await.unwrap();
+        let bot = store.create_bot(Some("Scout".into())).await.unwrap();
+        store
+            .create_memory(memory_input(
+                "project",
+                Some(&bot.folder_id),
+                "fact",
+                "Bot note",
+                "This belongs to the bot folder.",
+                false,
+            ))
+            .await
+            .unwrap();
+        store
+            .create_memory(memory_input(
+                "global",
+                None,
+                "preference",
+                "Global preference",
+                "The owner prefers concise answers.",
+                false,
+            ))
+            .await
+            .unwrap();
+
+        assert!(store.delete_bot(bot.id.clone()).await.unwrap());
+        assert!(!store.delete_bot(bot.id.clone()).await.unwrap());
+        assert!(store.get_bot(bot.id.clone()).await.unwrap().is_none());
+        assert!(
+            store
+                .get_conversation(bot.conversation_id.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .list_memories(MemoryQuery {
+                    scope: Some("project".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .list_memories(MemoryQuery {
+                    scope: Some("global".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        // The ordinary project survives; the hidden bot folder is gone.
+        let folders = store.list_folders().await.unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].id, ordinary.id);
+        let counts = store.table_counts().await.unwrap();
+        assert_eq!(counts.get("folders"), Some(&1));
+        assert_eq!(counts.get("conversation_folders"), Some(&0));
+        assert_eq!(counts.get("messages"), Some(&0));
+        assert_eq!(counts.get("branches"), Some(&0));
+    }
+
+    #[tokio::test]
+    async fn deleting_a_bot_conversation_cascades_the_bot_and_its_folder() {
+        let (_directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Scout".into())).await.unwrap();
+        store
+            .create_memory(memory_input(
+                "project",
+                Some(&bot.folder_id),
+                "fact",
+                "Bot note",
+                "This belongs to the bot folder.",
+                false,
+            ))
+            .await
+            .unwrap();
+
+        assert!(
+            store
+                .delete_conversation(bot.conversation_id.clone())
+                .await
+                .unwrap()
+        );
+        assert!(store.get_bot(bot.id).await.unwrap().is_none());
+        assert!(store.list_folders().await.unwrap().is_empty());
+        assert!(
+            store
+                .list_memories(MemoryQuery {
+                    folder_id: Some(bot.folder_id),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_set_name_updates_row_folder_memory_and_onboarding() {
+        let (_directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Scout".into())).await.unwrap();
+        let renamed = store
+            .set_bot_name(
+                bot.id.clone(),
+                "  Ada  ".into(),
+                bot.conversation_id.clone(),
+                Some("run-1".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(renamed.name, "Ada");
+        assert_eq!(renamed.onboarding, "complete");
+        assert!(renamed.updated_at_ms >= bot.created_at_ms);
+        let connection = open_connection(store.path()).unwrap();
+        let folder_name: String = connection
+            .query_row(
+                "SELECT name FROM folders WHERE id=?1",
+                [&bot.folder_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(folder_name, format!("{BOT_FOLDER_PREFIX}Ada"));
+        drop(connection);
+        let memories = store
+            .list_memories(MemoryQuery {
+                folder_id: Some(bot.folder_id.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(memories.len(), 1);
+        assert_eq!(memories[0].kind, "profile");
+        assert_eq!(memories[0].scope, "project");
+        assert_eq!(
+            memories[0].folder_id.as_deref(),
+            Some(bot.folder_id.as_str())
+        );
+        assert!(memories[0].content.contains("Ada"));
+        assert_eq!(
+            memories[0].source_conversation_id.as_deref(),
+            Some(bot.conversation_id.as_str())
+        );
+        assert_eq!(memories[0].source_run_id.as_deref(), Some("run-1"));
+
+        // The tool can only rename the bot that owns this run's conversation.
+        let other = store.create_bot(Some("Rival".into())).await.unwrap();
+        assert_eq!(
+            store
+                .set_bot_name(
+                    other.id.clone(),
+                    "Rival Two".into(),
+                    bot.conversation_id.clone(),
+                    None,
+                )
+                .await
+                .unwrap_err()
+                .0,
+            BOT_NOT_FOUND
+        );
+        assert_eq!(
+            store.get_bot(other.id.clone()).await.unwrap().unwrap().name,
+            "Rival"
+        );
+
+        // A duplicate is refused, never a second rename.
+        assert_eq!(
+            store
+                .set_bot_name(
+                    bot.id.clone(),
+                    "rival".into(),
+                    bot.conversation_id.clone(),
+                    None,
+                )
+                .await
+                .unwrap_err()
+                .0,
+            BOT_NAME_TAKEN
+        );
+        assert_eq!(
+            store.get_bot(bot.id.clone()).await.unwrap().unwrap().name,
+            "Ada"
+        );
+        // A retired bot's name is free again.
+        store.retire_bot(other.id).await.unwrap();
+        assert_eq!(
+            store
+                .set_bot_name(
+                    bot.id.clone(),
+                    "Rival".into(),
+                    bot.conversation_id.clone(),
+                    None,
+                )
+                .await
+                .unwrap()
+                .name,
+            "Rival"
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_rename_supersedes_the_previous_profile_note() {
+        let (_directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Scout".into())).await.unwrap();
+        store
+            .set_bot_name(
+                bot.id.clone(),
+                "Ada".into(),
+                bot.conversation_id.clone(),
+                Some("run-1".into()),
+            )
+            .await
+            .unwrap();
+        let first = store
+            .list_memories(MemoryQuery {
+                folder_id: Some(bot.folder_id.clone()),
+                status: Some("active".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        let first_id = first[0].id.clone();
+
+        store
+            .set_bot_name(
+                bot.id.clone(),
+                "Bea".into(),
+                bot.conversation_id.clone(),
+                Some("run-2".into()),
+            )
+            .await
+            .unwrap();
+
+        // Exactly one profile note is live after two renames.
+        let live = store
+            .list_memories(MemoryQuery {
+                folder_id: Some(bot.folder_id.clone()),
+                status: Some("active".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(live.len(), 1, "a rename leaves one live profile note");
+        assert_eq!(live[0].kind, "profile");
+        assert_eq!(live[0].title, "Bot name");
+        assert!(live[0].content.contains("Bea"));
+
+        // The older note is history: superseded, bounded and linked, never
+        // deleted or rewritten.
+        let history = store
+            .list_memories(MemoryQuery {
+                folder_id: Some(bot.folder_id.clone()),
+                status: Some("superseded".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 1, "the older note is retained");
+        let older = &history[0];
+        assert_eq!(older.id, first_id);
+        assert!(
+            older.content.contains("Ada"),
+            "the old content is unchanged"
+        );
+        let valid_to_ms = older.valid_to_ms.expect("a superseded note has an end");
+        assert!(valid_to_ms >= older.created_at_ms);
+        assert_eq!(older.updated_at_ms, valid_to_ms);
+        assert_eq!(older.superseded_by.as_deref(), Some(live[0].id.as_str()));
+
+        // Both rows are still present in the folder.
+        let all = store
+            .list_memories(MemoryQuery {
+                folder_id: Some(bot.folder_id),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn bot_budget_allowance_uses_the_temp_increase_only_until_its_boundary() {
+        let (_directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Scout".into())).await.unwrap();
+        let day = "2026-11-13";
+        let now = 1_700_000_000_000_i64;
+
+        let budget = store
+            .bot_budget(bot.id.clone(), day.into(), now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(budget.daily_token_budget, DEFAULT_BOT_DAILY_TOKEN_BUDGET);
+        assert_eq!(budget.allowance_today, DEFAULT_BOT_DAILY_TOKEN_BUDGET);
+        assert_eq!(budget.used_today, 0);
+        assert_eq!(budget.remaining_today, DEFAULT_BOT_DAILY_TOKEN_BUDGET);
+
+        store
+            .set_bot_budget(bot.id.clone(), Some(100), Some(50))
+            .await
+            .unwrap();
+        let budget = store
+            .bot_budget(bot.id.clone(), day.into(), now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            budget.allowance_today, 100,
+            "an extra without an expiry is inert"
+        );
+
+        let until = now + 60_000;
+        store
+            .set_bot_temp_increase(bot.id.clone(), 50, until)
+            .await
+            .unwrap();
+        let budget = store
+            .bot_budget(bot.id.clone(), day.into(), until - 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(budget.allowance_today, 150);
+        assert_eq!(budget.remaining_today, 150);
+        // Exactly at the boundary the increase is no longer in force.
+        let budget = store
+            .bot_budget(bot.id.clone(), day.into(), until)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(budget.allowance_today, 100);
+        assert_eq!(budget.remaining_today, 100);
+        // The day row itself is independent, so the next day starts fresh.
+        let budget = store
+            .bot_budget(bot.id.clone(), "2026-11-14".into(), until)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(budget.used_today, 0);
+        assert_eq!(budget.remaining_today, 100);
+    }
+
+    #[tokio::test]
+    async fn bot_charge_is_idempotent_and_three_calls_are_charged_exactly_once() {
+        let (_directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Scout".into())).await.unwrap();
+        let day = "2026-11-13";
+        let now = 1_700_000_000_000_i64;
+
+        for (call_index, input, output, cached) in [(1, 10, 5, 2), (2, 20, 3, 0), (3, 1, 1, 7)] {
+            assert!(
+                store
+                    .charge_bot_call(
+                        bot.id.clone(),
+                        "run-1".into(),
+                        call_index,
+                        day.into(),
+                        BotUsageCharge {
+                            input_tokens: input,
+                            output_tokens: output,
+                            cached_tokens: cached,
+                            source: BotUsageSource::Provider,
+                        },
+                    )
+                    .await
+                    .unwrap()
+            );
+        }
+
+        let budget = store
+            .bot_budget(bot.id.clone(), day.into(), now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            budget.used_today, 40,
+            "the metric is input plus output; cached is never charged"
+        );
+        assert_eq!(budget.remaining_today, DEFAULT_BOT_DAILY_TOKEN_BUDGET - 40);
+
+        let usage = store.list_bot_usage(bot.id.clone(), 14).await.unwrap();
+        assert_eq!(
+            usage,
+            vec![BotUsageDay {
+                day: day.into(),
+                input_tokens: 31,
+                output_tokens: 9,
+                cached_tokens: 9,
+                model_calls: 3,
+                unmetered_calls: 0,
+            }]
+        );
+
+        // Replaying the same (run_id, call_index) changes nothing.
+        assert!(
+            !store
+                .charge_bot_call(
+                    bot.id.clone(),
+                    "run-1".into(),
+                    2,
+                    day.into(),
+                    BotUsageCharge {
+                        input_tokens: 999,
+                        output_tokens: 999,
+                        cached_tokens: 0,
+                        source: BotUsageSource::Provider,
+                    },
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.list_bot_usage(bot.id.clone(), 14).await.unwrap(),
+            usage,
+            "a replay never mutates the day row"
+        );
+
+        // A new local day is a separate row and the list is newest first.
+        store
+            .charge_bot_call(
+                bot.id.clone(),
+                "run-2".into(),
+                1,
+                "2026-11-14".into(),
+                BotUsageCharge {
+                    input_tokens: 5,
+                    output_tokens: 5,
+                    cached_tokens: 0,
+                    source: BotUsageSource::Provider,
+                },
+            )
+            .await
+            .unwrap();
+        let rows = store.list_bot_usage(bot.id.clone(), 14).await.unwrap();
+        assert_eq!(rows[0].day, "2026-11-14");
+        assert_eq!(rows[1].day, "2026-11-13");
+        let next_day = store
+            .bot_budget(bot.id.clone(), "2026-11-14".into(), now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next_day.used_today, 10);
+    }
+
+    #[tokio::test]
+    async fn uncharged_bot_usage_finds_durable_usage_events_without_a_charge() {
+        let (_directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Scout".into())).await.unwrap();
+        let started = begin(&store, &bot.conversation_id).await;
+        let run_id = started.run.id.clone();
+        for (sequence, input, output) in [(1_u64, 7_u64, 3_u64), (2, 11, 5)] {
+            store
+                .append_event(GenerationEvent {
+                    version: GENERATION_EVENT_VERSION,
+                    run_id: run_id.clone(),
+                    sequence,
+                    event: GenerationEventKind::Usage {
+                        input_tokens: Some(input),
+                        output_tokens: Some(output),
+                    },
+                })
+                .await
+                .unwrap();
+        }
+        store
+            .append_event(GenerationEvent {
+                version: GENERATION_EVENT_VERSION,
+                run_id: run_id.clone(),
+                sequence: 3,
+                event: GenerationEventKind::Completed {
+                    finish_reason: None,
+                    final_text: Some("done".into()),
+                    research_paper: None,
+                    gaps: vec![],
+                },
+            })
+            .await
+            .unwrap();
+
+        // Charge only the first usage event; the scan must find the second.
+        store
+            .charge_bot_call(
+                bot.id.clone(),
+                run_id.clone(),
+                1,
+                "2026-11-13".into(),
+                BotUsageCharge {
+                    input_tokens: 7,
+                    output_tokens: 3,
+                    cached_tokens: 0,
+                    source: BotUsageSource::Provider,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.runs_with_uncharged_bot_usage().await.unwrap(),
+            vec![run_id.clone()]
+        );
+        let pending = store.uncharged_bot_usage(run_id.clone()).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].bot_id, bot.id);
+        assert_eq!(pending[0].run_id, run_id);
+        assert_eq!(pending[0].call_index, 2);
+        assert!(pending[0].created_at_ms > 0);
+        assert_eq!(pending[0].input_tokens, 11);
+        assert_eq!(pending[0].output_tokens, 5);
+
+        store
+            .charge_bot_call(
+                bot.id.clone(),
+                run_id.clone(),
+                2,
+                "2026-11-13".into(),
+                BotUsageCharge {
+                    input_tokens: 11,
+                    output_tokens: 5,
+                    cached_tokens: 0,
+                    source: BotUsageSource::Provider,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .uncharged_bot_usage(run_id.clone())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .runs_with_uncharged_bot_usage()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let usage = store.list_bot_usage(bot.id, 1).await.unwrap();
+        assert_eq!(usage[0].input_tokens, 18);
+        assert_eq!(usage[0].output_tokens, 8);
+        assert_eq!(usage[0].model_calls, 2);
+    }
+
+    #[tokio::test]
+    async fn a_call_without_provider_usage_is_recorded_once_and_never_charged() {
+        let (_directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Scout".into())).await.unwrap();
+        let day = "2026-11-13";
+        let now = 1_700_000_000_000_i64;
+
+        // Provider-reported, then unmetered.
+        assert!(
+            store
+                .charge_bot_call(
+                    bot.id.clone(),
+                    "run-1".into(),
+                    1,
+                    day.into(),
+                    BotUsageCharge::reported(Some(11), Some(7), None),
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .charge_bot_call(
+                    bot.id.clone(),
+                    "run-1".into(),
+                    2,
+                    day.into(),
+                    BotUsageCharge::reported(None, None, None),
+                )
+                .await
+                .unwrap()
+        );
+        // A replay of the unmetered call changes nothing.
+        assert!(
+            !store
+                .charge_bot_call(
+                    bot.id.clone(),
+                    "run-1".into(),
+                    2,
+                    day.into(),
+                    BotUsageCharge::reported(None, None, None),
+                )
+                .await
+                .unwrap()
+        );
+        // An unmetered charge can never be upgraded to tokens at the same key.
+        assert!(
+            !store
+                .charge_bot_call(
+                    bot.id.clone(),
+                    "run-1".into(),
+                    2,
+                    day.into(),
+                    BotUsageCharge::reported(Some(999), Some(999), None),
+                )
+                .await
+                .unwrap()
+        );
+
+        let budget = store
+            .bot_budget(bot.id.clone(), day.into(), now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(budget.used_today, 18, "an unmetered call charges zero");
+
+        let usage = store.list_bot_usage(bot.id.clone(), 1).await.unwrap();
+        assert_eq!(usage[0].model_calls, 2, "both calls stay visible");
+        assert_eq!(usage[0].unmetered_calls, 1);
+        assert_eq!(usage[0].input_tokens, 11);
+        assert_eq!(usage[0].output_tokens, 7);
+        assert_eq!(
+            store
+                .bot_unmetered_calls(bot.id.clone(), day.into())
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .bot_unmetered_calls_by_bot(day.into())
+                .await
+                .unwrap()
+                .get(&bot.id)
+                .copied(),
+            Some(1)
+        );
+        // A day with no unmetered call reads zero, not a missing row.
+        assert_eq!(
+            store
+                .bot_unmetered_calls(bot.id, "2026-11-14".into())
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn a_charge_cannot_be_unmetered_and_carry_tokens() {
+        let (_directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Scout".into())).await.unwrap();
+        let error = store
+            .charge_bot_call(
+                bot.id,
+                "run-1".into(),
+                1,
+                "2026-11-13".into(),
+                BotUsageCharge {
+                    input_tokens: 5,
+                    output_tokens: 0,
+                    cached_tokens: 0,
+                    source: BotUsageSource::None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(error.0.contains("must not carry tokens"), "{}", error.0);
+    }
+
+    #[tokio::test]
+    async fn uncharged_bot_usage_reports_the_event_source_and_keeps_none_none() {
+        let (_directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Scout".into())).await.unwrap();
+        let started = begin(&store, &bot.conversation_id).await;
+        let run_id = started.run.id.clone();
+        for (sequence, input, output) in [(1_u64, Some(11_u64), Some(5_u64)), (2_u64, None, None)] {
+            store
+                .append_event(GenerationEvent {
+                    version: GENERATION_EVENT_VERSION,
+                    run_id: run_id.clone(),
+                    sequence,
+                    event: GenerationEventKind::Usage {
+                        input_tokens: input,
+                        output_tokens: output,
+                    },
+                })
+                .await
+                .unwrap();
+        }
+        let pending = store.uncharged_bot_usage(run_id.clone()).await.unwrap();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].source, BotUsageSource::Provider);
+        assert_eq!(pending[0].input_tokens, 11);
+        assert_eq!(pending[1].source, BotUsageSource::None);
+        assert_eq!(pending[1].input_tokens, 0);
+        assert_eq!(pending[1].output_tokens, 0);
+    }
+
+    fn schema_through_twenty_nine() -> Vec<&'static str> {
+        let mut migrations = schema_through_twenty_four();
+        migrations.extend([
+            include_str!("../migrations/0025_coding_artifacts.sql"),
+            include_str!("../migrations/0026_bots.sql"),
+            include_str!("../migrations/0027_bot_budget.sql"),
+            include_str!("../migrations/0028_bot_wakes.sql"),
+            include_str!("../migrations/0029_bot_memory.sql"),
+        ]);
+        migrations
+    }
+
+    #[tokio::test]
+    async fn bot_usage_source_schema_30_upgrades_a_populated_schema_29_database() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v29.sqlite3");
+        let connection = open_connection(&path).unwrap();
+        for migration in schema_through_twenty_nine() {
+            connection.execute_batch(migration).unwrap();
+        }
+        assert_eq!(
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            29
+        );
+        let now = now_ms();
+        connection
+            .execute_batch(&format!(
+                "BEGIN;\
+                 INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search,memory_enabled,model_ui,model_plugins) VALUES('chat','Legacy bot chat',{now},{now},'branch',0,0,NULL,1,1,1,0);\
+                 INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES('branch','chat','Main',NULL,{now});\
+                 INSERT INTO bots(id,name,icon,color,conversation_id,instructions,onboarding,state,pause_reason,created_at_ms,updated_at_ms,retired_at_ms) VALUES('bot-legacy','Legacy','sparkles','slate','chat',NULL,'complete','active',NULL,{now},{now},NULL);\
+                 INSERT INTO bot_usage_calls(bot_id,run_id,call_index,day,input_tokens,output_tokens,cached_tokens,created_at_ms) VALUES('bot-legacy','run-legacy',1,'2026-11-13',10,5,0,{now});\
+                 INSERT INTO bot_usage_days(bot_id,day,input_tokens,output_tokens,cached_tokens,model_calls,updated_at_ms) VALUES('bot-legacy','2026-11-13',10,5,0,1,{now});\
+                 COMMIT;"
+            ))
+            .unwrap();
+        drop(connection);
+
+        let store = Store::open(path).await.unwrap();
+        assert!(store.integrity_check().await.unwrap());
+        let (version, source, index): (i64, String, i64) = store
+            .call(|connection| {
+                Ok((
+                    connection.pragma_query_value(None, "user_version", |row| row.get(0))?,
+                    connection.query_row(
+                        "SELECT usage_source FROM bot_usage_calls WHERE run_id='run-legacy'",
+                        [],
+                        |row| row.get(0),
+                    )?,
+                    connection.query_row(
+                        "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='bot_usage_calls_bot_source'",
+                        [],
+                        |row| row.get(0),
+                    )?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(SCHEMA_VERSION, 33);
+        assert_eq!(
+            source, "provider",
+            "every pre-M007 charge came from provider-reported usage"
+        );
+        assert_eq!(index, 1, "the unmetered index exists after the upgrade");
+        let usage = store.list_bot_usage("bot-legacy".into(), 1).await.unwrap();
+        assert_eq!(usage[0].model_calls, 1);
+        assert_eq!(usage[0].unmetered_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn budget_pause_list_excludes_owner_paused_retired_and_other_folders() {
+        let (_directory, store) = new_store().await;
+        let active = store.create_bot(Some("Alpha".into())).await.unwrap();
+        let paused = store.create_bot(Some("Beta".into())).await.unwrap();
+        let retired = store.create_bot(Some("Gamma".into())).await.unwrap();
+        let project = store.create_folder("Ordinary".into()).await.unwrap();
+
+        assert_eq!(
+            store
+                .bot_for_folder(active.folder_id.clone())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(active.id.as_str())
+        );
+        assert!(
+            store
+                .bot_for_folder(project.id.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        for bot in [&active, &paused, &retired] {
+            assert!(
+                store
+                    .set_bot_budget_paused(bot.id.clone(), true)
+                    .await
+                    .unwrap()
+            );
+        }
+        store.pause_bot(paused.id.clone(), None).await.unwrap();
+        store.retire_bot(retired.id.clone()).await.unwrap();
+        let listed = store.budget_paused_bots().await.unwrap();
+        assert_eq!(
+            listed.iter().map(|bot| bot.id.as_str()).collect::<Vec<_>>(),
+            vec![active.id.as_str()],
+            "only an active system-paused bot is a resume candidate"
+        );
+        assert!(
+            !store
+                .set_bot_budget_paused("missing".into(), true)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .set_bot_budget_paused(active.id.clone(), false)
+                .await
+                .unwrap()
+        );
+        assert!(store.budget_paused_bots().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bot_budget_updates_validate_ranges_and_refuse_a_retired_temp_increase() {
+        let (_directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Scout".into())).await.unwrap();
+
+        assert_eq!(
+            store
+                .set_bot_budget(bot.id.clone(), Some(-1), None)
+                .await
+                .unwrap_err()
+                .0,
+            BOT_BUDGET_INVALID
+        );
+        assert_eq!(
+            store
+                .set_bot_budget(bot.id.clone(), None, Some(MAX_BOT_TOKEN_BUDGET + 1))
+                .await
+                .unwrap_err()
+                .0,
+            BOT_BUDGET_INVALID
+        );
+        assert_eq!(
+            store
+                .set_bot_temp_increase(bot.id.clone(), MAX_BOT_TOKEN_BUDGET + 1, 1)
+                .await
+                .unwrap_err()
+                .0,
+            BOT_BUDGET_INVALID
+        );
+        let updated = store
+            .set_bot_budget(bot.id.clone(), Some(1234), Some(56))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.daily_token_budget, 1234);
+        assert_eq!(updated.temp_budget_extra, 56);
+        assert_eq!(updated.allowance_at(1), 1234, "no expiry means no extra");
+
+        store.retire_bot(bot.id.clone()).await.unwrap();
+        assert_eq!(
+            store
+                .set_bot_temp_increase(bot.id.clone(), 10, 1)
+                .await
+                .unwrap_err()
+                .0,
+            BOT_NOT_ACTIVE
+        );
+    }
+
+    fn wake_day() -> (i64, i64) {
+        (0, i64::MAX)
+    }
+
+    async fn wake_bot(store: &Store, name: &str) -> BotRecord {
+        let bot = store.create_bot(Some(name.into())).await.unwrap();
+        store
+            .set_bot_model_binding(bot.id.clone(), "connection".into(), "model".into())
+            .await
+            .unwrap();
+        store.get_bot(bot.id).await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn wake_enqueue_coalesces_triggers_and_reasons_and_keeps_the_earlier_time() {
+        let (_directory, store) = new_store().await;
+        let bot = wake_bot(&store, "Alpha").await;
+        let (start, end) = wake_day();
+        let now = now_ms();
+        let first = store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                "timer".into(),
+                "Check the release branch.".into(),
+                now + 60_000,
+                start,
+                end,
+            )
+            .await
+            .unwrap();
+        let second = store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                "notification".into(),
+                "A task notification arrived.".into(),
+                now + 120_000,
+                start,
+                end,
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.id, first.id, "one open wake, not two");
+        assert_eq!(second.trigger, "timer", "the first trigger is kept");
+        assert!(second.reason.contains("Check the release branch."));
+        assert!(second.reason.contains("A task notification arrived."));
+        assert_eq!(
+            second.scheduled_for_ms,
+            now + 60_000,
+            "the earlier scheduled instant is kept"
+        );
+        let history = store.list_bot_wakes(bot.id.clone(), 10).await.unwrap();
+        assert_eq!(history.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_dream_upgrades_an_open_wake_trigger_and_merges_its_reason() {
+        let (_directory, store) = new_store().await;
+        let bot = wake_bot(&store, "Alpha").await;
+        let (start, end) = wake_day();
+        let now = now_ms();
+        let timer = store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                "timer".into(),
+                "Check the release branch.".into(),
+                now + 60_000,
+                start,
+                end,
+            )
+            .await
+            .unwrap();
+        let dream = store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                "dream".into(),
+                "Dream cycle requested by the owner.".into(),
+                now,
+                start,
+                end,
+            )
+            .await
+            .unwrap();
+        assert_eq!(dream.id, timer.id, "one open wake, not two");
+        assert_eq!(
+            dream.trigger, "dream",
+            "a dream coalesce must not lose its dream semantics"
+        );
+        assert!(dream.reason.contains("Check the release branch."));
+        assert!(dream.reason.contains("Dream cycle requested"));
+        assert_eq!(dream.scheduled_for_ms, now, "the earliest instant wins");
+        assert_eq!(store.list_bot_wakes(bot.id, 10).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_enqueue_still_yields_one_open_wake() {
+        let (_directory, store) = new_store().await;
+        let bot = wake_bot(&store, "Alpha").await;
+        let (start, end) = wake_day();
+        let now = now_ms();
+        let first = store.enqueue_bot_wake(
+            bot.id.clone(),
+            "manual".into(),
+            "First trigger.".into(),
+            now,
+            start,
+            end,
+        );
+        let second = store.enqueue_bot_wake(
+            bot.id.clone(),
+            "standing".into(),
+            "Second trigger.".into(),
+            now + 60_000,
+            start,
+            end,
+        );
+        let (first, second) = tokio::join!(first, second);
+        assert!(first.is_ok(), "{first:?}");
+        assert!(second.is_ok(), "{second:?}");
+        let bot_id = bot.id.clone();
+        let all: i64 = store
+            .call(move |connection| {
+                Ok(connection.query_row(
+                    "SELECT count(*) FROM bot_wakes WHERE bot_id=?1",
+                    [&bot_id],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(all, 1, "the partial unique index holds under two writers");
+        let open = store.list_bot_wakes(bot.id.clone(), 10).await.unwrap();
+        assert!(open[0].reason.contains("First trigger."));
+        assert!(open[0].reason.contains("Second trigger."));
+    }
+
+    #[tokio::test]
+    async fn claim_is_exclusive_and_skips_unrunnable_bots() {
+        let (_directory, store) = new_store().await;
+        let (start, end) = wake_day();
+        let today = "2026-11-13".to_owned();
+        let now = now_ms();
+
+        let runnable = wake_bot(&store, "Runnable").await;
+        let wake = store
+            .enqueue_bot_wake(
+                runnable.id.clone(),
+                "manual".into(),
+                "Wake now.".into(),
+                now,
+                start,
+                end,
+            )
+            .await
+            .unwrap();
+        let (first, second) = tokio::join!(
+            store.claim_due_bot_wake(now, today.clone(), 2),
+            store.claim_due_bot_wake(now, today.clone(), 2)
+        );
+        let claimed = [first.unwrap(), second.unwrap()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        assert_eq!(claimed.len(), 1, "two ticks cannot claim the same wake");
+        assert_eq!(claimed[0].id, wake.id);
+        assert_eq!(claimed[0].state, "claimed");
+        store
+            .finish_bot_wake(
+                claimed[0].id.clone(),
+                claimed[0].lease_token,
+                "cancelled".into(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // A paused bot is never claimed and its queued wake is cancelled.
+        let paused = wake_bot(&store, "Paused").await;
+        store
+            .enqueue_bot_wake(
+                paused.id.clone(),
+                "manual".into(),
+                "Paused wake.".into(),
+                now,
+                start,
+                end,
+            )
+            .await
+            .unwrap();
+        store.pause_bot(paused.id.clone(), None).await.unwrap();
+        assert!(
+            store
+                .claim_due_bot_wake(now, today.clone(), 2)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let cancelled = store
+            .cancel_open_bot_wakes_for_inactive_bots(now)
+            .await
+            .unwrap();
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].state, "cancelled");
+        assert_eq!(cancelled[0].error_code.as_deref(), Some("bot_inactive"));
+        store.retire_bot(paused.id.clone()).await.unwrap();
+
+        // A budget-paused bot is not claimed.
+        let system_paused = wake_bot(&store, "SystemPaused").await;
+        store
+            .enqueue_bot_wake(
+                system_paused.id.clone(),
+                "manual".into(),
+                "System paused.".into(),
+                now,
+                start,
+                end,
+            )
+            .await
+            .unwrap();
+        store
+            .set_bot_budget_paused(system_paused.id.clone(), true)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .claim_due_bot_wake(now, today.clone(), 2)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store.retire_bot(system_paused.id.clone()).await.unwrap();
+
+        // No model binding: never claimed and skipped with no_model.
+        let unbound = store.create_bot(Some("Unbound".into())).await.unwrap();
+        store
+            .enqueue_bot_wake(
+                unbound.id.clone(),
+                "manual".into(),
+                "No model.".into(),
+                now,
+                start,
+                end,
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .claim_due_bot_wake(now, today.clone(), 2)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let skipped = store.skip_due_bot_wakes_without_model(now).await.unwrap();
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].state, "skipped");
+        assert_eq!(skipped[0].error_code.as_deref(), Some("no_model"));
+    }
+
+    #[tokio::test]
+    async fn an_active_run_in_the_bot_conversation_blocks_a_claim() {
+        let (_directory, store) = new_store().await;
+        let bot = wake_bot(&store, "Alpha").await;
+        let (start, end) = wake_day();
+        let now = now_ms();
+        store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                "manual".into(),
+                "Wake now.".into(),
+                now,
+                start,
+                end,
+            )
+            .await
+            .unwrap();
+        let run = store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: bot.conversation_id.clone(),
+                user_content: "An owner message is already running.".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: "connection".into(),
+                model_id: "model".into(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            store
+                .claim_due_bot_wake(now, "2026-11-13".into(), 2)
+                .await
+                .unwrap()
+                .is_none(),
+            "one active run per conversation also blocks a wake"
+        );
+        store.cancel_run(run.run.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_due_wake_without_budget_is_skipped_not_started() {
+        let (_directory, store) = new_store().await;
+        let bot = wake_bot(&store, "Alpha").await;
+        store
+            .set_bot_budget(bot.id.clone(), Some(0), None)
+            .await
+            .unwrap();
+        let (start, end) = wake_day();
+        let now = now_ms();
+        store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                "timer".into(),
+                "Should be skipped.".into(),
+                now,
+                start,
+                end,
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .claim_due_bot_wake(now, "2026-11-13".into(), 2)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let skipped = store
+            .skip_due_bot_wakes_without_budget("2026-11-13".into(), now)
+            .await
+            .unwrap();
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].state, "skipped");
+        assert_eq!(skipped[0].error_code.as_deref(), Some("budget"));
+    }
+
+    #[tokio::test]
+    async fn the_daily_wake_cap_refuses_a_new_wake_but_coalesces_into_an_open_one() {
+        let (_directory, store) = new_store().await;
+        let bot = wake_bot(&store, "Alpha").await;
+        let bot_id = bot.id.clone();
+        store
+            .call(move |connection| {
+                connection.execute("UPDATE bots SET wake_cap_per_day=1 WHERE id=?1", [&bot_id])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (start, end) = wake_day();
+        let now = now_ms();
+        let first = store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                "timer".into(),
+                "First wake.".into(),
+                now,
+                start,
+                end,
+            )
+            .await
+            .unwrap();
+        let merged = store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                "manual".into(),
+                "Merged.".into(),
+                now + 10,
+                start,
+                end,
+            )
+            .await
+            .unwrap();
+        assert_eq!(merged.id, first.id);
+        let claimed = store
+            .claim_due_bot_wake(now, "2026-11-13".into(), 2)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .finish_bot_wake(
+                claimed.id,
+                claimed.lease_token,
+                "completed".into(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .enqueue_bot_wake(
+                    bot.id.clone(),
+                    "timer".into(),
+                    "Over the cap.".into(),
+                    now,
+                    start,
+                    end,
+                )
+                .await
+                .unwrap_err()
+                .0,
+            BOT_WAKE_LIMIT
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_claim_is_requeued_once_then_failed() {
+        let (_directory, store) = new_store().await;
+        let bot = wake_bot(&store, "Alpha").await;
+        let (start, end) = wake_day();
+        let now = now_ms();
+        let wake = store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                "timer".into(),
+                "Recover me.".into(),
+                now,
+                start,
+                end,
+            )
+            .await
+            .unwrap();
+        store
+            .claim_due_bot_wake(now, "2026-11-13".into(), 2)
+            .await
+            .unwrap()
+            .unwrap();
+        let wake_id = wake.id.clone();
+        store
+            .call(move |connection| {
+                connection.execute(
+                    "UPDATE bot_wakes SET claimed_at_ms=?2 WHERE id=?1",
+                    params![wake_id, now - 120_000],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let first = store
+            .reconcile_stale_claimed_bot_wakes(now, BOT_WAKE_CLAIM_GRACE_MS)
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].state, "queued");
+        assert_eq!(
+            store
+                .claim_due_bot_wake(now, "2026-11-13".into(), 2)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "claimed"
+        );
+        let wake_id = wake.id.clone();
+        store
+            .call(move |connection| {
+                connection.execute(
+                    "UPDATE bot_wakes SET claimed_at_ms=?2 WHERE id=?1",
+                    params![wake_id, now - 120_000],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let second = store
+            .reconcile_stale_claimed_bot_wakes(now, BOT_WAKE_CLAIM_GRACE_MS)
+            .await
+            .unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].state, "failed");
+        assert_eq!(second[0].error_code.as_deref(), Some("reconcile"));
+    }
+
+    #[tokio::test]
+    async fn an_owner_run_cancels_the_queued_wake_for_the_bot_conversation() {
+        let (_directory, store) = new_store().await;
+        let bot = wake_bot(&store, "Alpha").await;
+        let (start, end) = wake_day();
+        let now = now_ms();
+        let wake = store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                "timer".into(),
+                "Queued before the owner wrote.".into(),
+                now + 60_000,
+                start,
+                end,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .cancel_queued_bot_wakes_for_conversation(bot.conversation_id.clone())
+                .await
+                .unwrap(),
+            1
+        );
+        let settled = store.get_bot_wake(wake.id).await.unwrap().unwrap();
+        assert_eq!(settled.state, "cancelled");
+        assert_eq!(settled.error_code.as_deref(), Some("owner"));
+        assert_eq!(
+            store
+                .cancel_queued_bot_wakes_for_conversation(bot.conversation_id.clone())
+                .await
+                .unwrap(),
+            0,
+            "a second cancel is a no-op"
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // Wake pacing: the count is a rail, tokens are the cost control
+    // ---------------------------------------------------------------------
+
+    /// Start one claimed wake for the bot and turn it into a running wake.
+    async fn start_running_wake(
+        store: &Store,
+        bot: &BotRecord,
+        trigger: &str,
+    ) -> (BotWakeRecord, eggui_core::RunRecord) {
+        let (start, end) = wake_day();
+        let now = now_ms();
+        let wake = store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                trigger.into(),
+                "Scheduled work.".into(),
+                now.saturating_sub(1_000),
+                start,
+                end,
+            )
+            .await
+            .unwrap();
+        let claimed = store
+            .claim_due_bot_wake(now, "2026-11-13".into(), 2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.id, wake.id);
+        let started = begin(store, &bot.conversation_id).await;
+        store
+            .start_bot_wake(claimed.id.clone(), started.run.id.clone(), now)
+            .await
+            .unwrap();
+        (claimed, started.run)
+    }
+
+    async fn set_idle_streak(store: &Store, bot_id: &str, streak: i64) {
+        let bot_id = bot_id.to_owned();
+        store
+            .call(move |connection| {
+                connection.execute(
+                    "UPDATE bots SET idle_wake_streak=?2 WHERE id=?1",
+                    params![bot_id, streak],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    fn productive_flag(store: &Store, wake_id: &str) -> i64 {
+        let connection = open_connection(store.path()).unwrap();
+        connection
+            .query_row(
+                "SELECT productive FROM bot_wakes WHERE id=?1",
+                [wake_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_new_bot_starts_at_the_tokens_first_wake_ceiling() {
+        let (_directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Alpha".into())).await.unwrap();
+        assert_eq!(bot.wake_cap_per_day, 288);
+        assert_eq!(bot.wake_cap_per_day, DEFAULT_BOT_WAKE_CAP_PER_DAY);
+        assert_eq!(bot.idle_wake_streak, 0);
+        assert_eq!(validate_bot_wake_cap(1).unwrap(), 1);
+        assert_eq!(validate_bot_wake_cap(288).unwrap(), 288);
+        assert_eq!(
+            validate_bot_wake_cap(0).unwrap_err().0,
+            BOT_WAKE_CAP_INVALID
+        );
+        assert_eq!(
+            validate_bot_wake_cap(289).unwrap_err().0,
+            BOT_WAKE_CAP_INVALID
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idle_completed_wake_increments_the_streak_and_a_productive_one_resets_it() {
+        let (_directory, store) = new_store().await;
+        let bot = wake_bot(&store, "Alpha").await;
+
+        // A completed wake whose only tool was `bot_schedule_wake` is idle; at
+        // the store layer nothing marked it, which is the same signal.
+        let (idle_wake, idle_run) = start_running_wake(&store, &bot, "timer").await;
+        store
+            .finish_bot_wake(
+                idle_wake.id,
+                idle_wake.lease_token,
+                "completed".into(),
+                Some(idle_run.id.clone()),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_bot(bot.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .idle_wake_streak,
+            1
+        );
+
+        // Finish the run so the bot conversation can claim its next wake.
+        let sequence = store
+            .get_run(idle_run.id.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .last_sequence
+            + 1;
+        store
+            .append_event(event(
+                &idle_run.id,
+                sequence,
+                GenerationEventKind::Completed {
+                    finish_reason: Some("stop".into()),
+                    final_text: Some("Done.".into()),
+                    research_paper: None,
+                    gaps: vec![],
+                },
+            ))
+            .await
+            .unwrap();
+
+        let (busy_wake, busy_run) = start_running_wake(&store, &bot, "timer").await;
+        store
+            .mark_bot_wake_productive(busy_run.id.clone())
+            .await
+            .unwrap();
+        store
+            .finish_bot_wake(
+                busy_wake.id,
+                busy_wake.lease_token,
+                "completed".into(),
+                Some(busy_run.id.clone()),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_bot(bot.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .idle_wake_streak,
+            0,
+            "a productive wake resets the streak"
+        );
+    }
+
+    #[tokio::test]
+    async fn productive_marking_is_a_no_op_for_a_run_that_is_not_a_live_wake() {
+        let (_directory, store) = new_store().await;
+        let bot = wake_bot(&store, "Alpha").await;
+        let (wake, run) = start_running_wake(&store, &bot, "timer").await;
+        store
+            .mark_bot_wake_productive("not-a-wake-run".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            productive_flag(&store, &wake.id),
+            0,
+            "a run that is not the wake's run changes nothing"
+        );
+        store
+            .mark_bot_wake_productive(run.id.clone())
+            .await
+            .unwrap();
+        assert_eq!(productive_flag(&store, &wake.id), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_wake_leaves_the_streak_unchanged() {
+        let (_directory, store) = new_store().await;
+        let bot = wake_bot(&store, "Alpha").await;
+        set_idle_streak(&store, &bot.id, 2).await;
+        let (wake, run) = start_running_wake(&store, &bot, "timer").await;
+        store
+            .finish_bot_wake(
+                wake.id,
+                wake.lease_token,
+                "failed".into(),
+                Some(run.id),
+                Some("provider_error".into()),
+                Some("The provider failed.".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_bot(bot.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .idle_wake_streak,
+            2,
+            "a failed wake is not evidence of a useless loop"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_completed_dream_leaves_the_streak_unchanged() {
+        let (_directory, store) = new_store().await;
+        let bot = wake_bot(&store, "Alpha").await;
+        set_idle_streak(&store, &bot.id, 3).await;
+        let (wake, run) = start_running_wake(&store, &bot, "dream").await;
+        store
+            .finish_bot_wake(
+                wake.id,
+                wake.lease_token,
+                "completed".into(),
+                Some(run.id),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_bot(bot.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .idle_wake_streak,
+            3,
+            "a dream is not a wake that did no work"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idle_wake_delays_its_successor_exponentially_and_caps_at_six_hours() {
+        // initial streak, the minimum the successor must be pushed out after
+        // the wake settles (10 min × 2^(streak-1) from streak 1).
+        let scenarios = [
+            (0i64, 10 * 60_000i64),
+            (1, 20 * 60_000),
+            (6, 6 * 60 * 60_000),
+        ];
+        for (initial_streak, minimum_delay) in scenarios {
+            let (_directory, store) = new_store().await;
+            let bot = wake_bot(&store, "Alpha").await;
+            set_idle_streak(&store, &bot.id, initial_streak).await;
+            let (wake, run) = start_running_wake(&store, &bot, "timer").await;
+            let (start, end) = wake_day();
+            store
+                .enqueue_bot_wake(
+                    bot.id.clone(),
+                    "timer".into(),
+                    "Continue.".into(),
+                    now_ms() + 60_000,
+                    start,
+                    end,
+                )
+                .await
+                .unwrap();
+            let before = now_ms();
+            store
+                .finish_bot_wake(
+                    wake.id.clone(),
+                    wake.lease_token,
+                    "completed".into(),
+                    Some(run.id),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            let successor = store
+                .list_bot_wakes(bot.id.clone(), 10)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|candidate| candidate.id != wake.id)
+                .expect("the parked successor materialized");
+            assert!(
+                successor.scheduled_for_ms >= before + minimum_delay,
+                "streak {} delays the successor to at least {minimum_delay} ms, got {}",
+                initial_streak + 1,
+                successor.scheduled_for_ms - before
+            );
+            assert_eq!(
+                store
+                    .get_bot(bot.id.clone())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .idle_wake_streak,
+                initial_streak + 1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_longer_requested_interval_survives_the_idle_backoff() {
+        let (_directory, store) = new_store().await;
+        let bot = wake_bot(&store, "Alpha").await;
+        let (wake, run) = start_running_wake(&store, &bot, "timer").await;
+        let (start, end) = wake_day();
+        let requested_at = now_ms() + 30 * 60_000;
+        store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                "timer".into(),
+                "Continue after half an hour.".into(),
+                requested_at,
+                start,
+                end,
+            )
+            .await
+            .unwrap();
+        store
+            .finish_bot_wake(
+                wake.id.clone(),
+                wake.lease_token,
+                "completed".into(),
+                Some(run.id),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let successor = store
+            .list_bot_wakes(bot.id.clone(), 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|candidate| candidate.id != wake.id)
+            .expect("the parked successor materialized");
+        assert!(
+            successor.scheduled_for_ms >= requested_at,
+            "the model's longer interval is kept ({} < {requested_at})",
+            successor.scheduled_for_ms
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // Bots M011 checks
+    // ---------------------------------------------------------------------
+
+    fn check_fixture(bot_id: &str, id: &str, name: &str, due_at_ms: i64) -> NewBotCheck {
+        NewBotCheck {
+            id: id.into(),
+            bot_id: bot_id.into(),
+            name: name.into(),
+            script_path: format!("checks/{id}.sh"),
+            interval_seconds: 600,
+            condition: "nonzero".into(),
+            next_run_at_ms: Some(due_at_ms),
+        }
+    }
+
+    async fn new_check(
+        store: &Store,
+        bot_id: &str,
+        id: &str,
+        name: &str,
+        due_at_ms: i64,
+    ) -> BotCheck {
+        store
+            .create_bot_check(check_fixture(bot_id, id, name, due_at_ms))
+            .await
+            .unwrap()
+    }
+
+    fn check_workspace_fixture(id: &str, title: &str) -> NewCodingWorkspace {
+        NewCodingWorkspace {
+            id: id.into(),
+            title: title.into(),
+            conversation_id: None,
+            root_path: format!("/private/{id}/root"),
+            home_path: format!("/private/{id}/home.ext4"),
+            runtime_version: Some("0.1.0".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn bot_check_create_list_update_pause_and_delete() {
+        let (_directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Alpha".into())).await.unwrap();
+        let now = now_ms();
+        let first = new_check(&store, &bot.id, "check-first", "Disk space", now + 1_000).await;
+        let second = new_check(&store, &bot.id, "check-second", "Deploys", now + 2_000).await;
+
+        let listed = store.list_bot_checks(bot.id.clone()).await.unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|check| check.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![first.id.as_str(), second.id.as_str()],
+            "oldest first"
+        );
+        assert_eq!(listed[0].state, "active");
+        assert_eq!(listed[0].script_path, "checks/check-first.sh");
+        assert_eq!(listed[0].interval_seconds, 600);
+        assert_eq!(listed[0].condition, "nonzero");
+        assert_eq!(listed[0].next_run_at_ms, Some(now + 1_000));
+        assert_eq!(listed[0].consecutive_failures, 0);
+        assert_eq!(
+            store
+                .get_bot_check(first.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .name,
+            "Disk space"
+        );
+
+        let updated = store
+            .update_bot_check(
+                first.id.clone(),
+                BotCheckPatch {
+                    name: Some("Disk headroom".into()),
+                    interval_seconds: Some(900),
+                    condition: Some("changed".into()),
+                    state: Some("paused".into()),
+                    next_run_at_ms: Some(None),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.name, "Disk headroom");
+        assert_eq!(updated.interval_seconds, 900);
+        assert_eq!(updated.condition, "changed");
+        assert_eq!(updated.state, "paused");
+        assert_eq!(updated.next_run_at_ms, None);
+        assert_eq!(updated.created_at_ms, first.created_at_ms);
+
+        let resumed = store
+            .update_bot_check(
+                first.id.clone(),
+                BotCheckPatch {
+                    state: Some("active".into()),
+                    next_run_at_ms: Some(Some(now)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed.state, "active");
+        assert_eq!(resumed.next_run_at_ms, Some(now));
+
+        let duplicate = store
+            .update_bot_check(
+                first.id.clone(),
+                BotCheckPatch {
+                    name: Some("Deploys".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(duplicate.0, BOT_CHECK_NAME_TAKEN);
+
+        let moved = store
+            .update_bot_check(
+                first.id.clone(),
+                BotCheckPatch {
+                    script_path: Some("elsewhere/check.sh".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(moved.0, BOT_CHECK_SCRIPT_PATH_INVALID);
+
+        let invalid_interval = store
+            .update_bot_check(
+                first.id.clone(),
+                BotCheckPatch {
+                    interval_seconds: Some(299),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(invalid_interval.0, BOT_CHECK_INTERVAL_INVALID);
+
+        assert!(store.delete_bot_check(first.id.clone()).await.unwrap());
+        assert!(!store.delete_bot_check(first.id.clone()).await.unwrap());
+        assert!(
+            store
+                .get_bot_check(first.id.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.list_bot_checks(bot.id).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn bot_check_names_are_unique_per_bot_only() {
+        let (_directory, store) = new_store().await;
+        let alpha = store.create_bot(Some("Alpha".into())).await.unwrap();
+        let beta = store.create_bot(Some("Beta".into())).await.unwrap();
+        let now = now_ms();
+        new_check(&store, &alpha.id, "check-a", "Nightly", now).await;
+
+        let duplicate = store
+            .create_bot_check(check_fixture(&alpha.id, "check-a2", "Nightly", now))
+            .await
+            .unwrap_err();
+        assert_eq!(duplicate.0, BOT_CHECK_NAME_TAKEN);
+
+        new_check(&store, &beta.id, "check-b", "Nightly", now).await;
+        assert_eq!(store.list_bot_checks(beta.id).await.unwrap().len(), 1);
+
+        let derived = store
+            .create_bot_check(check_fixture(&alpha.id, "check-a3", "Other", now))
+            .await
+            .unwrap();
+        assert_eq!(derived.script_path, "checks/check-a3.sh");
+    }
+
+    #[tokio::test]
+    async fn due_bot_checks_skip_inactive_bots_and_paused_checks_and_the_claim_advances() {
+        let (_directory, store) = new_store().await;
+        let active = store.create_bot(Some("Alpha".into())).await.unwrap();
+        let paused = store.create_bot(Some("Beta".into())).await.unwrap();
+        store.pause_bot(paused.id.clone(), None).await.unwrap();
+        let now = now_ms();
+        new_check(&store, &active.id, "check-due", "Due", now).await;
+        new_check(&store, &active.id, "check-later", "Later", now + 60_000).await;
+        new_check(&store, &paused.id, "check-paused-bot", "Hidden", now).await;
+
+        let due = store.due_bot_checks(now, 10).await.unwrap();
+        assert_eq!(
+            due.iter()
+                .map(|check| check.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["check-due"],
+            "a paused bot's checks never run"
+        );
+
+        store
+            .update_bot_check(
+                "check-due".into(),
+                BotCheckPatch {
+                    state: Some("paused".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(store.due_bot_checks(now, 10).await.unwrap().is_empty());
+
+        store
+            .update_bot_check(
+                "check-due".into(),
+                BotCheckPatch {
+                    state: Some("active".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .update_bot_check(
+                "check-later".into(),
+                BotCheckPatch {
+                    next_run_at_ms: Some(Some(now + 120_000)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.due_bot_checks(now, 10).await.unwrap().len(), 1);
+
+        let next = now + 600_000;
+        let claimed = store
+            .claim_bot_check("check-due".into(), now, next)
+            .await
+            .unwrap()
+            .expect("the first pass claims the check");
+        assert_eq!(claimed.next_run_at_ms, Some(next));
+        assert!(
+            store
+                .claim_bot_check("check-due".into(), now, next)
+                .await
+                .unwrap()
+                .is_none(),
+            "a second pass cannot run the same check"
+        );
+        assert!(store.due_bot_checks(now, 10).await.unwrap().is_empty());
+        assert!(
+            store
+                .claim_bot_check("check-paused-bot".into(), now, next)
+                .await
+                .unwrap()
+                .is_none(),
+            "a paused bot's check cannot be claimed"
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_check_runs_record_finish_and_update_the_summary_once() {
+        let (_directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Alpha".into())).await.unwrap();
+        let now = now_ms();
+        new_check(&store, &bot.id, "check-runs", "Runs", now).await;
+
+        let run = store
+            .insert_bot_check_run(NewBotCheckRun {
+                check_id: "check-runs".into(),
+                started_at_ms: now,
+            })
+            .await
+            .unwrap();
+        assert_eq!(run.outcome, "failed", "the in-flight placeholder");
+        assert_eq!(run.finished_at_ms, None);
+        assert!(run.output_excerpt.is_none());
+
+        let second = store
+            .insert_bot_check_run(NewBotCheckRun {
+                check_id: "check-runs".into(),
+                started_at_ms: now,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(second.0, BOT_CHECK_RUN_IN_FLIGHT);
+
+        let (start, end) = wake_day();
+        let wake = store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                "notification".into(),
+                "Check \"Runs\" matched: exit 0.".into(),
+                now,
+                start,
+                end,
+            )
+            .await
+            .unwrap();
+
+        let excerpt = "x".repeat(MAX_BOT_CHECK_EXCERPT_BYTES + 500);
+        let finished = store
+            .finish_bot_check_run(
+                run.id.clone(),
+                BotCheckRunFinish {
+                    exit_code: Some(0),
+                    output_digest: Some("digest-quiet".into()),
+                    output_excerpt: Some(excerpt),
+                    outcome: "quiet".into(),
+                    wake_id: Some(wake.id.clone()),
+                    error_code: None,
+                    error_message: None,
+                    finished_at_ms: now + 1_000,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(finished.outcome, "quiet");
+        assert_eq!(finished.finished_at_ms, Some(now + 1_000));
+        assert_eq!(finished.exit_code, Some(0));
+        assert_eq!(finished.wake_id.as_deref(), Some(wake.id.as_str()));
+        assert_eq!(
+            finished.output_excerpt.as_ref().unwrap().len(),
+            MAX_BOT_CHECK_EXCERPT_BYTES,
+            "the stored excerpt is bounded"
+        );
+
+        let check = store
+            .get_bot_check("check-runs".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(check.last_run_at_ms, Some(now + 1_000));
+        assert_eq!(check.last_exit_code, Some(0));
+        assert_eq!(check.last_output_digest.as_deref(), Some("digest-quiet"));
+        assert_eq!(check.consecutive_failures, 0);
+
+        // A replay keeps the first terminal values and never increments twice.
+        let replay = store
+            .finish_bot_check_run(
+                run.id.clone(),
+                BotCheckRunFinish {
+                    exit_code: Some(9),
+                    output_digest: Some("digest-replay".into()),
+                    output_excerpt: None,
+                    outcome: "failed".into(),
+                    wake_id: None,
+                    error_code: None,
+                    error_message: None,
+                    finished_at_ms: now + 9_000,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay.outcome, "quiet");
+        assert_eq!(replay.exit_code, Some(0));
+        let check = store
+            .get_bot_check("check-runs".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(check.consecutive_failures, 0);
+
+        let bad_outcome = store
+            .finish_bot_check_run(
+                run.id.clone(),
+                BotCheckRunFinish {
+                    exit_code: None,
+                    output_digest: None,
+                    output_excerpt: None,
+                    outcome: "running".into(),
+                    wake_id: None,
+                    error_code: None,
+                    error_message: None,
+                    finished_at_ms: now,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad_outcome.0, BOT_CHECK_RUN_OUTCOME_INVALID);
+
+        // Failure streaks grow and reset; a timeout carries the error fields.
+        for expected in [1, 2] {
+            let failed = store
+                .insert_bot_check_run(NewBotCheckRun {
+                    check_id: "check-runs".into(),
+                    started_at_ms: now,
+                })
+                .await
+                .unwrap();
+            store
+                .finish_bot_check_run(
+                    failed.id,
+                    BotCheckRunFinish {
+                        exit_code: None,
+                        output_digest: None,
+                        output_excerpt: None,
+                        outcome: "failed".into(),
+                        wake_id: None,
+                        error_code: Some("timeout".into()),
+                        error_message: Some("The check exceeded its time limit.".into()),
+                        finished_at_ms: now + 2_000 * expected,
+                    },
+                )
+                .await
+                .unwrap();
+            let check = store
+                .get_bot_check("check-runs".into())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(check.consecutive_failures, expected);
+        }
+
+        let recovered = store
+            .insert_bot_check_run(NewBotCheckRun {
+                check_id: "check-runs".into(),
+                started_at_ms: now,
+            })
+            .await
+            .unwrap();
+        store
+            .finish_bot_check_run(
+                recovered.id,
+                BotCheckRunFinish {
+                    exit_code: Some(1),
+                    output_digest: Some("digest-changed".into()),
+                    output_excerpt: Some("a new line".into()),
+                    outcome: "matched".into(),
+                    wake_id: None,
+                    error_code: None,
+                    error_message: None,
+                    finished_at_ms: now + 3_000,
+                },
+            )
+            .await
+            .unwrap();
+        let check = store
+            .get_bot_check("check-runs".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(check.consecutive_failures, 0, "a match resets the streak");
+        assert_eq!(check.last_exit_code, Some(1));
+
+        // A wake enqueued after the first finish may fill the NULL link once;
+        // a later retry cannot replace the wake the run already names.
+        let backfill = store
+            .insert_bot_check_run(NewBotCheckRun {
+                check_id: "check-runs".into(),
+                started_at_ms: now + 4_000,
+            })
+            .await
+            .unwrap();
+        store
+            .finish_bot_check_run(
+                backfill.id.clone(),
+                BotCheckRunFinish {
+                    exit_code: Some(0),
+                    output_digest: Some("digest-backfill".into()),
+                    output_excerpt: None,
+                    outcome: "quiet".into(),
+                    wake_id: None,
+                    error_code: None,
+                    error_message: None,
+                    finished_at_ms: now + 4_500,
+                },
+            )
+            .await
+            .unwrap();
+        let linked = store
+            .finish_bot_check_run(
+                backfill.id.clone(),
+                BotCheckRunFinish {
+                    exit_code: None,
+                    output_digest: None,
+                    output_excerpt: None,
+                    outcome: "failed".into(),
+                    wake_id: Some(wake.id.clone()),
+                    error_code: None,
+                    error_message: None,
+                    finished_at_ms: now + 9_000,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(linked.outcome, "quiet", "the terminal values stay");
+        assert_eq!(linked.wake_id.as_deref(), Some(wake.id.as_str()));
+        let kept = store
+            .finish_bot_check_run(
+                backfill.id,
+                BotCheckRunFinish {
+                    exit_code: None,
+                    output_digest: None,
+                    output_excerpt: None,
+                    outcome: "failed".into(),
+                    wake_id: Some("another-wake".into()),
+                    error_code: None,
+                    error_message: None,
+                    finished_at_ms: now + 9_500,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            kept.wake_id.as_deref(),
+            Some(wake.id.as_str()),
+            "an existing wake link is never replaced"
+        );
+
+        let runs = store
+            .list_bot_check_runs("check-runs".into(), 10)
+            .await
+            .unwrap();
+        assert_eq!(runs.len(), 5);
+        assert!(
+            runs.windows(2)
+                .all(|pair| pair[0].started_at_ms >= pair[1].started_at_ms),
+            "newest first"
+        );
+        assert_eq!(
+            runs.iter()
+                .filter(|run| run.error_code.as_deref() == Some("timeout"))
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_bot_check_runs_are_marked_failed_once_at_startup() {
+        let (_directory, store) = new_store().await;
+        let path = store.path().to_path_buf();
+        let bot = store.create_bot(Some("Alpha".into())).await.unwrap();
+        let now = now_ms();
+        new_check(&store, &bot.id, "check-interrupted", "Interrupted", now).await;
+        let run = store
+            .insert_bot_check_run(NewBotCheckRun {
+                check_id: "check-interrupted".into(),
+                started_at_ms: now,
+            })
+            .await
+            .unwrap();
+        assert_eq!(run.finished_at_ms, None);
+
+        assert_eq!(
+            store
+                .recover_interrupted_bot_check_runs(now + 5_000)
+                .await
+                .unwrap(),
+            1
+        );
+        let recovered = store
+            .list_bot_check_runs("check-interrupted".into(), 10)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(recovered.outcome, "failed");
+        assert_eq!(recovered.error_code.as_deref(), Some("interrupted"));
+        assert_eq!(recovered.finished_at_ms, Some(now + 5_000));
+        assert_eq!(
+            store
+                .recover_interrupted_bot_check_runs(now + 6_000)
+                .await
+                .unwrap(),
+            0,
+            "a settled run is never rewritten"
+        );
+
+        // A second crash is recovered by the next Store::open.
+        let second = store
+            .insert_bot_check_run(NewBotCheckRun {
+                check_id: "check-interrupted".into(),
+                started_at_ms: now + 7_000,
+            })
+            .await
+            .unwrap();
+        assert_eq!(second.finished_at_ms, None);
+        drop(store);
+        let reopened = Store::open(path).await.unwrap();
+        let runs = reopened
+            .list_bot_check_runs("check-interrupted".into(), 10)
+            .await
+            .unwrap();
+        let second = runs.iter().find(|run| run.id == second.id).unwrap();
+        assert_eq!(second.outcome, "failed");
+        assert_eq!(second.error_code.as_deref(), Some("interrupted"));
+        assert!(second.finished_at_ms.is_some());
+        assert_eq!(
+            runs.iter()
+                .filter(|run| run.error_code.as_deref() == Some("interrupted"))
+                .count(),
+            2
+        );
+        assert!(reopened.integrity_check().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn deleting_a_bot_cascades_checks_runs_and_the_workspace_mapping() {
+        let (_directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Alpha".into())).await.unwrap();
+        let now = now_ms();
+        new_check(&store, &bot.id, "check-cascade", "Cascade", now).await;
+        let run = store
+            .insert_bot_check_run(NewBotCheckRun {
+                check_id: "check-cascade".into(),
+                started_at_ms: now,
+            })
+            .await
+            .unwrap();
+        store
+            .finish_bot_check_run(
+                run.id,
+                BotCheckRunFinish {
+                    exit_code: Some(0),
+                    output_digest: Some("digest".into()),
+                    output_excerpt: None,
+                    outcome: "quiet".into(),
+                    wake_id: None,
+                    error_code: None,
+                    error_message: None,
+                    finished_at_ms: now + 1_000,
+                },
+            )
+            .await
+            .unwrap();
+
+        let workspace = store
+            .create_check_workspace(check_workspace_fixture("ws-check", "Alpha checks"))
+            .await
+            .unwrap();
+        assert_eq!(workspace.kind, "check");
+        let mapping = store
+            .set_bot_check_workspace(bot.id.clone(), workspace.id.clone())
+            .await
+            .unwrap();
+        assert_eq!(mapping.bot_id, bot.id);
+        assert_eq!(mapping.workspace.id, workspace.id);
+        assert_eq!(
+            store
+                .bot_check_workspace(bot.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .workspace
+                .id,
+            workspace.id
+        );
+
+        assert!(store.delete_bot(bot.id.clone()).await.unwrap());
+        let counts = store.table_counts().await.unwrap();
+        assert_eq!(counts["bot_checks"], 0);
+        assert_eq!(counts["bot_check_runs"], 0);
+        assert_eq!(counts["bot_check_workspaces"], 0);
+        assert!(
+            store
+                .list_bot_checks(bot.id.clone())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .bot_check_workspace(bot.id.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let remaining = store
+            .get_coding_workspace(workspace.id.clone())
+            .await
+            .unwrap()
+            .expect("the workspace row stays for the server's file cleanup");
+        assert_eq!(remaining.kind, "check");
+    }
+
+    #[tokio::test]
+    async fn workspace_kind_defaults_to_coding_and_a_check_workspace_round_trips() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let coding = store
+            .create_coding_workspace(NewCodingWorkspace {
+                id: "ws-coding".into(),
+                title: "Owner workspace".into(),
+                conversation_id: Some(conversation.id.clone()),
+                root_path: "/private/owner/root".into(),
+                home_path: "/private/owner/home.ext4".into(),
+                runtime_version: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(coding.kind, "coding", "existing callers keep the default");
+
+        let check_workspace = store
+            .create_check_workspace(check_workspace_fixture("ws-check", "Alpha checks"))
+            .await
+            .unwrap();
+        assert_eq!(check_workspace.kind, "check");
+        assert_eq!(check_workspace.conversation_id, None);
+        let loaded = store
+            .get_coding_workspace(check_workspace.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.kind, "check");
+        let listed = store.list_coding_workspaces(false).await.unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .filter(|workspace| workspace.kind == "coding")
+                .count(),
+            1
+        );
+        assert_eq!(
+            listed
+                .iter()
+                .filter(|workspace| workspace.kind == "check")
+                .count(),
+            1
+        );
+
+        let conversation_bound = store
+            .create_check_workspace(NewCodingWorkspace {
+                conversation_id: Some(conversation.id.clone()),
+                ..check_workspace_fixture("ws-check-bad", "Bad")
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            conversation_bound.0,
+            "A check workspace cannot belong to a conversation."
+        );
+
+        let bot = store.create_bot(Some("Alpha".into())).await.unwrap();
+        let not_a_check = store
+            .set_bot_check_workspace(bot.id.clone(), coding.id.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(not_a_check.0, BOT_CHECK_WORKSPACE_INVALID);
+        store
+            .set_bot_check_workspace(bot.id.clone(), check_workspace.id.clone())
+            .await
+            .unwrap();
+        assert!(
+            store
+                .delete_bot_check_workspace(bot.id.clone())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .delete_bot_check_workspace(bot.id.clone())
+                .await
+                .unwrap()
+        );
+    }
+
+    fn schema_through_thirty_two() -> Vec<&'static str> {
+        let mut migrations = schema_through_twenty_four();
+        migrations.extend([
+            include_str!("../migrations/0025_coding_artifacts.sql"),
+            include_str!("../migrations/0026_bots.sql"),
+            include_str!("../migrations/0027_bot_budget.sql"),
+            include_str!("../migrations/0028_bot_wakes.sql"),
+            include_str!("../migrations/0029_bot_memory.sql"),
+            include_str!("../migrations/0030_bot_usage_source.sql"),
+            include_str!("../migrations/0031_bot_wake_leases.sql"),
+            include_str!("../migrations/0032_bot_wake_pacing.sql"),
+        ]);
+        migrations
+    }
+
+    #[tokio::test]
+    async fn bot_check_schema_33_upgrades_a_populated_schema_32_database() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v32.sqlite3");
+        let connection = open_connection(&path).unwrap();
+        for migration in schema_through_thirty_two() {
+            connection.execute_batch(migration).unwrap();
+        }
+        let before: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(before, 32, "the fixture stops one schema short");
+        let now = now_ms();
+        connection
+            .execute_batch(&format!(
+                "BEGIN;\
+                 INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id) VALUES('chat','Legacy chat',{now},{now},'branch');\
+                 INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES('branch','chat','Main',NULL,{now});\
+                 INSERT INTO bots(id,name,conversation_id,state,created_at_ms,updated_at_ms) VALUES('bot-legacy','Legacy','chat','active',{now},{now});\
+                 INSERT INTO folders(id,name,created_at_ms,memory_mode,pinned,icon,color,instructions,bot_id) VALUES('folder-legacy','Bot · Legacy',{now},'inherit_global',0,'sparkles','slate',NULL,'bot-legacy');\
+                 INSERT INTO coding_workspaces(id,conversation_id,title,backend,state,root_path,home_path,runtime_version,bytes_used,bytes_measured_at_ms,created_at_ms,last_used_at_ms,deleted_at_ms,last_error) VALUES('ws-legacy',NULL,'Legacy workspace','eggui_vm','stopped','/private/ws/root','/private/ws/home.ext4','0.1.0',0,NULL,{now},{now},NULL,NULL);\
+                 INSERT INTO bot_wakes(id,bot_id,trigger,reason,state,scheduled_for_ms,created_at_ms) VALUES('wake-legacy','bot-legacy','timer','Queued before the upgrade.','queued',{now},{now});\
+                 COMMIT;"
+            ))
+            .unwrap();
+        drop(connection);
+
+        let store = Store::open(path).await.unwrap();
+        assert!(store.integrity_check().await.unwrap());
+        let (version, kind, index_count, violations): (i64, String, i64, i64) = store
+            .call(|connection| {
+                Ok((
+                    connection.pragma_query_value(None, "user_version", |row| row.get(0))?,
+                    connection.query_row(
+                        "SELECT kind FROM coding_workspaces WHERE id='ws-legacy'",
+                        [],
+                        |row| row.get(0),
+                    )?,
+                    connection.query_row(
+                        "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('bot_checks_due','bot_check_runs_check')",
+                        [],
+                        |row| row.get(0),
+                    )?,
+                    connection.query_row(
+                        "SELECT count(*) FROM pragma_foreign_key_check",
+                        [],
+                        |row| row.get(0),
+                    )?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(SCHEMA_VERSION, 33);
+        assert_eq!(kind, "coding", "an existing workspace keeps the default");
+        assert_eq!(index_count, 2);
+        assert_eq!(violations, 0, "the additive migration keeps every FK valid");
+        assert_eq!(
+            store
+                .list_bot_checks("bot-legacy".into())
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(store.table_counts().await.unwrap()["bot_checks"], 0);
+
+        let check = store
+            .create_bot_check(check_fixture(
+                "bot-legacy",
+                "check-upgraded",
+                "Upgraded",
+                now,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(check.script_path, "checks/check-upgraded.sh");
+        assert_eq!(
+            store
+                .get_coding_workspace("ws-legacy".into())
+                .await
+                .unwrap()
+                .unwrap()
+                .kind,
+            "coding"
         );
     }
 }

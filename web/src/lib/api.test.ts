@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiRequestError,
   addPlugin,
+  botContextPreview,
   callPluginTool,
   clearMemories,
   codingRuntime,
@@ -615,5 +616,24 @@ describe('coding artifact API', () => {
     vi.stubGlobal('fetch', fetchMock);
     await expect(libraryAsset('lib/1')).resolves.toEqual({ id: 'lib_1', title: 'Pizza Flappy Bird' });
     expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/library/assets/lib%2F1');
+  });
+});
+
+describe('bot context preview request', () => {
+  it('encodes the bot id and passes the optional branch id', async () => {
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ bot_id: 'bot/1', context_profile: 'chat' }))
+      )
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await botContextPreview('bot/1', 'branch 2');
+    await botContextPreview('b1');
+
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      '/api/v1/bots/bot%2F1/context-preview?branch_id=branch%202'
+    );
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/bots/b1/context-preview');
   });
 });

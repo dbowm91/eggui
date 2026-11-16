@@ -1272,7 +1272,7 @@ async fn the_credential_appears_only_in_the_session_open_frame() {
         ]
     );
     assert_eq!(descriptor_frame["params"]["approval"], "yolo");
-    assert_eq!(descriptor_frame["params"]["sandbox"], "full-host");
+    assert_eq!(descriptor_frame["params"]["sandbox"], "workspace-write");
     assert_eq!(descriptor_frame["params"]["workspace"], "/workspace");
     assert_eq!(descriptor_frame["params"]["model"], "fixture-model");
 }

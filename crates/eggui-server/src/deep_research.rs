@@ -376,6 +376,7 @@ pub async fn run(
     run: &RunRecord,
     query: &str,
     clock: DeepResearchClock,
+    sink: &crate::bots::budget::BotUsageSink,
 ) -> DeepResearchOutcome {
     let Some(client) = state.eggsearch.as_ref() else {
         return failed("Deep research is unavailable because Eggsearch is not configured.");
@@ -394,7 +395,7 @@ pub async fn run(
         return failed("Deep research could not record its progress.");
     }
 
-    let plan = match plan_queries(state, run, query, &clock).await {
+    let plan = match plan_queries(state, run, query, &clock, sink).await {
         Ok(plan) => plan,
         Err(reason) => {
             tracing::warn!(run_id = %run.id, error = %reason, "deep research planner failed; using deterministic plan");
@@ -717,6 +718,7 @@ async fn plan_queries(
     run: &RunRecord,
     query: &str,
     clock: &DeepResearchClock,
+    sink: &crate::bots::budget::BotUsageSink,
 ) -> Result<PlannedPlan, String> {
     let remaining = clock.discovery_remaining();
     if !clock.stage_open(remaining) {
@@ -733,6 +735,7 @@ async fn plan_queries(
         planner_messages(query),
         planner_budget,
         "planner",
+        sink,
     )
     .await?;
     match parse_planner_plan(&text, query) {
@@ -762,6 +765,7 @@ async fn plan_queries(
                 planner_repair_messages(query, &text, &error),
                 repair_budget,
                 "planner_repair",
+                sink,
             )
             .await?;
             parse_planner_plan(&repaired, query)
@@ -776,6 +780,7 @@ async fn planner_call(
     messages: Vec<ChatMessage>,
     budget: Duration,
     label: &str,
+    sink: &crate::bots::budget::BotUsageSink,
 ) -> Result<String, String> {
     let connection = state
         .providers
@@ -878,6 +883,9 @@ async fn planner_call(
         planner_output_tokens = output_tokens.unwrap_or_default(),
         "deep research planner request completed"
     );
+    // Bots M007: one provider call, one charge row, keyed by the Usage event's
+    // sequence. A provider that reported nothing is recorded as unmetered.
+    sink.record(state, input_tokens, output_tokens).await;
     Ok(text)
 }
 
@@ -888,6 +896,7 @@ pub async fn verify_report(
     draft: &str,
     audit: Option<&eggui_core::ResearchAudit>,
     budget: Duration,
+    sink: &crate::bots::budget::BotUsageSink,
 ) -> Result<String, String> {
     let mut messages = vec![
         ChatMessage {
@@ -926,6 +935,7 @@ pub async fn verify_report(
         budget,
         "verifier",
         "The verification pass",
+        sink,
     )
     .await
 }
@@ -939,6 +949,7 @@ pub async fn repair_report(
     draft: &str,
     audit: &eggui_core::ResearchAudit,
     budget: Duration,
+    sink: &crate::bots::budget::BotUsageSink,
 ) -> Result<String, String> {
     let messages = vec![
         ChatMessage {
@@ -975,6 +986,7 @@ pub async fn repair_report(
         budget,
         "audit_repair",
         "The audit repair pass",
+        sink,
     )
     .await
 }
@@ -1009,6 +1021,7 @@ async fn report_model_call(
     budget: Duration,
     label: &str,
     description: &str,
+    sink: &crate::bots::budget::BotUsageSink,
 ) -> Result<String, String> {
     if budget.is_zero() {
         return Err(format!(
@@ -1118,6 +1131,8 @@ async fn report_model_call(
         verifier_chars = text.chars().count(),
         "deep research report stage completed"
     );
+    // Bots M007: the verifier/repair call is charged like the planner call.
+    sink.record(state, input_tokens, output_tokens).await;
     Ok(text)
 }
 
@@ -4111,5 +4126,203 @@ mod tests {
         assert_eq!(desired_source_types("unknown"), &[] as &[&str]);
         assert_eq!(perspective_for_action("fetch_primary_source"), "official");
         assert_eq!(perspective_for_action("find_counterpoint"), "counterpoint");
+    }
+
+    struct PlannerFixtureBackend {
+        usage: (Option<u64>, Option<u64>),
+    }
+
+    impl eggui_integrations::ModelBackend for PlannerFixtureBackend {
+        fn list_models<'a>(
+            &'a self,
+            _connection: &'a eggui_integrations::catalog::ProviderConnection,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            Vec<eggui_integrations::openai::ModelDescriptor>,
+                            eggui_integrations::openai::ProviderError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn stream_chat(
+            &self,
+            _connection: eggui_integrations::catalog::ProviderConnection,
+            _request: eggui_integrations::openai::ChatRequest,
+            run_id: String,
+            _conversation_id: String,
+        ) -> Result<
+            tokio::sync::mpsc::Receiver<eggui_core::GenerationEvent>,
+            eggui_integrations::openai::ProviderError,
+        > {
+            let (sender, receiver) = tokio::sync::mpsc::channel(4);
+            let (input_tokens, output_tokens) = self.usage;
+            for (index, event) in [
+                GenerationEventKind::TextDelta {
+                    text: valid_plan_json(),
+                },
+                GenerationEventKind::Usage {
+                    input_tokens,
+                    output_tokens,
+                },
+                GenerationEventKind::Completed {
+                    finish_reason: None,
+                    final_text: None,
+                    research_paper: None,
+                    gaps: vec![],
+                },
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let _ = sender.try_send(eggui_core::GenerationEvent {
+                    version: eggui_core::GENERATION_EVENT_VERSION,
+                    run_id: run_id.clone(),
+                    sequence: index as u64 + 1,
+                    event,
+                });
+            }
+            drop(sender);
+            Ok(receiver)
+        }
+    }
+
+    /// One state whose provider reports `usage` for the planner call. With a
+    /// bot, the run's conversation is the bot's.
+    async fn planner_state(
+        usage: (Option<u64>, Option<u64>),
+        with_bot: bool,
+    ) -> (
+        tempfile::TempDir,
+        crate::AppState,
+        eggui_core::RunRecord,
+        Option<String>,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let providers =
+            eggui_integrations::ProviderManager::open(directory.path().join("providers.toml"))
+                .await
+                .unwrap();
+        let connection = providers
+            .create(eggui_integrations::catalog::ConnectionInput {
+                name: "fixture".into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                models_url: None,
+                api_key_env: None,
+                api_key: None,
+                clear_credentials: false,
+                clear_models_url: false,
+                send_opencode_session: None,
+            })
+            .await
+            .unwrap();
+        let providers = eggui_integrations::ProviderManager {
+            catalog: providers.catalog,
+            backend: std::sync::Arc::new(PlannerFixtureBackend { usage }),
+        };
+        let store = eggui_store::Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let (conversation_id, bot_id) = if with_bot {
+            let bot = store.create_bot(Some("Scout".into())).await.unwrap();
+            (bot.conversation_id, Some(bot.id))
+        } else {
+            (store.create_conversation().await.unwrap().id, None)
+        };
+        let started = store
+            .begin_run(eggui_store::BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id,
+                user_content: "How do I stream SSE in axum?".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: connection.id.clone(),
+                model_id: "fixture-model".into(),
+            })
+            .await
+            .unwrap();
+        let state = crate::AppState::new("127.0.0.1:1", providers, store);
+        (directory, state, started.run, bot_id)
+    }
+
+    #[tokio::test]
+    async fn a_bot_planner_call_is_charged_once_and_a_non_bot_run_is_unchanged() {
+        // Bot run: the planner call is on the bot ledger exactly once.
+        let (_directory, state, run, bot_id) = planner_state((Some(11), Some(7)), true).await;
+        let bot_id = bot_id.expect("bot run");
+        let sink = crate::bots::budget::BotUsageSink::for_run(Some(bot_id.as_str()), &run.id);
+        let clock = DeepResearchClock::new(Duration::from_secs(60));
+        let plan = plan_queries(&state, &run, "How do I stream SSE in axum?", &clock, &sink)
+            .await
+            .unwrap();
+        assert_eq!(plan.queries.len(), 8);
+
+        let usage_events: Vec<_> = state
+            .store
+            .events_after(run.id.clone(), 0, 500)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| matches!(event.event, GenerationEventKind::Usage { .. }))
+            .collect();
+        assert_eq!(usage_events.len(), 1, "one planner call, one Usage event");
+        match &usage_events[0].event {
+            GenerationEventKind::Usage {
+                input_tokens,
+                output_tokens,
+            } => {
+                assert_eq!(*input_tokens, Some(11));
+                assert_eq!(*output_tokens, Some(7));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let zone = crate::bots::budget::LocalDay::for_state(&state).await;
+        let budget = state
+            .store
+            .bot_budget(
+                bot_id.clone(),
+                zone.day_key(crate::now_ms()),
+                crate::now_ms(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(budget.used_today, 18, "the reported tokens are charged");
+        let usage = state.store.list_bot_usage(bot_id, 1).await.unwrap();
+        assert_eq!(usage[0].model_calls, 1);
+        assert_eq!(usage[0].unmetered_calls, 0);
+
+        // A non-bot run is unchanged: no sink, no bot Usage event.
+        let (_directory, state, run, bot_id) = planner_state((Some(11), Some(7)), false).await;
+        assert!(bot_id.is_none());
+        let disabled = crate::bots::budget::BotUsageSink::disabled();
+        let clock = DeepResearchClock::new(Duration::from_secs(60));
+        plan_queries(
+            &state,
+            &run,
+            "How do I stream SSE in axum?",
+            &clock,
+            &disabled,
+        )
+        .await
+        .unwrap();
+        let usage_events = state
+            .store
+            .events_after(run.id.clone(), 0, 500)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| matches!(event.event, GenerationEventKind::Usage { .. }))
+            .count();
+        assert_eq!(
+            usage_events, 0,
+            "an ordinary chat appends no bot ledger row"
+        );
     }
 }

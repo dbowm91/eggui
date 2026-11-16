@@ -1,6 +1,6 @@
 <script lang="ts">
   import { DropdownMenu } from 'bits-ui';
-  import { Archive, ArchiveRestore, BookOpen, EyeOff, Globe2, Info, MoreHorizontal, Pencil, Pin, PinOff, Trash2 } from '@lucide/svelte';
+  import { Archive, ArchiveRestore, BookOpen, EyeOff, Globe2, Info, Layers, MoreHorizontal, Pencil, Pin, PinOff, Trash2 } from '@lucide/svelte';
   import { app } from '../../app-state.svelte';
   import { memoryModeExplanations, memoryModeLabels } from '../../memory';
   import Button from '../ui/Button.svelte';
@@ -9,6 +9,8 @@
   import MessageList from './MessageList.svelte';
 
   const projectFolder = $derived(app.currentFolder);
+  // Bots M008: the Context inspector exists only for a bot's one conversation.
+  const botConversation = $derived(app.botForConversation(app.selectedConversationId));
 
   const liveStatus = $derived(
     app.isGenerating
@@ -123,16 +125,18 @@
                           <Archive class="icon-sm" aria-hidden="true" /> Archive
                         {/if}
                       </DropdownMenu.Item>
-                      <DropdownMenu.Separator class="menu-separator" />
-                      <DropdownMenu.Item
-                        class="menu-item menu-item--danger"
-                        onclick={() => {
-                          const conversation = app.currentConversation;
-                          if (conversation) void app.deleteConversation(conversation.id, conversation.title);
-                        }}
-                      >
-                        <Trash2 class="icon-sm" aria-hidden="true" /> Delete
-                      </DropdownMenu.Item>
+                      {#if !botConversation}
+                        <DropdownMenu.Separator class="menu-separator" />
+                        <DropdownMenu.Item
+                          class="menu-item menu-item--danger"
+                          onclick={() => {
+                            const conversation = app.currentConversation;
+                            if (conversation) void app.deleteConversation(conversation.id, conversation.title);
+                          }}
+                        >
+                          <Trash2 class="icon-sm" aria-hidden="true" /> Delete
+                        </DropdownMenu.Item>
+                      {/if}
                     </DropdownMenu.Content>
                   </DropdownMenu.Portal>
                 </DropdownMenu.Root>
@@ -213,6 +217,18 @@
             >
               <Info class="icon-sm" aria-hidden="true" /><span class="context-label">Details</span>
             </Button>
+            {#if botConversation}
+              <Button
+                variant="ghost"
+                size="sm"
+                label="Bot context"
+                title="The context the bot is given"
+                class="context-toggle {app.contextPanel === 'bot-context' ? 'is-active' : ''}"
+                onclick={() => app.toggleContextPanel('bot-context')}
+              >
+                <Layers class="icon-sm" aria-hidden="true" /><span class="context-label">Context</span>
+              </Button>
+            {/if}
           </div>
         </header>
       {/if}

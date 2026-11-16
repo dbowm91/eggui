@@ -14,8 +14,18 @@ The only host paths it exposes are:
 | `/home/agent` (or `/home/<user>`) | `--home` ext4 image | writable block device |
 | `/run/eggui-seed` | `--seed-dir` | read-only virtiofs |
 
-The base rootfs is read-only and shared per image digest. Each workspace gets
-its own writable ext4 overlay and its own home image.
+The base rootfs is unpacked once per image digest and then cloned per
+workspace. Each workspace gets its own writable ext4 overlay, its own home
+image, and its own clone of the base.
+
+The clone exists because of a pinned dependency detail: `LinuxContainer.create`
+removes `ro` from the rootfs options before the disk attachment, so the base is
+attached read-write and Apple's Virtualization framework refuses a second VM on
+the same file. The base is immutable, so the helper clones it with `clonefile`
+on APFS: blocks are shared, the clone is a regular file with its own handle, and
+two workspaces can boot from one pinned image at the same time. A filesystem
+without clone support falls back to the shared file, which keeps the previous
+one-VM behaviour instead of refusing to boot.
 
 ## Requirements
 
@@ -154,8 +164,9 @@ Everything the helper owns is under `<image-store>/eggui/`:
 
 ```text
 eggui/
-  base/<sha256-image-digest>/rootfs.ext4   # read-only, shared
+  base/<sha256-image-digest>/rootfs.ext4   # unpacked once
   initfs/<sha256-initfs-digest>/initfs.ext4
+  workspaces/<workspace-key>/<image-token>/base.ext4      # clonefile of base
   workspaces/<workspace-key>/<image-token>/writable.ext4
   logs/<workspace-key>.boot.log
   locks/

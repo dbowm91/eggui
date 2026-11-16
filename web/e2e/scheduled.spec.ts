@@ -1,6 +1,7 @@
 import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import { mockProviderUrl } from './test-config';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
@@ -9,6 +10,18 @@ const evidence = resolve(process.cwd(), '../plans/closure/scheduled-tasks/001/sc
 
 // These are multi-step browser gates: create, run, notify, edit, pause, delete.
 test.describe.configure({ timeout: 120_000 });
+
+async function userConversations(request: APIRequestContext, includeArchived = false) {
+  const query = includeArchived ? '?include_archived=true&limit=100&offset=0' : '?limit=100&offset=0';
+  const [conversationsResponse, botsResponse] = await Promise.all([
+    request.get(`/api/v1/conversations${query}`),
+    request.get('/api/v1/bots')
+  ]);
+  const conversations = await conversationsResponse.json() as Array<{ id: string; title: string }>;
+  const bots = await botsResponse.json() as Array<{ conversation_id: string }>;
+  const botConversationIds = new Set(bots.map(bot => bot.conversation_id));
+  return conversations.filter(item => !botConversationIds.has(item.id));
+}
 
 test.beforeEach(async ({ request }) => {
   // Durable background work must not leak between runs: delete every task
@@ -21,8 +34,7 @@ test.beforeEach(async ({ request }) => {
   for (const notification of notifications) {
     await request.delete(`/api/v1/notifications/${notification.id}`, { headers: { Origin: origin } });
   }
-  const conversations = await (await request.get('/api/v1/conversations?include_archived=true&limit=100&offset=0')).json() as Array<{ id: string }>;
-  for (const conversation of conversations) {
+  for (const conversation of await userConversations(request, true)) {
     await request.delete(`/api/v1/conversations/${conversation.id}`, { headers: { Origin: origin } });
   }
   const settings = await request.patch('/api/v1/settings', {
@@ -35,7 +47,7 @@ test.beforeEach(async ({ request }) => {
 async function createConnection(request: APIRequestContext) {
   const created = await request.post('/api/v1/connections', {
     headers,
-    data: { name: `Scheduled mock ${Date.now()}-${Math.random().toString(16).slice(2, 8)}`, base_url: 'http://127.0.0.1:4174/v1' }
+    data: { name: `Scheduled mock ${Date.now()}-${Math.random().toString(16).slice(2, 8)}`, base_url: mockProviderUrl }
   });
   expect(created.status()).toBe(201);
   return await created.json() as { id: string; name: string };
@@ -172,7 +184,7 @@ test('a task is created from chat, runs now, notifies, edits, pauses, resumes an
   await expect(confirm).toContainText('An active run will be cancelled.');
   await confirm.getByRole('button', { name: 'Delete task' }).click();
   await expect(page.locator('.scheduled-list')).toHaveCount(0);
-  const conversations = await (await request.get('/api/v1/conversations?limit=100&offset=0')).json() as Array<{ title: string }>;
+  const conversations = await userConversations(request);
   expect(conversations).toHaveLength(1);
   // The chat is kept. Its title came from the owner's first message, not the
   // task, so renaming the task did not overwrite it.

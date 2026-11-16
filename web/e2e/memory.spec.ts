@@ -2,6 +2,7 @@ import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
+import { mockProviderOrigin, mockProviderUrl } from './test-config';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
@@ -28,7 +29,7 @@ async function clearMemory(request: APIRequestContext) {
 async function createConnection(request: APIRequestContext, name: string) {
   const created = await request.post('/api/v1/connections', {
     headers,
-    data: { name, base_url: 'http://127.0.0.1:4174/v1' }
+    data: { name, base_url: mockProviderUrl }
   });
   expect(created.status()).toBe(201);
   return await created.json() as { id: string; name: string };
@@ -66,7 +67,7 @@ test.beforeEach(async ({ request }) => {
   await mkdir(memoryEvidence, { recursive: true });
   await mkdir(policyEvidence, { recursive: true });
   await mkdir(privacyEvidence, { recursive: true });
-  await request.post('http://127.0.0.1:4174/__test/reset');
+  await request.post(`${mockProviderOrigin}/__test/reset`);
   await request.patch('/api/v1/settings', {
     headers,
     data: {

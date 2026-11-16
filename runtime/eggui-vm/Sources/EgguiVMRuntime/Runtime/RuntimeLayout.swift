@@ -65,6 +65,20 @@ public struct RuntimeLayout: Sendable {
         Self.join(Self.join(initfsRoot, Digest.token(initfsDigest)), "initfs.ext4")
     }
 
+    /// The per-workspace copy of the base image.
+    ///
+    /// The pinned Containerization build strips `ro` from the rootfs before it
+    /// becomes a disk attachment, so the base image is attached read-write and
+    /// two VMs cannot share one file. The base is immutable, so each workspace
+    /// gets an APFS clone: it shares blocks with the original and costs no
+    /// measurable disk, while giving every VM its own file to attach.
+    public func baseClonePath(workspaceKey: String, imageDigest: String) -> String {
+        Self.join(
+            Self.join(Self.join(workspacesRoot, workspaceKey), Digest.shortToken(imageDigest)),
+            "base.ext4"
+        )
+    }
+
     public func writableLayerPath(workspaceKey: String, imageDigest: String) -> String {
         Self.join(
             Self.join(Self.join(workspacesRoot, workspaceKey), Digest.shortToken(imageDigest)),

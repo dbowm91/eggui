@@ -14,14 +14,17 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use eggui_store::{CodingWorkspace, NewCodingWorkspace, Store};
+use eggui_store::{
+    CHECK_WORKSPACE_KIND, CODING_WORKSPACE_KIND, CodingWorkspace, NewCodingWorkspace, Store,
+};
 use serde::Serialize;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+use super::check_runner::{self, CheckRunError, CheckRunOutput};
 use super::runtime_manager::{NetworkMode, RunSpec, RunningHelper, RuntimeError, RuntimeManager};
 use super::workspace::{
     self, ARTIFACT_DIRECTORIES, PROBE_COMMAND, PROBE_FILE_NAME, PROBE_MARKER, WORKSPACE_COMMAND,
@@ -48,6 +51,14 @@ pub const MISSING_FILES_CODE: &str = "workspace_files_missing";
 /// A single delete request is bounded like the listing.
 pub const MAX_DELETE_PATHS: usize = 500;
 const DEFAULT_TITLE: &str = "Coding workspace";
+/// The bot check workspace title prefix (Bots M011).
+const CHECK_WORKSPACE_TITLE_PREFIX: &str = "Checks · ";
+/// How often a starting check VM is probed for readiness or an early exit, so a
+/// helper that dies without the marker fails fast instead of consuming the
+/// whole boot timeout.
+const CHECK_READY_POLL: Duration = Duration::from_millis(100);
+/// How often a running check helper is polled for its exit.
+const CHECK_POLL: Duration = Duration::from_millis(100);
 
 /// Why a workspace operation failed. Routes map this to a stable status and
 /// code; no variant carries a host path.
@@ -440,8 +451,12 @@ impl WorkspaceSupervisor {
             .await
             .map_err(|_| internal())
             .map(|workspaces| {
+                // Bots M011: the bot's check workspace is an ordinary row with
+                // `kind='check'`. It is reached only through the bot's checks,
+                // so the owner's coding manager never lists it.
                 workspaces
                     .iter()
+                    .filter(|workspace| workspace.kind == CODING_WORKSPACE_KIND)
                     .map(|workspace| {
                         CodingWorkspaceView::new(workspace, self.is_active(&workspace.id))
                     })
@@ -956,6 +971,268 @@ impl WorkspaceSupervisor {
         Ok(())
     }
 
+    // ---- bot checks (M011) ------------------------------------------------
+
+    /// The bot's dedicated check workspace.
+    ///
+    /// It is an ordinary workspace row with `kind='check'`, created lazily and
+    /// mapped to the bot through `bot_check_workspaces`. This never starts a
+    /// VM: each check run starts its own one-shot helper. The live-workspace
+    /// cap applies exactly as it does to an owner workspace, so a full store
+    /// refuses the check workspace rather than evicting anything.
+    pub async fn ensure_check_workspace(
+        &self,
+        bot_id: &str,
+        bot_name: &str,
+    ) -> Result<CodingWorkspace, WorkspaceError> {
+        // Serialise the cap decision with every workspace create.
+        let _create = self.inner.create_lock.lock().await;
+        if let Some(existing) = self
+            .inner
+            .store
+            .bot_check_workspace(bot_id.to_owned())
+            .await
+            .map_err(|_| internal())?
+            && existing.workspace.deleted_at_ms.is_none()
+        {
+            return Ok(existing.workspace);
+        }
+        let live = self
+            .inner
+            .store
+            .list_coding_workspaces(false)
+            .await
+            .map_err(|_| internal())?;
+        let max = self
+            .inner
+            .store
+            .coding_max_workspaces()
+            .await
+            .map_err(|_| internal())?;
+        if live.len() as u64 >= max {
+            return Err(WorkspaceError::Limit);
+        }
+
+        let id = Uuid::new_v4().to_string();
+        let layout = self.layout(&id);
+        layout.create().map_err(|_| {
+            WorkspaceError::Runtime(
+                "The check workspace directory could not be created.".to_owned(),
+            )
+        })?;
+        let runtime_version = self.inner.runtime.status().await.current;
+        let created = match self
+            .inner
+            .store
+            .create_check_workspace(NewCodingWorkspace {
+                id: id.clone(),
+                title: check_workspace_title(bot_name),
+                conversation_id: None,
+                root_path: layout.root().display().to_string(),
+                home_path: layout.home().display().to_string(),
+                runtime_version,
+            })
+            .await
+        {
+            Ok(workspace) => workspace,
+            Err(_) => {
+                let _ = layout.remove();
+                return Err(check_workspace_error());
+            }
+        };
+        if self
+            .inner
+            .store
+            .set_coding_workspace_state(created.id.clone(), "stopped", None)
+            .await
+            .is_err()
+            || self
+                .inner
+                .store
+                .set_bot_check_workspace(bot_id.to_owned(), created.id.clone())
+                .await
+                .is_err()
+        {
+            // Without the mapping the workspace is unreachable: remove it
+            // rather than leave an orphaned check directory behind.
+            let _ = layout.remove();
+            let _ = self
+                .inner
+                .store
+                .soft_delete_coding_workspace(created.id.clone(), now_ms())
+                .await;
+            return Err(check_workspace_error());
+        }
+        self.live_workspace(&created.id).await
+    }
+
+    /// Run one check script once in its workspace and return a bounded result.
+    ///
+    /// The launch is deliberately narrower than a coding start: the workspace
+    /// image, the workspace root/home only, `NetworkMode::None`, no seed
+    /// directory and an environment of exactly `HOME`, `PATH` and `LANG`.
+    /// There is no provider descriptor and no credential, and the script path
+    /// is the derived `checks/<id>.sh` re-validated here.
+    pub(crate) async fn run_check_once(
+        &self,
+        workspace: &CodingWorkspace,
+        script_relative: &str,
+        timeout: Duration,
+    ) -> Result<CheckRunOutput, CheckRunError> {
+        if workspace.kind != CHECK_WORKSPACE_KIND {
+            return Err(CheckRunError::Failed(
+                "A check runs only in its check workspace.".to_owned(),
+            ));
+        }
+        if workspace.deleted_at_ms.is_some() || workspace.state == "deleting" {
+            return Err(CheckRunError::Busy);
+        }
+        check_runner::validate_script_path(script_relative)?;
+        let lock = self.lock_for(&workspace.id);
+        let Ok(_guard) = lock.try_lock() else {
+            return Err(CheckRunError::Busy);
+        };
+        let _active = self.mark_active(&workspace.id);
+        self.ensure_running_slot(&workspace.id)
+            .await
+            .map_err(check_slot_error)?;
+
+        let layout = self.layout(&workspace.id);
+        if !layout.root().is_dir() {
+            self.record_missing_files(&workspace.id).await;
+            return Err(CheckRunError::Failed(
+                "The check workspace files are missing.".to_owned(),
+            ));
+        }
+        // The derived script must be a real file below the root. The guard
+        // refuses a symlinked `checks` directory as well.
+        let guard = WorkspacePaths::new(layout.root()).map_err(|_| {
+            CheckRunError::Failed("The check workspace files are missing.".to_owned())
+        })?;
+        if guard.resolve_existing(script_relative).is_err() {
+            return Err(CheckRunError::Failed(
+                "The check script was not found.".to_owned(),
+            ));
+        }
+        // A failed or timed-out run must never read the previous run's output.
+        let _ = std::fs::remove_dir_all(layout.root().join(check_runner::CHECK_MARKER_DIR));
+        let limits = self.limits().await.map_err(|_| {
+            CheckRunError::Failed("The check workspace limits could not be read.".to_owned())
+        })?;
+        let spec = check_run_spec(
+            &layout,
+            limits.cpus,
+            limits.memory_mb,
+            limits.home_mb,
+            script_relative,
+        );
+        let result = self
+            .execute_check(&workspace.id, &layout, spec, timeout)
+            .await;
+        // A check always leaves its workspace stopped; the VM does not outlive
+        // the run.
+        let _ = self
+            .inner
+            .store
+            .set_coding_workspace_state(workspace.id.clone(), "stopped", None)
+            .await;
+        let _ = self.touch(&workspace.id).await;
+        result
+    }
+
+    /// Start one check helper, wait for readiness, then poll it until it exits
+    /// or the run timeout elapses. The helper joins the registry while it runs,
+    /// so the running cap counts it and a stop/delete or shutdown still reaches
+    /// it.
+    async fn execute_check(
+        &self,
+        id: &str,
+        layout: &WorkspaceLayout,
+        spec: RunSpec,
+        timeout: Duration,
+    ) -> Result<CheckRunOutput, CheckRunError> {
+        let mut helper = self
+            .inner
+            .runtime
+            .run(spec)
+            .await
+            .map_err(|error| self.check_runtime_error(layout, error))?;
+        let boot_deadline = Instant::now() + self.boot_timeout();
+        let mut ready = false;
+        loop {
+            if helper.wait_ready(CHECK_READY_POLL).await {
+                ready = true;
+                break;
+            }
+            if !matches!(helper.try_wait(), Ok(None)) {
+                break;
+            }
+            if Instant::now() >= boot_deadline {
+                break;
+            }
+        }
+        if !ready {
+            let detail = self.detail(&helper, layout);
+            let _ = helper.stop(Duration::from_secs(2)).await;
+            return Err(CheckRunError::Failed(detail));
+        }
+        self.put_helper(id.to_owned(), helper).await;
+
+        let deadline = Instant::now() + timeout;
+        let mut helper_status = None;
+        let mut timed_out = false;
+        loop {
+            if let Some(code) = self.helper_exit(id).await {
+                helper_status = Some(code);
+                break;
+            }
+            if !self.has_helper(id).await {
+                // A concurrent stop took the helper; read what the wrapper
+                // managed to write before it stopped.
+                break;
+            }
+            if Instant::now() >= deadline {
+                timed_out = true;
+                break;
+            }
+            tokio::time::sleep(CHECK_POLL).await;
+        }
+        if timed_out
+            && let Some(mut helper) = self.take_helper(id).await
+            && let Ok(status) = helper.stop(Duration::from_secs(1)).await
+        {
+            helper_status = status.code().or(helper_status);
+        }
+        Ok(check_runner::read_check_output(
+            &layout.root(),
+            helper_status,
+            timed_out,
+        ))
+    }
+
+    /// A bounded, path-free check failure. A missing runtime is its own state
+    /// so the service can report `runtime_unavailable` without a host path.
+    fn check_runtime_error(&self, layout: &WorkspaceLayout, error: RuntimeError) -> CheckRunError {
+        match error {
+            RuntimeError::NotInstalled
+            | RuntimeError::Unsupported
+            | RuntimeError::UnknownVersion(_) => CheckRunError::RuntimeUnavailable,
+            other => {
+                let mut message = other.message();
+                for prefix in [
+                    self.inner.workspaces_dir.display().to_string(),
+                    layout.root().display().to_string(),
+                    layout.base().display().to_string(),
+                ] {
+                    if !prefix.is_empty() {
+                        message = message.replace(&prefix, "");
+                    }
+                }
+                CheckRunError::Failed(bounded(&message, 300))
+            }
+        }
+    }
+
     // ---- probe / measure --------------------------------------------------
 
     pub async fn probe(&self, id: &str) -> Result<WorkspaceProbeResult, WorkspaceError> {
@@ -1454,6 +1731,81 @@ fn validate_title(title: &str) -> Result<String, WorkspaceError> {
         ));
     }
     Ok(trimmed.to_owned())
+}
+
+/// The one-shot check launch. It is deliberately narrower than a coding start:
+/// the workspace image, the workspace root/home only, no seed directory, no
+/// network, and an environment of exactly `HOME`, `PATH` and `LANG`. There is
+/// no provider descriptor and no credential. Exposed so the security boundary
+/// is asserted without a VM.
+pub(crate) fn check_run_spec(
+    layout: &WorkspaceLayout,
+    cpus: u32,
+    memory_mb: u64,
+    home_mb: u64,
+    script_relative: &str,
+) -> RunSpec {
+    RunSpec {
+        image: WORKSPACE_IMAGE.to_owned(),
+        image_digest: None,
+        workspace_root: layout.root(),
+        home: layout.home(),
+        home_size_mb: home_mb,
+        seed_dir: None,
+        cpus,
+        memory_mb,
+        rootfs_size_mb: DEFAULT_ROOTFS_MB,
+        // A check never reaches the network, the host or a provider.
+        network: NetworkMode::None,
+        user: "root".to_owned(),
+        env: vec![
+            ("HOME".to_owned(), "/workspace".to_owned()),
+            (
+                "PATH".to_owned(),
+                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned(),
+            ),
+            ("LANG".to_owned(), "C.UTF-8".to_owned()),
+        ],
+        command: vec![
+            "/bin/sh".to_owned(),
+            "-lc".to_owned(),
+            check_runner::check_wrapper(script_relative),
+        ],
+    }
+}
+
+/// `Checks · <bot name>`, sanitized and bounded to a workspace title. A bot name
+/// the owner already changed is not a workspace error.
+pub(crate) fn check_workspace_title(bot_name: &str) -> String {
+    let name = bot_name
+        .trim()
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(100)
+        .collect::<String>();
+    let name = name.trim();
+    if name.is_empty() {
+        "Checks".to_owned()
+    } else {
+        format!("{CHECK_WORKSPACE_TITLE_PREFIX}{name}")
+    }
+}
+
+fn check_workspace_error() -> WorkspaceError {
+    WorkspaceError::Runtime("The check workspace could not be created.".to_owned())
+}
+
+/// The running-cap policy for a check: a full VM slot defers the check, and a
+/// missing runtime is reported as unavailable rather than as a failure.
+fn check_slot_error(error: WorkspaceError) -> CheckRunError {
+    match error {
+        WorkspaceError::Limit | WorkspaceError::Busy => CheckRunError::Busy,
+        WorkspaceError::RuntimeNotReady => CheckRunError::RuntimeUnavailable,
+        WorkspaceError::Runtime(message) | WorkspaceError::InvalidPath(message) => {
+            CheckRunError::Failed(bounded(&message, 300))
+        }
+        _ => CheckRunError::Failed("The check workspace could not be started.".to_owned()),
+    }
 }
 
 fn normalize_relative(relative: &str) -> String {

@@ -1,10 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import { mockProviderUrl } from './test-config';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
-const mockOrigin = `http://127.0.0.1:${process.env.EGGUI_MOCK_PROVIDER_PORT ?? '4174'}/v1`;
+const mockOrigin = mockProviderUrl;
 const headers = { Origin: origin, 'Content-Type': 'application/json' };
 const evidence = resolve(process.cwd(), '../plans/closure/attachments/002');
 const fixtures = resolve(process.cwd(), 'e2e/fixtures/attachments');
@@ -120,7 +121,7 @@ test('dropping outside the composer attaches, and unknown image capability block
     return transfer;
   }, fixture('large-image.png').toString('base64'));
   await page.locator('.message-list').dispatchEvent('drop', { dataTransfer: imageDrop });
-  await expect(page.locator('.toast', { hasText: 'Image support is unknown for this model' })).toBeVisible();
+  await expect(page.locator('.toast', { hasText: 'dropped.png: This model is not marked as accepting images.' })).toBeVisible();
   await expect(page.locator('.attachment-chip')).toHaveCount(1);
   await expect(page.locator('.attachment-chip', { hasText: 'dropped.png' })).toHaveCount(0);
 

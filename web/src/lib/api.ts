@@ -465,6 +465,243 @@ export type NotificationRecord = {
   read_at_ms: number | null;
   task_title: string | null;
 };
+export type BotState = 'active' | 'paused' | 'retired';
+export type BotOnboarding = 'pending' | 'complete';
+/** Bots M003: why a wake exists. `owner` is recorded on the owner's own run. */
+export type BotWakeTrigger =
+  | 'timer'
+  | 'standing'
+  | 'task'
+  | 'notification'
+  | 'owner'
+  | 'manual'
+  | 'dream';
+/** Bots M003: a wake has exactly one terminal outcome. */
+export type BotWakeState =
+  | 'queued'
+  | 'claimed'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'skipped';
+export type BotWakeRecord = {
+  id: string;
+  bot_id: string;
+  trigger: BotWakeTrigger;
+  reason: string;
+  state: BotWakeState;
+  scheduled_for_ms: number;
+  claimed_at_ms: number | null;
+  started_at_ms: number | null;
+  /**
+   * Bots M009: the dispatch refreshes this every 60 s while the wake runs, so
+   * it is the newest evidence that the run is alive. A pre-M009 server omits
+   * the field; readers fall back to `started_at_ms`.
+   */
+  heartbeat_at_ms?: number | null;
+  finished_at_ms: number | null;
+  run_id: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  created_at_ms: number;
+};
+/** Bots M011: what makes a check wake the bot. */
+export type BotCheckCondition = 'nonzero' | 'changed' | 'always';
+export type BotCheckState = 'active' | 'paused';
+/** Bots M011: a run has exactly one outcome; only `matched` enqueues a wake. */
+export type BotCheckOutcome = 'matched' | 'quiet' | 'failed' | 'skipped';
+/**
+ * Bots M011: one deterministic script run. The excerpt is bounded by the
+ * server; the digest identifies the output without carrying it in the brief.
+ */
+export type BotCheckRun = {
+  id: string;
+  check_id: string;
+  started_at_ms: number;
+  finished_at_ms: number | null;
+  exit_code: number | null;
+  output_digest: string | null;
+  output_excerpt: string | null;
+  outcome: BotCheckOutcome;
+  wake_id: string | null;
+  error_code: string | null;
+  error_message: string | null;
+};
+/**
+ * Bots M011: a script the bot owns and EggUI runs in its offline check VM.
+ * The script text is read-only in the owner UI; the bot edits it through its
+ * `bot_check` tool. `last_run` is the newest run row, or null before any run.
+ */
+export type BotCheck = {
+  id: string;
+  bot_id: string;
+  name: string;
+  script_path: string;
+  interval_seconds: number;
+  condition: BotCheckCondition;
+  state: BotCheckState;
+  next_run_at_ms: number | null;
+  last_run_at_ms: number | null;
+  last_exit_code: number | null;
+  last_output_digest: string | null;
+  consecutive_failures: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+  script: string | null;
+  last_run: BotCheckRun | null;
+};
+export type BotCheckPatch = {
+  name?: string;
+  script?: string;
+  interval_seconds?: number;
+  condition?: BotCheckCondition;
+  state?: BotCheckState;
+};
+export type BotRecord = {
+  id: string;
+  name: string;
+  icon: string;
+  color: string;
+  conversation_id: string;
+  folder_id: string;
+  instructions: string | null;
+  onboarding: BotOnboarding;
+  state: BotState;
+  pause_reason: string | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+  retired_at_ms: number | null;
+  unread_count: number;
+  last_activity_at_ms: number | null;
+  /**
+   * Bots M002: the per-local-day token allowance. These fields are optional so
+   * a web build still renders against a pre-M002 server.
+   */
+  daily_token_budget?: number;
+  /** Extra allowance while `temp_budget_until_ms > now`; never cumulative across days. */
+  temp_budget_extra?: number;
+  /** The next local midnight when a temporary increase is active. */
+  temp_budget_until_ms?: number | null;
+  /** Charged tokens today: input + output. Cached tokens are recorded, not charged. */
+  usage_today?: number;
+  /** `daily_token_budget` plus an active temporary increase. */
+  allowance_today?: number;
+  /** `max(0, allowance_today - usage_today)`. */
+  remaining_today?: number;
+  /** A system pause because today's allowance is spent. */
+  budget_paused?: boolean;
+  /**
+   * Bots M003: the wake schedule and its daily cap. Every field is optional so
+   * a web build still renders against a pre-M003 server.
+   */
+  /** The next scheduled wake; null or absent when none is scheduled. */
+  next_wake_at_ms?: number | null;
+  /** The per-local-day cap on wakes (1..288); a new bot starts at 288. */
+  wake_cap_per_day?: number;
+  /** Wakes started today, in the bot's local day. */
+  wakes_today?: number;
+  /** A wake is claimed or running right now. */
+  wake_running?: boolean;
+  /**
+   * Wake pacing: consecutive wakes that did no work. Zero (or absent, on a
+   * server before the field) means no backoff is applied to the next check.
+   */
+  idle_wake_streak?: number;
+  budget?: Record<string, unknown> | null;
+  /**
+   * Bots M004: continuity and dreaming. Every field is optional so a web build
+   * still renders against a pre-M004 server; a missing value means the server
+   * does not model it yet and the panel falls back to the defaults.
+   */
+  /** The installed continuity note's version; 0 when there is none. */
+  continuity_version?: number;
+  /** The local hour (0..23) of the daily dream wake; the server default is 3. */
+  dream_hour?: number;
+  /** When a dream last completed; null or absent when none has run. */
+  last_dream_at_ms?: number | null;
+  /** The installed rolling summary's version; 0 when there is none. */
+  summary_version?: number;
+  summary_updated_at_ms?: number | null;
+  /** The newest message the summary covers. */
+  summary_through_message_id?: string | null;
+  /**
+   * Bots M007: calls today whose provider reported no usage. They are recorded
+   * in the ledger with zero tokens and cannot be charged. Optional so a web
+   * build still renders against a pre-M007 server.
+   */
+  unmetered_today?: number;
+  /**
+   * Bots M010: the explicit provider binding a wake uses. The pair is either
+   * both set or both null; a connection id and a model id are not secrets.
+   * Optional so a web build still renders against a pre-M010 server.
+   */
+  model_connection_id?: string | null;
+  model_id?: string | null;
+};
+/**
+ * Bots M004: the continuity payload behind the Settings memory panel. It is
+ * internal context, never an entry in the bot's conversation.
+ */
+export type BotContinuity = {
+  bot_id: string;
+  continuity: string | null;
+  continuity_version: number;
+  last_dream_at_ms: number | null;
+  dream_hour: number;
+  summary_version: number;
+  summary_updated_at_ms: number | null;
+  summary_through_message_id: string | null;
+};
+/** Bots M008: the bounded section the composed context uses. */
+export type BotContextSectionName = 'summary' | 'tail' | 'continuity' | 'memory';
+/** One section's measured size against its cap; `truncated` marks an explicit cut. */
+export type BotContextSection = {
+  section: BotContextSectionName;
+  bytes: number;
+  cap_bytes: number;
+  truncated: boolean;
+  detail: string;
+};
+/**
+ * Bots M008: a read-only preview of the composed context the bot's next turn
+ * receives. It is assembled for inspection and never stored as a message.
+ */
+export type BotContextPreview = {
+  bot_id: string;
+  context_profile: 'chat';
+  total_bytes: number;
+  budget_bytes: number;
+  sections: BotContextSection[];
+  summary_version: number | null;
+  continuity_version: number;
+  memory_items: { id: string; title: string; kind: string }[];
+  tail_messages: number;
+};
+export type BotPatch = Partial<
+  Pick<
+    BotRecord,
+    | 'name'
+    | 'icon'
+    | 'color'
+    | 'instructions'
+    | 'daily_token_budget'
+    | 'temp_budget_extra'
+    | 'wake_cap_per_day'
+    | 'dream_hour'
+    | 'model_connection_id'
+    | 'model_id'
+  >
+>;
+export type BotUsageDay = {
+  day: string;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  model_calls: number;
+  /** Bots M007: calls this day whose provider reported no usage. */
+  unmetered_calls: number;
+};
 export type ResearchAudit = { claims_checked: number; claims_flagged: number; unknown_citations: number; uncited_paragraphs: number; numeric_mismatches: number; passed: boolean; issues?: string[] };
 export type ResearchPaperExport = { format: string; attachment_id: string; name: string; media_type?: string; bytes: number };
 export type ResearchPaper = { attachment_id: string; name: string; media_type?: string; bytes: number; title: string; cited_sources: number; source_count: number; verification?: 'verified' | 'draft'; audit?: ResearchAudit | null; exports?: ResearchPaperExport[] };
@@ -814,6 +1051,137 @@ export async function markAllNotificationsRead(): Promise<void> {
 export async function deleteNotification(id: string): Promise<void> {
   await request(`/api/v1/notifications/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
+export async function bots(): Promise<BotRecord[]> {
+  return request('/api/v1/bots');
+}
+export async function createBot(name?: string): Promise<BotRecord> {
+  const clean = name?.trim();
+  return request('/api/v1/bots', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(clean ? { name: clean } : {})
+  });
+}
+export async function patchBot(id: string, patch: BotPatch): Promise<BotRecord> {
+  return request(`/api/v1/bots/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch)
+  });
+}
+/** Bots M002: the extra lasts until the next local midnight, computed by the server. */
+export async function tempIncreaseBot(id: string, extra: number): Promise<BotRecord> {
+  return request(`/api/v1/bots/${encodeURIComponent(id)}/temp-increase`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ extra })
+  });
+}
+/** Bots M002: per-day usage history, newest first. */
+export async function botUsage(id: string, days?: number): Promise<BotUsageDay[]> {
+  const query = days === undefined ? '' : `?days=${encodeURIComponent(String(days))}`;
+  return request(`/api/v1/bots/${encodeURIComponent(id)}/usage${query}`);
+}
+export async function pauseBot(id: string): Promise<BotRecord> {
+  return request(`/api/v1/bots/${encodeURIComponent(id)}/pause`, { method: 'POST' });
+}
+/**
+ * Bots M003: request a manual wake. The server may coalesce it into the one
+ * open wake and returns the merged record with 202.
+ */
+export async function wakeBot(id: string, reason?: string): Promise<BotWakeRecord> {
+  const clean = reason?.trim();
+  return request(`/api/v1/bots/${encodeURIComponent(id)}/wake`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(clean ? { reason: clean } : {})
+  });
+}
+/** Bots M003: recent wake history, newest first. The server default is 20, max 100. */
+export async function botWakes(id: string, limit?: number): Promise<BotWakeRecord[]> {
+  const query = limit === undefined ? '' : `?limit=${encodeURIComponent(String(limit))}`;
+  return request(`/api/v1/bots/${encodeURIComponent(id)}/wakes${query}`);
+}
+/** Bots M011: the checks the bot owns, in the server's order. */
+export async function botChecks(id: string): Promise<BotCheck[]> {
+  return request(`/api/v1/bots/${encodeURIComponent(id)}/checks`);
+}
+/** Bots M011: update a check. The owner manages it; only the bot writes the script. */
+export async function patchBotCheck(
+  id: string,
+  checkId: string,
+  patch: BotCheckPatch
+): Promise<BotCheck> {
+  return request(
+    `/api/v1/bots/${encodeURIComponent(id)}/checks/${encodeURIComponent(checkId)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch)
+    }
+  );
+}
+/** Bots M011: delete a check and its runs; the server answers 204. */
+export async function deleteBotCheck(id: string, checkId: string): Promise<void> {
+  await request(`/api/v1/bots/${encodeURIComponent(id)}/checks/${encodeURIComponent(checkId)}`, {
+    method: 'DELETE'
+  });
+}
+/**
+ * Bots M011: ask the server to run a check now. It answers 202 and the
+ * checklist refresh is the source of truth, so the body is not parsed.
+ */
+export async function runBotCheck(id: string, checkId: string): Promise<void> {
+  await requestAccepted(
+    `/api/v1/bots/${encodeURIComponent(id)}/checks/${encodeURIComponent(checkId)}/run`
+  );
+}
+/** Bots M011: recent runs of a check, newest first. The server default is 20. */
+export async function botCheckRuns(
+  id: string,
+  checkId: string,
+  limit?: number
+): Promise<BotCheckRun[]> {
+  const query = limit === undefined ? '' : `?limit=${encodeURIComponent(String(limit))}`;
+  return request(
+    `/api/v1/bots/${encodeURIComponent(id)}/checks/${encodeURIComponent(checkId)}/runs${query}`
+  );
+}
+/**
+ * Bots M004: the continuity note, the dream schedule and the rolling-summary
+ * diagnostics. The Settings memory panel fetches it on open, never on a timer.
+ */
+export async function botContinuity(id: string): Promise<BotContinuity> {
+  return request(`/api/v1/bots/${encodeURIComponent(id)}/continuity`);
+}
+/**
+ * Bots M008: the composed context the next owner turn or wake will use. The
+ * optional branch selects the installed summary, exactly as a send would.
+ */
+export async function botContextPreview(id: string, branchId?: string): Promise<BotContextPreview> {
+  const clean = branchId?.trim();
+  const query = clean ? `?branch_id=${encodeURIComponent(clean)}` : '';
+  return request(`/api/v1/bots/${encodeURIComponent(id)}/context-preview${query}`);
+}
+/**
+ * Bots M004: enqueue a dream wake now. The server coalesces the request into
+ * the one open wake and returns the merged record with 202.
+ */
+export async function dreamBot(id: string): Promise<BotWakeRecord> {
+  return request(`/api/v1/bots/${encodeURIComponent(id)}/dream`, { method: 'POST' });
+}
+export async function resumeBot(id: string): Promise<BotRecord> {
+  return request(`/api/v1/bots/${encodeURIComponent(id)}/resume`, { method: 'POST' });
+}
+export async function retireBot(id: string): Promise<BotRecord> {
+  return request(`/api/v1/bots/${encodeURIComponent(id)}/retire`, { method: 'POST' });
+}
+export async function reenlistBot(id: string): Promise<BotRecord> {
+  return request(`/api/v1/bots/${encodeURIComponent(id)}/re-enlist`, { method: 'POST' });
+}
+export async function deleteBot(id: string): Promise<void> {
+  await request(`/api/v1/bots/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
 /**
  * Subscribe to the workspace change signal. It deliberately carries no rows:
  * a reconnect (or a `changed` event) refetches the durable list API.
@@ -1095,6 +1463,12 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   if (response.status === 204) return undefined as T;
   if (!response.ok) throw await apiErrorFromResponse(response, `Local server request failed (${response.status}).`);
   return response.json() as Promise<T>;
+}
+
+/** A 202 request whose body is not the source of truth; callers refetch the list. */
+async function requestAccepted(url: string): Promise<void> {
+  const response = await fetch(url, { method: 'POST', headers: { Accept: 'application/json' } });
+  if (!response.ok) throw await apiErrorFromResponse(response, `Local server request failed (${response.status}).`);
 }
 
 async function apiErrorFromResponse(response: Response, fallback: string): Promise<ApiRequestError> {

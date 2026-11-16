@@ -29,7 +29,7 @@
   import { scheduledState } from '../../scheduled-state.svelte';
   import NotificationBell from './NotificationBell.svelte';
   import { formatAbsoluteTimestamp } from '../../format';
-  import type { Conversation, Folder as Project } from '../../api';
+  import type { BotRecord, Conversation, Folder as Project } from '../../api';
   import {
     PROJECT_CHAT_PREVIEW,
     RECENT_LOAD_LIMIT,
@@ -40,6 +40,7 @@
   import Button from '../ui/Button.svelte';
   import ProjectIcon from './ProjectIcon.svelte';
   import SidebarSection from './SidebarSection.svelte';
+  import BotSidebarRow from '../bots/BotSidebarRow.svelte';
 
   let { scope = 'sidebar' }: { scope?: string } = $props();
 
@@ -302,6 +303,10 @@
   </li>
 {/snippet}
 
+{#snippet botRow(bot: BotRecord)}
+  <BotSidebarRow {bot} />
+{/snippet}
+
 <div class="sidebar-content">
   <div class="sidebar-body">
     <div class="sidebar-primary">
@@ -343,6 +348,12 @@
           <Archive class="icon-sm" aria-hidden="true" /> Show archive
         {/if}
       </button>
+      {#if app.activeBots.length}
+        <hr class="sidebar-bots-divider" aria-hidden="true" />
+        {#each app.activeBots as bot (bot.id)}
+          {@render botRow(bot)}
+        {/each}
+      {/if}
     </div>
 
     {#if hasPinned}

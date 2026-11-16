@@ -180,6 +180,12 @@ stage_source() {
     rm -rf "$src"
     mkdir -p "$WS/src"
     git -C "$CODEGG_REPO" archive --prefix=codegg/ "$commit" | tar -x -C "$WS/src"
+    # `git archive` stamps every file with the commit time. A resumed builder
+    # layer keeps cargo fingerprints from an earlier commit whose artifacts are
+    # newer than that timestamp, so cargo would reuse a stale rlib and fail on a
+    # symbol the new tree added. Touching the export makes it newer than any
+    # artifact, which is what a real checkout looks like to cargo.
+    find "$src" -exec touch {} +
     [ -f "$src/Cargo.toml" ] || die "export has no Cargo.toml"
     [ -f "$src/Cargo.lock" ] || die "export has no Cargo.lock (needed for --locked)"
     [ ! -d "$src/.git" ] || die "export contains .git"
@@ -300,6 +306,10 @@ stage_cleanup() {
 stage_verify() {
     stage_guest_scripts
     rm -rf "$VERIFY_WS"
+    # A fresh home per verification: a reused one carries caches from earlier
+    # runs, and the "no cache in the image" check would then fail on state the
+    # image never shipped.
+    rm -f "$HOMES/verify.ext4"
     mkdir -p "$VERIFY_WS"
     local -a pin=()
     if [ -f "$WS/out/image-digest.txt" ]; then

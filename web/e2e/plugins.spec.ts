@@ -2,11 +2,12 @@ import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
+import { mockProviderUrl } from './test-config';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
 const pluginOrigin = process.env.EGGUI_E2E_PLUGIN_ORIGIN ?? 'http://127.0.0.1:4176';
-const mockProvider = process.env.EGGUI_MOCK_PROVIDER_URL ?? 'http://127.0.0.1:4174/v1';
+const mockProvider = mockProviderUrl;
 const headers = { Origin: origin, 'Content-Type': 'application/json' };
 const evidence = resolve(process.cwd(), '../plans/closure/ui/004/screenshots');
 

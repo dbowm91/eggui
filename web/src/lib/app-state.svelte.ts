@@ -113,6 +113,12 @@ import {
   type AttachmentExtraction,
   type AttachmentCapabilityValue,
   type AttachmentStorage,
+  type BotContinuity,
+  type BotContextPreview,
+  type BotCheck,
+  type BotCheckPatch,
+  type BotRecord,
+  type BotWakeRecord,
   type LibraryAsset,
   type ImageCapability,
   type WebEvidence,
@@ -152,6 +158,7 @@ import {
 } from './data/snapshot';
 import { toasts } from './toasts.svelte';
 import { scheduledState } from './scheduled-state.svelte';
+import { botsState } from './bots-state.svelte';
 import { confirmDialog } from './confirm.svelte';
 import { codingWorkspaceErrorMessage } from './coding-workspaces';
 import { codingResultFromContent } from './coding-delegation';
@@ -523,7 +530,9 @@ export class AppState {
 
   instructionsDraft = $state('');
   instructionsSaving = $state(false);
-  contextPanel = $state<'instructions' | 'sources' | 'details' | null>(null);
+  contextPanel = $state<'instructions' | 'sources' | 'details' | 'bot-context' | null>(null);
+  /** Bots M008: a panel requested before its conversation finished loading. */
+  private pendingContextPanel: { conversationId: string; panel: 'bot-context' } | null = null;
   memoryToggleBusy = $state(false);
 
   plugins = $state<PluginSummary[]>([]);
@@ -672,7 +681,7 @@ export class AppState {
 
   get imageAttachmentMessage(): string {
     if (this.selectedImageCapability === 'blocked') return 'This model does not accept images.';
-    return 'Image support is unknown for this model. Set it in Settings.';
+    return 'This model is not marked as accepting images.';
   }
 
   get canAttachImages(): boolean {
@@ -703,6 +712,121 @@ export class AppState {
 
   get archivedConversations(): Conversation[] {
     return this.conversations.filter(item => item.archived);
+  }
+
+  /** Bots M001: non-retired bots are first-class sidebar rows; retired bots live in Settings. */
+  get bots(): BotRecord[] {
+    return botsState.bots;
+  }
+
+  get activeBots(): BotRecord[] {
+    return botsState.activeBots;
+  }
+
+  get retiredBots(): BotRecord[] {
+    return botsState.retiredBots;
+  }
+
+  get canCreateBot(): boolean {
+    return botsState.canCreate;
+  }
+
+  get botsLoading(): boolean {
+    return botsState.loading;
+  }
+
+  get botsError(): string {
+    return botsState.error;
+  }
+
+  get botActionBusy(): string {
+    return botsState.actionBusy;
+  }
+
+  /** Bots M003: the recent wakes of a bot whose Settings panel has loaded. */
+  botWakes(id: string): BotWakeRecord[] {
+    return botsState.wakesFor(id);
+  }
+
+  botWakesLoading(id: string): boolean {
+    return botsState.wakesLoading(id);
+  }
+
+  botWakesError(id: string): string {
+    return botsState.wakesError(id);
+  }
+
+  /** Bots M011: the checks of a bot whose Settings panel has loaded. */
+  botChecks(id: string): BotCheck[] {
+    return botsState.checksFor(id);
+  }
+
+  botChecksLoading(id: string): boolean {
+    return botsState.checksLoadingFor(id);
+  }
+
+  botChecksError(id: string): string {
+    return botsState.checksErrorFor(id);
+  }
+
+  /** The in-flight action of one check: `save`, `run`, `delete` or empty. */
+  botCheckBusy(checkId: string): string {
+    return botsState.checkBusyAction(checkId);
+  }
+
+  /** The server's sentence after a refused check action, empty otherwise. */
+  botCheckActionError(checkId: string): string {
+    return botsState.checkErrorFor(checkId);
+  }
+
+  /** Bots M004: the continuity payload of a Memory panel that has loaded. */
+  botContinuity(id: string): BotContinuity | null {
+    return botsState.continuity(id);
+  }
+
+  botContinuityLoading(id: string): boolean {
+    return botsState.continuityIsLoading(id);
+  }
+
+  botContinuityError(id: string): string {
+    return botsState.continuityErrorFor(id);
+  }
+
+  /** The server's plain sentence after a refused dream-hour save. */
+  botDreamHourError(id: string): string {
+    return botsState.dreamHourErrorFor(id);
+  }
+
+  canDreamBot(bot: BotRecord): boolean {
+    return botsState.canDream(bot);
+  }
+
+  /** Bots M008: the bot that owns this conversation, or undefined for a chat. */
+  botForConversation(conversationId: string | null | undefined): BotRecord | undefined {
+    return botsState.botForConversation(conversationId);
+  }
+
+  /** Bots M008: the composed context behind an open Context panel. */
+  botContextPreview(id: string): BotContextPreview | null {
+    return botsState.contextPreview(id);
+  }
+
+  botContextPreviewLoading(id: string): boolean {
+    return botsState.contextPreviewIsLoading(id);
+  }
+
+  botContextPreviewError(id: string): string {
+    return botsState.contextPreviewErrorFor(id);
+  }
+
+  /** Bots M010: the server's sentence after a refused model-binding save. */
+  botModelError(id: string): string {
+    return botsState.modelErrorFor(id);
+  }
+
+  /** Wake pacing: the refusal sentence after a refused wake-ceiling save. */
+  botWakeCapError(id: string): string {
+    return botsState.wakeCapErrorFor(id);
   }
 
   /** Pinned projects, name-ordered, mixed into the Pinned section before chats. */
@@ -820,14 +944,16 @@ export class AppState {
         if (this.conversations.some(item => item.generating)) void this.loadConversationList();
       }, 3_000);
       void scheduledState.loadNotifications();
-      this.workspaceSubscription = subscribeToWorkspaceEvents(scope =>
-        scheduledState.onWorkspaceChanged(scope)
-      );
+      this.workspaceSubscription = subscribeToWorkspaceEvents(scope => {
+        scheduledState.onWorkspaceChanged(scope);
+        botsState.onWorkspaceChanged(scope);
+      });
       await Promise.all([
         this.loadConnections(),
         this.loadConversationList(),
         this.loadFolders(),
         this.loadPlugins(),
+        botsState.load(),
         eggsearchStatus().then(status => this.applyEggsearchStatus(status)).catch(() => {
           this.eggsearchEnabled = false;
           this.eggsearchConfigured = false;
@@ -1981,6 +2107,10 @@ export class AppState {
     void scheduledState.loadForConversation(id);
     if (id === this.selectedConversationId && this.conversationDetail) return;
     if (id === this.loadingConversationId) return;
+    // A panel request for another conversation never leaks into this load.
+    if (this.pendingContextPanel && this.pendingContextPanel.conversationId !== id) {
+      this.pendingContextPanel = null;
+    }
     for (const controller of this.monitorControllers.values()) controller.abort();
     this.monitorControllers.clear();
     this.loadingConversationId = id;
@@ -2045,7 +2175,14 @@ export class AppState {
       void this.loadConversationList();
       await tick();
       this.scrollToLatest();
+      // A Settings "open context" request waits for this conversation's load;
+      // selectConversation cleared the panel when it started.
+      if (this.pendingContextPanel?.conversationId === id) {
+        this.contextPanel = this.pendingContextPanel.panel;
+        this.pendingContextPanel = null;
+      }
     } catch (cause) {
+      if (this.pendingContextPanel?.conversationId === id) this.pendingContextPanel = null;
       this.fail(cause);
     } finally {
       if (this.loadingConversationId === id) this.loadingConversationId = '';
@@ -2077,6 +2214,7 @@ export class AppState {
     this.pendingAttachments = [];
     this.messageDraft = '';
     this.contextPanel = null;
+    this.pendingContextPanel = null;
     this.editingTitle = false;
     this.titleDraft = '';
     this.editingMessageId = '';
@@ -2368,6 +2506,122 @@ export class AppState {
     document.getElementById('message-draft')?.focus();
   }
 
+  /** Bots M001: the sidebar and Settings act through the bots state module. */
+  async createBot(name?: string): Promise<BotRecord | null> {
+    return botsState.create(name);
+  }
+
+  async renameBot(id: string, name: string): Promise<boolean> {
+    return botsState.rename(id, name);
+  }
+
+  async pauseBot(id: string): Promise<boolean> {
+    return botsState.pause(id);
+  }
+
+  /** Bots M002: the shared budget editor saves a per-local-day allowance. */
+  async setBotDailyBudget(id: string, budget: number): Promise<boolean> {
+    return botsState.setDailyBudget(id, budget);
+  }
+
+  /** Wake pacing: the Settings wake panel saves the daily wake ceiling. */
+  async setBotWakeCap(id: string, cap: number): Promise<boolean> {
+    return botsState.setWakeCap(id, cap);
+  }
+
+  /** Bots M002: an extra allowance until the next local midnight. */
+  async tempIncreaseBot(id: string, extra: number): Promise<boolean> {
+    return botsState.tempIncrease(id, extra);
+  }
+
+  async resumeBot(id: string): Promise<boolean> {
+    return botsState.resume(id);
+  }
+
+  async retireBot(id: string): Promise<boolean> {
+    return botsState.retire(id);
+  }
+
+  async reenlistBot(id: string): Promise<boolean> {
+    return botsState.reenlist(id);
+  }
+
+  async deleteBot(id: string): Promise<boolean> {
+    return botsState.deleteBot(id);
+  }
+
+  /** Bots M003: a manual wake request; the returned wake may be coalesced. */
+  async wakeBot(id: string, reason?: string): Promise<boolean> {
+    return botsState.wakeBot(id, reason);
+  }
+
+  /** Bots M003: the Settings wake panel loads its recent history on open. */
+  async loadBotWakes(id: string, limit?: number): Promise<void> {
+    return botsState.loadWakes(id, limit);
+  }
+
+  /** Bots M011: the Settings checks panel loads the bot's checks on open. */
+  async loadBotChecks(id: string): Promise<void> {
+    return botsState.loadChecks(id);
+  }
+
+  /** Bots M011: pause/resume or update a check; the list is refetched. */
+  async patchBotCheck(id: string, checkId: string, patch: BotCheckPatch): Promise<boolean> {
+    return botsState.patchCheck(id, checkId, patch);
+  }
+
+  /** Bots M011: delete a check; the panel confirms before calling this. */
+  async deleteBotCheck(id: string, checkId: string): Promise<boolean> {
+    return botsState.deleteCheck(id, checkId);
+  }
+
+  /** Bots M011: run a check now; the refreshed list carries the new run. */
+  async runBotCheck(id: string, checkId: string): Promise<boolean> {
+    return botsState.runCheck(id, checkId);
+  }
+
+  /** Bots M004: the Settings memory panel loads continuity lazily on open. */
+  async loadBotContinuity(id: string): Promise<void> {
+    return botsState.loadContinuity(id);
+  }
+
+  /** Bots M004: enqueue a dream wake now; the server may coalesce it. */
+  async dreamBot(id: string): Promise<boolean> {
+    return botsState.dreamBot(id);
+  }
+
+  /** Bots M004: save the local dream hour; the server validates 0..23. */
+  async setBotDreamHour(id: string, hour: number): Promise<boolean> {
+    return botsState.setDreamHour(id, hour);
+  }
+
+  /** Bots M008: load the composed context the bot's next turn will use. */
+  async loadBotContextPreview(id: string, branchId = ''): Promise<void> {
+    return botsState.loadContextPreview(id, branchId);
+  }
+
+  /**
+   * Bots M008: open the Context panel for a bot from Settings. The conversation
+   * may still need to load, so the panel opens after that load completes.
+   */
+  openBotContext(conversationId: string) {
+    this.closeSidebar();
+    if (!conversationId) return;
+    if (this.selectedConversationId === conversationId && this.conversationDetail) {
+      this.contextPanel = 'bot-context';
+    } else {
+      this.pendingContextPanel = { conversationId, panel: 'bot-context' };
+    }
+    // The selected conversation may already be loaded while Settings is open,
+    // so always route to the chat; the panel opens on arrival either way.
+    router.navigate(`/chat/${encodeURIComponent(conversationId)}`);
+  }
+
+  /** Bots M010: save the explicit provider pair; the server validates both. */
+  async setBotModel(id: string, connectionId: string, modelId: string): Promise<boolean> {
+    return botsState.setModel(id, connectionId, modelId);
+  }
+
   beginProjectRename(id: string) {
     const folder = this.folders.find(item => item.id === id);
     if (!folder) return;
@@ -2657,14 +2911,14 @@ export class AppState {
     }
   }
 
-  async loadModels(connectionId = this.selectedConnectionId) {
+  async loadModels(connectionId = this.selectedConnectionId, selectDefault = true) {
     if (!connectionId) return;
     this.checkingId = connectionId;
     try {
       const result = await fetchModels(connectionId);
       this.modelsByConnection[connectionId] = result;
       this.store(`eggui.models.${connectionId}`, JSON.stringify(result));
-      if (connectionId === this.selectedConnectionId && !this.selectedModelId && result.length) {
+      if (selectDefault && connectionId === this.selectedConnectionId && !this.selectedModelId && result.length) {
         const preferred = this.defaultModel.startsWith(`${connectionId}:`) ? this.defaultModel.slice(connectionId.length + 1) : '';
         this.selectedModelId = result.some(item => item.id === preferred) ? preferred : result[0].id;
       }
@@ -3941,7 +4195,7 @@ export class AppState {
     this.restoreFocus();
   }
 
-  toggleContextPanel(panel: 'instructions' | 'sources' | 'details') {
+  toggleContextPanel(panel: 'instructions' | 'sources' | 'details' | 'bot-context') {
     this.contextPanel = this.contextPanel === panel ? null : panel;
   }
 

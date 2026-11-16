@@ -2,10 +2,11 @@ import { readFileSync } from 'node:fs';
 import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import { mockProviderUrl, mockProviderOrigin } from './test-config';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
-const mockOrigin = `http://127.0.0.1:${process.env.EGGUI_MOCK_PROVIDER_PORT ?? '4174'}/v1`;
+const mockOrigin = mockProviderUrl;
 const headers = { Origin: origin, 'Content-Type': 'application/json' };
 const evidence = resolve(process.cwd(), '../plans/closure/library/001');
 // Library assets are durable across runs by design; a per-run token keeps
@@ -277,7 +278,7 @@ test('a sent file is saved once, reuses without upload, and survives chat deleti
 
 test('research report exports appear as generated assets and Save to Library is idempotent', async ({ page, request }) => {
   test.setTimeout(120_000);
-  await request.post('http://127.0.0.1:4174/__test/reset');
+  await request.post(`${mockProviderOrigin}/__test/reset`);
   const connection = await createConnection(request, `Library research mock ${Date.now()}`);
   await page.goto('/');
   const conversationId = await newChat(page);

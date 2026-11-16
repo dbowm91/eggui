@@ -441,6 +441,11 @@ async fn stream_chat_task(
     let mut sequence = request.next_sequence.unwrap_or(1).max(1);
     let mut finish_reason = None;
     let mut pending_tools: BTreeMap<u32, PendingToolFragment> = BTreeMap::new();
+    // Exactly one `Usage` event is sent for this streamed provider call. A
+    // provider that never reports usage still gets one event with both
+    // counters absent, so the call is recorded (and chargeable to a bot as an
+    // unmetered call) instead of vanishing from the durable run log.
+    let mut usage_sent = false;
     loop {
         let chunk =
             tokio::select! { _ = sender.closed() => return, result = stream.next() => result };
@@ -473,6 +478,9 @@ async fn stream_chat_task(
         };
         for frame in frames {
             if frame.data == "[DONE]" {
+                if !send_usage_once(&sender, &run_id, &mut sequence, &mut usage_sent).await {
+                    return;
+                }
                 if finish_reason.as_deref() == Some("tool_calls") {
                     match finalize_tool_calls(&pending_tools) {
                         Ok(calls) if !calls.is_empty() => {
@@ -517,6 +525,9 @@ async fn stream_chat_task(
             match parse_chat_frame(&frame.data) {
                 Ok(parsed) => {
                     for event in parsed.events {
+                        if matches!(event, GenerationEventKind::Usage { .. }) {
+                            usage_sent = true;
+                        }
                         if !send_event(&sender, &run_id, &mut sequence, event).await {
                             return;
                         }
@@ -540,6 +551,9 @@ async fn stream_chat_task(
     }
     // An EOF, even after finish_reason, is not terminal protocol evidence.
     let _incomplete = decoder.has_incomplete_event();
+    if !send_usage_once(&sender, &run_id, &mut sequence, &mut usage_sent).await {
+        return;
+    }
     send_terminal(&sender, &run_id, sequence, GenerationEventKind::Interrupted).await;
 }
 
@@ -719,6 +733,35 @@ async fn send_event(
         _ = sender.closed() => false,
         result = sender.send(GenerationEvent { version: GENERATION_EVENT_VERSION, run_id: run_id.to_owned(), sequence: current, event }) => result.is_ok(),
     }
+}
+
+/// Send the one `Usage` event a streamed provider call must always produce.
+/// When the provider already reported usage this is a no-op; otherwise the call
+/// is recorded with both counters absent, never estimated.
+async fn send_usage_once(
+    sender: &mpsc::Sender<GenerationEvent>,
+    run_id: &str,
+    sequence: &mut u64,
+    usage_sent: &mut bool,
+) -> bool {
+    if *usage_sent {
+        return true;
+    }
+    if !send_event(
+        sender,
+        run_id,
+        sequence,
+        GenerationEventKind::Usage {
+            input_tokens: None,
+            output_tokens: None,
+        },
+    )
+    .await
+    {
+        return false;
+    }
+    *usage_sent = true;
+    true
 }
 
 async fn send_terminal(
@@ -984,6 +1027,21 @@ mod tests {
         if model == "timeout" {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
+        if model == "reporting" {
+            let chunks = vec![
+                Ok::<_, Infallible>(Bytes::from_static(
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n",
+                )),
+                Ok(Bytes::from_static(
+                    b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10}}\n\n",
+                )),
+                Ok(Bytes::from_static(b"data: [DONE]\n\n")),
+            ];
+            return Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(futures_util::stream::iter(chunks)))
+                .unwrap();
+        }
         let mut chunks = vec![Ok::<_, Infallible>(Bytes::from_static(
             b"data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n",
         ))];
@@ -1063,8 +1121,18 @@ mod tests {
         assert!(
             matches!(received[0].event, GenerationEventKind::TextDelta { ref text } if text == "hello")
         );
+        assert!(
+            matches!(
+                received[1].event,
+                GenerationEventKind::Usage {
+                    input_tokens: None,
+                    output_tokens: None,
+                }
+            ),
+            "a provider that omits usage still yields one empty Usage event"
+        );
         assert!(matches!(
-            received[1].event,
+            received[2].event,
             GenerationEventKind::Completed { .. }
         ));
         assert_eq!(
@@ -1072,7 +1140,7 @@ mod tests {
                 .iter()
                 .map(|event| event.sequence)
                 .collect::<Vec<_>>(),
-            vec![1, 2]
+            vec![1, 2, 3]
         );
         assert!(
             seen.lock().await.as_ref().unwrap()["stream"]
@@ -1231,6 +1299,119 @@ mod tests {
         assert_eq!(
             provider.list_models(&missing_secret).await,
             Err(ProviderError::MissingSecret)
+        );
+        server.abort();
+    }
+
+    fn mock_connection(address: SocketAddr, name: &str) -> ProviderConnection {
+        ProviderConnection::from_input(crate::catalog::ConnectionInput {
+            name: name.into(),
+            base_url: format!("http://{address}/v1"),
+            models_url: None,
+            api_key_env: None,
+            api_key: None,
+            clear_credentials: false,
+            clear_models_url: false,
+            send_opencode_session: None,
+        })
+        .unwrap()
+    }
+
+    fn usage_events(received: &[GenerationEvent]) -> Vec<(Option<u64>, Option<u64>)> {
+        received
+            .iter()
+            .filter_map(|event| match &event.event {
+                GenerationEventKind::Usage {
+                    input_tokens,
+                    output_tokens,
+                } => Some((*input_tokens, *output_tokens)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_stream_without_a_usage_chunk_emits_one_empty_usage_event() {
+        let (address, server, _seen) = mock_provider().await;
+        let provider = OpenAiCompatible::default();
+        let mut events = provider
+            .stream_chat(
+                mock_connection(address, "No usage"),
+                ChatRequest::new(
+                    "small-model".into(),
+                    vec![ChatMessage {
+                        role: "user".into(),
+                        content: serde_json::json!("say hello"),
+                        ..Default::default()
+                    }],
+                    None,
+                ),
+                "run-usage-none".into(),
+                "conversation-test".into(),
+            )
+            .unwrap();
+        let mut received = Vec::new();
+        while let Some(event) = events.recv().await {
+            received.push(event);
+        }
+        assert_eq!(
+            usage_events(&received),
+            vec![(None, None)],
+            "a provider that omits usage yields exactly one empty Usage event"
+        );
+        assert!(matches!(
+            received.last().unwrap().event,
+            GenerationEventKind::Completed { .. }
+        ));
+        assert_eq!(
+            received
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_stream_with_a_usage_chunk_emits_exactly_one_reported_usage_event() {
+        let (address, server, _seen) = mock_provider().await;
+        let provider = OpenAiCompatible::default();
+        let mut events = provider
+            .stream_chat(
+                mock_connection(address, "Reports usage"),
+                ChatRequest::new(
+                    "reporting".into(),
+                    vec![ChatMessage {
+                        role: "user".into(),
+                        content: serde_json::json!("say hello"),
+                        ..Default::default()
+                    }],
+                    None,
+                ),
+                "run-usage-provider".into(),
+                "conversation-test".into(),
+            )
+            .unwrap();
+        let mut received = Vec::new();
+        while let Some(event) = events.recv().await {
+            received.push(event);
+        }
+        assert_eq!(
+            usage_events(&received),
+            vec![(Some(7), Some(3))],
+            "a reported Usage event is not duplicated"
+        );
+        assert!(matches!(
+            received.last().unwrap().event,
+            GenerationEventKind::Completed { .. }
+        ));
+        assert_eq!(
+            received
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
         );
         server.abort();
     }

@@ -20,6 +20,7 @@
   import { theme } from '../../theme.svelte';
   import Button from '../ui/Button.svelte';
   import ThemeControl from '../ui/ThemeControl.svelte';
+  import BotsSettings from '../bots/BotsSettings.svelte';
   import MemoryManager from './MemoryManager.svelte';
   import PluginSettings from './PluginSettings.svelte';
 
@@ -680,7 +681,7 @@
                 aria-describedby="coding-workspace-running-help"
               />
               <span class="hint" class:is-error={Boolean(workspaceErrors.maxRunning)} id="coding-workspace-running-help">
-                {workspaceErrors.maxRunning ?? '1–4 at once. Starting another stops the least recently used idle VM.'}
+                {workspaceErrors.maxRunning ?? '1–8 at once, one VM per running workspace. Starting another stops the least recently used idle VM.'}
               </span>
             </label>
             <label class="field">
@@ -1035,6 +1036,12 @@
           </div>
         </div>
         <p class="hint">Browser notifications need a secure context (loopback counts) and an open page. EggUI does not register a service worker, push subscription, email or mobile push.</p>
+      </section>
+
+      <section class="card settings-section" aria-labelledby="bots-title">
+        <h2 id="bots-title">Bots</h2>
+        <p>Bots are named assistants with their own conversation, memory and coding workspace. Up to three can be active at once; retiring keeps everything until you delete it.</p>
+        <BotsSettings />
       </section>
 
       <MemoryManager />

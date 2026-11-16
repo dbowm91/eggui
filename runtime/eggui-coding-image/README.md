@@ -9,14 +9,23 @@ Output image (local ImageStore only, not published):
 | | |
 | --- | --- |
 | reference | `localhost/codegg-coding:0.1.0` |
-| digest | `sha256:ec847fd27c895f95b7ddd35c3226e8a3d503c1d12e74a55a35f27199cbaca9c9` |
+| digest | `sha256:901a13881679693b906058ce17c0947f782deb7e180d1e21e092c6cdfac97c34` |
 | platform | `linux/arm64` |
-| uncompressed rootfs | `774,256,640` bytes (738 MiB) |
-| layer (gzip) | `262,384,117` bytes |
-| image total (index+manifest+config+layer) | `262,855,091` bytes |
+| uncompressed rootfs | `780,216,320` bytes (744 MiB) |
+| layer (gzip) | `264,662,099` bytes |
+| image total (index+manifest+config+layer) | `264,663,323` bytes |
 
 This is Coding 006's artifact. Coding M003 names the reference and digest as
 constants and the helper verifies the digest before start.
+
+The first build (2026-11-12) produced
+`sha256:ec847fd27c895f95b7ddd35c3226e8a3d503c1d12e74a55a35f27199cbaca9c9`.
+The rebuild on 2026-11-13 used the same CodeGG commit and reproduced both base
+image digests, but the rootfs stage installs Debian packages by name, so the
+unpinned apt layer moved and the image digest changed. The rebuild was verified
+again (52 PASS / 0 FAIL, including a real tool round-trip) and the constants
+were re-pinned to the digest above.
+A build on a later day can produce a different digest for the same reason.
 
 ## What is inside
 
@@ -38,7 +47,7 @@ managed pair.
 
 | Input | Pin |
 | --- | --- |
-| CodeGG source | commit `1d2d9dce2a52cbe0a89f6094075d0f6e4685f199`, exported with `git archive` |
+| CodeGG source | commit `1ca8f7b01180e9d57e8c41faff41fb9c06d8a91a`, exported with `git archive` |
 | Rust toolchain | `1.89.0`, rustup `--profile minimal` |
 | Builder base | `docker.io/library/debian:bookworm-slim` (`sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc`) |
 | Rootfs base | `docker.io/library/node:22-bookworm-slim` (`sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee`) |
@@ -82,7 +91,7 @@ liveness for crash recovery) and refuses to run two stages at once.
 | `builder` | Debian bookworm-slim, 6 vCPU / 12288 MiB / 20 GiB layer | apt build deps, rustup 1.89.0, the cargo invocation above, staged install to `/workspace/out`, `codegg --version` |
 | `rootfs` | node:22-bookworm-slim, 4 vCPU / 4096 MiB / 8 GiB layer | packages, `agent` uid 1000, empty `/workspace`, both binaries, cache scrub, gzipped numeric-owner rootfs tar |
 | `import` | — | Swift importer calls `InitImage.create`; imports the same tar twice and compares digests; deletes the tar.gz |
-| `verify` | the produced image, 2 vCPU / 2048 MiB, **offline** | content checks plus the host-protocol `initialize` handshake over plain pipes |
+| `verify` | the produced image, 2 vCPU / 2048 MiB, **offline** | content checks, the host-protocol `initialize` handshake over plain pipes, and one real `bash` tool call driven by a local stub provider |
 | `cleanup` | — | drop the builder layer, home images, Swift build tree and any tar |
 
 `builder` is resumable: the helper's writable layer is keyed by workspace + image
@@ -181,7 +190,7 @@ Response (reproduced from the 008 verification run):
 - The absence of the relay: no `/usr/local/bin/eggui-gateway-shim` and no
   `/run/eggui-seed/gateway.json` in the image.
 
-The Coding 008 run reported **51 PASS / 0 FAIL** and printed `VERIFY-DONE`. The full
+The Coding 008 run reported **52 PASS / 0 FAIL** and printed `VERIFY-DONE`. The full
 transcript is `logs/verify.log` in the work directory; the response is
 reproduced above and in the closure record for Coding 006.
 
@@ -200,17 +209,23 @@ reproduced above and in the closure record for Coding 006.
   timestamp fields".
 - Importing the *same* tar twice is bit-identical; `build.sh import` asserts
   that, which isolates the importer from the build when a digest changes.
-- A second from-scratch build was **not** run in this session: the first clean
-  build needed 19 minutes at 12 GiB and the host was under heavy multi-worker
-  load. The comparison that *was* performed is the import check below, which
-  isolates the importer from the build.
-- Importing the identical tar twice produced the identical index digest
-  (`sha256:ec847fd2…` both times), so the import step is deterministic and a
-  digest change on a rebuild comes from the rootfs bytes (mtimes), not from the
-  importer.
-- Acceptance item 7 ("two builds from identical inputs are compared") is
-  therefore **partially satisfied**: content determinism is argued and the
-  importer is proven bit-stable, but no second full compile was measured.
+- A second clean build was run on 2026-11-13 from the merged CodeGG commit
+  (`1ca8f7b01`) on the same base image digests. It produced a different image
+  digest because the rootfs stage installs Debian packages by name, so the apt
+  layer is an unpinned input. The rebuild was verified again (52 PASS / 0 FAIL)
+  before the constants were re-pinned.
+- Importing the identical tar twice produced the identical index digest, so the
+  import step is deterministic and a digest change on a rebuild comes from the
+  rootfs bytes, not from the importer.
+- Acceptance item 7 ("two builds from identical inputs are compared") remains
+  **partially satisfied**: the importer is proven bit-stable and two clean
+  builds were compared, but the apt layer is not pinned, so the two builds are
+  not byte-identical. Pinning apt package versions would close it.
+- A silent defect this gap hid: the 2026-11-12 image was built from a CodeGG
+  tree whose headless host did not root its tool registry in the session
+  workspace. `initialize` passed and every tool call failed, so the handshake
+  check alone could not see it. The `verify` stage now also drives one real
+  `bash` tool call through a local stub provider and requires its stdout back.
 
 ## The `diffIDs` caveat
 

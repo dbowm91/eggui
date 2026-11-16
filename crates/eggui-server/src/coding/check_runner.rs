@@ -1,0 +1,257 @@
+//! Runs bot check scripts once in an offline coding VM.
+//!
+//! The runner validates workspace-relative paths and returns bounded,
+//! sanitized output without exposing host paths or provider credentials.
+//!
+//! [`WorkspaceSupervisor::run_check_once`]: super::supervisor::WorkspaceSupervisor::run_check_once
+
+use std::{io::Read as _, path::Path, time::Duration};
+
+use eggui_store::CodingWorkspace;
+use sha2::{Digest as _, Sha256};
+
+use crate::AppState;
+
+/// Workspace-relative directory where the wrapper stores its result.
+pub(crate) const CHECK_MARKER_DIR: &str = ".eggui-check";
+pub(crate) const CHECK_STDOUT_FILE: &str = "stdout";
+pub(crate) const CHECK_STDERR_FILE: &str = "stderr";
+pub(crate) const CHECK_EXIT_FILE: &str = "exit";
+
+pub(crate) const CHECK_SCRIPT_DIR: &str = "checks";
+pub(crate) const CHECK_SCRIPT_SUFFIX: &str = ".sh";
+
+/// Maximum bytes read from each output stream and the exit-status file.
+pub(crate) const MAX_STDOUT_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_STDERR_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_EXIT_BYTES: usize = 16;
+const MAX_SCRIPT_PATH_CHARS: usize = 512;
+const MAX_FIXTURE_SCRIPT_BYTES: usize = 32 * 1024;
+#[cfg(any(test, feature = "test-fixtures"))]
+const FIXTURE_ENV: &str = "EGGUI_TEST_CHECK_RUNNER";
+#[cfg(any(test, feature = "test-fixtures"))]
+const FIXTURE_VALUE: &str = "fixture";
+
+/// Bounded result of one check run; it contains no host paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CheckRunOutput {
+    /// Wrapper exit status, falling back to the helper status; `-1` if unknown.
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    /// SHA-256 of bounded stdout, a NUL byte, and bounded stderr.
+    pub digest: String,
+}
+
+/// Why a check run did not produce a result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CheckRunError {
+    /// No VM started; retry on a later pass.
+    Busy,
+    RuntimeUnavailable,
+    /// Bounded, path-free diagnostic.
+    Failed(String),
+}
+
+impl CheckRunError {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::Busy => "workspace_busy",
+            Self::RuntimeUnavailable => "runtime_unavailable",
+            Self::Failed(_) => "check_failed",
+        }
+    }
+
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::Busy => "The check workspace is busy.".to_owned(),
+            Self::RuntimeUnavailable => "The coding runtime is not available.".to_owned(),
+            Self::Failed(message) => message.clone(),
+        }
+    }
+}
+
+/// Run a validated script and return its bounded result.
+pub(crate) async fn run(
+    state: &AppState,
+    workspace: &CodingWorkspace,
+    script_relative: &str,
+    timeout: Duration,
+) -> Result<CheckRunOutput, CheckRunError> {
+    validate_script_path(script_relative)?;
+    // Test builds may use a fixture; production always starts the VM.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    if fixture_selected(std::env::var(FIXTURE_ENV).ok().as_deref()) {
+        return run_fixture(workspace, script_relative, timeout).await;
+    }
+    state
+        .coding_workspaces
+        .run_check_once(workspace, script_relative, timeout)
+        .await
+}
+
+/// True only when fixture support is compiled and explicitly selected.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub(crate) fn fixture_selected(value: Option<&str>) -> bool {
+    fixture_selected_with(cfg!(any(test, feature = "test-fixtures")), value)
+}
+
+/// Pure fixture-selection rule for tests.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub(crate) fn fixture_selected_with(fixtures_compiled: bool, value: Option<&str>) -> bool {
+    fixtures_compiled && value.map(str::trim) == Some(FIXTURE_VALUE)
+}
+
+/// The one script path shape a check may use: `checks/<name>.sh`, one normal
+/// component below the workspace root, never absolute and never `..`.
+pub(crate) fn validate_script_path(script_relative: &str) -> Result<(), CheckRunError> {
+    if script_relative.is_empty()
+        || script_relative.chars().count() > MAX_SCRIPT_PATH_CHARS
+        || script_relative.contains('\0')
+        || script_relative.starts_with('/')
+        || Path::new(script_relative).is_absolute()
+    {
+        return Err(invalid_script_path());
+    }
+    // Exactly two segments: `checks` and one file name. `..`, `.`, a nested
+    // directory and anything else is refused here, not in the guest.
+    let mut segments = script_relative.split('/');
+    let (Some(dir), Some(name), None) = (segments.next(), segments.next(), segments.next()) else {
+        return Err(invalid_script_path());
+    };
+    if dir != CHECK_SCRIPT_DIR || name.is_empty() || name == "." || name == ".." {
+        return Err(invalid_script_path());
+    }
+    let Some(stem) = name.strip_suffix(CHECK_SCRIPT_SUFFIX) else {
+        return Err(invalid_script_path());
+    };
+    if stem.is_empty() || stem == "." || stem == ".." {
+        return Err(invalid_script_path());
+    }
+    // The wrapper passes the path to `/bin/sh`; a conservative name alphabet
+    // keeps a shell metacharacter out of the command even though the store
+    // derives the path from a server-generated id.
+    if !stem
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.'))
+    {
+        return Err(invalid_script_path());
+    }
+    Ok(())
+}
+
+/// Captures output and exit status under `/workspace` before the VM stops.
+pub(crate) fn check_wrapper(script_relative: &str) -> String {
+    format!(
+        "mkdir -p /workspace/{dir} && cd /workspace && /bin/sh {script} > {dir}/{stdout} 2> {dir}/{stderr}; code=$?; printf '%s' \"$code\" > {dir}/{exit}; exit \"$code\"",
+        dir = CHECK_MARKER_DIR,
+        script = script_relative,
+        stdout = CHECK_STDOUT_FILE,
+        stderr = CHECK_STDERR_FILE,
+        exit = CHECK_EXIT_FILE,
+    )
+}
+
+/// Read the wrapper's marker directory under a workspace root. Every file is
+/// bounded; missing files read as empty and the helper status is the fallback.
+pub(crate) fn read_check_output(
+    root: &Path,
+    helper_status: Option<i32>,
+    timed_out: bool,
+) -> CheckRunOutput {
+    let directory = root.join(CHECK_MARKER_DIR);
+    let stdout = read_bounded(&directory.join(CHECK_STDOUT_FILE), MAX_STDOUT_BYTES);
+    let stderr = read_bounded(&directory.join(CHECK_STDERR_FILE), MAX_STDERR_BYTES);
+    let exit = read_bounded(&directory.join(CHECK_EXIT_FILE), MAX_EXIT_BYTES);
+    CheckRunOutput {
+        exit_code: parse_exit_code(&exit).or(helper_status).unwrap_or(-1),
+        stdout: sanitize(&stdout, MAX_STDOUT_BYTES),
+        stderr: sanitize(&stderr, MAX_STDERR_BYTES),
+        timed_out,
+        digest: output_digest(&stdout, &stderr),
+    }
+}
+
+/// The stable digest of one run: the raw bounded stdout, a NUL separator, and
+/// the raw bounded stderr.
+pub(crate) fn output_digest(stdout: &[u8], stderr: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(stdout);
+    hasher.update([0u8]);
+    hasher.update(stderr);
+    format!("{:x}", hasher.finalize())
+}
+
+fn invalid_script_path() -> CheckRunError {
+    CheckRunError::Failed("The check script path is invalid.".to_owned())
+}
+
+fn read_bounded(path: &Path, limit: usize) -> Vec<u8> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut bytes = Vec::new();
+    let _ = file.take(limit as u64).read_to_end(&mut bytes);
+    bytes
+}
+
+fn parse_exit_code(bytes: &[u8]) -> Option<i32> {
+    std::str::from_utf8(bytes).ok()?.trim().parse().ok()
+}
+
+/// Keep printable text and newlines/tabs; drop every other control character
+/// (escape sequences, carriage returns, NUL) and bound the length.
+fn sanitize(bytes: &[u8], limit: usize) -> String {
+    String::from_utf8_lossy(bytes)
+        .chars()
+        .filter(|character| *character == '\n' || *character == '\t' || !character.is_control())
+        .take(limit)
+        .collect()
+}
+
+/// Runs the deterministic test fixture without starting a VM.
+#[cfg(any(test, feature = "test-fixtures"))]
+async fn run_fixture(
+    workspace: &CodingWorkspace,
+    script_relative: &str,
+    timeout: Duration,
+) -> Result<CheckRunOutput, CheckRunError> {
+    let script = fixture_script_text(workspace, script_relative);
+    if script.contains("sleep") {
+        tokio::time::sleep(Duration::from_secs(1).min(timeout)).await;
+    }
+    Ok(fixture_output(&script))
+}
+
+/// Returns a stable fixture result, failing scripts that contain `exit 1`.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub(crate) fn fixture_output(script: &str) -> CheckRunOutput {
+    let script = script.trim();
+    let exit_code = if script.lines().any(|line| line.trim() == "exit 1") {
+        1
+    } else {
+        0
+    };
+    let stdout = sanitize(format!("fixture: {script}").as_bytes(), MAX_STDOUT_BYTES);
+    let digest = output_digest(stdout.as_bytes(), &[]);
+    CheckRunOutput {
+        exit_code,
+        stdout,
+        stderr: String::new(),
+        timed_out: false,
+        digest,
+    }
+}
+
+#[cfg(any(test, feature = "test-fixtures"))]
+fn fixture_script_text(workspace: &CodingWorkspace, script_relative: &str) -> String {
+    let script = read_bounded(
+        &Path::new(&workspace.root_path).join(script_relative),
+        MAX_FIXTURE_SCRIPT_BYTES,
+    );
+    if script.is_empty() {
+        return script_relative.to_owned();
+    }
+    String::from_utf8_lossy(&script).into_owned()
+}

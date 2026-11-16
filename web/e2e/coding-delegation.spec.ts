@@ -1,4 +1,5 @@
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import { mockProviderUrl } from './test-config';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
@@ -18,7 +19,7 @@ async function createConnection(request: APIRequestContext) {
     headers,
     data: {
       name: `Coding M003 ${Date.now()}`,
-      base_url: 'http://127.0.0.1:4174/v1'
+      base_url: mockProviderUrl
     }
   });
   expect(response.ok()).toBe(true);

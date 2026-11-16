@@ -49,7 +49,7 @@ describe('coding workspace settings validation', () => {
   it('rejects out-of-range values with the exact bounds in the message', () => {
     expect(validateCodingWorkspaceSettings({ ...valid, ttlDays: 3651 }).ttlDays).toContain('0 to 3650');
     expect(validateCodingWorkspaceSettings({ ...valid, maxWorkspaces: 0 }).maxWorkspaces).toContain('1 to 32');
-    expect(validateCodingWorkspaceSettings({ ...valid, maxRunning: 5 }).maxRunning).toContain('1 to 4');
+    expect(validateCodingWorkspaceSettings({ ...valid, maxRunning: 9 }).maxRunning).toContain('1 to 8');
     expect(validateCodingWorkspaceSettings({ ...valid, idleStopMinutes: 241 }).idleStopMinutes).toContain('0 to 240');
     expect(validateCodingWorkspaceSettings({ ...valid, cpus: 0 }).cpus).toContain('1 to 16');
     expect(validateCodingWorkspaceSettings({ ...valid, homeMb: 500 }).homeMb).toContain('512–65536');

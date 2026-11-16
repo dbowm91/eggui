@@ -1434,7 +1434,7 @@ where
                     "model": spec.model,
                     "agent": spec.agent,
                     "approval": "yolo",
-                    "sandbox": "full-host",
+                    "sandbox": "workspace-write",
                     "sessionId": session_id,
                     "provider": provider.to_json(),
                 }),

@@ -1,18 +1,30 @@
 import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import { mockProviderUrl } from './test-config';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
-const mockRoot = (process.env.EGGUI_MOCK_PROVIDER_URL ?? 'http://127.0.0.1:4174/v1').replace(/\/v1$/, '');
+const mockRoot = mockProviderUrl.replace(/\/v1$/, '');
 const headers = { Origin: origin, 'Content-Type': 'application/json' };
 const evidence = resolve(process.cwd(), '../plans/closure/chat/008/screenshots');
 
 type Folder = { id: string; name: string };
 
+async function userConversations(request: APIRequestContext, includeArchived = false) {
+  const query = includeArchived ? '?include_archived=true&limit=100&offset=0' : '?limit=100&offset=0';
+  const [conversationsResponse, botsResponse] = await Promise.all([
+    request.get(`/api/v1/conversations${query}`),
+    request.get('/api/v1/bots')
+  ]);
+  const conversations = await conversationsResponse.json() as Array<{ id: string }>;
+  const bots = await botsResponse.json() as Array<{ conversation_id: string }>;
+  const botConversationIds = new Set(bots.map(bot => bot.conversation_id));
+  return conversations.filter(item => !botConversationIds.has(item.id));
+}
+
 async function clearWorkspace(request: APIRequestContext) {
-  const prior = await (await request.get('/api/v1/conversations?include_archived=true&limit=100&offset=0')).json() as Array<{ id: string }>;
-  for (const item of prior) {
+  for (const item of await userConversations(request, true)) {
     await request.delete(`/api/v1/conversations/${item.id}`, { headers: { Origin: origin } });
   }
   const folders = await (await request.get('/api/v1/folders')).json() as Array<{ id: string }>;
@@ -80,7 +92,7 @@ test('New chat does not add a chat until the first message is sent', async ({ pa
   }
   await expect(page).toHaveURL(/#\/chat$/);
   await expect(page.locator('#sidebar-recents-list .conversation-row')).toHaveCount(0);
-  expect(await (await request.get('/api/v1/conversations?limit=100&offset=0')).json()).toEqual([]);
+  expect(await userConversations(request)).toEqual([]);
   await page.screenshot({ path: resolve(evidence, 'new-chat-not-persisted.png'), fullPage: true });
 
   await chooseModel(page, connection.name, 'fixture-model');
@@ -90,7 +102,7 @@ test('New chat does not add a chat until the first message is sent', async ({ pa
 
   await expect(page).toHaveURL(/#\/chat\/.+/);
   await expect(page.locator('#sidebar-recents-list .conversation-row')).toHaveCount(1);
-  expect(await (await request.get('/api/v1/conversations?limit=100&offset=0')).json()).toHaveLength(1);
+  expect(await userConversations(request)).toHaveLength(1);
 });
 
 test('recents list only unfiled chats and one line per chat', async ({ page, request }) => {

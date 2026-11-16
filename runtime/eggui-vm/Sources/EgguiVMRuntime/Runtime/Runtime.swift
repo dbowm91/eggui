@@ -1,4 +1,5 @@
 import Containerization
+import Darwin
 import ContainerizationEXT4
 import ContainerizationExtras
 import ContainerizationOCI
@@ -113,16 +114,23 @@ public enum Runtime {
             )
         }
 
+        let workspaceKey = layout.workspaceKey(canonicalWorkspace: workspace)
         let rootfsPath = try await ensureBaseRootfs(
             image: image,
             layout: layout,
+            workspaceKey: workspaceKey,
             sizeMB: options.rootfsSizeMB
         )
+        // The base image is shared by every workspace that boots from it, so it
+        // is attached read-only on the host. Apple's Virtualization framework
+        // refuses a second read-write attachment of one disk image, which is
+        // why two VMs could not boot from the same pinned image; the guest
+        // mounts this layer read-only anyway and writes go to `writableLayer`.
         let rootfs = Containerization.Mount.block(
             format: "ext4",
             source: rootfsPath,
             destination: "/",
-            options: []
+            options: ["ro"]
         )
 
         let initfs = try await prepareInitfs(options: options, store: store, layout: layout)
@@ -137,7 +145,6 @@ public enum Runtime {
             layout: layout
         )
 
-        let workspaceKey = layout.workspaceKey(canonicalWorkspace: workspace)
         let writablePath = try ensureWritableLayer(
             layout: layout,
             workspaceKey: workspaceKey,
@@ -257,7 +264,52 @@ public enum Runtime {
 
     // MARK: - Artifacts
 
+    /// The base rootfs this workspace attaches.
+    ///
+    /// The shared image is unpacked once, then cloned per workspace. The clone
+    /// exists because the pinned Containerization build removes `ro` from the
+    /// rootfs mount before the disk attachment, which makes the attachment
+    /// read-write and refuses a second VM on the same file.
     private static func ensureBaseRootfs(
+        image: Containerization.Image,
+        layout: RuntimeLayout,
+        workspaceKey: String,
+        sizeMB: Int
+    ) async throws -> String {
+        let shared = try await sharedBaseRootfs(image: image, layout: layout, sizeMB: sizeMB)
+        let clone = layout.baseClonePath(workspaceKey: workspaceKey, imageDigest: image.digest)
+        if Ext4Image.isValid(clone) { return clone }
+
+        let lock = try FileLock(
+            path: layout.lockPath("base-clone-\(workspaceKey)-\(Digest.token(image.digest))"),
+            code: .imageUnpackFailed,
+            context: "base clone"
+        )
+        defer { lock.release() }
+        if Ext4Image.isValid(clone) { return clone }
+
+        try createParentDirectory(of: clone)
+        try removeIfExists(clone)
+        guard clonefile(shared, clone, 0) == 0 else {
+            let code = errno
+            // A filesystem without clone support keeps the single-VM
+            // behaviour rather than refusing to boot at all.
+            if code == ENOTSUP || code == EXDEV {
+                return shared
+            }
+            throw RuntimeFailure(
+                .imageUnpackFailed,
+                "cannot clone base rootfs: \(String(cString: strerror(code)))"
+            )
+        }
+        guard Ext4Image.isValid(clone) else {
+            try? removeIfExists(clone)
+            return shared
+        }
+        return clone
+    }
+
+    private static func sharedBaseRootfs(
         image: Containerization.Image,
         layout: RuntimeLayout,
         sizeMB: Int

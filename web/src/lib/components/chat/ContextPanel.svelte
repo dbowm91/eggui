@@ -1,12 +1,50 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { X } from '@lucide/svelte';
   import { app } from '../../app-state.svelte';
   import ProjectIcon from '../layout/ProjectIcon.svelte';
   import { memoryModeExplanations, memoryModeLabels } from '../../memory';
   import { faviconUrl, sourceDomain } from '../../sources';
+  import { botConnectionLabel, botModelBinding } from '../../bots-state.svelte';
+  import { formatBytes } from '../../format';
+  import type { BotContextSectionName } from '../../api';
   import Button from '../ui/Button.svelte';
 
   const projectFolder = $derived(app.currentFolder);
+
+  // Bots M008: the Context toggle exists only for a bot's conversation, and the
+  // preview belongs to that bot. It is read-only and never becomes a message.
+  const bot = $derived(app.botForConversation(app.selectedConversationId));
+  const botId = $derived(bot?.id ?? '');
+  const branchId = $derived(app.conversationDetail?.conversation.selected_branch_id ?? '');
+  const botPreview = $derived(bot ? app.botContextPreview(bot.id) : null);
+  const botPreviewLoading = $derived(bot ? app.botContextPreviewLoading(bot.id) : false);
+  const botPreviewError = $derived(bot ? app.botContextPreviewError(bot.id) : '');
+  const botBinding = $derived(bot ? botModelBinding(bot) : null);
+  const botConnection = $derived(
+    botBinding ? botConnectionLabel(botBinding.connectionId, app.connections) : ''
+  );
+
+  const sectionLabels: Record<BotContextSectionName, string> = {
+    summary: 'Summary',
+    tail: 'Recent tail',
+    continuity: 'Continuity note',
+    memory: 'Memory'
+  };
+
+  // Opening the panel, or switching branch, is the only moment it fetches. A
+  // failed refresh keeps the last preview and never blocks a send. The load
+  // updates preview state, so it is untracked: reading and writing the same
+  // record inside a tracked effect would re-trigger it.
+  $effect(() => {
+    const panel = app.contextPanel;
+    const id = botId;
+    const branch = branchId;
+    if (panel !== 'bot-context' || !id) return;
+    untrack(() => {
+      void app.loadBotContextPreview(id, branch);
+    });
+  });
 
   function changeFolder(event: Event) {
     void app.moveToFolder((event.currentTarget as HTMLSelectElement).value);
@@ -138,9 +176,107 @@
           {/if}
         {/if}
       </div>
+    {:else if app.contextPanel === 'bot-context'}
+      <div class="context-section" role="tabpanel" aria-label="Bot context">
+        <h2>Context the bot is given</h2>
+        <p>
+          Read-only. This is the context the bot is given for its next turn — not a message in this
+          conversation, and not something the bot can edit.
+        </p>
+        {#if !bot}
+          <p class="hint">This conversation is not a bot chat.</p>
+        {:else}
+          {#if botPreviewError}
+            <p class="error-text" role="alert">{botPreviewError}</p>
+            <div class="inline-actions">
+              <Button
+                variant="secondary"
+                size="sm"
+                onclick={() => void app.loadBotContextPreview(bot.id, branchId)}
+              >
+                Try again
+              </Button>
+              <span class="hint">A failed preview never blocks sending a message.</span>
+            </div>
+          {/if}
+          {#if botPreviewLoading && !botPreview}
+            <p class="hint">Loading the context the bot is given…</p>
+          {:else if botPreview}
+            <dl class="context-details">
+              <div>
+                <dt>Total</dt>
+                <dd title="{botPreview.total_bytes} / {botPreview.budget_bytes} bytes">
+                  {formatBytes(botPreview.total_bytes)} of {formatBytes(botPreview.budget_bytes)}
+                </dd>
+              </div>
+              <div>
+                <dt>Summary version</dt>
+                <dd>{botPreview.summary_version === null ? 'No summary yet' : `v${botPreview.summary_version}`}</dd>
+              </div>
+              <div><dt>Continuity version</dt><dd>v{botPreview.continuity_version}</dd></div>
+              <div><dt>Tail messages</dt><dd>{botPreview.tail_messages}</dd></div>
+            </dl>
+            <ul class="bot-context-sections" aria-label="Context sections">
+              {#each botPreview.sections as section (section.section)}
+                <li class="bot-context-section" data-context-section={section.section}>
+                  <div class="bot-context-section-head">
+                    <h3>{sectionLabels[section.section]}</h3>
+                    <span
+                      class="bot-context-size"
+                      title="{section.bytes} / {section.cap_bytes} bytes"
+                    >
+                      {formatBytes(section.bytes)} of {formatBytes(section.cap_bytes)}
+                    </span>
+                    {#if section.truncated}
+                      <span class="badge badge--warning" data-context-truncated>Truncated</span>
+                    {/if}
+                  </div>
+                  <p class="hint">{section.detail}</p>
+                </li>
+              {/each}
+            </ul>
+            <div class="bot-context-memory" role="group" aria-label="Memory items">
+              <h3>Memory items</h3>
+              {#if botPreview.memory_items.length}
+                <ul class="bot-context-memory-list">
+                  {#each botPreview.memory_items as item (item.id)}
+                    <li>
+                      <span class="bot-context-memory-title">{item.title}</span>
+                      <span class="hint">{item.kind}</span>
+                    </li>
+                  {/each}
+                </ul>
+              {:else}
+                <p class="hint">No memory items are included in this context.</p>
+              {/if}
+            </div>
+            <p class="hint">
+              Assembled for this preview; nothing here is stored as a prompt or added to the
+              conversation.
+            </p>
+          {/if}
+        {/if}
+      </div>
     {:else if app.contextPanel === 'details'}
       <div class="context-section" role="tabpanel" aria-label="Details">
         <h2>Conversation details</h2>
+        {#if bot}
+          <div class="context-memory-policy" data-bot-binding>
+            <h3>Bot model</h3>
+            <dl class="context-details">
+              {#if botBinding}
+                <div><dt>Connection</dt><dd>{botConnection}</dd></div>
+                <div><dt>Model</dt><dd>{botBinding.modelId}</dd></div>
+              {:else}
+                <div>
+                  <dt>Model</dt>
+                  <dd>No model bound yet — send the bot a message or choose one here.</dd>
+                </div>
+              {/if}
+            </dl>
+            <p class="hint">Read-only here. A wake reuses this binding; change it in Settings.</p>
+          </div>
+        {/if}
         <div class="context-memory-policy">
           <h3>Response features</h3>
           <label class="check-row">
@@ -261,3 +397,84 @@
     {/if}
   </div>
 </aside>
+
+<style>
+  /* Bots M008: the inspector is a read-only list of bounded sections. */
+  .bot-context-sections {
+    display: grid;
+    gap: 8px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .bot-context-section {
+    display: grid;
+    gap: 4px;
+    min-width: 0;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 6px 8px;
+  }
+
+  .bot-context-section-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px 8px;
+    min-width: 0;
+  }
+
+  .bot-context-section-head h3 {
+    margin: 0;
+    font-size: 12px;
+    font-weight: 650;
+  }
+
+  .bot-context-size {
+    color: var(--muted);
+    font: 11px/1.4 var(--font-mono);
+  }
+
+  .bot-context-memory {
+    display: grid;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .bot-context-memory h3 {
+    margin: 0;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 650;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+
+  .bot-context-memory-list {
+    display: grid;
+    gap: 4px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .bot-context-memory-list li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 4px 10px;
+    min-width: 0;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 4px 8px;
+  }
+
+  .bot-context-memory-title {
+    overflow: hidden;
+    min-width: 0;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+</style>

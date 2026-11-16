@@ -1,0 +1,616 @@
+# Bots
+
+A bot is a first-class owner object, not a conversation with a badge. It owns one
+conversation, one hidden project folder that acts as its memory scope, and (when
+needed) one coding workspace; it appears as its own row in the sidebar, wakes
+itself through the existing scheduler, and stops when its token budget is spent.
+[ADR-0019](../plans/adrs/ADR-0019-owner-bots-autonomous-wakes-and-budgets.md)
+authorizes the line; the milestones land in order and each section below states
+the milestone that introduced it.
+
+A fresh install seeds one unconfigured bot named `Eggbot`, so the sidebar always
+starts with a bot to set up; otherwise the owner creates bots explicitly. No bot
+wake starts without remaining budget.
+
+```mermaid
+flowchart LR
+  Owner[Owner] -->|creates, names, pauses| Bot[bot row]
+  Bot --> Conv[conversation]
+  Bot --> Folder[hidden project folder]
+  Bot --> Budget[daily token budget]
+  Bot --> Wakes[wake queue]
+  Wakes --> Scheduler[scheduler tick]
+  Scheduler --> Run[ordinary run]
+  Run -->|Usage events| Budget
+  Run -->|memory extraction| Folder
+  Conv -->|coding tool| VM[coding workspace VM]
+```
+
+## The bot object (M001)
+
+Schema 26 adds `bots` and a nullable `folders.bot_id`.
+
+```sql
+CREATE TABLE bots (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 60),
+  icon TEXT NOT NULL DEFAULT 'sparkles',
+  color TEXT NOT NULL DEFAULT 'slate',
+  conversation_id TEXT NOT NULL UNIQUE REFERENCES conversations(id) ON DELETE CASCADE,
+  instructions TEXT,
+  onboarding TEXT NOT NULL DEFAULT 'pending' CHECK(onboarding IN ('pending','complete')),
+  state TEXT NOT NULL CHECK(state IN ('active','paused','retired')),
+  pause_reason TEXT,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  retired_at_ms INTEGER
+);
+ALTER TABLE folders ADD COLUMN bot_id TEXT REFERENCES bots(id) ON DELETE CASCADE;
+CREATE UNIQUE INDEX folders_bot ON folders(bot_id) WHERE bot_id IS NOT NULL;
+```
+
+Invariants:
+
+- one bot owns exactly one conversation (`conversation_id` is unique and cascades
+  with the chat);
+- one bot owns at most one folder (`folders.bot_id` is unique among non-NULL
+  values) and the folder disappears with the bot;
+- names are 1–60 characters and unique among non-retired bots;
+- at most three non-retired bots; a fourth create, or a re-enlist above the cap,
+  is refused with `bot_limit_reached`;
+- a retired bot keeps its conversation, workspace and memories: retire is a
+  state, never a delete;
+- the bot's folder is excluded from `GET /api/v1/folders` and every project
+  picker, so it never appears as a project; memory APIs still reach it by id;
+- a bot conversation cannot be moved out of its folder and the folder cannot be
+  deleted through the generic folder routes;
+- the bot's model pair is either both set or both null, and only an existing
+  provider connection can be bound (M010);
+- the bot delete route is the only path that removes a bot: a generic
+  conversation delete is refused with `bot_conversation_locked`, so no delete
+  can remove the rows and leave workspace files behind (M010).
+
+### Lifecycle
+
+| Action | Route | Result |
+|---|---|---|
+| Create | `POST /api/v1/bots` | 201 with a conversation, a `Bot · <name>` folder, the link, the row and one assistant message asking for a name, a profile and the tasks the owner wants help with |
+| Read | `GET /api/v1/bots`, `GET /api/v1/bots/{id}` | active first, then paused, then retired |
+| Rename / edit | `PATCH /api/v1/bots/{id}` | name, icon, colour, instructions |
+| Pause | `POST /api/v1/bots/{id}/pause` | `state = 'paused'`, `pause_reason = 'owner'` |
+| Resume | `POST /api/v1/bots/{id}/resume` | `state = 'active'` |
+| Retire | `POST /api/v1/bots/{id}/retire` | `state = 'retired'`, `retired_at_ms`; idempotent |
+| Re-enlist | `POST /api/v1/bots/{id}/re-enlist` | back to active, subject to the cap |
+| Delete | `DELETE /api/v1/bots/{id}` | stops a live coding workspace, then removes the rows and the workspace files; a failure leaves the bot retired |
+
+Creation is one transaction, so a crash cannot leave a bot without its
+conversation or folder. When the owner supplies no name the store takes the
+first free name among `Assistant`, `Assistant 2`, …; the conversation title is
+the bot name and is marked manual so a run never overwrites it.
+
+### Onboarding and renaming
+
+The seeded assistant message asks three things: what the bot should be called, a
+short profile of the owner, and the kinds of tasks the owner wants help with. The
+owner's reply is an ordinary run. The model may call `set_bot_name`, which is
+advertised only when the run's conversation belongs to a bot, refuses outside a
+bot run, validates the name, updates the row and the folder name, writes a
+`profile` memory in the bot's folder and marks onboarding complete. A rename in
+chat therefore changes the sidebar row and the bot's memory at once.
+
+### Sidebar and Settings
+
+Bots render under the "Show archive" control, after a divider, with no
+collapsible header and no section chrome: one row per non-retired bot with its
+icon, its name and an unread-notification dot. Retired bots never render there.
+A bot opens as its conversation. Settings has a Bots subsection that lists active
+and retired bots, creates, pauses, resumes, retires, re-enlists and deletes.
+
+## Token budget (M002)
+
+Schema 27 adds the budget columns to `bots` and two accounting tables.
+
+```sql
+ALTER TABLE bots ADD COLUMN daily_token_budget INTEGER NOT NULL DEFAULT 500000000;
+ALTER TABLE bots ADD COLUMN temp_budget_extra INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE bots ADD COLUMN temp_budget_until_ms INTEGER;
+ALTER TABLE bots ADD COLUMN budget_paused INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE bot_usage_calls (
+  bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+  run_id TEXT NOT NULL, call_index INTEGER NOT NULL, day TEXT NOT NULL,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cached_tokens INTEGER NOT NULL DEFAULT 0,
+  created_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (run_id, call_index)
+);
+CREATE TABLE bot_usage_days (
+  bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+  day TEXT NOT NULL,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cached_tokens INTEGER NOT NULL DEFAULT 0,
+  model_calls INTEGER NOT NULL DEFAULT 0,
+  updated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (bot_id, day)
+);
+```
+
+The model:
+
+- **Metric**: `input_tokens + output_tokens`. Cached tokens are recorded for
+  display and never charged.
+- **Window**: one local calendar day. The day key is the local date
+  (`YYYY-MM-DD`) from the same timezone helper the scheduler uses.
+- **Allowance**: `daily_token_budget` plus `temp_budget_extra` while
+  `temp_budget_until_ms > now`. A temporary increase expires at the next local
+  midnight from the moment it is set, evaluated from the timestamp, never from a
+  timer, and never accumulates across days.
+- **Charge**: one row per `(run_id, call_index)`. The insert is idempotent, so a
+  replay, a retry or a restart cannot charge the same call twice; the day row is
+  updated only when the call row was new.
+- **Enforcement**: before each provider call in a bot run the server checks the
+  remaining allowance. At zero it terminates the run with `budget_exhausted`,
+  marks the bot `budget_paused`, and notifies the owner on the bot conversation.
+  Overshoot is bounded by one model call. `start_run` refuses a bot conversation
+  at zero with `bot_budget_exhausted`.
+- **Return to work**: the maintenance tick clears `budget_paused` when the
+  remaining allowance is positive again, but never for a retired or
+  owner-paused bot. A new day, a raised budget and a temporary increase all take
+  effect on that tick without the owner restarting the bot.
+- **Reconciliation**: a crash between the provider call and the charge loses at
+  most that call. The Usage event is already durable in the run log, so a
+  reconciliation pass can recover a missing charge by scanning Usage events
+  without a matching `bot_usage_calls` row.
+
+`budget_paused` is a boolean on `bots` rather than a fourth `state` value: a
+retired bot is retired regardless of its budget, and SQLite would otherwise need
+a table rebuild to widen the `state` CHECK.
+
+### Budget surface
+
+`GET /api/v1/bots` carries `daily_token_budget`, `temp_budget_extra`,
+`temp_budget_until_ms`, `usage_today`, `allowance_today`, `remaining_today` and
+`budget_paused`. `PATCH /api/v1/bots/{id}` accepts both budget numbers in
+`0..=10_000_000_000` (`invalid_budget` outside), `POST
+/api/v1/bots/{id}/temp-increase` sets the extra and the expiry, and `GET
+/api/v1/bots/{id}/usage?days=N` returns per-day rows.
+
+The sidebar row dims for an owner pause and takes a distinct warning treatment
+when the budget is spent, with the state also stated in text. The `...` menu
+offers Budget… (an inline field), Temp increase (an inline field with the local
+expiry), Pause/Start and Retire; Start is disabled and explained while the
+remaining allowance is zero. Settings shows the same values and today's usage.
+
+## Wakes and continuation (M003)
+
+Schema 28 adds the wake queue.
+
+```sql
+ALTER TABLE bots ADD COLUMN next_wake_at_ms INTEGER;
+ALTER TABLE bots ADD COLUMN wake_cap_per_day INTEGER NOT NULL DEFAULT 48;
+ALTER TABLE bots ADD COLUMN model_connection_id TEXT;
+ALTER TABLE bots ADD COLUMN model_id TEXT;
+ALTER TABLE bots ADD COLUMN next_wake_reason TEXT;
+ALTER TABLE bots ADD COLUMN next_wake_trigger TEXT;
+
+CREATE TABLE bot_wakes (
+  id TEXT PRIMARY KEY,
+  bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+  trigger TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  state TEXT NOT NULL,
+  scheduled_for_ms INTEGER NOT NULL,
+  claimed_at_ms INTEGER, started_at_ms INTEGER, finished_at_ms INTEGER,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
+  error_code TEXT, error_message TEXT,
+  created_at_ms INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX bot_wakes_one_open ON bot_wakes(bot_id)
+  WHERE state IN ('queued','claimed','running');
+```
+
+The 48 default shown above is the historical migration. Schema 32 raises the
+effective default to 288 and makes the ceiling owner-settable; see "Wake
+pacing" for the current policy.
+
+Triggers are `timer`, `standing`, `task`, `notification`, `owner`, `manual` and
+`dream`. A wake is one ordinary run with one terminal outcome. One open wake per
+bot: a later trigger coalesces into the open row by appending its reason rather
+than queueing a second. The claim is a single conditional update, so two ticks
+cannot claim the same wake, and a global cap of two bounds concurrent bot wakes. Because the one-open-wake
+index counts `running` as open, a wake that schedules its successor during its own
+run parks it on `bots.next_wake_reason`/`next_wake_trigger`/`next_wake_at_ms`, and
+the transaction that settles the running wake materializes it as the next `queued`
+wake. That keeps the index intact and makes continuation exact.
+
+The bot stores its model binding: the model of the owner's first run in the bot
+conversation is recorded on the bot, and a wake reuses it. A bot that has never
+been engaged has no model, so a wake is skipped with `error_code = 'no_model'`
+instead of guessing — the bot does not run until the owner engages it.
+
+The binding is explicit and owner-visible (M010): `BotRecord` carries
+`model_connection_id` and `model_id`, and `PATCH /api/v1/bots/{id}` sets or
+clears the pair. Both fields must move together (`invalid_model_binding`
+otherwise) and the connection must exist (`connection_not_found`); the model id
+is 1–200 characters and need not appear in a live discovery list, so an offline
+owner can pin a known id. Clearing the pair returns the bot to the `no_model`
+skip; a wake never supplies its own model.
+
+The wake brief is bounded: identity and standing instructions, the trigger and
+its reason, open loops, remaining budget, and one rule — do only what is due,
+then schedule the next wake or stop. A budget pause skips the due wake with
+`error_code = 'budget'` and M002's return-to-work tick enqueues a fresh one. The
+watchdog cancels a wake that outlives its lease and records the failure (M009
+replaces the fixed 30-minute deadline with a heartbeat lease; see "Wake leases
+and threshold dreaming"). A restart reconciles a claimed wake with no run by
+requeueing it once, then marking it failed.
+
+`bot_schedule_wake` is available only to bot runs and validates a minimum
+interval and the daily wake cap (default 288; see "Wake pacing"). `notify_owner`
+is enabled for bot runs so a wake can reach the owner. The owner's message
+always wins: starting an owner run cancels a queued wake for that bot and
+resets the no-progress streak.
+
+## Memory, context and dreaming (M004)
+
+Schema 29 adds the continuity note and the dream schedule.
+
+```sql
+ALTER TABLE bots ADD COLUMN continuity TEXT;
+ALTER TABLE bots ADD COLUMN continuity_version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE bots ADD COLUMN dream_hour INTEGER NOT NULL DEFAULT 3;
+ALTER TABLE bots ADD COLUMN last_dream_at_ms INTEGER;
+ALTER TABLE bots ADD COLUMN dream_token_cap INTEGER NOT NULL DEFAULT 5000000;
+```
+
+The bot's hidden folder is its memory scope, so retrieval, extraction and
+consolidation work unchanged: retrieval sees that folder and, because the folder
+is `inherit_global`, the owner's global memory, never another project's.
+
+A bot wake's provider context is composed, not accumulated: the installed rolling
+summary (8 KiB), a bounded recent tail (40 messages or 40 KiB), the continuity
+note (8 KiB) and the memory block (12 KiB), inside a 68 KiB context and a 96 KiB
+brief, with an explicit `[truncated]` marker at any cut.
+`conversation_summaries` already carries `through_message_id`, `version`,
+`previous_summary` and `rejected_updates`; the compaction job uses that drift
+guard and never deletes or rewrites a stored message. Compaction runs
+on the five-minute bot maintenance pass (M009; it was six-hourly in M004) when
+more than 200 messages or 96 KiB sit after the installed summary, under a
+per-bot lock, in one transaction.
+
+A dream is a wake with the `dream` trigger, scheduled through the wake queue
+(M009 makes the schedule three triggers with a one-hour interval; see "Wake
+leases and threshold dreaming"). It consolidates memory, records a
+contradiction as a supersession with evidence rather than overwriting the older
+fact, and refreshes the continuity note — a bounded, versioned self-model that the
+wake brief carries. A dream is idempotent for the same inputs, is charged to the
+budget like any other wake, and is capped at `min(remaining today, dream_token_cap)`
+per dream in the same pre-call path as the daily budget. `last_dream_at_ms` is
+written in the same transaction that completes the dream; a failed dream leaves the
+previous continuity and that timestamp untouched.
+
+## The endless bot chat and the context inspector (M008)
+
+A bot has exactly one conversation and it is endless: the owner's turns and the
+autonomous wakes are two entry points into the same thread, and neither entry
+point ever sends the raw transcript. Both use the one composition function in
+`bots/context.rs`, with two profiles:
+
+| Profile | Used by | Recent tail | Overall budget |
+|---|---|---|---|
+| `wake` | an autonomous wake (inside the 96 KiB brief) | 40 messages / 40 KiB | 68 KiB |
+| `chat` | the owner's turn in the bot conversation | 80 messages / 64 KiB | 96 KiB |
+
+Both profiles share the installed `conversation_summaries` row for the run's
+branch (8 KiB), the continuity note (8 KiB) and the memory block (12 KiB), and
+both mark every cut with `[truncated]`. The chat profile has no identity or
+trigger section: those belong to the wake brief alone. The owner's current
+message is left out of the tail and sent as the final user message after the
+composed block, so the composed sections are the same before and after a send.
+
+`GET /api/v1/bots/{id}/context-preview?branch_id=` returns the chat profile the
+next owner turn will receive, section by section (`summary`, `tail`,
+`continuity`, `memory`) with each section's measured bytes, cap, truncation flag
+and a one-sentence detail (the summary version and watermark, the tail message
+count, the continuity version, the memory item count or why memory is omitted),
+plus the summary and continuity versions, the included memory item ids, titles
+and kinds, the tail message count and the overall byte budget. It calls the same
+builder as the run and stores nothing — no message, no prompt archive, no run.
+A branch switch changes which summary, tail and preview the next turn uses.
+
+The 900 KiB `MAX_CHAT_CONTEXT_BYTES` guard stays for ordinary chats only; a bot
+run is composed under 96 KiB and never relies on the guard. Memory `off`,
+incognito and the global memory pause omit memory content exactly as they do for
+a wake, and another bot's or another project's memory is unreachable because the
+composition reads only the bot's hidden folder under the existing scope rules.
+
+## Complete metering ledger (M007)
+
+Schema 30 adds the provenance of every charge and the index the unmetered count
+reads.
+
+```sql
+ALTER TABLE bot_usage_calls ADD COLUMN usage_source TEXT NOT NULL DEFAULT 'provider'
+  CHECK(usage_source IN ('provider','none'));
+CREATE INDEX bot_usage_calls_bot_source ON bot_usage_calls(bot_id, day, usage_source);
+```
+
+The ledger is complete: **every provider call a live bot run makes writes
+exactly one charge**, without exception.
+
+- **Main loop, tool subcalls and coding** already appended a `Usage` event to the
+  run's durable log; the dispatch loop charges each event by
+  `(run_id, call_index)`, where `call_index` is the event's run sequence.
+- **Deep research and the search worker** receive a `BotUsageSink` when the run
+  belongs to a bot. Each planner, verifier, repair, assessor and synthesizer call
+  appends exactly one `Usage` event through the same append path the dispatch
+  loop uses — the next sequence is assigned under the run's append lock, so two
+  subcalls can never share a call index — and is then charged from that event.
+  The sink is a no-op for a run that is not a bot's, so an ordinary chat is
+  unchanged.
+- **A cancelled run** charges the calls it actually made and records nothing for
+  calls it never started.
+
+`usage_source` is the provenance taxonomy:
+
+| Value | Meaning | Charged |
+|---|---|---|
+| `provider` | The provider reported at least one token counter | `input_tokens + output_tokens` |
+| `none` | The provider reported no usage at all | zero |
+
+A `none` charge is written once per `(run_id, call_index)`, records zero tokens,
+and is never upgraded to a token charge by a replay or a later reconciliation.
+Tokens are never estimated locally: a call with no reported usage is visible as
+an unmetered call, not charged.
+
+The routes expose the count additively: `GET /api/v1/bots/{id}/usage` carries
+`unmetered_calls` on each day row and `GET /api/v1/bots` (and a single bot
+payload) carries `unmetered_today`. The budget editor states "N calls reported
+no usage today" when the count is positive.
+
+Reconciliation extends to provenance: a durable `Usage` event without a charge
+row is recovered with the source its counters imply, so a lost `none` charge is
+recovered as `none` and a lost provider charge keeps its tokens. A crash between
+a subcall's event and its charge loses at most that call, and a restart that
+re-runs reconciliation never double-charges.
+
+A patched `temp_budget_extra` always carries an expiry: `PATCH
+/api/v1/bots/{id}` sets `temp_budget_until_ms` to the next local midnight for a
+positive value and clears both the extra and the expiry for zero.
+`POST /temp-increase` keeps the same next-local-midnight rule, so no route can
+widen a budget permanently.
+
+## Wake leases and threshold dreaming (M009)
+
+Schema 31 adds the lease to the wake queue.
+
+```sql
+ALTER TABLE bot_wakes ADD COLUMN heartbeat_at_ms INTEGER;
+ALTER TABLE bot_wakes ADD COLUMN lease_token INTEGER NOT NULL DEFAULT 0
+  CHECK(lease_token >= 0);
+CREATE INDEX bot_wakes_lease ON bot_wakes(state, heartbeat_at_ms);
+```
+
+Wake maintenance runs on the existing scheduler loop, on a second cadence: one
+**bot maintenance pass every five minutes** owns lease reclamation (the
+watchdog), the compaction check and the dream due check. The six-hourly
+maintenance keeps its other duties and no longer owns bot compaction or
+dreaming. There is still one loop, one process and no sub-minute timer, and task
+work still keeps priority in the start phase.
+
+A dream is due on whichever trigger comes first, all measured against
+`last_dream_at_ms`, so a failed dream leaves its trigger true and the next pass
+retries:
+
+- the `dream_hour` floor has passed since the last completed dream;
+- the installed summary's `updated_at_ms` is newer than the last dream — a
+  compaction landed, and the pass that installs the summary makes the dream due
+  in the same pass without waiting for the floor;
+- twelve wakes completed since the last dream.
+
+The three share a one-hour minimum interval, and a dream still never runs while
+another wake is open: it retries on the next pass. An explicit dream upgrades an
+open wake's trigger to `dream`.
+
+A claim takes a **lease**. `claim_due_bot_wake` increments `lease_token` and sets
+`heartbeat_at_ms`; the dispatch heartbeats every 60 s while the run is alive with
+`UPDATE ... WHERE id=? AND lease_token=?`. The lease TTL is five minutes and the
+hard maximum runtime is two hours. The watchdog cancels a `running` wake whose
+heartbeat is older than the TTL, or whose `started_at_ms` is older than the hard
+maximum, through the ordinary cancellation path, and records `state = 'failed'`,
+`error_code = 'watchdog'` with a plain-sentence `error_message` that the wake
+panel shows.
+
+`finish` is fenced: only the current token can settle a claimed or running wake.
+A finish with a stale token changes nothing and is recorded as a stale settle
+(`tracing::warn!`) rather than applied; reconciliation uses the same rule. The
+one-open-wake index, the wake brief, the context builder and the dream token cap
+are unchanged.
+
+Schema 31 is additive: existing wakes read `lease_token = 0`, and the migration
+seeds `heartbeat_at_ms` from `started_at_ms` for in-flight rows, so the first
+watchdog pass after the upgrade does not treat a live wake as expired. A claimed
+row has no start yet; the watchdog falls back to its claim time until the run
+starts and records one. The wake payload gains `heartbeat_at_ms` (nullable) so
+the panel can show how long a run has been going; `lease_token` stays scheduler
+state and is never serialized.
+
+## Wake pacing: tokens first
+
+Schema 32 stops the daily wake count from being the binding constraint and
+makes a useless loop fade out instead of dying at a count.
+
+```sql
+ALTER TABLE bots ADD COLUMN idle_wake_streak INTEGER NOT NULL DEFAULT 0
+  CHECK(idle_wake_streak >= 0);
+ALTER TABLE bot_wakes ADD COLUMN productive INTEGER NOT NULL DEFAULT 0
+  CHECK(productive IN (0,1));
+UPDATE bots SET wake_cap_per_day = 288 WHERE wake_cap_per_day = 48;
+```
+
+**Tokens are the cost control.** The wake ceiling is a safety rail: a new bot
+starts at **288 wakes a day**, the most a five-minute floor allows in one day,
+and the owner can set it to any value in **1..=288** through
+`PATCH /api/v1/bots/{id}` with `wake_cap_per_day`. Outside that range the patch
+is refused with `invalid_wake_cap` and the fixed sentence "The daily wake
+ceiling must be between 1 and 288." Every wake is still charged to the daily
+token budget exactly like an owner turn, so the budget — not the count — is
+what stops a bot that keeps working.
+
+**No-progress backoff.** The first tool call of a wake that is not
+`bot_schedule_wake` marks the wake `productive = 1` before it runs; scheduling
+the successor is bookkeeping, not progress. When a wake settles `completed`:
+
+- a productive wake resets `bots.idle_wake_streak` to zero;
+- an idle wake increments it by one;
+- a failed, cancelled, skipped or interrupted wake leaves it unchanged, and so
+  does every dream, so a broken run is never mistaken for a useless one.
+
+`materialize_wake_plan` reads that streak and never schedules the successor
+earlier than `now + min(5 min × 2^min(streak, 7), 6 h)`. A streak of zero adds
+no delay; streak one is ten minutes, two is twenty, and the delay is capped at
+six hours. A longer interval the model asked for is kept, so backoff only ever
+pushes an eager schedule out.
+
+**Owner reset.** Starting an owner run in the bot conversation resets the streak
+to zero, alongside cancelling a queued wake for that bot. The reset happens
+whether or not the run also writes the model binding, so the owner re-engaging
+a bot restores its normal cadence immediately.
+
+Schema 32 is additive and backfills only the old default 48. There was no owner
+control before this schema, so every 48 was the default; a value a fixture or a
+manual edit wrote is kept.
+
+## Bot checks (M011)
+
+A check is a deterministic script the bot owns. It is not a wake and makes no
+model call: EggUI runs it in the bot's check workspace VM on an interval and
+enqueues a wake only when the condition matches.
+
+**Storage and workspace.** Schema 33 adds `bot_checks`, `bot_check_runs`,
+`bot_check_workspaces` and `coding_workspaces.kind`. One check workspace per bot
+is created lazily with `kind='check'`, `conversation_id NULL` and the title
+`Checks · <name>`; it is a normal workspace row for the file layout, but the
+coding manager lists only `kind='coding'`. The workspace cap counts it, and a
+create without a free slot is refused rather than evicting a running coding
+workspace.
+
+**Security boundary.** The check VM runs with `NetworkMode::None`, no provider
+descriptor, no provider environment, and only the workspace root/home mounted.
+The script path is derived from the check id (`checks/<id>.sh`); the model never
+supplies a path. Output is bounded (2 KiB stored excerpt, 64 KiB capture) and
+digested. A check cannot reach the host, the network or a provider; its only
+effect is a wake. The script is owner-visible, and the `bot_check` tool is
+advertised only in bot runs.
+
+**Runner.** The five-minute bot pass runs at most two due checks. A check is
+claimed by advancing `next_run_at_ms` before it starts, so a crash cannot
+double-run it. The one-shot VM runs `/bin/sh -lc` over the script with a wrapper
+that writes `$?`, stdout and stderr to `/workspace/.eggui-check/`; the helper
+passes guest exit codes through, so the host has both the status and the bounded
+output. A stopped workspace is started for the run and left to the idle policy.
+An explicit "Run now" uses the same single-check path and runs immediately.
+
+**Conditions and wakes.** `nonzero` matches a non-zero exit; `changed` matches a
+digest different from the last run (the first run counts); `always` is a
+heartbeat. A match enqueues a wake through the existing `notification` trigger
+with the reason `Check "<name>" matched: exit <code> · <excerpt> · run <id>`; a
+quiet run enqueues nothing. A failed run wakes only on the first consecutive
+failure, so a broken script does not storm the owner. The wake coalesces, counts
+against the daily ceiling and obeys the idle backoff like any other wake.
+
+**Lifecycle.** A paused or retired bot's checks do not run; an explicit owner
+"Run now" still does. Deleting the bot deletes its checks, runs, mapping and
+check workspace. The check itself charges no tokens; the wake it causes is
+charged normally.
+
+## Corrective line (M007–M010, closed)
+
+The shipped line (M001–M004) had four known gaps; the corrective line closed each
+of them, and the milestone sections above describe the implemented design. Each
+item below names its closure record.
+
+**M007 — complete ledger** (closed; see the [M007 closure
+record](../plans/closure/bots/007-status.md)). Implemented (see "Complete metering
+ledger"): every provider call made on a bot's behalf appends its Usage event to
+the bot run's log, so deep-research planners/verifiers/synthesizers and
+search-worker aspects are charged by the same `(run_id, call_index)` key as the
+main loop. A call whose provider reports no usage is recorded with
+`usage_source = 'none'`, charges zero, and is counted as unmetered; it is never
+estimated. A patched `temp_budget_extra` always sets the next-local-midnight
+expiry, so no route can widen a budget permanently. The budget editor and
+Settings show the unmetered count.
+
+**M008 — the endless bot chat** (closed; see the [M008 closure
+record](../plans/closure/bots/008-status.md)). Implemented (see "The endless bot
+chat and the context inspector"): both the autonomous wake and the owner's turn
+use the same composed context; the chat profile raises the tail to 80 messages /
+64 KiB with a 96 KiB overall budget, while the wake keeps 68 KiB inside its
+96 KiB brief. The 900 KiB chat guard remains a backstop that a bot run never
+reaches. A read-only Context panel shows the sections, caps, versions and
+truncation the next run will use; nothing is stored as a prompt. The bot
+conversation is already excluded from Recents and Projects by its hidden folder
+link, and the bot surfaces never offer a second conversation.
+
+**M009 — dream cadence and wake leases** (closed; see the [M009 closure
+record](../plans/closure/bots/009-status.md)). Implemented (see "Wake leases and
+threshold dreaming"): a five-minute bot maintenance pass owns compaction,
+dreaming and lease reclamation, replacing the six-hourly hook. A dream is due
+after a compaction, after twelve completed wakes, or at the `dream_hour` floor,
+with a one-hour minimum interval; it still never runs while another wake is open.
+A running wake heartbeats every 60 s and holds a lease token; the TTL is five
+minutes, the hard maximum runtime is two hours, and only the current token can
+settle the wake, so a long turn survives and a stale owner cannot finish it. The
+wake panel shows the running duration and the watchdog sentence.
+
+**M010 — identity and lifecycle** (closed; see the [M010 closure
+record](../plans/closure/bots/010-status.md)). Implemented: the bot's model pair
+is part of `BotRecord` and `PATCH /api/v1/bots/{id}`, visible and changeable in
+Settings; the pair is both-set or both-null, only an existing connection binds,
+and a wake still refuses with `no_model` when nothing is bound. A rename
+supersedes the previous profile note instead of appending: the old note keeps its
+content and gains `status = 'superseded'`, `valid_to_ms` and `superseded_by`, so
+exactly one `Bot name` note is live. The generic conversation delete refuses a
+bot conversation with `bot_conversation_locked`, so the bot delete route remains
+the only path that stops the workspace and removes its files.
+
+## Limits stated in the UI
+
+- A bot does not run while the EggUI server is stopped.
+- The daily budget is a local-day window; cached tokens are recorded but not
+  charged.
+- The daily wake ceiling defaults to 288 and is settable from 1 to 288. It is a
+  safety rail, not the cost control: tokens are. A completed wake that did no
+  work backs off exponentially, to at most six hours between wakes.
+- A bot's VM follows the coding idle policy and is not kept warm between wakes.
+- Bots are local to this device and this owner; there is no shared or remote bot.
+- A manual wake is claimed on the next scheduler tick (15 s). A running wake
+  heartbeats every minute, is reclaimed if its heartbeat stops for five minutes,
+  and is cancelled at two hours at most.
+- A dream is due at the `dream_hour` floor, within five minutes of a compaction,
+  or after twelve completed wakes, at most once an hour; a queued dream still
+  never holds the one-open-wake slot for another trigger.
+- The composed context applies to every bot run: an owner turn uses the chat
+  profile (80 messages / 64 KiB tail, 96 KiB overall) and a wake uses the wake
+  profile (40 messages / 40 KiB tail, 68 KiB inside its 96 KiB brief). The
+  900 KiB branch guard is a backstop for ordinary chats only.
+- The Context panel shows the composed sections, caps, versions and truncation
+  the next owner turn will use. It is read-only and never becomes a message.
+- A bot's wake uses its explicit model binding; the owner can change it in
+  Settings, and a bot with no binding does not wake.
+- A bot conversation can only be deleted with the bot, so the workspace files
+  are removed with it.
+- A deep-research or search-worker call made inside a bot run is charged to the
+  bot's token budget like the main loop; a call whose provider reports no usage
+  is counted as unmetered and charges nothing.
+
+The corrective line M007–M010 is closed: it removed the subcall metering gap, the
+unbounded owner chat, the six-hour dream lateness and the fixed 30-minute wake
+deadline. The server and web halves of all four are in the tree, and the closure
+records hold the evidence ([M007](../plans/closure/bots/007-status.md),
+[M008](../plans/closure/bots/008-status.md),
+[M009](../plans/closure/bots/009-status.md),
+[M010](../plans/closure/bots/010-status.md)).

@@ -61,9 +61,15 @@ in the guest scripts:
 | Field | Value |
 |---|---|
 | reference | `localhost/codegg-coding:0.1.0` |
-| digest | `sha256:ec847fd27c895f95b7ddd35c3226e8a3d503c1d12e74a55a35f27199cbaca9c9` |
-| size | 262,855,091 bytes |
-| in-VM verification | **51 PASS / 0 FAIL**, `VERIFY-DONE` |
+| digest | `sha256:901a13881679693b906058ce17c0947f782deb7e180d1e21e092c6cdfac97c34` |
+| size | 264,663,323 bytes |
+| in-VM verification | **52 PASS / 0 FAIL**, `VERIFY-DONE`, including one real `bash` tool call |
+
+The digest above is the 2026-11-13 rebuild. The original 008 image was
+`sha256:ec847fd27c895f95b7ddd35c3226e8a3d503c1d12e74a55a35f27199cbaca9c9`;
+an identical source and base rebuilt to a different digest because the rootfs
+apt layer is installed by package name rather than pinned. The rebuilt image was
+verified with the same harness before the constant changed.
 
 The verification asserts the relay and `gateway.json` are absent and that
 `codegg host --stdio` answers
@@ -98,11 +104,59 @@ host exit: 0
 No seed file, no relay, no shell wrapper: the descriptor carried the header the
 gateway requires and the model id went through unchanged.
 
+## Live app-level qualification (2026-11-13)
+
+Run against a local `eggui serve` with the rebuilt image imported, the `ocg`
+connection selected and `deepseek-v4.1-flash` as the conversation model. Every
+step below is the ordinary HTTP surface the web UI uses; no test hooks.
+
+| Path | Evidence |
+|---|---|
+| Chat turn that calls `build_software` | `coding_result` with `artifacts: ["index.html"]` and a `coding_artifact` (1,705 bytes, `kind: html`, `entrypoint: true`, `previewable: true`); the preview grant served the page at `200` for exactly 1,705 bytes |
+| Scheduled run that calls `build_software` | task created → `run-now` → `coding_result` with `artifacts: ["notes.md"]`; the workspace holds a three-line `notes.md`; the task run finished `completed` with `coding_workspace_id` set and the extended watchdog |
+| Cancel then reuse | a turn cancelled 20 s in ended `cancelled` and the workspace went `stopped`; the next run in the same conversation reused the same workspace id, kept the cancelled turn's `index.html`/`app.js`/`style.css` and added `reused.txt` |
+
+### Defects this found, and the fixes
+
+1. **The pinned image was built from a CodeGG tree without the per-session tool
+   registry.** `initialize` answered `apiVersion: 1`, then every workspace tool
+   refused the call, so the guest looped and produced nothing while the result
+   card said `completed` with an empty artifact list. The image is now built
+   from the merged CodeGG commit `1ca8f7b01` and re-pinned.
+2. **`sandbox: "full-host"` was refused by the tool policy guard.** The guest
+   builds its tools for `workspace-write`, and the guard rejects a session whose
+   accepted policy differs. EggUI now asks for `workspace-write`, which is the
+   profile the tools run with; the VM remains the outer boundary.
+3. **The run's web-search budget bounded every coding call.** With the standard
+   deadline at 180 s, a build that outlived it was finalized as
+   `finalization_failed` while the VM was still working. A `build_software` call
+   now raises the run clock to the coding deadline.
+4. **The in-VM verification could not see (1).** It now starts from a fresh home
+   and drives one real `bash` call through a local stub provider, requiring the
+   command's stdout back; that check fails on the old image and passes on this
+   one (52 PASS / 0 FAIL).
+
+### Open observations
+
+- ~~One VM at a time on this 24 GiB host.~~ Fixed in helper 0.1.1: the base
+  image was attached read-write (the pinned Containerization build strips `ro`
+  from the rootfs mount), so Virtualization.framework refused the second VM with
+  `The storage device attachment is invalid`. Each workspace now attaches an
+  APFS `clonefile` of the base. Two workspaces booted and built concurrently
+  through the app (`one.txt` and `two.txt` in two conversations, two VMs up at
+  the same time), and the clone shares blocks with the original.
+- A cancel that arrives while the VM is still booting keeps the workspace busy
+  for the boot (~33 s measured), so an immediate follow-up call is refused with
+  `coding_busy` rather than waiting.
+- A truncated tool result is presented as a `ctx://` handle with the instruction
+  to use `context_read`, but `context_read` is not among the tools the
+  descriptor session advertises. Small results are inlined and unaffected.
+
 ## Acceptance status
 
 | Plan §11 criterion | Status |
 |---|---|
-| 1. Real turn on the pinned image, exact model, descriptor header, no seed, no relay | met at the host level (transcript above); the app-level call is the open item |
+| 1. Real turn on the pinned image, exact model, descriptor header, no seed, no relay | met at the host level (transcript above) and at the app level (chat and scheduled runs in the live qualification section) |
 | 2. Metadata used when present; a model without metadata still works | met (unit) |
 | 3. Cancellation within 15 s and a follow-up turn succeeds | met (unit: cancel ack 2 s + 10 s grace) |
 | 4. A real provider failure maps to the documented code | met: a real upstream `400` produced `invalid_request` with `providerStatus: 400` |

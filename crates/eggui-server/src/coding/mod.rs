@@ -17,6 +17,7 @@
 #![allow(dead_code)]
 
 mod artifacts;
+pub(crate) mod check_runner;
 mod maintenance;
 mod routes;
 mod runtime_manager;
@@ -112,7 +113,7 @@ impl CodingImagePin {
     }
 }
 
-/// The pinned coding image, built from CodeGG commit `089f9479c` — the commit
+/// The pinned coding image, built from CodeGG commit `1ca8f7b01` — the commit
 /// that carries the embedding host mode — as a single-layer OCI import, local
 /// only. The guest command is `codegg host --stdio`; the image ships no relay
 /// and no seed content, and the pre-008 digest is gone.
@@ -120,13 +121,19 @@ impl CodingImagePin {
 /// Measured on the verifying host: `cargo build --release --locked` with
 /// `profile.release.lto=false` and `codegen-units=16` in a 6 vCPU / 12 GiB
 /// Linux arm64 VM. The single-layer import was byte-identical across repeated
-/// imports of the same rootfs. The in-VM verification reports 51 PASS / 0 FAIL
+/// imports of the same rootfs. The in-VM verification reports 52 PASS / 0 FAIL
 /// and asserts `initialize` answers `apiVersion: 1`.
 /// `runtime/eggui-coding-image/README.md` is the operational reference.
+///
+/// Rebuilt on 2026-11-13 from CodeGG main and the same base image digests.
+/// The image digest changed because the rootfs stage installs Debian packages
+/// by name and that apt layer is not pinned; the rebuilt image was re-verified
+/// (52 PASS / 0 FAIL, including one real tool call) and re-pinned here. A
+/// rebuild on another day can produce another digest for the same reason.
 pub const CODING_IMAGE: CodingImagePin = CodingImagePin {
     reference: "localhost/codegg-coding:0.1.0",
-    digest: "sha256:ec847fd27c895f95b7ddd35c3226e8a3d503c1d12e74a55a35f27199cbaca9c9",
-    size_bytes: 262_855_091,
+    digest: "sha256:901a13881679693b906058ce17c0947f782deb7e180d1e21e092c6cdfac97c34",
+    size_bytes: 264_663_323,
 };
 
 /// The guest process: CodeGG's embedding host over stdio. There is no ACP
@@ -198,7 +205,7 @@ pub fn coding_call_budget_seconds(
 pub fn default_manifest() -> RuntimeManifest {
     RuntimeManifest {
         format_version: 1,
-        helper_version: "0.1.0".to_owned(),
+        helper_version: "0.1.1".to_owned(),
         containerization_commit: CONTAINERIZATION_COMMIT.to_owned(),
         kernel: KernelPin {
             url: "https://github.com/kata-containers/kata-containers/releases/download/4.3.1/kata-static-4.3.1-arm64.tar.zst".to_owned(),
@@ -220,5 +227,7 @@ pub fn default_manifest() -> RuntimeManifest {
     }
 }
 
+#[cfg(test)]
+mod check_runner_tests;
 #[cfg(test)]
 mod supervisor_tests;

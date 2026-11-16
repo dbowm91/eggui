@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
+import { mockProviderOrigin, mockProviderUrl } from './test-config';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
@@ -65,9 +66,19 @@ async function mockRemoteAssets(page: Page) {
   }));
 }
 
+async function userConversations(request: APIRequestContext) {
+  const [conversationsResponse, botsResponse] = await Promise.all([
+    request.get('/api/v1/conversations?include_archived=true&limit=100&offset=0'),
+    request.get('/api/v1/bots')
+  ]);
+  const conversations = await conversationsResponse.json() as Array<{ id: string }>;
+  const bots = await botsResponse.json() as Array<{ conversation_id: string }>;
+  const botConversationIds = new Set(bots.map(bot => bot.conversation_id));
+  return conversations.filter(item => !botConversationIds.has(item.id));
+}
+
 async function clearConversations(request: APIRequestContext) {
-  const prior = await (await request.get('/api/v1/conversations?include_archived=true&limit=100&offset=0')).json() as Array<{ id: string }>;
-  for (const item of prior) {
+  for (const item of await userConversations(request)) {
     await request.delete(`/api/v1/conversations/${item.id}`, { headers: { Origin: origin } });
   }
 }
@@ -75,7 +86,7 @@ async function clearConversations(request: APIRequestContext) {
 async function createConnection(request: APIRequestContext, name: string) {
   const created = await request.post('/api/v1/connections', {
     headers,
-    data: { name, base_url: 'http://127.0.0.1:4174/v1' }
+    data: { name, base_url: mockProviderUrl }
   });
   expect(created.status()).toBe(201);
   return await created.json() as { id: string; name: string };
@@ -170,7 +181,7 @@ test('bundled workspace loads, reports local health, and fits desktop and mobile
     await request.delete(`/api/v1/connections/${item.id}`, { headers: { Origin: origin } });
   }
   await clearConversations(request);
-  expect(await (await request.get('/api/v1/conversations?limit=100&offset=0')).json()).toEqual([]);
+  expect(await userConversations(request)).toEqual([]);
 
   const consoleErrors: string[] = [];
   page.on('pageerror', error => consoleErrors.push(`pageerror: ${error.message}`));
@@ -284,7 +295,7 @@ test('connection API stores only a secret reference and supports edits and remov
 test('connection model browser discovers models and keeps favorite/default choices', async ({ page, request }) => {
   // Derive the count from the fixture so adding a scripted model cannot break
   // this assertion the way a hardcoded literal would.
-  const catalog = await (await request.get('http://127.0.0.1:4174/v1/models')).json() as { data: unknown[] };
+  const catalog = await (await request.get(`${mockProviderUrl}/models`)).json() as { data: unknown[] };
   const modelCount = catalog.data.length;
   const connection = await createConnection(request, `Model browser ${Date.now()}`);
   await page.goto('/#/connections');
@@ -307,12 +318,12 @@ test('connection model browser discovers models and keeps favorite/default choic
 });
 
 test('remote asset endpoints keep private fetches behind local fallbacks', async ({ request }) => {
-  const favicon = await request.get(`/api/v1/favicons?url=${encodeURIComponent('http://127.0.0.1:4174/private')}`);
+  const favicon = await request.get(`/api/v1/favicons?url=${encodeURIComponent(`${mockProviderOrigin}/private`)}`);
   expect(favicon.status()).toBe(200);
   expect(favicon.headers()['content-type']).toContain('image/svg+xml');
   expect(await favicon.text()).toContain('<svg');
   expect(favicon.headers()['content-security-policy']).toContain("img-src 'self'");
-  const image = await request.get(`/api/v1/images?url=${encodeURIComponent('http://127.0.0.1:4174/private.png')}`);
+  const image = await request.get(`/api/v1/images?url=${encodeURIComponent(`${mockProviderOrigin}/private.png`)}`);
   expect(image.status()).toBe(404);
   const fileImage = await request.get(`/api/v1/images?url=${encodeURIComponent('file:///etc/passwd')}`);
   expect(fileImage.status()).toBe(404);
@@ -364,7 +375,7 @@ test('conversation and run APIs persist empty history and stable cursor state', 
 
 test('chat streams durable events, reports provider errors, and explicitly stops upstream work', async ({ page, request }) => {
   test.setTimeout(180_000);
-  await request.post('http://127.0.0.1:4174/__test/reset');
+  await request.post(`${mockProviderOrigin}/__test/reset`);
   await mkdir(milestoneEvidence, { recursive: true });
   const consoleErrors: string[] = [];
   page.on('pageerror', error => consoleErrors.push(`pageerror: ${error.message}`));
@@ -450,13 +461,13 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await page.getByRole('button', { name: 'Send message' }).click();
   await expect(page.locator('.message img[alt="tiny.png"]')).toBeVisible();
   await expect.poll(async () => {
-    const current = await (await request.get('http://127.0.0.1:4174/__test/last-request')).json();
+    const current = await (await request.get(`${mockProviderOrigin}/__test/last-request`)).json();
     return current.messages.some((message: { role: string; content: unknown }) =>
       message.role === 'user'
       && Array.isArray(message.content)
       && message.content.some((part: { type?: string }) => part.type === 'image_url'));
   }, { timeout: 15_000 }).toBe(true);
-  const visionRequest = await (await request.get('http://127.0.0.1:4174/__test/last-request')).json();
+  const visionRequest = await (await request.get(`${mockProviderOrigin}/__test/last-request`)).json();
   const visionUser = [...visionRequest.messages].reverse().find((message: { role: string; content: unknown }) => message.role === 'user' && Array.isArray(message.content));
   const imagePart = visionUser.content.find((part: { type?: string }) => part.type === 'image_url');
   expect(imagePart.image_url.url).toMatch(/^data:image\/png;base64,/);
@@ -468,7 +479,7 @@ test('chat streams durable events, reports provider errors, and explicitly stops
 
   await chooseCustomModel(page, connection.name, 'markdown-model');
   await page.getByLabel('Attach files').setInputFiles({ name: 'unsupported.png', mimeType: 'image/png', buffer: tinyPng() });
-  await expect(page.locator('.toast', { hasText: 'Image support is unknown for this model' })).toBeVisible();
+  await expect(page.locator('.toast', { hasText: 'unsupported.png: This model is not marked as accepting images.' })).toBeVisible();
   await expect(page.locator('.attachment-chip', { hasText: 'unsupported.png' })).toHaveCount(0);
   await page.screenshot({ path: resolve(milestoneEvidence, 'attachments-desktop.png'), fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
@@ -666,7 +677,7 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await page.getByRole('button', { name: 'Stop response' }).click();
   await expect(page.locator('.message-list .badge--warning')).toContainText('Response stopped', { timeout: 15_000 });
   await expect(page.getByRole('button', { name: 'Stop response' })).toHaveCount(0);
-  const state = await request.get('http://127.0.0.1:4174/__test/state');
+  const state = await request.get(`${mockProviderOrigin}/__test/state`);
   expect((await state.json()).cancellations).toBeGreaterThan(0);
   await page.reload();
   await expect(page.locator('.message-list .badge--warning')).toContainText('Response stopped', { timeout: 15_000 });
@@ -778,7 +789,7 @@ test('chat sends when the web-search strip is hidden', async ({ page, request })
 
 test('deep research runs from the tools menu and @ filter with expanded evidence', async ({ page, request }) => {
   test.setTimeout(90_000);
-  await request.post('http://127.0.0.1:4174/__test/reset');
+  await request.post(`${mockProviderOrigin}/__test/reset`);
   await mkdir(integration008Evidence, { recursive: true });
   await mkdir(integration012Evidence, { recursive: true });
   await mockRemoteAssets(page);
@@ -900,7 +911,7 @@ test('deep research runs from the tools menu and @ filter with expanded evidence
     expect(evidence.length).toBeGreaterThanOrEqual(64);
     expect(evidence.filter(item => item.content_snapshot?.includes('Fixture focused research chunk'))).toHaveLength(64);
 
-    const lastRequest = await (await request.get('http://127.0.0.1:4174/__test/last-request')).json() as {
+    const lastRequest = await (await request.get(`${mockProviderOrigin}/__test/last-request`)).json() as {
       messages: Array<{ role: string; content?: string }>;
     };
     const systemText = lastRequest.messages.filter(message => message.role === 'system').map(message => message.content ?? '').join('\n');
@@ -918,7 +929,7 @@ test('deep research runs from the tools menu and @ filter with expanded evidence
 
     // Per-perspective focus: each batch item carries the planned query that
     // discovered it, so different perspectives send different focus strings.
-    const batchCalls = await (await request.get('http://127.0.0.1:4174/__test/last-batch-fetch')).json() as Array<Array<{ focus?: string }>>;
+    const batchCalls = await (await request.get(`${mockProviderOrigin}/__test/last-batch-fetch`)).json() as Array<Array<{ focus?: string }>>;
     const focuses = batchCalls.flat().map(item => item.focus ?? '');
     expect(focuses.length).toBeGreaterThanOrEqual(48);
     expect(new Set(focuses).size).toBeGreaterThan(1);
@@ -932,7 +943,7 @@ test('deep research runs from the tools menu and @ filter with expanded evidence
 
 test('deep research keeps PDF delivery when the verification pass fails', async ({ page, request }) => {
   test.setTimeout(60_000);
-  await request.post('http://127.0.0.1:4174/__test/reset');
+  await request.post(`${mockProviderOrigin}/__test/reset`);
   await mockRemoteAssets(page);
   const connection = await createConnection(request, `Browser deep verifier fail ${Date.now()}`);
   let conversationId = '';
@@ -958,7 +969,7 @@ test('deep research keeps PDF delivery when the verification pass fails', async 
 
 test('deep research marks a failed citation audit as a draft with issue count', async ({ page, request }) => {
   test.setTimeout(60_000);
-  await request.post('http://127.0.0.1:4174/__test/reset');
+  await request.post(`${mockProviderOrigin}/__test/reset`);
   await mkdir(integration008Evidence, { recursive: true });
   await mockRemoteAssets(page);
   const connection = await createConnection(request, `Browser deep audit ${Date.now()}`);
@@ -988,7 +999,7 @@ test('deep research marks a failed citation audit as a draft with issue count', 
 
 test('deep research finalizes a partial draft at the writing boundary with a visible gap', async ({ page, request }) => {
   test.setTimeout(90_000);
-  await request.post('http://127.0.0.1:4174/__test/reset');
+  await request.post(`${mockProviderOrigin}/__test/reset`);
   await mockRemoteAssets(page);
   const connection = await createConnection(request, `Browser deep writing deadline ${Date.now()}`);
   let conversationId = '';
@@ -1038,7 +1049,7 @@ test('deep research deadline is configured in minutes from 10 to 60', async ({ p
 
 test('deep research falls back when every perspective search fails', async ({ page, request }) => {
   test.setTimeout(60_000);
-  await request.post('http://127.0.0.1:4174/__test/reset');
+  await request.post(`${mockProviderOrigin}/__test/reset`);
   await mockRemoteAssets(page);
   const connection = await createConnection(request, `Browser deep all fail ${Date.now()}`);
   let conversationId = '';
@@ -1067,7 +1078,7 @@ test('deep research falls back when every perspective search fails', async ({ pa
 
 test('deep research cancellation drops the in-flight planner', async ({ page, request }) => {
   test.setTimeout(60_000);
-  await request.post('http://127.0.0.1:4174/__test/reset');
+  await request.post(`${mockProviderOrigin}/__test/reset`);
   await mkdir(integration008Evidence, { recursive: true });
   await mockRemoteAssets(page);
   const connection = await createConnection(request, `Browser deep cancel ${Date.now()}`);
@@ -1084,7 +1095,7 @@ test('deep research cancellation drops the in-flight planner', async ({ page, re
     await expect(page.locator('p.sr-only[role="status"]')).toContainText('Response stopped.', { timeout: 15_000 });
     await page.screenshot({ path: resolve(integration008Evidence, 'deep-research-cancelled-desktop.png'), fullPage: true });
     await page.waitForTimeout(1_000);
-    expect((await (await request.get('http://127.0.0.1:4174/__test/state')).json() as { cancellations: number }).cancellations).toBeGreaterThan(0);
+    expect((await (await request.get(`${mockProviderOrigin}/__test/state`)).json() as { cancellations: number }).cancellations).toBeGreaterThan(0);
     await expect(page.getByText('Response complete.')).toHaveCount(0);
   } finally {
     if (conversationId) await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { Origin: origin } });
@@ -1094,7 +1105,7 @@ test('deep research cancellation drops the in-flight planner', async ({ page, re
 
 test('deep research survives one failed perspective search', async ({ page, request }) => {
   test.setTimeout(60_000);
-  await request.post('http://127.0.0.1:4174/__test/reset');
+  await request.post(`${mockProviderOrigin}/__test/reset`);
   await mockRemoteAssets(page);
   const connection = await createConnection(request, `Browser deep partial ${Date.now()}`);
   let conversationId = '';
@@ -1123,7 +1134,7 @@ test('deep research survives one failed perspective search', async ({ page, requ
 
 test('deep research falls back visibly when planner JSON is invalid', async ({ page, request }) => {
   test.setTimeout(60_000);
-  await request.post('http://127.0.0.1:4174/__test/reset');
+  await request.post(`${mockProviderOrigin}/__test/reset`);
   await mkdir(integration008Evidence, { recursive: true });
   await mockRemoteAssets(page);
   const connection = await createConnection(request, `Browser deep fallback ${Date.now()}`);
@@ -1144,7 +1155,7 @@ test('deep research falls back visibly when planner JSON is invalid', async ({ p
     expect(eventText).toContain('reading 48 sources');
     expect(eventText).not.toContain('single-search fallback');
 
-    const lastRequest = await (await request.get('http://127.0.0.1:4174/__test/last-request')).json() as {
+    const lastRequest = await (await request.get(`${mockProviderOrigin}/__test/last-request`)).json() as {
       messages: Array<{ role: string; content?: string }>;
     };
     const systemText = lastRequest.messages.filter(message => message.role === 'system').map(message => message.content ?? '').join('\n');
@@ -1177,7 +1188,7 @@ test('model web search runs through the framed MCP contract and keeps one clean 
   await expect(page.locator('.message-list .citation[href="https://example.com/fixture"]').last()).toContainText('Fixture source');
   await expect(page.locator('.message-list .source-bubble').last()).toContainText('Sources');
 
-  const lastRequest = await (await request.get('http://127.0.0.1:4174/__test/last-request')).json() as {
+  const lastRequest = await (await request.get(`${mockProviderOrigin}/__test/last-request`)).json() as {
     tools?: Array<{ function: { name: string } }>;
     messages: Array<{ role: string; content?: string; tool_calls?: unknown[] }>;
   };
@@ -1253,7 +1264,7 @@ test('unavailable web search reports the endpoint and recovers without reload', 
 
 test('standard search allows six focused searches before the run budget stops further calls', async ({ page, request }) => {
   test.setTimeout(90_000);
-  await request.post('http://127.0.0.1:4174/__test/reset');
+  await request.post(`${mockProviderOrigin}/__test/reset`);
   await request.patch('/api/v1/settings', { headers, data: { web_search_max_tier: 'standard' } });
   const connection = await createConnection(request, `Browser search budget ${Date.now()}`);
   let conversationId = '';
@@ -1265,7 +1276,7 @@ test('standard search allows six focused searches before the run budget stops fu
     await page.getByRole('button', { name: 'Send message' }).click();
     await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 30_000 });
     await expect(page.locator('.message-list')).toContainText('Search budget fixture complete.');
-    const lastRequest = await (await request.get('http://127.0.0.1:4174/__test/last-request')).json() as {
+    const lastRequest = await (await request.get(`${mockProviderOrigin}/__test/last-request`)).json() as {
       messages: Array<{ role: string; content?: string }>;
     };
     const toolMessages = lastRequest.messages.filter(message => message.role === 'tool');
@@ -1307,7 +1318,7 @@ test('web search is on for new chats and can be disabled globally in Settings', 
     await page.locator('#message-draft').fill('No tools expected');
     await page.getByRole('button', { name: 'Send message' }).click();
     await expect(page.locator('.message-list')).toContainText('streamed fixture', { timeout: 10_000 });
-    const lastRequest = await (await request.get('http://127.0.0.1:4174/__test/last-request')).json() as { tools?: Array<{ function: { name: string } }> };
+    const lastRequest = await (await request.get(`${mockProviderOrigin}/__test/last-request`)).json() as { tools?: Array<{ function: { name: string } }> };
     const toolNames = lastRequest.tools?.map(tool => tool.function.name) ?? [];
     expect(toolNames).not.toContain('web_search');
     expect(toolNames).not.toContain('web_fetch');
@@ -1434,7 +1445,7 @@ test('static shell gives a useful no-JavaScript message', async ({ browser }) =>
 test('model-authored charts render natively with a table, toggle, and safe failure', async ({ page, request }) => {
   test.setTimeout(150_000);
   await mkdir(ui001Evidence, { recursive: true });
-  await request.post('http://127.0.0.1:4174/__test/reset');
+  await request.post(`${mockProviderOrigin}/__test/reset`);
   await clearConversations(request);
   const consoleErrors: string[] = [];
   page.on('pageerror', error => consoleErrors.push(`pageerror: ${error.message}`));
@@ -1467,7 +1478,7 @@ test('model-authored charts render natively with a table, toggle, and safe failu
   await page.screenshot({ path: resolve(ui001Evidence, 'chart-desktop-light.png'), fullPage: true });
   await scanAccessibility(page, 'chart desktop light');
 
-  const chartRequest = await (await request.get('http://127.0.0.1:4174/__test/last-request')).json();
+  const chartRequest = await (await request.get(`${mockProviderOrigin}/__test/last-request`)).json();
   const chartSystem = (chartRequest.messages as Array<{ role: string; content: unknown }>)
     .filter(message => message.role === 'system')
     .map(message => String(message.content));
@@ -1488,7 +1499,7 @@ test('model-authored charts render natively with a table, toggle, and safe failu
   await page.locator('#message-draft').fill('Second chart request without the feature');
   await page.getByRole('button', { name: 'Send message' }).click();
   await expect(page.locator('.chart-view')).toHaveCount(2, { timeout: 15_000 });
-  const offRequest = await (await request.get('http://127.0.0.1:4174/__test/last-request')).json();
+  const offRequest = await (await request.get(`${mockProviderOrigin}/__test/last-request`)).json();
   const offSystem = (offRequest.messages as Array<{ role: string; content: unknown }>)
     .filter(message => message.role === 'system')
     .map(message => String(message.content));
@@ -1534,7 +1545,7 @@ test('model-authored charts render natively with a table, toggle, and safe failu
 test('native widget catalog renders surfaces, forms, actions, and safe failures', async ({ page, request }) => {
   test.setTimeout(180_000);
   await mkdir(ui002Evidence, { recursive: true });
-  await request.post('http://127.0.0.1:4174/__test/reset');
+  await request.post(`${mockProviderOrigin}/__test/reset`);
   await clearConversations(request);
   const consoleErrors: string[] = [];
   page.on('pageerror', error => consoleErrors.push(`pageerror: ${error.message}`));
@@ -1637,7 +1648,7 @@ test('native widget catalog renders surfaces, forms, actions, and safe failures'
 test('query charts compute from a CSV attachment and reload from the snapshot', async ({ page, request }) => {
   test.setTimeout(180_000);
   await mkdir(ui003Evidence, { recursive: true });
-  await request.post('http://127.0.0.1:4174/__test/reset');
+  await request.post(`${mockProviderOrigin}/__test/reset`);
   await clearConversations(request);
   const consoleErrors: string[] = [];
   page.on('pageerror', error => consoleErrors.push(`pageerror: ${error.message}`));

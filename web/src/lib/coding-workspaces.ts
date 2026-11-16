@@ -9,7 +9,7 @@ import type {
 export const codingWorkspaceSettingRanges = {
   ttlDays: { min: 0, max: 3650, step: 1 },
   maxWorkspaces: { min: 1, max: 32, step: 1 },
-  maxRunning: { min: 1, max: 4, step: 1 },
+  maxRunning: { min: 1, max: 8, step: 1 },
   idleStopMinutes: { min: 0, max: 240, step: 1 },
   cpus: { min: 1, max: 16, step: 1 },
   memoryMb: { min: 1024, max: 65536, step: 256 },
@@ -53,7 +53,7 @@ const settingKeys: Record<CodingWorkspaceSettingsField, keyof CodingWorkspaceSet
 const rangeMessages: Record<CodingWorkspaceSettingsField, string> = {
   ttlDays: 'Use a whole number of days from 0 to 3650. 0 keeps workspaces until you delete them.',
   maxWorkspaces: 'Use a whole number from 1 to 32.',
-  maxRunning: 'Use a whole number from 1 to 4.',
+  maxRunning: 'Use a whole number from 1 to 8.',
   idleStopMinutes: 'Use a whole number of minutes from 0 to 240. 0 never stops an idle VM.',
   cpus: 'Use a whole number from 1 to 16.',
   memoryMb: 'Use 1024–65536 MiB in steps of 256.',

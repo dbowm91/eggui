@@ -1315,6 +1315,152 @@ body.sidebar-resizing::after {
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger, #b42318) 18%, transparent);
 }
 
+/* Bots M001: first-class rows under the "Show archive" nav row, no section header. */
+.sidebar-bots-divider {
+  height: 1px;
+  margin: 6px 0 5px;
+  border: 0;
+  background: var(--glass-border);
+}
+
+.bot-row .bot-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Bots M002: the open action and the `...` trigger are siblings, never nested buttons. */
+.bot-row {
+  /* Anchor the static dropdown: without this the menu resolves against the
+     sidebar and renders below the viewport. */
+  position: relative;
+  gap: 2px;
+  padding-right: 3px;
+}
+
+.bot-open {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  min-height: 34px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  padding: 0;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.bot-open:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.bot-row .bot-menu {
+  flex: 0 0 auto;
+  opacity: 0.55;
+}
+
+.bot-row:hover .bot-menu,
+.bot-row:focus-within .bot-menu,
+.bot-row.is-current .bot-menu {
+  opacity: 1;
+}
+
+.bot-row.is-paused .bot-name {
+  color: var(--faint);
+}
+
+.bot-row.is-paused .bot-icon {
+  opacity: 0.55;
+}
+
+/* A budget pause is the system stopping work, not an owner pause. */
+.bot-row.is-out-of-budget .bot-name,
+.bot-row.is-out-of-budget .bot-open {
+  color: var(--warning);
+}
+
+.bot-row.is-out-of-budget .bot-icon {
+  color: var(--warning);
+  opacity: 1;
+}
+
+/* Bots M003: a wake in flight. The sr-only "Working" text carries the meaning;
+   the pulse is decoration and becomes a static dot under reduced motion. */
+.bot-working {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 5px;
+  margin-left: 2px;
+}
+
+.bot-working-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  animation: bot-working-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes bot-working-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.8);
+  }
+
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/* A spent allowance is the state the owner must see, not a working hint. */
+.bot-row.is-out-of-budget .bot-working {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bot-working-dot {
+    animation: none;
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* Bots M003: read-only wake status inside the row menu. */
+.bot-wake-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  margin-top: 0;
+}
+
+.bot-menu-content {
+  width: 280px;
+}
+
+.menu-editor {
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--surface-raised) 70%, transparent);
+  margin: 2px 4px 5px;
+  padding: 8px;
+}
+
+.menu-note {
+  margin: 2px 9px 6px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
 /* Menus, dialogs, popovers */
 .menu-content,
 .popover-content,
@@ -2112,8 +2258,8 @@ body.sidebar-resizing::after {
 
 .jump-latest {
   position: absolute;
-  right: 20px;
-  bottom: 92px;
+  right: 16px;
+  bottom: 16px;
   z-index: 5;
   box-shadow: var(--shadow-popover);
 }
@@ -4775,7 +4921,7 @@ textarea.widget-input {
 
   .jump-latest {
     right: 12px;
-    bottom: 78px;
+    bottom: 12px;
   }
 }
 
@@ -4964,10 +5110,6 @@ textarea.widget-input {
   justify-content: space-between;
   gap: 10px;
   padding: 2px 4px;
-}
-
-.attachment-capability-note {
-  margin: 0 2px 6px;
 }
 
 .model-image-badge {
@@ -6156,7 +6298,8 @@ textarea.widget-input {
 [data-color="teal"] { --project-hue: #0d9488; }
 [data-color="cyan"] { --project-hue: #0891b2; }
 
-.project-icon {
+.project-icon,
+.bot-icon {
   display: inline-flex;
   flex: 0 0 auto;
   align-items: center;

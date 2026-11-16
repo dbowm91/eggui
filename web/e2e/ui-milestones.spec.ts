@@ -4,11 +4,12 @@ import { expect, test, type APIRequestContext, type Locator, type Page } from '@
 import { sandboxTheme } from '../src/lib/plugin-bridge';
 import { CHART_TYPES } from '../src/lib/chart-spec';
 import { CATALOG_COMPONENT_NAMES } from '../src/lib/widgets/catalog';
+import { mockProviderOrigin } from './test-config';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
 const pluginOrigin = process.env.EGGUI_E2E_PLUGIN_ORIGIN ?? 'http://127.0.0.1:4176';
-const mockRoot = (process.env.EGGUI_MOCK_PROVIDER_URL ?? 'http://127.0.0.1:4174/v1').replace(/\/v1$/, '');
+const mockRoot = mockProviderOrigin;
 const headers = { Origin: origin, 'Content-Type': 'application/json' };
 
 const evidence005 = resolve(process.cwd(), '../plans/closure/ui/005/screenshots');
@@ -45,7 +46,7 @@ async function addPlugin(request: APIRequestContext, id: string, name: string, u
 async function createConnection(request: APIRequestContext, name: string) {
   const created = await request.post('/api/v1/connections', {
     headers,
-    data: { name, base_url: mockRoot ? `${mockRoot}/v1` : 'http://127.0.0.1:4174/v1' }
+    data: { name, base_url: `${mockRoot}/v1` }
   });
   expect(created.status()).toBe(201);
   return await created.json() as { id: string; name: string };

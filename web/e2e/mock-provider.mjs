@@ -215,7 +215,7 @@ const server = createServer(async (request, response) => {
   }
   if (request.url === '/v1/models' && request.method === 'GET') {
     response.writeHead(200, { 'Content-Type': 'application/json' });
-    const ids = ['fixture-model', 'vision-meta-model', 'text-meta-model', 'slow-model', 'throttle-model', 'markdown-model', 'chart-model', 'chart-bad-model', 'chart-encode-model', 'widget-model', 'widget-form-model', 'widget-bad-model', 'ui-chart-model', 'query-chart-model', 'plugin-model', 'plugin-hostile-model', 'plugin-stream-model', 'plugin-chrome-model', 'plugin-unlisted-model', 'plugin-controls-model', 'tool-loop-model', 'task-model', 'multi-search-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-all-fail-model', 'deep-verifier-fail', 'deep-audit-fail-model', 'deep-slow-writer', 'attachment-citation-model', 'attachment-no-text-model', 'file-tool-model', 'file-tool-budget-model', 'file-tool-scope-model', 'file-tool-off-model'];
+    const ids = ['fixture-model', 'vision-meta-model', 'text-meta-model', 'slow-model', 'throttle-model', 'markdown-model', 'chart-model', 'chart-bad-model', 'chart-encode-model', 'widget-model', 'widget-form-model', 'widget-bad-model', 'ui-chart-model', 'query-chart-model', 'plugin-model', 'plugin-hostile-model', 'plugin-stream-model', 'plugin-chrome-model', 'plugin-unlisted-model', 'plugin-controls-model', 'tool-loop-model', 'task-model', 'multi-search-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-all-fail-model', 'deep-verifier-fail', 'deep-audit-fail-model', 'deep-slow-writer', 'attachment-citation-model', 'attachment-no-text-model', 'file-tool-model', 'file-tool-budget-model', 'file-tool-scope-model', 'file-tool-off-model', 'bot-model', 'bot-heavy-model', 'bot-unmetered-model', 'bot-slow-wake-model'];
     response.end(JSON.stringify({
       data: ids.map(id => id === 'vision-meta-model'
         ? { id, owned_by: 'eggui-e2e', architecture: { input_modalities: ['text', 'image'] } }
@@ -973,6 +973,65 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     await wait(25000);
     if (!closed) {
       response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+    }
+    return;
+  }
+  if (body.model === 'bot-model' || body.model === 'bot-heavy-model' || body.model === 'bot-unmetered-model' || body.model === 'bot-slow-wake-model') {
+    const textOf = message => typeof message.content === 'string'
+      ? message.content
+      : Array.isArray(message.content)
+        ? message.content.map(part => typeof part?.text === 'string' ? part.text : '').join('')
+        : '';
+    const lastUser = [...body.messages].reverse().find(message => message.role === 'user');
+    const userText = lastUser ? textOf(lastUser) : '';
+    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    // Bots M007: this model never reports usage, so the bot's call is recorded
+    // as an unmetered call instead of vanishing from the ledger.
+    const unmetered = body.model === 'bot-unmetered-model';
+    const usage = body.model === 'bot-heavy-model'
+      ? { prompt_tokens: 50000, completion_tokens: 1000 }
+      : { prompt_tokens: 1200, completion_tokens: 80 };
+    const usageFields = unmetered ? {} : { usage };
+    const writeUsage = () => {
+      if (unmetered) return;
+      response.write(`data: ${JSON.stringify({ choices: [], usage })}\n\n`);
+    };
+    const toolCall = (name, args) => {
+      const call = { id: `call_${name}_${Date.now()}`, type: 'function', function: { name, arguments: JSON.stringify(args) } };
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, ...call }] } }] })}\n\n`);
+      return wait(20).then(() => {
+        response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }], ...usageFields })}\n\n`);
+        response.end('data: [DONE]\n\n');
+      });
+    };
+    // A wake run: the brief is the user content. Schedule the next wake once.
+    if (userText.includes('## This wake') && !userText.includes('Trigger: dream') && toolMessages.length === 0) {
+      // Keep the run long enough for the working indicator to be observable; the
+      // slow model holds the lease long enough to inspect the running duration.
+      await wait(body.model === 'bot-slow-wake-model' ? 15000 : 1500);
+      await toolCall('bot_schedule_wake', { in_minutes: 30, reason: 'Continue the standing compiler task' });
+      return;
+    }
+    // A dream run: write the continuity note once.
+    if (userText.includes('Trigger: dream') && toolMessages.length === 0) {
+      await toolCall('set_bot_continuity', {
+        text: 'The owner works on compilers and prefers short status updates.\nOpen loop: the fixture build is waiting on a decision.'
+      });
+      return;
+    }
+    // An onboarding reply: rename the bot once, then the tool result arrives.
+    if (/call yourself/i.test(userText) && toolMessages.length === 0) {
+      await toolCall('set_bot_name', { name: 'Ada' });
+      return;
+    }
+    for (const piece of ['Noted. ', 'I will keep that in mind.']) {
+      if (closed) return;
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece }, finish_reason: null }] })}\n\n`);
+      await wait(30);
+    }
+    if (!closed) {
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], ...usageFields })}\n\n`);
       response.end('data: [DONE]\n\n');
     }
     return;

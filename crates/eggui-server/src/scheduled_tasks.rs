@@ -1,10 +1,16 @@
 //! Scheduled task scheduler, task/notification HTTP API and the workspace SSE.
 //!
-//! The loop is a single in-process tick every 15 seconds. It owns four jobs:
+//! The loop is a single in-process tick every 15 seconds. It owns five jobs:
 //! recovery/reconciliation of running task runs, the ten-minute watchdog,
-//! daily maintenance, and starting due tasks while fewer than two task runs are
-//! active. Claims are transactional in the store, so a restart can lose an
-//! occurrence but never duplicate one (ADR-0015).
+//! daily maintenance, starting due tasks while fewer than two task runs are
+//! active, and (Bots M003) the bot wake reconcile/watchdog/claim. Claims are
+//! transactional in the store, so a restart can lose an occurrence but never
+//! duplicate one (ADR-0015). Task work keeps priority: a bot wake is claimed
+//! only after every due task had its chance in the same tick.
+//!
+//! Bots M009 adds a second cadence inside the same loop: a five-minute bot
+//! maintenance pass owns the wake lease watchdog, bot compaction and dreaming,
+//! so those are no longer six-hourly. There is still one loop and one process.
 //!
 //! Everything here is local to the EggUI process: no external daemon, queue,
 //! email or push provider.
@@ -34,6 +40,9 @@ use crate::{AppState, api_error, now_ms, spawn_dispatch_run, store_error};
 pub(crate) const TICK: Duration = Duration::from_secs(15);
 const MAX_DUE_PER_TICK: usize = 8;
 const MAINTENANCE_INTERVAL_MS: i64 = 6 * 60 * 60 * 1000;
+/// Bots M009: the bot maintenance cadence. Five minutes makes a compaction or a
+/// threshold dream responsive without a sub-minute timer or a second loop.
+pub(crate) const BOT_MAINTENANCE_INTERVAL_MS: i64 = 5 * 60 * 1000;
 const MAX_FINDINGS_CHARS: usize = 8 * 1024;
 const TRIGGER_PREFIX: &str = "Scheduled run";
 
@@ -43,23 +52,42 @@ pub(crate) fn spawn(state: AppState) {
             tracing::warn!(error = %error, "Scheduled task recovery failed.");
         }
         let mut last_maintenance = now_ms();
+        let mut last_bot_maintenance = now_ms();
         loop {
             tokio::time::sleep(TICK).await;
-            if let Err(error) = tick(&state, &mut last_maintenance).await {
+            if let Err(error) = tick(&state, &mut last_maintenance, &mut last_bot_maintenance).await
+            {
                 tracing::warn!(error = %error, "Scheduled task tick failed.");
             }
         }
     });
 }
 
-pub(crate) async fn tick(state: &AppState, last_maintenance: &mut i64) -> Result<(), String> {
+pub(crate) async fn tick(
+    state: &AppState,
+    last_maintenance: &mut i64,
+    last_bot_maintenance: &mut i64,
+) -> Result<(), String> {
     reconcile_running(state).await;
     watchdog(state).await;
+    // Bots M003: the bot half of the same tick. Reconciliation comes first so a
+    // settled wake is visible before anything new is claimed, and the task work
+    // below keeps priority in the start phase.
+    crate::bots::wakes::reconcile(state).await;
     if now_ms().saturating_sub(*last_maintenance) >= MAINTENANCE_INTERVAL_MS {
         maintenance(state).await;
         *last_maintenance = now_ms();
     }
+    // Bots M009: the five-minute bot maintenance pass — lease watchdog,
+    // compaction and dreaming. It runs before the claim so a dream enqueued by
+    // this pass can start in the same tick.
+    if now_ms().saturating_sub(*last_bot_maintenance) >= BOT_MAINTENANCE_INTERVAL_MS {
+        crate::bots::maintain(state).await;
+        *last_bot_maintenance = now_ms();
+    }
     start_due(state).await;
+    // At most one bot wake per tick, after every due task had its chance.
+    crate::bots::wakes::start_due(state).await;
     Ok(())
 }
 
@@ -67,6 +95,7 @@ pub(crate) async fn tick(state: &AppState, last_maintenance: &mut i64) -> Result
 /// missing next occurrence for an active task that has no run in flight.
 pub(crate) async fn recover(state: &AppState) -> Result<(), String> {
     reconcile_running(state).await;
+    crate::bots::wakes::reconcile(state).await;
     let running: Vec<String> = state
         .store
         .running_scheduled_task_runs()
@@ -325,6 +354,9 @@ pub(crate) async fn watchdog(state: &AppState) {
 
 /// Daily maintenance: bounded history, read-notification retention and the
 /// ninety-day inactivity pause.
+///
+/// Bots M009 moved bot compaction and dreaming to the five-minute pass
+/// (`bots::maintain`); this keeps every other duty and no longer touches them.
 pub(crate) async fn maintenance(state: &AppState) {
     let Ok(tasks) = state.store.list_scheduled_tasks().await else {
         return;
@@ -355,6 +387,11 @@ pub(crate) async fn maintenance(state: &AppState) {
         .store
         .prune_read_notifications(now_ms() - eggui_store::NOTIFICATION_READ_RETENTION_MS)
         .await;
+    // Bots M002: repair any charge a crash lost between the durable Usage event
+    // and its ledger row, then return a system-paused bot to active work when
+    // allowance is available again. No wake is started here.
+    crate::bots::budget::reconcile_all_bot_charges(state).await;
+    crate::bots::budget::auto_resume_budget_paused(state).await;
     state.workspace_notify.notify_waiters();
 }
 
@@ -679,6 +716,19 @@ async fn finalize(state: &AppState, task_run: &ScheduledTaskRun, finish: Schedul
     if let Some(run_id) = finished.run_id.as_deref() {
         state.coding_notes.clear(run_id);
     }
+    // Bots M003: a finished task run whose conversation belongs to a bot is a
+    // wake trigger. A task in an ordinary chat is ignored by the helper.
+    crate::bots::wakes::enqueue_for_conversation(
+        state,
+        finished.conversation_id.as_deref(),
+        "task",
+        format!(
+            "The scheduled task \"{}\" finished as {}.",
+            truncate_chars(&task.title, 90),
+            status
+        ),
+    )
+    .await;
     state.workspace_notify.notify_waiters();
 }
 
@@ -705,6 +755,8 @@ fn truncate_chars(value: &str, limit: usize) -> String {
 }
 
 async fn notify(state: &AppState, input: NewNotification) -> bool {
+    let conversation_id = input.conversation_id.clone();
+    let title = input.title.clone();
     let created = state
         .store
         .create_notification(input)
@@ -713,6 +765,16 @@ async fn notify(state: &AppState, input: NewNotification) -> bool {
         .unwrap_or(false);
     if created {
         state.workspace_notify.notify_waiters();
+        // Bots M003: a notification for a bot conversation is a wake trigger.
+        // The bot's own `notify_owner` does not pass through here, so a wake
+        // that tells the owner something cannot wake itself in a loop.
+        crate::bots::wakes::enqueue_for_conversation(
+            state,
+            conversation_id.as_deref(),
+            "notification",
+            format!("A notification for this bot was posted: {title}."),
+        )
+        .await;
     }
     created
 }
