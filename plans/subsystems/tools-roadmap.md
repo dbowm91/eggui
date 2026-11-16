@@ -1,0 +1,69 @@
+# Tools Roadmap
+
+Status: new subsystem, 2026-11-16. [ADR-0024](../adrs/ADR-0024-owner-tool-catalog.md)
+is accepted and authorizes [M001](../implementation/tools/001-tool-catalog-and-settings.md),
+which is ready. No schema.
+
+Refs: `plans/000-long-term-specification.md`, `plans/001-terminology-and-domain-model.md`,
+[ADR-0002](../adrs/ADR-0002-narrow-eggsearch-tool-loop.md),
+[ADR-0009](../adrs/ADR-0009-adaptive-web-search-budgets-and-search-subagent.md),
+[ADR-0017](../adrs/ADR-0017-local-coding-workspaces-and-codegg-delegation.md) (amended),
+[ADR-0020](../adrs/ADR-0020-owner-bot-capability-grants.md),
+[ADR-0021](../adrs/ADR-0021-granular-workspace-tools.md),
+[ADR-0022](../adrs/ADR-0022-browser-automation-boundary.md),
+[ADR-0023](../adrs/ADR-0023-general-mcp-client.md),
+[ADR-0024](../adrs/ADR-0024-owner-tool-catalog.md).
+
+## Purpose / owner
+
+Own the provider-facing tool surface as a product concern: which tools exist, how
+they are described, which surfaces may use them, which are on by default, and how
+the owner controls them. The individual tools remain owned by their subsystems —
+Attachments owns document tools, Coding owns workspace tools, Integration owns
+search, browser and MCP — and register here.
+
+This subsystem does not own execution. It owns the catalog, the resolution from
+surface plus settings to an effective tool set, the Settings page, and the MCP
+server manager surface. A tool that is not in the catalog is not advertised.
+
+Invariants:
+
+- Every provider-facing tool has exactly one catalog entry; a definition without
+  an entry is a test failure.
+- A hard surface or dependency restriction is never widened by a setting; the
+  owner can narrow, not widen.
+- A disabled tool is absent from the schema and refused at dispatch
+  (`tool_disabled`).
+- A run resolves its tool set once at start; a settings change applies to the
+  next run.
+- Bot capability grants (ADR-0020) are evaluated before the catalog; the catalog
+  can only subtract.
+- MCP tools resolve as "allowlist enables, catalog disables"; the two layers
+  never disagree in the enabling direction.
+
+## State and milestones
+
+**M001 — Tool catalog and per-tool settings** (capability; ready). A code-defined
+`ToolSpec` catalog for every provider-facing tool; per-tool enable/disable stored
+in `app_settings` under `tool.<id>.enabled`; a Settings → Tools page with
+categories, descriptions, capability badges, surface badges, an effective-set
+summary and a reset action; an MCP servers section that mounts the Integration
+M015 component when it is available. Disabled tools are not advertised and are
+refused at dispatch. No schema. See [the M001 plan](../implementation/tools/001-tool-catalog-and-settings.md).
+
+**Future (not authorized).** Per-conversation tool policy, per-tool approval
+prompts for high-impact tools, tool usage analytics, user-defined static tools,
+and a schema-cost budget per category. Each needs its own plan; a per-conversation
+policy would extend ADR-0024.
+
+## Acceptance / risks
+
+The catalog must not change the default tool matrix: every existing availability
+test must pass with the catalog in place and every tool off by default where it
+is off today. A new tool must fail the build until it registers. The Settings page
+must show the effective set, not only the toggles, so an owner can see what a run
+will actually receive. The known risk is silent capability loss: a disabled tool
+produces a worse answer, not an error, so the page and the run's tool list are the
+mitigations. A second risk is catalog drift: a tool's capability class is
+documentation and UI, not enforcement, and the surface matrix remains the
+security boundary.

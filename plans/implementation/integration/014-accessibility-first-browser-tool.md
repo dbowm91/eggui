@@ -171,7 +171,9 @@ Nine functions, gated by `ToolAvailability.browser_allowed`:
   in this milestone.
 - Settings: `browser_enabled` (default off), `browser_headed` (default off),
   `browser_attach_live` (default off), `browser_allowed_hosts` (list), and a
-  `Reset browser profile` action.
+  `Reset browser profile` action. The nine tools also register in the tool catalog
+  (Tools M001) and are individually disableable; the catalog default is off and
+  `browser_enabled` remains the master switch.
 - Budgets: 40 actions, 4 screenshots, 64 KiB per snapshot, 1 MiB of snapshot text
   per run, 10 minutes.
 

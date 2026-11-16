@@ -471,9 +471,13 @@ and that must be decided once, in the grant model, not per tool.
 
 Proposals only. Subsystem-local numbering is owned by each roadmap, so the
 numbers below are placeholders. The first four were written as plans in the same
-pass: Attachments M005 (ready), Coding M009 and Integration M014/M015 (blocked on
-proposed ADR-0021/ADR-0022/ADR-0023). Rung 4 (desktop) and Rung 6 (skills and
-evaluation) remain unwritten for the reasons given with each.
+pass: Attachments M005 (ready), Coding M009 (ready under ADR-0021), Integration
+M014 (blocked on ADR-0022) and Integration M015 (ready under ADR-0023). The owner
+also directed per-tool control and owner-added MCP servers; that produced
+ADR-0024 and Tools M001, and an amendment to ADR-0017 recording that its "one
+coarse delegation tool" clause was about context economy, not a prohibition on
+file or shell tools. Rung 4 (desktop) and Rung 6 (skills and evaluation) remain
+unwritten for the reasons given with each.
 
 1. **Documents M0xx — author and edit Office documents locally.** Rung 1. Markdown
    as the contract, reference files for style, DOCX/XLSX/PDF writers, PPTX fill,

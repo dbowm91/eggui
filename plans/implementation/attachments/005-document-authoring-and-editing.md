@@ -209,6 +209,9 @@ type DocumentPart = {
   run may use attachments.
 - Bots: available in the bot's own conversation.
 - Deep research: never; it keeps its PDF renderer.
+- Both tools register in the tool catalog (Tools M001) and are individually
+  disableable; the default is on. If the catalog is not yet implemented, they use
+  a `ToolAvailability.documents_allowed` flag and gain the toggle when it lands.
 - Budgets as in §4; each call counts as one tool call against the existing
   per-run tool budget.
 

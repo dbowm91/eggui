@@ -1,8 +1,8 @@
 # Coding M009 — Workspace file and shell tools
 
-Status: **blocked on [ADR-0021](../../adrs/ADR-0021-granular-workspace-tools.md)
-acceptance**. Ready to implement once the ADR is accepted; no code has been
-written. Post-line milestone after M001–M008; owns no migration.
+Status: **ready**. [ADR-0021](../../adrs/ADR-0021-granular-workspace-tools.md)
+accepted 2026-11-16. No code has been written. Post-line milestone after
+M001–M008; owns no migration.
 
 Repository baseline: `e13c093` (schema 36, clean tree). Preserve Coding
 M001–M008 behavior, `build_software`, the workspace manager and every existing
@@ -47,7 +47,11 @@ INTERFACE: `WorkspaceSupervisor` (`crates/eggui-server/src/coding/supervisor.rs`
 `RunSpec` (`crates/eggui-server/src/coding/runtime_manager.rs`),
 `check_runner` (`crates/eggui-server/src/coding/check_runner.rs`),
 `ToolAvailability` and `run_tool_definitions` (`crates/eggui-server/src/main.rs`),
-`execute_tool_calls` (`main.rs:9949`), `ToolActivity` events.
+`execute_tool_calls` (`main.rs:9949`), `ToolActivity` events. The tool catalog
+([Tools M001](../tools/001-tool-catalog-and-settings.md)) registers each tool and
+can disable it; if the catalog is not yet implemented, the tools use a new
+`ToolAvailability.workspace_tools_allowed` flag and gain the per-tool toggle when
+the catalog lands.
 
 SOFT: Coding M003/M004 (conditionally closed) for a workspace created by a
 `build_software` call; Coding M005's guest environment for `HOME` and proxy
@@ -179,6 +183,9 @@ Six functions in `run_tool_definitions`, gated by a new
   existing scheduled-coding rules.
 - Bots: available in the bot's own workspace only.
 - Deep research: never.
+- The tool catalog can disable any of the six individually; a disabled tool is
+  absent from the schema and refused at dispatch. `workspace_exec` is expected to
+  be the first tool an owner turns off.
 - Budgets are per run and counted in the tool loop; a `workspace_busy` result
   does not consume an exec but does consume a tool call.
 

@@ -1,9 +1,11 @@
 # ADR-0023 — General MCP client: local execution, pinning and metadata trust
 
-Status: **proposed**, 2026-11-16. Awaiting the owner's decision. Authorizes
-[Integration M015](../implementation/integration/015-general-mcp-client.md) when
-accepted. Amends the integration roadmap's "later, not implementation-authorized"
-clause for generic MCP tool execution.
+Status: **accepted**, 2026-11-16 (owner directive: the owner must be able to add
+their own MCP servers, and tool use must be more flexible). Authorizes
+[Integration M015](../implementation/integration/015-general-mcp-client.md). The
+server manager lives on the Tools page authorized by
+[ADR-0024](ADR-0024-owner-tool-catalog.md). Amends the integration roadmap's
+"later, not implementation-authorized" clause for generic MCP tool execution.
 
 Related: [ADR-0010](ADR-0010-in-chat-charts-widgets-and-plugins.md) (the MCP Apps
 plugin host), [ADR-0020](ADR-0020-owner-bot-capability-grants.md) (bot grants,
@@ -81,7 +83,7 @@ ADR, not in a plan's work package.
    grants; an unattended wake proposes, the owner approves, the executor consumes
    the approval. No grant, no tool. The global and per-bot kill switches apply.
 10. **Egress is disclosed, not hidden.** An HTTP server is external
-    communication by definition; the Settings row names the endpoint and whether
+    communication by definition; the Settings → Tools row names the endpoint and whether
     the server can send. A stdio server inherits the host network, which is the
     strongest reason for decisions 4–6 and is stated in the UI.
 11. **Process hygiene is part of the contract.** A stdio server is spawned in its
@@ -127,7 +129,7 @@ export rules (configuration and secrets are never exported).
 No schema is fixed here; M015 will add `mcp_tool_metadata` for observed tool
 metadata and approval state, while definitions and secrets stay in `mcp.toml`. No
 existing route changes shape. A user with no `mcp.toml` sees no MCP tools and no
-new UI beyond a disabled Settings section. `plugin__` tools and the widget host
+new UI beyond a disabled Settings → Tools section. `plugin__` tools and the widget host
 are unchanged. An older web build ignores the new settings block.
 
 ## Residual risks

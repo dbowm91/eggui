@@ -1,6 +1,11 @@
 # ADR-0017 — Local coding workspaces and CodeGG delegation
 
-Status: accepted, 2026-11-11. The runtime mechanism (Apple `container`) is superseded by [ADR-0018](ADR-0018-own-vm-runtime-helper.md); the product scope and ownership decisions remain in force.
+Status: accepted, 2026-11-11. **Amended 2026-11-16**: decision 5 is clarified — it
+described a milestone's tool surface and a context-economy rationale, not a
+durable prohibition on file or shell tools. See the amendment below. The runtime
+mechanism (Apple `container`) is superseded by
+[ADR-0018](ADR-0018-own-vm-runtime-helper.md); the product scope and ownership
+decisions remain in force.
 
 Related: [ADR-0001](ADR-0001-local-first-rust-server-and-compiled-web-ui.md), [ADR-0014](ADR-0014-local-document-ingestion-and-file-tools.md), [ADR-0015](ADR-0015-owner-scheduled-tasks-and-notifications.md), [ADR-0016](ADR-0016-local-asset-library.md).
 
@@ -34,7 +39,7 @@ Apple's `container` tool runs each OCI container as a lightweight Linux VM on Ap
 
 4. **CodeGG runs inside the VM, controlled over ACP v1 stdio.** EggUI spawns `container exec -i <name> codegg acp` and speaks newline-delimited JSON-RPC. The VM is the containment boundary, so CodeGG runs with `--approval-mode yolo --sandbox full-host` inside it and never produces an unanswered permission request. If the pinned daemon refuses `full_host`, the fallback is `workspace-write` with `HOME=/workspace/.home` and package caches inside the workspace, recorded as the effective policy. ACP permission round-trips are a CodeGG improvement, not a prerequisite for this line. CodeGG uses a private `CODEGG_DAEMON_HOME` inside the workspace home mount.
 
-5. **One coarse delegation tool.** The general harness exposes `build_software`, not file, patch or shell tools. The chat model decides when to delegate; EggUI remains responsible for research, memory, scheduling, attachments and the final answer. CodeGG's internal tools are not mirrored into EggUI. An optional granular MCP surface is future work and would need its own ADR.
+5. **One coarse delegation tool for coding turns.** The general harness exposes `build_software`, not CodeGG's coding-specific toolset (patch, LSP, repository operations, package managers). The chat model decides when to delegate; EggUI remains responsible for research, memory, scheduling, attachments and the final answer. CodeGG's internal tools are not mirrored into EggUI. *(Clarified 2026-11-16: this clause is about context economy and about not mirroring the coding toolset. It does not deny general file, shell or document tools; see the amendment below and [ADR-0021](ADR-0021-granular-workspace-tools.md).)*
 
 6. **The server procures workspaces; the owner never supplies a path.** A workspace is an opaque `workspace_id` with a title, a conversation link, a size, a state and a last-used time. Paths are internal. The workspace root lives under the EggUI data directory at `coding/workspaces/<id>/root`; the CodeGG home lives beside it at `coding/workspaces/<id>/home`. The API never returns either path.
 
@@ -49,6 +54,47 @@ Apple's `container` tool runs each OCI container as a lightweight Linux VM on Ap
 11. **Scheduled tasks may delegate.** When coding is enabled and the runtime is ready, scheduled runs advertise `build_software`. A run that starts a coding call extends its watchdog deadline to a bounded coding deadline (30 minutes) instead of the ten-minute scheduled watchdog. The extension is recorded on the run and survives restart.
 
 12. **CodeGG and the image are pinned.** EggUI pins a CodeGG commit or release artifact and an image digest. A mismatch between the running image's CodeGG version and the pinned version disables the tool with an actionable error; it does not silently run an unknown agent.
+
+## Amendment — 2026-11-16: decision 5 clarified
+
+Decision 5 was recorded as "the general harness exposes `build_software`, not
+file, patch or shell tools". Read as a durable prohibition, that sentence was
+wrong, and the owner has corrected the intent.
+
+**What the clause was for.** CodeGG carries a wide, coding-specific surface:
+patch editing, LSP operations, repository management, package managers, test
+runners. Loading that breadth into every chat turn costs schema and tokens for
+capability the turn does not need. Decision 5 kept the general harness small so
+ordinary chat stayed cheap, and kept the coding loop in the tool that is good at
+it.
+
+**What it was not for.** It was never the intent to deny the agent general file,
+shell or document work. A harness that cannot read a file it just produced, write
+a note, search a directory or run a command inside its own sandbox cannot do
+ordinary work for the owner. Withholding those tools does not preserve context;
+it removes capability.
+
+**Corrected direction.**
+
+1. **General work tools are authorized.** File, shell and document tools are a
+   first-class part of the harness; the workspace boundary and the tool budgets
+   are [ADR-0021](ADR-0021-granular-workspace-tools.md)'s. A browser is a
+   separate, larger boundary and remains subject to
+   [ADR-0022](ADR-0022-browser-automation-boundary.md).
+2. **CodeGG's coding toolset is still not mirrored.** `build_software` remains
+   the delegation path for coding turns. The general tools do not become an IDE
+   surface.
+3. **Context economy moves to the tool catalog.** The owner controls each tool
+   individually in Settings, and a tool that is off is neither advertised nor
+   callable ([ADR-0024](ADR-0024-owner-tool-catalog.md)). That is a better
+   mechanism than withholding capability: the schema stays small by default and
+   the owner can widen it.
+4. **The "granular MCP surface is future work" sentence is superseded.** A
+   general MCP client is authorized by
+   [ADR-0023](ADR-0023-general-mcp-client.md).
+
+The coding roadmap's "no granular file/shell tools in the general harness" known
+limit is withdrawn and replaced by [Coding M009](../implementation/coding/009-workspace-file-and-shell-tools.md).
 
 ## Consequences
 

@@ -1,11 +1,14 @@
 # ADR-0021 — Granular workspace file and shell tools
 
-Status: **proposed**, 2026-11-16. Awaiting the owner's decision. Authorizes
-[Coding M009](../implementation/coding/009-workspace-file-and-shell-tools.md)
-when accepted. Supersedes the "one coarse delegation tool" clause of
-[ADR-0017](ADR-0017-local-coding-workspaces-and-codegg-delegation.md) §5 and the
-matching known limit in the coding roadmap ("no granular file/shell tools in the
-general harness").
+Status: **accepted**, 2026-11-16 (owner decision: general file and shell tools are
+part of the harness). Authorizes
+[Coding M009](../implementation/coding/009-workspace-file-and-shell-tools.md).
+[ADR-0017](ADR-0017-local-coding-workspaces-and-codegg-delegation.md) was amended
+to correct the recorded intent, so its originally worded "one coarse delegation
+tool" clause and the matching coding-roadmap known limit no longer describe the
+intended surface; this ADR implements the corrected direction. The tool catalog
+([ADR-0024](ADR-0024-owner-tool-catalog.md)) makes each tool individually
+disableable.
 
 Related: [ADR-0018](ADR-0018-own-vm-runtime-helper.md) (the VM helper),
 [ADR-0014](ADR-0014-local-document-ingestion-and-file-tools.md) (untrusted file
@@ -15,10 +18,11 @@ and grants).
 ## Context
 
 [ADR-0017](ADR-0017-local-coding-workspaces-and-codegg-delegation.md) decision 5
-is explicit: "The general harness exposes `build_software`, not file, patch or
-shell tools… An optional granular MCP surface is future work and would need its
-own ADR." That was the right call for a coding-delegation milestone: CodeGG owns
-the editing loop, and EggUI stays a chat harness.
+recorded the milestone as exposing `build_software`, "not file, patch or shell
+tools". Read as a durable prohibition, that was wrong: the clause existed to keep
+the per-turn schema small and to avoid mirroring CodeGG's coding-specific surface,
+not to deny the agent general work tools. The owner corrected the intent on
+2026-11-16, and ADR-0017 now carries an amendment saying so.
 
 The work-tool research pass of 2026-11-16 changes the premise. The harness can
 read, search, remember and schedule, but it cannot change anything outside its

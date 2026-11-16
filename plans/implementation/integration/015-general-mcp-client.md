@@ -1,9 +1,9 @@
 # Integration M015 — General MCP client
 
-Status: **blocked on [ADR-0023](../../adrs/ADR-0023-general-mcp-client.md)
-acceptance**. Ready to implement once the ADR is accepted; no code has been
-written. Owns migration `0037`; if implemented after another plan that claims
-`0037`, renumber to the next free global number and update the ADR reference.
+Status: **ready**. [ADR-0023](../../adrs/ADR-0023-general-mcp-client.md) accepted
+2026-11-16. No code has been written. Owns migration `0037`; if implemented after
+another plan that claims `0037`, renumber to the next free global number and
+update the ADR reference.
 
 Repository baseline: `e13c093` (schema 36, clean tree). Preserve the widget
 plugin host (`plugin__`, `plugins.toml`, loopback-only, two calls per run), the
@@ -47,7 +47,9 @@ INTERFACE: `run_tool_definitions` and `ToolAvailability`
 `web/src/lib/api.ts`.
 
 SOFT: Bots M005 (the grant executor that makes `mcp.invoke` real); Attachments
-M004 (attachment ids in arguments); Library M001 (files a server returns).
+M004 (attachment ids in arguments); Library M001 (files a server returns); Tools
+M001 (the Settings → Tools page that mounts the server manager; this plan ships
+the section component and its routes, and the page hosts it).
 
 OPERATIONAL: at least one fixture MCP server (stdio and HTTP) behind
 `test-fixtures`; a browser gate; no network for the default test path.
@@ -191,8 +193,12 @@ CREATE TABLE mcp_tool_metadata (
   plugin consent pattern.
 - Bots: gated by ADR-0020's `mcp.invoke`; a wake that wants a call proposes it.
   Until Bots M005 lands, the tools are ordinary-chat only.
-- Settings: a server list with status, enable/disable, edit, tool review, delete,
-  and a kill switch that disables every MCP tool immediately.
+- Settings → Tools: `McpServersSection.svelte` is a self-contained component with
+  the server list, status, enable/disable, add/edit, tool review, delete and a
+  kill switch that disables every MCP tool immediately. Tools M001 mounts it on
+  the Tools page; until that page exists, the component is reachable from the
+  existing Settings surface. This plan owns the component and its routes; it does
+  not own the page shell.
 
 ### 5.6 Activity and errors
 
@@ -213,7 +219,8 @@ CREATE TABLE mcp_tool_metadata (
 - WP5 — Streamable HTTP client, auth headers, TLS, fixture-listener tests.
 - WP6 — Tool advertisement, dispatch, budgets, untrusted wrapping, consent,
   definition/dispatch tests.
-- WP7 — Settings UI, review cards, kill switch, web tests.
+- WP7 — `McpServersSection.svelte`, the server/tool review routes, the kill
+  switch and web tests. The section is self-contained; Tools M001 mounts it.
 - WP8 — Docs, roadmap, registry, closure.
 
 ## 7. Crash, cancel, error and concurrency semantics
