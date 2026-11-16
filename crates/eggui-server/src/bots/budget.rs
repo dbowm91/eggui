@@ -28,6 +28,14 @@ impl LocalDay {
         Self::from_timezone_name(name.as_deref())
     }
 
+    /// The same zone `for_state` reads, from the store alone, so a background
+    /// worker that holds no `AppState` charges on the same local day as the
+    /// dispatch loop.
+    pub(crate) async fn for_store(store: &eggui_store::Store) -> Self {
+        let name = store.task_timezone().await.ok().flatten();
+        Self::from_timezone_name(name.as_deref())
+    }
+
     pub(crate) fn from_timezone_name(name: Option<&str>) -> Self {
         name.and_then(crate::schedule::parse_timezone)
             .map(Self::Named)
@@ -220,7 +228,14 @@ pub(crate) async fn charge_usage_event(
     let day = zone.day_key(now_ms());
     match state
         .store
-        .charge_bot_call(bot_id.to_owned(), run_id.to_owned(), call_index, day, usage)
+        .charge_bot_call(
+            bot_id.to_owned(),
+            run_id.to_owned(),
+            eggui_store::BotWorkSource::Run,
+            call_index,
+            day,
+            usage,
+        )
         .await
     {
         // Bots M007: a new charge moves `usage_today` or `unmetered_today`, so
@@ -344,7 +359,14 @@ async fn reconcile_run_with_zone(state: &AppState, run_id: &str, zone: LocalDay)
         };
         if state
             .store
-            .charge_bot_call(event.bot_id, event.run_id, event.call_index, day, usage)
+            .charge_bot_call(
+                event.bot_id,
+                event.run_id,
+                eggui_store::BotWorkSource::Run,
+                event.call_index,
+                day,
+                usage,
+            )
             .await
             .unwrap_or(false)
         {
@@ -742,6 +764,7 @@ mod tests {
             .charge_bot_call(
                 bot.id.clone(),
                 run_id.clone(),
+                eggui_store::BotWorkSource::Run,
                 1,
                 day,
                 eggui_store::BotUsageCharge {
@@ -1113,6 +1136,7 @@ mod tests {
                 .charge_bot_call(
                     bot.id.clone(),
                     run.id.clone(),
+                    eggui_store::BotWorkSource::Run,
                     i64::try_from(unmetered_index).unwrap(),
                     day,
                     eggui_store::BotUsageCharge::reported(Some(500), Some(500), None),

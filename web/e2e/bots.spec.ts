@@ -19,12 +19,15 @@ type BotPayload = {
   id: string;
   name: string;
   conversation_id: string;
+  folder_id: string;
   state: string;
   onboarding: string;
   remaining_today: number;
   budget_paused: boolean;
   next_wake_at_ms: number | null;
   unmetered_today?: number;
+  memory_work_tokens_today?: number;
+  memory_work_calls_today?: number;
   model_connection_id?: string | null;
   model_id?: string | null;
 };
@@ -522,4 +525,259 @@ test('a check runs deterministically and wakes the bot only on a match', async (
     .toBe('quiet');
   const quietRuns = await (await request.get(`/api/v1/bots/${bot.id}/checks/${quietCheck.id}/runs?limit=5`)).json() as Array<{ wake_id: string | null }>;
   expect(quietRuns[0].wake_id).toBeNull();
+});
+
+// Memory M009: the disclosure lists exactly the memory the bot's prompt carried,
+// and the extraction call made on the bot's behalf is charged to its ledger.
+test('a bot discloses the memory its prompt carried and charges its memory work', async ({ page, request }) => {
+  test.setTimeout(240_000);
+  await mkdir(evidence, { recursive: true });
+  // Earlier specs may leave automatic capture off; this gate needs the ordinary
+  // owner setting so the run enqueues an extraction job.
+  const settings = await request.patch('/api/v1/settings', {
+    headers,
+    data: { memory_enabled: true, memory_auto_capture: true }
+  });
+  expect(settings.status()).toBe(200);
+  const connection = await createConnection(request);
+  const bot = await createBot(request, 'Disclosure bot');
+  await page.goto(`/#/chat/${bot.conversation_id}`);
+  await chooseModel(page, connection.name, 'bot-model');
+
+  // One project memory in the bot's hidden folder. It is the only eligible item,
+  // so the disclosure and the inspector must both name exactly it.
+  const created = await request.post('/api/v1/memories', {
+    headers,
+    data: {
+      scope: 'project',
+      folder_id: bot.folder_id,
+      kind: 'fact',
+      title: 'DISCLOSURE-MEMORY',
+      content: 'The release train leaves on Thursday.'
+    }
+  });
+  expect(created.status()).toBe(201);
+
+  await send(page, 'When does the release train leave?');
+  const assistant = page.locator('.message.message--assistant').last();
+  await expect(assistant).toContainText('Noted.', { timeout: 30_000 });
+  const disclosure = assistant.locator('.memory-disclosure');
+  await expect(disclosure).toBeVisible();
+  await expect(disclosure).toContainText('Used 1 memory');
+  await disclosure.locator('summary').click();
+  await expect(disclosure.locator('.memory-disclosure-title')).toHaveText(['DISCLOSURE-MEMORY']);
+  await expect(disclosure).not.toContainText('bot-wake-brief');
+
+  // The inspector's memory section and item list describe the same block.
+  await page.getByRole('button', { name: 'Bot context', exact: true }).click();
+  const panel = page.getByRole('tabpanel', { name: 'Bot context' });
+  await expect(panel).toBeVisible();
+  await expect(panel.locator('[data-context-section="memory"]')).toContainText('1 memory item');
+  const items = panel.getByRole('group', { name: 'Memory items' });
+  await expect(items.locator('.bot-context-memory-title')).toHaveCount(1);
+  await expect(items).toContainText('DISCLOSURE-MEMORY');
+  await page.screenshot({ path: resolve(evidence, '15-bot-memory-disclosure.png'), fullPage: false });
+
+  // The extraction job debounces 90 seconds before its provider call, and that
+  // call is charged to the bot's own ledger under `extraction`.
+  await expect
+    .poll(async () => {
+      const record = await (await request.get(`/api/v1/bots/${bot.id}`)).json() as BotPayload;
+      return record.memory_work_calls_today ?? 0;
+    }, { timeout: 210_000, intervals: [2_000] })
+    .toBeGreaterThan(0);
+
+  await page.goto('/#/settings');
+  const settingsRow = page.locator(`.bot-settings-row[data-bot-id="${bot.id}"]`);
+  await expect(settingsRow).toBeVisible();
+  const memoryWork = settingsRow.locator('.bot-budget-memory');
+  await expect(memoryWork).toContainText('Memory work:');
+  await expect(memoryWork).toContainText('Already included above.');
+  // Frame the usage lines, not the row header, so the evidence shows the
+  // memory-work share beside today's total.
+  await settingsRow.locator('.bot-budget-usage').first().scrollIntoViewIfNeeded();
+  await page.screenshot({ path: resolve(evidence, '16-bot-memory-work-budget.png'), fullPage: false });
+});
+
+// Bots M012: a continuity rewrite keeps the note it replaced, a collapse is
+// refused by default, and the wake composition carries the outcomes section.
+test('a continuity rewrite keeps the previous note and refuses a collapse', async ({ page, request }) => {
+  test.setTimeout(240_000);
+  await mkdir(evidence, { recursive: true });
+  // The fixture provider walks a fixed dream-note sequence: two notes over the
+  // 512-byte floor, then a collapse the guard must refuse.
+  const mockOrigin = mockProviderUrl.replace(/\/v1\/?$/, '');
+  expect((await request.post(`${mockOrigin}/__test/reset-dreams`)).status()).toBe(204);
+  const connection = await createConnection(request);
+  const bot = await createBot(request, 'Rewrite bot');
+  await bindModel(page, connection.name, bot.conversation_id);
+
+  await page.goto('/#/settings');
+  const memory = page.locator(`[data-bot-memory="${bot.id}"]`);
+  await expect(memory).toBeVisible();
+  await memory.getByRole('button', { name: `Show memory for ${bot.name}` }).click();
+  const dream = memory.getByRole('button', { name: `Dream now for ${bot.name}` });
+
+  // First cycle: version 1 and nothing to rotate yet.
+  await dream.click();
+  await expect(memory).toContainText('The owner works on compilers', { timeout: 90_000 });
+  await expect(memory).toContainText('v1');
+  await expect(memory.locator('.bot-memory-previous')).toHaveCount(0);
+
+  // Second cycle: version 2 keeps the note it replaced.
+  await dream.click();
+  await expect(memory).toContainText('v2', { timeout: 90_000 });
+  const previous = memory.locator('.bot-memory-previous');
+  await expect(previous).toBeVisible();
+  await expect(previous.locator('summary')).toContainText('Previous note');
+  await expect(previous.locator('p.bot-memory-note-text')).toContainText(
+    'The owner works on compilers'
+  );
+
+  // Third cycle collapses: refused, nothing written, the count visible.
+  await dream.click();
+  await expect
+    .poll(
+      async () => {
+        const record = (await (
+          await request.get(`/api/v1/bots/${bot.id}/continuity`)
+        ).json()) as { continuity_refusals?: number };
+        return record.continuity_refusals ?? 0;
+      },
+      { timeout: 90_000, intervals: [1_000] }
+    )
+    .toBeGreaterThan(0);
+  const after = (await (await request.get(`/api/v1/bots/${bot.id}/continuity`)).json()) as {
+    continuity_version: number;
+    continuity: string | null;
+    continuity_refusals: number;
+    previous_continuity: string | null;
+  };
+  expect(after.continuity_version).toBe(2);
+  expect(after.continuity).not.toBe('Done.');
+  expect(after.previous_continuity).toContain('The owner works on compilers');
+  await expect(memory.locator('.bot-memory-refusals')).toContainText(
+    'refused by the shrink guard',
+    { timeout: 30_000 }
+  );
+  await memory.scrollIntoViewIfNeeded();
+  await page.screenshot({
+    path: resolve(evidence, '17-bot-continuity-history.png'),
+    fullPage: false
+  });
+
+  // The wake composition carries the outcomes section, in composition order.
+  await page.goto(`/#/chat/${bot.conversation_id}`);
+  await page.getByRole('button', { name: 'Bot context', exact: true }).click();
+  const panel = page.getByRole('tabpanel', { name: 'Bot context' });
+  await expect(panel).toBeVisible();
+  await panel.locator('[data-context-profile="wake"]').click();
+  const outcomes = panel.locator('[data-context-section="outcomes"]');
+  await expect(outcomes).toBeVisible({ timeout: 30_000 });
+  await expect(outcomes).toContainText('terminal wake');
+  const order = await panel
+    .locator('[data-context-section]')
+    .evaluateAll(nodes => nodes.map(node => node.getAttribute('data-context-section')));
+  expect(order).toEqual(['summary', 'continuity', 'outcomes', 'tail', 'memory']);
+  await page.screenshot({ path: resolve(evidence, '18-bot-wake-outcomes.png'), fullPage: false });
+});
+
+// Bots M013: a dream proposes, the owner applies, and memory only changes then.
+test('a dream proposes a memory change that the owner applies or rejects', async ({ page, request }) => {
+  test.setTimeout(240_000);
+  await mkdir(evidence, { recursive: true });
+  const mockOrigin = mockProviderUrl.replace(/\/v1\/?$/, '');
+  expect((await request.post(`${mockOrigin}/__test/reset-dreams`)).status()).toBe(204);
+  const connection = await createConnection(request);
+  const bot = await createBot(request, 'Proposal bot');
+  await bindModel(page, connection.name, bot.conversation_id);
+
+  // The memory the dream will propose replacing.
+  const created = await request.post('/api/v1/memories', {
+    headers,
+    data: {
+      scope: 'project',
+      folder_id: bot.folder_id,
+      kind: 'fact',
+      title: 'Portal migration',
+      content: 'The portal migration lands in April.'
+    }
+  });
+  expect(created.status()).toBe(201);
+  const target = (await created.json()) as { id: string };
+
+  // The owner's sentence is the evidence the proposal quotes, and the marker
+  // tells the fixture provider which memory to target.
+  await send(
+    page,
+    `Please record that the portal migration now lands in March. [target=${target.id}]`
+  );
+  await expect(page.locator('.message.message--assistant').last()).toContainText('Noted.', {
+    timeout: 30_000
+  });
+
+  await page.goto('/#/settings');
+  const memory = page.locator(`[data-bot-memory="${bot.id}"]`);
+  await expect(memory).toBeVisible();
+  await memory.getByRole('button', { name: `Show memory for ${bot.name}` }).click();
+  const dream = memory.getByRole('button', { name: `Dream now for ${bot.name}` });
+
+  // The dream writes a note and proposes the supersession.
+  await dream.click();
+  const proposals = memory.locator(`[data-bot-proposals="${bot.id}"]`);
+  await expect(proposals).toBeVisible();
+  const pending = proposals.locator('[data-proposal-id]').first();
+  await expect(pending).toBeVisible({ timeout: 120_000 });
+  await expect(pending).toContainText('Replace');
+  await expect(pending).toContainText('Portal migration moved');
+  await expect(pending).toContainText('Portal migration');
+  await expect(pending.locator('[data-proposal-quote]')).toContainText(
+    'Please record that the portal migration now lands in March.'
+  );
+  await expect(pending.locator('[data-proposal-protected]')).toBeVisible();
+
+  // Nothing changed yet: the target is still active and there is one memory.
+  const before = (await (await request.get('/api/v1/memories?scope=project')).json()) as Array<{
+    id: string;
+    status: string;
+  }>;
+  const stillActive = before.find(item => item.id === target.id);
+  expect(stillActive?.status).toBe('active');
+  await memory.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: resolve(evidence, '19-bot-memory-proposal.png'), fullPage: false });
+
+  // Applying a protected target asks first, then supersedes.
+  await pending.getByRole('button', { name: /^Apply memory proposal/ }).click();
+  // The shared confirmation is an alert dialog.
+  const dialog = page.getByRole('alertdialog');
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText('Replace a protected memory?');
+  await dialog.getByRole('button', { name: 'Apply anyway' }).click();
+
+  await expect
+    .poll(
+      async () => {
+        const rows = (await (
+          await request.get('/api/v1/memories?scope=project&status=superseded')
+        ).json()) as Array<{ id: string; status: string }>;
+        return rows.some(item => item.id === target.id);
+      },
+      { timeout: 30_000, intervals: [1_000] }
+    )
+    .toBe(true);
+  const active = (await (await request.get('/api/v1/memories?scope=project')).json()) as Array<{
+    id: string;
+    title: string;
+    status: string;
+  }>;
+  expect(active.some(item => item.title === 'Portal migration moved' && item.status === 'active')).toBe(
+    true
+  );
+
+  // The applied filter shows the resolved proposal.
+  await proposals.getByRole('button', { name: 'Applied' }).click();
+  const applied = proposals.locator('[data-proposal-id]').first();
+  await expect(applied).toContainText('applied', { timeout: 30_000 });
+  await memory.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: resolve(evidence, '20-bot-proposal-applied.png'), fullPage: false });
 });

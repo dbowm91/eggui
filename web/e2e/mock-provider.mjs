@@ -2,6 +2,22 @@ import { createServer } from 'node:http';
 
 let cancellations = 0;
 let retryAttempts = 0;
+// Bots M012: successive dream cycles write different continuity notes so the
+// previous-note rotation and the shrink guard are observable. Notes 1 and 2 are
+// both over the 512-byte floor; note 3 collapses and must be refused.
+let dreamNotes = 0;
+const DREAM_NOTES = [
+  'The owner works on compilers and prefers short status updates.\nOpen loop: the fixture build is waiting on a decision.\n' +
+    'Lesson: run the nightly check before the dream so the note carries a result.\n' +
+    'Context: the fixture project has two workspaces and one pending review.\n' +
+    'Next: confirm the build decision, then schedule the next check.\n'.repeat(4),
+  'The owner works on compilers and prefers short status updates.\nOpen loop: the fixture build is waiting on a decision.\n' +
+    'Lesson: run the nightly check before the dream so the note carries a result.\n' +
+    'Context: the fixture project has two workspaces and one pending review.\n' +
+    'Next: confirm the build decision, then schedule the next check.\n'.repeat(4) +
+    'Added: the second cycle kept every earlier loop and appended one line.',
+  'Done.'
+];
 let lastRequest = null;
 let lastAttachmentRequest = null;
 let batchFetchCalls = [];
@@ -228,10 +244,16 @@ const server = createServer(async (request, response) => {
   if (request.url === '/__test/reset') {
     cancellations = 0;
     retryAttempts = 0;
+    dreamNotes = 0;
     lastRequest = null;
     lastAttachmentRequest = null;
     batchFetchCalls = [];
     fileToolsAdvertised = 0;
+    response.writeHead(204).end();
+    return;
+  }
+  if (request.url === '/__test/reset-dreams') {
+    dreamNotes = 0;
     response.writeHead(204).end();
     return;
   }
@@ -1013,12 +1035,34 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
       await toolCall('bot_schedule_wake', { in_minutes: 30, reason: 'Continue the standing compiler task' });
       return;
     }
-    // A dream run: write the continuity note once.
-    if (userText.includes('Trigger: dream') && toolMessages.length === 0) {
-      await toolCall('set_bot_continuity', {
-        text: 'The owner works on compilers and prefers short status updates.\nOpen loop: the fixture build is waiting on a decision.'
-      });
-      return;
+    // A dream run: write the next continuity note in the fixture sequence. The
+    // third one collapses on purpose, so the shrink guard refuses it and the
+    // panel can show the refusal count.
+    if (userText.includes('Trigger: dream')) {
+      if (toolMessages.length === 0) {
+        const text = DREAM_NOTES[Math.min(dreamNotes, DREAM_NOTES.length - 1)];
+        dreamNotes += 1;
+        await toolCall('set_bot_continuity', { text });
+        return;
+      }
+      // Bots M013: when the owner's last message names a target memory, the
+      // dream proposes a supersession for it. The quote is copied from that
+      // message, so the proposal is grounded in the conversation.
+      if (toolMessages.length === 1) {
+        const target = userText.match(/\[target=([0-9a-f-]{36})\]/)?.[1];
+        if (target) {
+          await toolCall('memory_propose', {
+            action: 'supersede',
+            target_id: target,
+            title: 'Portal migration moved',
+            content: 'The portal migration lands in March.',
+            kind: 'fact',
+            quote: 'Please record that the portal migration now lands in March.',
+            rationale: 'A newer owner statement contradicts the stored migration date.'
+          });
+          return;
+        }
+      }
     }
     // An onboarding reply: rename the bot once, then the tool result arrives.
     if (/call yourself/i.test(userText) && toolMessages.length === 0) {

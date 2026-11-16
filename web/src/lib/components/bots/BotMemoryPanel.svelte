@@ -11,6 +11,7 @@
   } from '../../bots-state.svelte';
   import { formatAbsoluteTimestamp } from '../../format';
   import Button from '../ui/Button.svelte';
+  import BotMemoryProposals from './BotMemoryProposals.svelte';
 
   // Bots M004: the Settings memory panel. Continuity, the dream schedule and the
   // rolling-summary diagnostics are internal context for the bot's runs; none of
@@ -37,6 +38,24 @@
     continuity ? continuity.last_dream_at_ms : (bot.last_dream_at_ms ?? null)
   );
   const note = $derived(continuity?.continuity ?? null);
+  // Bots M012: the note the current one replaced, and how many rewrites the
+  // shrink guard refused. Both are optional on a pre-M012 server.
+  const previousNote = $derived(continuity?.previous_continuity ?? null);
+  const previousNoteAt = $derived(continuity?.previous_continuity_at_ms ?? null);
+  const refusals = $derived(
+    typeof continuity?.continuity_refusals === 'number' &&
+      Number.isFinite(continuity.continuity_refusals)
+      ? Math.max(0, Math.trunc(continuity.continuity_refusals))
+      : 0
+  );
+  const previousNoteLabel = $derived(
+    previousNoteAt === null || previousNoteAt === undefined
+      ? 'Previous note'
+      : `Previous note · ${formatAbsoluteTimestamp(previousNoteAt)}`
+  );
+  const refusalLabel = $derived(
+    `${refusals.toLocaleString()} ${refusals === 1 ? 'rewrite' : 'rewrites'} refused by the shrink guard. The current note is unchanged.`
+  );
   const summaryVersion = $derived(continuity?.summary_version ?? bot.summary_version ?? 0);
   const summaryUpdatedAt = $derived(
     continuity ? continuity.summary_updated_at_ms : (bot.summary_updated_at_ms ?? null)
@@ -66,6 +85,8 @@
     if (!open) return;
     // Opening is the only moment a panel starts a fetch; the signal keeps it fresh.
     void app.loadBotContinuity(bot.id);
+    // Bots M013: the review queue loads beside the note.
+    void app.loadMemoryProposals(bot.id, app.memoryProposalStatus(bot.id));
   }
 
   async function dreamNow() {
@@ -115,6 +136,19 @@
           <p class="bot-memory-note-text">{note}</p>
         {:else if !loadError}
           <p class="hint">No continuity note yet. A dream writes one.</p>
+        {/if}
+        {#if refusals > 0}
+          <p class="bot-memory-refusals" role="status">{refusalLabel}</p>
+        {/if}
+        {#if previousNote}
+          <details class="bot-memory-previous">
+            <summary>{previousNoteLabel}</summary>
+            <p class="bot-memory-note-text">{previousNote}</p>
+            <p class="hint">
+              Kept so one bad rewrite can never erase this bot's goals. There is no restore action
+              yet; copying it back is a normal edit.
+            </p>
+          </details>
         {/if}
       </div>
 
@@ -187,6 +221,8 @@
           receives.
         </p>
       </div>
+
+      <BotMemoryProposals {bot} />
     </div>
   {/if}
 </section>
@@ -254,6 +290,24 @@
 
   /* The note is read-only; a bounded block keeps a long note from pushing the
      rest of Settings away while preserving its line breaks. */
+  .bot-memory-refusals {
+    margin: 6px 0 0;
+    color: var(--muted);
+    font-size: 12px;
+  }
+
+  .bot-memory-previous {
+    margin-top: 8px;
+    border-top: 1px dashed var(--border);
+    padding-top: 8px;
+  }
+
+  .bot-memory-previous summary {
+    cursor: pointer;
+    color: var(--muted);
+    font-size: 12px;
+  }
+
   .bot-memory-note-text {
     max-height: 170px;
     margin: 0;

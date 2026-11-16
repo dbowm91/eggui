@@ -4,9 +4,11 @@
 //! then applies a final byte cap. Context comes from
 //! [`super::context::build_bot_context`].
 
-use eggui_store::{BotRecord, BotWakeRecord};
+use eggui_store::{BotRecord, BotWakeRecord, MemorySnapshot};
 
-use super::context::{ContextProfile, build_bot_context};
+use super::context::{
+    ContextInputs, ContextProfile, OUTCOMES_MAX_LINES, WakeRecall, build_bot_context,
+};
 use crate::AppState;
 
 /// The wake brief cap. The composed context is bounded to 68 KiB inside this,
@@ -18,23 +20,38 @@ pub(crate) const BOT_BRIEF_MAX_BYTES: usize = 96 * 1024;
 /// facts, so including an earlier brief would duplicate them on every wake.
 pub(crate) const WAKE_BRIEF_MARKER: &str = "[bot-wake-brief]";
 
+/// True when stored message text is a server-authored wake brief rather than
+/// an owner turn.
+///
+/// The brief is written by EggUI and stored as a `user` message, so every
+/// reader that assigns a role must ask this first. Memory M009: the context
+/// tail, compaction and the extraction worker all use this one predicate, so a
+/// brief can never be read as owner evidence, a quote target, a contradiction
+/// window row or a supersession.
+pub(crate) fn is_wake_brief(text: &str) -> bool {
+    text.trim_start().starts_with(WAKE_BRIEF_MARKER)
+}
+
 const IDENTITY_MAX_BYTES: usize = 400;
 const INSTRUCTIONS_MAX_BYTES: usize = 3_000;
 const TRIGGER_MAX_BYTES: usize = 1_800;
 const DREAM_MAX_BYTES: usize = 4_000;
 const OPEN_LOOPS_MAX_BYTES: usize = 1_200;
-const CLOSING_RULE: &str = "Do only what is due now. Then call bot_schedule_wake to schedule the next wake, or stop if there is nothing left to do.";
+/// The longest reason one outcome line carries.
+const OUTCOME_REASON_CHARS: usize = 120;
+const CLOSING_RULE: &str = "Do only what is due now. Then call bot_schedule_wake to schedule the next wake, or stop if there is nothing left to do. If this wake learned a durable fact, propose it with memory_propose; do not assume it is stored.";
 const DREAM_INSTRUCTIONS: &str = "This is a dream cycle: reconcile your own memory, then refresh your continuity note. Work only from stored memory and this conversation — never invent a fact.
-- Consolidate duplicate facts. Deterministic consolidation also runs after this cycle, so do not create a second row for a fact you already hold.
-- When a newer fact contradicts an older one, keep the older row and record the contradiction as a supersession with the exact evidence. Never overwrite or delete the older fact.
+- Consolidate duplicate facts. Deterministic consolidation also runs after this cycle, so do not create a second row for a fact you already hold. If two rows say the same thing, propose a merge with memory_propose.
+- When a newer fact contradicts an older one, propose the supersession with memory_propose and the exact quote from the conversation. The owner applies or rejects it. Do not claim you changed memory, and never overwrite or delete the older fact.
 - Refresh the continuity note with set_bot_continuity. Keep it short: what matters, the work still open, and what to do next. It is bounded to 8192 bytes and must not repeat the whole transcript.
 - Drop stale open loops from the continuity note. Keep a loop only while real work remains.
+- A note of 512 bytes or more may not be replaced by one smaller than half its size. That refusal protects against losing your goals in one bad rewrite. Set allow_shrink=true only when you are deliberately pruning loops that are genuinely done.
 - This cycle may run again with the same inputs. Do not duplicate a memory, a supersession or a continuity change.";
 
 /// The context a brief is rendered from. M004 fills `context` with the composed
 /// summary + tail + continuity + memory block; the renderer never reads another
 /// bot.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct BriefContext {
     /// Identity and standing instructions for this bot only.
     pub identity: String,
@@ -43,18 +60,23 @@ pub(crate) struct BriefContext {
     pub open_loops: Vec<String>,
     /// The bounded memory/context composition from `bots::context`.
     pub context: String,
+    /// Memory M009: the snapshot of exactly the memory block inside `context`.
+    /// The caller persists it as the wake run's authoritative record.
+    pub memory_snapshot: MemorySnapshot,
 }
 
-/// Build one wake brief, bounded to [`BOT_BRIEF_MAX_BYTES`].
+/// Build one wake brief, bounded to [`BOT_BRIEF_MAX_BYTES`], and the memory
+/// snapshot it carries.
 pub(crate) async fn build_bot_brief(
     state: &AppState,
     bot: &BotRecord,
     wake: &BotWakeRecord,
     remaining_today: i64,
     recent_wakes: &[BotWakeRecord],
-) -> String {
-    let context = brief_context(state, bot, recent_wakes).await;
-    render_brief(&context, wake, remaining_today)
+) -> (String, MemorySnapshot) {
+    let context = brief_context(state, bot, wake, recent_wakes).await;
+    let snapshot = context.memory_snapshot.clone();
+    (render_brief(&context, wake, remaining_today), snapshot)
 }
 
 /// The M004 seam. Reads the bot row, its recent wakes and the composed context;
@@ -63,6 +85,7 @@ pub(crate) async fn build_bot_brief(
 pub(crate) async fn brief_context(
     state: &AppState,
     bot: &BotRecord,
+    wake: &BotWakeRecord,
     recent_wakes: &[BotWakeRecord],
 ) -> BriefContext {
     let open_loops = recent_wakes
@@ -78,16 +101,28 @@ pub(crate) async fn brief_context(
             )
         })
         .collect();
-    let context = build_bot_context(
+    let recent_outcomes = outcome_lines(state, recent_wakes).await;
+    // Bots M012: the wake's own trigger and reason are a retrieval signal. The
+    // owner's pending message is absent here, so without this a wake would fall
+    // back to the bot's name.
+    let recall = WakeRecall {
+        trigger: wake.trigger.clone(),
+        reason: wake.reason.clone(),
+    };
+    let composed = build_bot_context(
         &state.store,
         bot,
         &bot.conversation_id,
         None,
         ContextProfile::Wake,
-        None,
+        ContextInputs {
+            pending_message_id: None,
+            recall: Some(&recall),
+            outcomes: &recent_outcomes,
+        },
     )
-    .await
-    .rendered;
+    .await;
+    let context = composed.rendered;
     BriefContext {
         identity: format!(
             "You are {}, the owner's bot. You are waking on your own; no owner message asked for this run.",
@@ -96,7 +131,89 @@ pub(crate) async fn brief_context(
         instructions: bot.instructions.clone(),
         open_loops,
         context,
+        memory_snapshot: composed.memory_snapshot,
     }
+}
+
+/// Bots M012: one line per terminal wake, newest first.
+///
+/// Only states the bot already settled appear, so an open wake is never
+/// reported as an outcome. Tool labels come from `run_events` in one batch
+/// query; a missing run or label simply renders nothing. The section never
+/// copies brief or memory text — the reason is the owner's or the bot's own
+/// scheduling sentence, bounded to [`OUTCOME_REASON_CHARS`].
+pub(crate) async fn outcome_lines(state: &AppState, recent_wakes: &[BotWakeRecord]) -> Vec<String> {
+    let terminal = recent_wakes
+        .iter()
+        .filter(|wake| {
+            matches!(
+                wake.state.as_str(),
+                "completed" | "failed" | "cancelled" | "skipped"
+            )
+        })
+        .take(OUTCOMES_MAX_LINES)
+        .collect::<Vec<_>>();
+    if terminal.is_empty() {
+        return Vec::new();
+    }
+    let run_ids = terminal
+        .iter()
+        .filter_map(|wake| wake.run_id.clone())
+        .collect::<Vec<_>>();
+    let labels = state
+        .store
+        .bot_wake_tool_labels(run_ids)
+        .await
+        .unwrap_or_default();
+    let timezone = crate::scheduled_tasks::default_timezone(state)
+        .await
+        .unwrap_or_else(|| "UTC".into());
+    terminal
+        .iter()
+        .map(|wake| {
+            let at = wake.finished_at_ms.unwrap_or(wake.created_at_ms);
+            let time = crate::schedule::format_local(at, &timezone, "%Y-%m-%d %H:%M")
+                .unwrap_or_else(|| at.to_string());
+            let mut line = format!(
+                "- {time} · {} · {} · {} · {} · {}",
+                wake.trigger,
+                wake.state,
+                if wake.productive {
+                    "productive"
+                } else {
+                    "idle"
+                },
+                wake.error_code.as_deref().unwrap_or("ok"),
+                truncate_chars(&single_line(&wake.reason), OUTCOME_REASON_CHARS),
+            );
+            if let Some(labels) = wake
+                .run_id
+                .as_deref()
+                .and_then(|run_id| labels.get(run_id))
+                .filter(|labels| !labels.is_empty())
+            {
+                line.push_str(&format!(" · tools: {}", labels.join(", ")));
+            }
+            line
+        })
+        .collect()
+}
+
+/// One line, no control characters: an outcome line is a list item, so a newline
+/// in the reason would forge a second entry.
+fn single_line(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 fn render_brief(context: &BriefContext, wake: &BotWakeRecord, remaining_today: i64) -> String {
@@ -139,7 +256,7 @@ fn push_section(output: &mut String, text: &str, max_bytes: usize) {
     output.push_str(&truncate_bytes(text, max_bytes));
 }
 
-fn truncate_chars(value: &str, limit: usize) -> String {
+pub(crate) fn truncate_chars(value: &str, limit: usize) -> String {
     let trimmed = value.trim();
     if trimmed.chars().count() <= limit {
         return trimmed.to_owned();
@@ -209,6 +326,8 @@ mod tests {
             allowance_today: 500_000_000,
             remaining_today: 499_999_990,
             unmetered_today: 0,
+            memory_work_tokens_today: 0,
+            memory_work_calls_today: 0,
             next_wake_at_ms: None,
             wake_cap_per_day: 288,
             idle_wake_streak: 0,
@@ -242,6 +361,7 @@ mod tests {
             error_message: None,
             created_at_ms: 1,
             lease_token: 0,
+            productive: false,
         }
     }
 
@@ -250,7 +370,7 @@ mod tests {
         let (_directory, state) = test_state().await;
         let bot = bot("Ada", Some("Σ".repeat(8_000)));
         let current = wake("wake-1", "queued", "timer", &"漢".repeat(2_000));
-        let brief =
+        let (brief, _snapshot) =
             build_bot_brief(&state, &bot, &current, 42, std::slice::from_ref(&current)).await;
         assert!(
             brief.len() <= BOT_BRIEF_MAX_BYTES,
@@ -270,7 +390,7 @@ mod tests {
         let bot = bot("Ada", Some("Keep the release notes short.".into()));
         let current = wake("wake-1", "queued", "standing", "Continue the changelog.");
         let loop_wake = wake("wake-0", "queued", "task", "The nightly task finished.");
-        let brief = build_bot_brief(
+        let (brief, _snapshot) = build_bot_brief(
             &state,
             &bot,
             &current,
@@ -294,7 +414,7 @@ mod tests {
         let (_directory, state) = test_state().await;
         let bot = bot("Ada", None);
         let current = wake("wake-1", "queued", "dream", "Daily dream.");
-        let brief = build_bot_brief(
+        let (brief, _snapshot) = build_bot_brief(
             &state,
             &bot,
             &current,
@@ -304,9 +424,15 @@ mod tests {
         .await;
         assert!(brief.contains("## Dreaming"));
         assert!(brief.contains("never invent a fact"));
-        assert!(brief.contains("supersession with the exact evidence"));
+        // Bots M013: the dream proposes, the owner applies, and the brief must
+        // say so rather than telling the model to supersede directly.
+        assert!(brief.contains("propose the supersession with memory_propose"));
+        assert!(brief.contains("Do not claim you changed memory"));
+        assert!(!brief.contains("record the contradiction as a supersession"));
         assert!(brief.contains("set_bot_continuity"));
         assert!(brief.contains("Do not duplicate"));
+        // The wake closing rule names the tool too, bounded to one sentence.
+        assert!(brief.contains("propose it with memory_propose"));
     }
 
     #[tokio::test]
@@ -315,12 +441,207 @@ mod tests {
         let own = bot("Ada", None);
         let other = bot("Nebula", Some("This belongs to Nebula.".into()));
         let current = wake("wake-1", "queued", "manual", "Wake now.");
-        let brief =
+        let (brief, _snapshot) =
             build_bot_brief(&state, &own, &current, 0, std::slice::from_ref(&current)).await;
         assert!(!brief.contains("Nebula"));
         assert!(!other.instructions.unwrap().is_empty());
         assert!(brief.contains("None provided."));
         assert!(brief.contains("Remaining token budget today: 0 tokens."));
+    }
+
+    /// Enqueue one wake and settle it directly, so the outcomes section sees a
+    /// terminal state without driving a run. Every argument is one column the
+    /// fixture sets, so the arity is deliberate.
+    #[allow(clippy::too_many_arguments)]
+    async fn terminal_wake(
+        state: &AppState,
+        bot: &BotRecord,
+        trigger: &str,
+        reason: &str,
+        settled: &str,
+        error_code: Option<&str>,
+        productive: bool,
+        run_id: Option<&str>,
+    ) -> String {
+        let wake = state
+            .store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                trigger.into(),
+                reason.into(),
+                0,
+                -1_000,
+                1_000,
+            )
+            .await
+            .unwrap();
+        let raw = rusqlite::Connection::open(state.store.path()).unwrap();
+        raw.execute(
+            "UPDATE bot_wakes SET state=?2,error_code=?3,productive=?4,finished_at_ms=?5,run_id=?6 WHERE id=?1",
+            rusqlite::params![
+                wake.id,
+                settled,
+                error_code,
+                i64::from(productive),
+                1_700_000_000_000_i64,
+                run_id
+            ],
+        )
+        .unwrap();
+        wake.id
+    }
+
+    #[tokio::test]
+    async fn terminal_wakes_render_as_bounded_outcome_lines() {
+        let (_directory, state) = test_state().await;
+        let bot = state.store.create_bot(Some("Ada".into())).await.unwrap();
+        // A completed productive wake with two distinct tool labels and a
+        // repeated third, a failed wake with an error code, and a skipped wake
+        // with no run.
+        let run = state
+            .store
+            .begin_run(eggui_store::BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: bot.conversation_id.clone(),
+                user_content: "wake".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: "connection".into(),
+                model_id: "model".into(),
+            })
+            .await
+            .unwrap();
+        for (sequence, label) in [(1, "web search"), (2, "run check"), (3, "web search")] {
+            state
+                .store
+                .append_event(eggui_core::GenerationEvent {
+                    version: eggui_core::GENERATION_EVENT_VERSION,
+                    run_id: run.run.id.clone(),
+                    sequence,
+                    event: eggui_core::GenerationEventKind::ToolActivity {
+                        phase: "search".into(),
+                        label: label.into(),
+                        evidence_id: None,
+                        aspect_id: None,
+                    },
+                })
+                .await
+                .unwrap();
+        }
+        terminal_wake(
+            &state,
+            &bot,
+            "timer",
+            "nightly build",
+            "completed",
+            None,
+            true,
+            Some(&run.run.id),
+        )
+        .await;
+        terminal_wake(
+            &state,
+            &bot,
+            "timer",
+            "nightly build\nfailed early",
+            "failed",
+            Some("provider_failed"),
+            false,
+            None,
+        )
+        .await;
+        terminal_wake(
+            &state,
+            &bot,
+            "task",
+            "a task finished",
+            "skipped",
+            None,
+            false,
+            None,
+        )
+        .await;
+        // The open wake is not an outcome.
+        let open = wake("open", "queued", "timer", "still open");
+        let mut recent = state
+            .store
+            .list_bot_wakes(bot.id.clone(), 12)
+            .await
+            .unwrap();
+        recent.push(open);
+        let lines = outcome_lines(&state, &recent).await;
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        // Newest first, so select by state rather than by position.
+        let line = |needle: &str| {
+            lines
+                .iter()
+                .find(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("no {needle} outcome: {lines:?}"))
+        };
+        let completed = line("completed");
+        assert!(completed.contains("productive"), "{completed}");
+        assert!(completed.contains("· ok ·"), "{completed}");
+        assert!(
+            completed.contains("tools: web search, run check"),
+            "{completed}"
+        );
+        assert!(!completed.contains("web search, run check, web search"));
+        let failed = line("failed");
+        assert!(failed.contains("provider_failed"), "{failed}");
+        assert!(failed.contains("idle"), "{failed}");
+        // The newline in the reason cannot forge a second list entry.
+        assert!(!failed.contains('\n'), "{failed}");
+        let skipped = line("skipped");
+        assert!(!skipped.contains("tools:"), "{skipped}");
+        // The brief composes the same lines into its context section.
+        let context = brief_context(
+            &state,
+            &bot,
+            &wake("current", "running", "timer", "Now."),
+            &recent,
+        )
+        .await;
+        assert!(context.context.contains("## Recent outcomes"));
+        assert!(context.context.contains("provider_failed"));
+        assert!(!context.context.contains("still open"));
+    }
+
+    #[tokio::test]
+    async fn eight_outcomes_render_and_a_ninth_is_dropped() {
+        let (_directory, state) = test_state().await;
+        let bot = state.store.create_bot(Some("Ada".into())).await.unwrap();
+        for index in 0..9 {
+            terminal_wake(
+                &state,
+                &bot,
+                "timer",
+                &format!("wake {index}"),
+                "completed",
+                None,
+                true,
+                None,
+            )
+            .await;
+        }
+        let recent = state
+            .store
+            .list_bot_wakes(bot.id.clone(), 12)
+            .await
+            .unwrap();
+        let lines = outcome_lines(&state, &recent).await;
+        assert_eq!(lines.len(), 8, "at most eight terminal wakes");
+        // Newest first: the ninth enqueued is the newest.
+        assert!(lines[0].contains("wake 8"), "{}", lines[0]);
+        assert!(!lines.iter().any(|line| line.contains("wake 0")));
+        let mut rendered = lines.join("\n");
+        assert!(rendered.len() <= 2 * 1024);
+        rendered.push_str("\n- ");
+        rendered.push_str(&"x".repeat(4_096));
+        assert!(
+            rendered.len() > 2 * 1024,
+            "the cap test uses an oversized body"
+        );
     }
 
     #[tokio::test]
@@ -329,6 +650,7 @@ mod tests {
         let context = brief_context(
             &state,
             &bot("Ada", None),
+            &wake("current", "queued", "timer", "Now."),
             &[
                 wake("done", "completed", "timer", "Finished work"),
                 wake("live", "running", "manual", "Live work"),

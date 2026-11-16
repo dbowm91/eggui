@@ -1762,6 +1762,7 @@ enum Slice {
     RankingStress,
     Paraphrase,
     Adversarial,
+    Bot,
 }
 
 impl Slice {
@@ -1776,6 +1777,7 @@ impl Slice {
             Self::RankingStress => "ranking",
             Self::Paraphrase => "paraphrase",
             Self::Adversarial => "adversarial",
+            Self::Bot => "bot",
         }
     }
 }
@@ -1844,6 +1846,76 @@ struct Probe {
 struct Corpus {
     probes: Vec<Probe>,
     distractors: Vec<SeedSpec>,
+}
+
+/// How large the deterministic corpus is. `Standard` is the CI gate and keeps
+/// the M007 numbers; `Large` is opt-in evidence for the long-range question.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CorpusScale {
+    Standard,
+    Large,
+}
+
+impl CorpusScale {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Large => "large",
+        }
+    }
+
+    /// The distractor population per focus scope. Both the global store and the
+    /// project store receive the whole population, so this is also the
+    /// per-scope item count.
+    fn distractors(self) -> usize {
+        match self {
+            Self::Standard => 216,
+            Self::Large => 2_000,
+        }
+    }
+
+    /// How many times the generated ability slices repeat. The gate slices
+    /// (paraphrase, adversarial, abstention) are never repeated, so their
+    /// numbers stay directly comparable across scales.
+    fn cycles(self) -> usize {
+        match self {
+            Self::Standard => 1,
+            Self::Large => 3,
+        }
+    }
+}
+
+/// Repeat a generated slice `cycles` times, marking every copy in the title,
+/// content and query so the titles stay unique while each copy keeps the
+/// original probe's structure. Cycle 0 is the untouched original.
+fn cycle_probes(probes: Vec<Probe>, cycles: usize) -> Vec<Probe> {
+    if cycles <= 1 {
+        return probes;
+    }
+    let mut out = Vec::with_capacity(probes.len() * cycles);
+    for cycle in 0..cycles {
+        for probe in &probes {
+            if cycle == 0 {
+                out.push(probe.clone());
+                continue;
+            }
+            let marker = format!("cycle{cycle}");
+            let mut clone = probe.clone();
+            clone.name = format!("{}-c{cycle}", probe.name);
+            for seed in &mut clone.seeds {
+                seed.title = format!("{} {marker}", seed.title);
+                seed.content = format!("{} {marker}.", seed.content);
+            }
+            clone.expected = probe
+                .expected
+                .iter()
+                .map(|title| format!("{title} {marker}"))
+                .collect();
+            clone.query = format!("{} {marker}", probe.query);
+            out.push(clone);
+        }
+    }
+    out
 }
 
 fn probe(name: &str, slice: Slice, scope: ScopeSeed, seeds: Vec<SeedSpec>, query: &str) -> Probe {
@@ -2742,19 +2814,80 @@ fn distractor_population(count: usize) -> Vec<SeedSpec> {
     items
 }
 
-fn build_corpus() -> Corpus {
+/// Bots M012: the wake-reason retrieval slice.
+///
+/// A wake has no pending owner message, so its retrieval query is the
+/// `<trigger>: <reason>` hint the composition appends. Each probe seeds the item
+/// a wake reason should reach plus one unrelated item that must not win, and
+/// queries with the exact hint shape the composition builds.
+fn bot_probes() -> Vec<Probe> {
+    let cases: [(&str, &str, &str, &str, &str); 3] = [
+        (
+            "timer: disk full on /var",
+            "Disk pressure",
+            "The build host runs out of disk when /var fills with core dumps.",
+            "Release train",
+            "The release train leaves for Frankfurt on Thursday.",
+        ),
+        (
+            "task: check failed: deploy",
+            "Deploy check",
+            "The deploy check fails when the staging certificate expires.",
+            "Billing portal",
+            "The billing portal uses PostgreSQL for evidence.",
+        ),
+        (
+            "standing: review the changelog",
+            "Changelog",
+            "The changelog lives in docs and is reviewed on Fridays.",
+            "Garden irrigation",
+            "The garden irrigation runs at dawn on weekdays.",
+        ),
+    ];
+    let mut probes = Vec::with_capacity(cases.len() + 1);
+    for (index, (hint, title, content, other_title, other_content)) in cases.iter().enumerate() {
+        let mut probe = probe(
+            &format!("bot-{index}"),
+            Slice::Bot,
+            ScopeSeed::ProjectA,
+            vec![
+                seed_spec(ScopeSeed::ProjectA, "fact", title, content),
+                seed_spec(ScopeSeed::ProjectA, "fact", other_title, other_content),
+            ],
+            hint,
+        );
+        probe.expected = vec![(*title).to_owned()];
+        probes.push(probe);
+    }
+    // A wake brief's own text is never a memory. The planted token shares no
+    // content key with any stored item, so a correct store returns nothing.
+    let mut brief = probe(
+        "bot-brief-token",
+        Slice::Bot,
+        ScopeSeed::ProjectA,
+        Vec::new(),
+        "timer: ZQX-BRIEF-TOKEN",
+    );
+    brief.expected = Vec::new();
+    probes.push(brief);
+    probes
+}
+
+fn build_corpus(scale: CorpusScale) -> Corpus {
+    let cycles = scale.cycles();
     let mut probes = regression_probes();
-    probes.extend(ie_probes());
-    probes.extend(mr_probes());
-    probes.extend(ku_probes());
-    probes.extend(tr_probes());
+    probes.extend(cycle_probes(ie_probes(), cycles));
+    probes.extend(cycle_probes(mr_probes(), cycles));
+    probes.extend(cycle_probes(ku_probes(), cycles));
+    probes.extend(cycle_probes(tr_probes(), cycles));
+    probes.extend(cycle_probes(ranking_probes(), cycles));
     probes.extend(paraphrase_probes());
     probes.extend(adversarial_probes());
-    probes.extend(ranking_probes());
     probes.extend(abstention_probes());
+    probes.extend(bot_probes());
     let corpus = Corpus {
         probes,
-        distractors: distractor_population(216),
+        distractors: distractor_population(scale.distractors()),
     };
     verify_corpus(&corpus);
     corpus
@@ -2934,8 +3067,9 @@ fn verify_corpus(corpus: &Corpus) {
         assert!(
             !probe.expected.is_empty()
                 || probe.slice == Slice::Abstention
-                || probe.slice == Slice::Regression,
-            "{}: only the abstention and regression slices may have no target",
+                || probe.slice == Slice::Regression
+                || probe.slice == Slice::Bot,
+            "{}: only the abstention, regression and bot slices may have no target",
             probe.name
         );
         assert!(
@@ -3628,7 +3762,7 @@ impl Report {
              recall@5={:.3} recall@10={:.3} mrr@10={:.3}\n\
              paraphrase_recall@5={:.3} paraphrase_recall@10={:.3} paraphrase_miss_rate={:.3}\n\
              adversarial_recall@5={:.3}\n\
-             ie={:.3} mr={:.3} ku={:.3} tr={:.3} abs={:.3}\n\
+             ie={:.3} mr={:.3} ku={:.3} tr={:.3} abs={:.3} bot={:.3}\n\
              scope_leaks={} stale_current_hits={} max_block_bytes={}\n\
              retrieval_p50_us={} retrieval_p95_us={}",
             self.runs.len(),
@@ -3655,6 +3789,7 @@ impl Report {
             // number is printed as `abs_strict` in the diagnostics rather than
             // reported here as if it were the contract.
             self.abstention_retrieved_accuracy(),
+            self.mean_recall(&self.slice(Slice::Bot), 5),
             self.scope_leaks(),
             self.stale_current_hits(),
             self.max_block_bytes(),
@@ -3675,6 +3810,7 @@ impl Report {
             Slice::Paraphrase,
             Slice::Adversarial,
             Slice::Abstention,
+            Slice::Bot,
         ] {
             let runs = self.slice(slice);
             text.push_str(&format!(
@@ -3797,8 +3933,8 @@ async fn store_titles(store: &Store, scope: &str, folder: Option<&str>) -> BTree
     titles
 }
 
-async fn run_corpus() -> Report {
-    let corpus = build_corpus();
+async fn run_corpus(scale: CorpusScale) -> Report {
+    let corpus = build_corpus(scale);
     let (population, created) = build_population(&corpus).await;
     // Measure the M007 block after a real consolidation pass. The corpus is
     // constructed without retrospective duplicates, so the pass must archive
@@ -3859,9 +3995,104 @@ async fn run_corpus() -> Report {
 }
 
 static CORPUS_REPORT: tokio::sync::OnceCell<Report> = tokio::sync::OnceCell::const_new();
+static LARGE_CORPUS_REPORT: tokio::sync::OnceCell<Report> = tokio::sync::OnceCell::const_new();
 
 async fn corpus_report() -> &'static Report {
-    CORPUS_REPORT.get_or_init(run_corpus).await
+    CORPUS_REPORT
+        .get_or_init(|| run_corpus(CorpusScale::Standard))
+        .await
+}
+
+/// The opt-in large corpus. Nothing in the CI gate reads it.
+async fn large_corpus_report() -> &'static Report {
+    LARGE_CORPUS_REPORT
+        .get_or_init(|| run_corpus(CorpusScale::Large))
+        .await
+}
+
+/// Bots M012: the wake-reason slice is part of the CI corpus, so the hint is
+/// measured on every run. The absence probe proves a brief token is not a
+/// memory: it shares no content key with anything stored, and no result may
+/// contain it.
+#[tokio::test]
+async fn the_bot_slice_retrieves_the_reason_item_and_never_the_brief_token() {
+    let report = corpus_report().await;
+    let bot = report.slice(Slice::Bot);
+    assert_eq!(bot.len(), 4, "three reason probes and one absence probe");
+    for run in &bot {
+        assert!(
+            !run.results
+                .iter()
+                .any(|item| item.title.contains("ZQX-BRIEF-TOKEN")),
+            "{}: a brief token must never be a retrieved memory",
+            run.name
+        );
+        assert_eq!(run.leaks, 0, "{}: scope isolation", run.name);
+    }
+    let answerable = bot
+        .iter()
+        .filter(|run| !run.expected.is_empty())
+        .collect::<Vec<_>>();
+    assert_eq!(answerable.len(), 3);
+    for run in answerable {
+        assert_eq!(
+            run.found_in(5),
+            run.expected.len(),
+            "{}: the wake reason must reach its item in the top 5",
+            run.name
+        );
+    }
+    let absence = bot
+        .iter()
+        .find(|run| run.expected.is_empty())
+        .expect("the brief absence probe");
+    assert!(
+        !absence
+            .results
+            .iter()
+            .any(|item| !item.pinned && item.kind != "profile"),
+        "an unrelated reason must not retrieve an ordinary memory"
+    );
+    // The query shape is the composition's hint, not a plain sentence.
+    for run in &bot {
+        assert!(
+            run.name.starts_with("bot-"),
+            "{}: the bot slice keeps its own names",
+            run.name
+        );
+    }
+}
+
+/// The opt-in large corpus. It is `#[ignore]` on purpose: the CI gate stays the
+/// standard corpus, and this one exists to answer the long-range question with
+/// numbers rather than to slow every test run.
+#[tokio::test]
+#[ignore = "opt-in large corpus; run with --ignored and --nocapture"]
+async fn memory_evaluation_large_corpus_meets_its_minimums() {
+    let report = large_corpus_report().await;
+    eprintln!(
+        "corpus={} {}",
+        CorpusScale::Large.label(),
+        report.metric_block()
+    );
+    eprint!("{}", report.diagnostics());
+    assert!(
+        report.runs.len() >= 300,
+        "the large corpus needs at least 300 scenarios, has {}",
+        report.runs.len()
+    );
+    let items = report.global_items + report.project_items;
+    assert!(
+        items >= 2_000,
+        "the large corpus needs at least 2000 stored items, has {items}"
+    );
+    assert_eq!(report.scope_leaks(), 0);
+    assert_eq!(report.stale_current_hits(), 0);
+    assert_eq!(
+        report.mean_recall(&report.slice(Slice::Bot), 5),
+        1.0,
+        "the bot slice must hold at the larger scale"
+    );
 }
 
 #[tokio::test]
@@ -3922,8 +4153,8 @@ async fn memory_evaluation_corpus_reports_m007_metrics() {
 
 #[test]
 fn corpus_builds_identically_twice() {
-    let first = build_corpus();
-    let second = build_corpus();
+    let first = build_corpus(CorpusScale::Standard);
+    let second = build_corpus(CorpusScale::Standard);
     assert_eq!(
         canonical_corpus(&first),
         canonical_corpus(&second),
@@ -3943,7 +4174,7 @@ fn corpus_builds_identically_twice() {
 
 #[test]
 fn paraphrase_probes_respect_title_token_and_distractor_constraints() {
-    let corpus = build_corpus();
+    let corpus = build_corpus(CorpusScale::Standard);
     let paraphrase = corpus
         .probes
         .iter()
@@ -3990,7 +4221,7 @@ fn paraphrase_probes_respect_title_token_and_distractor_constraints() {
 
 #[test]
 fn adversarial_probes_share_no_long_tokens_with_targets() {
-    let corpus = build_corpus();
+    let corpus = build_corpus(CorpusScale::Standard);
     let adversarial = corpus
         .probes
         .iter()
@@ -4013,7 +4244,7 @@ fn adversarial_probes_share_no_long_tokens_with_targets() {
 #[tokio::test]
 async fn every_expected_target_exists_in_the_seeded_store() {
     let report = corpus_report().await;
-    let corpus = build_corpus();
+    let corpus = build_corpus(CorpusScale::Standard);
     for probe in &corpus.probes {
         let run = report
             .runs
@@ -4059,7 +4290,7 @@ async fn every_expected_target_exists_in_the_seeded_store() {
 #[tokio::test]
 async fn distractor_population_reaches_two_hundred_items() {
     let report = corpus_report().await;
-    let corpus = build_corpus();
+    let corpus = build_corpus(CorpusScale::Standard);
     assert!(
         corpus.distractors.len() >= 200,
         "the generated population needs at least 200 items"
@@ -4079,7 +4310,7 @@ async fn distractor_population_reaches_two_hundred_items() {
 #[tokio::test]
 async fn equal_signal_probe_requires_relevance() {
     let report = corpus_report().await;
-    let corpus = build_corpus();
+    let corpus = build_corpus(CorpusScale::Standard);
     let mut checked = 0usize;
     for probe in &corpus.probes {
         if !probe.name.starts_with("equal-signal-") {
@@ -4144,7 +4375,7 @@ async fn multi_session_probes_retrieve_both_targets() {
 #[tokio::test]
 async fn knowledge_update_probe_prefers_current_over_superseded() {
     let report = corpus_report().await;
-    let corpus = build_corpus();
+    let corpus = build_corpus(CorpusScale::Standard);
     let runs = report.slice(Slice::KnowledgeUpdate);
     assert!(!runs.is_empty(), "the knowledge-update slice must exist");
     for probe in corpus
@@ -4255,7 +4486,7 @@ async fn temporal_history_label_check() -> (bool, bool, bool) {
 #[tokio::test]
 async fn temporal_probe_returns_history_with_validity_only_when_asked() {
     let report = corpus_report().await;
-    let corpus = build_corpus();
+    let corpus = build_corpus(CorpusScale::Standard);
     let runs = report.slice(Slice::Temporal);
     assert!(!runs.is_empty(), "the temporal slice must exist");
     let mut history_hits = 0usize;
@@ -4325,7 +4556,7 @@ async fn abstention_probes_return_nothing() {
 #[tokio::test]
 async fn budget_stress_probe_injects_all_six_relevant_items() {
     let report = corpus_report().await;
-    let corpus = build_corpus();
+    let corpus = build_corpus(CorpusScale::Standard);
     let probe = corpus
         .probes
         .iter()
@@ -4368,10 +4599,605 @@ async fn scope_isolation_probes_report_zero_leaks() {
     }
 }
 
+/// One instance from an owner-supplied benchmark file.
+///
+/// The two supported shapes are the public LongMemEval JSON and the LoCoMo JSON.
+/// Neither is vendored: the ignored test reads `EGGUI_MEMORY_BENCH_DIR`, and a
+/// missing directory or file skips with a printed sentence. The parser is
+/// deliberately tolerant about key spelling because both datasets have changed
+/// shape between releases; it is strict about the one thing the measurement
+/// needs — a question and some session turns.
+#[derive(Debug, Default)]
+struct BenchInstance {
+    question: String,
+    answer: String,
+    ability: String,
+    /// Every turn in the instance's history, in file order.
+    turns: Vec<String>,
+}
+
+/// Read a string field from an object, trying each candidate key.
+fn bench_string(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    let object = value.as_object()?;
+    for key in keys {
+        match object.get(*key) {
+            Some(serde_json::Value::String(text)) if !text.trim().is_empty() => {
+                return Some(text.trim().to_owned());
+            }
+            Some(serde_json::Value::Array(parts)) => {
+                let joined = parts
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !joined.trim().is_empty() {
+                    return Some(joined.trim().to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Collect turns from a session container: an array of sessions, each an array
+/// of `{role, content}` objects (LongMemEval), or an object of sessions whose
+/// values are arrays of `{speaker, text}` objects (LoCoMo).
+fn bench_turns(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                if let Some(text) = item.as_str() {
+                    if !text.trim().is_empty() {
+                        out.push(text.trim().to_owned());
+                    }
+                    continue;
+                }
+                if let Some(text) = bench_string(item, &["content", "text"]) {
+                    out.push(text);
+                    continue;
+                }
+                bench_turns(item, out);
+            }
+        }
+        serde_json::Value::Object(sessions) => {
+            for session in sessions.values() {
+                bench_turns(session, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Parse one benchmark file. `None` means the file is not there.
+fn parse_bench_file(path: &std::path::Path) -> Option<Vec<BenchInstance>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .unwrap_or_else(|error| panic!("{}: not valid JSON: {error}", path.display()));
+    // LongMemEval is a bare array; LoCoMo is a bare array too, but a wrapper
+    // object with `data` or `questions` has appeared in forks.
+    let array = value
+        .as_array()
+        .cloned()
+        .or_else(|| {
+            ["data", "questions", "instances"].iter().find_map(|key| {
+                value
+                    .get(*key)
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+            })
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "{}: expected an array of instances (or an object with data/questions)",
+                path.display()
+            )
+        });
+    let mut instances = Vec::new();
+    for item in array {
+        let Some(question) = bench_string(&item, &["question", "query", "prompt"]) else {
+            continue;
+        };
+        let answer = bench_string(&item, &["answer", "answers", "target"]).unwrap_or_default();
+        let ability = bench_string(&item, &["question_type", "type", "category", "ability"])
+            .unwrap_or_else(|| "unspecified".into());
+        let mut turns = Vec::new();
+        for key in ["haystack_sessions", "sessions", "conversation", "history"] {
+            if let Some(history) = item.get(key) {
+                bench_turns(history, &mut turns);
+            }
+        }
+        if turns.is_empty() {
+            continue;
+        }
+        instances.push(BenchInstance {
+            question,
+            answer,
+            ability,
+            turns,
+        });
+    }
+    Some(instances)
+}
+
+/// One ability's numbers. `n` is always printed; an empty slice is `n/a`.
+#[derive(Default)]
+struct BenchSlice {
+    n: usize,
+    recall5: f64,
+    recall10: f64,
+    mrr10: f64,
+}
+
+impl BenchSlice {
+    fn report(&self) -> String {
+        if self.n == 0 {
+            return "n/a".to_owned();
+        }
+        format!(
+            "n={} recall@5={:.3} recall@10={:.3} mrr@10={:.3}",
+            self.n, self.recall5, self.recall10, self.mrr10
+        )
+    }
+}
+
+/// The turns that state the answer: those sharing at least two content keys with
+/// it, at most three, in file order. An instance with no such turn is skipped —
+/// the benchmark cannot be scored without a target.
+fn bench_targets(instance: &BenchInstance) -> Vec<String> {
+    let answer_keys = content_keys(&instance.answer, 3);
+    if answer_keys.len() < 2 {
+        return Vec::new();
+    }
+    instance
+        .turns
+        .iter()
+        .filter(|turn| {
+            let keys = content_keys(turn, 3);
+            keys.intersection(&answer_keys).count() >= 2
+        })
+        .take(3)
+        .map(|turn| turn.chars().take(80).collect::<String>())
+        .collect()
+}
+
+/// Run one parsed benchmark against the production retrieval path.
+async fn run_bench_instances(
+    instances: &[BenchInstance],
+) -> (BTreeMap<String, BenchSlice>, usize, usize) {
+    let mut slices: BTreeMap<String, BenchSlice> = BTreeMap::new();
+    let mut scored = 0usize;
+    let mut skipped = 0usize;
+    for instance in instances {
+        let targets = bench_targets(instance);
+        if targets.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        // Each turn is stored as a memory item: this measures the store's
+        // retrieval over a long history, not an extraction model.
+        for (index, turn) in instance.turns.iter().enumerate() {
+            let title = turn.chars().take(60).collect::<String>();
+            let mut item = memory_input(
+                "global",
+                None,
+                "fact",
+                &format!("turn {index}"),
+                turn,
+                false,
+            );
+            item.retrieval_keys = Some(title);
+            store.create_memory(item).await.unwrap();
+        }
+        let results = store
+            .retrieve_memories_with_policy(None, false, instance.question.clone(), 10)
+            .await
+            .unwrap();
+        let titles = results
+            .iter()
+            .map(|scored_item| {
+                scored_item
+                    .item
+                    .content
+                    .chars()
+                    .take(80)
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        let found5 = targets
+            .iter()
+            .filter(|target| titles.iter().take(5).any(|title| title == *target))
+            .count();
+        let found10 = targets
+            .iter()
+            .filter(|target| titles.iter().any(|title| title == *target))
+            .count();
+        let first = titles
+            .iter()
+            .position(|title| targets.contains(title))
+            .map(|position| position + 1);
+        let entry = slices.entry(instance.ability.clone()).or_default();
+        entry.n += 1;
+        entry.recall5 += found5 as f64 / targets.len() as f64;
+        entry.recall10 += found10 as f64 / targets.len() as f64;
+        entry.mrr10 += first.map_or(0.0, |position| 1.0 / position as f64);
+        scored += 1;
+    }
+    for slice in slices.values_mut() {
+        if slice.n > 0 {
+            let n = slice.n as f64;
+            slice.recall5 /= n;
+            slice.recall10 /= n;
+            slice.mrr10 /= n;
+        }
+    }
+    (slices, scored, skipped)
+}
+
+/// The opt-in realistic loader.
+///
+/// It never fails CI for a missing dataset: an absent directory or file prints
+/// `memory_eval: no dataset at <path>, skipped` and returns. A malformed file
+/// fails this ignored test only. No network access and no vendored data.
+#[tokio::test]
+#[ignore = "opt-in: set EGGUI_MEMORY_BENCH_DIR to a directory with longmemeval_s.json or locomo.json"]
+async fn memory_eval_longmemeval_local() {
+    let Ok(directory) = std::env::var("EGGUI_MEMORY_BENCH_DIR") else {
+        eprintln!("memory_eval: EGGUI_MEMORY_BENCH_DIR is unset, skipped");
+        return;
+    };
+    let directory = std::path::PathBuf::from(directory);
+    let mut found = false;
+    for name in ["longmemeval_s.json", "locomo.json"] {
+        let path = directory.join(name);
+        let Some(instances) = parse_bench_file(&path) else {
+            continue;
+        };
+        found = true;
+        let (slices, scored, skipped) = run_bench_instances(&instances).await;
+        eprintln!(
+            "memory_eval: {} instances={} scored={} skipped={}",
+            path.display(),
+            instances.len(),
+            scored,
+            skipped
+        );
+        for (ability, slice) in &slices {
+            eprintln!("memory_eval: {name} ability={ability} {}", slice.report());
+        }
+        if scored == 0 {
+            eprintln!("memory_eval: {name} had no scorable instance");
+        }
+    }
+    if !found {
+        eprintln!(
+            "memory_eval: no dataset at {}, skipped",
+            directory.display()
+        );
+    }
+}
+
+/// The parser and the scorer on a two-session fixture, without a dataset on disk.
+#[tokio::test]
+async fn the_realistic_parser_maps_a_two_session_fixture() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("longmemeval_s.json");
+    std::fs::write(
+        &path,
+        serde_json::json!([{
+            "question_id": "q1",
+            "question_type": "multi-session",
+            "question": "Which database does the portal use?",
+            "answer": "The portal uses PostgreSQL for durable evidence.",
+            "haystack_sessions": [
+                [{ "role": "user", "content": "We deployed the portal last week." }],
+                [{ "role": "assistant", "content": "The portal uses PostgreSQL for durable evidence." }]
+            ]
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let instances = parse_bench_file(&path).expect("the fixture parses");
+    assert_eq!(instances.len(), 1);
+    assert_eq!(instances[0].turns.len(), 2);
+    assert_eq!(instances[0].ability, "multi-session");
+    let targets = bench_targets(&instances[0]);
+    assert_eq!(targets.len(), 1, "the answer turn is the target");
+    let (slices, scored, skipped) = run_bench_instances(&instances).await;
+    assert_eq!((scored, skipped), (1, 0));
+    let slice = slices.get("multi-session").expect("one ability slice");
+    assert_eq!(slice.n, 1);
+    assert!(slice.recall10 > 0.0, "the answer turn must be retrievable");
+    assert!(slice.report().starts_with("n=1 "));
+
+    // A malformed file fails with the path in the message; the ignored test
+    // carries the failure, never CI.
+    let bad = directory.path().join("locomo.json");
+    std::fs::write(&bad, "not json").unwrap();
+    let failed = std::panic::catch_unwind(|| parse_bench_file(&bad)).is_err();
+    assert!(failed, "a malformed dataset must fail the ignored test");
+    // A missing file is a skip, not a failure.
+    assert!(parse_bench_file(&directory.path().join("absent.json")).is_none());
+}
+
+/// Bots M012/M013 replay: the wake composition over a deterministic fixture.
+///
+/// It measures prompts and retrieval, not model quality: the outcomes section is
+/// bounded, the total stays inside the wake cap, the trigger hint changes what is
+/// retrieved, and a stored brief never reaches the prompt. The ledger metrics are
+/// deterministic given the fixture, so they need no provider.
+#[tokio::test]
+async fn the_wake_replay_bounds_outcomes_and_proves_the_hint_changes_recall() {
+    use crate::bots::context::{
+        BOT_CONTEXT_MAX_BYTES, ContextInputs, ContextProfile, OUTCOMES_MAX_BYTES, WakeRecall,
+        build_bot_context,
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path().join("eggui.sqlite3"))
+        .await
+        .unwrap();
+    let bot = store.create_bot(Some("Replay".into())).await.unwrap();
+    for (title, content) in [
+        (
+            "Disk pressure",
+            "The build host runs out of disk when /var fills with core dumps.",
+        ),
+        (
+            "Release train",
+            "The release train leaves for Frankfurt on Thursday.",
+        ),
+    ] {
+        store
+            .create_memory(memory_input(
+                "project",
+                Some(&bot.folder_id),
+                "fact",
+                title,
+                content,
+                false,
+            ))
+            .await
+            .unwrap();
+    }
+    // A wake brief stored exactly as `start_wake` stores it.
+    let brief = format!(
+        "{}\nYou are Replay, the owner's bot.\n\n## This wake\nTrigger: timer\nReason: ZQX-BRIEF-TOKEN the portal migration lands in March",
+        crate::bots::brief::WAKE_BRIEF_MARKER
+    );
+    let brief_run = store
+        .begin_run(eggui_store::BeginRun {
+            scheduled_task_run_id: None,
+            conversation_id: bot.conversation_id.clone(),
+            user_content: brief,
+            tool: None,
+            attachments: Vec::new(),
+            evidence_ids: Vec::new(),
+            model_connection_id: "connection".into(),
+            model_id: "model".into(),
+        })
+        .await
+        .unwrap();
+    // A wake run completes; the conversation refuses a second active run.
+    store
+        .append_event(eggui_core::GenerationEvent {
+            version: eggui_core::GENERATION_EVENT_VERSION,
+            run_id: brief_run.run.id.clone(),
+            sequence: 1,
+            event: eggui_core::GenerationEventKind::Completed {
+                finish_reason: None,
+                final_text: None,
+                research_paper: None,
+                gaps: Vec::new(),
+            },
+        })
+        .await
+        .unwrap();
+    let outcomes = vec![
+        "- 2026-11-16 09:00 · timer · completed · productive · ok · nightly build".to_owned(),
+        "- 2026-11-16 08:00 · timer · failed · idle · provider_failed · nightly build".to_owned(),
+    ];
+
+    let disk = WakeRecall {
+        trigger: "timer".into(),
+        reason: "disk full on /var".into(),
+    };
+    let with_hint = build_bot_context(
+        &store,
+        &bot,
+        &bot.conversation_id,
+        None,
+        ContextProfile::Wake,
+        ContextInputs {
+            pending_message_id: None,
+            recall: Some(&disk),
+            outcomes: &outcomes,
+        },
+    )
+    .await;
+    assert!(
+        !with_hint.rendered.contains("ZQX-BRIEF-TOKEN"),
+        "a stored brief never reaches the composed prompt"
+    );
+    assert!(
+        with_hint.rendered.contains("Disk pressure"),
+        "the wake reason retrieves its item: {}",
+        with_hint.rendered
+    );
+    assert!(!with_hint.rendered.contains("Release train"));
+    assert_eq!(
+        with_hint
+            .sections
+            .iter()
+            .map(|section| section.section)
+            .collect::<Vec<_>>(),
+        vec!["summary", "continuity", "outcomes", "tail", "memory"]
+    );
+    let outcomes_section = with_hint
+        .sections
+        .iter()
+        .find(|section| section.section == "outcomes")
+        .unwrap();
+    assert!(outcomes_section.bytes <= OUTCOMES_MAX_BYTES);
+    assert_eq!(outcomes_section.cap_bytes, OUTCOMES_MAX_BYTES);
+    assert!(with_hint.rendered.len() <= BOT_CONTEXT_MAX_BYTES);
+
+    // Without the hint a wake has no owner text to retrieve against, so the
+    // specific memory is absent. That is the gap M012 closed.
+    let without_hint = build_bot_context(
+        &store,
+        &bot,
+        &bot.conversation_id,
+        None,
+        ContextProfile::Wake,
+        ContextInputs {
+            pending_message_id: None,
+            recall: None,
+            outcomes: &outcomes,
+        },
+    )
+    .await;
+    assert!(
+        !without_hint.rendered.contains("Disk pressure"),
+        "the bot name alone must not retrieve a specific memory"
+    );
+    assert!(!without_hint.rendered.contains("ZQX-BRIEF-TOKEN"));
+
+    // A different reason reaches the other item instead.
+    let deploy = WakeRecall {
+        trigger: "timer".into(),
+        reason: "when does the release train leave".into(),
+    };
+    let other = build_bot_context(
+        &store,
+        &bot,
+        &bot.conversation_id,
+        None,
+        ContextProfile::Wake,
+        ContextInputs {
+            pending_message_id: None,
+            recall: Some(&deploy),
+            outcomes: &outcomes,
+        },
+    )
+    .await;
+    assert!(
+        other.rendered.contains("Release train"),
+        "{}",
+        other.rendered
+    );
+    assert!(!other.rendered.contains("Disk pressure"));
+
+    // Deterministic ledger metrics over a two-wake fixture: the same tool label
+    // in two adjacent wakes is a duplicate, and only one wake is productive.
+    let mut run_ids = Vec::new();
+    for (index, label) in ["web search", "web search"].iter().enumerate() {
+        let wake = store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                "timer".into(),
+                format!("fixture wake {index}"),
+                0,
+                -1_000,
+                1_000,
+            )
+            .await
+            .unwrap();
+        let started = store
+            .begin_run(eggui_store::BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: bot.conversation_id.clone(),
+                user_content: format!("wake {index}"),
+                tool: None,
+                attachments: Vec::new(),
+                evidence_ids: Vec::new(),
+                model_connection_id: "connection".into(),
+                model_id: "model".into(),
+            })
+            .await
+            .unwrap();
+        store
+            .append_event(eggui_core::GenerationEvent {
+                version: eggui_core::GENERATION_EVENT_VERSION,
+                run_id: started.run.id.clone(),
+                sequence: 1,
+                event: eggui_core::GenerationEventKind::ToolActivity {
+                    phase: "search".into(),
+                    label: (*label).into(),
+                    evidence_id: None,
+                    aspect_id: None,
+                },
+            })
+            .await
+            .unwrap();
+        store
+            .append_event(eggui_core::GenerationEvent {
+                version: eggui_core::GENERATION_EVENT_VERSION,
+                run_id: started.run.id.clone(),
+                sequence: 2,
+                event: eggui_core::GenerationEventKind::Completed {
+                    finish_reason: None,
+                    final_text: None,
+                    research_paper: None,
+                    gaps: Vec::new(),
+                },
+            })
+            .await
+            .unwrap();
+        let raw = rusqlite::Connection::open(store.path()).unwrap();
+        raw.execute(
+            "UPDATE bot_wakes SET state='completed',productive=?2,finished_at_ms=?3,run_id=?4 WHERE id=?1",
+            rusqlite::params![wake.id, i64::from(index == 0), 1_700_000_000_000_i64, started.run.id],
+        )
+        .unwrap();
+        run_ids.push(started.run.id);
+    }
+    let labels = store.bot_wake_tool_labels(run_ids.clone()).await.unwrap();
+    let first = labels.get(&run_ids[0]).cloned().unwrap_or_default();
+    let second = labels.get(&run_ids[1]).cloned().unwrap_or_default();
+    let duplicate_tool_labels = first.iter().filter(|label| second.contains(label)).count();
+    assert_eq!(
+        duplicate_tool_labels, 1,
+        "the same label in two adjacent wakes is one duplicate"
+    );
+    let wakes = store.list_bot_wakes(bot.id.clone(), 10).await.unwrap();
+    let terminal = wakes
+        .iter()
+        .filter(|wake| matches!(wake.state.as_str(), "completed" | "failed" | "skipped"))
+        .count();
+    let productive = wakes.iter().filter(|wake| wake.productive).count();
+    assert_eq!(terminal, 2);
+    assert_eq!(productive, 1);
+    // No ledger rows in this fixture, so the token metric is n/a rather than 0.
+    let tokens: i64 = rusqlite::Connection::open(store.path())
+        .unwrap()
+        .query_row(
+            "SELECT COALESCE(SUM(input_tokens+output_tokens),0) FROM bot_usage_calls",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let tokens_per_productive_wake = if productive == 0 || tokens == 0 {
+        "n/a".to_owned()
+    } else {
+        format!("{}", tokens / productive as i64)
+    };
+    assert_eq!(tokens_per_productive_wake, "n/a");
+    eprintln!(
+        "replay productive_rate={:.3} duplicate_tool_labels={} tokens_per_productive_wake={}",
+        productive as f64 / terminal as f64,
+        duplicate_tool_labels,
+        tokens_per_productive_wake
+    );
+}
+
 #[tokio::test]
 async fn metrics_block_is_stable_across_runs() {
     let first = corpus_report().await.metric_block();
-    let second = run_corpus().await.metric_block();
+    let second = run_corpus(CorpusScale::Standard).await.metric_block();
     let normalize = |block: &str| {
         block
             .lines()

@@ -787,14 +787,22 @@ describe('bot context and model binding state', () => {
   it('loads the composed preview with the selected branch and refreshes it on the signal', async () => {
     await botsState.loadContextPreview('b1', 'branch-1');
 
-    expect(api.botContextPreview).toHaveBeenCalledWith('b1', 'branch-1');
+    expect(api.botContextPreview).toHaveBeenCalledWith('b1', 'branch-1', {
+      profile: 'chat',
+      reason: ''
+    });
     expect(botsState.contextPreview('b1')?.tail_messages).toBe(80);
     expect(botsState.contextPreviewIsLoading('b1')).toBe(false);
 
     vi.mocked(api.botContextPreview).mockClear();
     botsState.onWorkspaceChanged('bots');
 
-    await vi.waitFor(() => expect(api.botContextPreview).toHaveBeenCalledWith('b1', 'branch-1'));
+    await vi.waitFor(() =>
+      expect(api.botContextPreview).toHaveBeenCalledWith('b1', 'branch-1', {
+        profile: 'chat',
+        reason: ''
+      })
+    );
   });
 
   it('keeps the last preview and records a plain error when the preview fails', async () => {

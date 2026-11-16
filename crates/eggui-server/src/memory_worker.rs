@@ -21,33 +21,36 @@ use eggui_integrations::{
     openai::{ChatMessage, ChatRequest},
 };
 use eggui_store::{
-    ConsolidationOutcome, ConversationDetail, MEMORY_KINDS, MEMORY_MAINTENANCE_MAX_SCAN,
-    MEMORY_MAINTENANCE_MAX_SUPERSESSIONS, MEMORY_MAINTENANCE_TIMEOUT, MemoryCandidate, MemoryJob,
-    MemoryMaintenanceJob, NewMemory, Store,
+    BotUsageCharge, BotWorkSource, ConsolidationOutcome, ConversationDetail, MEMORY_KINDS,
+    MEMORY_MAINTENANCE_MAX_SCAN, MEMORY_MAINTENANCE_MAX_SUPERSESSIONS, MEMORY_MAINTENANCE_TIMEOUT,
+    MemoryCandidate, MemoryJob, MemoryMaintenanceJob, NewMemory, Store,
+};
+
+use crate::memory_quote::{
+    SegmentRole, Transcript, normalize_quote, quote_is_verbatim, resolve_quote, transcript_segments,
 };
 
 const EXTRACTION_VERSION: &str = "m006-v1";
-const MAX_INPUT_BYTES: usize = 64 * 1024;
-const MAX_INPUT_MESSAGES: usize = 24;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_CANDIDATES: usize = 8;
 const MAX_CONCURRENT_JOBS: usize = 2;
 const JOB_TIMEOUT: Duration = Duration::from_secs(120);
-/// A verbatim quote must be at least this many bytes and this many
-/// whitespace-separated tokens after whitespace normalization. Shorter strings
-/// are too likely to be incidental matches.
-const MIN_QUOTE_BYTES: usize = 12;
-const MIN_QUOTE_TOKENS: usize = 4;
-const MAX_QUOTE_BYTES: usize = 512;
 /// Assistant-only evidence is capped here so it cannot outrank an owner
 /// statement on confidence alone.
 const ASSISTANT_CONFIDENCE_CAP: f64 = 0.6;
-/// Transcript tail used as the contradiction-window retrieval query.
-const CONTRADICTION_QUERY_CHARS: usize = 2_000;
 const MAX_JOB_DIAGNOSTICS_BYTES: usize = 500;
-const MAX_TRANSCRIPT_MESSAGE_CHARS: usize = 6_000;
 
-pub(crate) fn spawn(store: Store, providers: ProviderManager) {
+/// The workspace notifier, installed by [`spawn`]. A memory charge moves the
+/// budget panel exactly like a run charge, so the UI has to refresh; a unit test
+/// leaves it unset and nothing is notified.
+static WORKSPACE_NOTIFY: std::sync::OnceLock<Arc<tokio::sync::Notify>> = std::sync::OnceLock::new();
+
+pub(crate) fn spawn(
+    store: Store,
+    providers: ProviderManager,
+    workspace_notify: Arc<tokio::sync::Notify>,
+) {
+    let _ = WORKSPACE_NOTIFY.set(workspace_notify);
     tokio::spawn(async move {
         if store.recover_memory_jobs().await.is_err() {
             tracing::warn!("Memory job recovery failed.");
@@ -336,228 +339,6 @@ fn messages_since(detail: &ConversationDetail, through_message_id: Option<&str>)
     }
 }
 
-/// Which side of the conversation a transcript segment came from. Only these
-/// two roles can ground a memory: the owner states facts, the assistant does not.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SegmentRole {
-    Owner,
-    Assistant,
-}
-
-impl SegmentRole {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Owner => "User",
-            Self::Assistant => "Assistant",
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct TranscriptSegment {
-    message_id: String,
-    role: SegmentRole,
-    /// The exact text included in the extraction prompt, truncated the same way,
-    /// so a quote can only resolve to text the model actually saw.
-    text: String,
-    /// Assistant messages only. Unresolved attribution degrades to tainted.
-    tainted: bool,
-}
-
-/// Ordered transcript segments plus the concatenated prompt text.
-#[derive(Debug, Default)]
-struct Transcript {
-    segments: Vec<TranscriptSegment>,
-    text: String,
-}
-
-fn transcript_segments(
-    detail: &ConversationDetail,
-    through_message_id: &str,
-) -> Option<Vec<TranscriptSegment>> {
-    let end = detail
-        .messages
-        .iter()
-        .position(|message| message.id == through_message_id)?;
-    let mut segments = Vec::new();
-    let mut bytes = 0;
-    for message in detail.messages[..=end].iter().rev() {
-        let role = match message.role.as_str() {
-            "user" => SegmentRole::Owner,
-            "assistant" => SegmentRole::Assistant,
-            _ => continue,
-        };
-        let text = crate::message_text(&message.content_json);
-        let text = text
-            .trim()
-            .chars()
-            .take(MAX_TRANSCRIPT_MESSAGE_CHARS)
-            .collect::<String>();
-        if text.is_empty() {
-            continue;
-        }
-        let next = bytes + role.label().len() + text.len() + 4;
-        if next > MAX_INPUT_BYTES || segments.len() >= MAX_INPUT_MESSAGES {
-            break;
-        }
-        bytes = next;
-        segments.push(TranscriptSegment {
-            message_id: message.id.clone(),
-            role,
-            text,
-            tainted: false,
-        });
-    }
-    segments.reverse();
-    (!segments.is_empty()).then_some(segments)
-}
-
-impl Transcript {
-    fn new(segments: Vec<TranscriptSegment>) -> Self {
-        let text = segments
-            .iter()
-            .map(|segment| format!("{}: {}", segment.role.label(), segment.text))
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        Self { segments, text }
-    }
-
-    /// The last [`CONTRADICTION_QUERY_CHARS`] characters, used to rank the
-    /// contradiction window against the conversation tail.
-    fn tail(&self) -> String {
-        self.text
-            .chars()
-            .rev()
-            .take(CONTRADICTION_QUERY_CHARS)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect()
-    }
-}
-
-/// Collapse every run of whitespace to one space and record, for each byte of
-/// the collapsed string, the byte offset it came from in the source. The two
-/// lengths always match, so a collapsed match maps back to an exact source
-/// slice.
-fn collapse_with_offsets(source: &str) -> (String, Vec<usize>) {
-    let mut collapsed = String::with_capacity(source.len());
-    let mut offsets: Vec<usize> = Vec::with_capacity(source.len());
-    let mut pending_space = false;
-    for (index, character) in source.char_indices() {
-        if character.is_whitespace() {
-            pending_space = !collapsed.is_empty();
-            continue;
-        }
-        if pending_space {
-            collapsed.push(' ');
-            offsets.push(index.saturating_sub(1));
-            pending_space = false;
-        }
-        collapsed.push(character);
-        for offset in 0..character.len_utf8() {
-            offsets.push(index + offset);
-        }
-    }
-    (collapsed, offsets)
-}
-
-/// The exact source slice that a whitespace-normalized quote resolves to, or
-/// `None` when the quote is not a verbatim substring of the source.
-fn verbatim_slice(quote: &str, source: &str) -> Option<String> {
-    let (needle, _) = collapse_with_offsets(quote);
-    if needle.is_empty() {
-        return None;
-    }
-    let (haystack, offsets) = collapse_with_offsets(source);
-    let start = haystack.find(&needle)?;
-    let end = start + needle.len();
-    let source_start = *offsets.get(start)?;
-    let source_end = offsets.get(end - 1)? + 1;
-    source.get(source_start..source_end).map(str::to_owned)
-}
-
-/// Normalize a model quote and enforce the minimum evidence floor: at least
-/// [`MIN_QUOTE_BYTES`] bytes, at least [`MIN_QUOTE_TOKENS`] tokens and no more
-/// than [`MAX_QUOTE_BYTES`] bytes. `None` means the candidate is ungrounded.
-fn normalize_quote(quote: &str) -> Option<String> {
-    let collapsed = quote.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.len() < MIN_QUOTE_BYTES || collapsed.len() > MAX_QUOTE_BYTES {
-        return None;
-    }
-    if collapsed.split(' ').count() < MIN_QUOTE_TOKENS {
-        return None;
-    }
-    Some(collapsed)
-}
-
-/// Whitespace-collapsed exact substring verification.
-fn quote_is_verbatim(quote: &str, transcript_text: &str) -> bool {
-    verbatim_slice(quote, transcript_text).is_some()
-}
-
-#[derive(Debug)]
-struct QuoteResolution {
-    /// `owner`, `assistant` or `mixed`.
-    role: &'static str,
-    message_id: String,
-    /// The exact stored evidence, always a substring of the transcript.
-    excerpt: String,
-    /// True when any assistant segment the quote resolved to is tainted.
-    tainted: bool,
-}
-
-/// Resolve a verbatim quote to the transcript segment or segments that contain
-/// it. The first match in transcript order supplies the message id and the
-/// stored excerpt; every match contributes to the evidence role.
-fn resolve_quote(quote: &str, segments: &[TranscriptSegment]) -> Option<QuoteResolution> {
-    let mut owner = false;
-    let mut assistant = false;
-    let mut tainted = false;
-    let mut message_id: Option<String> = None;
-    let mut excerpt: Option<String> = None;
-    for segment in segments {
-        let Some(slice) = verbatim_slice(quote, &segment.text) else {
-            continue;
-        };
-        match segment.role {
-            SegmentRole::Owner => owner = true,
-            SegmentRole::Assistant => {
-                assistant = true;
-                tainted |= segment.tainted;
-            }
-        }
-        if message_id.is_none() {
-            message_id = Some(segment.message_id.clone());
-            // Always store a real substring. Collapsing whitespace can make the
-            // source slice longer than the cap even though the normalized quote
-            // fits, so truncate the slice instead of falling back to the
-            // normalized quote, which would not be verbatim.
-            excerpt = Some(if slice.len() <= MAX_QUOTE_BYTES {
-                slice
-            } else {
-                let mut end = MAX_QUOTE_BYTES;
-                while end > 0 && !slice.is_char_boundary(end) {
-                    end -= 1;
-                }
-                slice[..end].to_owned()
-            });
-        }
-    }
-    let role = match (owner, assistant) {
-        (true, true) => "mixed",
-        (true, false) => "owner",
-        (false, true) => "assistant",
-        (false, false) => return None,
-    };
-    Some(QuoteResolution {
-        role,
-        message_id: message_id?,
-        excerpt: excerpt?,
-        tainted,
-    })
-}
-
 /// Per-candidate outcomes recorded on the finished job so a rejection is never
 /// silent and the reviewed fixture can be audited from the database.
 #[derive(Debug, Default)]
@@ -571,6 +352,9 @@ struct ExtractionDiagnostics {
     duplicate_noop: usize,
     superseded: usize,
     summary_drift_rejected: usize,
+    /// Memory M009: server-authored messages (wake briefs) dropped before role
+    /// assignment. They are not owner evidence and never reach a candidate.
+    rejected_server: usize,
 }
 
 impl ExtractionDiagnostics {
@@ -579,17 +363,19 @@ impl ExtractionDiagnostics {
             && self.duplicate_noop == 0
             && self.superseded == 0
             && self.summary_drift_rejected == 0
+            && self.rejected_server == 0
         {
             return None;
         }
         let summary = format!(
-            "{EXTRACTION_VERSION} stored={} rejected_ungrounded={} rejected_tainted={} rejected_credential={} rejected_sensitive={} rejected_invalid={} duplicate_noop={} superseded={} summary_drift_rejected={}",
+            "{EXTRACTION_VERSION} stored={} rejected_ungrounded={} rejected_tainted={} rejected_credential={} rejected_sensitive={} rejected_invalid={} rejected_server={} duplicate_noop={} superseded={} summary_drift_rejected={}",
             self.stored,
             self.ungrounded,
             self.tainted,
             self.credential,
             self.sensitive,
             self.invalid,
+            self.rejected_server,
             self.duplicate_noop,
             self.superseded,
             self.summary_drift_rejected
@@ -681,11 +467,20 @@ Schema:\n{{\"memories\":[{{\"title\":\"<=200 bytes\",\"content\":\"<=4096 bytes\
     ]
 }
 
+/// One extraction provider call's text plus the counters its provider reported.
+/// A provider that reports no `Usage` event leaves both `None`, which the
+/// ledger records as an unmetered call rather than a zero-token guess.
+struct Completion {
+    text: String,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+}
+
 async fn complete(
     providers: &ProviderManager,
     job: &MemoryJob,
     messages: Vec<ChatMessage>,
-) -> Result<String, JobError> {
+) -> Result<Completion, JobError> {
     let Some(connection) = providers.connection(&job.model_connection_id).await else {
         return Err(JobError::Fatal("model_unavailable".into()));
     };
@@ -707,6 +502,8 @@ async fn complete(
         })?;
     let collect = async {
         let mut text = String::new();
+        let mut input_tokens = None;
+        let mut output_tokens = None;
         loop {
             match receiver.recv().await {
                 Some(event) => match event.event {
@@ -715,6 +512,14 @@ async fn complete(
                         if text.len() > MAX_OUTPUT_BYTES {
                             return Err(JobError::Retry("extraction_output_too_large".into()));
                         }
+                    }
+                    GenerationEventKind::Usage {
+                        input_tokens: input,
+                        output_tokens: output,
+                    } => {
+                        // The last Usage event of a stream is the call's total.
+                        input_tokens = input.or(input_tokens);
+                        output_tokens = output.or(output_tokens);
                     }
                     GenerationEventKind::Completed { .. } => break,
                     GenerationEventKind::Failed { code, .. } => {
@@ -728,7 +533,11 @@ async fn complete(
                 None => return Err(JobError::Retry("provider_stream_ended".into())),
             }
         }
-        Ok(text)
+        Ok(Completion {
+            text,
+            input_tokens,
+            output_tokens,
+        })
     };
     tokio::time::timeout(JOB_TIMEOUT, collect)
         .await
@@ -818,7 +627,9 @@ async fn run_job(
     if folder_id.is_some() && mode == "off" {
         return Ok(JobOutcome::Skipped("project memory off"));
     }
-    let Some(mut segments) = transcript_segments(&detail, &job.through_message_id) else {
+    let Some((mut segments, rejected_server)) =
+        transcript_segments(&detail, &job.through_message_id)
+    else {
         return Ok(JobOutcome::Skipped("no eligible text"));
     };
     let assistant_ids = segments
@@ -839,9 +650,22 @@ async fn run_job(
             // A failed attribution degrades to tainted, never to owner.
             .unwrap_or_default()
     };
+    // Memory M009: a wake run's assistant prose is the bot's own output, not
+    // owner evidence. It is tainted whether or not the wake used a tool, so the
+    // "clean wake" path is closed; a durable fact from a wake goes through the
+    // owner-applied proposal path instead.
+    let wake_run = match job.run_id.as_deref() {
+        Some(run_id) => store
+            .bot_wake_for_run(run_id.to_owned())
+            .await
+            .ok()
+            .flatten()
+            .is_some(),
+        None => false,
+    };
     for segment in &mut segments {
         if segment.role == SegmentRole::Assistant {
-            segment.tainted = taint.get(&segment.message_id).copied().unwrap_or(true);
+            segment.tainted = wake_run || taint.get(&segment.message_id).copied().unwrap_or(true);
         }
     }
     let transcript = Transcript::new(segments);
@@ -890,8 +714,12 @@ async fn run_job(
         project_summary.as_deref(),
         detail.conversation.folder_name.as_deref(),
     );
-    let output = complete(providers, job, messages).await?;
-    let parsed = parse_extraction(&output)?;
+    let completion = complete(providers, job, messages).await?;
+    // Memory M009: the extraction call is made on the bot's behalf, so it is
+    // charged once per attempt before anything can fail. A parse retry is a new
+    // attempt with its own key; a non-bot conversation charges nothing.
+    charge_extraction(store, job, &completion).await;
+    let parsed = parse_extraction(&completion.text)?;
     if parsed.memories.len() > MAX_CANDIDATES {
         return Err(JobError::Retry("extraction_too_many_candidates".into()));
     }
@@ -903,7 +731,10 @@ async fn run_job(
         .iter()
         .map(|item| (item.id.as_str(), item))
         .collect::<HashMap<_, _>>();
-    let mut diagnostics = ExtractionDiagnostics::default();
+    let mut diagnostics = ExtractionDiagnostics {
+        rejected_server,
+        ..ExtractionDiagnostics::default()
+    };
     let mut candidates = Vec::new();
     for extracted in &parsed.memories {
         let title = extracted.title.trim();
@@ -1070,6 +901,61 @@ async fn run_job(
     })
 }
 
+/// Memory M009: put one extraction provider call on the bot's ledger.
+///
+/// The charge key is `(run_id, 'extraction', attempt)`, so a retry charges once
+/// per attempt and a replayed job cannot double-charge. A conversation that is
+/// not a bot's, or a job with no run, charges nothing: extraction for an
+/// ordinary chat is not a bot cost. A provider that reported no counters is
+/// recorded with zero tokens and `usage_source='none'`, which is what the
+/// budget's unmetered count reads.
+async fn charge_extraction(store: &Store, job: &MemoryJob, completion: &Completion) {
+    let Some(run_id) = job.run_id.as_deref() else {
+        return;
+    };
+    let Ok(Some(bot)) = store
+        .bot_for_conversation(job.conversation_id.clone())
+        .await
+    else {
+        return;
+    };
+    // `attempts` is a bounded counter, so the cast is always in range.
+    let attempt = job.attempts.max(1);
+    let zone = crate::bots::budget::LocalDay::for_store(store).await;
+    let day = zone.day_key(crate::now_ms());
+    let usage = BotUsageCharge::reported(completion.input_tokens, completion.output_tokens, None);
+    match store
+        .charge_bot_call(
+            bot.id,
+            run_id.to_owned(),
+            BotWorkSource::Extraction,
+            attempt,
+            day,
+            usage,
+        )
+        .await
+    {
+        // A new charge moves `usage_today` and the memory-work share, so the
+        // sidebar row and the Settings budget block refresh as it lands.
+        Ok(true) => {
+            if let Some(notify) = WORKSPACE_NOTIFY.get() {
+                notify.notify_waiters();
+            }
+        }
+        Ok(false) => {}
+        Err(error) => {
+            // Bounded loss, the same one M007 accepted for a crash between the
+            // terminal event and the accounting write.
+            tracing::warn!(
+                run_id = %run_id,
+                job = %job.id,
+                error = %error.0,
+                "extraction_charge_lost"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1102,6 +988,9 @@ mod tests {
         /// extraction request is in flight. This reproduces the
         /// check-then-delete race deterministically.
         project_to_delete: Option<(std::path::PathBuf, String)>,
+        /// The counters a provider reports. `None` is a provider that emits no
+        /// `Usage` event at all.
+        usage: Option<(u64, u64)>,
     }
 
     impl ModelBackend for MockBackend {
@@ -1130,19 +1019,24 @@ mod tests {
                     .unwrap();
             }
             let (sender, receiver) = tokio::sync::mpsc::channel(4);
-            for (sequence, event) in [
-                GenerationEventKind::TextDelta {
-                    text: self.output.clone(),
-                },
-                GenerationEventKind::Completed {
+            let mut events = vec![GenerationEventKind::TextDelta {
+                text: self.output.clone(),
+            }];
+            if let Some((input_tokens, output_tokens)) = self.usage {
+                events.push(GenerationEventKind::Usage {
+                    input_tokens: Some(input_tokens),
+                    output_tokens: Some(output_tokens),
+                });
+            }
+            for (sequence, event) in events
+                .into_iter()
+                .chain([GenerationEventKind::Completed {
                     finish_reason: None,
                     final_text: None,
                     research_paper: None,
                     gaps: vec![],
-                },
-            ]
-            .into_iter()
-            .enumerate()
+                }])
+                .enumerate()
             {
                 let _ = sender.try_send(GenerationEvent {
                     version: GENERATION_EVENT_VERSION,
@@ -1217,6 +1111,7 @@ mod tests {
             backend: Arc::new(MockBackend {
                 output: output.into(),
                 project_to_delete: None,
+                usage: None,
             }),
         };
         let store = Store::open(directory.path().join("eggui.sqlite3"))
@@ -1434,6 +1329,327 @@ mod tests {
         assert_eq!(
             summary.through_message_id.as_deref(),
             Some(job.through_message_id.as_str())
+        );
+    }
+
+    /// A bot conversation whose latest run is a wake. The brief is stored as a
+    /// `user` message exactly as `start_wake` stores it, and the wake row is
+    /// linked to the run so extraction can tell the turn is autonomous.
+    async fn bot_wake_fixture(
+        output: &str,
+        brief: &str,
+        assistant: &str,
+        usage: Option<(u64, u64)>,
+    ) -> (tempfile::TempDir, Store, ProviderManager, MemoryJob) {
+        let directory = tempfile::tempdir().unwrap();
+        let providers = ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .unwrap();
+        let connection = providers
+            .create(ConnectionInput {
+                name: "Mock".into(),
+                base_url: "http://127.0.0.1:1/v1".into(),
+                models_url: None,
+                api_key_env: None,
+                api_key: None,
+                clear_credentials: false,
+                clear_models_url: false,
+                send_opencode_session: None,
+            })
+            .await
+            .unwrap();
+        let providers = ProviderManager {
+            catalog: providers.catalog,
+            backend: Arc::new(MockBackend {
+                output: output.into(),
+                project_to_delete: None,
+                usage,
+            }),
+        };
+        let store = Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let bot = store.create_bot(Some("Ada".into())).await.unwrap();
+        let started = store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: bot.conversation_id.clone(),
+                user_content: brief.into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: connection.id.clone(),
+                model_id: "fixture-model".into(),
+            })
+            .await
+            .unwrap();
+        let mut sequence = 1u64;
+        for event in [
+            GenerationEventKind::TextDelta {
+                text: assistant.into(),
+            },
+            GenerationEventKind::Completed {
+                finish_reason: None,
+                final_text: None,
+                research_paper: None,
+                gaps: vec![],
+            },
+        ] {
+            store
+                .append_event(GenerationEvent {
+                    version: GENERATION_EVENT_VERSION,
+                    run_id: started.run.id.clone(),
+                    sequence,
+                    event,
+                })
+                .await
+                .unwrap();
+            sequence += 1;
+        }
+        // The wake a claimed run belongs to. `start_bot_wake` needs a claimed
+        // row first; the link itself is the only fact extraction reads.
+        let wake = store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                "timer".into(),
+                "Fixture wake.".into(),
+                0,
+                -1_000,
+                1_000,
+            )
+            .await
+            .unwrap();
+        let raw = rusqlite::Connection::open(store.path()).unwrap();
+        raw.execute(
+            "UPDATE bot_wakes SET state='running',run_id=?2 WHERE id=?1",
+            rusqlite::params![wake.id, started.run.id],
+        )
+        .unwrap();
+        drop(raw);
+        let branch_id = started.run.branch_id.clone();
+        let through_message_id = store
+            .branch_tip_message(bot.conversation_id.clone(), branch_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let job = store
+            .enqueue_memory_job(NewMemoryJob {
+                conversation_id: bot.conversation_id.clone(),
+                branch_id,
+                through_message_id,
+                run_id: Some(started.run.id),
+                model_connection_id: connection.id,
+                model_id: "fixture-model".into(),
+            })
+            .await
+            .unwrap();
+        (directory, store, providers, job)
+    }
+
+    #[tokio::test]
+    async fn a_wake_brief_is_never_a_transcript_segment_or_evidence() {
+        const PLANTED: &str = "ZQX-BRIEF-TOKEN the portal migration lands in March";
+        let output = serde_json::json!({
+            "memories": [{
+                "title": "Planted brief fact",
+                "content": "The portal migration lands in March.",
+                "kind": "fact",
+                "quote": PLANTED,
+                "supersedes": null
+            }],
+            "summary": null,
+            "project_summary": null
+        })
+        .to_string();
+        let brief = format!(
+            "{}\nYou are Ada, the owner's bot.\n\n## This wake\nTrigger: timer\nReason: {PLANTED}\n",
+            crate::bots::brief::WAKE_BRIEF_MARKER
+        );
+        let (_directory, store, providers, job) =
+            bot_wake_fixture(&output, &brief, "Nothing to report.", None).await;
+        // `process_job` records the diagnostics on the job row.
+        process_job(&store, &providers, &job).await;
+        let diagnostics = job_diagnostics(&store, &job.id).unwrap_or_default();
+        assert!(
+            diagnostics.contains("rejected_server=1"),
+            "the brief is excluded before role assignment: {diagnostics}"
+        );
+        assert!(
+            diagnostics.contains("rejected_ungrounded=1"),
+            "a candidate quoting only the brief is rejected: {diagnostics}"
+        );
+        assert!(
+            store
+                .list_memories(MemoryQuery::default())
+                .await
+                .unwrap()
+                .is_empty(),
+            "no brief text can become a memory"
+        );
+        assert!(
+            !transcript_text_for(&store, &job).await.contains(PLANTED),
+            "the brief is absent from the extraction transcript"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clean_wake_assistant_turn_is_tainted_and_cannot_supersede() {
+        const ASSISTANT_FACT: &str = "The staging cluster moved to Helsinki.";
+        let output = serde_json::json!({
+            "memories": [{
+                "title": "Staging cluster",
+                "content": ASSISTANT_FACT,
+                "kind": "fact",
+                "quote": ASSISTANT_FACT,
+                "supersedes": "existing-memory"
+            }],
+            "summary": null,
+            "project_summary": null
+        })
+        .to_string();
+        let brief = format!(
+            "{}\nTrigger: timer\n",
+            crate::bots::brief::WAKE_BRIEF_MARKER
+        );
+        let (_directory, store, providers, job) =
+            bot_wake_fixture(&output, &brief, ASSISTANT_FACT, None).await;
+        // The wake makes no tool call, so nothing but the wake rule taints it.
+        process_job(&store, &providers, &job).await;
+        let diagnostics = job_diagnostics(&store, &job.id).unwrap_or_default();
+        assert!(
+            diagnostics.contains("rejected_tainted=1"),
+            "clean wake prose is still tainted: {diagnostics}"
+        );
+        assert!(
+            store
+                .list_memories(MemoryQuery::default())
+                .await
+                .unwrap()
+                .is_empty(),
+            "a wake's own prose never becomes durable memory"
+        );
+    }
+
+    /// The bot's local day key, which is what the ledger's `day` column uses.
+    async fn today(store: &Store) -> String {
+        crate::bots::budget::LocalDay::for_store(store)
+            .await
+            .day_key(crate::now_ms())
+    }
+
+    fn raw_count(store: &Store, table: &str) -> i64 {
+        let connection = rusqlite::Connection::open(store.path()).unwrap();
+        connection
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    const EMPTY_EXTRACTION: &str = r#"{"memories":[],"summary":null,"project_summary":null}"#;
+
+    #[tokio::test]
+    async fn a_bot_extraction_charges_once_per_attempt_and_shows_as_memory_work() {
+        let brief = format!(
+            "{}\nTrigger: timer\n",
+            crate::bots::brief::WAKE_BRIEF_MARKER
+        );
+        let (_directory, store, providers, job) = bot_wake_fixture(
+            EMPTY_EXTRACTION,
+            &brief,
+            "Nothing to report.",
+            Some((40, 10)),
+        )
+        .await;
+        let bot = store
+            .bot_for_conversation(job.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let day = today(&store).await;
+        // The real flow claims the job first, which is what makes `attempts` the
+        // charge index.
+        let claimed = store
+            .claim_memory_job(job.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.attempts, 1);
+        process_job(&store, &providers, &claimed).await;
+        let work = store
+            .bot_memory_work(bot.id.clone(), day.clone())
+            .await
+            .unwrap();
+        assert_eq!(work.calls, 1);
+        assert_eq!(work.charged_tokens(), 50);
+        // A replay of the same attempt is ignored by the charge key.
+        run_job(&store, &providers, &claimed).await.unwrap();
+        assert_eq!(
+            store
+                .bot_memory_work(bot.id.clone(), day.clone())
+                .await
+                .unwrap()
+                .calls,
+            1,
+            "a replay must not double-charge"
+        );
+        // A retry is a new attempt and is charged once more.
+        let mut retried = claimed.clone();
+        retried.attempts = claimed.attempts + 1;
+        run_job(&store, &providers, &retried).await.unwrap();
+        let work = store
+            .bot_memory_work(bot.id.clone(), day.clone())
+            .await
+            .unwrap();
+        assert_eq!(work.calls, 2);
+        assert_eq!(work.charged_tokens(), 100);
+        // The day aggregate `usage_today` reads includes the memory work.
+        let usage = store.list_bot_usage(bot.id, 1).await.unwrap();
+        assert_eq!(usage[0].input_tokens, 80);
+        assert_eq!(usage[0].output_tokens, 20);
+        assert_eq!(usage[0].model_calls, 2);
+        assert_eq!(usage[0].unmetered_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn a_bot_extraction_without_usage_is_recorded_as_unmetered() {
+        let brief = format!(
+            "{}\nTrigger: timer\n",
+            crate::bots::brief::WAKE_BRIEF_MARKER
+        );
+        let (_directory, store, providers, job) =
+            bot_wake_fixture(EMPTY_EXTRACTION, &brief, "Nothing to report.", None).await;
+        let bot = store
+            .bot_for_conversation(job.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let day = today(&store).await;
+        process_job(&store, &providers, &job).await;
+        let work = store
+            .bot_memory_work(bot.id.clone(), day.clone())
+            .await
+            .unwrap();
+        assert_eq!(work.calls, 1, "the call is recorded, not dropped");
+        assert_eq!(work.charged_tokens(), 0, "nothing is estimated locally");
+        assert_eq!(
+            store
+                .bot_unmetered_calls(bot.id.clone(), day)
+                .await
+                .unwrap(),
+            1,
+            "an unmetered call is counted"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_chat_extraction_charges_no_bot_ledger() {
+        let (_directory, store, providers, job) = fixture(EMPTY_EXTRACTION).await;
+        process_job(&store, &providers, &job).await;
+        assert_eq!(
+            raw_count(&store, "bot_usage_calls"),
+            0,
+            "an ordinary chat's extraction is not a bot cost"
         );
     }
 
@@ -1720,6 +1936,7 @@ mod tests {
             backend: Arc::new(MockBackend {
                 output: output_b,
                 project_to_delete: None,
+                usage: None,
             }),
         };
         let job = fixture.job.clone();
@@ -1839,7 +2056,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let segments = transcript_segments(&detail, &job.through_message_id).unwrap();
+        let (segments, _rejected_server) =
+            transcript_segments(&detail, &job.through_message_id).unwrap();
         Transcript::new(segments).text
     }
 
@@ -2088,6 +2306,7 @@ mod tests {
             backend: Arc::new(MockBackend {
                 output,
                 project_to_delete: None,
+                usage: None,
             }),
         };
         let (_directory, store, providers, job) = Fixture {
@@ -2319,6 +2538,7 @@ mod tests {
                 output: output.into(),
                 project_to_delete: delete_project_during_extraction
                     .then(|| (store.path().to_path_buf(), folder.id.clone())),
+                usage: None,
             }),
         };
         (directory, store, providers, claimed, folder.id)

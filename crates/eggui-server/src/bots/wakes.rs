@@ -7,7 +7,9 @@
 use std::time::Duration;
 
 use eggui_core::{GenerationEventKind, RunStatus};
-use eggui_store::{BOT_WAKE_CLAIM_GRACE_MS, BeginRun, BotRecord, BotWakeRecord, NewNotification};
+use eggui_store::{
+    BOT_WAKE_CLAIM_GRACE_MS, BeginRun, BotRecord, BotWakeRecord, MemorySnapshot, NewNotification,
+};
 
 use super::{brief, budget};
 use crate::{AppState, now_ms};
@@ -597,13 +599,16 @@ async fn start_wake(state: &AppState, wake: BotWakeRecord) {
         return;
     }
     // The current wake is part of the recent history; the brief lists it as an
-    // open loop until this run settles.
+    // open loop until this run settles. Bots M012 also renders terminal wakes as
+    // outcomes, so the window is wide enough for eight settled wakes plus the
+    // open ones.
     let recent = state
         .store
-        .list_bot_wakes(bot.id.clone(), 5)
+        .list_bot_wakes(bot.id.clone(), 12)
         .await
         .unwrap_or_default();
-    let brief = brief::build_bot_brief(state, &bot, &wake, remaining.0, &recent).await;
+    let (brief, memory_snapshot) =
+        brief::build_bot_brief(state, &bot, &wake, remaining.0, &recent).await;
     let started = state
         .store
         .begin_run(BeginRun {
@@ -619,6 +624,11 @@ async fn start_wake(state: &AppState, wake: BotWakeRecord) {
         .await;
     match started {
         Ok(started) => {
+            // Memory M009: the composition's snapshot is this run's
+            // authoritative memory record, persisted before dispatch so the
+            // "Used N memories" disclosure and the use counters describe the
+            // prompt that was actually sent.
+            record_wake_memory_snapshot(state, &started.run.id, memory_snapshot).await;
             if state
                 .store
                 .start_bot_wake(wake.id.clone(), started.run.id.clone(), now)
@@ -662,6 +672,24 @@ async fn start_wake(state: &AppState, wake: BotWakeRecord) {
                 )
                 .await;
         }
+    }
+}
+
+/// Memory M009: persist the composition's snapshot as the wake run's
+/// authoritative memory record. Fail-open: a write failure leaves the run
+/// without a disclosure and never fails the wake.
+pub(crate) async fn record_wake_memory_snapshot(
+    state: &AppState,
+    run_id: &str,
+    snapshot: MemorySnapshot,
+) {
+    if state
+        .store
+        .set_run_memory_snapshot(run_id.to_owned(), Some(snapshot))
+        .await
+        .is_err()
+    {
+        tracing::warn!(run_id = %run_id, "a bot wake memory snapshot was not persisted");
     }
 }
 
@@ -1308,6 +1336,56 @@ mod tests {
         assert_eq!(
             settled.error_message.as_deref(),
             Some("The provider refused the call.")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wake_persists_the_composition_snapshot_as_the_run_record() {
+        let (_directory, state, connection_id) = test_state().await;
+        let bot = bound_bot(&state, "Alpha", &connection_id).await;
+        let _wake = enqueue_due(&state, &bot, "Snapshot me.").await;
+        let started = state
+            .store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: bot.conversation_id.clone(),
+                user_content: "Wake brief".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: connection_id,
+                model_id: "fixture-model".into(),
+            })
+            .await
+            .unwrap();
+        let mut snapshot = MemorySnapshot {
+            status: "ok".into(),
+            policy: Some("project_only".into()),
+            scope: Some("project".into()),
+            retrieval_version: eggui_store::MEMORY_RETRIEVAL_VERSION,
+            item_ids: vec!["memory-1".into()],
+            rendered: "<<<BOT MEMORY REFERENCE>>>[mem:1] fact".into(),
+            ..Default::default()
+        };
+        snapshot.rendered_bytes = snapshot.rendered.len();
+        record_wake_memory_snapshot(&state, &started.run.id, snapshot.clone()).await;
+        let stored = state
+            .store
+            .memory_snapshot_for_run(started.run.id.clone())
+            .await
+            .unwrap()
+            .expect("the wake snapshot is persisted");
+        assert_eq!(stored, snapshot);
+        // A retry rewrites the same bytes; it never appends a second record.
+        record_wake_memory_snapshot(&state, &started.run.id, snapshot.clone()).await;
+        assert_eq!(
+            state
+                .store
+                .memory_snapshot_for_run(started.run.id)
+                .await
+                .unwrap()
+                .unwrap(),
+            snapshot
         );
     }
 

@@ -632,6 +632,14 @@ export type BotRecord = {
    */
   unmetered_today?: number;
   /**
+   * Memory M009: extraction tokens charged to this bot today, and how many
+   * extraction calls they came from. They are already included in
+   * `usage_today`; these fields only break the memory share out. Optional so a
+   * web build still renders against a pre-M009 server.
+   */
+  memory_work_tokens_today?: number;
+  memory_work_calls_today?: number;
+  /**
    * Bots M010: the explicit provider binding a wake uses. The pair is either
    * both set or both null; a connection id and a model id are not secrets.
    * Optional so a web build still renders against a pre-M010 server.
@@ -647,6 +655,14 @@ export type BotContinuity = {
   bot_id: string;
   continuity: string | null;
   continuity_version: number;
+  /**
+   * Bots M012: the note the current one replaced, with the instant it was
+   * written, and how many rewrites the shrink guard refused. Optional so a web
+   * build still renders against a pre-M012 server.
+   */
+  previous_continuity?: string | null;
+  previous_continuity_at_ms?: number | null;
+  continuity_refusals?: number;
   last_dream_at_ms: number | null;
   dream_hour: number;
   summary_version: number;
@@ -654,7 +670,12 @@ export type BotContinuity = {
   summary_through_message_id: string | null;
 };
 /** Bots M008: the bounded section the composed context uses. */
-export type BotContextSectionName = 'summary' | 'tail' | 'continuity' | 'memory';
+export type BotContextSectionName =
+  | 'summary'
+  | 'continuity'
+  | 'outcomes'
+  | 'tail'
+  | 'memory';
 /** One section's measured size against its cap; `truncated` marks an explicit cut. */
 export type BotContextSection = {
   section: BotContextSectionName;
@@ -669,7 +690,8 @@ export type BotContextSection = {
  */
 export type BotContextPreview = {
   bot_id: string;
-  context_profile: 'chat';
+  /** Bots M012: the wake profile carries the outcomes section. */
+  context_profile: 'chat' | 'wake';
   total_bytes: number;
   budget_bytes: number;
   sections: BotContextSection[];
@@ -1157,11 +1179,101 @@ export async function botContinuity(id: string): Promise<BotContinuity> {
 /**
  * Bots M008: the composed context the next owner turn or wake will use. The
  * optional branch selects the installed summary, exactly as a send would.
+ * Bots M012 adds the wake profile, which carries the outcomes section and
+ * retrieves against the reason the owner supplies.
  */
-export async function botContextPreview(id: string, branchId?: string): Promise<BotContextPreview> {
+export async function botContextPreview(
+  id: string,
+  branchId?: string,
+  options: { profile?: 'chat' | 'wake'; reason?: string } = {}
+): Promise<BotContextPreview> {
   const clean = branchId?.trim();
-  const query = clean ? `?branch_id=${encodeURIComponent(clean)}` : '';
-  return request(`/api/v1/bots/${encodeURIComponent(id)}/context-preview${query}`);
+  const query: string[] = [];
+  if (clean) query.push(`branch_id=${encodeURIComponent(clean)}`);
+  if (options.profile === 'wake') {
+    query.push('profile=wake');
+    if (options.reason) query.push(`reason=${encodeURIComponent(options.reason)}`);
+  }
+  const suffix = query.length ? `?${query.join('&')}` : '';
+  return request(`/api/v1/bots/${encodeURIComponent(id)}/context-preview${suffix}`);
+}
+/**
+ * Bots M013: one memory change a bot proposed for the owner to review. The
+ * model never writes memory; only the owner applies or rejects.
+ */
+export type MemoryProposal = {
+  id: string;
+  bot_id: string;
+  folder_id: string;
+  action: 'supersede' | 'merge' | 'promote';
+  target_memory_id: string | null;
+  title: string;
+  content: string;
+  kind: string;
+  retrieval_keys: string;
+  entities: string[];
+  importance: number;
+  confidence: number;
+  evidence_quote: string;
+  evidence_message_id: string | null;
+  evidence_role: string;
+  rationale: string;
+  requires_owner: boolean;
+  status: 'pending' | 'applied' | 'rejected' | 'expired';
+  created_at_ms: number;
+  resolved_at_ms: number | null;
+  resolution_note: string | null;
+  /** Filled by the list route when the target still exists. */
+  target_title?: string;
+  target_content?: string;
+  target_status?: string;
+};
+export type MemoryProposalList = {
+  pending: number;
+  proposals: MemoryProposal[];
+};
+
+/**
+ * Bots M013: the owner's review queue. `expire` runs server-side first, so a
+ * proposal whose target vanished arrives as `expired`.
+ */
+export async function botMemoryProposals(
+  id: string,
+  status: 'pending' | 'applied' | 'rejected' | 'expired' = 'pending'
+): Promise<MemoryProposalList> {
+  return request(
+    `/api/v1/bots/${encodeURIComponent(id)}/memory-proposals?status=${encodeURIComponent(status)}`
+  );
+}
+/** Bots M013: apply one pending proposal. A protected target needs confirmation. */
+export async function applyMemoryProposal(
+  id: string,
+  proposalId: string,
+  confirmProtected = false
+): Promise<{ status: string; memory_id: string }> {
+  return request(
+    `/api/v1/bots/${encodeURIComponent(id)}/memory-proposals/${encodeURIComponent(proposalId)}/apply`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirm_protected: confirmProtected })
+    }
+  );
+}
+/** Bots M013: reject one pending proposal. No memory is touched. */
+export async function rejectMemoryProposal(
+  id: string,
+  proposalId: string,
+  note?: string
+): Promise<{ status: string }> {
+  return request(
+    `/api/v1/bots/${encodeURIComponent(id)}/memory-proposals/${encodeURIComponent(proposalId)}/reject`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(note ? { note } : {})
+    }
+  );
 }
 /**
  * Bots M004: enqueue a dream wake now. The server coalesces the request into

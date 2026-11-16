@@ -149,11 +149,82 @@ mode is `off`, or the run is deep research.
 
 On completion, the store adds a display-only `memory_sources` content part to the
 assistant message from that run's snapshot (at most 16 items and 16 KiB) and
-increments per-item use counters. Provider assembly reads only text and
-attachment parts, so memory sources never return to the provider as memory text;
-message FTS extracts only text parts, so they never become search results. The
-UI renders the part as an accessible "Used N memories" disclosure with title,
-kind and scope, plus a stale-data warning.
+updates per-item use counters. Provider assembly reads only text and attachment
+parts, so memory sources never return to the provider as memory text; message FTS
+extracts only text parts, so they never become search results. The UI renders the
+part as an accessible "Used N memories" disclosure with title, kind and scope,
+plus a stale-data warning.
+
+`use_count` counts **citations, or injections when nothing is cited** (Memory
+M009): when the final assistant text contains `[mem:n]` tokens, only the items at
+those 1-based positions gain a count; when it cites nothing, every injected item
+does, which is the pre-M009 behaviour. Positions are numbered over the memory
+items only — a `summary:` source is not numbered, so it never shifts the mapping.
+`last_used_at_ms` records exposure for every injected item either way. The
+retrieval weight that reads `use_count` is unchanged.
+
+## Memory proposals (Bots M013)
+
+A dream or a wake can propose a change to the bot's own project memory. It never
+writes one: the proposal waits in `memory_proposals` until the owner applies or
+rejects it in the bot's Memory panel, and there is no auto-apply path.
+
+- Three actions: `supersede` and `merge` name a target memory, `promote` does
+  not. Applying inserts a new row and supersedes the target with a validity end
+  and `superseded_by` — `contradicted` for a supersession, `duplicate` for a
+  merge. The target row is never deleted or rewritten in place.
+- Evidence: the proposal carries a whitespace-normalized verbatim quote and the
+  message it resolved to. The quote is resolved against the run's own branch with
+  the extraction rule (`memory_quote`), so an invented sentence, another
+  conversation, a `[bot-wake-brief]` and the bot's own tainted output are all
+  refused. Applying re-resolves the quote, so a deleted or edited message fails
+  as `quote_unresolved` instead of applying stale evidence.
+- Scope: the target must be an active memory in the bot's hidden folder. A
+  cross-bot, cross-project or global target is refused before any write.
+- Protected targets: `user_edited`, `pinned`, sensitive, or owner-evidence
+  targets are flagged `requires_owner`, and applying one needs
+  `confirm_protected: true`. An assistant-derived quote can never supersede
+  owner evidence even with confirmation.
+- Bounds: at most four proposals per run and fifty pending per bot; a repeated
+  candidate coalesces on a partial unique index instead of stacking.
+- A pending proposal is not evidence: it never enters the memory block, the
+  continuity note, the summary or the brief, and it does not wake the owner.
+- Export/import: proposals are local review state and are not part of the
+  portable bundle, so an export loses pending proposals.
+
+## Bot runs (M009)
+
+A bot wake and an owner turn in a bot conversation compose their own bounded
+context in `bots::context` and persist that composition's snapshot as the run's
+authoritative `runs.memory_snapshot_json`. The generic `memory::prepare` path is
+skipped for exactly those two shapes; a scheduled task inside a bot conversation
+keeps the ordinary prepared block and snapshot, and deep research stays
+memory-free. Consequences:
+
+- The snapshot's `rendered` is the memory section body the provider received, so
+  the disclosure and the use counters describe the prompt that was sent. Before
+  M009 a bot run persisted a second, unused retrieval's snapshot.
+- `memory_search` availability for a bot derives from the same policy the
+  composition used (global pause, the conversation's memory flag, the folder
+  mode), never from the redundant prepared retrieval.
+- **Server-authored text is not evidence.** A wake brief is written by EggUI and
+  stored as a `user` message. `bots::brief::is_wake_brief` is the one predicate
+  every reader uses: the context tail, compaction and the extraction worker. The
+  worker excludes it *before* assigning a role, so a brief can never be a
+  transcript segment, a quote target, a contradiction-window row or a
+  supersession. The exclusion is counted as `rejected_server` in the job
+  diagnostics; there is no `server` evidence role and no memory-table change.
+- **A wake's assistant prose is always tainted**, whether or not the wake used a
+  tool: the turn is the bot's own output, not owner evidence. Durable facts found
+  by a wake go through the owner-applied proposal path instead.
+- **Extraction is accounted.** The extraction provider call made for a bot
+  conversation is charged to the bot's ledger as `work_source = 'extraction'`
+  with the job attempt as the call index, so a retry charges once per attempt and
+  a replay cannot double-charge. A provider that reports no usage is recorded with
+  zero tokens and `usage_source = 'none'` and counted as unmetered. A
+  conversation that is not a bot's charges nothing. `usage_today` includes the
+  memory share; `memory_work_tokens_today` and `memory_work_calls_today` break it
+  out.
 
 ## Automatic extraction and summaries (M002)
 
@@ -344,12 +415,26 @@ M004 semantic retrieval is not authorized.
 ## Evaluation
 
 `cargo test -p eggui-server --locked memory_eval -- --nocapture` builds a
-deterministic corpus from a fixed seed and no provider access: 159 scenarios and
-606 stored items (341 global, 265 project), with at least 200 distractors per
-focus scope. Slices are the retained 33-scenario M002 regression set, 20
+deterministic corpus from a fixed seed and no provider access. Two scales exist:
+
+| Scale | Scenarios | Distractors per focus scope | When |
+|---|---|---|---|
+| `Standard` | 163 | 216 | the CI gate, about 10 s |
+| `Large` | 317 | 2,000 | opt-in (`#[ignore]`), about 32 s |
+
+`Standard` slices: the retained 33-scenario M002 regression set, 20
 information-extraction, 15 multi-session, 15 knowledge-update, 12 temporal, 15
-abstention, 15 ranking-stress, a 22-probe paraphrase gate and a 12-probe
-adversarial diagnostic set.
+abstention, 15 ranking-stress, a 22-probe paraphrase gate, a 12-probe adversarial
+diagnostic set and a 4-probe **bot** slice. `Large` repeats the four ability
+slices and ranking three times (each copy carries a `cycleN` marker so titles stay
+unique) and seeds 2,000 distractors into both the global and the project store,
+for 4,436 stored items. The gate slices are never repeated, so their numbers stay
+comparable across scales.
+
+The bot slice is the Bots M012 contract measured directly: three probes query with
+the composition's `<trigger>: <reason>` hint and must retrieve the item the reason
+names, and one probe queries the planted `ZQX-BRIEF-TOKEN` and must retrieve no
+ordinary memory — a wake brief is never a memory.
 
 The paraphrase slice is the gate that decides whether semantic retrieval is ever
 authorized. A probe contains none of its target's title tokens, shares at most
@@ -359,12 +444,51 @@ isolates the answer and ranking has to do the work. The adversarial slice shares
 no content token of five or more characters at all; a lexical system failing it
 is guaranteed, so it is reported and excluded from the gate.
 
-Measured at retrieval version 4: `recall@5=0.903`, `recall@10=0.904`,
-`mrr@10=0.824`, `paraphrase_recall@5=0.955`, `paraphrase_miss_rate=0.045`, zero
-scope leaks, zero stale-current hits, about 10 seconds of test time. Only the 12
-adversarial probes miss by construction. The M004 gate
-(`paraphrase_recall@5 < 0.80` or `paraphrase_miss_rate >= 0.15`) is therefore
-**not met**, and semantic retrieval is not authorized.
+Measured at retrieval version 4:
+
+| Metric | Standard (612 items) | Large (4,436 items) |
+|---|---|---|
+| `recall@5` | 0.905 | 0.947 |
+| `recall@10` | 0.906 | 0.952 |
+| `mrr@10` | 0.828 | 0.869 |
+| `paraphrase_recall@5` | 0.955 | **0.864** |
+| `paraphrase_miss_rate` | 0.045 | **0.091** |
+| `bot_recall@5` | 1.000 | 1.000 |
+| scope leaks / stale hits | 0 / 0 | 0 / 0 |
+| retrieval p50 / p95 | 3.5 ms / 4.3 ms | 5.7 ms / 10.5 ms |
+| max block | 4,042 B | 4,237 B |
+
+Only the 12 adversarial probes miss by construction. Lexical retrieval degrades
+with the distractor population — paraphrase recall drops from `0.955` to `0.864`
+and the miss rate doubles to `0.091` — but stays inside the M004 gate
+(`paraphrase_recall@5 < 0.80` or `paraphrase_miss_rate >= 0.15`), so semantic
+retrieval remains unauthorized. The margin is now `0.064` of recall, not `0.155`;
+a further order of magnitude in history size is the condition that would make the
+gate worth re-measuring.
+
+### Realistic loader (opt-in)
+
+`EGGUI_MEMORY_BENCH_DIR=<dir> cargo test -p eggui-server --locked
+memory_eval_longmemeval_local -- --ignored --nocapture` reads
+`longmemeval_s.json` and/or `locomo.json` from an owner-supplied directory. Each
+turn is stored as one memory item and the question is asked through
+`retrieve_memories_with_policy`, so the measurement uses the production path.
+Metrics are reported per ability with `n`; an instance whose answer shares fewer
+than two content keys with every turn is skipped and counted. No dataset is
+vendored, nothing is downloaded, and a missing file prints
+`memory_eval: no dataset at <path>, skipped` and returns. The operator is
+responsible for the dataset's terms.
+
+### Gate decision (Memory M010)
+
+**M004 remains unauthorized.** The measured number that produced the decision is
+`paraphrase_recall@5 = 0.864` on the large corpus, above the `0.80` threshold,
+with `paraphrase_miss_rate = 0.091` below the `0.15` threshold. The long-range
+clause (`recall@5 < 0.60` with a `0.20` gap against the lexical baseline) is
+unmeasured because no realistic dataset was supplied; an unmeasured clause cannot
+authorize a change. The full record, including the live-qualification protocol
+that was written but not run, is
+[`plans/closure/memory/010-status.md`](../plans/closure/memory/010-status.md).
 
 The 33-scenario M002 numbers recorded in
 `plans/closure/memory/002-status.md` are historical: that corpus reuses seed

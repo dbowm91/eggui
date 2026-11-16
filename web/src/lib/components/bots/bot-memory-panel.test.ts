@@ -152,6 +152,46 @@ describe('Settings bot memory panel', () => {
     );
   });
 
+  it('keeps the previous note behind a disclosure and counts refused rewrites', async () => {
+    vi.mocked(api.botContinuity).mockResolvedValue(
+      continuity({
+        previous_continuity: 'Older goals and open loops',
+        previous_continuity_at_ms: 1_700_000_200_000,
+        continuity_refusals: 2
+      })
+    );
+    await openPanel();
+
+    const region = await screen.findByRole('region', { name: 'Continuity note' });
+    // The current note still renders in full.
+    expect(await screen.findByText(/First line/)).toBeTruthy();
+    const previous = region.querySelector('.bot-memory-previous') as HTMLDetailsElement;
+    expect(previous).toBeTruthy();
+    expect(previous.open).toBe(false);
+    expect(previous.querySelector('summary')?.textContent).toContain('Previous note');
+    expect(previous.querySelector('summary')?.textContent).toContain(
+      formatAbsoluteTimestamp(1_700_000_200_000)
+    );
+    expect(previous.querySelector('p.bot-memory-note-text')?.textContent).toBe(
+      'Older goals and open loops'
+    );
+    // The source wraps the sentence across lines; compare on one line.
+    expect(
+      previous.querySelector('p.hint')?.textContent?.replace(/\s+/g, ' ')
+    ).toContain('no restore action yet');
+    expect(region.textContent).toContain(
+      '2 rewrites refused by the shrink guard. The current note is unchanged.'
+    );
+  });
+
+  it('hides the previous note and the refusal count when there is nothing to show', async () => {
+    await openPanel();
+
+    const region = await screen.findByRole('region', { name: 'Continuity note' });
+    expect(region.querySelector('.bot-memory-previous')).toBeNull();
+    expect(region.textContent).not.toContain('refused by the shrink guard');
+  });
+
   it('states when there is no continuity note yet', async () => {
     vi.mocked(api.botContinuity).mockResolvedValue(
       continuity({ continuity: null, continuity_version: 0, last_dream_at_ms: null })

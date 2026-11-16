@@ -123,9 +123,16 @@ async fn decorated(state: &AppState, mut bot: BotRecord) -> BotRecord {
     let day = zone.day_key(now);
     bot.unmetered_today = state
         .store
-        .bot_unmetered_calls(bot.id.clone(), day)
+        .bot_unmetered_calls(bot.id.clone(), day.clone())
         .await
         .unwrap_or(0);
+    let memory_work = state
+        .store
+        .bot_memory_work(bot.id.clone(), day)
+        .await
+        .unwrap_or_default();
+    bot.memory_work_tokens_today = memory_work.charged_tokens();
+    bot.memory_work_calls_today = memory_work.calls;
     let (start, end) = zone.day_bounds_ms(now);
     bot.wakes_today = state
         .store
@@ -146,7 +153,12 @@ async fn decorated_many(state: &AppState, bots: Vec<BotRecord>) -> Vec<BotRecord
         .unwrap_or_default();
     let unmetered = state
         .store
-        .bot_unmetered_calls_by_bot(day)
+        .bot_unmetered_calls_by_bot(day.clone())
+        .await
+        .unwrap_or_default();
+    let memory_work = state
+        .store
+        .bot_memory_work_by_bot(day)
         .await
         .unwrap_or_default();
     let (start, end) = zone.day_bounds_ms(now);
@@ -159,6 +171,9 @@ async fn decorated_many(state: &AppState, bots: Vec<BotRecord>) -> Vec<BotRecord
         .map(|mut bot| {
             bot.usage_today = usage.get(&bot.id).copied().unwrap_or(0);
             bot.unmetered_today = unmetered.get(&bot.id).copied().unwrap_or(0);
+            let work = memory_work.get(&bot.id).copied().unwrap_or_default();
+            bot.memory_work_tokens_today = work.charged_tokens();
+            bot.memory_work_calls_today = work.calls;
             bot.allowance_today = bot.allowance_at(now);
             bot.remaining_today = (bot.allowance_today - bot.usage_today).max(0);
             bot.wakes_today = wakes.get(&bot.id).copied().unwrap_or(0);
@@ -643,11 +658,26 @@ pub(crate) async fn wake_bot(
 
 /// Bots M008: `?branch_id=` selects the branch whose summary and tail the
 /// preview composes. An absent or stale branch falls back to the selected one.
+///
+/// Bots M012 adds `profile=chat|wake` (the wake composition carries the
+/// outcomes section and retrieves against the reason), `reason` for that wake
+/// composition, and `pending_message_id` so the chat preview can exclude the
+/// message it will send while still retrieving with it.
 #[derive(Deserialize, Default)]
 pub(crate) struct ContextPreviewQuery {
     #[serde(default)]
     pub branch_id: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub pending_message_id: Option<String>,
 }
+
+/// The bound on a preview reason. It is truncated with a marker, never refused:
+/// a preview is a read-only inspection, not a write.
+const PREVIEW_REASON_CHARS: usize = 2_000;
 
 /// `GET /api/v1/bots/{id}/context-preview?branch_id=` — the composed context the
 /// next owner turn receives, as structured sections. It calls the same builder
@@ -667,18 +697,60 @@ pub(crate) async fn context_preview(
         .as_deref()
         .map(str::trim)
         .filter(|branch| !branch.is_empty());
+    let profile = match query.profile.as_deref().map(str::trim) {
+        None | Some("") | Some("chat") => context::ContextProfile::Chat,
+        Some("wake") => context::ContextProfile::Wake,
+        Some(_) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_profile",
+                "The context profile must be `chat` or `wake`.",
+            );
+        }
+    };
+    let wake = profile == context::ContextProfile::Wake;
+    let reason = brief::truncate_chars(
+        query.reason.as_deref().map(str::trim).unwrap_or_default(),
+        PREVIEW_REASON_CHARS,
+    );
+    let recall = wake.then(|| context::WakeRecall {
+        trigger: String::new(),
+        reason,
+    });
+    // The wake composition carries the outcomes section, so the preview loads
+    // the same terminal wakes a real wake would see.
+    let outcomes = if wake {
+        let recent = state
+            .store
+            .list_bot_wakes(bot.id.clone(), 12)
+            .await
+            .unwrap_or_default();
+        brief::outcome_lines(&state, &recent).await
+    } else {
+        Vec::new()
+    };
+    let pending = query
+        .pending_message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .filter(|_| !wake);
     let composed = context::build_bot_context(
         &state.store,
         &bot,
         &bot.conversation_id,
         branch,
-        context::ContextProfile::Chat,
-        None,
+        profile,
+        context::ContextInputs {
+            pending_message_id: pending,
+            recall: recall.as_ref(),
+            outcomes: &outcomes,
+        },
     )
     .await;
     Json(serde_json::json!({
         "bot_id": bot.id,
-        "context_profile": "chat",
+        "context_profile": if wake { "wake" } else { "chat" },
         "total_bytes": composed.rendered.len(),
         "budget_bytes": composed.budget_bytes,
         "sections": composed.sections,
@@ -711,6 +783,9 @@ pub(crate) async fn bot_continuity(
         "bot_id": bot.id,
         "continuity": memory.continuity,
         "continuity_version": memory.continuity_version,
+        "previous_continuity": memory.previous_continuity,
+        "previous_continuity_at_ms": memory.previous_continuity_at_ms,
+        "continuity_refusals": memory.continuity_refusals,
         "last_dream_at_ms": memory.last_dream_at_ms,
         "dream_hour": memory.dream_hour,
         "summary_version": bot.summary_version,
@@ -718,6 +793,293 @@ pub(crate) async fn bot_continuity(
         "summary_through_message_id": bot.summary_through_message_id,
     }))
     .into_response()
+}
+
+/// `GET /api/v1/bots/{id}/memory-proposals?status=pending` — the owner's review
+/// queue. `expire` runs first so a proposal whose target was deleted is shown as
+/// expired rather than offering an apply that cannot succeed.
+#[derive(Deserialize, Default)]
+pub(crate) struct MemoryProposalQuery {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+pub(crate) async fn list_memory_proposals_route(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<MemoryProposalQuery>,
+) -> Response {
+    match state.store.get_bot(id.clone()).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return bot_not_found(),
+        Err(_) => return store_error(),
+    }
+    let status = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|status| !status.is_empty())
+        .map(str::to_owned);
+    if let Some(status) = status.as_deref()
+        && !eggui_store::MEMORY_PROPOSAL_STATUSES.contains(&status)
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_status",
+            "The proposal status must be pending, applied, rejected or expired.",
+        );
+    }
+    let _ = state.store.expire_memory_proposals(id.clone()).await;
+    let rows = match state
+        .store
+        .list_memory_proposals(id.clone(), status, query.limit.unwrap_or(50))
+        .await
+    {
+        Ok(rows) => rows,
+        Err(_) => return store_error(),
+    };
+    let pending = state
+        .store
+        .pending_memory_proposal_count(id)
+        .await
+        .unwrap_or(0);
+    // The review panel shows what the proposal would replace, so the target's
+    // current title and content travel with the proposal. A missing target is
+    // left out rather than failing the list.
+    let mut proposals = Vec::with_capacity(rows.len());
+    for proposal in rows {
+        let mut value = match serde_json::to_value(&proposal) {
+            Ok(value) => value,
+            Err(_) => return store_error(),
+        };
+        if let Some(target_id) = proposal.target_memory_id.as_deref()
+            && let Ok(Some(target)) = state.store.memory_item(target_id.to_owned()).await
+            && let Some(object) = value.as_object_mut()
+        {
+            object.insert(
+                "target_title".into(),
+                serde_json::Value::String(target.title),
+            );
+            object.insert(
+                "target_content".into(),
+                serde_json::Value::String(target.content),
+            );
+            object.insert(
+                "target_status".into(),
+                serde_json::Value::String(target.status),
+            );
+        }
+        proposals.push(value);
+    }
+    Json(serde_json::json!({ "pending": pending, "proposals": proposals })).into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct ApplyProposalRequest {
+    #[serde(default)]
+    pub confirm_protected: bool,
+}
+
+/// `POST /api/v1/bots/{id}/memory-proposals/{proposal_id}/apply` — the owner
+/// applies one pending proposal. The quote is re-resolved against the branch the
+/// proposal came from, so a deleted or edited message fails as
+/// `quote_unresolved` instead of applying stale evidence.
+pub(crate) async fn apply_memory_proposal_route(
+    State(state): State<AppState>,
+    AxumPath((id, proposal_id)): AxumPath<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let bot = match state.store.get_bot(id).await {
+        Ok(Some(bot)) => bot,
+        Ok(None) => return bot_not_found(),
+        Err(_) => return store_error(),
+    };
+    let request = if body.is_empty() {
+        ApplyProposalRequest::default()
+    } else {
+        match serde_json::from_slice::<ApplyProposalRequest>(&body) {
+            Ok(request) => request,
+            Err(_) => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_body",
+                    "Send `{ \"confirm_protected\": true }` or no body.",
+                );
+            }
+        }
+    };
+    let proposal = match state.store.memory_proposal(proposal_id.clone()).await {
+        Ok(Some(proposal)) => proposal,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                eggui_store::MEMORY_PROPOSAL_NOT_FOUND,
+                "That memory proposal was not found.",
+            );
+        }
+        Err(_) => return store_error(),
+    };
+    if proposal.bot_id != bot.id {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            eggui_store::MEMORY_PROPOSAL_NOT_FOUND,
+            "That memory proposal was not found.",
+        );
+    }
+    if proposal.status != "pending" {
+        return api_error(
+            StatusCode::CONFLICT,
+            eggui_store::MEMORY_PROPOSAL_RESOLVED,
+            "That proposal was already resolved.",
+        );
+    }
+    // Re-resolve the stored quote against the current branch: an edited or
+    // deleted message means the evidence no longer exists.
+    let detail = match state
+        .store
+        .get_conversation_branch(
+            bot.conversation_id.clone(),
+            proposal_branch(&state, &bot).await,
+        )
+        .await
+    {
+        Ok(Some(detail)) => detail,
+        Ok(None) => return store_error(),
+        Err(_) => return store_error(),
+    };
+    let Some(through) = detail
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "user")
+        .map(|message| message.id.clone())
+    else {
+        return api_error(
+            StatusCode::CONFLICT,
+            "quote_unresolved",
+            "The conversation no longer contains the evidence for this proposal.",
+        );
+    };
+    let Some((segments, _)) = crate::memory_quote::transcript_segments(&detail, &through) else {
+        return api_error(
+            StatusCode::CONFLICT,
+            "quote_unresolved",
+            "The conversation no longer contains the evidence for this proposal.",
+        );
+    };
+    let Some(resolution) = crate::memory_quote::resolve_quote(&proposal.evidence_quote, &segments)
+    else {
+        return api_error(
+            StatusCode::CONFLICT,
+            "quote_unresolved",
+            "The conversation no longer contains the evidence for this proposal.",
+        );
+    };
+    match state
+        .store
+        .apply_memory_proposal(
+            proposal_id,
+            request.confirm_protected,
+            resolution.role.to_owned(),
+        )
+        .await
+    {
+        Ok(memory_id) => {
+            changed(&state);
+            Json(serde_json::json!({
+                "status": "applied",
+                "memory_id": memory_id,
+                "evidence_role": resolution.role,
+            }))
+            .into_response()
+        }
+        Err(error) => proposal_error(error),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct RejectProposalRequest {
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// `POST /api/v1/bots/{id}/memory-proposals/{proposal_id}/reject` — the owner
+/// rejects one pending proposal. No memory is touched.
+pub(crate) async fn reject_memory_proposal_route(
+    State(state): State<AppState>,
+    AxumPath((id, proposal_id)): AxumPath<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let bot = match state.store.get_bot(id).await {
+        Ok(Some(bot)) => bot,
+        Ok(None) => return bot_not_found(),
+        Err(_) => return store_error(),
+    };
+    let request = if body.is_empty() {
+        RejectProposalRequest::default()
+    } else {
+        match serde_json::from_slice::<RejectProposalRequest>(&body) {
+            Ok(request) => request,
+            Err(_) => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_body",
+                    "Send `{ \"note\": \"...\" }` or no body.",
+                );
+            }
+        }
+    };
+    match state.store.memory_proposal(proposal_id.clone()).await {
+        Ok(Some(proposal)) if proposal.bot_id == bot.id => {}
+        Ok(_) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                eggui_store::MEMORY_PROPOSAL_NOT_FOUND,
+                "That memory proposal was not found.",
+            );
+        }
+        Err(_) => return store_error(),
+    }
+    match state
+        .store
+        .reject_memory_proposal(proposal_id, request.note)
+        .await
+    {
+        Ok(()) => {
+            changed(&state);
+            Json(serde_json::json!({ "status": "rejected" })).into_response()
+        }
+        Err(error) => proposal_error(error),
+    }
+}
+
+/// The branch a proposal's evidence came from. The bot has one conversation and
+/// one selected branch; the branch that holds the quoted message is the one to
+/// re-resolve against.
+async fn proposal_branch(state: &AppState, bot: &BotRecord) -> String {
+    state
+        .store
+        .get_conversation(bot.conversation_id.clone())
+        .await
+        .ok()
+        .flatten()
+        .map(|detail| detail.conversation.selected_branch_id)
+        .unwrap_or_default()
+}
+
+fn proposal_error(error: eggui_store::StoreError) -> Response {
+    let (status, code) = match error.0.as_str() {
+        eggui_store::MEMORY_PROPOSAL_NOT_FOUND => (StatusCode::NOT_FOUND, error.0.clone()),
+        eggui_store::MEMORY_PROPOSAL_RESOLVED => (StatusCode::CONFLICT, error.0.clone()),
+        eggui_store::MEMORY_PROPOSAL_NEEDS_CONFIRMATION => (StatusCode::CONFLICT, error.0.clone()),
+        eggui_store::MEMORY_PROPOSAL_TARGET_MISSING => (StatusCode::CONFLICT, error.0.clone()),
+        eggui_store::MEMORY_PROPOSAL_TARGET_SUPERSEDED => (StatusCode::CONFLICT, error.0.clone()),
+        eggui_store::MEMORY_PROPOSAL_TARGET_OUT_OF_SCOPE => (StatusCode::CONFLICT, error.0.clone()),
+        _ => (StatusCode::BAD_REQUEST, "memory_proposal_failed".to_owned()),
+    };
+    api_error(status, &code, &error.0)
 }
 
 /// `POST /api/v1/bots/{id}/dream` — enqueue a dream wake now. The queue
@@ -2002,6 +2364,7 @@ mod tests {
                 .charge_bot_call(
                     id.clone(),
                     format!("run-{call_index}"),
+                    eggui_store::BotWorkSource::Run,
                     call_index,
                     day.into(),
                     BotUsageCharge {
@@ -2095,6 +2458,7 @@ mod tests {
             .charge_bot_call(
                 id.clone(),
                 "run-1".into(),
+                eggui_store::BotWorkSource::Run,
                 1,
                 day.clone(),
                 BotUsageCharge::reported(Some(10), Some(5), None),
@@ -2106,6 +2470,7 @@ mod tests {
             .charge_bot_call(
                 id.clone(),
                 "run-1".into(),
+                eggui_store::BotWorkSource::Run,
                 2,
                 day.clone(),
                 BotUsageCharge::reported(None, None, None),
@@ -2877,7 +3242,11 @@ mod tests {
 
         state
             .store
-            .set_bot_continuity(bot.id.clone(), "Keep the release notes short.".into())
+            .set_bot_continuity(
+                bot.id.clone(),
+                "Keep the release notes short.".into(),
+                false,
+            )
             .await
             .unwrap();
         let detail = state

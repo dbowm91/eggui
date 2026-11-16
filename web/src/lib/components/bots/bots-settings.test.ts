@@ -267,6 +267,24 @@ describe('Settings Bots subsection', () => {
     expect(container.textContent).not.toContain('They are recorded but cannot be charged.');
   });
 
+  it('shows memory work tokens beside today’s usage', () => {
+    botsState.bots = [
+      bot({ id: 'a', name: 'Ada', memory_work_tokens_today: 1_800, memory_work_calls_today: 3 })
+    ];
+    const { container } = render(SettingsPage);
+
+    expect(container.textContent).toContain(
+      'Memory work: 1,800 tokens across 3 calls today. Already included above.'
+    );
+  });
+
+  it('hides memory work at zero and when the server omits it', () => {
+    botsState.bots = [bot({ id: 'b', name: 'Bea' })];
+    const { container } = render(SettingsPage);
+
+    expect(container.textContent).not.toContain('Memory work:');
+  });
+
   it('shows a temporary increase with its local expiry and applies a new one', async () => {
     const until = new Date(2026, 10, 14, 0, 0, 0).getTime();
     const row = bot({

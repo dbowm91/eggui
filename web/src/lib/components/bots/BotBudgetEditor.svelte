@@ -47,6 +47,23 @@
   const unmeteredCopy = $derived(
     `${unmeteredCalls.toLocaleString()} ${unmeteredCalls === 1 ? 'call' : 'calls'} reported no usage today. They are recorded but cannot be charged.`
   );
+  // Memory M009: extraction calls made on the bot's behalf are charged to its
+  // own ledger, so the memory share of today's usage is visible. Absent on a
+  // pre-M009 server, which charged nothing for memory work.
+  const memoryWorkTokens = $derived(
+    typeof bot.memory_work_tokens_today === 'number' &&
+      Number.isFinite(bot.memory_work_tokens_today)
+      ? Math.max(0, Math.trunc(bot.memory_work_tokens_today))
+      : 0
+  );
+  const memoryWorkCalls = $derived(
+    typeof bot.memory_work_calls_today === 'number' && Number.isFinite(bot.memory_work_calls_today)
+      ? Math.max(0, Math.trunc(bot.memory_work_calls_today))
+      : 0
+  );
+  const memoryWorkCopy = $derived(
+    `Memory work: ${formatTokenCount(memoryWorkTokens)} tokens across ${memoryWorkCalls.toLocaleString()} ${memoryWorkCalls === 1 ? 'call' : 'calls'} today. Already included above.`
+  );
 
   // The draft starts from the row the editor opened with; a successful save
   // refreshes the same value, so it never needs to chase later list refreshes.
@@ -105,6 +122,9 @@
     </p>
     {#if unmeteredCalls > 0}
       <p class="bot-budget-unmetered">{unmeteredCopy}</p>
+    {/if}
+    {#if memoryWorkCalls > 0}
+      <p class="bot-budget-memory">{memoryWorkCopy}</p>
     {/if}
     <form class="bot-budget-form" onsubmit={(event) => void saveBudget(event)} novalidate>
       <label class="field">
@@ -210,6 +230,7 @@
 
   .bot-budget-usage,
   .bot-budget-extra,
+  .bot-budget-memory,
   .bot-budget-unmetered {
     margin: 0;
     color: var(--muted);

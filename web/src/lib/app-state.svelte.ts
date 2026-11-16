@@ -819,6 +819,42 @@ export class AppState {
     return botsState.contextPreviewErrorFor(id);
   }
 
+  /** Bots M013: the owner's memory-proposal queue for one bot. */
+  memoryProposals(id: string) {
+    return botsState.memoryProposals(id);
+  }
+
+  memoryProposalsLoading(id: string): boolean {
+    return botsState.memoryProposalsAreLoading(id);
+  }
+
+  memoryProposalsError(id: string): string {
+    return botsState.memoryProposalsErrorFor(id);
+  }
+
+  memoryProposalStatus(id: string): 'pending' | 'applied' | 'rejected' | 'expired' {
+    return botsState.memoryProposalStatus(id);
+  }
+
+  async loadMemoryProposals(
+    id: string,
+    status: 'pending' | 'applied' | 'rejected' | 'expired' = 'pending'
+  ): Promise<void> {
+    return botsState.loadMemoryProposals(id, status);
+  }
+
+  async applyMemoryProposal(
+    id: string,
+    proposalId: string,
+    confirmProtected = false
+  ): Promise<boolean> {
+    return botsState.applyMemoryProposal(id, proposalId, confirmProtected);
+  }
+
+  async rejectMemoryProposal(id: string, proposalId: string): Promise<boolean> {
+    return botsState.rejectMemoryProposal(id, proposalId);
+  }
+
   /** Bots M010: the server's sentence after a refused model-binding save. */
   botModelError(id: string): string {
     return botsState.modelErrorFor(id);
@@ -2596,8 +2632,13 @@ export class AppState {
   }
 
   /** Bots M008: load the composed context the bot's next turn will use. */
-  async loadBotContextPreview(id: string, branchId = ''): Promise<void> {
-    return botsState.loadContextPreview(id, branchId);
+  async loadBotContextPreview(
+    id: string,
+    branchId = '',
+    profile: 'chat' | 'wake' = 'chat',
+    reason = ''
+  ): Promise<void> {
+    return botsState.loadContextPreview(id, branchId, profile, reason);
   }
 
   /**

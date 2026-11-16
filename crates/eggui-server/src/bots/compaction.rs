@@ -7,7 +7,7 @@ use std::{collections::HashSet, sync::Mutex, sync::OnceLock};
 use eggui_core::MessageRecord;
 use eggui_store::{BotRecord, ConversationSummaryRecord, SummaryUpdate};
 
-use super::brief::WAKE_BRIEF_MARKER;
+use super::brief::is_wake_brief;
 use crate::{AppState, message_text};
 
 /// The message count since the installed summary that triggers compaction.
@@ -50,6 +50,10 @@ pub(crate) async fn run(state: &AppState) {
         return;
     };
     for bot in bots.into_iter().filter(|bot| bot.state == "active") {
+        // Bots M013: a proposal whose target was deleted or superseded expires
+        // on the pass, so the owner's review queue never offers an apply that
+        // cannot succeed.
+        let _ = state.store.expire_memory_proposals(bot.id.clone()).await;
         let _ = compact_bot(state, &bot).await;
     }
 }
@@ -148,7 +152,7 @@ fn candidate_summary(
     for message in messages.iter().rev() {
         let content = message_text(&message.content_json);
         let content = content.trim();
-        if content.is_empty() || content.starts_with(WAKE_BRIEF_MARKER) {
+        if content.is_empty() || is_wake_brief(content) {
             continue;
         }
         let line = format!(

@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio::task;
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: i64 = 33;
+pub const SCHEMA_VERSION: i64 = 36;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -943,6 +943,13 @@ pub struct BotRecord {
     /// at the HTTP boundary like `usage_today`; a fresh row reads zero.
     #[serde(default)]
     pub unmetered_today: i64,
+    /// Memory M009: extraction tokens charged to this bot today, and how many
+    /// extraction calls they came from. Filled at the HTTP boundary beside
+    /// `usage_today`; a bot with no memory work reads zero.
+    #[serde(default)]
+    pub memory_work_tokens_today: i64,
+    #[serde(default)]
+    pub memory_work_calls_today: i64,
     /// Bots M003: the next wake the owner or the bot scheduled, for display.
     /// The wake queue, not this column, is the claim source.
     #[serde(default)]
@@ -1002,9 +1009,79 @@ fn default_bot_dream_hour() -> i64 {
 pub struct BotMemoryState {
     pub continuity: Option<String>,
     pub continuity_version: i64,
+    /// Bots M012: the note the current one replaced, with the instant it was
+    /// written. `None` until the second accepted write.
+    pub previous_continuity: Option<String>,
+    pub previous_continuity_at_ms: Option<i64>,
+    /// How many rewrites the shrink guard refused. A refusal changes no text.
+    pub continuity_refusals: i64,
     pub dream_hour: i64,
     pub last_dream_at_ms: Option<i64>,
     pub dream_token_cap: i64,
+}
+
+/// One owner-reviewable memory proposal from a bot's dream or wake.
+///
+/// The row is the audit trail: what was proposed, the verbatim quote it rests
+/// on, the message that quote resolved to, and who resolved it. Applying it
+/// inserts a new memory and supersedes the target; the proposal itself never
+/// becomes a memory.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MemoryProposal {
+    pub id: String,
+    pub bot_id: String,
+    pub folder_id: String,
+    pub action: String,
+    pub target_memory_id: Option<String>,
+    pub title: String,
+    pub content: String,
+    pub kind: String,
+    pub retrieval_keys: String,
+    pub entities: Vec<String>,
+    pub importance: i64,
+    pub confidence: f64,
+    pub evidence_quote: String,
+    pub evidence_message_id: Option<String>,
+    pub evidence_role: String,
+    pub rationale: String,
+    /// A protected target — owner-edited, pinned, sensitive or owner evidence —
+    /// needs an explicit confirmation before it can be superseded.
+    pub requires_owner: bool,
+    pub status: String,
+    pub content_hash: String,
+    pub created_at_ms: i64,
+    pub resolved_at_ms: Option<i64>,
+    pub resolution_note: Option<String>,
+}
+
+/// The candidate a proposal asks the owner to apply. Every field is validated
+/// by `create_memory_proposal`; a refused field never reaches the table.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NewMemoryProposal {
+    pub bot_id: String,
+    pub folder_id: String,
+    pub action: String,
+    #[serde(default)]
+    pub target_memory_id: Option<String>,
+    pub title: String,
+    pub content: String,
+    pub kind: String,
+    #[serde(default)]
+    pub retrieval_keys: Option<String>,
+    #[serde(default)]
+    pub entities: Vec<String>,
+    #[serde(default)]
+    pub importance: Option<i64>,
+    #[serde(default)]
+    pub confidence: Option<f64>,
+    pub evidence_quote: String,
+    #[serde(default)]
+    pub evidence_message_id: Option<String>,
+    #[serde(default)]
+    pub evidence_role: Option<String>,
+    pub rationale: String,
+    #[serde(default)]
+    pub requires_owner: bool,
 }
 
 impl BotRecord {
@@ -1060,6 +1137,32 @@ impl BotUsageSource {
             Self::Provider
         } else {
             Self::None
+        }
+    }
+}
+
+/// Which kind of work a bot ledger charge paid for. Memory M009 adds the
+/// extraction charge, so a provider call made on the bot's behalf is charged
+/// once to its budget, or recorded as an explicit unmetered call, instead of
+/// sitting silently outside it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BotWorkSource {
+    /// A model call the run itself made.
+    #[default]
+    Run,
+    /// The memory worker's extraction call for a bot conversation.
+    Extraction,
+    /// A future background worker's call.
+    Maintenance,
+}
+
+impl BotWorkSource {
+    /// The schema-34 column value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Run => "run",
+            Self::Extraction => "extraction",
+            Self::Maintenance => "maintenance",
         }
     }
 }
@@ -1144,6 +1247,11 @@ pub struct BotWakeRecord {
     /// other token is ignored, and the token is never part of the payload.
     #[serde(skip)]
     pub lease_token: i64,
+    /// Bots M012: one tool call other than `bot_schedule_wake` marked this wake
+    /// productive. The wake brief's outcomes section reads it, and the pacing
+    /// backoff already used it to decide whether a wake did any work.
+    #[serde(default)]
+    pub productive: bool,
 }
 
 /// Bots M009: the outcome of a fenced settle. `stale` is true only when the
@@ -1284,6 +1392,24 @@ pub struct BotUsageDay {
     pub model_calls: i64,
     #[serde(default)]
     pub unmetered_calls: i64,
+}
+
+/// One bot's memory-work charges for a local day. Memory M009: extraction is
+/// charged to the bot's own ledger under `work_source='extraction'`, so the
+/// budget can show what memory work cost without a second aggregate table.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BotMemoryWork {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cached_tokens: i64,
+    pub calls: i64,
+}
+
+impl BotMemoryWork {
+    /// The charged metric, matching `BotUsageCharge`: input plus output.
+    pub fn charged_tokens(&self) -> i64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
 }
 
 /// A durable `Usage` event whose charge row is missing. The run event sequence
@@ -1433,6 +1559,26 @@ pub const BOT_CHECK_WORKSPACE_INVALID: &str = "That workspace is not a check wor
 pub const MAX_BOT_CONTINUITY_BYTES: usize = 8192;
 pub const BOT_CONTINUITY_INVALID: &str =
     "The continuity note must be at most 8192 bytes. Shorten it and try again.";
+/// Bots M012: a note this long or longer is guarded against a collapse. A short
+/// note may shrink freely, because there is nothing substantial to lose.
+pub const BOT_CONTINUITY_SHRINK_FLOOR_BYTES: usize = 512;
+/// The stable code a refused rewrite returns. The message appends the previous
+/// and proposed byte counts so the owner and the model can see the collapse.
+pub const BOT_CONTINUITY_SHRINK_REFUSED: &str = "continuity_shrink_refused";
+
+// Bots M013 memory proposals. The model may propose; only the owner applies.
+pub const MEMORY_PROPOSAL_ACTIONS: [&str; 3] = ["supersede", "merge", "promote"];
+pub const MEMORY_PROPOSAL_STATUSES: [&str; 4] = ["pending", "applied", "rejected", "expired"];
+/// At most this many pending proposals per bot. A dream that proposes more is
+/// refused with a sentence, never silently dropped.
+pub const MAX_PENDING_MEMORY_PROPOSALS: i64 = 50;
+pub const MEMORY_PROPOSAL_PENDING_LIMIT: &str = "This bot already has 50 memory proposals waiting for the owner. Review them before proposing more.";
+pub const MEMORY_PROPOSAL_NOT_FOUND: &str = "proposal_not_found";
+pub const MEMORY_PROPOSAL_RESOLVED: &str = "proposal_resolved";
+pub const MEMORY_PROPOSAL_NEEDS_CONFIRMATION: &str = "proposal_needs_confirmation";
+pub const MEMORY_PROPOSAL_TARGET_MISSING: &str = "proposal_target_missing";
+pub const MEMORY_PROPOSAL_TARGET_SUPERSEDED: &str = "proposal_target_superseded";
+pub const MEMORY_PROPOSAL_TARGET_OUT_OF_SCOPE: &str = "proposal_target_out_of_scope";
 pub const BOT_DREAM_HOUR_INVALID: &str = "The dream hour must be a whole number between 0 and 23.";
 pub const DEFAULT_BOT_DREAM_HOUR: i64 = 3;
 pub const DEFAULT_BOT_DREAM_TOKEN_CAP: i64 = 5_000_000;
@@ -1690,7 +1836,7 @@ pub struct MemorySource {
     pub scope: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct MemorySnapshot {
     pub status: String,
     #[serde(default)]
@@ -3426,6 +3572,13 @@ impl Store {
         .await
     }
 
+    /// One memory by id, whatever its status. The proposal handler reads it to
+    /// check scope, activity and whether the target is protected.
+    pub async fn memory_item(&self, id: String) -> Result<Option<MemoryItem>, StoreError> {
+        self.call(move |connection| load_memory(connection, &id))
+            .await
+    }
+
     pub async fn delete_memory(&self, id: String) -> Result<bool, StoreError> {
         self.call(move |connection| {
             Ok(connection.execute("DELETE FROM memories WHERE id=?1", [&id])? == 1)
@@ -4727,6 +4880,7 @@ impl Store {
         &self,
         bot_id: String,
         run_id: String,
+        work_source: BotWorkSource,
         call_index: i64,
         day: String,
         usage: BotUsageCharge,
@@ -4752,10 +4906,11 @@ impl Store {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let inserted = transaction.execute(
-                "INSERT OR IGNORE INTO bot_usage_calls(bot_id,run_id,call_index,day,input_tokens,output_tokens,cached_tokens,usage_source,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                "INSERT OR IGNORE INTO bot_usage_calls(bot_id,run_id,work_source,call_index,day,input_tokens,output_tokens,cached_tokens,usage_source,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                 params![
                     bot_id,
                     run_id,
+                    work_source.as_str(),
                     call_index,
                     day,
                     input_tokens,
@@ -4860,6 +5015,67 @@ impl Store {
                 counts.insert(bot_id, count);
             }
             Ok(counts)
+        })
+        .await
+    }
+
+    /// One bot's memory-work charges for one local day.
+    pub async fn bot_memory_work(
+        &self,
+        bot_id: String,
+        day: String,
+    ) -> Result<BotMemoryWork, StoreError> {
+        self.call(move |connection| {
+            Ok(connection.query_row(
+                "SELECT COALESCE(SUM(input_tokens),0),COALESCE(SUM(output_tokens),0),
+                        COALESCE(SUM(cached_tokens),0),COUNT(*)
+                 FROM bot_usage_calls
+                 WHERE bot_id=?1 AND day=?2 AND work_source='extraction'",
+                params![bot_id, day],
+                |row| {
+                    Ok(BotMemoryWork {
+                        input_tokens: row.get(0)?,
+                        output_tokens: row.get(1)?,
+                        cached_tokens: row.get(2)?,
+                        calls: row.get(3)?,
+                    })
+                },
+            )?)
+        })
+        .await
+    }
+
+    /// Memory-work charges for every bot on one day, in one query, so the list
+    /// route never runs a query per row.
+    pub async fn bot_memory_work_by_bot(
+        &self,
+        day: String,
+    ) -> Result<HashMap<String, BotMemoryWork>, StoreError> {
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT bot_id,COALESCE(SUM(input_tokens),0),COALESCE(SUM(output_tokens),0),
+                        COALESCE(SUM(cached_tokens),0),COUNT(*)
+                 FROM bot_usage_calls
+                 WHERE day=?1 AND work_source='extraction'
+                 GROUP BY bot_id",
+            )?;
+            let rows = statement.query_map([&day], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    BotMemoryWork {
+                        input_tokens: row.get(1)?,
+                        output_tokens: row.get(2)?,
+                        cached_tokens: row.get(3)?,
+                        calls: row.get(4)?,
+                    },
+                ))
+            })?;
+            let mut work = HashMap::new();
+            for row in rows {
+                let (bot_id, charge) = row?;
+                work.insert(bot_id, charge);
+            }
+            Ok(work)
         })
         .await
     }
@@ -4986,30 +5202,32 @@ impl Store {
         self.call(move |connection| {
             Ok(connection
                 .query_row(
-                    "SELECT continuity,continuity_version,dream_hour,last_dream_at_ms,dream_token_cap FROM bots WHERE id=?1",
+                    &format!("SELECT {BOT_MEMORY_STATE_COLUMNS} FROM bots WHERE id=?1"),
                     [&id],
-                    |row| {
-                        Ok(BotMemoryState {
-                            continuity: row.get(0)?,
-                            continuity_version: row.get(1)?,
-                            dream_hour: row.get(2)?,
-                            last_dream_at_ms: row.get(3)?,
-                            dream_token_cap: row.get(4)?,
-                        })
-                    },
+                    row_bot_memory_state,
                 )
                 .optional()?)
         })
         .await
     }
 
-    /// Replace the continuity note. The text is accepted verbatim or refused;
-    /// it is never silently truncated. Every accepted write increments the
-    /// version so the owner and a wake can tell notes apart.
+    /// Replace the continuity note, keeping the note it replaces.
+    ///
+    /// The text is accepted verbatim or refused; it is never silently truncated.
+    /// Every accepted write rotates the current note into `previous_continuity`
+    /// in the same immediate transaction and increments the version, so the
+    /// owner and a wake can tell notes apart and a bad rewrite always has a
+    /// rollback point.
+    ///
+    /// Bots M012: a note of at least [`BOT_CONTINUITY_SHRINK_FLOOR_BYTES`] may
+    /// not be replaced by one smaller than half its size unless `allow_shrink`
+    /// is set. A refused write changes neither text and increments
+    /// `continuity_refusals`; the error carries both sizes.
     pub async fn set_bot_continuity(
         &self,
         id: String,
         text: String,
+        allow_shrink: bool,
     ) -> Result<Option<BotMemoryState>, StoreError> {
         if text.len() > MAX_BOT_CONTINUITY_BYTES {
             return Err(StoreError(BOT_CONTINUITY_INVALID.into()));
@@ -5017,29 +5235,384 @@ impl Store {
         self.call(move |connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let updated = transaction.execute(
-                "UPDATE bots SET continuity=?2,continuity_version=continuity_version+1,updated_at_ms=?3 WHERE id=?1",
-                params![id, text, now_ms()],
-            )?;
-            if updated == 0 {
+            let current: Option<(Option<String>, i64)> = transaction
+                .query_row(
+                    "SELECT continuity,continuity_version FROM bots WHERE id=?1",
+                    [&id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((current_note, _version)) = current else {
                 transaction.commit()?;
                 return Ok(None);
+            };
+            let previous_bytes = current_note.as_deref().map(str::len).unwrap_or(0);
+            // Half, not 60%: a rewrite that keeps a real summary but drops stale
+            // loops is normal. Only a collapse to under half is suspicious.
+            if !allow_shrink
+                && previous_bytes >= BOT_CONTINUITY_SHRINK_FLOOR_BYTES
+                && text.len().saturating_mul(2) < previous_bytes
+            {
+                transaction.execute(
+                    "UPDATE bots SET continuity_refusals=continuity_refusals+1,updated_at_ms=?2 WHERE id=?1",
+                    params![id, now_ms()],
+                )?;
+                transaction.commit()?;
+                return Err(StoreError(format!(
+                    "{BOT_CONTINUITY_SHRINK_REFUSED} previous_bytes={previous_bytes} proposed_bytes={}",
+                    text.len()
+                )));
             }
+            // SQLite evaluates every right-hand side against the pre-update row,
+            // so both the text and its timestamp rotate together.
+            transaction.execute(
+                "UPDATE bots SET previous_continuity=continuity,previous_continuity_at_ms=updated_at_ms,continuity=?2,continuity_version=continuity_version+1,updated_at_ms=?3 WHERE id=?1",
+                params![id, text, now_ms()],
+            )?;
             let state = transaction.query_row(
-                "SELECT continuity,continuity_version,dream_hour,last_dream_at_ms,dream_token_cap FROM bots WHERE id=?1",
+                &format!("SELECT {BOT_MEMORY_STATE_COLUMNS} FROM bots WHERE id=?1"),
                 [&id],
-                |row| {
-                    Ok(BotMemoryState {
-                        continuity: row.get(0)?,
-                        continuity_version: row.get(1)?,
-                        dream_hour: row.get(2)?,
-                        last_dream_at_ms: row.get(3)?,
-                        dream_token_cap: row.get(4)?,
-                    })
-                },
+                row_bot_memory_state,
             )?;
             transaction.commit()?;
             Ok(Some(state))
+        })
+        .await
+    }
+
+    /// Create one pending proposal, or return the pending row it duplicates.
+    ///
+    /// Validation is complete before the write: the action, the target's
+    /// presence (required for `supersede`/`merge`, forbidden for `promote`), the
+    /// candidate bounds and the 50-pending cap. The dedupe key is
+    /// `(bot_id, action, target, content_hash)` over pending rows, so a dream
+    /// that proposes the same thing twice coalesces instead of stacking.
+    pub async fn create_memory_proposal(
+        &self,
+        input: NewMemoryProposal,
+    ) -> Result<MemoryProposal, StoreError> {
+        if !MEMORY_PROPOSAL_ACTIONS.contains(&input.action.as_str()) {
+            return Err(StoreError("Unsupported memory proposal action.".into()));
+        }
+        if !MEMORY_KINDS.contains(&input.kind.as_str()) {
+            return Err(StoreError("Unsupported memory kind.".into()));
+        }
+        let target = input
+            .target_memory_id
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        match (input.action.as_str(), target.is_some()) {
+            ("promote", true) => {
+                return Err(StoreError(
+                    "A promotion must not name a target memory.".into(),
+                ));
+            }
+            ("supersede" | "merge", false) => {
+                return Err(StoreError(
+                    "A supersession or merge must name a target memory.".into(),
+                ));
+            }
+            _ => {}
+        }
+        let title = input.title.trim().to_owned();
+        if title.is_empty() || title.chars().count() > 200 {
+            return Err(StoreError("A memory proposal title is required.".into()));
+        }
+        let content = input.content.trim().to_owned();
+        if content.is_empty() || content.chars().count() > 4096 {
+            return Err(StoreError("A memory proposal needs content.".into()));
+        }
+        let rationale = input.rationale.trim().to_owned();
+        if rationale.is_empty() || rationale.chars().count() > 1_000 {
+            return Err(StoreError("A memory proposal needs a rationale.".into()));
+        }
+        let quote = input.evidence_quote.trim().to_owned();
+        if quote.is_empty() {
+            return Err(StoreError("A memory proposal needs evidence.".into()));
+        }
+        let role = input.evidence_role.unwrap_or_else(|| "unknown".into());
+        if !MEMORY_EVIDENCE_ROLES.contains(&role.as_str()) {
+            return Err(StoreError("Unsupported memory evidence role.".into()));
+        }
+        let entities = normalize_memory_entities(&input.entities)?;
+        let entities_json = serde_json::to_string(&entities)
+            .map_err(|_| StoreError("Memory proposal entities are invalid.".into()))?;
+        let importance = input.importance.unwrap_or(3).clamp(1, 5);
+        let confidence = input.confidence.unwrap_or(0.6).clamp(0.0, 1.0);
+        let retrieval_keys = input.retrieval_keys.unwrap_or_default().trim().to_owned();
+        let content_hash = memory_content_hash(&title, &content);
+        let bot_id = input.bot_id;
+        let folder_id = input.folder_id;
+        let action = input.action;
+        let kind = input.kind;
+        let evidence_message_id = input.evidence_message_id;
+        let requires_owner = i64::from(input.requires_owner);
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let existing: Option<String> = transaction
+                .query_row(
+                    "SELECT id FROM memory_proposals
+                     WHERE bot_id=?1 AND action=?2 AND coalesce(target_memory_id,'')=coalesce(?3,'')
+                       AND content_hash=?4 AND status='pending'",
+                    params![bot_id, action, target, content_hash],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(existing) = existing {
+                let proposal = load_memory_proposal(&transaction, &existing)?
+                    .ok_or_else(|| StoreError("Stored memory proposal disappeared.".into()))?;
+                transaction.commit()?;
+                return Ok(proposal);
+            }
+            let pending: i64 = transaction.query_row(
+                "SELECT COUNT(*) FROM memory_proposals WHERE bot_id=?1 AND status='pending'",
+                [&bot_id],
+                |row| row.get(0),
+            )?;
+            if pending >= MAX_PENDING_MEMORY_PROPOSALS {
+                return Err(StoreError(MEMORY_PROPOSAL_PENDING_LIMIT.into()));
+            }
+            // The bot's hidden folder must still exist; a deleted bot or folder
+            // is a settled refusal, not a retryable error.
+            let folder_exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM folders WHERE id=?1)",
+                [&folder_id],
+                |row| row.get(0),
+            )?;
+            if !folder_exists {
+                return Err(StoreError(PROJECT_DELETED.into()));
+            }
+            let id = Uuid::new_v4().to_string();
+            transaction.execute(
+                "INSERT INTO memory_proposals(id,bot_id,folder_id,action,target_memory_id,title,content,kind,retrieval_keys,entities_json,importance,confidence,evidence_quote,evidence_message_id,evidence_role,rationale,requires_owner,status,content_hash,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,'pending',?18,?19)",
+                params![
+                    id,
+                    bot_id,
+                    folder_id,
+                    action,
+                    target,
+                    title,
+                    content,
+                    kind,
+                    retrieval_keys,
+                    entities_json,
+                    importance,
+                    confidence,
+                    quote,
+                    evidence_message_id,
+                    role,
+                    rationale,
+                    requires_owner,
+                    content_hash,
+                    now_ms()
+                ],
+            )?;
+            let proposal = load_memory_proposal(&transaction, &id)?
+                .ok_or_else(|| StoreError("Stored memory proposal disappeared.".into()))?;
+            transaction.commit()?;
+            Ok(proposal)
+        })
+        .await
+    }
+
+    /// Proposals for one bot, newest first. `status` filters when given.
+    pub async fn list_memory_proposals(
+        &self,
+        bot_id: String,
+        status: Option<String>,
+        limit: i64,
+    ) -> Result<Vec<MemoryProposal>, StoreError> {
+        if let Some(status) = status.as_deref()
+            && !MEMORY_PROPOSAL_STATUSES.contains(&status)
+        {
+            return Err(StoreError("Unsupported memory proposal status.".into()));
+        }
+        let limit = limit.clamp(1, MAX_PENDING_MEMORY_PROPOSALS);
+        self.call(move |connection| {
+            let mut statement = connection.prepare(&format!(
+                "SELECT {MEMORY_PROPOSAL_COLUMNS} FROM memory_proposals
+                 WHERE bot_id=?1 AND (?2 IS NULL OR status=?2)
+                 ORDER BY created_at_ms DESC,rowid DESC LIMIT ?3"
+            ))?;
+            statement
+                .query_map(params![bot_id, status, limit], row_memory_proposal)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
+        .await
+    }
+
+    pub async fn memory_proposal(&self, id: String) -> Result<Option<MemoryProposal>, StoreError> {
+        self.call(move |connection| {
+            Ok(connection
+                .query_row(
+                    &format!("SELECT {MEMORY_PROPOSAL_COLUMNS} FROM memory_proposals WHERE id=?1"),
+                    [&id],
+                    row_memory_proposal,
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    /// Pending proposals for one bot. The Settings badge reads this.
+    pub async fn pending_memory_proposal_count(&self, bot_id: String) -> Result<i64, StoreError> {
+        self.call(move |connection| {
+            Ok(connection.query_row(
+                "SELECT COUNT(*) FROM memory_proposals WHERE bot_id=?1 AND status='pending'",
+                [&bot_id],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+    }
+
+    /// Apply one pending proposal as the owner.
+    ///
+    /// One immediate transaction: the proposal must still be pending, a
+    /// protected target needs `confirm_protected`, the target must still be an
+    /// active memory in the bot's folder, the new row is inserted, the target is
+    /// superseded (never deleted, never rewritten) and the proposal is marked
+    /// applied. Returns the new memory id.
+    pub async fn apply_memory_proposal(
+        &self,
+        id: String,
+        confirm_protected: bool,
+        evidence_role: String,
+    ) -> Result<String, StoreError> {
+        if !MEMORY_EVIDENCE_ROLES.contains(&evidence_role.as_str()) {
+            return Err(StoreError("Unsupported memory evidence role.".into()));
+        }
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some(proposal) = load_memory_proposal(&transaction, &id)? else {
+                return Err(StoreError(MEMORY_PROPOSAL_NOT_FOUND.into()));
+            };
+            if proposal.status != "pending" {
+                return Err(StoreError(MEMORY_PROPOSAL_RESOLVED.into()));
+            }
+            if proposal.requires_owner && !confirm_protected {
+                return Err(StoreError(MEMORY_PROPOSAL_NEEDS_CONFIRMATION.into()));
+            }
+            let mut supersede = None;
+            if let Some(target_id) = proposal.target_memory_id.as_deref() {
+                let target: Option<(String, String, Option<String>, String)> = transaction
+                    .query_row(
+                        "SELECT status,scope,folder_id,evidence_role FROM memories WHERE id=?1",
+                        [target_id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .optional()?;
+                let Some((status, scope, folder_id, target_role)) = target else {
+                    return Err(StoreError(MEMORY_PROPOSAL_TARGET_MISSING.into()));
+                };
+                if status != "active" {
+                    return Err(StoreError(MEMORY_PROPOSAL_TARGET_SUPERSEDED.into()));
+                }
+                if scope != "project" || folder_id.as_deref() != Some(proposal.folder_id.as_str()) {
+                    return Err(StoreError(MEMORY_PROPOSAL_TARGET_OUT_OF_SCOPE.into()));
+                }
+                // Assistant-derived evidence never displaces owner evidence,
+                // even when the owner applies it: the confirmation gate above is
+                // the only path that could, and it still keeps the roles apart.
+                if evidence_role == "assistant" && target_role != "assistant" {
+                    return Err(StoreError(
+                        "An assistant-derived proposal cannot supersede owner evidence.".into(),
+                    ));
+                }
+                // A merge records the duplicate reason the manager already
+                // labels; a supersession records a contradiction.
+                supersede = Some((
+                    target_id.to_owned(),
+                    if proposal.action == "merge" {
+                        "duplicate"
+                    } else {
+                        "contradicted"
+                    },
+                ));
+            }
+            let now = now_ms();
+            let new_id = Uuid::new_v4().to_string();
+            let content_hash = memory_content_hash(&proposal.title, &proposal.content);
+            transaction.execute(
+                "INSERT INTO memories(id,scope,folder_id,kind,title,content,retrieval_keys,confidence,importance,sensitivity,pinned,origin,status,valid_from_ms,valid_to_ms,superseded_by,source_conversation_id,source_message_id,source_run_id,source_label,source_excerpt,created_at_ms,updated_at_ms,last_used_at_ms,use_count,user_edited,content_hash,evidence_role) VALUES(?1,'project',?2,?3,?4,?5,?6,?7,?8,'normal',0,'inferred','active',?9,NULL,NULL,NULL,?10,NULL,?11,?12,?9,?9,NULL,0,0,?13,?14)",
+                params![
+                    new_id,
+                    proposal.folder_id,
+                    proposal.kind,
+                    proposal.title,
+                    proposal.content,
+                    proposal.retrieval_keys,
+                    proposal.confidence,
+                    proposal.importance,
+                    now,
+                    proposal.evidence_message_id,
+                    "Dream memory proposal, applied by the owner",
+                    proposal.evidence_quote,
+                    content_hash,
+                    evidence_role
+                ],
+            )?;
+            insert_memory_entities(&transaction, &new_id, &proposal.entities)?;
+            if let Some((target_id, reason)) = supersede {
+                transaction.execute(
+                    "UPDATE memories SET status='superseded',valid_to_ms=?2,superseded_by=?3,superseded_reason=?4,updated_at_ms=?2 WHERE id=?1",
+                    params![target_id, now, new_id, reason],
+                )?;
+            }
+            transaction.execute(
+                "UPDATE memory_proposals SET status='applied',resolved_at_ms=?2,resolution_note=?3 WHERE id=?1",
+                params![id, now, format!("applied as memory {new_id}")],
+            )?;
+            transaction.commit()?;
+            Ok(new_id)
+        })
+        .await
+    }
+
+    /// Reject one pending proposal. No memory is touched.
+    pub async fn reject_memory_proposal(
+        &self,
+        id: String,
+        note: Option<String>,
+    ) -> Result<(), StoreError> {
+        let note = bounded_optional(note, 500)?;
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some(proposal) = load_memory_proposal(&transaction, &id)? else {
+                return Err(StoreError(MEMORY_PROPOSAL_NOT_FOUND.into()));
+            };
+            if proposal.status != "pending" {
+                return Err(StoreError(MEMORY_PROPOSAL_RESOLVED.into()));
+            }
+            transaction.execute(
+                "UPDATE memory_proposals SET status='rejected',resolved_at_ms=?2,resolution_note=?3 WHERE id=?1",
+                params![id, now_ms(), note],
+            )?;
+            transaction.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Mark pending proposals whose target vanished or is no longer active as
+    /// expired. Returns how many changed. Called from the bot maintenance pass
+    /// and on demand by the list route.
+    pub async fn expire_memory_proposals(&self, bot_id: String) -> Result<u32, StoreError> {
+        self.call(move |connection| {
+            let changed = connection.execute(
+                "UPDATE memory_proposals SET status='expired',resolved_at_ms=?2,resolution_note='target_missing'
+                 WHERE bot_id=?1 AND status='pending'
+                   AND (target_memory_id IS NULL AND action IN ('supersede','merge')
+                        OR NOT EXISTS (SELECT 1 FROM memories m
+                                       WHERE m.id=memory_proposals.target_memory_id
+                                         AND m.status='active'))",
+                params![bot_id, now_ms()],
+            )?;
+            Ok(changed as u32)
         })
         .await
     }
@@ -5368,6 +5941,54 @@ impl Store {
                 .query_map(params![bot_id, limit], row_bot_wake)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Bots M012: the distinct tool labels each run recorded, in first-seen
+    /// order, at most three per run. The wake brief's outcomes section renders
+    /// them; a run with no `tool_activity` event is absent from the map.
+    ///
+    /// Labels are display strings the server wrote (for example "web search"),
+    /// never model text, so they cannot smuggle content into the brief.
+    pub async fn bot_wake_tool_labels(
+        &self,
+        run_ids: Vec<String>,
+    ) -> Result<HashMap<String, Vec<String>>, StoreError> {
+        const MAX_LABELS_PER_RUN: usize = 3;
+        if run_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.call(move |connection| {
+            let placeholders = (0..run_ids.len())
+                .map(|_| "?")
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut statement = connection.prepare(&format!(
+                "SELECT run_id,json_extract(event_json,'$.event.label') FROM run_events
+                 WHERE run_id IN ({placeholders})
+                   AND json_extract(event_json,'$.event.type')='tool_activity'
+                 ORDER BY run_id,sequence"
+            ))?;
+            let rows = statement.query_map(rusqlite::params_from_iter(run_ids.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })?;
+            let mut labels: HashMap<String, Vec<String>> = HashMap::new();
+            for row in rows {
+                let (run_id, label) = row?;
+                let Some(label) = label.map(|label| label.trim().to_owned()) else {
+                    continue;
+                };
+                if label.is_empty() {
+                    continue;
+                }
+                let entry = labels.entry(run_id).or_default();
+                if entry.len() >= MAX_LABELS_PER_RUN || entry.iter().any(|seen| seen == &label) {
+                    continue;
+                }
+                entry.push(label);
+            }
+            Ok(labels)
         })
         .await
     }
@@ -11368,6 +11989,20 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
             transaction.execute_batch(include_str!("../migrations/0033_bot_checks.sql"))?;
             migrated = 33;
         }
+        if migrated == 33 {
+            transaction.execute_batch(include_str!("../migrations/0034_bot_work_source.sql"))?;
+            migrated = 34;
+        }
+        if migrated == 34 {
+            transaction.execute_batch(include_str!(
+                "../migrations/0035_bot_continuity_history.sql"
+            ))?;
+            migrated = 35;
+        }
+        if migrated == 35 {
+            transaction.execute_batch(include_str!("../migrations/0036_memory_proposals.sql"))?;
+            migrated = 36;
+        }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
                 "No migration path exists for this database schema.".into(),
@@ -11855,6 +12490,58 @@ fn widget_parts_for_run(
     Ok(parts)
 }
 
+/// The 1-based positions a final assistant text cites with `[mem:n]`.
+///
+/// The scan is bounded and tolerant: a token that is not `[mem:` followed by
+/// digits and `]` is ignored, and so is one whose digits overflow. Duplicates
+/// are kept here so the caller can dedupe against item ids.
+fn memory_citation_positions(text: &str) -> Vec<usize> {
+    const PREFIX: &str = "[mem:";
+    let mut positions = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(PREFIX) {
+        let after = &rest[start + PREFIX.len()..];
+        let digits_end = after
+            .find(|character: char| !character.is_ascii_digit())
+            .unwrap_or(after.len());
+        if digits_end > 0
+            && after[digits_end..].starts_with(']')
+            && let Ok(position) = after[..digits_end].parse::<usize>()
+        {
+            positions.push(position);
+        }
+        rest = &after[digits_end..];
+    }
+    positions
+}
+
+/// The snapshot item ids a final text actually cited, in first-citation order.
+///
+/// The snapshot numbers its items positionally: the `n`th numbered source is
+/// `[mem:n]`. Summary sources carry a `summary:` id and are never numbered, so
+/// they are skipped. An out-of-range or repeated citation resolves once.
+fn cited_memory_item_ids(text: &str, snapshot: &MemorySnapshot) -> Vec<String> {
+    let numbered = snapshot
+        .items
+        .iter()
+        .filter(|item| item.kind != "summary")
+        .map(|item| item.id.as_str())
+        .collect::<Vec<_>>();
+    let mut cited: Vec<String> = Vec::new();
+    for position in memory_citation_positions(text) {
+        let Some(id) = position
+            .checked_sub(1)
+            .and_then(|index| numbered.get(index))
+        else {
+            continue;
+        };
+        if !cited.iter().any(|seen| seen == id) {
+            cited.push((*id).to_owned());
+        }
+    }
+    cited
+}
+
 fn commit_assistant_message(
     transaction: &rusqlite::Transaction<'_>,
     run_id: &str,
@@ -11908,16 +12595,28 @@ fn commit_assistant_message(
             .map(|value| value.len() <= MAX_MEMORY_SOURCES_BYTES)
             .unwrap_or(false)
         {
-            memory_part = Some((part, snapshot.item_ids.clone()));
+            memory_part = Some((part, snapshot));
         }
     }
-    if let Some((part, item_ids)) = memory_part {
+    if let Some((part, snapshot)) = memory_part {
         parts.push(part);
-        for item_id in item_ids.iter().take(64) {
-            transaction.execute(
-                "UPDATE memories SET last_used_at_ms=?2,use_count=use_count+1 WHERE id=?1",
-                params![item_id, now],
-            )?;
+        // Memory M009: `use_count` counts citations when the final text cites
+        // `[mem:n]`, and falls back to the legacy "every injected item" when it
+        // cites nothing. `last_used_at_ms` records exposure either way.
+        let cited = cited_memory_item_ids(content, &snapshot);
+        let reinforce_all = cited.is_empty();
+        for item_id in snapshot.item_ids.iter().take(64) {
+            if reinforce_all || cited.iter().any(|id| id == item_id) {
+                transaction.execute(
+                    "UPDATE memories SET last_used_at_ms=?2,use_count=use_count+1 WHERE id=?1",
+                    params![item_id, now],
+                )?;
+            } else {
+                transaction.execute(
+                    "UPDATE memories SET last_used_at_ms=?2 WHERE id=?1",
+                    params![item_id, now],
+                )?;
+            }
         }
     }
     if let Some(work) = work_trace_part(transaction, run_id, reasoning, run_started_at, now)? {
@@ -14205,6 +14904,8 @@ fn row_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotRecord> {
         allowance_today: 0,
         remaining_today: 0,
         unmetered_today: 0,
+        memory_work_tokens_today: 0,
+        memory_work_calls_today: 0,
         next_wake_at_ms: row.get(19)?,
         wake_cap_per_day: row.get(20)?,
         wakes_today: 0,
@@ -14228,7 +14929,67 @@ fn bot_select(where_clause: &str, order: &str) -> String {
 }
 
 /// The wake payload columns, in the exact order `row_bot_wake` reads them.
-const BOT_WAKE_COLUMNS: &str = "id,bot_id,trigger,reason,state,scheduled_for_ms,claimed_at_ms,started_at_ms,heartbeat_at_ms,finished_at_ms,run_id,error_code,error_message,created_at_ms,lease_token";
+const BOT_WAKE_COLUMNS: &str = "id,bot_id,trigger,reason,state,scheduled_for_ms,claimed_at_ms,started_at_ms,heartbeat_at_ms,finished_at_ms,run_id,error_code,error_message,created_at_ms,lease_token,productive";
+
+/// The proposal columns, in the exact order `row_memory_proposal` reads them.
+const MEMORY_PROPOSAL_COLUMNS: &str = "id,bot_id,folder_id,action,target_memory_id,title,content,kind,retrieval_keys,entities_json,importance,confidence,evidence_quote,evidence_message_id,evidence_role,rationale,requires_owner,status,content_hash,created_at_ms,resolved_at_ms,resolution_note";
+
+fn row_memory_proposal(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryProposal> {
+    let entities_json: String = row.get(9)?;
+    Ok(MemoryProposal {
+        id: row.get(0)?,
+        bot_id: row.get(1)?,
+        folder_id: row.get(2)?,
+        action: row.get(3)?,
+        target_memory_id: row.get(4)?,
+        title: row.get(5)?,
+        content: row.get(6)?,
+        kind: row.get(7)?,
+        retrieval_keys: row.get(8)?,
+        entities: serde_json::from_str(&entities_json).unwrap_or_default(),
+        importance: row.get(10)?,
+        confidence: row.get(11)?,
+        evidence_quote: row.get(12)?,
+        evidence_message_id: row.get(13)?,
+        evidence_role: row.get(14)?,
+        rationale: row.get(15)?,
+        requires_owner: row.get::<_, i64>(16)? != 0,
+        status: row.get(17)?,
+        content_hash: row.get(18)?,
+        created_at_ms: row.get(19)?,
+        resolved_at_ms: row.get(20)?,
+        resolution_note: row.get(21)?,
+    })
+}
+
+fn load_memory_proposal(
+    transaction: &rusqlite::Transaction<'_>,
+    id: &str,
+) -> Result<Option<MemoryProposal>, StoreError> {
+    Ok(transaction
+        .query_row(
+            &format!("SELECT {MEMORY_PROPOSAL_COLUMNS} FROM memory_proposals WHERE id=?1"),
+            [id],
+            row_memory_proposal,
+        )
+        .optional()?)
+}
+
+/// The continuity columns, in the exact order `row_bot_memory_state` reads them.
+const BOT_MEMORY_STATE_COLUMNS: &str = "continuity,continuity_version,previous_continuity,previous_continuity_at_ms,continuity_refusals,dream_hour,last_dream_at_ms,dream_token_cap";
+
+fn row_bot_memory_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotMemoryState> {
+    Ok(BotMemoryState {
+        continuity: row.get(0)?,
+        continuity_version: row.get(1)?,
+        previous_continuity: row.get(2)?,
+        previous_continuity_at_ms: row.get(3)?,
+        continuity_refusals: row.get(4)?,
+        dream_hour: row.get(5)?,
+        last_dream_at_ms: row.get(6)?,
+        dream_token_cap: row.get(7)?,
+    })
+}
 
 fn row_bot_wake(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotWakeRecord> {
     Ok(BotWakeRecord {
@@ -14247,6 +15008,7 @@ fn row_bot_wake(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotWakeRecord> {
         error_message: row.get(12)?,
         created_at_ms: row.get(13)?,
         lease_token: row.get(14)?,
+        productive: row.get::<_, i64>(15)? != 0,
     })
 }
 
@@ -20292,6 +21054,588 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn continuity_keeps_one_previous_note_and_refuses_a_collapse() {
+        let (_directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Ada".into())).await.unwrap();
+        let first = "v1: the owner works on compilers and prefers short updates.";
+        let second =
+            "v2: the owner works on compilers, prefers short updates, and the build is open.";
+        let state = store
+            .set_bot_continuity(bot.id.clone(), first.into(), false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.continuity.as_deref(), Some(first));
+        assert_eq!(state.continuity_version, 1);
+        assert_eq!(
+            state.previous_continuity, None,
+            "the first write has nothing to rotate"
+        );
+        assert_eq!(state.continuity_refusals, 0);
+
+        let state = store
+            .set_bot_continuity(bot.id.clone(), second.into(), false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.continuity_version, 2);
+        assert_eq!(state.previous_continuity.as_deref(), Some(first));
+        assert!(
+            state.previous_continuity_at_ms.is_some(),
+            "the rotation records when the replaced note was written"
+        );
+
+        // A 1,000-byte note collapsing to 300 bytes is refused by default.
+        let long = "x".repeat(1_000);
+        store
+            .set_bot_continuity(bot.id.clone(), long.clone(), false)
+            .await
+            .unwrap();
+        let refused = store
+            .set_bot_continuity(bot.id.clone(), "y".repeat(300), false)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.0.starts_with(BOT_CONTINUITY_SHRINK_REFUSED),
+            "{refused:?}"
+        );
+        assert!(refused.0.contains("previous_bytes=1000"), "{refused:?}");
+        assert!(refused.0.contains("proposed_bytes=300"), "{refused:?}");
+        let state = store
+            .bot_memory_state(bot.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.continuity.as_deref(), Some(long.as_str()));
+        assert_eq!(
+            state.continuity_version, 3,
+            "a refusal does not bump the version"
+        );
+        assert_eq!(state.continuity_refusals, 1);
+        assert_eq!(state.previous_continuity.as_deref(), Some(second));
+
+        // The same collapse is accepted when the caller says it is deliberate.
+        let state = store
+            .set_bot_continuity(bot.id.clone(), "y".repeat(300), true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.continuity_version, 4);
+        assert_eq!(state.continuity.as_deref(), Some("y".repeat(300).as_str()));
+        assert_eq!(state.previous_continuity.as_deref(), Some(long.as_str()));
+        assert_eq!(
+            state.continuity_refusals, 1,
+            "an allowed shrink is not a refusal"
+        );
+
+        // Below the floor a note may shrink freely: there is little to lose.
+        store
+            .set_bot_continuity(bot.id.clone(), "z".repeat(400), false)
+            .await
+            .unwrap();
+        let state = store
+            .set_bot_continuity(bot.id.clone(), "z".repeat(200), false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.continuity.as_deref(), Some("z".repeat(200).as_str()));
+
+        // The 8 KiB cap still refuses an oversized note, before any write.
+        let oversized = store
+            .set_bot_continuity(bot.id.clone(), "q".repeat(8_193), true)
+            .await
+            .unwrap_err();
+        assert_eq!(oversized.0, BOT_CONTINUITY_INVALID);
+        assert_eq!(
+            store
+                .bot_memory_state(bot.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .continuity
+                .as_deref(),
+            Some("z".repeat(200).as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn wake_tool_labels_are_distinct_and_capped_per_run() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let started = begin(&store, &conversation.id).await;
+        for (sequence, label) in [
+            (1, "web search"),
+            (2, "read file"),
+            (3, "web search"),
+            (4, "run check"),
+            (5, "fourth label"),
+        ] {
+            store
+                .append_event(event(
+                    &started.run.id,
+                    sequence,
+                    GenerationEventKind::ToolActivity {
+                        phase: "search".into(),
+                        label: label.into(),
+                        evidence_id: None,
+                        aspect_id: None,
+                    },
+                ))
+                .await
+                .unwrap();
+        }
+        let labels = store
+            .bot_wake_tool_labels(vec![started.run.id.clone(), "no-such-run".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            labels.get(&started.run.id).unwrap(),
+            &vec![
+                "web search".to_owned(),
+                "read file".to_owned(),
+                "run check".to_owned()
+            ],
+            "distinct, first-seen order, at most three"
+        );
+        assert!(!labels.contains_key("no-such-run"));
+        assert!(
+            store
+                .bot_wake_tool_labels(Vec::new())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    fn proposal(
+        bot: &BotRecord,
+        action: &str,
+        target: Option<&str>,
+        title: &str,
+    ) -> NewMemoryProposal {
+        NewMemoryProposal {
+            bot_id: bot.id.clone(),
+            folder_id: bot.folder_id.clone(),
+            action: action.into(),
+            target_memory_id: target.map(str::to_owned),
+            title: title.into(),
+            content: format!("{title} content."),
+            kind: "fact".into(),
+            retrieval_keys: None,
+            entities: Vec::new(),
+            importance: Some(4),
+            confidence: Some(0.7),
+            evidence_quote: "The owner said the portal migration lands in March.".into(),
+            evidence_message_id: Some("message-1".into()),
+            evidence_role: Some("owner".into()),
+            rationale: "A newer fact contradicts the stored one.".into(),
+            requires_owner: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn applying_a_proposal_supersedes_the_target_without_deleting_it() {
+        let (_directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Ada".into())).await.unwrap();
+        let target = store
+            .create_memory(memory_input(
+                "project",
+                Some(&bot.folder_id),
+                "fact",
+                "Portal migration",
+                "The portal migration lands in April.",
+                false,
+            ))
+            .await
+            .unwrap();
+        let created = store
+            .create_memory_proposal(proposal(
+                &bot,
+                "supersede",
+                Some(&target.id),
+                "Portal migration moved",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status, "pending");
+        assert!(
+            !created.requires_owner,
+            "a plain fact needs no confirmation"
+        );
+        assert_eq!(
+            store
+                .pending_memory_proposal_count(bot.id.clone())
+                .await
+                .unwrap(),
+            1
+        );
+
+        // The same candidate coalesces instead of stacking.
+        let again = store
+            .create_memory_proposal(proposal(
+                &bot,
+                "supersede",
+                Some(&target.id),
+                "Portal migration moved",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(again.id, created.id);
+        assert_eq!(
+            store
+                .pending_memory_proposal_count(bot.id.clone())
+                .await
+                .unwrap(),
+            1
+        );
+
+        let new_id = store
+            .apply_memory_proposal(created.id.clone(), false, "owner".into())
+            .await
+            .unwrap();
+        assert_ne!(new_id, target.id);
+        let memories = store.list_memories(MemoryQuery::default()).await.unwrap();
+        assert_eq!(memories.len(), 2, "the old row is kept, not deleted");
+        let old = memories.iter().find(|item| item.id == target.id).unwrap();
+        assert_eq!(old.status, "superseded");
+        assert_eq!(old.superseded_by.as_deref(), Some(new_id.as_str()));
+        assert!(old.valid_to_ms.is_some(), "the validity interval is closed");
+        // The reason is a column the item does not expose; read it directly.
+        let reason: String = open_connection(store.path())
+            .unwrap()
+            .query_row(
+                "SELECT superseded_reason FROM memories WHERE id=?1",
+                [&target.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reason, "contradicted");
+        let new = memories.iter().find(|item| item.id == new_id).unwrap();
+        assert_eq!(new.status, "active");
+        assert_eq!(new.origin, "inferred");
+        assert_eq!(new.evidence_role, "owner");
+        assert_eq!(
+            new.source_excerpt.as_deref(),
+            Some("The owner said the portal migration lands in March.")
+        );
+        assert_eq!(new.source_message_id.as_deref(), Some("message-1"));
+        let applied = store
+            .memory_proposal(created.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(applied.status, "applied");
+        assert!(applied.resolved_at_ms.is_some());
+        // Applying twice is refused rather than duplicating the row.
+        assert_eq!(
+            store
+                .apply_memory_proposal(created.id, false, "owner".into())
+                .await
+                .unwrap_err()
+                .0,
+            MEMORY_PROPOSAL_RESOLVED
+        );
+    }
+
+    #[tokio::test]
+    async fn a_protected_target_needs_confirmation_and_reject_touches_no_memory() {
+        let (_directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Ada".into())).await.unwrap();
+        let target = store
+            .create_memory(memory_input(
+                "project",
+                Some(&bot.folder_id),
+                "preference",
+                "Answer style",
+                "The owner prefers concise answers.",
+                false,
+            ))
+            .await
+            .unwrap();
+        // A manual write is owner evidence, so the proposal is flagged.
+        let mut input = proposal(&bot, "supersede", Some(&target.id), "Answer style changed");
+        input.requires_owner = true;
+        let created = store.create_memory_proposal(input).await.unwrap();
+        assert!(created.requires_owner);
+        assert_eq!(
+            store
+                .apply_memory_proposal(created.id.clone(), false, "owner".into())
+                .await
+                .unwrap_err()
+                .0,
+            MEMORY_PROPOSAL_NEEDS_CONFIRMATION
+        );
+        assert_eq!(
+            store
+                .list_memories(MemoryQuery::default())
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "a refused apply changes nothing"
+        );
+
+        store
+            .reject_memory_proposal(created.id.clone(), Some("Not this time.".into()))
+            .await
+            .unwrap();
+        let rejected = store
+            .memory_proposal(created.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rejected.status, "rejected");
+        assert_eq!(rejected.resolution_note.as_deref(), Some("Not this time."));
+        let memories = store.list_memories(MemoryQuery::default()).await.unwrap();
+        assert_eq!(memories.len(), 1);
+        assert_eq!(memories[0].status, "active");
+        // A resolved proposal cannot be applied afterwards.
+        assert_eq!(
+            store
+                .apply_memory_proposal(created.id, true, "owner".into())
+                .await
+                .unwrap_err()
+                .0,
+            MEMORY_PROPOSAL_RESOLVED
+        );
+    }
+
+    #[tokio::test]
+    async fn a_promotion_inserts_one_row_and_a_deleted_target_expires_the_proposal() {
+        let (_directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Ada".into())).await.unwrap();
+        let promotion = store
+            .create_memory_proposal(proposal(&bot, "promote", None, "Portal owner"))
+            .await
+            .unwrap();
+        assert!(promotion.target_memory_id.is_none());
+        let new_id = store
+            .apply_memory_proposal(promotion.id, false, "owner".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .list_memories(MemoryQuery::default())
+                .await
+                .unwrap()
+                .iter()
+                .filter(|item| item.id == new_id)
+                .count(),
+            1
+        );
+
+        let target = store
+            .create_memory(memory_input(
+                "project",
+                Some(&bot.folder_id),
+                "fact",
+                "Temporary fact",
+                "This fact will be deleted.",
+                false,
+            ))
+            .await
+            .unwrap();
+        let pending = store
+            .create_memory_proposal(proposal(&bot, "merge", Some(&target.id), "Merged fact"))
+            .await
+            .unwrap();
+        store.delete_memory(target.id.clone()).await.unwrap();
+        // The target is gone, so the proposal expires rather than applying.
+        assert_eq!(
+            store.expire_memory_proposals(bot.id.clone()).await.unwrap(),
+            1
+        );
+        let expired = store.memory_proposal(pending.id).await.unwrap().unwrap();
+        assert_eq!(expired.status, "expired");
+        assert_eq!(expired.resolution_note.as_deref(), Some("target_missing"));
+        assert_eq!(
+            store
+                .apply_memory_proposal(expired.id, false, "owner".into())
+                .await
+                .unwrap_err()
+                .0,
+            MEMORY_PROPOSAL_RESOLVED
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_proposals_are_capped_and_cascade_with_the_bot() {
+        let (_directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Ada".into())).await.unwrap();
+        for index in 0..MAX_PENDING_MEMORY_PROPOSALS {
+            store
+                .create_memory_proposal(proposal(
+                    &bot,
+                    "promote",
+                    None,
+                    &format!("Candidate {index}"),
+                ))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .create_memory_proposal(proposal(&bot, "promote", None, "One too many"))
+                .await
+                .unwrap_err()
+                .0,
+            MEMORY_PROPOSAL_PENDING_LIMIT
+        );
+        assert_eq!(
+            store
+                .pending_memory_proposal_count(bot.id.clone())
+                .await
+                .unwrap(),
+            MAX_PENDING_MEMORY_PROPOSALS
+        );
+        // Deleting the bot cascades its proposals.
+        store.delete_bot(bot.id.clone()).await.unwrap();
+        assert_eq!(
+            store.pending_memory_proposal_count(bot.id).await.unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn memory_citations_resolve_positionally_and_ignore_noise() {
+        assert_eq!(
+            memory_citation_positions("see [mem:2] and [mem:1]"),
+            vec![2, 1]
+        );
+        assert_eq!(memory_citation_positions("[mem:2][mem:2]"), vec![2, 2]);
+        assert!(memory_citation_positions("[mem:]").is_empty());
+        assert!(memory_citation_positions("[mem:x]").is_empty());
+        assert!(memory_citation_positions("[mem:2").is_empty());
+        assert!(memory_citation_positions("mem:2").is_empty());
+        assert!(memory_citation_positions("").is_empty());
+        // An overflowing index is ignored rather than panicking.
+        assert!(memory_citation_positions("[mem:99999999999999999999999]").is_empty());
+
+        let snapshot = MemorySnapshot {
+            status: "ok".into(),
+            items: vec![
+                MemorySource {
+                    id: "summary:conversation:chat".into(),
+                    title: "Conversation summary".into(),
+                    kind: "summary".into(),
+                    scope: "conversation".into(),
+                },
+                MemorySource {
+                    id: "memory-1".into(),
+                    title: "First".into(),
+                    kind: "fact".into(),
+                    scope: "project".into(),
+                },
+                MemorySource {
+                    id: "memory-2".into(),
+                    title: "Second".into(),
+                    kind: "fact".into(),
+                    scope: "project".into(),
+                },
+            ],
+            item_ids: vec![
+                "summary:conversation:chat".into(),
+                "memory-1".into(),
+                "memory-2".into(),
+            ],
+            ..Default::default()
+        };
+        // The summary is not numbered, so `[mem:1]` is the first real item.
+        assert_eq!(
+            cited_memory_item_ids("[mem:1] and [mem:2]", &snapshot),
+            vec!["memory-1".to_owned(), "memory-2".to_owned()]
+        );
+        assert_eq!(
+            cited_memory_item_ids("[mem:2] [mem:2] [mem:1]", &snapshot),
+            vec!["memory-2".to_owned(), "memory-1".to_owned()]
+        );
+        assert!(cited_memory_item_ids("[mem:3]", &snapshot).is_empty());
+        assert!(cited_memory_item_ids("[mem:0]", &snapshot).is_empty());
+        assert!(cited_memory_item_ids("no citation here", &snapshot).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_citing_answer_reinforces_only_the_items_it_cites() {
+        let (_directory, store) = new_store().await;
+        let mut ids = Vec::new();
+        for (index, title) in ["CITED-ONE", "CITED-TWO", "CITED-THREE"].iter().enumerate() {
+            let memory = store
+                .create_memory(memory_input(
+                    "global",
+                    None,
+                    "fact",
+                    title,
+                    &format!("Citation fixture number {index}."),
+                    false,
+                ))
+                .await
+                .unwrap();
+            ids.push(memory.id);
+        }
+        let conversation = store.create_conversation().await.unwrap();
+        let started = begin(&store, &conversation.id).await;
+        let snapshot = MemorySnapshot {
+            status: "ok".into(),
+            policy: Some("global".into()),
+            scope: Some("global".into()),
+            retrieval_version: MEMORY_RETRIEVAL_VERSION,
+            item_ids: ids.clone(),
+            items: ids
+                .iter()
+                .enumerate()
+                .map(|(index, id)| MemorySource {
+                    id: id.clone(),
+                    title: format!("CITED-{}", ["ONE", "TWO", "THREE"][index]),
+                    kind: "fact".into(),
+                    scope: "global".into(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        store
+            .set_run_memory_snapshot(started.run.id.clone(), Some(snapshot))
+            .await
+            .unwrap();
+        store
+            .append_event(event(
+                &started.run.id,
+                1,
+                GenerationEventKind::TextDelta {
+                    text: "Only the second item applies [mem:2].".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        store
+            .append_event(event(
+                &started.run.id,
+                2,
+                GenerationEventKind::Completed {
+                    finish_reason: None,
+                    final_text: None,
+                    research_paper: None,
+                    gaps: vec![],
+                },
+            ))
+            .await
+            .unwrap();
+        let stored = store.list_memories(MemoryQuery::default()).await.unwrap();
+        for memory in &stored {
+            let expected = if memory.id == ids[1] { 1 } else { 0 };
+            assert_eq!(
+                memory.use_count, expected,
+                "only the cited item is reinforced: {}",
+                memory.title
+            );
+            assert!(
+                memory.last_used_at_ms.is_some(),
+                "exposure is recorded for every injected item: {}",
+                memory.title
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn memory_export_import_round_trips_scope_provenance_and_snapshots() {
         let (_directory, store) = new_store().await;
         let folder = store.create_folder("Portal".into()).await.unwrap();
@@ -23518,7 +24862,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 33);
         let violations: i64 = store
             .call(|connection| {
                 Ok(connection.query_row(
@@ -23593,7 +24936,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 33);
         let violations: i64 = store
             .call(|connection| {
                 Ok(connection.query_row(
@@ -23763,7 +25105,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 33);
         let violations: i64 = store
             .call(|connection| {
                 Ok(connection.query_row(
@@ -24375,7 +25716,6 @@ mod tests {
                 .unwrap(),
             SCHEMA_VERSION
         );
-        assert_eq!(SCHEMA_VERSION, 33);
         let items = store.list_memories(MemoryQuery::default()).await.unwrap();
         assert_eq!(items.len(), 2, "no memory is lost by migration 0017");
         let active = items
@@ -26847,6 +28187,7 @@ mod tests {
                     .charge_bot_call(
                         bot.id.clone(),
                         "run-1".into(),
+                        BotWorkSource::Run,
                         call_index,
                         day.into(),
                         BotUsageCharge {
@@ -26891,6 +28232,7 @@ mod tests {
                 .charge_bot_call(
                     bot.id.clone(),
                     "run-1".into(),
+                    BotWorkSource::Run,
                     2,
                     day.into(),
                     BotUsageCharge {
@@ -26914,6 +28256,7 @@ mod tests {
             .charge_bot_call(
                 bot.id.clone(),
                 "run-2".into(),
+                BotWorkSource::Run,
                 1,
                 "2026-11-14".into(),
                 BotUsageCharge {
@@ -26976,6 +28319,7 @@ mod tests {
             .charge_bot_call(
                 bot.id.clone(),
                 run_id.clone(),
+                BotWorkSource::Run,
                 1,
                 "2026-11-13".into(),
                 BotUsageCharge {
@@ -27004,6 +28348,7 @@ mod tests {
             .charge_bot_call(
                 bot.id.clone(),
                 run_id.clone(),
+                BotWorkSource::Run,
                 2,
                 "2026-11-13".into(),
                 BotUsageCharge {
@@ -27048,6 +28393,7 @@ mod tests {
                 .charge_bot_call(
                     bot.id.clone(),
                     "run-1".into(),
+                    BotWorkSource::Run,
                     1,
                     day.into(),
                     BotUsageCharge::reported(Some(11), Some(7), None),
@@ -27060,6 +28406,7 @@ mod tests {
                 .charge_bot_call(
                     bot.id.clone(),
                     "run-1".into(),
+                    BotWorkSource::Run,
                     2,
                     day.into(),
                     BotUsageCharge::reported(None, None, None),
@@ -27073,6 +28420,7 @@ mod tests {
                 .charge_bot_call(
                     bot.id.clone(),
                     "run-1".into(),
+                    BotWorkSource::Run,
                     2,
                     day.into(),
                     BotUsageCharge::reported(None, None, None),
@@ -27086,6 +28434,7 @@ mod tests {
                 .charge_bot_call(
                     bot.id.clone(),
                     "run-1".into(),
+                    BotWorkSource::Run,
                     2,
                     day.into(),
                     BotUsageCharge::reported(Some(999), Some(999), None),
@@ -27140,6 +28489,7 @@ mod tests {
             .charge_bot_call(
                 bot.id,
                 "run-1".into(),
+                BotWorkSource::Run,
                 1,
                 "2026-11-13".into(),
                 BotUsageCharge {
@@ -27244,7 +28594,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 33);
         assert_eq!(
             source, "provider",
             "every pre-M007 charge came from provider-reported usage"
@@ -28987,6 +30336,266 @@ mod tests {
         migrations
     }
 
+    fn schema_through_thirty_three() -> Vec<&'static str> {
+        let mut migrations = schema_through_thirty_two();
+        migrations.push(include_str!("../migrations/0033_bot_checks.sql"));
+        migrations
+    }
+
+    #[tokio::test]
+    async fn bot_work_source_schema_34_upgrades_a_populated_schema_33_ledger() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v33.sqlite3");
+        let connection = open_connection(&path).unwrap();
+        for migration in schema_through_thirty_three() {
+            connection.execute_batch(migration).unwrap();
+        }
+        let before: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(before, 33, "the fixture stops one schema short");
+        let now = now_ms();
+        connection
+            .execute_batch(&format!(
+                "BEGIN;\
+                 INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id) VALUES('chat','Legacy chat',{now},{now},'branch');\
+                 INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES('branch','chat','Main',NULL,{now});\
+                 INSERT INTO bots(id,name,conversation_id,state,created_at_ms,updated_at_ms) VALUES('bot-legacy','Legacy','chat','active',{now},{now});\
+                 INSERT INTO bot_usage_calls(bot_id,run_id,call_index,day,input_tokens,output_tokens,cached_tokens,usage_source,created_at_ms) VALUES\
+                   ('bot-legacy','run-1',1,'2026-11-16',10,5,0,'provider',{now}),\
+                   ('bot-legacy','run-1',2,'2026-11-16',7,3,0,'none',{now});\
+                 INSERT INTO bot_usage_days(bot_id,day,input_tokens,output_tokens,cached_tokens,model_calls,updated_at_ms) VALUES('bot-legacy','2026-11-16',17,8,0,2,{now});\
+                 COMMIT;"
+            ))
+            .unwrap();
+        drop(connection);
+
+        let store = Store::open(path).await.unwrap();
+        assert!(store.integrity_check().await.unwrap());
+        let connection = open_connection(store.path()).unwrap();
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let mut statement = connection
+            .prepare(
+                "SELECT work_source,call_index,input_tokens,output_tokens,usage_source
+                 FROM bot_usage_calls ORDER BY call_index",
+            )
+            .unwrap();
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2, "no ledger row is lost");
+        assert_eq!(
+            rows,
+            vec![
+                ("run".to_owned(), 1, 10, 5, "provider".to_owned()),
+                ("run".to_owned(), 2, 7, 3, "none".to_owned()),
+            ],
+            "existing charges become run work with their counters and source intact"
+        );
+        drop(statement);
+        drop(connection);
+        let usage = store.list_bot_usage("bot-legacy".into(), 1).await.unwrap();
+        assert_eq!(usage[0].day, "2026-11-16");
+        assert_eq!(usage[0].input_tokens, 17);
+        assert_eq!(usage[0].output_tokens, 8);
+        assert_eq!(usage[0].model_calls, 2);
+        assert_eq!(usage[0].unmetered_calls, 1, "the day total is unchanged");
+        assert_eq!(
+            store
+                .bot_memory_work("bot-legacy".into(), "2026-11-16".into())
+                .await
+                .unwrap(),
+            BotMemoryWork::default(),
+            "a pre-M009 ledger has no memory work"
+        );
+
+        // The new key distinguishes work sources for the same run and index.
+        assert!(
+            store
+                .charge_bot_call(
+                    "bot-legacy".into(),
+                    "run-1".into(),
+                    BotWorkSource::Extraction,
+                    1,
+                    "2026-11-16".into(),
+                    BotUsageCharge::reported(Some(4), Some(2), None),
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .charge_bot_call(
+                    "bot-legacy".into(),
+                    "run-1".into(),
+                    BotWorkSource::Run,
+                    1,
+                    "2026-11-16".into(),
+                    BotUsageCharge::reported(Some(4), Some(2), None),
+                )
+                .await
+                .unwrap(),
+            "the run charge already exists"
+        );
+        let work = store
+            .bot_memory_work("bot-legacy".into(), "2026-11-16".into())
+            .await
+            .unwrap();
+        assert_eq!(work.calls, 1);
+        assert_eq!(work.charged_tokens(), 6);
+    }
+
+    fn schema_through_thirty_four() -> Vec<&'static str> {
+        let mut migrations = schema_through_thirty_three();
+        migrations.push(include_str!("../migrations/0034_bot_work_source.sql"));
+        migrations
+    }
+
+    #[tokio::test]
+    async fn bot_continuity_schema_35_upgrades_a_populated_schema_34_database() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v34.sqlite3");
+        let connection = open_connection(&path).unwrap();
+        for migration in schema_through_thirty_four() {
+            connection.execute_batch(migration).unwrap();
+        }
+        let before: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(before, 34, "the fixture stops one schema short");
+        let now = now_ms();
+        connection
+            .execute_batch(&format!(
+                "BEGIN;\
+                 INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id) VALUES('chat','Legacy chat',{now},{now},'branch');\
+                 INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES('branch','chat','Main',NULL,{now});\
+                 INSERT INTO bots(id,name,conversation_id,state,created_at_ms,updated_at_ms,continuity,continuity_version) VALUES('bot-legacy','Legacy','chat','active',{now},{now},'Legacy note',4);\
+                 COMMIT;"
+            ))
+            .unwrap();
+        drop(connection);
+
+        let store = Store::open(path).await.unwrap();
+        assert!(store.integrity_check().await.unwrap());
+        let connection = open_connection(store.path()).unwrap();
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        drop(connection);
+
+        let state = store
+            .bot_memory_state("bot-legacy".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.continuity.as_deref(), Some("Legacy note"));
+        assert_eq!(state.continuity_version, 4);
+        assert_eq!(state.previous_continuity, None, "no history before M012");
+        assert_eq!(state.previous_continuity_at_ms, None);
+        assert_eq!(state.continuity_refusals, 0);
+
+        // The first write after the upgrade has nothing to shrink from, so it is
+        // accepted and rotates the legacy note into the new column.
+        let next = store
+            .set_bot_continuity("bot-legacy".into(), "x".repeat(8_192), false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.continuity_version, 5);
+        assert_eq!(next.previous_continuity.as_deref(), Some("Legacy note"));
+        assert_eq!(next.continuity_refusals, 0);
+    }
+
+    fn schema_through_thirty_five() -> Vec<&'static str> {
+        let mut migrations = schema_through_thirty_four();
+        migrations.push(include_str!(
+            "../migrations/0035_bot_continuity_history.sql"
+        ));
+        migrations
+    }
+
+    #[tokio::test]
+    async fn memory_proposal_schema_36_upgrades_a_populated_schema_35_database() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v35.sqlite3");
+        let connection = open_connection(&path).unwrap();
+        for migration in schema_through_thirty_five() {
+            connection.execute_batch(migration).unwrap();
+        }
+        let before: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(before, 35, "the fixture stops one schema short");
+        let now = now_ms();
+        connection
+            .execute_batch(&format!(
+                "BEGIN;\
+                 INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id) VALUES('chat','Legacy chat',{now},{now},'branch');\
+                 INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES('branch','chat','Main',NULL,{now});\
+                 INSERT INTO bots(id,name,conversation_id,state,created_at_ms,updated_at_ms) VALUES('bot-legacy','Legacy','chat','active',{now},{now});\
+                 INSERT INTO folders(id,name,created_at_ms,memory_mode,pinned,icon,color,instructions,bot_id) VALUES('folder-legacy','Bot · Legacy',{now},'inherit_global',0,'sparkles','slate',NULL,'bot-legacy');\
+                 INSERT INTO memories(id,scope,folder_id,kind,title,content,retrieval_keys,confidence,importance,sensitivity,pinned,origin,status,valid_from_ms,valid_to_ms,superseded_by,source_conversation_id,source_message_id,source_run_id,source_label,source_excerpt,created_at_ms,updated_at_ms,last_used_at_ms,use_count,user_edited,content_hash,evidence_role) VALUES('memory-legacy','project','folder-legacy','fact','Legacy fact','A stored fact.','',0.9,3,'normal',0,'manual','active',{now},NULL,NULL,NULL,NULL,NULL,NULL,NULL,{now},{now},NULL,0,0,'legacy-hash','owner');\
+                 COMMIT;"
+            ))
+            .unwrap();
+        drop(connection);
+
+        let store = Store::open(path).await.unwrap();
+        assert!(store.integrity_check().await.unwrap());
+        let connection = open_connection(store.path()).unwrap();
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let table: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_proposals')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(table, "the proposal queue exists after the upgrade");
+        let index: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='memory_proposals_pending_dedupe')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(index, "the pending dedupe index exists");
+        drop(connection);
+        // The existing memory survives and the queue starts empty.
+        assert_eq!(
+            store
+                .list_memories(MemoryQuery::default())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .pending_memory_proposal_count("bot-legacy".into())
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
     #[tokio::test]
     async fn bot_check_schema_33_upgrades_a_populated_schema_32_database() {
         let directory = tempfile::tempdir().unwrap();
@@ -29040,7 +30649,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 33);
         assert_eq!(kind, "coding", "an existing workspace keeps the default");
         assert_eq!(index_count, 2);
         assert_eq!(violations, 0, "the additive migration keeps every FK valid");

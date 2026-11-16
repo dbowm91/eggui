@@ -5,7 +5,9 @@
 import {
   bots as fetchBots,
   botChecks as botChecksApi,
+  applyMemoryProposal as applyMemoryProposalApi,
   botContinuity as botContinuityApi,
+  botMemoryProposals as botMemoryProposalsApi,
   botContextPreview as botContextPreviewApi,
   botWakes as botWakesApi,
   createBot as createBotApi,
@@ -15,6 +17,7 @@ import {
   patchBot,
   patchBotCheck as patchBotCheckApi,
   pauseBot as pauseBotApi,
+  rejectMemoryProposal as rejectMemoryProposalApi,
   reenlistBot as reenlistBotApi,
   resumeBot as resumeBotApi,
   retireBot as retireBotApi,
@@ -24,6 +27,8 @@ import {
   type BotCheck,
   type BotCheckPatch,
   type BotContinuity,
+  type MemoryProposal,
+  type MemoryProposalList,
   type BotContextPreview,
   type BotRecord,
   type BotWakeRecord,
@@ -249,6 +254,16 @@ class BotsState {
   private contextPreviewRequests = new Map<string, number>();
   /** The branch each loaded preview used, so a workspace change refreshes it faithfully. */
   private contextPreviewBranches = new Map<string, string>();
+  /**
+   * Bots M013: the owner's memory-proposal review queue, keyed by bot id and
+   * filtered by status. The panel loads it on open; apply/reject refetch it.
+   */
+  proposalsByBot = $state<Record<string, MemoryProposalList>>({});
+  proposalsLoading = $state<Record<string, boolean>>({});
+  proposalsError = $state<Record<string, string>>({});
+  /** The status filter each loaded queue used, so a refresh is faithful. */
+  proposalStatusByBot = $state<Record<string, MemoryProposal['status']>>({});
+  private proposalRequests = new Map<string, number>();
   /** Bots M010: the server's plain sentence for a refused model binding. */
   modelError = $state<Record<string, string>>({});
   /** Wake pacing: the refusal sentence for a wake-ceiling save. */
@@ -426,6 +441,87 @@ class BotsState {
     return this.dreamHourError[id] ?? '';
   }
 
+  /** Bots M013: the loaded proposal queue for one bot, or null before a load. */
+  memoryProposals(id: string): MemoryProposalList | null {
+    return this.proposalsByBot[id] ?? null;
+  }
+
+  memoryProposalsAreLoading(id: string): boolean {
+    return this.proposalsLoading[id] === true;
+  }
+
+  memoryProposalsErrorFor(id: string): string {
+    return this.proposalsError[id] ?? '';
+  }
+
+  memoryProposalStatus(id: string): MemoryProposal['status'] {
+    return this.proposalStatusByBot[id] ?? 'pending';
+  }
+
+  /** Bots M013: load the owner's review queue for one status. */
+  async loadMemoryProposals(
+    botId: string,
+    status: MemoryProposal['status'] = 'pending'
+  ): Promise<void> {
+    const token = (this.proposalRequests.get(botId) ?? 0) + 1;
+    this.proposalRequests.set(botId, token);
+    this.proposalStatusByBot = { ...this.proposalStatusByBot, [botId]: status };
+    this.proposalsLoading = { ...this.proposalsLoading, [botId]: true };
+    try {
+      const payload = await botMemoryProposalsApi(botId, status);
+      if (this.proposalRequests.get(botId) !== token) return;
+      this.proposalsByBot = { ...this.proposalsByBot, [botId]: payload };
+      this.proposalsError = { ...this.proposalsError, [botId]: '' };
+    } catch (cause) {
+      if (this.proposalRequests.get(botId) !== token) return;
+      this.proposalsError = {
+        ...this.proposalsError,
+        [botId]: messageOf(cause, 'The memory proposals could not be loaded.')
+      };
+    } finally {
+      if (this.proposalRequests.get(botId) === token) {
+        this.proposalsLoading = { ...this.proposalsLoading, [botId]: false };
+      }
+    }
+  }
+
+  /** Bots M013: apply one proposal as the owner. A protected target is confirmed by the caller. */
+  async applyMemoryProposal(
+    botId: string,
+    proposalId: string,
+    confirmProtected = false
+  ): Promise<boolean> {
+    this.actionBusy = botId;
+    try {
+      await applyMemoryProposalApi(botId, proposalId, confirmProtected);
+      toasts.success('Memory proposal applied');
+      await this.loadMemoryProposals(botId, this.memoryProposalStatus(botId));
+      if (this.continuityPanelActive(botId)) await this.loadContinuity(botId);
+      return true;
+    } catch (cause) {
+      toasts.error(messageOf(cause, 'The memory proposal could not be applied.'));
+      return false;
+    } finally {
+      this.actionBusy = '';
+    }
+  }
+
+  /** Bots M013: reject one proposal. No memory is touched. */
+  async rejectMemoryProposal(botId: string, proposalId: string): Promise<boolean> {
+    this.actionBusy = botId;
+    try {
+      await rejectMemoryProposalApi(botId, proposalId);
+      toasts.success('Memory proposal rejected');
+      await this.loadMemoryProposals(botId, this.memoryProposalStatus(botId));
+      return true;
+    } catch (cause) {
+      toasts.error(messageOf(cause, 'The memory proposal could not be rejected.'));
+      return false;
+    } finally {
+      this.actionBusy = '';
+    }
+  }
+
   /**
    * Bots M004: load a bot's continuity note and summary diagnostics. The Memory
    * panel calls this when it opens; a failed refresh keeps the last payload.
@@ -458,14 +554,22 @@ class BotsState {
    * The Context panel calls this when it opens or the branch changes; a failed
    * refresh keeps the last payload and never blocks a send.
    */
-  async loadContextPreview(botId: string, branchId = ''): Promise<void> {
+  async loadContextPreview(
+    botId: string,
+    branchId = '',
+    profile: 'chat' | 'wake' = 'chat',
+    reason = ''
+  ): Promise<void> {
     const branch = branchId.trim();
     const token = (this.contextPreviewRequests.get(botId) ?? 0) + 1;
     this.contextPreviewRequests.set(botId, token);
     this.contextPreviewBranches.set(botId, branch);
     this.contextPreviewLoading = { ...this.contextPreviewLoading, [botId]: true };
     try {
-      const payload = await botContextPreviewApi(botId, branch || undefined);
+      const payload = await botContextPreviewApi(botId, branch || undefined, {
+        profile,
+        reason: reason.trim()
+      });
       if (this.contextPreviewRequests.get(botId) !== token) return;
       this.contextPreviewByBot = { ...this.contextPreviewByBot, [botId]: payload };
       this.contextPreviewError = { ...this.contextPreviewError, [botId]: '' };
@@ -506,6 +610,7 @@ class BotsState {
     void this.refreshLoadedChecks();
     void this.refreshLoadedContinuity();
     void this.refreshLoadedPreviews();
+    void this.refreshLoadedProposals();
   }
 
   private async refreshLoadedPreviews(): Promise<void> {
@@ -527,6 +632,15 @@ class BotsState {
     const botIds = Object.keys(this.checksByBot);
     if (!botIds.length) return;
     await Promise.all(botIds.map(id => this.loadChecks(id)));
+  }
+
+  /** Bots M013: only a panel that has already loaded a queue refetches it. */
+  private async refreshLoadedProposals(): Promise<void> {
+    const botIds = Object.keys(this.proposalsByBot);
+    if (!botIds.length) return;
+    await Promise.all(
+      botIds.map(id => this.loadMemoryProposals(id, this.memoryProposalStatus(id)))
+    );
   }
 
   private async refreshLoadedContinuity(): Promise<void> {

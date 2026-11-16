@@ -140,6 +140,79 @@ afterEach(() => {
 });
 
 describe('Bot context panel', () => {
+  it('switches to the wake profile, which carries the outcomes section', async () => {
+    const wakePreview = preview({
+      context_profile: 'wake',
+      budget_bytes: 69_632,
+      sections: [
+        {
+          section: 'summary',
+          bytes: 2_048,
+          cap_bytes: 8_192,
+          truncated: false,
+          detail: 'Installed summary v3.'
+        },
+        {
+          section: 'continuity',
+          bytes: 1_024,
+          cap_bytes: 8_192,
+          truncated: false,
+          detail: 'Continuity note v2.'
+        },
+        {
+          section: 'outcomes',
+          bytes: 512,
+          cap_bytes: 2_048,
+          truncated: false,
+          detail: '2 terminal wakes after the continuity note, up to 8 / 2 KiB.'
+        },
+        {
+          section: 'tail',
+          bytes: 8_192,
+          cap_bytes: 40_960,
+          truncated: false,
+          detail: '40 messages after the summary watermark.'
+        },
+        {
+          section: 'memory',
+          bytes: 3_072,
+          cap_bytes: 12_288,
+          truncated: false,
+          detail: 'One memory item.'
+        }
+      ]
+    });
+    vi.mocked(api.botContextPreview).mockResolvedValue(wakePreview);
+    openBotConversation();
+    render(ContextPanel);
+
+    const panel = screen.getByRole('tabpanel', { name: 'Bot context' });
+    await within(panel).findByText('Recent tail');
+    const wake = panel.querySelector('[data-context-profile="wake"]') as HTMLButtonElement;
+    await fireEvent.click(wake);
+
+    await vi.waitFor(() =>
+      expect(api.botContextPreview).toHaveBeenCalledWith('b1', 'branch-1', {
+        profile: 'wake',
+        reason: ''
+      })
+    );
+    const outcomes = await vi.waitFor(() => {
+      const section = panel.querySelector('[data-context-section="outcomes"]') as HTMLElement;
+      expect(section).toBeTruthy();
+      return section;
+    });
+    expect(within(outcomes).getByText('Recent outcomes')).toBeTruthy();
+    expect(within(outcomes).getByText('512 B of 2 KiB')).toBeTruthy();
+    expect(within(outcomes).getByText(/2 terminal wakes/)).toBeTruthy();
+    // The order is the composition order, not the arrival order.
+    expect(
+      Array.from(panel.querySelectorAll('[data-context-section]')).map(section =>
+        section.getAttribute('data-context-section')
+      )
+    ).toEqual(['summary', 'continuity', 'outcomes', 'tail', 'memory']);
+  });
+
   it('renders every section with its bytes against its cap, the truncation marker and the versions', async () => {
     openBotConversation();
     render(ContextPanel);
@@ -152,7 +225,10 @@ describe('Bot context panel', () => {
     expect(panel.textContent).toContain('conversation');
 
     await within(panel).findByText('Recent tail');
-    expect(api.botContextPreview).toHaveBeenCalledWith('b1', 'branch-1');
+    expect(api.botContextPreview).toHaveBeenCalledWith('b1', 'branch-1', {
+      profile: 'chat',
+      reason: ''
+    });
 
     const summary = panel.querySelector('[data-context-section="summary"]') as HTMLElement;
     expect(within(summary).getByText('Summary')).toBeTruthy();

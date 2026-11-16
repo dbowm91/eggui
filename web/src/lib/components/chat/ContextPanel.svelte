@@ -27,22 +27,32 @@
 
   const sectionLabels: Record<BotContextSectionName, string> = {
     summary: 'Summary',
-    tail: 'Recent tail',
     continuity: 'Continuity note',
+    outcomes: 'Recent outcomes',
+    tail: 'Recent tail',
     memory: 'Memory'
   };
 
-  // Opening the panel, or switching branch, is the only moment it fetches. A
-  // failed refresh keeps the last preview and never blocks a send. The load
-  // updates preview state, so it is untracked: reading and writing the same
-  // record inside a tracked effect would re-trigger it.
+  // Bots M012: a wake composes a different shape than an owner turn — it
+  // retrieves against its trigger and reason, and it carries the outcomes
+  // section. The panel defaults to the owner turn, which is the next run the
+  // owner will actually send.
+  let profile = $state<'chat' | 'wake'>('chat');
+  let wakeReason = $state('');
+
+  // Opening the panel, switching branch or switching profile is the only moment
+  // it fetches. A failed refresh keeps the last preview and never blocks a
+  // send. The load updates preview state, so it is untracked: reading and
+  // writing the same record inside a tracked effect would re-trigger it.
   $effect(() => {
     const panel = app.contextPanel;
     const id = botId;
     const branch = branchId;
+    const selected = profile;
+    const reason = wakeReason;
     if (panel !== 'bot-context' || !id) return;
     untrack(() => {
-      void app.loadBotContextPreview(id, branch);
+      void app.loadBotContextPreview(id, branch, selected, reason);
     });
   });
 
@@ -186,6 +196,41 @@
         {#if !bot}
           <p class="hint">This conversation is not a bot chat.</p>
         {:else}
+          <div class="bot-context-profile" role="group" aria-label="Context profile">
+            <button
+              type="button"
+              class="btn btn--sm"
+              class:btn--ghost={profile !== 'chat'}
+              aria-pressed={profile === 'chat'}
+              data-context-profile="chat"
+              onclick={() => (profile = 'chat')}
+            >
+              Owner turn
+            </button>
+            <button
+              type="button"
+              class="btn btn--sm"
+              class:btn--ghost={profile !== 'wake'}
+              aria-pressed={profile === 'wake'}
+              data-context-profile="wake"
+              onclick={() => (profile = 'wake')}
+            >
+              Wake
+            </button>
+          </div>
+          {#if profile === 'wake'}
+            <label class="field bot-context-reason">
+              <span>Wake reason (used for retrieval)</span>
+              <input
+                class="input"
+                type="text"
+                maxlength="2000"
+                placeholder="What this wake is about"
+                aria-label="Wake reason for the context preview"
+                bind:value={wakeReason}
+              />
+            </label>
+          {/if}
           {#if botPreviewError}
             <p class="error-text" role="alert">{botPreviewError}</p>
             <div class="inline-actions">

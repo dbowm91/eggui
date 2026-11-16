@@ -1,4 +1,6 @@
 /target
+/node_modules
+/.worktrees
 /web/node_modules
 /web/build
 /web/dist

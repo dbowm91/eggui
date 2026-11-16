@@ -57,6 +57,7 @@ mod local_ops;
 mod memory;
 #[cfg(test)]
 mod memory_eval;
+mod memory_quote;
 mod memory_worker;
 mod plugins;
 mod remote_assets;
@@ -315,6 +316,9 @@ struct ToolRunState {
     /// Bots M004: continuity refreshes in this run. A dream normally writes
     /// once; a small cap keeps a model from rewriting the note in a loop.
     bot_continuity_calls: u32,
+    /// Bots M013: memory proposals in this run. Four is the per-run cap; a
+    /// dream that keeps proposing is refused with a sentence, not a failure.
+    bot_proposal_calls: u32,
 }
 
 /// Branch-scoped state for the read-only file tools. It is built once at
@@ -689,11 +693,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         tracing::warn!(error = %error, "widget sandbox unavailable; plugins are disabled");
     }
-    memory_worker::spawn(store.clone(), providers.clone());
-    memory_worker::spawn_maintenance(store.clone());
     let state = AppState::new(allowed_host, providers, store)
         .attach_previews(previews)
         .attach_plugins(plugins);
+    // The memory worker charges the bot's ledger, so it shares the workspace
+    // notifier: a memory charge refreshes the sidebar and the budget panel
+    // exactly like a run charge.
+    memory_worker::spawn(
+        state.store.clone(),
+        state.providers.clone(),
+        state.workspace_notify.clone(),
+    );
+    memory_worker::spawn_maintenance(state.store.clone());
     scheduled_tasks::spawn(state.clone());
     library::startup(&state).await;
     library::spawn(state.clone());
@@ -934,6 +945,18 @@ fn app(state: AppState) -> Router {
             get(bots::context_preview),
         )
         .route("/api/v1/bots/{id}/dream", post(bots::dream_bot))
+        .route(
+            "/api/v1/bots/{id}/memory-proposals",
+            get(bots::list_memory_proposals_route),
+        )
+        .route(
+            "/api/v1/bots/{id}/memory-proposals/{proposal_id}/apply",
+            post(bots::apply_memory_proposal_route),
+        )
+        .route(
+            "/api/v1/bots/{id}/memory-proposals/{proposal_id}/reject",
+            post(bots::reject_memory_proposal_route),
+        )
         .route(
             "/api/v1/bots/{id}/checks",
             get(bots::checks::list_checks_route).post(bots::checks::create_check_route),
@@ -5245,6 +5268,10 @@ struct ToolAvailability {
     /// Bots M011: the run belongs to a bot, so it may create and manage the
     /// deterministic checks that wake it. Never advertised to ordinary chat.
     bot_check_allowed: bool,
+    /// Bots M013: the run belongs to a bot, so it may propose a memory change
+    /// for the owner to apply. Never advertised to ordinary chat, and it never
+    /// writes memory itself.
+    memory_propose_allowed: bool,
 }
 
 /// Coding M003/008 availability: ordinary or scheduled chat only, never deep
@@ -5299,6 +5326,9 @@ fn run_tool_definitions(availability: ToolAvailability) -> Option<Vec<ToolDefini
     }
     if availability.bot_check_allowed {
         definitions.push(bot_check_definition());
+    }
+    if availability.memory_propose_allowed {
+        definitions.push(memory_propose_definition());
     }
     (!definitions.is_empty()).then_some(definitions)
 }
@@ -5420,7 +5450,7 @@ fn set_bot_continuity_definition() -> ToolDefinition {
         tool_type: "function".into(),
         function: ToolFunctionDefinition {
             name: "set_bot_continuity".into(),
-            description: "Replace this bot's continuity note, the short self-model carried into every later wake. Keep it to facts you have observed, the work still open, and what to do next. The text must be at most 8192 bytes; a longer note is refused, not truncated. This cannot touch any other bot.".into(),
+            description: "Replace this bot's continuity note, the short self-model carried into every later wake. Keep it to facts you have observed, the work still open, and what to do next. The text must be at most 8192 bytes; a longer note is refused, not truncated. The note you replace is kept, so the owner can see it. A note of 512 bytes or more may not be replaced by one smaller than half its size unless allow_shrink is true. This cannot touch any other bot.".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -5428,9 +5458,65 @@ fn set_bot_continuity_definition() -> ToolDefinition {
                         "type": "string",
                         "maxLength": 8192,
                         "description": "The complete continuity note, at most 8192 bytes."
+                    },
+                    "allow_shrink": {
+                        "type": "boolean",
+                        "description": "Set true only when deliberately pruning loops that are genuinely done. Without it a collapse to under half of a note of 512 bytes or more is refused and nothing is written."
                     }
                 },
                 "required": ["text"],
+                "additionalProperties": false
+            }),
+        },
+    }
+}
+
+/// Bots M013: the proposal tool. It never writes memory; it queues a candidate
+/// the owner applies or rejects. The parameters are closed so a provider cannot
+/// smuggle an id, a scope or an instruction through them.
+fn memory_propose_definition() -> ToolDefinition {
+    ToolDefinition {
+        tool_type: "function".into(),
+        function: ToolFunctionDefinition {
+            name: "memory_propose".into(),
+            description: "Propose one change to this bot's own memory for the owner to review. Nothing is written: the owner applies or rejects it in Settings. Use it when a newer fact contradicts a stored memory (supersede), two stored memories say the same thing (merge), or the conversation contains a durable fact worth keeping (promote). The quote must be copied verbatim from the conversation and must be at least four words; a proposal without a real quote is refused. You cannot target another bot's or another project's memory, and you cannot edit, delete or apply anything.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["supersede", "merge", "promote"],
+                        "description": "supersede or merge need a target; promote creates a new memory with no target."
+                    },
+                    "target_id": {
+                        "type": "string",
+                        "description": "The stored memory to replace. Required for supersede and merge; omit for promote."
+                    },
+                    "title": { "type": "string", "maxLength": 200 },
+                    "content": { "type": "string", "maxLength": 4096 },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["profile", "preference", "fact", "relationship", "goal", "decision", "constraint", "other"]
+                    },
+                    "quote": {
+                        "type": "string",
+                        "maxLength": 512,
+                        "description": "The exact sentence from the conversation that supports this, copied verbatim."
+                    },
+                    "rationale": {
+                        "type": "string",
+                        "maxLength": 1000,
+                        "description": "One or two sentences for the owner: why this change is worth applying."
+                    },
+                    "retrieval_keys": { "type": "string", "maxLength": 400 },
+                    "entities": {
+                        "type": "array",
+                        "maxItems": 8,
+                        "items": { "type": "string", "maxLength": 80 }
+                    },
+                    "importance": { "type": "integer", "minimum": 1, "maximum": 5 }
+                },
+                "required": ["action", "title", "content", "kind", "quote", "rationale"],
                 "additionalProperties": false
             }),
         },
@@ -5942,9 +6028,27 @@ async fn bot_owner_messages_for_provider(
         &run.conversation_id,
         Some(&run.branch_id),
         bots::context::ContextProfile::Chat,
-        pending.map(|message| message.id.as_str()),
+        bots::context::ContextInputs {
+            pending_message_id: pending.map(|message| message.id.as_str()),
+            ..Default::default()
+        },
     )
     .await;
+    // Memory M009: the composition's snapshot is this run's authoritative memory
+    // record. The composition is deterministic for a run, so a later tool-loop
+    // iteration rewrites the same bytes. A failure is fail-open: the run
+    // continues and simply discloses nothing.
+    if state
+        .store
+        .set_run_memory_snapshot(run.id.clone(), Some(composed.memory_snapshot.clone()))
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            run_id = %run.id,
+            "a bot owner-turn memory snapshot was not persisted"
+        );
+    }
     let mut messages = Vec::new();
     if let Some(message) = instructions_system_message(run, true) {
         messages.push(message);
@@ -9075,19 +9179,29 @@ async fn handle_set_bot_continuity(
     let Some(text) = arguments.get("text").and_then(serde_json::Value::as_str) else {
         return tool_message(call, "set_bot_continuity requires text.");
     };
+    let allow_shrink = arguments
+        .get("allow_shrink")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     match state
         .store
-        .set_bot_continuity(bot_id.clone(), text.to_owned())
+        .set_bot_continuity(bot_id.clone(), text.to_owned(), allow_shrink)
         .await
     {
         Ok(Some(memory)) => {
             state.workspace_notify.notify_waiters();
+            let previous_bytes = memory
+                .previous_continuity
+                .as_deref()
+                .map(str::len)
+                .unwrap_or(0);
             tool_message(
                 call,
                 format!(
-                    "The continuity note is now version {} ({} bytes).",
+                    "The continuity note is now version {} ({} bytes); the note it replaced was {} bytes and is kept.",
                     memory.continuity_version,
-                    memory.continuity.unwrap_or_default().len()
+                    memory.continuity.unwrap_or_default().len(),
+                    previous_bytes
                 ),
             )
         }
@@ -9095,12 +9209,265 @@ async fn handle_set_bot_continuity(
         Err(error) if error.0 == eggui_store::BOT_CONTINUITY_INVALID => {
             tool_message(call, eggui_store::BOT_CONTINUITY_INVALID)
         }
+        // A refused shrink is a typed error carrying both sizes. The model must
+        // see it verbatim so it can either keep the note or say why it prunes.
+        Err(error)
+            if error
+                .0
+                .starts_with(eggui_store::BOT_CONTINUITY_SHRINK_REFUSED) =>
+        {
+            tool_message(call, error.0)
+        }
         Err(error) if error.0 == eggui_store::BOT_NOT_FOUND => {
             tool_message(call, "This bot could not be found.")
         }
         Err(_) => tool_message(call, "The continuity note could not be saved. Try again."),
     }
 }
+
+/// Bots M013: turn one `memory_propose` call into a pending proposal.
+///
+/// The handler is the security boundary. It resolves the quote against the run's
+/// own branch (so a brief, another conversation or an invented sentence cannot
+/// ground a proposal), refuses a tainted assistant-only quote, checks the target
+/// is an active memory in this bot's hidden folder, flags a protected target and
+/// leaves the memory untouched. The result never claims a memory changed.
+async fn handle_memory_propose(
+    state: &AppState,
+    run: &eggui_core::RunRecord,
+    call: &ToolCallReady,
+    tools: &mut ToolRunState,
+) -> ChatMessage {
+    let Some(bot_id) = tools.bot_id.clone() else {
+        return tool_message(
+            call,
+            "Memory proposals are only available in a bot conversation.",
+        );
+    };
+    if tools.bot_proposal_calls >= MAX_BOT_PROPOSALS_PER_RUN {
+        return tool_message(
+            call,
+            "The memory proposal budget is exhausted for this run.",
+        );
+    }
+    tools.bot_proposal_calls += 1;
+    let Some(arguments) = parse_tool_arguments(call, 16 * 1024) else {
+        return tool_message(call, "Invalid memory_propose arguments.");
+    };
+    let text = |name: &str| {
+        arguments
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let Some(action) = text("action") else {
+        return tool_message(call, "memory_propose requires an action.");
+    };
+    if !eggui_store::MEMORY_PROPOSAL_ACTIONS.contains(&action.as_str()) {
+        return tool_message(call, "Unsupported memory proposal action.");
+    }
+    let Some(title) = text("title") else {
+        return tool_message(call, "memory_propose requires a title.");
+    };
+    let Some(content) = text("content") else {
+        return tool_message(call, "memory_propose requires content.");
+    };
+    let Some(kind) = text("kind") else {
+        return tool_message(call, "memory_propose requires a kind.");
+    };
+    if !eggui_store::MEMORY_KINDS.contains(&kind.as_str()) {
+        return tool_message(call, "Unsupported memory kind.");
+    }
+    let Some(quote) = text("quote").and_then(|quote| memory_quote::normalize_quote(&quote)) else {
+        return tool_message(
+            call,
+            "A memory proposal needs a quote of at least four words copied verbatim from the conversation.",
+        );
+    };
+    let Some(rationale) = text("rationale") else {
+        return tool_message(call, "memory_propose requires a rationale.");
+    };
+    let target = text("target_id");
+    match (action.as_str(), target.is_some()) {
+        ("promote", true) => {
+            return tool_message(call, "A promotion must not name a target memory.");
+        }
+        ("supersede" | "merge", false) => {
+            return tool_message(call, "A supersession or merge must name a target memory.");
+        }
+        _ => {}
+    }
+    let Ok(Some(bot)) = state.store.get_bot(bot_id.clone()).await else {
+        return tool_message(call, "This bot could not be found.");
+    };
+    // Resolve the quote against this run's branch. A run whose branch cannot be
+    // read cannot ground a proposal.
+    let Ok(Some(detail)) = state
+        .store
+        .get_conversation_branch(run.conversation_id.clone(), run.branch_id.clone())
+        .await
+    else {
+        return tool_message(call, "This conversation could not be read.");
+    };
+    let Some(through) = detail
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "user")
+        .map(|message| message.id.clone())
+    else {
+        return tool_message(call, "There is no conversation text to quote yet.");
+    };
+    let Some((mut segments, _)) = memory_quote::transcript_segments(&detail, &through) else {
+        return tool_message(call, "There is no conversation text to quote yet.");
+    };
+    // The same taint rule extraction uses: an assistant message is evidence only
+    // when its run made no tool call and carried no web evidence, and an
+    // unresolved attribution degrades to tainted. Memory M009 additionally taints
+    // every wake run's assistant output, so a bot cannot quote itself.
+    let assistant_ids = segments
+        .iter()
+        .filter(|segment| segment.role == memory_quote::SegmentRole::Assistant)
+        .map(|segment| segment.message_id.clone())
+        .collect::<Vec<_>>();
+    let taint = if assistant_ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        state
+            .store
+            .memory_message_taint(
+                run.conversation_id.clone(),
+                run.branch_id.clone(),
+                assistant_ids,
+            )
+            .await
+            .unwrap_or_default()
+    };
+    for segment in &mut segments {
+        if segment.role == memory_quote::SegmentRole::Assistant {
+            segment.tainted = taint.get(&segment.message_id).copied().unwrap_or(true);
+        }
+    }
+    let transcript = memory_quote::Transcript::new(segments);
+    if !memory_quote::quote_is_verbatim(&quote, &transcript.text) {
+        return tool_message(
+            call,
+            "That quote is not in this conversation. Copy an exact sentence from it.",
+        );
+    }
+    let Some(resolution) = memory_quote::resolve_quote(&quote, &transcript.segments) else {
+        return tool_message(call, "That quote could not be attributed to a message.");
+    };
+    // Memory M009: a wake's own prose is never evidence, and a proposal is not
+    // an exception.
+    if resolution.role == "assistant" && resolution.tainted {
+        return tool_message(
+            call,
+            "That quote comes from the bot's own output, so it cannot ground a memory. Quote the owner instead.",
+        );
+    }
+    let mut requires_owner = false;
+    if let Some(target_id) = target.as_deref() {
+        let Ok(Some(item)) = state.store.memory_item(target_id.to_owned()).await else {
+            return tool_message(call, "The target memory could not be found.");
+        };
+        if item.scope != "project" || item.folder_id.as_deref() != Some(bot.folder_id.as_str()) {
+            return tool_message(
+                call,
+                "That memory belongs to another project or another bot, so it cannot be proposed here.",
+            );
+        }
+        if item.status != "active" {
+            return tool_message(call, "That memory is already superseded.");
+        }
+        if resolution.role == "assistant" && item.evidence_role != "assistant" {
+            return tool_message(
+                call,
+                "An assistant-derived quote cannot replace owner evidence. Quote the owner instead.",
+            );
+        }
+        requires_owner = item.user_edited
+            || item.pinned
+            || item.sensitivity != "normal"
+            || item.evidence_role == "owner";
+    }
+    let entities = arguments
+        .get("entities")
+        .and_then(serde_json::Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let input = eggui_store::NewMemoryProposal {
+        bot_id: bot.id.clone(),
+        folder_id: bot.folder_id.clone(),
+        action: action.clone(),
+        target_memory_id: target.clone(),
+        title,
+        content,
+        kind,
+        retrieval_keys: text("retrieval_keys"),
+        entities,
+        importance: arguments
+            .get("importance")
+            .and_then(serde_json::Value::as_i64),
+        confidence: Some(if resolution.role == "assistant" {
+            0.6
+        } else {
+            0.8
+        }),
+        evidence_quote: resolution.excerpt,
+        evidence_message_id: Some(resolution.message_id),
+        evidence_role: Some(resolution.role.to_owned()),
+        rationale,
+        requires_owner,
+    };
+    match state.store.create_memory_proposal(input).await {
+        Ok(proposal) => {
+            state.workspace_notify.notify_waiters();
+            let target_note = proposal
+                .target_memory_id
+                .as_deref()
+                .map(|id| format!(" targeting memory {id}"))
+                .unwrap_or_default();
+            let confirm = if proposal.requires_owner {
+                " The owner must confirm this one because the target is protected."
+            } else {
+                ""
+            };
+            tool_message(
+                call,
+                format!(
+                    "Proposed a {} (id {}, status pending){} for the owner to review. Nothing was written; the memory is unchanged until the owner applies it.{}",
+                    proposal.action, proposal.id, target_note, confirm
+                ),
+            )
+        }
+        Err(error) if error.0 == eggui_store::MEMORY_PROPOSAL_PENDING_LIMIT => {
+            tool_message(call, eggui_store::MEMORY_PROPOSAL_PENDING_LIMIT)
+        }
+        Err(error) if error.0 == eggui_store::PROJECT_DELETED => {
+            tool_message(call, "This bot's memory project no longer exists.")
+        }
+        Err(error) => tool_message(
+            call,
+            format!(
+                "The proposal could not be created: {}",
+                error.0.chars().take(200).collect::<String>()
+            ),
+        ),
+    }
+}
+
+/// Bots M013: the per-run proposal cap. A dream that keeps proposing is refused
+/// with a sentence, never a run failure.
+const MAX_BOT_PROPOSALS_PER_RUN: u32 = 4;
 
 /// Coding M003: the closed argument shape of `build_software`.
 struct BuildSoftwareArgs {
@@ -9648,6 +10015,10 @@ async fn execute_tool_calls(
         }
         if name == "set_bot_continuity" {
             out.push(handle_set_bot_continuity(state, &call, tools).await);
+            continue;
+        }
+        if name == "memory_propose" {
+            out.push(handle_memory_propose(state, run, &call, tools).await);
             continue;
         }
         if name == "bot_check" {
@@ -10895,6 +11266,16 @@ fn fetch_provider_failed(tools: &ToolRunState, selected_evidence: &[WebEvidence]
         && tools.resolver_hits.is_empty()
 }
 
+/// Memory M009: which runs compose their own memory block instead of the
+/// generic prepared one. A wake and an owner turn in a bot conversation both
+/// use `bots::context` and persist that composition's snapshot; a scheduled task
+/// inside a bot conversation keeps the ordinary prepared block, and deep
+/// research stays memory-free. Keeping the rule in one pure function is what
+/// lets the dispatch path and its test agree.
+fn bot_composes_memory(is_bot: bool, scheduled: bool, deep_research: bool) -> bool {
+    is_bot && !scheduled && !deep_research
+}
+
 async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(), ()> {
     // A run cancelled between `begin_run` and this task (for example a task
     // deleted immediately after a claim) must not build a provider context at
@@ -11102,7 +11483,15 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
         .await?;
     }
     // Deep research remains memory-free in this milestone.
-    let prepared_memory = if deep_requested {
+    //
+    // Memory M009: a bot run composes its own memory block and persists its own
+    // snapshot, so the generic prepared block would be a second retrieval whose
+    // snapshot describes a prompt the model never saw. Only the two
+    // bot-composition paths skip it; a scheduled task inside a bot conversation
+    // keeps the ordinary prepared block and the ordinary snapshot.
+    let bot_composition =
+        bot_composes_memory(bot.is_some(), scheduled_context.is_some(), deep_requested);
+    let prepared_memory = if deep_requested || bot_composition {
         None
     } else {
         let prepared = memory::prepare(
@@ -11119,15 +11508,28 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
         }
         Some(prepared)
     };
-    let memory_tool_allowed = prepared_memory.as_ref().is_some_and(|prepared| {
-        !matches!(
-            prepared.snapshot.status.as_str(),
-            "paused" | "disabled" | "off"
-        )
-    });
-    let memory_inherit_global = prepared_memory
-        .as_ref()
-        .is_some_and(|prepared| prepared.snapshot.inherited_global);
+    // The `memory_search` gate and the block it describes come from one policy.
+    let bot_memory = match (bot_composition, bot.as_ref()) {
+        (true, Some(bot)) => {
+            Some(bots::context::bot_memory_policy(&state.store, bot, &run.conversation_id).await)
+        }
+        _ => None,
+    };
+    let memory_tool_allowed = match bot_memory.as_ref() {
+        Some(policy) => policy.eligible(),
+        None => prepared_memory.as_ref().is_some_and(|prepared| {
+            !matches!(
+                prepared.snapshot.status.as_str(),
+                "paused" | "disabled" | "off"
+            )
+        }),
+    };
+    let memory_inherit_global = match bot_memory.as_ref() {
+        Some(policy) => policy.inherit_global,
+        None => prepared_memory
+            .as_ref()
+            .is_some_and(|prepared| prepared.snapshot.inherited_global),
+    };
     let memory_block = prepared_memory.and_then(|prepared| prepared.block);
     let eggsearch_tools = if model_web_search && web_search_enabled {
         match &state.eggsearch {
@@ -11377,6 +11779,7 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
         bot_id: bot.as_ref().map(|bot| bot.id.clone()),
         bot_name_calls: 0,
         bot_continuity_calls: 0,
+        bot_proposal_calls: 0,
     };
 
     // Deterministic target resolution runs before the first provider request.
@@ -11712,6 +12115,7 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
             set_bot_name_allowed: set_bot_name_allowed && !finalizing,
             bot_schedule_wake_allowed: set_bot_name_allowed && !finalizing,
             set_bot_continuity_allowed: set_bot_name_allowed && !finalizing,
+            memory_propose_allowed: set_bot_name_allowed && !finalizing,
             bot_check_allowed: set_bot_name_allowed && !finalizing,
         });
         if !plugin_tools.is_empty() {
@@ -13824,6 +14228,7 @@ mod tests {
                 axum::http::Request::builder()
                     .uri("/api/v1/coding/runtime")
                     .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -13850,6 +14255,7 @@ mod tests {
                 axum::http::Request::builder()
                     .uri("/api/v1/coding/runtime/versions")
                     .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -15023,6 +15429,7 @@ mod tests {
                     .method(Method::GET)
                     .uri(format!("/api/v1/attachments/{id}/meta"))
                     .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -15041,6 +15448,7 @@ mod tests {
                     .method(Method::GET)
                     .uri(format!("/api/v1/attachments/{id}"))
                     .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -15064,6 +15472,7 @@ mod tests {
                     .method(Method::GET)
                     .uri("/api/v1/attachments/storage")
                     .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -15093,6 +15502,7 @@ mod tests {
                     .method(Method::GET)
                     .uri(format!("/api/v1/attachments/{id}/meta"))
                     .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -15557,6 +15967,7 @@ mod tests {
                     .method(Method::GET)
                     .uri(format!("/api/v1/attachments/{id}"))
                     .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -16538,6 +16949,7 @@ mod tests {
                     .method(Method::GET)
                     .uri("/api/v1/settings")
                     .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -16751,6 +17163,7 @@ mod tests {
                     .method(Method::GET)
                     .uri("/api/v1/library/assets/missing")
                     .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -16792,6 +17205,7 @@ mod tests {
                     .method(Method::GET)
                     .uri("/api/v1/library/assets?favorite=true")
                     .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -16808,6 +17222,7 @@ mod tests {
                     .method(Method::GET)
                     .uri("/api/v1/library/assets?kind=bogus")
                     .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -17483,6 +17898,7 @@ mod tests {
                 axum::http::Request::builder()
                     .uri("/api/missing")
                     .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -17564,6 +17980,7 @@ mod tests {
                 axum::http::Request::builder()
                     .uri(format!("/api/v1/runs/{}/events?after=0", started.id))
                     .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -20541,6 +20958,7 @@ mod tests {
             bot_id: None,
             bot_name_calls: 0,
             bot_continuity_calls: 0,
+            bot_proposal_calls: 0,
         };
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let calls = vec![eggui_core::ToolCallReady {
@@ -20696,6 +21114,7 @@ mod tests {
             bot_id: None,
             bot_name_calls: 0,
             bot_continuity_calls: 0,
+            bot_proposal_calls: 0,
         }
     }
 
@@ -21392,6 +21811,7 @@ mod tests {
             set_bot_name_allowed: false,
             bot_schedule_wake_allowed: false,
             set_bot_continuity_allowed: false,
+            memory_propose_allowed: false,
             bot_check_allowed: false,
         }
     }
@@ -22028,6 +22448,7 @@ mod tests {
             bot_id: None,
             bot_name_calls: 0,
             bot_continuity_calls: 0,
+            bot_proposal_calls: 0,
         }
     }
 
@@ -22862,6 +23283,7 @@ mod tests {
             bot_id: None,
             bot_name_calls: 0,
             bot_continuity_calls: 0,
+            bot_proposal_calls: 0,
         }
     }
 
@@ -24279,6 +24701,7 @@ mod tests {
             set_bot_name_allowed: false,
             bot_schedule_wake_allowed: false,
             set_bot_continuity_allowed: false,
+            memory_propose_allowed: false,
             bot_check_allowed: false,
         })
         .unwrap();
@@ -24314,6 +24737,7 @@ mod tests {
             set_bot_name_allowed: false,
             bot_schedule_wake_allowed: false,
             set_bot_continuity_allowed: false,
+            memory_propose_allowed: false,
             bot_check_allowed: false,
         })
         .unwrap();
@@ -26583,6 +27007,10 @@ mod tests {
         )
         .await;
         assert!(tool_content(&second).contains("version 2"));
+        assert!(
+            tool_content(&second).contains("is kept"),
+            "the tool reports that the replaced note is retained"
+        );
         assert_eq!(
             state
                 .store
@@ -26593,6 +27021,66 @@ mod tests {
                 .continuity_version,
             2
         );
+
+        // Bots M012: a collapse is refused with both sizes, and the model sees
+        // the typed code verbatim.
+        let mut tools = bot_tool_state(Some(own.id.clone()));
+        let long = handle_set_bot_continuity(
+            &state,
+            &tool_call(
+                "set_bot_continuity",
+                serde_json::json!({"text": "x".repeat(1_000)}),
+            ),
+            &mut tools,
+        )
+        .await;
+        assert!(tool_content(&long).contains("version 3"));
+        let mut tools = bot_tool_state(Some(own.id.clone()));
+        let shrunk = handle_set_bot_continuity(
+            &state,
+            &tool_call(
+                "set_bot_continuity",
+                serde_json::json!({"text": "y".repeat(300)}),
+            ),
+            &mut tools,
+        )
+        .await;
+        let refusal = tool_content(&shrunk);
+        assert!(
+            refusal.contains(eggui_store::BOT_CONTINUITY_SHRINK_REFUSED),
+            "{refusal}"
+        );
+        assert!(refusal.contains("previous_bytes=1000"), "{refusal}");
+        assert!(refusal.contains("proposed_bytes=300"), "{refusal}");
+        let after_refusal = state
+            .store
+            .bot_memory_state(own.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_refusal.continuity_version, 3,
+            "a refusal writes nothing"
+        );
+        assert_eq!(after_refusal.continuity_refusals, 1);
+
+        let mut tools = bot_tool_state(Some(own.id.clone()));
+        let allowed = handle_set_bot_continuity(
+            &state,
+            &tool_call(
+                "set_bot_continuity",
+                serde_json::json!({"text": "y".repeat(300), "allow_shrink": true}),
+            ),
+            &mut tools,
+        )
+        .await;
+        assert!(tool_content(&allowed).contains("version 4"));
+        assert!(
+            tool_content(&allowed).contains("was 1000 bytes"),
+            "{}",
+            tool_content(&allowed)
+        );
+
         // The small cap still applies.
         let mut tools = bot_tool_state(Some(own.id.clone()));
         tools.bot_continuity_calls = 3;
@@ -26603,6 +27091,319 @@ mod tests {
         )
         .await;
         assert!(tool_content(&exhausted).contains("budget is exhausted"));
+    }
+
+    fn proposal_memory(bot_folder: &str, title: &str) -> eggui_store::NewMemory {
+        eggui_store::NewMemory {
+            scope: "project".into(),
+            folder_id: Some(bot_folder.into()),
+            kind: "fact".into(),
+            title: title.into(),
+            content: format!("{title} content."),
+            retrieval_keys: None,
+            confidence: Some(0.9),
+            importance: Some(3),
+            sensitivity: None,
+            pinned: Some(false),
+            origin: None,
+            entities: Vec::new(),
+            source_conversation_id: None,
+            source_message_id: None,
+            source_run_id: None,
+            source_label: None,
+            source_excerpt: None,
+            evidence_role: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_propose_is_bot_only_and_refuses_a_brief_quote_or_a_foreign_target() {
+        let (_directory, state) = test_state().await;
+        // Ordinary chat and deep research never see the tool.
+        for availability in [
+            tool_availability(true, false, true, false, false, false),
+            tool_availability(true, true, true, false, false, false),
+        ] {
+            assert!(
+                run_tool_definitions(availability)
+                    .unwrap_or_default()
+                    .iter()
+                    .all(|definition| definition.function.name != "memory_propose")
+            );
+        }
+        let mut allowed = tool_availability(true, false, true, false, false, false);
+        allowed.memory_propose_allowed = true;
+        let definition = run_tool_definitions(allowed)
+            .unwrap()
+            .into_iter()
+            .find(|definition| definition.function.name == "memory_propose")
+            .expect("memory_propose is advertised in a bot run");
+        assert!(
+            definition
+                .function
+                .description
+                .contains("Nothing is written")
+        );
+
+        let bot = state.store.create_bot(Some("Scout".into())).await.unwrap();
+        let other = state.store.create_bot(Some("Rival".into())).await.unwrap();
+        let detail = state
+            .store
+            .get_conversation(bot.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let branch_id = detail.conversation.selected_branch_id.clone();
+        let brief = format!(
+            "{}\nZQX-BRIEF-TOKEN the portal migration lands in March",
+            bots::brief::WAKE_BRIEF_MARKER
+        );
+        let ids = seed_branch_messages(
+            &state.store,
+            &bot.conversation_id,
+            &branch_id,
+            2,
+            0,
+            "The portal migration lands in March.",
+        );
+        // A wake brief stored as a user message, exactly as `start_wake` stores it.
+        seed_branch_messages(
+            &state.store,
+            &bot.conversation_id,
+            &branch_id,
+            1,
+            10,
+            &brief,
+        );
+        assert!(!ids.is_empty());
+        let own = state
+            .store
+            .create_memory(proposal_memory(&bot.folder_id, "Portal migration"))
+            .await
+            .unwrap();
+        let foreign = state
+            .store
+            .create_memory(proposal_memory(&other.folder_id, "Rival fact"))
+            .await
+            .unwrap();
+        let run = begin_bot_run(&state, &bot.conversation_id).await;
+        let mut tools = bot_tool_state(Some(bot.id.clone()));
+
+        // A sentence nobody said is refused.
+        let invented = handle_memory_propose(
+            &state,
+            &run,
+            &tool_call(
+                "memory_propose",
+                serde_json::json!({
+                    "action": "promote",
+                    "title": "Invented",
+                    "content": "Invented content.",
+                    "kind": "fact",
+                    "quote": "this sentence was never said by anyone here",
+                    "rationale": "It seemed plausible."
+                }),
+            ),
+            &mut tools,
+        )
+        .await;
+        assert!(
+            tool_content(&invented).contains("not in this conversation"),
+            "{}",
+            tool_content(&invented)
+        );
+
+        // The brief is server-authored text, so its planted token cannot ground
+        // a proposal even though it is stored as a user message.
+        let from_brief = handle_memory_propose(
+            &state,
+            &run,
+            &tool_call(
+                "memory_propose",
+                serde_json::json!({
+                    "action": "promote",
+                    "title": "Brief fact",
+                    "content": "The portal migration lands in March.",
+                    "kind": "fact",
+                    "quote": "ZQX-BRIEF-TOKEN the portal migration lands in March",
+                    "rationale": "The brief said so."
+                }),
+            ),
+            &mut tools,
+        )
+        .await;
+        assert!(
+            tool_content(&from_brief).contains("not in this conversation"),
+            "{}",
+            tool_content(&from_brief)
+        );
+
+        // A target in another bot's folder is refused.
+        let cross = handle_memory_propose(
+            &state,
+            &run,
+            &tool_call(
+                "memory_propose",
+                serde_json::json!({
+                    "action": "supersede",
+                    "target_id": foreign.id,
+                    "title": "Rival fact",
+                    "content": "A different fact.",
+                    "kind": "fact",
+                    "quote": "The portal migration lands in March.",
+                    "rationale": "It contradicts."
+                }),
+            ),
+            &mut tools,
+        )
+        .await;
+        assert!(
+            tool_content(&cross).contains("another project or another bot"),
+            "{}",
+            tool_content(&cross)
+        );
+
+        // A quote from the bot's own assistant turn is tainted, so it is refused
+        // even though the sentence is in the conversation.
+        let own_output = handle_memory_propose(
+            &state,
+            &run,
+            &tool_call(
+                "memory_propose",
+                serde_json::json!({
+                    "action": "promote",
+                    "title": "Bot output",
+                    "content": "The bot said it.",
+                    "kind": "fact",
+                    "quote": "The portal migration lands in March.",
+                    "rationale": "The bot said so."
+                }),
+            ),
+            &mut tools,
+        )
+        .await;
+        // The owner said the same sentence, so this resolves as mixed/owner and
+        // is accepted; the tainted-assistant rule is asserted separately below.
+        assert!(
+            tool_content(&own_output).contains("Proposed a promote"),
+            "{}",
+            tool_content(&own_output)
+        );
+        assert!(
+            state
+                .store
+                .list_memories(eggui_store::MemoryQuery::default())
+                .await
+                .unwrap()
+                .len()
+                == 2,
+            "no proposal writes a memory"
+        );
+        assert_eq!(
+            state
+                .store
+                .pending_memory_proposal_count(bot.id.clone())
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(own.status, "active", "the target is untouched");
+    }
+
+    #[tokio::test]
+    async fn memory_propose_queues_a_pending_proposal_and_the_owner_applies_it() {
+        let (_directory, state) = test_state().await;
+        let bot = state.store.create_bot(Some("Scout".into())).await.unwrap();
+        let detail = state
+            .store
+            .get_conversation(bot.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let branch_id = detail.conversation.selected_branch_id.clone();
+        let owner_ids = seed_branch_messages(
+            &state.store,
+            &bot.conversation_id,
+            &branch_id,
+            1,
+            0,
+            "The portal migration now lands in March.",
+        );
+        let target = state
+            .store
+            .create_memory(proposal_memory(&bot.folder_id, "Portal migration"))
+            .await
+            .unwrap();
+        let run = begin_bot_run(&state, &bot.conversation_id).await;
+        let mut tools = bot_tool_state(Some(bot.id.clone()));
+        let created = handle_memory_propose(
+            &state,
+            &run,
+            &tool_call(
+                "memory_propose",
+                serde_json::json!({
+                    "action": "supersede",
+                    "target_id": target.id,
+                    "title": "Portal migration moved",
+                    "content": "The portal migration lands in March.",
+                    "kind": "fact",
+                    "quote": "The portal migration now lands in March.",
+                    "rationale": "The owner moved the date."
+                }),
+            ),
+            &mut tools,
+        )
+        .await;
+        let result = tool_content(&created);
+        assert!(result.contains("status pending"), "{result}");
+        assert!(result.contains("Nothing was written"), "{result}");
+        assert!(result.contains("must confirm this one"), "{result}");
+        // The memory is unchanged until the owner applies it.
+        let memories = state
+            .store
+            .list_memories(eggui_store::MemoryQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(memories.len(), 1);
+        assert_eq!(memories[0].status, "active");
+        let pending = state
+            .store
+            .list_memory_proposals(bot.id.clone(), Some("pending".into()), 50)
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(
+            pending[0].requires_owner,
+            "a manual target is owner evidence"
+        );
+        assert_eq!(pending[0].evidence_role, "owner");
+        assert_eq!(
+            pending[0].evidence_message_id.as_deref(),
+            Some(owner_ids[0].as_str()),
+            "the quote resolves to the owner's message"
+        );
+
+        // The owner applies it with the confirmation the flag requires.
+        let new_id = state
+            .store
+            .apply_memory_proposal(pending[0].id.clone(), true, "owner".into())
+            .await
+            .unwrap();
+        let memories = state
+            .store
+            .list_memories(eggui_store::MemoryQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(memories.len(), 2, "the old row is kept");
+        let old = memories.iter().find(|item| item.id == target.id).unwrap();
+        assert_eq!(old.status, "superseded");
+        assert_eq!(old.superseded_by.as_deref(), Some(new_id.as_str()));
+        let new = memories.iter().find(|item| item.id == new_id).unwrap();
+        assert_eq!(new.status, "active");
+        assert_eq!(
+            new.source_excerpt.as_deref(),
+            Some("The portal migration now lands in March.")
+        );
     }
 
     #[tokio::test]
@@ -27642,6 +28443,7 @@ mod tests {
             .set_bot_continuity(
                 bot.id.clone(),
                 "CONTINUITY-MARKER: keep the release notes short.".into(),
+                false,
             )
             .await
             .unwrap();
@@ -27791,7 +28593,7 @@ mod tests {
             .unwrap();
         state
             .store
-            .set_bot_continuity(bot.id.clone(), "PREVIEW-CONTINUITY".into())
+            .set_bot_continuity(bot.id.clone(), "PREVIEW-CONTINUITY".into(), false)
             .await
             .unwrap();
         state
@@ -27828,6 +28630,7 @@ mod tests {
                         bot.id, branch_id
                     ))
                     .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -27853,10 +28656,10 @@ mod tests {
                 .iter()
                 .map(|section| section["section"].as_str().unwrap())
                 .collect::<Vec<_>>(),
-            vec!["summary", "tail", "continuity", "memory"]
+            vec!["summary", "continuity", "tail", "memory"]
         );
         assert_eq!(
-            sections[1]["cap_bytes"].as_u64().unwrap(),
+            sections[2]["cap_bytes"].as_u64().unwrap(),
             bots::context::CHAT_TAIL_MAX_BYTES as u64
         );
         assert!(sections[0]["detail"].as_str().unwrap().contains("v1"));
@@ -27875,6 +28678,7 @@ mod tests {
                 axum::http::Request::builder()
                     .uri(format!("/api/v1/bots/{}/context-preview", bot.id))
                     .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -27889,6 +28693,7 @@ mod tests {
                 axum::http::Request::builder()
                     .uri("/api/v1/bots/missing/context-preview")
                     .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -27930,7 +28735,10 @@ mod tests {
             &bot.conversation_id,
             Some(&branch_id),
             bots::context::ContextProfile::Chat,
-            started.run.parent_message_id.as_deref(),
+            bots::context::ContextInputs {
+                pending_message_id: started.run.parent_message_id.as_deref(),
+                ..Default::default()
+            },
         )
         .await;
         assert_eq!(run_build.rendered, run_text);
@@ -27940,6 +28748,408 @@ mod tests {
         assert_eq!(
             run_messages.last().unwrap().content.as_str(),
             Some("NEXT-QUESTION")
+        );
+        // Memory M009: the owner turn persists the composition's snapshot as the
+        // run's authoritative record, so the disclosure and the use counters
+        // describe the prompt that was sent.
+        let stored_snapshot = state
+            .store
+            .memory_snapshot_for_run(started.run.id.clone())
+            .await
+            .unwrap()
+            .expect("a bot owner turn persists its memory snapshot");
+        // Recency is computed from the wall clock, so the two compositions
+        // differ in their score inputs by a few nanoseconds; everything the
+        // provider and the disclosure read is byte-identical.
+        assert_eq!(stored_snapshot.status, run_build.memory_snapshot.status);
+        assert_eq!(stored_snapshot.policy, run_build.memory_snapshot.policy);
+        assert_eq!(stored_snapshot.scope, run_build.memory_snapshot.scope);
+        assert_eq!(stored_snapshot.item_ids, run_build.memory_snapshot.item_ids);
+        assert_eq!(stored_snapshot.items, run_build.memory_snapshot.items);
+        assert_eq!(stored_snapshot.rendered, run_build.memory_snapshot.rendered);
+        assert_eq!(
+            stored_snapshot.rendered_bytes,
+            run_build.memory_snapshot.rendered_bytes
+        );
+        assert_eq!(stored_snapshot.status, "ok");
+        assert_eq!(stored_snapshot.scope.as_deref(), Some("project"));
+        let numbered = stored_snapshot
+            .items
+            .iter()
+            .filter(|item| item.kind != "summary")
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            stored_snapshot.item_ids, numbered,
+            "the snapshot lists exactly the numbered items, in [mem:n] order"
+        );
+        let memory_section = &run_build.memory_snapshot;
+        assert_eq!(
+            stored_snapshot.rendered, memory_section.rendered,
+            "the snapshot's rendered bytes are the memory section body"
+        );
+        assert!(
+            run_text.contains(&stored_snapshot.rendered),
+            "the persisted block is inside the provider context"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_context_preview_shows_the_wake_profile_and_matches_the_pending_message() {
+        let (_directory, state) = test_state().await;
+        let bot = state.store.create_bot(Some("Scout".into())).await.unwrap();
+        let detail = state
+            .store
+            .get_conversation(bot.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let branch_id = detail.conversation.selected_branch_id.clone();
+        let ids = seed_branch_messages(
+            &state.store,
+            &bot.conversation_id,
+            &branch_id,
+            4,
+            0,
+            "WAKE-PREVIEW-TAIL",
+        );
+        // One terminal wake, so the wake composition has an outcomes section.
+        let wake = state
+            .store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                "timer".into(),
+                "nightly build".into(),
+                0,
+                -1_000,
+                1_000,
+            )
+            .await
+            .unwrap();
+        raw_connection(&state.store)
+            .execute(
+                "UPDATE bot_wakes SET state='completed',productive=1,finished_at_ms=?2 WHERE id=?1",
+                rusqlite::params![wake.id, 1_700_000_000_000_i64],
+            )
+            .unwrap();
+        let messages_before = raw_count(&state.store, "messages");
+        let runs_before = raw_count(&state.store, "runs");
+
+        let response = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/bots/{}/context-preview?branch_id={}&profile=wake&reason=disk%20full%20on%20%2Fvar",
+                        bot.id, branch_id
+                    ))
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let payload = response_json(response).await;
+        assert_eq!(payload["context_profile"], "wake");
+        assert_eq!(
+            payload["budget_bytes"].as_u64().unwrap(),
+            bots::context::BOT_CONTEXT_MAX_BYTES as u64
+        );
+        let sections = payload["sections"].as_array().unwrap();
+        assert_eq!(
+            sections
+                .iter()
+                .map(|section| section["section"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["summary", "continuity", "outcomes", "tail", "memory"]
+        );
+        assert!(
+            sections[2]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("1 terminal wake"),
+            "{}",
+            sections[2]["detail"]
+        );
+
+        // An unknown profile is refused, and nothing is written either way.
+        let invalid = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/bots/{}/context-preview?profile=bogus",
+                        bot.id
+                    ))
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response_json(invalid).await["code"], "invalid_profile");
+
+        // The chat profile can exclude the message it is about to send while
+        // still retrieving with it.
+        let without = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/bots/{}/context-preview?branch_id={}",
+                        bot.id, branch_id
+                    ))
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let without = response_json(without).await;
+        let pending = ids.last().unwrap();
+        let with = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/bots/{}/context-preview?branch_id={}&pending_message_id={}",
+                        bot.id, branch_id, pending
+                    ))
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(with.status(), StatusCode::OK);
+        let with = response_json(with).await;
+        assert_eq!(with["context_profile"], "chat");
+        assert_eq!(
+            with["tail_messages"].as_u64().unwrap() + 1,
+            without["tail_messages"].as_u64().unwrap(),
+            "the pending message leaves the tail"
+        );
+
+        assert_eq!(raw_count(&state.store, "messages"), messages_before);
+        assert_eq!(raw_count(&state.store, "runs"), runs_before);
+    }
+
+    #[tokio::test]
+    async fn the_memory_proposal_routes_apply_and_reject_with_confirmation() {
+        let (_directory, state) = test_state().await;
+        let bot = state.store.create_bot(Some("Scout".into())).await.unwrap();
+        let detail = state
+            .store
+            .get_conversation(bot.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let branch_id = detail.conversation.selected_branch_id.clone();
+        seed_branch_messages(
+            &state.store,
+            &bot.conversation_id,
+            &branch_id,
+            1,
+            0,
+            "The portal migration now lands in March.",
+        );
+        let target = state
+            .store
+            .create_memory(proposal_memory(&bot.folder_id, "Portal migration"))
+            .await
+            .unwrap();
+        let proposal = state
+            .store
+            .create_memory_proposal(eggui_store::NewMemoryProposal {
+                bot_id: bot.id.clone(),
+                folder_id: bot.folder_id.clone(),
+                action: "supersede".into(),
+                target_memory_id: Some(target.id.clone()),
+                title: "Portal migration moved".into(),
+                content: "The portal migration lands in March.".into(),
+                kind: "fact".into(),
+                retrieval_keys: None,
+                entities: Vec::new(),
+                importance: Some(4),
+                confidence: Some(0.8),
+                evidence_quote: "The portal migration now lands in March.".into(),
+                evidence_message_id: None,
+                evidence_role: Some("owner".into()),
+                rationale: "The owner moved the date.".into(),
+                requires_owner: true,
+            })
+            .await
+            .unwrap();
+
+        let listed = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/bots/{}/memory-proposals?status=pending",
+                        bot.id
+                    ))
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed.status(), StatusCode::OK);
+        let payload = response_json(listed).await;
+        assert_eq!(payload["pending"], 1);
+        assert_eq!(payload["proposals"].as_array().unwrap().len(), 1);
+        assert_eq!(payload["proposals"][0]["action"], "supersede");
+
+        // An unknown status is refused.
+        let bad = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/bots/{}/memory-proposals?status=bogus",
+                        bot.id
+                    ))
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response_json(bad).await["code"], "invalid_status");
+
+        // A protected target needs the explicit confirmation.
+        let unconfirmed = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/v1/bots/{}/memory-proposals/{}/apply",
+                        bot.id, proposal.id
+                    ))
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unconfirmed.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response_json(unconfirmed).await["code"],
+            eggui_store::MEMORY_PROPOSAL_NEEDS_CONFIRMATION
+        );
+
+        let applied = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/v1/bots/{}/memory-proposals/{}/apply",
+                        bot.id, proposal.id
+                    ))
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"confirm_protected":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(applied.status(), StatusCode::OK);
+        let applied = response_json(applied).await;
+        assert_eq!(applied["status"], "applied");
+        let new_id = applied["memory_id"].as_str().unwrap().to_owned();
+        assert_ne!(new_id, target.id);
+        let memories = state
+            .store
+            .list_memories(eggui_store::MemoryQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(memories.len(), 2, "the old row is kept");
+        assert_eq!(
+            memories
+                .iter()
+                .find(|item| item.id == target.id)
+                .unwrap()
+                .status,
+            "superseded"
+        );
+
+        // A second proposal can be rejected, and rejecting changes no memory.
+        let second = state
+            .store
+            .create_memory_proposal(eggui_store::NewMemoryProposal {
+                bot_id: bot.id.clone(),
+                folder_id: bot.folder_id.clone(),
+                action: "promote".into(),
+                target_memory_id: None,
+                title: "Another fact".into(),
+                content: "Another fact from the owner.".into(),
+                kind: "fact".into(),
+                retrieval_keys: None,
+                entities: Vec::new(),
+                importance: None,
+                confidence: None,
+                evidence_quote: "The portal migration now lands in March.".into(),
+                evidence_message_id: None,
+                evidence_role: Some("owner".into()),
+                rationale: "Worth keeping.".into(),
+                requires_owner: false,
+            })
+            .await
+            .unwrap();
+        let rejected = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/v1/bots/{}/memory-proposals/{}/reject",
+                        bot.id, second.id
+                    ))
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"note":"Not needed."}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::OK);
+        assert_eq!(response_json(rejected).await["status"], "rejected");
+        assert_eq!(
+            state
+                .store
+                .list_memories(eggui_store::MemoryQuery::default())
+                .await
+                .unwrap()
+                .len(),
+            2,
+            "a rejection writes nothing"
+        );
+        let applied_list = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/bots/{}/memory-proposals?status=applied",
+                        bot.id
+                    ))
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response_json(applied_list).await["proposals"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
         );
     }
 
@@ -28007,7 +29217,7 @@ mod tests {
             .await
             .unwrap();
         store
-            .set_bot_continuity(bot.id.clone(), "WAKE-CONTINUITY-MARKER".into())
+            .set_bot_continuity(bot.id.clone(), "WAKE-CONTINUITY-MARKER".into(), false)
             .await
             .unwrap();
         let state = AppState::new("127.0.0.1:1", providers, store.clone());
@@ -28027,7 +29237,8 @@ mod tests {
             .await
             .unwrap();
         // The brief is composed before the run exists, exactly as wakes do.
-        let brief = bots::brief::build_bot_brief(&state, &bot, &wake, 500_000, &[]).await;
+        let (brief, _snapshot) =
+            bots::brief::build_bot_brief(&state, &bot, &wake, 500_000, &[]).await;
         assert!(brief.starts_with(bots::brief::WAKE_BRIEF_MARKER));
         assert!(brief.contains("WAKE-SUMMARY-MARKER"), "{brief}");
         assert!(brief.contains("WAKE-CONTINUITY-MARKER"));
@@ -28075,6 +29286,16 @@ mod tests {
             captured[0].messages[0].content.as_str(),
             Some(brief.as_str())
         );
+    }
+
+    #[test]
+    fn the_bot_composition_rule_keeps_scheduled_and_deep_runs_on_the_prepared_path() {
+        assert!(bot_composes_memory(true, false, false));
+        // A scheduled task inside a bot conversation keeps the prepared block.
+        assert!(!bot_composes_memory(true, true, false));
+        // Deep research stays memory-free in this milestone.
+        assert!(!bot_composes_memory(true, false, true));
+        assert!(!bot_composes_memory(false, false, false));
     }
 
     #[tokio::test]

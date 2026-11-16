@@ -171,11 +171,21 @@ a table rebuild to widen the `state` CHECK.
 ### Budget surface
 
 `GET /api/v1/bots` carries `daily_token_budget`, `temp_budget_extra`,
-`temp_budget_until_ms`, `usage_today`, `allowance_today`, `remaining_today` and
-`budget_paused`. `PATCH /api/v1/bots/{id}` accepts both budget numbers in
-`0..=10_000_000_000` (`invalid_budget` outside), `POST
+`temp_budget_until_ms`, `usage_today`, `allowance_today`, `remaining_today`,
+`budget_paused`, `unmetered_today`, `memory_work_tokens_today` and
+`memory_work_calls_today`. `PATCH /api/v1/bots/{id}` accepts both budget numbers
+in `0..=10_000_000_000` (`invalid_budget` outside), `POST
 /api/v1/bots/{id}/temp-increase` sets the extra and the expiry, and `GET
 /api/v1/bots/{id}/usage?days=N` returns per-day rows.
+
+Schema 34 names the kind of work each charge paid for. `bot_usage_calls` gains
+`work_source` (`run | extraction | maintenance`) and its primary key becomes
+`(run_id, work_source, call_index)`, so a run's own call and the memory worker's
+extraction call for the same run cannot collide. The day aggregate
+`bot_usage_days` is unchanged: `usage_today` still sums every work source, and
+`memory_work_tokens_today` / `memory_work_calls_today` break the extraction share
+out for the budget panel. The panel shows "Memory work: N tokens across M calls
+today. Already included above." only when the bot has memory work.
 
 The sidebar row dims for an owner pause and takes a distinct warning treatment
 when the budget is spent, with the state also stated in text. The `...` menu
@@ -241,7 +251,15 @@ skip; a wake never supplies its own model.
 
 The wake brief is bounded: identity and standing instructions, the trigger and
 its reason, open loops, remaining budget, and one rule — do only what is due,
-then schedule the next wake or stop. A budget pause skips the due wake with
+then schedule the next wake or stop.
+
+Memory M009: the brief is composed from one `build_bot_context` call, and the
+memory snapshot of exactly the block inside it is persisted as the run's
+authoritative `runs.memory_snapshot_json` before dispatch. A wake's stored brief
+is server-authored text, so extraction excludes it before assigning a role, and a
+wake run's assistant prose is always tainted. The run's "Used N memories"
+disclosure therefore lists the items the model saw, and the extraction call made
+for the bot is charged to the bot's ledger under `work_source = 'extraction'`. A budget pause skips the due wake with
 `error_code = 'budget'` and M002's return-to-work tick enqueues a fresh one. The
 watchdog cancels a wake that outlives its lease and records the failure (M009
 replaces the fixed 30-minute deadline with a heartbeat lease; see "Wake leases
@@ -271,9 +289,10 @@ consolidation work unchanged: retrieval sees that folder and, because the folder
 is `inherit_global`, the owner's global memory, never another project's.
 
 A bot wake's provider context is composed, not accumulated: the installed rolling
-summary (8 KiB), a bounded recent tail (40 messages or 40 KiB), the continuity
-note (8 KiB) and the memory block (12 KiB), inside a 68 KiB context and a 96 KiB
-brief, with an explicit `[truncated]` marker at any cut.
+summary (8 KiB), the continuity note (8 KiB), the recent terminal-wake outcomes
+(2 KiB, M012), a bounded recent tail (40 messages or 40 KiB) and the memory block
+(12 KiB), inside a 68 KiB context and a 96 KiB brief, with an explicit
+`[truncated]` marker at any cut.
 `conversation_summaries` already carries `through_message_id`, `version`,
 `previous_summary` and `rejected_updates`; the compaction job uses that drift
 guard and never deletes or rewrites a stored message. Compaction runs
@@ -312,14 +331,90 @@ message is left out of the tail and sent as the final user message after the
 composed block, so the composed sections are the same before and after a send.
 
 `GET /api/v1/bots/{id}/context-preview?branch_id=` returns the chat profile the
-next owner turn will receive, section by section (`summary`, `tail`,
-`continuity`, `memory`) with each section's measured bytes, cap, truncation flag
-and a one-sentence detail (the summary version and watermark, the tail message
-count, the continuity version, the memory item count or why memory is omitted),
-plus the summary and continuity versions, the included memory item ids, titles
-and kinds, the tail message count and the overall byte budget. It calls the same
-builder as the run and stores nothing — no message, no prompt archive, no run.
-A branch switch changes which summary, tail and preview the next turn uses.
+next owner turn will receive, section by section (`summary`, `continuity`,
+`outcomes` when the bot has settled wakes, `tail`, `memory`) with each section's
+measured bytes, cap, truncation flag and a one-sentence detail (the summary
+version and watermark, the continuity version, the terminal-wake count, the tail
+message count, the memory item count or why memory is omitted), plus the summary
+and continuity versions, the included memory item ids, titles and kinds, the tail
+message count and the overall byte budget. It calls the same builder as the run
+and stores nothing — no message, no prompt archive, no run. A branch switch
+changes which summary, tail and preview the next turn uses.
+
+Bots M012 adds three preview parameters: `profile=chat|wake` (anything else is
+`400 invalid_profile`), `reason` for the wake composition, and
+`pending_message_id` for the chat composition. `profile=wake` returns the wake
+sections, including `outcomes`, and retrieves against the reason; the reason is
+truncated with a marker at 2,000 characters rather than refused.
+`pending_message_id` excludes that message from the tail while still using it as
+the retrieval signal, which is exactly what the send does. The Context panel
+exposes the two profiles with an "Owner turn" / "Wake" switch and a reason field.
+
+## Dream memory proposals (M013)
+
+The dream is told to reconcile memory, and the wake rule tells a wake to propose
+a durable fact it learned. Neither can write: the only model-facing memory
+function is `memory_propose`, advertised in bot runs only, which queues a
+proposal for the owner. Schema 36 adds `memory_proposals`; the store, the quote
+rules and the owner routes are documented in
+[memory](memory.md#memory-proposals-bots-m013).
+
+`memory_propose` takes `action` (`supersede|merge|promote`), `target_id` for the
+two replacing actions, `title`, `content`, `kind`, a verbatim `quote` and a
+`rationale`. The handler resolves the quote against the run's own branch with the
+extraction rule, refuses a brief or tainted-assistant quote, checks the target is
+an active memory in this bot's hidden folder, flags a protected target and
+creates a pending row. The result says nothing was written and never claims the
+memory changed.
+
+The owner reviews the queue in the bot's Memory panel: the candidate, the target
+it would replace, the quote with its evidence role, the rationale, a protected
+badge and Apply/Reject. Applying a protected target asks first. A resolved
+proposal stays visible under its status filter. Deleting a memory nulls the
+target and the next five-minute pass marks the proposal `expired`, so the queue
+never offers an apply that cannot succeed.
+
+## Continuity durability and wake recall (M012)
+
+Schema 35 keeps one previous continuity note and counts refused rewrites.
+
+```sql
+ALTER TABLE bots ADD COLUMN previous_continuity TEXT;
+ALTER TABLE bots ADD COLUMN previous_continuity_at_ms INTEGER;
+ALTER TABLE bots ADD COLUMN continuity_refusals INTEGER NOT NULL DEFAULT 0;
+```
+
+`set_bot_continuity` is one immediate transaction: it reads the current note,
+applies the shrink guard, and otherwise rotates the current note into
+`previous_continuity` with the timestamp the row last changed, writes the new
+text and increments `continuity_version`. A crash leaves either the old state or
+the new one, never a note with a missing previous text.
+
+The guard refuses a replacement when the current note is at least 512 bytes and
+the new note is smaller than half of it, unless the tool call passes
+`allow_shrink=true`. A refusal changes neither text, increments
+`continuity_refusals`, and returns the typed `continuity_shrink_refused` with
+`previous_bytes` and `proposed_bytes`. It is a size heuristic, not a semantic
+diff: it cannot tell a deliberate prune from a model that forgot its goals, which
+is why the escape hatch exists and why the previous note is kept and shown. A
+note below the floor may shrink freely — there is little to lose. There is no
+restore action yet; copying the previous note back is a normal edit.
+
+A wake retrieves against its own trigger and reason (`<trigger>: <reason>`,
+bounded to 500 characters) after the owner's text and before the continuity
+excerpt. A wake has no pending owner message, so without this its query fell back
+to the bot's name and retrieved nothing specific.
+
+The outcomes section is built from the wakes the bot already stores: up to eight
+terminal wakes (`completed`, `failed`, `cancelled`, `skipped`), newest first, one
+line each —
+`- <local time> · <trigger> · <state> · <productive|idle> · <error code or ok> · <reason> · tools: …`.
+Tool labels come from one batch query over `run_events` `tool_activity` events,
+deduplicated and capped at three per run; they are server-written display
+strings, never model text. A reason is flattened to one line so it cannot forge a
+second entry. Open wakes stay in the "Open loops" section and never appear here.
+The section is capped at 2 KiB, and the whole composition order is `summary`,
+`continuity`, `outcomes`, `tail`, `memory` for both profiles.
 
 The 900 KiB `MAX_CHAT_CONTEXT_BYTES` guard stays for ordinary chats only; a bot
 run is composed under 96 KiB and never relies on the guard. Memory `off`,

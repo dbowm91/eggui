@@ -759,7 +759,7 @@ mod tests {
             .unwrap();
         state
             .store
-            .set_bot_continuity(bot.id.clone(), "KEEP-THIS".into())
+            .set_bot_continuity(bot.id.clone(), "KEEP-THIS".into(), false)
             .await
             .unwrap();
         let wake = enqueue_dream(&state, &bot).await;
@@ -951,6 +951,7 @@ mod tests {
             .charge_bot_call(
                 bot.id.clone(),
                 "run-dream".into(),
+                eggui_store::BotWorkSource::Run,
                 1,
                 day.clone(),
                 BotUsageCharge {
