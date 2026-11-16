@@ -716,7 +716,10 @@ export function appLocale(): string {
 
 function compactOptions(currency?: string): Intl.NumberFormatOptions {
   // `notation` is an ES2020 Intl option; the project's TS lib target is older.
-  const options: Intl.NumberFormatOptions & { notation?: 'compact' } = { maximumFractionDigits: 1 };
+  const options: Intl.NumberFormatOptions & { notation?: 'compact' } = {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 1
+  };
   options.notation = 'compact';
   if (currency) {
     options.style = 'currency';
