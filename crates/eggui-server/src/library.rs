@@ -249,7 +249,7 @@ pub(crate) async fn purge_asset(
         .path()
         .parent()
         .unwrap_or(std::path::Path::new("."));
-    let _barrier = match crate::local_ops::lock_attachments(data_dir, false) {
+    let _barrier = match crate::local_ops::lock_attachments_async(data_dir, false).await {
         Ok(lock) => lock,
         Err(_) => return store_error(),
     };
@@ -288,7 +288,7 @@ pub(crate) async fn empty_trash(State(state): State<AppState>) -> Response {
         .path()
         .parent()
         .unwrap_or(std::path::Path::new("."));
-    let _barrier = match crate::local_ops::lock_attachments(data_dir, false) {
+    let _barrier = match crate::local_ops::lock_attachments_async(data_dir, false).await {
         Ok(lock) => lock,
         Err(_) => return store_error(),
     };
@@ -389,7 +389,7 @@ async fn purge_expired(state: &AppState) {
         .path()
         .parent()
         .unwrap_or(std::path::Path::new("."));
-    let Ok(_barrier) = crate::local_ops::lock_attachments(data_dir, false) else {
+    let Ok(_barrier) = crate::local_ops::lock_attachments_async(data_dir, false).await else {
         return;
     };
     let cutoff = now_ms() - LIBRARY_TRASH_RETENTION_MS;

@@ -47,6 +47,30 @@ pub fn lock_attachments(data_dir: &Path, shared: bool) -> Result<File, String> {
     Ok(file)
 }
 
+/// Waits for the attachment barrier without blocking an async runtime worker.
+pub async fn lock_attachments_async(data_dir: &Path, shared: bool) -> Result<File, String> {
+    let file = open_lock(&control_lock_path(data_dir, "attachments"))?;
+    let message = if shared {
+        "Could not lock attachment storage for backup."
+    } else {
+        "Could not lock attachment storage."
+    };
+    loop {
+        let result: std::io::Result<()> = if shared {
+            FileExt::try_lock_shared(&file)
+        } else {
+            FileExt::try_lock_exclusive(&file)
+        };
+        match result {
+            Ok(()) => return Ok(file),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(_) => return Err(message.into()),
+        }
+    }
+}
+
 pub fn backup(data_dir: &Path, archive_path: &Path) -> Result<(), String> {
     let data_meta =
         fs::symlink_metadata(data_dir).map_err(|_| "Local data directory was not found.")?;
@@ -753,6 +777,25 @@ mod tests {
         }
         rebuilt.finish().unwrap();
         rebuilt.into_inner().unwrap().finish().unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn waiting_for_attachment_lock_does_not_block_the_runtime() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let held = lock_attachments(&data, false).unwrap();
+        let waiter_data = data.clone();
+        let waiter = tokio::spawn(async move { lock_attachments_async(&waiter_data, false).await });
+
+        tokio::task::yield_now().await;
+        drop(held);
+
+        let acquired = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("the async runtime should remain responsive while the lock is held")
+            .expect("the lock waiter should not panic")
+            .expect("the lock should be acquired after the holder releases it");
+        drop(acquired);
     }
 
     #[tokio::test]

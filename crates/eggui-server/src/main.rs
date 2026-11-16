@@ -634,7 +634,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     _server_lock
         .try_lock_exclusive()
         .map_err(|_| "Another EggUI server is using this data directory.")?;
-    let _attachment_lock = local_ops::lock_attachments(&data_dir, false)?;
+    let _attachment_lock = local_ops::lock_attachments_async(&data_dir, false).await?;
     let providers = ProviderManager::open(config_dir.join("providers.toml")).await?;
     let store = Store::open(data_dir.join("eggui.sqlite3")).await?;
     // A start with no active or paused bot seeds one unconfigured Eggbot, so
@@ -2252,7 +2252,7 @@ async fn upload_attachment(
     body: bytes::Bytes,
 ) -> Response {
     let data_dir = state.store.path().parent().unwrap_or(Path::new("."));
-    let _barrier = match local_ops::lock_attachments(data_dir, false) {
+    let _barrier = match local_ops::lock_attachments_async(data_dir, false).await {
         Ok(lock) => lock,
         Err(_) => return store_error(),
     };
@@ -2366,7 +2366,7 @@ async fn attachment_storage(State(state): State<AppState>) -> Response {
 
 async fn attachment_gc(State(state): State<AppState>) -> Response {
     let data_dir = state.store.path().parent().unwrap_or(Path::new("."));
-    let _barrier = match local_ops::lock_attachments(data_dir, false) {
+    let _barrier = match local_ops::lock_attachments_async(data_dir, false).await {
         Ok(lock) => lock,
         Err(_) => return store_error(),
     };
@@ -2441,7 +2441,7 @@ async fn delete_attachment(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     let data_dir = state.store.path().parent().unwrap_or(Path::new("."));
-    let _barrier = match local_ops::lock_attachments(data_dir, false) {
+    let _barrier = match local_ops::lock_attachments_async(data_dir, false).await {
         Ok(lock) => lock,
         Err(_) => return store_error(),
     };
