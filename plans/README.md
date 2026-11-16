@@ -19,6 +19,7 @@ Authority: canonical spec and terminology > accepted ADRs > subsystem roadmaps >
 - `subsystems/*-roadmap.md`: stable responsibility boundaries and ordered milestones.
 - `implementation/<subsystem>/NNN-*.md`: scoped agent handoffs; local numbering per subsystem.
 - `closure/<subsystem>/NNN-status.md`: acceptance evidence, not merely a commit reference; create after implementation.
+- `research/YYYY-MM-DD-*.md`: evidence gathered before planning. A research note proposes candidate plans but is not one; it carries no status and needs no closure record.
 - `archive/`: superseded/completed interim plans retained when no longer active.
 - `registry.md`: links, statuses, typed dependencies, blockers. Update atomically with plan/closure changes.
 
