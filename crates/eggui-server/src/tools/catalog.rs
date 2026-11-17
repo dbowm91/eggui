@@ -119,8 +119,10 @@ pub enum Requirement {
     /// At least one MCP tool is approved and the client is present
     /// (Integration M015). A settings change is applied to the next run.
     McpApproved,
-    /// The accessibility-first browser tool is built (Integration M014).
-    BrowserBuilt,
+    /// The browser master switch is on and an installed browser is present
+    /// (Integration M014). Computed by the server; the catalog is the only
+    /// consumer, so there is no second exposure decision outside it.
+    BrowserReady,
 }
 
 impl Requirement {
@@ -140,7 +142,7 @@ impl Requirement {
             Self::BotIdentity => "bot_unavailable",
             Self::PluginsConsented => "plugin_unavailable",
             Self::McpApproved => "mcp_unavailable",
-            Self::BrowserBuilt => "browser_unavailable",
+            Self::BrowserReady => "browser_unavailable",
         }
     }
 
@@ -161,7 +163,9 @@ impl Requirement {
             Self::BotIdentity => "This run does not belong to a bot.",
             Self::PluginsConsented => "Plugin tools are not enabled for this conversation.",
             Self::McpApproved => "No MCP tool is approved.",
-            Self::BrowserBuilt => "The browser tool is not built in this version.",
+            Self::BrowserReady => {
+                "The browser is not available. Turn it on in Settings and install Chrome, Chromium, Edge or Brave."
+            }
         }
     }
 
@@ -180,7 +184,7 @@ impl Requirement {
             Self::BotIdentity => facts.bot_identity,
             Self::PluginsConsented => facts.plugins_allowed,
             Self::McpApproved => facts.mcp_allowed,
-            Self::BrowserBuilt => false,
+            Self::BrowserReady => facts.browser_ready,
         }
     }
 }
@@ -209,6 +213,10 @@ pub struct ToolAvailability {
     /// least one tool is approved. Per-conversation consent and bot grants are
     /// enforced at dispatch, not here, so a refusal can name the exact reason.
     pub mcp_allowed: bool,
+    /// Integration M014: the `browser_enabled` master switch is on and one of
+    /// the supported browsers is installed. It is a hard fact, never a per-run
+    /// owner toggle; the nine catalog entries stay individually disableable.
+    pub browser_ready: bool,
 }
 
 impl ToolAvailability {
@@ -249,7 +257,6 @@ impl ToolAvailability {
 pub enum BuildState {
     Built,
     NotCompiled,
-    Pending(&'static str),
 }
 
 impl BuildState {
@@ -261,13 +268,13 @@ impl BuildState {
         match self {
             Self::Built => None,
             Self::NotCompiled => Some("This tool is not built in this configuration."),
-            Self::Pending(milestone) => Some(milestone),
         }
     }
 }
 
 /// One catalog entry. `id` is the tool name, except for a family whose tools
-/// are discovered at run time (`plugin__*`, `mcp__*`, `browser__*`).
+/// are discovered at run time (`plugin__*`, `mcp__*`). The nine browser tools
+/// are a closed surface, so each is its own entry.
 #[derive(Debug)]
 pub struct ToolSpec {
     pub id: &'static str,
@@ -289,8 +296,8 @@ impl ToolSpec {
         self.family_prefix.is_some()
     }
 
-    /// Build state. Documents depend on the feature; browser and MCP await
-    /// Integration M014 and M015.
+    /// Build state. Documents depend on the feature; every other built tool is
+    /// available and its run availability is the hard layer.
     pub fn build_state(&self) -> BuildState {
         match self.id {
             "write_document" | "edit_document" => {
@@ -300,7 +307,6 @@ impl ToolSpec {
                     BuildState::NotCompiled
                 }
             }
-            "browser" => BuildState::Pending("Waiting for Integration M014 (ADR-0022)."),
             _ => BuildState::Built,
         }
     }
@@ -614,16 +620,113 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: Some("plugin__"),
     },
     ToolSpec {
-        id: "browser",
-        name: "Browser tools",
-        description: "Accessibility-first browser automation (browser__*).",
+        id: "browser_navigate",
+        name: "Open a page",
+        description: "Navigate the dedicated browser to one http or https URL and read its accessibility tree.",
         category: ToolCategory::Browser,
-        capability: CapabilityClass::Egress,
-        surfaces: SurfaceMask::ALL,
+        capability: CapabilityClass::Network,
+        // Ordinary chat only: never deep research, a scheduled run or a bot.
+        surfaces: SurfaceMask::CHAT,
         default_enabled: false,
-        requirements: &[Requirement::BrowserBuilt],
+        requirements: &[Requirement::BrowserReady],
         managed_by: None,
-        family_prefix: Some("browser__"),
+        family_prefix: None,
+    },
+    ToolSpec {
+        id: "browser_back",
+        name: "Go back",
+        description: "Return the browser to the previous history entry.",
+        category: ToolCategory::Browser,
+        capability: CapabilityClass::Network,
+        surfaces: SurfaceMask::CHAT,
+        default_enabled: false,
+        requirements: &[Requirement::BrowserReady],
+        managed_by: None,
+        family_prefix: None,
+    },
+    ToolSpec {
+        id: "browser_snapshot",
+        name: "Read the page",
+        description: "Read the current page as a bounded accessibility tree with element refs.",
+        category: ToolCategory::Browser,
+        capability: CapabilityClass::Read,
+        surfaces: SurfaceMask::CHAT,
+        default_enabled: false,
+        requirements: &[Requirement::BrowserReady],
+        managed_by: None,
+        family_prefix: None,
+    },
+    ToolSpec {
+        id: "browser_click",
+        name: "Click an element",
+        description: "Click one element from the current snapshot by its ref.",
+        category: ToolCategory::Browser,
+        capability: CapabilityClass::Write,
+        surfaces: SurfaceMask::CHAT,
+        default_enabled: false,
+        requirements: &[Requirement::BrowserReady],
+        managed_by: None,
+        family_prefix: None,
+    },
+    ToolSpec {
+        id: "browser_type",
+        name: "Type into a field",
+        description: "Type text into one non-password field and optionally submit.",
+        category: ToolCategory::Browser,
+        capability: CapabilityClass::Write,
+        surfaces: SurfaceMask::CHAT,
+        default_enabled: false,
+        requirements: &[Requirement::BrowserReady],
+        managed_by: None,
+        family_prefix: None,
+    },
+    ToolSpec {
+        id: "browser_press",
+        name: "Press a key",
+        description: "Press one keyboard key, optionally after focusing an element ref.",
+        category: ToolCategory::Browser,
+        capability: CapabilityClass::Write,
+        surfaces: SurfaceMask::CHAT,
+        default_enabled: false,
+        requirements: &[Requirement::BrowserReady],
+        managed_by: None,
+        family_prefix: None,
+    },
+    ToolSpec {
+        id: "browser_wait",
+        name: "Wait for the page",
+        description: "Wait for a load, a selector or literal text, up to the timeout.",
+        category: ToolCategory::Browser,
+        capability: CapabilityClass::Read,
+        surfaces: SurfaceMask::CHAT,
+        default_enabled: false,
+        requirements: &[Requirement::BrowserReady],
+        managed_by: None,
+        family_prefix: None,
+    },
+    ToolSpec {
+        id: "browser_screenshot",
+        name: "Screenshot the page",
+        description: "Capture the page as a PNG attachment and Library asset.",
+        category: ToolCategory::Browser,
+        capability: CapabilityClass::Network,
+        surfaces: SurfaceMask::CHAT,
+        default_enabled: false,
+        requirements: &[Requirement::BrowserReady],
+        managed_by: None,
+        family_prefix: None,
+    },
+    ToolSpec {
+        id: "browser_upload",
+        name: "Upload a file",
+        description: "Attach one existing conversation attachment to a file input.",
+        category: ToolCategory::Browser,
+        capability: CapabilityClass::Write,
+        surfaces: SurfaceMask::CHAT,
+        default_enabled: false,
+        requirements: &[Requirement::BrowserReady],
+        managed_by: None,
+        family_prefix: None,
     },
     ToolSpec {
         id: "mcp",

@@ -1,8 +1,10 @@
 # Integration M014 — Accessibility-first browser tool
 
-Status: **blocked on [ADR-0022](../../adrs/ADR-0022-browser-automation-boundary.md)
-acceptance**. Ready to implement once the ADR is accepted; no code has been
-written. No migration. Post-line milestone after M001–M013.
+Status: **closed**, 2026-11-17, at schema 37 with no migration.
+[ADR-0022](../../adrs/ADR-0022-browser-automation-boundary.md) was accepted
+2026-11-17; the nine tools, the dedicated profile, the URL policy, the budgets,
+Settings and the real-Chrome fixture gate are delivered. Closure record:
+[014-status](../../closure/integration/014-status.md).
 
 Repository baseline: `e13c093` (schema 36, clean tree). Preserve the ADR-0009
 search allowlist, deep research, the sandbox origin and every existing tool.

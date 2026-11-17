@@ -466,6 +466,13 @@ export type AppSettings = {
   web_search_subagent_max_per_run: number;
   attachment_capabilities?: Record<string, AttachmentCapabilityValue>;
   attachment_tools_enabled?: boolean;
+  /** Integration M014: the browser master switch, default off. */
+  browser_enabled?: boolean;
+  browser_headed?: boolean;
+  browser_attach_live?: boolean;
+  browser_allowed_hosts?: string[];
+  browser_installed?: string | null;
+  browser_busy?: boolean;
   scheduled_tasks_enabled?: boolean;
   scheduled_task_model_creation?: boolean;
   task_notifications_enabled?: boolean;
@@ -1675,6 +1682,8 @@ export async function setMcpConsent(conversationId: string, allowed: boolean): P
   });
 }
 export async function updateAppSettings(input: Partial<AppSettings>): Promise<AppSettings> { return request('/api/v1/settings', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) }); }
+/** Integration M014: deletes the dedicated browser profile. Refused while a run holds it. */
+export async function resetBrowserProfile(): Promise<{ reset: boolean }> { return request('/api/v1/browser/profile/reset', { method: 'POST' }); }
 export async function codingRuntime(): Promise<CodingRuntimeStatus> { return request('/api/v1/coding/runtime'); }
 export async function codingRuntimeSetup(): Promise<CodingRuntimeStatus> { return request('/api/v1/coding/runtime/setup', { method: 'POST' }); }
 export async function codingRuntimeRollback(version: string): Promise<CodingRuntimeStatus> { return request('/api/v1/coding/runtime/rollback', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ version }) }); }

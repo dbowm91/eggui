@@ -248,7 +248,7 @@ impl Requirement {
             Self::BotIdentity,
             Self::PluginsConsented,
             Self::McpApproved,
-            Self::BrowserBuilt,
+            Self::BrowserReady,
         ]
         .into_iter()
         .find(|requirement| requirement.code() == code)
@@ -444,12 +444,11 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_tool_cannot_be_enabled_by_a_setting() {
+    fn an_unavailable_dependency_cannot_be_enabled_by_a_setting() {
         let chat = full_chat();
-        let set = ToolSet::resolve(&chat, &settings(&[("mcp", true), ("browser", true)]));
+        let set = ToolSet::resolve(&chat, &settings(&[("mcp", true)]));
         // Integration M015 is built, but no MCP tool is approved in this chat.
         assert!(!set.contains("mcp__anything"));
-        assert!(!set.contains("browser__navigate"));
         let mcp = set.block("mcp__anything").unwrap();
         assert!(!mcp.disabled);
         assert_eq!(mcp.code, "mcp_unavailable");
@@ -464,6 +463,107 @@ mod tests {
         );
         assert!(approved.contains("mcp"));
         assert!(approved.contains("mcp__anything"));
+    }
+
+    #[test]
+    fn browser_tools_need_the_master_switch_and_their_own_toggle() {
+        let chat = full_chat();
+        // The nine entries are a closed surface, each its own catalog row, all
+        // default off. A per-tool setting cannot conjure an installed browser.
+        let no_browser = ToolSet::resolve(&chat, &settings(&[("browser_navigate", true)]));
+        assert!(!no_browser.contains("browser_navigate"));
+        let refusal = no_browser.block("browser_navigate").unwrap();
+        assert!(!refusal.disabled, "a hard refusal is not an owner choice");
+        assert_eq!(refusal.code, "browser_unavailable");
+        assert!(
+            no_browser.block("browser__navigate").is_none(),
+            "the old family prefix is not a catalog id any more"
+        );
+
+        // With the master switch and an installed browser the catalog default
+        // keeps every tool off until the owner enables it.
+        let ready = ToolSet::resolve(
+            &ToolAvailability {
+                browser_ready: true,
+                ..full_chat()
+            },
+            &ToolSettings::default(),
+        );
+        for id in [
+            "browser_navigate",
+            "browser_back",
+            "browser_snapshot",
+            "browser_click",
+            "browser_type",
+            "browser_press",
+            "browser_wait",
+            "browser_screenshot",
+            "browser_upload",
+        ] {
+            assert!(!ready.contains(id), "{id} must default off");
+            assert!(ready.block(id).unwrap().disabled);
+        }
+        assert_eq!(
+            ready.block("browser_navigate").unwrap().code,
+            "tool_disabled"
+        );
+
+        // One tool on, the rest untouched: individually disableable.
+        let one = ToolSet::resolve(
+            &ToolAvailability {
+                browser_ready: true,
+                ..full_chat()
+            },
+            &settings(&[("browser_snapshot", true)]),
+        );
+        assert!(one.contains("browser_snapshot"));
+        assert!(!one.contains("browser_click"));
+    }
+
+    #[test]
+    fn browser_tools_never_reach_another_surface() {
+        for facts in [
+            ToolAvailability {
+                deep_requested: true,
+                browser_ready: true,
+                ..full_chat()
+            },
+            ToolAvailability {
+                scheduled: true,
+                browser_ready: true,
+                ..full_chat()
+            },
+            ToolAvailability {
+                bot_identity: true,
+                browser_ready: true,
+                ..full_chat()
+            },
+        ] {
+            let set = ToolSet::resolve(&facts, &ToolSettings::default());
+            let browser: Vec<&str> = set
+                .enabled_ids()
+                .into_iter()
+                .filter(|id| id.starts_with("browser"))
+                .collect();
+            assert!(
+                browser.is_empty(),
+                "browser leaked to {:?}",
+                facts.surfaces()
+            );
+        }
+        // Even an explicit per-tool enable cannot widen the surface.
+        let scheduled = ToolSet::resolve(
+            &ToolAvailability {
+                scheduled: true,
+                browser_ready: true,
+                ..full_chat()
+            },
+            &settings(&[("browser_navigate", true)]),
+        );
+        assert_eq!(
+            scheduled.block("browser_navigate").unwrap().code,
+            "surface_unavailable"
+        );
     }
 
     #[test]

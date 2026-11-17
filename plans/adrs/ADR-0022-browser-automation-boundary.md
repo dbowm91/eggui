@@ -1,10 +1,10 @@
 # ADR-0022 — Browser automation boundary
 
-Status: **proposed**, 2026-11-16. Awaiting the owner's decision. Authorizes
-[Integration M014](../implementation/integration/014-accessibility-first-browser-tool.md)
-when accepted. Amends the integration roadmap's "later, not implementation-
-authorized" list, which currently forbids any tool beyond the ADR-0009 search
-allowlist.
+Status: **accepted**, 2026-11-17 (owner directive: accept the boundary and start
+Integration M014). Authorizes
+[Integration M014](../implementation/integration/014-accessibility-first-browser-tool.md).
+Amends the integration roadmap's "later, not implementation-authorized" list,
+which previously forbade any tool beyond the ADR-0009 search allowlist.
 
 Related: [ADR-0002](ADR-0002-narrow-eggsearch-tool-loop.md) (the narrow tool
 loop), [ADR-0004](ADR-0004-web-search-default-on.md) (search defaults),

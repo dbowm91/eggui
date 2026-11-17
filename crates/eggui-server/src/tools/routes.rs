@@ -54,6 +54,11 @@ async fn preview_facts(state: &AppState) -> ToolAvailability {
             && state.coding_delegate.available()
             && state.coding.status().await.setup_state == "ready",
         mcp_allowed,
+        // Integration M014: the page preview shows whether the master switch
+        // and an installed browser would reach a new ordinary chat. It never
+        // starts a browser.
+        browser_ready: state.store.browser_enabled().await.unwrap_or(false)
+            && crate::browser::launch::installed().is_some(),
         ..ToolAvailability::page_preview()
     }
 }

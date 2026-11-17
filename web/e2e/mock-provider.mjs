@@ -24,6 +24,9 @@ let batchFetchCalls = [];
 let fileToolsAdvertised = 0;
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+const BROWSER_FIXTURE_ORIGIN = `http://127.0.0.1:${process.env.EGGUI_MOCK_PROVIDER_PORT ?? '4174'}`;
+
+
 function framed(field, id, body) {
   return `<<<EXTERNAL_UNTRUSTED field=${field} id=${id}>>>\n${body}\n<<<END>>>`;
 }
@@ -167,7 +170,51 @@ function researchFixture(query) {
   };
 }
 
+const BROWSER_FIXTURE_PAGE = `<!doctype html>
+<html><head><title>Browser fixture</title></head>
+<body>
+<h1>Browser fixture</h1>
+<label for="q">Search query</label>
+<input id="q" name="q" type="text" aria-label="Search query">
+<button id="go" type="button">Sign in</button>
+<a id="dl" href="/browser-fixture/report.txt" download="browser-fixture-report.txt">Download report</a>
+<input id="pw" name="pw" type="password" aria-label="Password">
+<p id="done" hidden></p>
+<script>
+  document.getElementById('go').addEventListener('click', function () {
+    var value = document.getElementById('q').value;
+    var done = document.getElementById('done');
+    done.hidden = false;
+    done.textContent = 'Thank you ' + value;
+  });
+</script>
+</body></html>`;
+
 const server = createServer(async (request, response) => {
+  // Integration M014: the browser gate's fixture site. It is served from the
+  // mock provider's origin so the gate needs no fifth port; the allowlist in
+  // the spec names 127.0.0.1 with this port.
+  if (request.url === '/browser-fixture/') {
+    response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    response.end(BROWSER_FIXTURE_PAGE);
+    return;
+  }
+  if (request.url === '/browser-fixture/redirect-to-private') {
+    // A redirect that leaves the public host. The interceptor must refuse the
+    // hop, not just the first URL.
+    response.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' });
+    response.end();
+    return;
+  }
+  if (request.url === '/browser-fixture/report.txt') {
+    response.writeHead(200, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Content-Disposition': 'attachment; filename="browser-fixture-report.txt"',
+      'Cache-Control': 'no-store'
+    });
+    response.end('browser fixture report: the form was submitted\n');
+    return;
+  }
   if (request.url === '/mcp' && request.method === 'POST') {
     let raw = '';
     for await (const chunk of request) raw += chunk;
@@ -231,7 +278,7 @@ const server = createServer(async (request, response) => {
   }
   if (request.url === '/v1/models' && request.method === 'GET') {
     response.writeHead(200, { 'Content-Type': 'application/json' });
-    const ids = ['fixture-model', 'vision-meta-model', 'text-meta-model', 'slow-model', 'throttle-model', 'markdown-model', 'chart-model', 'chart-bad-model', 'chart-encode-model', 'widget-model', 'widget-form-model', 'widget-bad-model', 'ui-chart-model', 'query-chart-model', 'plugin-model', 'plugin-hostile-model', 'plugin-stream-model', 'plugin-chrome-model', 'plugin-unlisted-model', 'plugin-controls-model', 'tool-loop-model', 'task-model', 'multi-search-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-all-fail-model', 'deep-verifier-fail', 'deep-audit-fail-model', 'deep-slow-writer', 'attachment-citation-model', 'attachment-no-text-model', 'file-tool-model', 'file-tool-budget-model', 'file-tool-scope-model', 'file-tool-off-model', 'workspace-tool-model', 'mcp-model', 'mcp-orphan-model', 'mcp-crash-model', 'mcp-slow-model', 'mcp-http-model', 'document-model', 'bot-model', 'bot-heavy-model', 'bot-unmetered-model', 'bot-slow-wake-model'];
+    const ids = ['fixture-model', 'vision-meta-model', 'text-meta-model', 'slow-model', 'throttle-model', 'markdown-model', 'chart-model', 'chart-bad-model', 'chart-encode-model', 'widget-model', 'widget-form-model', 'widget-bad-model', 'ui-chart-model', 'query-chart-model', 'plugin-model', 'plugin-hostile-model', 'plugin-stream-model', 'plugin-chrome-model', 'plugin-unlisted-model', 'plugin-controls-model', 'tool-loop-model', 'task-model', 'multi-search-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-all-fail-model', 'deep-verifier-fail', 'deep-audit-fail-model', 'deep-slow-writer', 'attachment-citation-model', 'attachment-no-text-model', 'file-tool-model', 'file-tool-budget-model', 'file-tool-scope-model', 'file-tool-off-model', 'workspace-tool-model', 'mcp-model', 'mcp-orphan-model', 'mcp-crash-model', 'mcp-slow-model', 'mcp-http-model', 'document-model', 'browser-model', 'browser-private-model', 'browser-credential-model', 'bot-model', 'bot-heavy-model', 'bot-unmetered-model', 'bot-slow-wake-model'];
     response.end(JSON.stringify({
       data: ids.map(id => id === 'vision-meta-model'
         ? { id, owned_by: 'eggui-e2e', architecture: { input_modalities: ['text', 'image'] } }
@@ -783,6 +830,122 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
       return;
     }
     response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: hostile ? 'The hostile fixture ran.' : 'The fixture widget shows the weather.' }, finish_reason: null }] })}\n\n`);
+    await wait(20);
+    response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+    response.end('data: [DONE]\n\n');
+    return;
+  }
+  if (body.model === 'browser-model') {
+    // Integration M014: a deterministic nine-tool flow over the fixture site.
+    // Refs are stable for the fixture: e1 the text field, e2 the submit
+    // button, e3 the download link.
+    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    const advertised = Array.isArray(body.tools)
+      && ['browser_navigate', 'browser_type', 'browser_click', 'browser_snapshot', 'browser_screenshot']
+        .every(name => body.tools.some(tool => (tool.function?.name ?? tool.name) === name));
+    response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    response.flushHeaders();
+    if (!advertised) {
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Browser tools are not available for this run.' }, finish_reason: null }] })}\n\n`);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+    const step = toolMessages.length;
+    const calls = [
+      { tool: 'browser_navigate', arguments: { url: `${BROWSER_FIXTURE_ORIGIN}/browser-fixture/` } },
+      { tool: 'browser_type', arguments: { ref: 'e1', text: 'widgets' } },
+      { tool: 'browser_click', arguments: { ref: 'e2' } },
+      { tool: 'browser_snapshot', arguments: {} },
+      { tool: 'browser_screenshot', arguments: {} },
+      { tool: 'browser_click', arguments: { ref: 'e3' } }
+    ];
+    if (step < calls.length) {
+      const call = {
+        id: `call_browser_${step}`,
+        type: 'function',
+        function: { name: calls[step].tool, arguments: JSON.stringify(calls[step].arguments) }
+      };
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, ...call }] } }] })}\n\n`);
+      await wait(20);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+    const observed = toolMessages.map(message => String(message.content ?? '')).join('\n');
+    const submitted = observed.includes('Thank you widgets');
+    for (const piece of [
+      submitted ? 'The fixture form was submitted. ' : 'The form result was not observed. ',
+      'The screenshot and the downloaded report are in the library.'
+    ]) {
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece }, finish_reason: null }] })}\n\n`);
+      await wait(20);
+    }
+    response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+    response.end('data: [DONE]\n\n');
+    return;
+  }
+  if (body.model === 'browser-credential-model') {
+    // Integration M014: a password field is refused before any input event.
+    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    response.flushHeaders();
+    if (toolMessages.length === 0) {
+      for (const call of [
+        { name: 'browser_navigate', arguments: { url: `${BROWSER_FIXTURE_ORIGIN}/browser-fixture/` } }
+      ]) {
+        response.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_browser_cred_0', type: 'function', function: { name: call.name, arguments: JSON.stringify(call.arguments) } }] } }] })}\n\n`);
+      }
+      await wait(20);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+    if (toolMessages.length === 1) {
+      const call = { id: 'call_browser_cred_1', type: 'function', function: { name: 'browser_type', arguments: JSON.stringify({ ref: 'e4', text: 'hunter2' }) } };
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, ...call }] } }] })}\n\n`);
+      await wait(20);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+    const observed = toolMessages.map(message => String(message.content ?? '')).join('\n');
+    const refused = observed.includes('browser_credential_field');
+    response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: `Credential result: ${refused ? 'refused' : 'NOT REFUSED'}` }, finish_reason: null }] })}\n\n`);
+    await wait(20);
+    response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+    response.end('data: [DONE]\n\n');
+    return;
+  }
+  if (body.model === 'browser-private-model') {
+    // Integration M014: the URL policy refuses a link-local address before it
+    // loads. The model reports what the tool result said.
+    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    response.flushHeaders();
+    const urls = [
+      'http://169.254.169.254/latest/meta-data/',
+      `${BROWSER_FIXTURE_ORIGIN}/browser-fixture/redirect-to-private`
+    ];
+    if (toolMessages.length < urls.length) {
+      const call = {
+        id: `call_browser_private_${toolMessages.length}`,
+        type: 'function',
+        function: {
+          name: 'browser_navigate',
+          arguments: JSON.stringify({ url: urls[toolMessages.length] })
+        }
+      };
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, ...call }] } }] })}\n\n`);
+      await wait(20);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+    const observed = toolMessages.map(message => String(message.content ?? '')).join('\n');
+    // Both the direct address and the redirect hop must be refused.
+    const blocked = (observed.match(/browser_url_blocked/g) ?? []).length;
+    response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: `Private navigation result: ${blocked >= 2 ? 'blocked twice' : `blocked ${blocked} of 2`}` }, finish_reason: null }] })}\n\n`);
     await wait(20);
     response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
     response.end('data: [DONE]\n\n');

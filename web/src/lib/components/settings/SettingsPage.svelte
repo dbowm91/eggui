@@ -21,6 +21,7 @@
   import Button from '../ui/Button.svelte';
   import ThemeControl from '../ui/ThemeControl.svelte';
   import BotsSettings from '../bots/BotsSettings.svelte';
+  import BrowserSettings from './BrowserSettings.svelte';
   import MemoryManager from './MemoryManager.svelte';
   import PluginSettings from './PluginSettings.svelte';
   import ToolsSettings from './ToolsSettings.svelte';
@@ -952,6 +953,16 @@
             results or logs. Network access is allowed by default. Choosing Offline prevents package installation.
           </p>
         </div>
+      </section>
+
+      <!-- Integration M014: ordinary chat only; every value defaults off. -->
+      <section class="card settings-section" aria-labelledby="browser-title">
+        <h2 id="browser-title">Browser</h2>
+        <p>
+          An accessibility-first browser for pages that need JavaScript, a click or a login. It is ordinary-chat only
+          and never a deep-research, scheduled or bot tool.
+        </p>
+        <BrowserSettings />
       </section>
 
       <section class="card settings-section" aria-labelledby="storage-title">

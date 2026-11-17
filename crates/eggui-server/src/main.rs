@@ -49,6 +49,7 @@ use uuid::Uuid;
 
 mod bots;
 mod bounded_generation;
+mod browser;
 mod coding;
 mod deep_research;
 #[cfg(feature = "documents")]
@@ -331,6 +332,8 @@ struct ToolRunState {
     /// Integration M015: the run's approved MCP tools, the known-but-refused
     /// names and the per-run budget.
     mcp: mcp::McpRunState,
+    /// Integration M014: the run's browser session and its closed budgets.
+    browser: browser::BrowserRunState,
     /// Tools M001: the run's resolved allow list. Fixed at dispatch start, so a
     /// settings change applies to the next run and a stale call is refused
     /// without calling the handler.
@@ -505,6 +508,9 @@ struct AppState {
     /// Attachments M005: the `document` parts waiting for their run's
     /// assistant message. Bounded and never persisted separately.
     document_parts: CodingResults,
+    /// Integration M014: the one-live-browser-per-profile lease and the profile
+    /// reset flag. In-memory by design; a restart cannot inherit a session.
+    browser: std::sync::Arc<browser::BrowserManager>,
     /// Coding M004: one-hour, in-memory preview grants. The sandbox listener
     /// serves them; the API mints and revokes them.
     previews: coding::PreviewRegistry,
@@ -570,6 +576,7 @@ impl AppState {
             coding_notes: CodingNotes::default(),
             coding_results: CodingResults::default(),
             document_parts: CodingResults::default(),
+            browser: browser::BrowserManager::new(),
             previews: coding::PreviewRegistry::default(),
             #[cfg(feature = "test-fixtures")]
             test_stream_release: Arc::new(Notify::new()),
@@ -847,6 +854,9 @@ fn app(state: AppState) -> Router {
         .route("/api/v1/favicons", get(remote_favicon))
         .route("/api/v1/images", get(remote_image))
         .route("/api/v1/settings", get(get_settings).patch(patch_settings))
+        // Integration M014: the only browser route. It deletes the dedicated
+        // profile and is refused while a run holds it.
+        .route("/api/v1/browser/profile/reset", post(reset_browser_profile))
         .route("/api/v1/tools", get(tools::routes::list_tools))
         .route("/api/v1/tools/reset", post(tools::routes::reset_tools))
         .route("/api/v1/tools/{id}", patch(tools::routes::patch_tool))
@@ -2877,6 +2887,21 @@ async fn get_settings(State(state): State<AppState>) -> Response {
     let Ok(timezone) = state.store.task_timezone().await else {
         return store_error();
     };
+    let Ok(browser_enabled) = state.store.browser_enabled().await else {
+        return store_error();
+    };
+    let Ok(browser_headed) = state.store.browser_headed().await else {
+        return store_error();
+    };
+    let Ok(browser_attach_live) = state.store.browser_attach_live().await else {
+        return store_error();
+    };
+    let Ok(browser_allowed_hosts) = state.store.browser_allowed_hosts().await else {
+        return store_error();
+    };
+    let browser_allowed_hosts =
+        browser::url_policy::UrlPolicy::parse(&browser_allowed_hosts).entries();
+    let browser_installed = browser::launch::installed().map(|binary| binary.name);
     let Ok(coding_enabled) = state.store.coding_enabled().await else {
         return store_error();
     };
@@ -2963,6 +2988,12 @@ async fn get_settings(State(state): State<AppState>) -> Response {
         "web_search_subagent_max_per_run":web_search_subagent_max_per_run,
         "attachment_capabilities":attachment_capabilities,
         "attachment_tools_enabled":attachment_tools_enabled,
+        "browser_enabled":browser_enabled,
+        "browser_headed":browser_headed,
+        "browser_attach_live":browser_attach_live,
+        "browser_allowed_hosts":browser_allowed_hosts,
+        "browser_installed":browser_installed,
+        "browser_busy":state.browser.is_busy(),
         "scheduled_tasks_enabled":scheduled_tasks_enabled,
         "scheduled_task_model_creation":scheduled_task_model_creation,
         "task_notifications_enabled":task_notifications_enabled,
@@ -2985,7 +3016,7 @@ async fn get_settings(State(state): State<AppState>) -> Response {
     .into_response()
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Clone, Default)]
 struct PatchSettings {
     #[serde(default)]
     web_search_enabled: Option<bool>,
@@ -3017,6 +3048,14 @@ struct PatchSettings {
     attachment_capabilities: Option<serde_json::Value>,
     #[serde(default)]
     attachment_tools_enabled: Option<bool>,
+    #[serde(default)]
+    browser_enabled: Option<bool>,
+    #[serde(default)]
+    browser_headed: Option<bool>,
+    #[serde(default)]
+    browser_attach_live: Option<bool>,
+    #[serde(default)]
+    browser_allowed_hosts: Option<Vec<String>>,
     #[serde(default)]
     scheduled_tasks_enabled: Option<bool>,
     #[serde(default)]
@@ -3074,6 +3113,10 @@ async fn patch_settings(
         && input.web_search_subagent_max_per_run.is_none()
         && input.attachment_capabilities.is_none()
         && input.attachment_tools_enabled.is_none()
+        && input.browser_enabled.is_none()
+        && input.browser_headed.is_none()
+        && input.browser_attach_live.is_none()
+        && input.browser_allowed_hosts.is_none()
         && input.scheduled_tasks_enabled.is_none()
         && input.scheduled_task_model_creation.is_none()
         && input.task_notifications_enabled.is_none()
@@ -3577,6 +3620,52 @@ async fn patch_settings(
     {
         return store_error();
     }
+    // Integration M014: the browser settings. The allowlist is normalized
+    // through the same parser the navigation policy uses, so a value the store
+    // accepts is exactly a value the policy can enforce.
+    if let Some(enabled) = input.browser_enabled
+        && state.store.set_browser_enabled(enabled).await.is_err()
+    {
+        return store_error();
+    }
+    if let Some(enabled) = input.browser_headed
+        && state.store.set_browser_headed(enabled).await.is_err()
+    {
+        return store_error();
+    }
+    if let Some(enabled) = input.browser_attach_live
+        && state.store.set_browser_attach_live(enabled).await.is_err()
+    {
+        return store_error();
+    }
+    if let Some(hosts) = input.browser_allowed_hosts {
+        if hosts.len() > 100 {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_settings",
+                "browser_allowed_hosts may contain at most 100 entries.",
+            );
+        }
+        let raw = hosts.join("\n");
+        let parsed = browser::url_policy::UrlPolicy::parse(&raw);
+        let normalized = parsed.normalized();
+        let accepted = parsed.entries().len();
+        if accepted != hosts.iter().filter(|host| !host.trim().is_empty()).count() {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_settings",
+                "Each browser_allowed_hosts entry must be host or host:port, with no scheme or path.",
+            );
+        }
+        if state
+            .store
+            .set_browser_allowed_hosts(normalized)
+            .await
+            .is_err()
+        {
+            return store_error();
+        }
+    }
     if let Some(enabled) = input.scheduled_tasks_enabled
         && state
             .store
@@ -3652,6 +3741,64 @@ fn memory_error(error: eggui_store::StoreError) -> Response {
         api_error(StatusCode::NOT_FOUND, "memory_not_found", &error.0)
     } else {
         api_error(StatusCode::BAD_REQUEST, "invalid_memory", &error.0)
+    }
+}
+
+/// Integration M014: deletes the dedicated browser profile. Refused while a
+/// run holds the profile, because removing it under a live browser would
+/// corrupt the session. Only the profile directory is removed; the per-run
+/// cache directories live beside it and are reaped with their runs.
+async fn reset_browser_profile(State(state): State<AppState>) -> Response {
+    if !state.browser.begin_reset() {
+        return api_error(
+            StatusCode::CONFLICT,
+            "browser_busy",
+            "A run is using the browser profile. Try again when it ends.",
+        );
+    }
+    let data_dir = state
+        .store
+        .path()
+        .parent()
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    let profile = data_dir.join("browser").join("profile");
+    let outcome = async {
+        // A browser that a killed run left behind still holds files in the
+        // profile; reaping it first is what makes the reset idempotent after a
+        // crash as well as after a normal run.
+        browser::launch::reap_stale(&profile).await;
+        let metadata = match tokio::fs::symlink_metadata(&profile).await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(()),
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(());
+        }
+        // A closing browser can recreate a file mid-delete; a bounded retry
+        // makes the action deterministic without holding the profile forever.
+        for attempt in 0..5 {
+            match tokio::fs::remove_dir_all(&profile).await {
+                Ok(()) => return Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(_) if attempt < 4 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+                Err(_) => return Err(()),
+            }
+        }
+        Ok(false)
+    }
+    .await;
+    state.browser.end_reset();
+    match outcome {
+        Ok(removed) => Json(serde_json::json!({ "reset": removed })).into_response(),
+        Err(()) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "browser_profile_error",
+            "The browser profile could not be removed.",
+        ),
     }
 }
 
@@ -5355,6 +5502,9 @@ fn tool_definition_candidates(id: &str) -> Vec<ToolDefinition> {
         "set_bot_continuity" => vec![set_bot_continuity_definition()],
         "bot_check" => vec![bot_check_definition()],
         "memory_propose" => vec![memory_propose_definition()],
+        "browser_navigate" | "browser_back" | "browser_snapshot" | "browser_click"
+        | "browser_type" | "browser_press" | "browser_wait" | "browser_screenshot"
+        | "browser_upload" => browser::tools::definitions(),
         _ => Vec::new(),
     };
     group
@@ -10891,6 +11041,14 @@ async fn execute_tool_calls(
             continue;
         }
 
+        // Integration M014: the nine browser tools. The catalog guard above
+        // already refused an unavailable or disabled name; the handler gates a
+        // second time on the run's own state.
+        if browser::tools::TOOL_NAMES.contains(&name) {
+            out.push(browser::tools::handle_call(state, run, &call, tools, cancel).await);
+            continue;
+        }
+
         // Attachments M004: three read-only branches. They run before the
         // plugin prefix so a provider-supplied plugin name cannot shadow them
         // and an unavailable run returns a tool message rather than an error.
@@ -12677,6 +12835,11 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
         .map(|tool| tool.server_id.clone())
         .collect();
     let _mcp_run_guard = state.mcp.run_guard(&mcp_guard_servers);
+    // Integration M014: the master switch and an installed browser are one
+    // hard fact, consumed only by the catalog's `BrowserReady` requirement. The
+    // nine entries stay default off, so both are needed for a tool to appear.
+    let browser_ready = state.store.browser_enabled().await.unwrap_or(false)
+        && browser::launch::installed().is_some();
     let availability = ToolAvailability {
         eggsearch_ready,
         deep_requested,
@@ -12692,6 +12855,7 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
         scheduled: scheduled_task.is_some(),
         plugins_allowed: model_plugins,
         mcp_allowed: mcp_active,
+        browser_ready,
     };
     let tool_set = ToolSet::resolve(&availability, &tool_settings);
     tracing::debug!(
@@ -12764,6 +12928,12 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
             budget: coding::tools::WorkspaceToolBudget::default(),
         },
         mcp: mcp_run_state,
+        browser: browser::BrowserRunState {
+            allowed: browser::tools::TOOL_NAMES
+                .iter()
+                .any(|name| tool_set.is_enabled(name)),
+            ..Default::default()
+        },
         bot_id: bot.as_ref().map(|bot| bot.id.clone()),
         bot_name_calls: 0,
         bot_continuity_calls: 0,
@@ -15287,6 +15457,10 @@ mod tests {
                 coding_proxy_url: None,
                 coding_turn_timeout_seconds: None,
                 coding_max_calls_per_run: None,
+                browser_enabled: None,
+                browser_headed: None,
+                browser_attach_live: None,
+                browser_allowed_hosts: None,
                 web_search_enabled: None,
                 memory_enabled: None,
                 memory_auto_capture: None,
@@ -17071,6 +17245,7 @@ mod tests {
 
         // Deep research never receives a file definition through this path.
         let deep = run_tool_definitions(ToolAvailability {
+            browser_ready: false,
             eggsearch_ready: true,
             deep_requested: true,
             attachments_listable: false,
@@ -22128,6 +22303,7 @@ mod tests {
             .unwrap();
         let state = AppState::new("127.0.0.1:1", providers, store.clone());
         let mut tool_state = ToolRunState {
+            browser: browser::BrowserRunState::default(),
             search_hits: HashMap::new(),
             resolver_hits: HashMap::new(),
             evidence_meta: HashMap::new(),
@@ -22288,6 +22464,7 @@ mod tests {
 
     fn plugin_tool_state() -> ToolRunState {
         ToolRunState {
+            browser: browser::BrowserRunState::default(),
             search_hits: HashMap::new(),
             resolver_hits: HashMap::new(),
             evidence_meta: HashMap::new(),
@@ -23034,6 +23211,7 @@ mod tests {
         notify_owner_allowed: bool,
     ) -> ToolAvailability {
         ToolAvailability {
+            browser_ready: false,
             eggsearch_ready,
             deep_requested,
             subagent_enabled,
@@ -23644,6 +23822,7 @@ mod tests {
 
     fn worker_tool_state(budget: ResearchBudget, research_allowed: bool) -> ToolRunState {
         ToolRunState {
+            browser: browser::BrowserRunState::default(),
             search_hits: HashMap::new(),
             resolver_hits: HashMap::new(),
             evidence_meta: HashMap::new(),
@@ -24483,6 +24662,7 @@ mod tests {
 
     fn scheduled_tool_state() -> ToolRunState {
         ToolRunState {
+            browser: browser::BrowserRunState::default(),
             search_hits: HashMap::new(),
             resolver_hits: HashMap::new(),
             evidence_meta: HashMap::new(),
@@ -25731,6 +25911,10 @@ mod tests {
         let rejected = patch_settings(
             State(state.clone()),
             Json(PatchSettings {
+                browser_enabled: None,
+                browser_headed: None,
+                browser_attach_live: None,
+                browser_allowed_hosts: None,
                 web_search_enabled: None,
                 memory_enabled: None,
                 memory_auto_capture: None,
@@ -25771,6 +25955,10 @@ mod tests {
         let saved = patch_settings(
             State(state.clone()),
             Json(PatchSettings {
+                browser_enabled: None,
+                browser_headed: None,
+                browser_attach_live: None,
+                browser_allowed_hosts: None,
                 web_search_enabled: None,
                 memory_enabled: None,
                 memory_auto_capture: None,
@@ -25947,6 +26135,7 @@ mod tests {
 
         let definitions = without_documents(
             run_tool_definitions(ToolAvailability {
+                browser_ready: false,
                 eggsearch_ready: false,
                 deep_requested: false,
                 subagent_enabled: false,
@@ -25984,6 +26173,7 @@ mod tests {
         );
 
         let deep = run_tool_definitions(ToolAvailability {
+            browser_ready: false,
             eggsearch_ready: true,
             deep_requested: true,
             subagent_enabled: false,
@@ -27378,6 +27568,10 @@ mod tests {
             patch_settings(State(state), Json(input)).await
         };
         let empty = PatchSettings {
+            browser_enabled: None,
+            browser_headed: None,
+            browser_attach_live: None,
+            browser_allowed_hosts: None,
             web_search_enabled: None,
             memory_enabled: None,
             memory_auto_capture: None,
@@ -27415,6 +27609,10 @@ mod tests {
         for (input, reason) in [
             (
                 PatchSettings {
+                    browser_enabled: None,
+                    browser_headed: None,
+                    browser_attach_live: None,
+                    browser_allowed_hosts: None,
                     coding_model: Some("no-separator".into()),
                     ..empty.clone()
                 },
@@ -27422,6 +27620,10 @@ mod tests {
             ),
             (
                 PatchSettings {
+                    browser_enabled: None,
+                    browser_headed: None,
+                    browser_attach_live: None,
+                    browser_allowed_hosts: None,
                     coding_agent: Some("two words".into()),
                     ..empty.clone()
                 },
@@ -27429,6 +27631,10 @@ mod tests {
             ),
             (
                 PatchSettings {
+                    browser_enabled: None,
+                    browser_headed: None,
+                    browser_attach_live: None,
+                    browser_allowed_hosts: None,
                     coding_network_mode: Some("sometimes".into()),
                     ..empty.clone()
                 },
@@ -27436,6 +27642,10 @@ mod tests {
             ),
             (
                 PatchSettings {
+                    browser_enabled: None,
+                    browser_headed: None,
+                    browser_attach_live: None,
+                    browser_allowed_hosts: None,
                     coding_proxy_url: Some("http://proxy.example.test:3128".into()),
                     ..empty.clone()
                 },
@@ -27443,6 +27653,10 @@ mod tests {
             ),
             (
                 PatchSettings {
+                    browser_enabled: None,
+                    browser_headed: None,
+                    browser_attach_live: None,
+                    browser_allowed_hosts: None,
                     coding_turn_timeout_seconds: Some(30),
                     ..empty.clone()
                 },
@@ -27450,6 +27664,10 @@ mod tests {
             ),
             (
                 PatchSettings {
+                    browser_enabled: None,
+                    browser_headed: None,
+                    browser_attach_live: None,
+                    browser_allowed_hosts: None,
                     coding_max_calls_per_run: Some(9),
                     ..empty.clone()
                 },
@@ -27463,6 +27681,10 @@ mod tests {
         let saved = save(
             state.clone(),
             PatchSettings {
+                browser_enabled: None,
+                browser_headed: None,
+                browser_attach_live: None,
+                browser_allowed_hosts: None,
                 coding_model: Some("conn-id::org/model".into()),
                 coding_agent: Some("review".into()),
                 coding_network_mode: Some("proxy".into()),
@@ -30987,12 +31209,182 @@ mod tests {
                 "set_bot_continuity",
                 "bot_check",
                 "memory_propose",
+                "browser_navigate",
+                "browser_back",
+                "browser_snapshot",
+                "browser_click",
+                "browser_type",
+                "browser_press",
+                "browser_wait",
+                "browser_screenshot",
+                "browser_upload",
             ]
             .map(str::to_owned)
             .to_vec()
         );
         // A name the catalog does not know is not a provider-facing tool.
         assert!(tool_definition_candidates("made_up_tool").is_empty());
+    }
+
+    /// Integration M014: the browser settings default off, round-trip through
+    /// the HTTP layer and refuse an entry the policy could not enforce.
+    #[tokio::test]
+    async fn browser_settings_default_off_and_round_trip() {
+        let (_directory, state) = test_state().await;
+        let response = get_settings(State(state.clone())).await;
+        let body = axum::body::to_bytes(response.into_body(), 256 * 1024)
+            .await
+            .unwrap();
+        let settings: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(settings["browser_enabled"], false);
+        assert_eq!(settings["browser_headed"], false);
+        assert_eq!(settings["browser_attach_live"], false);
+        assert_eq!(settings["browser_allowed_hosts"], serde_json::json!([]));
+        assert_eq!(settings["browser_busy"], false);
+
+        let saved = patch_settings(
+            State(state.clone()),
+            Json(PatchSettings {
+                browser_enabled: Some(true),
+                browser_headed: Some(true),
+                browser_attach_live: Some(true),
+                browser_allowed_hosts: Some(vec![
+                    "127.0.0.1:4283".into(),
+                    " Staging.Example.COM ".into(),
+                    "".into(),
+                ]),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(saved.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(saved.into_body(), 256 * 1024)
+            .await
+            .unwrap();
+        let settings: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(settings["browser_enabled"], true);
+        assert_eq!(settings["browser_headed"], true);
+        assert_eq!(settings["browser_attach_live"], true);
+        assert_eq!(
+            settings["browser_allowed_hosts"],
+            serde_json::json!(["127.0.0.1:4283", "staging.example.com"])
+        );
+
+        // A scheme, a path or a bare port is not a host, so the patch fails and
+        // the stored value is unchanged.
+        for bad in [
+            "http://127.0.0.1:4283",
+            "example.com/path",
+            "127.0.0.1:notaport",
+        ] {
+            let rejected = patch_settings(
+                State(state.clone()),
+                Json(PatchSettings {
+                    browser_allowed_hosts: Some(vec![bad.to_owned()]),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            assert_eq!(rejected.status(), StatusCode::BAD_REQUEST, "{bad}");
+        }
+        assert_eq!(
+            state.store.browser_allowed_hosts().await.unwrap(),
+            "127.0.0.1:4283\nstaging.example.com"
+        );
+        // The master switch alone does not start a browser.
+        assert!(!state.browser.is_busy());
+    }
+
+    /// Integration M014: the nine tools are a closed surface that only appears
+    /// when the catalog says so, and never on the deep-research surface.
+    #[test]
+    fn browser_tools_appear_only_when_enabled_and_never_in_deep_research() {
+        let off = run_tool_definitions(ToolAvailability::default()).unwrap_or_default();
+        assert!(
+            !off.iter()
+                .any(|definition| definition.function.name.starts_with("browser_")),
+            "the catalog default is off"
+        );
+
+        let enabled: ToolSettings = ToolSettings::from_pairs(
+            browser::tools::TOOL_NAMES
+                .iter()
+                .map(|name| ((*name).to_owned(), true)),
+        );
+        let ready = ToolAvailability {
+            browser_ready: true,
+            ..Default::default()
+        };
+        let definitions = run_tool_definitions_with(&ToolSet::resolve(&ready, &enabled)).unwrap();
+        let names: Vec<&str> = definitions
+            .iter()
+            .map(|definition| definition.function.name.as_str())
+            .collect();
+        for name in browser::tools::TOOL_NAMES {
+            assert!(names.contains(&name), "missing {name}");
+        }
+        // The surface is closed: no other browser tool exists beyond the nine.
+        let browser_names: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|name| name.starts_with("browser_"))
+            .collect();
+        assert_eq!(browser_names.len(), 9);
+        assert_eq!(browser_names, browser::tools::TOOL_NAMES.to_vec());
+
+        // Deep research replaces chat, so even an explicit per-tool enable
+        // cannot widen the surface.
+        let deep = ToolAvailability {
+            browser_ready: true,
+            deep_requested: true,
+            ..Default::default()
+        };
+        let set = ToolSet::resolve(&deep, &enabled);
+        for name in browser::tools::TOOL_NAMES {
+            assert!(!set.contains(name), "{name} leaked into deep research");
+            assert_eq!(set.block(name).unwrap().code, "surface_unavailable");
+        }
+    }
+
+    /// Integration M014: an upload names an attachment id that must belong to
+    /// the branch. A foreign or invented id is refused before a browser starts.
+    #[tokio::test]
+    async fn browser_upload_refuses_a_foreign_attachment_without_starting_a_browser() {
+        let (_directory, state) = test_state().await;
+        let run = m004_run(&state, vec![]).await;
+        let mut tools = m004_tools(&state, &run).await;
+        tools.browser.allowed = true;
+        tools.tool_set = ToolSet::resolve(
+            &ToolAvailability {
+                browser_ready: true,
+                ..Default::default()
+            },
+            &ToolSettings::from_pairs([("browser_upload".to_owned(), true)]),
+        );
+        let messages = execute_tool_calls(
+            &state,
+            &run,
+            vec![ToolCallReady {
+                id: "call-browser-upload".into(),
+                name: "browser_upload".into(),
+                arguments: serde_json::json!({
+                    "ref": "e1",
+                    "attachment_id": uuid::Uuid::new_v4().to_string()
+                })
+                .to_string(),
+            }],
+            &mut tools,
+            None,
+            &tokio::sync::watch::channel(false).1,
+        )
+        .await
+        .unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(messages[0].content.as_str().unwrap()).unwrap();
+        assert_eq!(payload["error"], "attachment_not_found");
+        assert_eq!(payload["untrusted"], true);
+        assert!(tools.browser.session.is_none(), "no session was started");
+        assert!(!state.browser.is_busy(), "the profile lease stays free");
     }
 
     /// A per-tool setting removes the tool from the schema, and a stale call is
@@ -31207,8 +31599,19 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert_eq!(response_json(response).await["code"], "tool_unknown");
-        // The browser tool still awaits Integration M014; the MCP family is
-        // built as of M015 and accepts the same PATCH.
+        // Integration M014: the nine browser tools are individual catalog
+        // entries and accept the same PATCH. The old family id is gone, so it
+        // is an unknown tool rather than an unavailable one.
+        let response = router
+            .clone()
+            .oneshot(memory_http(
+                Method::PATCH,
+                "/api/v1/tools/browser_navigate".into(),
+                Some(serde_json::json!({"enabled": true})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
         let response = router
             .clone()
             .oneshot(memory_http(
@@ -31218,8 +31621,8 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        assert_eq!(response_json(response).await["code"], "tool_unavailable");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response_json(response).await["code"], "tool_unknown");
 
         // A state-changing request without ORIGIN is refused before the store.
         let plain = axum::http::Request::builder()

@@ -35,6 +35,7 @@ import {
   clearDraft as clearDraftApi,
   exportBundle,
   importBundle,
+  resetBrowserProfile as resetBrowserProfileApi,
   conversation as fetchConversation,
   conversationWidgetSnapshots,
   writeWidgetSnapshot as writeWidgetSnapshotApi,
@@ -455,6 +456,16 @@ export class AppState {
   // Attachments M004: file tools are a workspace setting, default on.
   attachmentToolsEnabled = $state(true);
   attachmentToolsBusy = $state(false);
+  // Integration M014: the browser master switch is default off. The dedicated
+  // profile is separate from the owner's browser profile.
+  browserEnabled = $state(false);
+  browserHeaded = $state(false);
+  browserAttachLive = $state(false);
+  browserAllowedHosts = $state<string[]>([]);
+  browserInstalled = $state<string | null>(null);
+  browserBusy = $state(false);
+  browserSettingBusy = $state(false);
+  browserResetBusy = $state(false);
   // Scheduled tasks M001 settings, mirrored from the server.
   scheduledTasksEnabled = $state(true);
   scheduledTaskModelCreation = $state(true);
@@ -1097,6 +1108,16 @@ export class AppState {
     this.taskNotificationsEnabled = settings.task_notifications_enabled ?? true;
     this.taskTimezone = typeof settings.timezone === 'string' ? settings.timezone : '';
     this.attachmentToolsEnabled = settings.attachment_tools_enabled ?? true;
+    this.browserEnabled = settings.browser_enabled ?? false;
+    this.browserHeaded = settings.browser_headed ?? false;
+    this.browserAttachLive = settings.browser_attach_live ?? false;
+    this.browserAllowedHosts = Array.isArray(settings.browser_allowed_hosts)
+      ? settings.browser_allowed_hosts.filter(host => typeof host === 'string' && host.trim() !== '')
+      : [];
+    this.browserInstalled = typeof settings.browser_installed === 'string' && settings.browser_installed
+      ? settings.browser_installed
+      : null;
+    this.browserBusy = settings.browser_busy === true;
     const capabilities = settings.attachment_capabilities;
     this.attachmentCapabilities = capabilities && typeof capabilities === 'object' && !Array.isArray(capabilities)
       ? Object.fromEntries(Object.entries(capabilities).filter(([, value]) => value === 'images_allowed' || value === 'images_blocked'))
@@ -1120,6 +1141,67 @@ export class AppState {
       this.fail(cause);
     } finally {
       this.webSearchSettingBusy = false;
+    }
+  }
+
+  async setBrowserEnabled(event: Event) {
+    await this.patchBrowserSetting(
+      { browser_enabled: (event.currentTarget as HTMLInputElement).checked },
+      enabled => (enabled ? 'Browser tools enabled for chats.' : 'Browser tools disabled for chats.')
+    );
+  }
+
+  async setBrowserHeaded(event: Event) {
+    await this.patchBrowserSetting(
+      { browser_headed: (event.currentTarget as HTMLInputElement).checked },
+      enabled => (enabled ? 'The browser opens a visible window.' : 'The browser runs headless.')
+    );
+  }
+
+  async setBrowserAttachLive(event: Event) {
+    await this.patchBrowserSetting(
+      { browser_attach_live: (event.currentTarget as HTMLInputElement).checked },
+      enabled => (enabled ? 'A running dedicated-profile browser is reused.' : 'Every run launches a fresh browser.')
+    );
+  }
+
+  async setBrowserAllowedHosts(hosts: string[]) {
+    this.browserSettingBusy = true;
+    try {
+      this.applyAppSettings(await updateAppSettings({ browser_allowed_hosts: hosts }));
+      toasts.success('Browser allowlist saved.');
+    } catch (cause) {
+      this.fail(cause);
+    } finally {
+      this.browserSettingBusy = false;
+    }
+  }
+
+  async resetBrowserProfile() {
+    this.browserResetBusy = true;
+    try {
+      const result = await resetBrowserProfileApi();
+      toasts.success(result.reset ? 'Browser profile removed.' : 'There was no browser profile to remove.');
+    } catch (cause) {
+      this.fail(cause);
+    } finally {
+      this.browserResetBusy = false;
+    }
+  }
+
+  private async patchBrowserSetting(
+    patch: { browser_enabled?: boolean; browser_headed?: boolean; browser_attach_live?: boolean },
+    message: (value: boolean) => string
+  ) {
+    this.browserSettingBusy = true;
+    try {
+      this.applyAppSettings(await updateAppSettings(patch));
+      const value = Object.values(patch)[0];
+      toasts.success(message(value === true));
+    } catch (cause) {
+      this.fail(cause);
+    } finally {
+      this.browserSettingBusy = false;
     }
   }
 

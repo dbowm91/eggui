@@ -2323,6 +2323,47 @@ impl Store {
         .await
     }
 
+    // Integration M014: the browser master switch and its two launch choices.
+    // All three default off, so an upgrade never starts a browser process and
+    // the nine tools stay absent from every provider request until the owner
+    // turns them on. The dedicated profile lives under the data directory; no
+    // row here names it.
+    pub async fn browser_enabled(&self) -> Result<bool, StoreError> {
+        self.setting_flag("browser_enabled", false).await
+    }
+
+    pub async fn set_browser_enabled(&self, enabled: bool) -> Result<(), StoreError> {
+        self.set_setting_flag("browser_enabled", enabled).await
+    }
+
+    pub async fn browser_headed(&self) -> Result<bool, StoreError> {
+        self.setting_flag("browser_headed", false).await
+    }
+
+    pub async fn set_browser_headed(&self, enabled: bool) -> Result<(), StoreError> {
+        self.set_setting_flag("browser_headed", enabled).await
+    }
+
+    pub async fn browser_attach_live(&self) -> Result<bool, StoreError> {
+        self.setting_flag("browser_attach_live", false).await
+    }
+
+    pub async fn set_browser_attach_live(&self, enabled: bool) -> Result<(), StoreError> {
+        self.set_setting_flag("browser_attach_live", enabled).await
+    }
+
+    /// The owner's navigation allowlist as stored: one `host` or `host:port`
+    /// per line. The server normalizes it before writing and validates every
+    /// entry again on read, so a hand-edited row can only narrow access.
+    pub async fn browser_allowed_hosts(&self) -> Result<String, StoreError> {
+        self.setting_string("browser_allowed_hosts", "").await
+    }
+
+    pub async fn set_browser_allowed_hosts(&self, value: String) -> Result<(), StoreError> {
+        self.set_setting_string("browser_allowed_hosts", value)
+            .await
+    }
+
     // Coding M002 workspace settings. Defaults are deliberately conservative:
     // the TTL never prunes, the idle stop is 15 minutes, and the running limit
     // is two helpers. The accessors clamp as a backstop; `patch_settings`
