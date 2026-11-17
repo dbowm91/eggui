@@ -95,6 +95,7 @@ import {
   type CodingImageStatus,
   type CodingNetworkMode,
   type CodingArtifactPart,
+  type DocumentPart,
   type CodingPreviewGrant,
   type CodingResultPart,
   type CodingWorkspace,
@@ -149,7 +150,9 @@ import {
   type WidgetSnapshot,
   type WidgetSnapshotInput,
   type WidgetSnapshotRow,
-  type WorkEvent
+  type WorkEvent,
+  getMcpConsent,
+  setMcpConsent
 } from './api';
 import {
   retrySnapshotWrite,
@@ -168,6 +171,7 @@ import {
   normalizePreviewOrigin,
   parsePreviewGrant
 } from './coding-artifacts';
+import { documentsFromContent } from './documents';
 import { router, type Route } from './router.svelte';
 import { theme } from './theme.svelte';
 import { libraryAttachment } from './library';
@@ -538,6 +542,10 @@ export class AppState {
   plugins = $state<PluginSummary[]>([]);
   pluginsLoading = $state(false);
   pluginsError = $state('');
+  /** Integration M015: per-conversation MCP consent. Off until the owner enables it. */
+  mcpConsent = $state(false);
+  mcpConsentLoading = $state(false);
+  private mcpConsentConversationId = '';
   pluginAddBusy = $state(false);
   pluginBusyId = $state('');
   pluginsLoaded = $state(false);
@@ -2808,6 +2816,42 @@ export class AppState {
     }
   }
 
+  /**
+   * Integration M015: MCP tools need an explicit per-conversation opt-in. A new
+   * conversation starts false, so the first use asks again.
+   */
+  async loadMcpConsent(): Promise<void> {
+    const id = this.selectedConversationId;
+    if (!id) {
+      this.mcpConsent = false;
+      this.mcpConsentConversationId = '';
+      return;
+    }
+    this.mcpConsentConversationId = id;
+    this.mcpConsentLoading = true;
+    try {
+      const result = await getMcpConsent(id);
+      if (this.mcpConsentConversationId === id) this.mcpConsent = result.allowed;
+    } catch {
+      if (this.mcpConsentConversationId === id) this.mcpConsent = false;
+    } finally {
+      this.mcpConsentLoading = false;
+    }
+  }
+
+  async toggleMcpConsent(checked: boolean): Promise<void> {
+    const id = this.selectedConversationId;
+    if (!id) return;
+    const previous = this.mcpConsent;
+    this.mcpConsent = checked;
+    try {
+      await setMcpConsent(id, checked);
+    } catch (cause) {
+      this.mcpConsent = previous;
+      this.fail(cause);
+    }
+  }
+
   async toggleModelPlugins(checked: boolean) {
     if (!this.selectedConversationId) return;
     try {
@@ -3713,6 +3757,14 @@ export class AppState {
     return codingArtifactsFromContent(contentJson).filter(
       part => !this.hiddenCodingArtifactIds.includes(part.artifact_id)
     );
+  }
+
+  /**
+   * Attachments M005: every `document` part in a message. The parser drops a
+   * malformed part and bounds every field; the card renders plain text only.
+   */
+  messageDocuments(contentJson: string): DocumentPart[] {
+    return documentsFromContent(contentJson);
   }
 
   /**

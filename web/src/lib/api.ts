@@ -327,6 +327,27 @@ export type CodingArtifactPart = {
   previewable: boolean;
 };
 
+/** Attachments M005: the four formats `write_document` can produce. */
+export type DocumentFormat = 'docx' | 'xlsx' | 'pptx' | 'md';
+
+/**
+ * Attachments M005: one generated document, stored as a message part. Every
+ * field is untrusted text and is bounded again in the UI. `library_asset_id`
+ * is null once the Library asset was purged; download still works while the
+ * attachment exists.
+ */
+export type DocumentPart = {
+  type: 'document';
+  attachment_id: string;
+  library_asset_id: string | null;
+  name: string;
+  media_type: string;
+  bytes: number;
+  format: DocumentFormat;
+  title: string;
+  warnings: string[];
+};
+
 /** Coding M004: a one-hour preview grant on the sandbox origin. */
 export type CodingPreviewGrant = {
   /** Relative to `origin`, for example `/preview/<token>/`. */
@@ -337,6 +358,96 @@ export type CodingPreviewGrant = {
    */
   origin: string;
   expires_at_ms: number;
+};
+
+export type ToolCategoryName =
+  | 'search'
+  | 'attachments'
+  | 'memory'
+  | 'scheduling'
+  | 'bots'
+  | 'coding'
+  | 'documents'
+  | 'workspace'
+  | 'browser'
+  | 'mcp'
+  | 'plugins';
+export type ToolCapabilityName = 'read' | 'write' | 'execute' | 'network' | 'egress';
+export type ToolSurfaceName = 'chat' | 'scheduled' | 'bot' | 'deep_research';
+export type ToolRow = {
+  id: string;
+  name: string;
+  description: string;
+  category: ToolCategoryName;
+  capability: ToolCapabilityName;
+  surfaces: ToolSurfaceName[];
+  default_enabled: boolean;
+  enabled: boolean;
+  available: boolean;
+  effective: boolean;
+  unavailable_reason: string | null;
+  managed_by: string | null;
+};
+export type McpToolState = 'approved' | 'quarantined' | 'changed';
+export type McpServerTool = {
+  name: string;
+  state: McpToolState;
+  changed: boolean;
+  approved_at_ms: number | null;
+};
+export type McpServerSummary = {
+  id: string;
+  name: string;
+  transport: 'stdio' | 'http';
+  enabled: boolean;
+  command: string | null;
+  args: string[];
+  url: string | null;
+  /** Never the value; the values are write-only. */
+  has_env: boolean;
+  has_headers: boolean;
+  status: 'disconnected' | 'connecting' | 'ready' | 'failed';
+  last_error: string | null;
+  tool_count: number;
+  approved_count: number;
+  tools: McpServerTool[];
+};
+export type McpPayload = { available: boolean; enabled: boolean; servers: McpServerSummary[] };
+export type McpReviewTool = {
+  name: string;
+  description: string;
+  input_schema: unknown;
+  metadata_hash: string;
+  state: McpToolState;
+  approved_at_ms: number | null;
+  changed: boolean;
+};
+export type McpReview = { server_id: string; tools: McpReviewTool[] };
+export type McpServerInput = {
+  id: string;
+  name: string;
+  transport: 'stdio' | 'http';
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
+  enabled?: boolean;
+};
+export type McpServerPatch = {
+  name?: string;
+  command?: string;
+  args?: string[];
+  url?: string;
+  env?: Record<string, string>;
+  headers?: Record<string, string>;
+  enabled?: boolean;
+};
+export type ToolList = {
+  tools: ToolRow[];
+  effective: number;
+  overrides: number;
+  mcp: McpPayload;
 };
 
 export type AppSettings = {
@@ -1504,6 +1615,65 @@ export async function libraryStorage(): Promise<LibraryStorage> {
 }
 export async function eggsearchStatus(): Promise<EggsearchStatus> { return request('/api/v1/integrations/eggsearch'); }
 export async function appSettings(): Promise<AppSettings> { return request('/api/v1/settings'); }
+export async function toolsList(): Promise<ToolList> { return request('/api/v1/tools'); }
+export async function updateTool(id: string, enabled: boolean): Promise<ToolRow> {
+  return request(`/api/v1/tools/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled })
+  });
+}
+export async function resetTools(): Promise<ToolList> { return request('/api/v1/tools/reset', { method: 'POST' }); }
+export async function mcpList(): Promise<McpPayload> { return request('/api/v1/mcp'); }
+export async function addMcpServer(input: McpServerInput): Promise<McpPayload> {
+  return request('/api/v1/mcp/servers', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input)
+  });
+}
+export async function patchMcpServer(id: string, input: McpServerPatch): Promise<McpPayload> {
+  return request(`/api/v1/mcp/servers/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input)
+  });
+}
+export async function deleteMcpServer(id: string): Promise<void> {
+  await request<void>(`/api/v1/mcp/servers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+export async function reviewMcpServer(id: string): Promise<McpReview> {
+  return request(`/api/v1/mcp/servers/${encodeURIComponent(id)}/review`, { method: 'POST' });
+}
+export async function approveMcpTool(id: string, tool: string, metadataHash: string): Promise<void> {
+  await request<void>(`/api/v1/mcp/servers/${encodeURIComponent(id)}/tools/${encodeURIComponent(tool)}/approve`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ metadata_hash: metadataHash })
+  });
+}
+export async function disableMcpTool(id: string, tool: string): Promise<void> {
+  await request<void>(`/api/v1/mcp/servers/${encodeURIComponent(id)}/tools/${encodeURIComponent(tool)}/disable`, {
+    method: 'POST'
+  });
+}
+export async function setMcpKillSwitch(enabled: boolean): Promise<{ enabled: boolean }> {
+  return request('/api/v1/mcp/kill-switch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled })
+  });
+}
+export async function getMcpConsent(conversationId: string): Promise<{ allowed: boolean }> {
+  return request(`/api/v1/conversations/${encodeURIComponent(conversationId)}/mcp-consent`);
+}
+export async function setMcpConsent(conversationId: string, allowed: boolean): Promise<{ allowed: boolean }> {
+  return request(`/api/v1/conversations/${encodeURIComponent(conversationId)}/mcp-consent`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ allowed })
+  });
+}
 export async function updateAppSettings(input: Partial<AppSettings>): Promise<AppSettings> { return request('/api/v1/settings', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) }); }
 export async function codingRuntime(): Promise<CodingRuntimeStatus> { return request('/api/v1/coding/runtime'); }
 export async function codingRuntimeSetup(): Promise<CodingRuntimeStatus> { return request('/api/v1/coding/runtime/setup', { method: 'POST' }); }

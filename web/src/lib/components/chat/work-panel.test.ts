@@ -37,3 +37,29 @@ describe('WorkPanel coding activity', () => {
     expect(getByText('Additional steps are omitted.')).toBeTruthy();
   });
 });
+
+describe('WorkPanel workspace activity', () => {
+  it('marks a workspace row without touching a coding row', () => {
+    const { container, getByText } = render(WorkPanel, {
+      props: {
+        events: [
+          { phase: 'workspace', label: 'read docs/readme.md', at_ms: 0 },
+          codingEvent('Writing src/game.ts', 1)
+        ]
+      }
+    });
+    expect(getByText('read docs/readme.md')).toBeTruthy();
+    expect(container.querySelectorAll('.work-events li.is-workspace')).toHaveLength(1);
+    expect(container.querySelectorAll('.work-events li.is-coding')).toHaveLength(1);
+    expect(container.querySelectorAll('.work-phase').length).toBe(2);
+  });
+
+  it('keeps an exec label as plain one-line text', () => {
+    const { getByText } = render(WorkPanel, {
+      props: {
+        events: [{ phase: 'workspace', label: 'exec npm test', at_ms: 0 }]
+      }
+    });
+    expect(getByText('exec npm test')).toBeTruthy();
+  });
+});

@@ -81,7 +81,15 @@ pub(crate) fn install_fake_runtime(runtime_root: &Path, behavior: FakeBehavior) 
          # Coding M003/M008: run the guest command with the helper's stdio so\n\
          # host-protocol frames and a fixture CodeGG binary flow exactly as in a\n\
          # real VM.\n\
-         {ready}exec $command",
+         # Coding M009: the one-shot exec wrapper writes its capture files by\n\
+         # absolute guest path. Map /workspace onto the fake helper's workspace\n\
+         # so the fixture exercises the real wrapper contract without a VM.\n\
+         if [ \"$1\" = \"/bin/sh\" ] && [ \"$2\" = \"-c\" ]; then\n\
+           script=$(printf '%s' \"$3\" | sed \"s|/workspace|$workspace|g\")\n\
+           shift 4\n\
+           {ready}exec /bin/sh -c \"$script\" -- \"$@\"\n\
+         fi\n\
+         {ready}exec \"$@\"",
         commit = CONTAINERIZATION_COMMIT,
         args = args_log.display(),
         ready = ready,

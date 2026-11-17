@@ -71,9 +71,13 @@
 {#snippet eventList(items: WorkEvent[])}
   <ol class="work-events">
     {#each items as event, index (index)}
-      <li class:is-coding={event.phase === 'coding'}>
+      <li
+        class:is-coding={event.phase === 'coding'}
+        class:is-workspace={event.phase === 'workspace'}
+      >
         <time>{formatDuration(event.at_ms)}</time>
         {#if event.phase === 'coding'}<span class="work-phase">Coding</span>{/if}
+        {#if event.phase === 'workspace'}<span class="work-phase">Workspace</span>{/if}
         <span>{cleanLabel(event.label)}</span>
       </li>
     {/each}
@@ -162,7 +166,8 @@
     white-space: nowrap;
   }
 
-  .work-events li.is-coding {
+  .work-events li.is-coding,
+  .work-events li.is-workspace {
     grid-template-columns: auto auto minmax(0, 1fr);
   }
 

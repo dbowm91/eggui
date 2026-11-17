@@ -1,6 +1,6 @@
 # Attachments M005 — Document authoring and editing
 
-Status: **ready**. No ADR required: this is additive within the local-document
+Status: **closed** — [closure record](../../closure/attachments/005-status.md). No ADR required: this is additive within the local-document
 boundary of [ADR-0014](../../adrs/ADR-0014-local-document-ingestion-and-file-tools.md),
 does not change the read-only attachment tools, and adds no network, process or
 code-execution path. No migration.

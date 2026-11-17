@@ -25,7 +25,9 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::check_runner::{self, CheckRunError, CheckRunOutput};
+use super::host::{CodingNetwork, network_env};
 use super::runtime_manager::{NetworkMode, RunSpec, RunningHelper, RuntimeError, RuntimeManager};
+use super::tools::{self, ExecError, WorkspaceToolError};
 use super::workspace::{
     self, ARTIFACT_DIRECTORIES, PROBE_COMMAND, PROBE_FILE_NAME, PROBE_MARKER, WORKSPACE_COMMAND,
     WORKSPACE_IMAGE, WorkspaceEntry, WorkspaceLayout, WorkspacePaths,
@@ -229,6 +231,58 @@ struct Limits {
     cpus: u32,
     memory_mb: u64,
     home_mb: u64,
+}
+
+/// The lock and active marker a host-side workspace tool holds for the whole
+/// operation. Dropping it releases both.
+struct FileOperation {
+    _lock: tokio::sync::OwnedMutexGuard<()>,
+    _active: WorkspaceActivity,
+    guard: WorkspacePaths,
+}
+
+/// The argument-vector contract of `workspace_exec`: 1 to 32 non-empty
+/// arguments, no NUL and a bounded total. The server never interpolates these
+/// into a shell string; the guest receives them positionally.
+fn validate_exec_argv(argv: &[String]) -> Result<(), WorkspaceToolError> {
+    if argv.is_empty() || argv.len() > tools::MAX_ARGV {
+        return Err(WorkspaceToolError::Argument(format!(
+            "`argv` must have 1 to {} entries.",
+            tools::MAX_ARGV
+        )));
+    }
+    let mut bytes = 0usize;
+    for argument in argv {
+        if argument.is_empty() || argument.contains('\0') {
+            return Err(WorkspaceToolError::Argument(
+                "Every `argv` entry must be non-empty text with no NUL byte.".to_owned(),
+            ));
+        }
+        bytes = bytes.saturating_add(argument.len());
+    }
+    if bytes > tools::MAX_ARGV_BYTES {
+        return Err(WorkspaceToolError::Argument(
+            "`argv` is too large.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Map a row-level workspace error onto the tool surface. A deleted row is
+/// `workspace_not_found`; a held lock is `workspace_busy`.
+fn tool_lifecycle_error(error: &WorkspaceError) -> WorkspaceToolError {
+    match error {
+        WorkspaceError::NotFound => WorkspaceToolError::NotFound,
+        WorkspaceError::Busy => WorkspaceToolError::Busy,
+        WorkspaceError::RuntimeNotReady => WorkspaceToolError::Unavailable(
+            "The coding runtime is not ready. Workspace files can still be read and written."
+                .to_owned(),
+        ),
+        WorkspaceError::InvalidPath(message) | WorkspaceError::Runtime(message) => {
+            WorkspaceToolError::Failed(bounded(message, 300))
+        }
+        _ => WorkspaceToolError::Failed("The workspace could not be read.".to_owned()),
+    }
 }
 
 struct Inner {
@@ -1463,6 +1517,378 @@ impl WorkspaceSupervisor {
         }
         self.touch(id).await?;
         Ok(report)
+    }
+
+    // ---- workspace tools (Coding M009) -----------------------------------
+
+    /// The lifecycle every host-side workspace tool shares: the per-workspace
+    /// lock, the busy marker a long CodeGG turn holds, the `deleting` refusal
+    /// and the missing-files repair. The returned guard keeps the lock and the
+    /// active marker alive for the whole file operation.
+    async fn begin_file_operation(&self, id: &str) -> Result<FileOperation, WorkspaceToolError> {
+        if self.is_active(id) {
+            return Err(WorkspaceToolError::Busy);
+        }
+        let Ok(lock) = self.lock_for(id).try_lock_owned() else {
+            return Err(WorkspaceToolError::Busy);
+        };
+        let active = self.mark_active(id);
+        let workspace = self
+            .live_workspace(id)
+            .await
+            .map_err(|error| tool_lifecycle_error(&error))?;
+        if workspace.state == "deleting" || workspace.kind != CODING_WORKSPACE_KIND {
+            return Err(WorkspaceToolError::NotFound);
+        }
+        let layout = self.layout(id);
+        if !layout.root().is_dir() {
+            self.record_missing_files(id).await;
+            return Err(WorkspaceToolError::Failed(
+                "The workspace files are missing.".to_owned(),
+            ));
+        }
+        let guard = WorkspacePaths::new(layout.root()).map_err(|_| {
+            WorkspaceToolError::Failed("The workspace files are missing.".to_owned())
+        })?;
+        Ok(FileOperation {
+            _lock: lock,
+            _active: active,
+            guard,
+        })
+    }
+
+    async fn touch_or_fail(&self, id: &str) -> Result<(), WorkspaceToolError> {
+        self.touch(id).await.map_err(|_| {
+            WorkspaceToolError::Failed("The workspace could not be updated.".to_owned())
+        })
+    }
+
+    /// One bounded directory tree, host-side, while the VM is stopped.
+    pub(crate) async fn list_workspace_tree(
+        &self,
+        id: &str,
+        relative: &str,
+        depth: u8,
+    ) -> Result<(Vec<serde_json::Value>, bool), WorkspaceToolError> {
+        let operation = self.begin_file_operation(id).await?;
+        let listing = tools::list_tree(&operation.guard, relative, depth)?;
+        self.touch_or_fail(id).await?;
+        Ok(listing)
+    }
+
+    pub(crate) async fn read_workspace_file(
+        &self,
+        id: &str,
+        relative: &str,
+        offset: u64,
+        limit: usize,
+    ) -> Result<tools::FileRead, WorkspaceToolError> {
+        let operation = self.begin_file_operation(id).await?;
+        let read = tools::read_file(&operation.guard, relative, offset, limit)?;
+        self.touch_or_fail(id).await?;
+        Ok(read)
+    }
+
+    pub(crate) async fn write_workspace_file(
+        &self,
+        id: &str,
+        relative: &str,
+        content: &[u8],
+        mode: tools::WriteMode,
+    ) -> Result<tools::FileWrite, WorkspaceToolError> {
+        let operation = self.begin_file_operation(id).await?;
+        let write = tools::write_file(&operation.guard, relative, content, mode)?;
+        self.touch_or_fail(id).await?;
+        Ok(write)
+    }
+
+    pub(crate) async fn edit_workspace_file(
+        &self,
+        id: &str,
+        relative: &str,
+        old: &str,
+        new: &str,
+        replace_all: bool,
+        max_bytes: usize,
+    ) -> Result<tools::FileEdit, WorkspaceToolError> {
+        let operation = self.begin_file_operation(id).await?;
+        let edit = tools::edit_file(&operation.guard, relative, old, new, replace_all, max_bytes)?;
+        self.touch_or_fail(id).await?;
+        Ok(edit)
+    }
+
+    pub(crate) async fn search_workspace_files(
+        &self,
+        id: &str,
+        pattern: &str,
+        literal: bool,
+        glob: Option<&str>,
+        max_results: usize,
+    ) -> Result<tools::FileSearch, WorkspaceToolError> {
+        let operation = self.begin_file_operation(id).await?;
+        let search = tools::search_files(&operation.guard, pattern, literal, glob, max_results)?;
+        self.touch_or_fail(id).await?;
+        Ok(search)
+    }
+
+    /// Run one guest command once and return its bounded capture. The VM is
+    /// started for this call alone and stopped before it returns; a cancellation
+    /// stops it too and produces no result. There is no host fallback.
+    pub(crate) async fn run_command_once(
+        &self,
+        id: &str,
+        argv: &[String],
+        cwd: &str,
+        timeout: Duration,
+        cancel: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<tools::ExecOutput, ExecError> {
+        validate_exec_argv(argv)?;
+        if self.is_active(id) {
+            return Err(WorkspaceToolError::Busy.into());
+        }
+        let lock = self.lock_for(id);
+        let Ok(_guard) = lock.try_lock() else {
+            return Err(WorkspaceToolError::Busy.into());
+        };
+        let _active = self.mark_active(id);
+        let workspace = self
+            .live_workspace(id)
+            .await
+            .map_err(|error| tool_lifecycle_error(&error))?;
+        if workspace.state == "deleting" || workspace.kind != CODING_WORKSPACE_KIND {
+            return Err(WorkspaceToolError::NotFound.into());
+        }
+        // A live helper is a CodeGG turn: one guest process per workspace, and a
+        // second VM on the same root/home is refused rather than raced.
+        if self.has_helper(id).await {
+            return Err(WorkspaceToolError::Busy.into());
+        }
+        let layout = self.layout(id);
+        if !layout.root().is_dir() {
+            self.record_missing_files(id).await;
+            return Err(WorkspaceToolError::Unavailable(
+                "The workspace files are missing.".to_owned(),
+            )
+            .into());
+        }
+        let guard = WorkspacePaths::new(layout.root()).map_err(|_| {
+            WorkspaceToolError::Unavailable("The workspace files are missing.".to_owned())
+        })?;
+        let guest_cwd = tools::guest_directory(cwd)?;
+        if !cwd.trim().is_empty() {
+            let directory = guard.resolve_existing(cwd).map_err(tools::path_error)?;
+            let metadata =
+                std::fs::symlink_metadata(&directory).map_err(|_| WorkspaceToolError::NotFound)?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(WorkspaceToolError::NotFound.into());
+            }
+        }
+        // The workspace's own network mode is the egress control. A row that
+        // predates a mode falls back to the Settings default.
+        let configured = match workspace.network_mode.clone() {
+            Some(mode) => mode,
+            None => self
+                .inner
+                .store
+                .coding_network_mode()
+                .await
+                .unwrap_or_else(|_| "allow".to_owned()),
+        };
+        let network = CodingNetwork::parse(&configured).unwrap_or(CodingNetwork::Allow);
+        let proxy_url = self
+            .inner
+            .store
+            .coding_proxy_url()
+            .await
+            .unwrap_or_default();
+        let (helper_network, proxy_env) = network_env(network, &proxy_url)
+            .map_err(|error| WorkspaceToolError::Unavailable(error.message()))?;
+        let limits = self
+            .limits()
+            .await
+            .map_err(|error| tool_lifecycle_error(&error))?;
+        let capture = tools::exec_capture_relative();
+        let capture_directory = layout.root().join(&capture);
+        // A failed or timed-out call must never read a previous run's capture.
+        let _ = std::fs::remove_dir_all(layout.root().join(tools::EXEC_MARKER_DIR));
+        workspace::create_private_dir(&capture_directory).map_err(|_| {
+            WorkspaceToolError::ExecFailed("The command output could not be prepared.".to_owned())
+        })?;
+        let mut env = vec![
+            ("HOME".to_owned(), "/workspace".to_owned()),
+            (
+                "PATH".to_owned(),
+                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned(),
+            ),
+            ("LANG".to_owned(), "C.UTF-8".to_owned()),
+        ];
+        env.extend(proxy_env);
+        let mut command = vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            tools::exec_wrapper(&format!("/workspace/{capture}"), &guest_cwd),
+            "--".to_owned(),
+        ];
+        command.extend(argv.iter().cloned());
+        let spec = RunSpec {
+            image: WORKSPACE_IMAGE.to_owned(),
+            image_digest: None,
+            workspace_root: layout.root(),
+            home: layout.home(),
+            home_size_mb: limits.home_mb,
+            seed_dir: None,
+            cpus: limits.cpus,
+            memory_mb: limits.memory_mb,
+            rootfs_size_mb: DEFAULT_ROOTFS_MB,
+            network: helper_network,
+            user: "root".to_owned(),
+            env,
+            command,
+        };
+        let started = Instant::now();
+        let outcome = self.execute_exec(id, &layout, spec, timeout, cancel).await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let output = match outcome {
+            Ok((helper_status, timed_out)) => Ok(tools::read_exec_output(
+                &layout.root(),
+                &capture,
+                helper_status,
+                timed_out,
+                elapsed_ms,
+            )),
+            Err(error) => Err(error),
+        };
+        // The capture directory and the VM never outlive the call, including a
+        // timeout and a cancellation.
+        let _ = std::fs::remove_dir_all(layout.root().join(tools::EXEC_MARKER_DIR));
+        let _ = self
+            .inner
+            .store
+            .set_coding_workspace_state(id.to_owned(), "stopped", None)
+            .await;
+        let _ = self.touch(id).await;
+        output
+    }
+
+    /// Start one exec helper, wait for readiness, then poll until the command
+    /// exits, the timeout elapses or the run is cancelled. The helper joins the
+    /// running registry for the call, so a stop/delete or shutdown reaches it.
+    async fn execute_exec(
+        &self,
+        id: &str,
+        layout: &WorkspaceLayout,
+        spec: RunSpec,
+        timeout: Duration,
+        cancel: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(Option<i32>, bool), ExecError> {
+        let mut helper = self
+            .inner
+            .runtime
+            .run(spec)
+            .await
+            .map_err(|error| ExecError::Tool(self.exec_runtime_error(layout, error)))?;
+        let boot_deadline = Instant::now() + self.boot_timeout();
+        let mut ready = false;
+        loop {
+            if helper.wait_ready(CHECK_READY_POLL).await {
+                ready = true;
+                break;
+            }
+            if !matches!(helper.try_wait(), Ok(None)) {
+                break;
+            }
+            if *cancel.borrow() {
+                break;
+            }
+            if Instant::now() >= boot_deadline {
+                break;
+            }
+        }
+        if !ready {
+            let cancelled = *cancel.borrow();
+            let detail = self.detail(&helper, layout);
+            let _ = helper.stop(Duration::from_secs(2)).await;
+            return Err(if cancelled {
+                ExecError::Cancelled
+            } else {
+                ExecError::Tool(WorkspaceToolError::Unavailable(detail))
+            });
+        }
+        self.put_helper(id.to_owned(), helper).await;
+        let _ = self
+            .inner
+            .store
+            .set_coding_workspace_state(id.to_owned(), "running", None)
+            .await;
+        let deadline = Instant::now() + timeout;
+        let mut helper_status = None;
+        let mut timed_out = false;
+        let mut cancelled = false;
+        loop {
+            if let Some(code) = self.helper_exit(id).await {
+                helper_status = Some(code);
+                break;
+            }
+            if !self.has_helper(id).await {
+                // A concurrent stop took the helper; read what it wrote.
+                break;
+            }
+            if *cancel.borrow() {
+                cancelled = true;
+                break;
+            }
+            if Instant::now() >= deadline {
+                timed_out = true;
+                break;
+            }
+            tokio::time::sleep(CHECK_POLL).await;
+        }
+        if cancelled {
+            let _ = self.stop_helper(id, Duration::from_secs(2)).await;
+            return Err(ExecError::Cancelled);
+        }
+        if timed_out {
+            if let Some(mut helper) = self.take_helper(id).await
+                && let Ok(status) = helper.stop(Duration::from_secs(1)).await
+            {
+                helper_status = status.code().or(helper_status);
+            }
+        } else if self.has_helper(id).await {
+            // The wrapper exited but something in the guest still holds the VM:
+            // stop it, because no process outlives the call.
+            let _ = self.stop_helper(id, Duration::from_secs(2)).await;
+        }
+        Ok((helper_status, timed_out))
+    }
+
+    /// A bounded, path-free exec failure. A missing runtime is its own refusal
+    /// so the tool can say `workspace_unavailable` without a host path.
+    fn exec_runtime_error(
+        &self,
+        layout: &WorkspaceLayout,
+        error: RuntimeError,
+    ) -> WorkspaceToolError {
+        match error {
+            RuntimeError::NotInstalled
+            | RuntimeError::Unsupported
+            | RuntimeError::UnknownVersion(_) => WorkspaceToolError::Unavailable(
+                "The coding runtime is not ready. Workspace files can still be read and written."
+                    .to_owned(),
+            ),
+            other => {
+                let mut message = other.message();
+                for prefix in [
+                    self.inner.workspaces_dir.display().to_string(),
+                    layout.root().display().to_string(),
+                    layout.base().display().to_string(),
+                ] {
+                    if !prefix.is_empty() {
+                        message = message.replace(&prefix, "");
+                    }
+                }
+                WorkspaceToolError::Unavailable(bounded(&message, 300))
+            }
+        }
     }
 
     /// Remove the standard build artifacts when present. Every path goes back

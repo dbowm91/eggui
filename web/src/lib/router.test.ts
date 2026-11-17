@@ -11,7 +11,9 @@ describe('hash router', () => {
   it('parses chat, connections, and settings routes', () => {
     expect(parseHash('#/chat/abc-123')).toEqual({ name: 'chat', conversationId: 'abc-123' });
     expect(parseHash('#/connections')).toEqual({ name: 'connections' });
-    expect(parseHash('#/settings')).toEqual({ name: 'settings' });
+    expect(parseHash('#/settings')).toEqual({ name: 'settings', section: null });
+    expect(parseHash('#/settings/tools')).toEqual({ name: 'settings', section: 'tools' });
+    expect(parseHash('#/settings/unknown')).toEqual({ name: 'settings', section: 'unknown' });
   });
 
   it('round-trips conversation ids through the path helper', () => {

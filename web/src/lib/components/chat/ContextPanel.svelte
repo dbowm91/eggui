@@ -56,6 +56,16 @@
     });
   });
 
+  // Integration M015: the MCP consent belongs to the open conversation. It is
+  // read when the panel opens or the conversation changes, not on every run.
+  $effect(() => {
+    const id = app.selectedConversationId;
+    if (!id) return;
+    untrack(() => {
+      void app.loadMcpConsent();
+    });
+  });
+
   function changeFolder(event: Event) {
     void app.moveToFolder((event.currentTarget as HTMLSelectElement).value);
   }
@@ -350,6 +360,21 @@
           <p class="hint" id="conversation-model-plugins-help">
             On by default. Turn it off to stop advertising plugin tools in this chat. It does not connect a
             disabled plugin, and widget tool calls still ask before running. Changes apply to future runs only.
+          </p>
+          <label class="check-row">
+            <input
+              type="checkbox"
+              aria-describedby="conversation-mcp-help"
+              checked={app.mcpConsent}
+              disabled={!app.online || app.mcpConsentLoading}
+              onchange={(event) => void app.toggleMcpConsent((event.currentTarget as HTMLInputElement).checked)}
+            />
+            <span>Let the model use MCP tools</span>
+          </label>
+          <p class="hint" id="conversation-mcp-help">
+            Off in a new chat. Turning it on lets this conversation use the MCP tools you
+            approved in Settings → Tools. A tool result is untrusted data, and a new chat asks
+            again.
           </p>
           {#if app.enabledPlugins.length}
             <ul class="context-plugin-list" aria-label="Enabled plugins">

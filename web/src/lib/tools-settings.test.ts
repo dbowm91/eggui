@@ -1,0 +1,120 @@
+import { describe, expect, it } from 'vitest';
+import type { ToolRow } from './api';
+import {
+  TOOL_CATEGORY_ORDER,
+  capabilityLabel,
+  effectiveCount,
+  filterTools,
+  groupTools,
+  managedByLabel,
+  managedByLink,
+  overrideCount,
+  surfaceLabel,
+  toolNote,
+  toolRowState
+} from './tools-settings';
+
+function tool(overrides: Partial<ToolRow> = {}): ToolRow {
+  return {
+    id: 'write_document',
+    name: 'Write a document',
+    description: 'Create a DOCX, XLSX, PPTX or Markdown document as an attachment.',
+    category: 'documents',
+    capability: 'write',
+    surfaces: ['chat', 'scheduled', 'bot'],
+    default_enabled: true,
+    enabled: true,
+    available: true,
+    effective: true,
+    unavailable_reason: null,
+    managed_by: null,
+    ...overrides
+  };
+}
+
+const webSearch = tool({
+  id: 'web_search',
+  name: 'Web search',
+  description: 'Search the web.',
+  category: 'search',
+  capability: 'network',
+  surfaces: ['chat', 'scheduled', 'bot', 'deep_research'],
+  managed_by: 'web_search_enabled'
+});
+const workspaceExec = tool({
+  id: 'workspace_exec',
+  name: 'Run a workspace command',
+  description: 'Run one bounded command in the workspace VM.',
+  category: 'workspace',
+  capability: 'execute',
+  effective: false,
+  unavailable_reason: 'This conversation has no coding workspace.'
+});
+const mcp = tool({
+  id: 'mcp',
+  name: 'MCP tools',
+  description: 'Tools from owner-added MCP servers.',
+  category: 'mcp',
+  capability: 'egress',
+  default_enabled: false,
+  enabled: false,
+  available: false,
+  effective: false,
+  unavailable_reason: 'Waiting for Integration M015 (ADR-0023).'
+});
+
+describe('tool catalog groups', () => {
+  it('orders groups by the catalog and drops empty categories', () => {
+    const groups = groupTools([workspaceExec, webSearch, tool()]);
+    expect(groups.map(group => group.category)).toEqual(['search', 'documents', 'workspace']);
+    expect(groups[0].label).toBe('Search');
+    expect(groups[1].tools.map(row => row.id)).toEqual(['write_document']);
+    expect(TOOL_CATEGORY_ORDER).toContain('mcp');
+  });
+
+  it('filters on the id, name, description and category label', () => {
+    const all = [webSearch, tool(), workspaceExec, mcp];
+    expect(filterTools(all, '')).toHaveLength(4);
+    expect(filterTools(all, '  ')).toHaveLength(4);
+    expect(filterTools(all, 'docx').map(row => row.id)).toEqual(['write_document']);
+    expect(filterTools(all, 'workspace').map(row => row.id)).toEqual(['workspace_exec']);
+    expect(filterTools(all, 'MCP').map(row => row.id)).toEqual(['mcp']);
+    expect(filterTools(all, 'nothing')).toEqual([]);
+  });
+
+  it('counts the effective set and the owner overrides separately', () => {
+    expect(effectiveCount([webSearch, tool(), workspaceExec])).toBe(2);
+    expect(overrideCount([webSearch, tool(), mcp])).toBe(0);
+    expect(overrideCount([tool({ enabled: false }), mcp])).toBe(1);
+  });
+});
+
+describe('tool row presentation', () => {
+  it('labels capabilities and surfaces', () => {
+    expect(capabilityLabel('execute')).toBe('Execute');
+    expect(surfaceLabel('deep_research')).toBe('Deep research');
+    expect(managedByLabel('web_search_enabled')).toBe('Web search');
+    expect(managedByLabel('memory_enabled')).toBe('Memory');
+    expect(managedByLabel('coding_enabled')).toBe('Coding');
+    expect(managedByLabel('attachment_tools_enabled')).toBe('Attachment file tools');
+    expect(managedByLabel('something_else')).toBe('something_else');
+    expect(managedByLink('web_search_enabled')).toBe('#/settings');
+  });
+
+  it('distinguishes active, off, inactive, pending and managed rows', () => {
+    expect(toolRowState(tool())).toBe('active');
+    expect(toolRowState(tool({ enabled: false }))).toBe('off');
+    expect(toolRowState(workspaceExec)).toBe('inactive');
+    expect(toolRowState(mcp)).toBe('pending');
+    expect(toolRowState(webSearch)).toBe('managed');
+  });
+
+  it('explains a pending or inactive row and stays quiet otherwise', () => {
+    expect(toolNote(mcp)).toContain('Unavailable:');
+    expect(toolNote(mcp)).toContain('M015');
+    expect(toolNote(workspaceExec)).toContain('Not active in a new chat:');
+    expect(toolNote(webSearch)).toBe('');
+    expect(toolNote(tool())).toBe('');
+    expect(toolNote(tool({ enabled: false }))).toBe('');
+  });
+});

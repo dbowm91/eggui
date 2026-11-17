@@ -231,7 +231,7 @@ const server = createServer(async (request, response) => {
   }
   if (request.url === '/v1/models' && request.method === 'GET') {
     response.writeHead(200, { 'Content-Type': 'application/json' });
-    const ids = ['fixture-model', 'vision-meta-model', 'text-meta-model', 'slow-model', 'throttle-model', 'markdown-model', 'chart-model', 'chart-bad-model', 'chart-encode-model', 'widget-model', 'widget-form-model', 'widget-bad-model', 'ui-chart-model', 'query-chart-model', 'plugin-model', 'plugin-hostile-model', 'plugin-stream-model', 'plugin-chrome-model', 'plugin-unlisted-model', 'plugin-controls-model', 'tool-loop-model', 'task-model', 'multi-search-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-all-fail-model', 'deep-verifier-fail', 'deep-audit-fail-model', 'deep-slow-writer', 'attachment-citation-model', 'attachment-no-text-model', 'file-tool-model', 'file-tool-budget-model', 'file-tool-scope-model', 'file-tool-off-model', 'bot-model', 'bot-heavy-model', 'bot-unmetered-model', 'bot-slow-wake-model'];
+    const ids = ['fixture-model', 'vision-meta-model', 'text-meta-model', 'slow-model', 'throttle-model', 'markdown-model', 'chart-model', 'chart-bad-model', 'chart-encode-model', 'widget-model', 'widget-form-model', 'widget-bad-model', 'ui-chart-model', 'query-chart-model', 'plugin-model', 'plugin-hostile-model', 'plugin-stream-model', 'plugin-chrome-model', 'plugin-unlisted-model', 'plugin-controls-model', 'tool-loop-model', 'task-model', 'multi-search-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-all-fail-model', 'deep-verifier-fail', 'deep-audit-fail-model', 'deep-slow-writer', 'attachment-citation-model', 'attachment-no-text-model', 'file-tool-model', 'file-tool-budget-model', 'file-tool-scope-model', 'file-tool-off-model', 'workspace-tool-model', 'mcp-model', 'mcp-orphan-model', 'mcp-crash-model', 'mcp-slow-model', 'mcp-http-model', 'document-model', 'bot-model', 'bot-heavy-model', 'bot-unmetered-model', 'bot-slow-wake-model'];
     response.end(JSON.stringify({
       data: ids.map(id => id === 'vision-meta-model'
         ? { id, owned_by: 'eggui-e2e', architecture: { input_modalities: ['text', 'image'] } }
@@ -402,6 +402,166 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     response.end('data: [DONE]\n\n');
     return;
   }
+  if (body.model === 'workspace-tool-model') {
+    const workspaceTools = [
+      'workspace_list',
+      'workspace_read',
+      'workspace_write',
+      'workspace_edit',
+      'workspace_search',
+      'workspace_exec'
+    ];
+    const advertised = workspaceTools.every(name => advertisedToolNames.includes(name));
+    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    response.flushHeaders();
+    const answer = async text => {
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: text }, finish_reason: null }] })}\n\n`);
+      await wait(20);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+    };
+    const call = async (name, argumentsJson) => {
+      const toolCall = {
+        id: `call_workspace_${name}_${toolMessages.length}`,
+        type: 'function',
+        function: { name, arguments: JSON.stringify(argumentsJson) }
+      };
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, ...toolCall }] } }] })}\n\n`);
+      await wait(20);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+    };
+    if (!advertised) {
+      await answer('Workspace tools are unavailable.');
+      return;
+    }
+    const step = toolMessages.length;
+    if (step === 0) {
+      await call('workspace_write', {
+        path: 'notes/todo.md',
+        content: 'hello from the workspace\n',
+        mode: 'create'
+      });
+      return;
+    }
+    if (step === 1) {
+      await call('workspace_read', { path: 'notes/todo.md' });
+      return;
+    }
+    if (step === 2) {
+      await call('workspace_search', { pattern: 'hello', literal: true });
+      return;
+    }
+    if (step === 3) {
+      await call('workspace_list', { path: 'notes', depth: 1 });
+      return;
+    }
+    const read = toolMessages
+      .map(message => {
+        try {
+          return JSON.parse(String(message.content ?? ''));
+        } catch {
+          return null;
+        }
+      })
+      .find(result => result?.tool === 'workspace_read');
+    await answer(`Workspace tools are available. The file says: ${String(read?.content ?? '').trim()}`);
+    return;
+  }
+  if (['mcp-model', 'mcp-orphan-model', 'mcp-crash-model', 'mcp-slow-model', 'mcp-http-model'].includes(body.model)) {
+    const toolNames = Array.isArray(body.tools)
+      ? body.tools.map(tool => tool.function?.name ?? tool.name)
+      : [];
+    const mcpNames = toolNames.filter(name => typeof name === 'string' && name.startsWith('mcp__'));
+    const searchName = mcpNames.find(name => name.endsWith('__search_notes'));
+    const spawnName = mcpNames.find(name => name.endsWith('__spawn_child'));
+    const crashName = mcpNames.find(name => name.endsWith('__crash_with_child'));
+    const slowName = mcpNames.find(name => name.endsWith('__slow_with_child'));
+    const lookupName = mcpNames.find(name => name.endsWith('__lookup'));
+    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    const parse = message => {
+      try {
+        return JSON.parse(String(message?.content ?? ''));
+      } catch {
+        return null;
+      }
+    };
+    response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    response.flushHeaders();
+    const answer = async text => {
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: text }, finish_reason: null }] })}\n\n`);
+      await wait(20);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+    };
+    const call = async (name, argumentsJson) => {
+      const toolCall = {
+        id: `call_mcp_${name}_${toolMessages.length}`,
+        type: 'function',
+        function: { name, arguments: JSON.stringify(argumentsJson) }
+      };
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, ...toolCall }] } }] })}\n\n`);
+      await wait(20);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+    };
+    if (body.model === 'mcp-http-model') {
+      if (toolMessages.length === 0) {
+        if (!lookupName) {
+          await answer('The approved MCP tool was not advertised.');
+          return;
+        }
+        await call(lookupName, { q: 'fixture' });
+        return;
+      }
+      const result = parse(toolMessages.at(-1));
+      await answer(`MCP HTTP: ${String(result?.content_text ?? '')}`);
+      return;
+    }
+    if (body.model === 'mcp-crash-model' || body.model === 'mcp-slow-model') {
+      const target = body.model === 'mcp-crash-model' ? crashName : slowName;
+      if (toolMessages.length === 0) {
+        if (!target) {
+          await answer('The approved MCP tool was not advertised.');
+          return;
+        }
+        await call(target, {});
+        return;
+      }
+      const result = parse(toolMessages.at(-1));
+      await answer(`${body.model === 'mcp-crash-model' ? 'MCP crash' : 'MCP slow'}: ${String(result?.error ?? result?.content_text ?? '')}`);
+      return;
+    }
+    if (body.model === 'mcp-orphan-model') {
+      if (toolMessages.length === 0) {
+        if (!spawnName) {
+          await answer('The approved MCP tool was not advertised.');
+          return;
+        }
+        await call(spawnName, {});
+        return;
+      }
+      const result = parse(toolMessages.at(-1));
+      await answer(`MCP child pid ${result?.content_text ?? 'unknown'}.`);
+      return;
+    }
+    if (!mcpNames.length) {
+      await answer('No MCP tools were advertised.');
+      return;
+    }
+    if (toolMessages.length === 0) {
+      if (!searchName) {
+        await answer('The approved MCP tool was not advertised.');
+        return;
+      }
+      await call(searchName, { query: 'flaky test' });
+      return;
+    }
+    const result = parse(toolMessages.at(-1));
+    await answer(`MCP result: ${String(result?.content_text ?? '')}`);
+    return;
+  }
   if (['file-tool-model', 'file-tool-budget-model', 'file-tool-scope-model', 'file-tool-off-model'].includes(body.model)) {
     const toolNames = Array.isArray(body.tools)
       ? body.tools.map(tool => tool.function?.name ?? tool.name)
@@ -502,6 +662,57 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
       return;
     }
     await answer('File tool fixture reached an unexpected state.');
+    return;
+  }
+  if (body.model === 'document-model') {
+    const toolNames = Array.isArray(body.tools)
+      ? body.tools.map(tool => tool.function?.name ?? tool.name)
+      : [];
+    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    const lastUser = [...body.messages].reverse().find(message =>
+      message.role === 'user' && typeof message.content === 'string'
+    );
+    const token = String(lastUser?.content ?? '').match(/token-([a-z0-9]+)/)?.[1] ?? 'default';
+    const title = `Quarterly status ${token}`;
+    response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    response.flushHeaders();
+    const answer = async text => {
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: text }, finish_reason: null }] })}\n\n`);
+      await wait(20);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+    };
+    const call = async (name, argumentsJson) => {
+      const toolCall = {
+        id: `call_document_${toolMessages.length}`,
+        type: 'function',
+        function: { name, arguments: JSON.stringify(argumentsJson) }
+      };
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, ...toolCall }] } }] })}\n\n`);
+      await wait(20);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+    };
+    if (!toolNames.includes('write_document')) {
+      await answer('Document tools are not available for this run.');
+      return;
+    }
+    if (toolMessages.length === 0) {
+      await call('write_document', {
+        format: 'docx',
+        title,
+        markdown: '# Quarterly status\n\nAll green.\n\n- Revenue up\n- Costs flat\n'
+      });
+      return;
+    }
+    const last = toolMessages[toolMessages.length - 1];
+    let parsed = null;
+    try { parsed = JSON.parse(String(last?.content ?? '')); } catch {}
+    if (parsed?.warnings?.length) {
+      await answer(`I created the document with ${parsed.warnings.length} warning(s).`);
+      return;
+    }
+    await answer('I created the quarterly status document.');
     return;
   }
   if (body.model === 'attachment-citation-model' || body.model === 'attachment-no-text-model') {

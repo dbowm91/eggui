@@ -2,7 +2,7 @@
 
 Status: new subsystem, 2026-11-16. [ADR-0024](../adrs/ADR-0024-owner-tool-catalog.md)
 is accepted and authorizes [M001](../implementation/tools/001-tool-catalog-and-settings.md),
-which is ready. No schema.
+which is closed with its [closure record](../closure/tools/001-status.md). No schema.
 
 Refs: `plans/000-long-term-specification.md`, `plans/001-terminology-and-domain-model.md`,
 [ADR-0002](../adrs/ADR-0002-narrow-eggsearch-tool-loop.md),
@@ -43,13 +43,17 @@ Invariants:
 
 ## State and milestones
 
-**M001 — Tool catalog and per-tool settings** (capability; ready). A code-defined
-`ToolSpec` catalog for every provider-facing tool; per-tool enable/disable stored
-in `app_settings` under `tool.<id>.enabled`; a Settings → Tools page with
-categories, descriptions, capability badges, surface badges, an effective-set
-summary and a reset action; an MCP servers section that mounts the Integration
-M015 component when it is available. Disabled tools are not advertised and are
-refused at dispatch. No schema. See [the M001 plan](../implementation/tools/001-tool-catalog-and-settings.md).
+**M001 — Tool catalog and per-tool settings** (capability; **closed**, no schema).
+A code-defined `ToolSpec` catalog for every provider-facing tool; per-tool
+enable/disable stored in `app_settings` under `tool.<id>.enabled`; a Settings →
+Tools page with categories, descriptions, capability badges, surface badges, an
+effective-set summary and a reset action; an MCP servers section mount point
+behind `mcp.available`, which is false until Integration M015. Disabled tools are
+not advertised and are refused at dispatch with `tool_disabled`; a hard
+restriction is refused with `tool_unavailable` and its reason. The catalog is the
+only path to a provider definition, and the completeness test fails when a
+definition and its entry disagree. See [the M001 plan](../implementation/tools/001-tool-catalog-and-settings.md)
+and [the closure record](../closure/tools/001-status.md).
 
 **Future (not authorized).** Per-conversation tool policy, per-tool approval
 prompts for high-impact tools, tool usage analytics, user-defined static tools,
@@ -58,9 +62,9 @@ policy would extend ADR-0024.
 
 ## Acceptance / risks
 
-The catalog must not change the default tool matrix: every existing availability
-test must pass with the catalog in place and every tool off by default where it
-is off today. A new tool must fail the build until it registers. The Settings page
+The catalog did not change the default tool matrix: every existing availability
+test passes with the catalog in place and every tool is off by default where it
+was off before (see the closure record's before/after table). A new tool must fail the build until it registers. The Settings page
 must show the effective set, not only the toggles, so an owner can see what a run
 will actually receive. The known risk is silent capability loss: a disabled tool
 produces a worse answer, not an error, so the page and the run's tool list are the

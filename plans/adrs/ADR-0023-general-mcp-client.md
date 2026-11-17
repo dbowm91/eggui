@@ -1,7 +1,9 @@
 # ADR-0023 — General MCP client: local execution, pinning and metadata trust
 
 Status: **accepted**, 2026-11-16 (owner directive: the owner must be able to add
-their own MCP servers, and tool use must be more flexible). Authorizes
+their own MCP servers, and tool use must be more flexible). **Amended
+2026-11-17**: the shipped transport is a bounded direct JSON-RPC client rather
+than `rmcp`; decisions 1–11 are unchanged. See the amendment below. Authorizes
 [Integration M015](../implementation/integration/015-general-mcp-client.md). The
 server manager lives on the Tools page authorized by
 [ADR-0024](ADR-0024-owner-tool-catalog.md). Amends the integration roadmap's
@@ -28,7 +30,10 @@ makes the case to change that: MCP is the only practical way to reach email,
 calendar, issue trackers, SaaS APIs and a long tail of local tools without
 building and maintaining each integration. The official Rust SDK (`rmcp` 1.2)
 now implements the stable `2026-07-28` revision with a child-process stdio client
-and a Streamable HTTP client, so the transport is no longer the work.
+and a Streamable HTTP client, so the transport is no longer the work. *(Amended
+2026-11-17: that premise described the intent at authoring time. The shipped
+client implements the four-method subset directly, because the security gate
+needs five properties the SDK's builders do not promise; see the amendment.)*
 
 The work is trust. Three documented attacks apply directly:
 
@@ -91,6 +96,47 @@ ADR, not in a plan's work package.
     plus `PATH`, `HOME`, `LANG`), reaped on drop and on run end, and restarted at
     most once with backoff after a crash.
 
+## Amendment — 2026-11-17: the transport is a direct JSON-RPC client
+
+The Decision section is unchanged. Decisions 1–11 are the contract, and
+Integration M015 implements all of them. This amendment corrects the two places
+that described the transport *vehicle* rather than the boundary: the Context
+premise that the SDK removes the transport work, and Alternatives option 5,
+which named `rmcp`.
+
+**What shipped.** `crates/eggui-server/src/mcp/client.rs` implements the
+four-method subset a tool client needs — `initialize`,
+`notifications/initialized`, `tools/list` and `tools/call` — directly over
+`reqwest` and `tokio::process`, at the stable `2026-07-28` revision. The stdio
+transport spawns the server directly (never through a shell) with
+`env_clear()` plus exactly `PATH`, `HOME`, `LANG` and the owner's configured
+values, in its own process group, and kills the group on drop. The HTTP
+transport refuses redirects, disables every decompression codec, bypasses
+`HTTP_PROXY` so an auth header cannot travel through a proxy, and caps the
+response body.
+
+**Why.** The plan's first work package is a security review, and its gate is
+five properties: redirect refusal, decompression refusal, a bounded body, a
+scrubbed environment and process-group reaping. An SDK's builders do not promise
+all five, and the ones that cannot be configured have to be wrapped anyway. The
+project already set this precedent in
+[UI M004](../implementation/ui/004-mcp-apps-host.md): adopt the SDK only if the
+transport accepts a preconfigured hardened client; otherwise a thin transport is
+acceptable when the same refusal tests cover it. This client follows that rule.
+
+**What this does not change.** The `mcp__<server>__<tool>` namespace, the two
+transports, the 0600 `mcp.toml`, write-only secrets, first-connect approval,
+metadata pinning and quarantine, the per-server allowlist, the per-run budgets,
+untrusted result wrapping, ADR-0020 bot grants, egress disclosure and process
+hygiene are exactly as decided. Migration `0037` is unchanged.
+
+**What it costs.** The app owns the protocol subset and must track the stable
+revision by hand. Adopting `rmcp` later is a refactor behind the same boundary,
+not a new decision — but only if the then-current release can be configured to
+all five properties; otherwise the wrappers would remain and the SDK would be
+additional surface. The version named above is also stale: this ADR records
+`rmcp` 1.2, while the M015 closure records the current published line as 3.10.0.
+
 ## Consequences
 
 - The harness gains the breadth of the MCP ecosystem without a new integration
@@ -122,7 +168,9 @@ export rules (configuration and secrets are never exported).
 4. **No general client; build each integration natively.** Rejected: unbounded
    maintenance for a single-owner app.
 5. **`rmcp` client with pinning, allowlists and ADR-0020 grants (chosen).** The
-   smallest design that is honest about the trust boundary.
+   smallest design that is honest about the trust boundary. *(Amended 2026-11-17:
+   the boundary is unchanged; the shipped transport is a direct JSON-RPC client.
+   See the amendment below.)*
 
 ## Compatibility
 

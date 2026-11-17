@@ -2,9 +2,17 @@ export type Route =
   | { name: 'chat'; conversationId: string | null }
   | { name: 'project'; folderId: string }
   | { name: 'connections' }
-  | { name: 'settings' }
+  | { name: 'settings'; section: string | null }
   | { name: 'scheduled'; taskId: string | null }
   | { name: 'library'; assetId: string | null };
+
+function decodeSegment(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
 
 export function parseHash(hash: string): Route {
   const value = hash.replace(/^#/, '');
@@ -44,7 +52,12 @@ export function parseHash(hash: string): Route {
     const asset = new URLSearchParams(search).get('asset')?.trim() ?? '';
     return { name: 'library', assetId: asset || null };
   }
-  if (parts[0] === 'settings') return { name: 'settings' };
+  if (parts[0] === 'settings') {
+    // Tools M001: `#/settings/tools` opens the tool catalog. An unknown section
+    // renders the ordinary Settings page, so an older link never strands.
+    const section = parts[1] ? decodeSegment(parts[1]) : null;
+    return { name: 'settings', section };
+  }
   if (parts[0] === 'scheduled') {
     const raw = parts[1];
     if (!raw) return { name: 'scheduled', taskId: null };
@@ -63,7 +76,9 @@ export function routePath(route: Route): string {
   if (route.name === 'library') {
     return route.assetId ? `/library?asset=${encodeURIComponent(route.assetId)}` : '/library';
   }
-  if (route.name === 'settings') return '/settings';
+  if (route.name === 'settings') {
+    return route.section ? `/settings/${encodeURIComponent(route.section)}` : '/settings';
+  }
   if (route.name === 'scheduled') {
     return route.taskId ? `/scheduled/${encodeURIComponent(route.taskId)}` : '/scheduled';
   }

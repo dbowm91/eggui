@@ -1,9 +1,10 @@
 # Tools M001 — Tool catalog and per-tool settings
 
-Status: **ready**. [ADR-0024](../../adrs/ADR-0024-owner-tool-catalog.md) accepted
-2026-11-16. No schema. No code has been written.
+Status: **closed**, 2026-11-16. [ADR-0024](../../adrs/ADR-0024-owner-tool-catalog.md)
+accepted 2026-11-16. No schema. Implementation and evidence:
+[closure record](../../closure/tools/001-status.md).
 
-Repository baseline: `e13c093` (schema 36, clean tree). Preserve every existing
+Repository baseline: `52b41af` (schema 36; the Attachments M005 and Coding M009 work is uncommitted in the same tree). Preserve every existing
 tool's availability, the search switch, the memory policy, the coding switch, the
 plugin host and the bot grants.
 

@@ -112,9 +112,11 @@ pub fn backup(data_dir: &Path, archive_path: &Path) -> Result<(), String> {
         drop(backup);
         drop(destination);
 
-        let snapshot_db =
-            Connection::open_with_flags(&snapshot, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(|_| "Database snapshot could not be verified.")?;
+        let snapshot_db = Connection::open_with_flags(
+            &snapshot,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|_| "Database snapshot could not be verified.")?;
         let integrity: String = snapshot_db
             .query_row("PRAGMA integrity_check", [], |row| row.get(0))
             .map_err(|_| "Database integrity check failed.")?;
@@ -126,6 +128,24 @@ pub fn backup(data_dir: &Path, archive_path: &Path) -> Result<(), String> {
             .map_err(|_| "Database schema version could not be read.")?;
         if schema_version > SCHEMA_VERSION {
             return Err("Database schema is newer than this EggUI backup tool supports.".into());
+        }
+        // Integration M015: MCP tool metadata is local approval state, exactly
+        // like the 0600 `mcp.toml` that lives outside the archived data
+        // directory. A restore therefore starts every tool quarantined and the
+        // owner re-approves; no approval travels with an archive.
+        let has_mcp_metadata: bool = snapshot_db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='mcp_tool_metadata')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| "Database schema could not be inspected.")?;
+        if has_mcp_metadata {
+            // VACUUM rewrites the snapshot so the deleted rows do not linger in
+            // free pages; the archive carries neither the table nor its bytes.
+            snapshot_db
+                .execute_batch("DELETE FROM mcp_tool_metadata; VACUUM;")
+                .map_err(|_| "MCP metadata could not be removed from the snapshot.")?;
         }
         let ids = referenced_ids(&snapshot_db)?;
         drop(snapshot_db);
@@ -1193,5 +1213,49 @@ mod tests {
         let alias = root.path().join("alias");
         symlink(real, &alias).unwrap();
         assert!(backup(&alias, &root.path().join("unsafe.tar.gz")).is_err());
+    }
+
+    /// Integration M015: MCP approvals are local configuration state. A backup
+    /// must not carry them; a restore starts every tool quarantined.
+    #[tokio::test]
+    async fn backup_scrubs_mcp_tool_metadata_and_restore_starts_quarantined() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let store = Store::open(data.join("eggui.sqlite3")).await.unwrap();
+        store.create_conversation().await.unwrap();
+        store
+            .observe_mcp_tool("backup-server".into(), "read".into(), "hash-a".into(), 1)
+            .await
+            .unwrap();
+        store
+            .approve_mcp_tool("backup-server".into(), "read".into(), "hash-a".into(), 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .mcp_tool_metadata("backup-server".into())
+                .await
+                .unwrap()[0]
+                .metadata_hash,
+            "hash-a"
+        );
+        drop(store);
+
+        let archive = root.path().join("backup.tar.gz");
+        backup(&data, &archive).unwrap();
+        let restored_dir = root.path().join("restored");
+        restore(&archive, &restored_dir).unwrap();
+        let restored = Store::open(restored_dir.join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        assert!(restored.integrity_check().await.unwrap());
+        assert!(
+            restored
+                .mcp_tool_metadata("backup-server".into())
+                .await
+                .unwrap()
+                .is_empty(),
+            "no approval survives a backup"
+        );
     }
 }

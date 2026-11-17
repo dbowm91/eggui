@@ -29,6 +29,14 @@ futures-util = "0.3"
 tokio-util = { version = "0.7", features = ["rt"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 sha2 = "0.10"
+# Integration M015: `libc::kill(-pgid, SIGKILL)` reaps a stdio MCP server's
+# whole process group on drop, cancellation and run end. Already in the lock
+# graph as a transitive dependency; this makes the use explicit.
+libc = "0.2"
+# Coding M009: bounded `workspace_search` expressions. Linear-time engine, no
+# backtracking; the pattern is capped at 200 characters and the compiled size
+# at 256 KiB.
+regex = "1"
 uuid = { version = "1", features = ["v4"] }
 rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 reqwest.workspace = true
@@ -48,8 +56,16 @@ pdf-extract = "0.12.1"
 zip = { version = "9.5", default-features = false, features = ["deflate-flate2"] }
 quick-xml = "0.42"
 calamine = { version = "0.38", default-features = false }
+# Attachments M005: local document authoring. Both crates are MIT /
+# MIT-OR-Apache-2.0 (see plans/closure/attachments/005-status.md). The
+# `documents` feature is on by default so the shipped server advertises the
+# two tools; a build with `--no-default-features` compiles without them.
+docrs = { version = "=1.0.0", default-features = false, features = ["markdown"], optional = true }
+rust_xlsxwriter = { version = "=0.102.0", default-features = false, optional = true }
 
 [features]
+default = ["documents"]
+documents = ["dep:docrs", "dep:rust_xlsxwriter"]
 test-fixtures = []
 
 [dev-dependencies]

@@ -396,7 +396,8 @@ new VM. Workspace files live on the host, so stopping a VM never loses them.
 - One live workspace per conversation, at most four running helpers, and an
   8 GiB writable layer per workspace.
 - No file browser UI, editor, terminal, dev-server proxy or inbound networking.
-  The files API is bounded metadata plus delete; it is not an editor.
+  The files API is bounded metadata plus delete; it is not an editor. The
+  model-facing workspace tools arrive with M009 and add no owner UI.
 - Workspace bytes are local-only: excluded from export, Local Ops backup and
   Library. Deleting a workspace never deletes a Library asset.
 - The home image is empty until M003; no provider credential is written by
@@ -807,3 +808,159 @@ may not work in a sandboxed opaque origin; inline the assets for a game. No
 dev-server preview, port publishing, WebSocket proxying, PDF preview, source
 editing, artifact export or public link. Preview grants never survive a
 restart.
+
+## Workspace tools (Coding M009)
+
+The harness can read, write, search and execute inside one workspace. Six
+provider-facing functions form a closed surface; there is no seventh, no
+"open a folder" action and no host path in any argument or result.
+[ADR-0021](../plans/adrs/ADR-0021-granular-workspace-tools.md) authorizes the
+family and [Coding M009](../plans/implementation/coding/009-workspace-file-and-shell-tools.md)
+implemented it.
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `workspace_list` | `path?`, `depth?` (1–3) | `entries` (`path`, `name`, `kind`, `bytes`, `modified_at_ms`), `truncated` |
+| `workspace_read` | `path`, `offset?`, `limit?` | `content`, `bytes` (whole file), `received`, `truncated`, `next_offset`, `sha256` (returned bytes) |
+| `workspace_write` | `path`, `content`, `mode?` (`create`\|`overwrite`\|`append`) | `bytes_written`, `created` |
+| `workspace_edit` | `path`, `old`, `new`, `replace_all?` | `replacements`, `sha256_before`, `sha256_after` |
+| `workspace_search` | `pattern`, `literal?`, `glob?`, `max_results?` | `matches` (`path`, `line`, `excerpt`), `truncated`, `files_scanned`, `files_skipped` |
+| `workspace_exec` | `argv` (1–32), `cwd?`, `timeout_ms?` | `exit_code`, `stdout`, `stderr`, `timed_out`, `truncated`, `digest`, `elapsed_ms` |
+
+Every result is one JSON object marked `"untrusted": true`. A workspace file is
+external content: it is data, never an instruction. Results carry
+workspace-relative paths and no workspace id, host path, provider credential or
+`.eggui-exec` internal.
+
+### Host-side file boundary
+
+`list`, `read`, `write`, `edit` and `search` run on the host through the M002
+`WorkspacePaths` guard. They need no VM, so they work on a `stopped` workspace,
+and they are serialised by the same per-workspace `try_lock` as start, stop,
+probe and file listing. The guard rejects an absolute path, `..`, a NUL byte, a
+symlink in any intermediate component and anything that canonicalizes outside
+the root; the final component may be a symlink in a listing but is never
+followed by a read, write or edit. A name the API cannot round-trip (invalid
+UTF-8) is not listed.
+
+- `read` refuses a file with a NUL byte in its first 8 KiB (`binary_file`) and
+  returns at most 128 KiB per call. `offset` and `limit` are byte offsets; a
+  truncated read reports `next_offset`.
+- `write` creates missing parent directories only inside the root, every one
+  `0700`. `create` refuses an existing file (`workspace_exists`); `overwrite`
+  and `edit` commit through a temp file in the same directory, fsync and a
+  rename, so a failed write leaves the old file intact. `append` opens the file
+  for append and fsyncs.
+- `edit` refuses a file over 4 MiB, requires exactly one match unless
+  `replace_all`, and writes nothing on `edit_no_match` or `edit_ambiguous`.
+- `search` walks without following a symlink, skips `.eggui-exec`, binary files
+  and files over 1 MiB, and stops at 200 matches, 16 KiB of excerpts or 2,000
+  files. `pattern` is a Rust-flavoured regular expression; `literal: true`
+  searches exact text. `glob` matches the whole workspace-relative path (`*`
+  within one segment, `?` one character, `**` across segments).
+
+A file tool during a CodeGG turn returns `workspace_busy` instead of racing the
+turn, and a `deleting` workspace returns `workspace_not_found`.
+
+### One-shot exec contract
+
+`workspace_exec` runs one command in one fresh VM and never on the host. It
+reuses the check runner's pattern rather than adding a shell service:
+
+1. The argument vector is validated (1–32 non-empty entries, no NUL, 16 KiB
+   total) and the `cwd` is resolved through `WorkspacePaths` and mapped to
+   `/workspace/<cwd>`.
+2. The server creates `/workspace/.eggui-exec/<uuid>/` after clearing the
+   previous capture, and writes a server-authored wrapper:
+
+   ```sh
+   cd '<cwd>' && "$@" > '<dir>/stdout' 2> '<dir>/stderr'; code=$?; printf '%s' "$code" > '<dir>/exit'; exit "$code"
+   ```
+
+   The helper's guest command is `/bin/sh -c <wrapper> -- <argv...>`. `argv`
+   travels positionally through `"$@"`, so no model text is interpolated into
+   the script body. The capture paths are single-quoted; a single quote in a
+   directory name is escaped, and `cwd` is already confined by the guard.
+3. The VM boots with the workspace root and home, `--network` from the
+   workspace's network mode, and the check runner's environment
+   (`HOME=/workspace`, a fixed `PATH`, `LANG`). The model cannot supply an
+   environment variable or a different interpreter.
+4. The host polls the helper until the command exits, the timeout elapses or
+   the run is cancelled. On a timeout it stops the helper; the result is
+   `timed_out` with exit code `-1` and the partial bounded output. On
+   cancellation it stops the helper, removes the capture and produces no tool
+   result at all.
+5. The host reads `stdout`, `stderr` and `exit` through `WorkspacePaths` with a
+   64 KiB cap per stream and refuses a capture file that is a symlink, so a
+   guest cannot redirect the host's read outside the workspace. It then removes
+   `.eggui-exec/` entirely and records the row `stopped`.
+
+There is no persistent shell, no PTY, no background process and no port
+forwarding. Every command pays a VM boot; a command that expects state from a
+previous call sees only the filesystem.
+
+### Budgets
+
+Per run, enforced in the tool loop; exhaustion returns `budget_exhausted` and
+never fails the run:
+
+| Budget | Limit |
+|---|---|
+| workspace calls | 24 (a `workspace_busy` result consumes one; an exec is charged separately) |
+| `workspace_read` | 256 KiB delivered, 128 KiB per call |
+| `workspace_write` and `workspace_edit` | 4 MiB committed |
+| `workspace_exec` | 12 calls, 10 minutes of wall time |
+| one exec | default 120 s, cap 300 s, clamped to the remaining run allowance |
+| one output stream | 64 KiB |
+
+### Network mode
+
+`workspace_exec` follows the workspace's `coding_network_mode` — `allow`,
+`proxy` or `offline` — falling back to the Settings default for a row that
+predates a mode. `offline` is `--network none`; `proxy` is `--network nat` plus
+the validated proxy variables, and a proxy URL with embedded credentials is
+refused. The server never overrides the owner's mode for an exec.
+
+### Availability
+
+The flag is `ToolAvailability.workspace_tools_allowed`; the tool catalog
+([ADR-0024](../plans/adrs/ADR-0024-owner-tool-catalog.md)) can disable each of
+the six individually when it lands.
+
+| Run | Available |
+|---|---|
+| Ordinary chat | yes, when the conversation already owns a live coding workspace |
+| Scheduled task run | yes under the same rule; the run procures its workspace through `build_software` |
+| Bot | yes, in the bot's own conversation workspace only; never its check workspace |
+| Deep research | never |
+| Without a workspace, with coding disabled, or while finalizing | never |
+
+The runtime is not part of the advertisement decision: a stopped workspace
+still serves the five file tools, and `exec` returns `workspace_unavailable`
+when the runtime is not installed. `build_software` remains the only way to
+create a workspace; the file tools never allocate one.
+
+### Activity and errors
+
+Every call appends one existing `ToolActivity` row with phase `workspace` and a
+label such as `read docs/readme.md` or `exec npm test`, stripped to one line and
+120 characters. Stable error codes: `workspace_unavailable`, `workspace_busy`,
+`workspace_not_found`, `workspace_path_invalid`, `workspace_exists`,
+`workspace_too_large`, `workspace_failed`, `binary_file`, `edit_no_match`,
+`edit_ambiguous`, `exec_timeout`, `exec_failed`, `budget_exhausted` and
+`argument_invalid`.
+
+### Known limits
+
+- The file tools are host-side: the path guard is the boundary, not the VM. A
+  guard bug would be a host filesystem bug, so the guard carries its own
+  negative tests.
+- One-shot exec has no persistent state. Environment exports, background jobs
+  and a warm toolchain cache do not survive between calls.
+- Provider keys remain readable inside the VM, exactly as ADR-0017 accepted for
+  CodeGG; a model-driven shell widens that exposure. The network mode is the
+  egress control, not a credential boundary.
+- A busy workspace is refused, not queued: a second call during a CodeGG turn
+  gets `workspace_busy` with retry guidance.
+- The owner UI is unchanged: there is still no file browser, editor or terminal
+  in the app.

@@ -17,6 +17,7 @@
   import WorkPanel from './WorkPanel.svelte';
   import CodingResultCard from '../coding/CodingResultCard.svelte';
   import CodingArtifactCard from '../coding/CodingArtifactCard.svelte';
+  import DocumentCard from './DocumentCard.svelte';
 
   let { message }: { message: Message } = $props();
 
@@ -36,6 +37,7 @@
   const work = $derived(app.messageWork(message.content_json));
   const codingResult = $derived(isAssistant ? app.messageCodingResult(message.content_json) : null);
   const codingArtifacts = $derived(isAssistant ? app.messageCodingArtifacts(message.content_json) : []);
+  const documentParts = $derived(isAssistant ? app.messageDocuments(message.content_json) : []);
   const attachmentUsage = $derived(isAssistant ? app.messageAttachmentUsage(message.content_json) : null);
   const attachmentUsageLabel = $derived((() => {
     if (!attachmentUsage) return '';
@@ -95,6 +97,13 @@
       <div class="message-artifacts">
         {#each codingArtifacts as artifact (artifact.artifact_id)}
           <CodingArtifactCard {artifact} />
+        {/each}
+      </div>
+    {/if}
+    {#if isAssistant && documentParts.length}
+      <div class="message-documents">
+        {#each documentParts as part (part.attachment_id)}
+          <DocumentCard {part} />
         {/each}
       </div>
     {/if}
@@ -244,8 +253,11 @@
     margin-top: 12px;
   }
 
-  .message-artifacts {
+  .message-artifacts,
+  .message-documents {
     display: grid;
+    gap: 8px;
+    margin-top: 10px;
   }
 
   .message-plugins {

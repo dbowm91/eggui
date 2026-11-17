@@ -1,11 +1,15 @@
 # Integration M015 — General MCP client
 
-Status: **ready**. [ADR-0023](../../adrs/ADR-0023-general-mcp-client.md) accepted
-2026-11-16. No code has been written. Owns migration `0037`; if implemented after
-another plan that claims `0037`, renumber to the next free global number and
-update the ADR reference.
+Status: **closed**, 2026-11-17, at schema 37. [ADR-0023](../../adrs/ADR-0023-general-mcp-client.md)
+accepted 2026-11-16. Implemented on `52b41af` with the Attachments M005, Coding
+M009 and Tools M001 work in the same tree. Owns migration `0037` (see
+[the closure record](../../closure/integration/015-status.md)); `0037` was free
+and no renumbering was needed. The client is a bounded direct implementation of
+the JSON-RPC subset on `reqwest` and `tokio::process`, not `rmcp`; the closure
+record explains why and what that changes.
 
-Repository baseline: `e13c093` (schema 36, clean tree). Preserve the widget
+Repository baseline: `e13c093` (schema 36); implemented on `52b41af` with the
+M005/M009/M001 work uncommitted. Preserve the widget
 plugin host (`plugin__`, `plugins.toml`, loopback-only, two calls per run), the
 ADR-0009 search allowlist and every existing tool.
 
@@ -166,7 +170,9 @@ CREATE TABLE mcp_tool_metadata (
   - `config.rs` — parse/validate `mcp.toml`, redaction, atomic write.
   - `client.rs` — `rmcp` client per server: `TokioChildProcess` for stdio,
     `StreamableHttpClientTransport` for HTTP; `list_tools` and `call_tool`; a
-    30 s timeout and a 64 KiB result cap.
+    30 s timeout and a 64 KiB result cap. *(Implementation note 2026-11-17:
+    shipped as a bounded direct JSON-RPC client over `reqwest`/`tokio::process`,
+    not `rmcp`; see the [ADR-0023 amendment](../../adrs/ADR-0023-general-mcp-client.md).)*
   - `registry.rs` — one client per server, lazy connect, a 2-permit semaphore per
     server, status (`disconnected|connecting|ready|failed`), last error class.
   - `metadata.rs` — canonical hash, approval/quarantine transitions.

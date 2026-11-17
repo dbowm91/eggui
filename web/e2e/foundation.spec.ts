@@ -1192,7 +1192,7 @@ test('model web search runs through the framed MCP contract and keeps one clean 
     tools?: Array<{ function: { name: string } }>;
     messages: Array<{ role: string; content?: string; tool_calls?: unknown[] }>;
   };
-  expect(lastRequest.tools?.map(tool => tool.function.name)).toEqual(['web_search', 'web_fetch', 'research', 'memory_search', 'schedule_task']);
+  expect(lastRequest.tools?.map(tool => tool.function.name)).toEqual(['web_search', 'web_fetch', 'research', 'memory_search', 'schedule_task', 'write_document', 'edit_document']);
   const toolMessages = lastRequest.messages.filter(message => message.role === 'tool');
   expect(toolMessages).toHaveLength(2);
   const serialized = JSON.stringify(lastRequest.messages);

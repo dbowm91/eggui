@@ -1,0 +1,229 @@
+# Tools and the owner catalog
+
+Every function the model can be offered is one catalog entry with one owner
+switch. The catalog is code-defined in
+`crates/eggui-server/src/tools/catalog.rs`; it is not user-editable and it is not
+stored in SQLite. The per-tool on/off choice is a row in the existing
+`app_settings` key-value table under `tool.<id>.enabled`. There is no migration
+and no schema change (`SCHEMA_VERSION` stays 36).
+
+Authority: [ADR-0024](../plans/adrs/ADR-0024-owner-tool-catalog.md), with
+[ADR-0017](../plans/adrs/ADR-0017-local-coding-workspaces-and-codegg-delegation.md)
+(amended), [ADR-0020](../plans/adrs/ADR-0020-owner-bot-capability-grants.md),
+[ADR-0021](../plans/adrs/ADR-0021-granular-workspace-tools.md),
+[ADR-0022](../plans/adrs/ADR-0022-browser-automation-boundary.md) and
+[ADR-0023](../plans/adrs/ADR-0023-general-mcp-client.md). Milestone: Tools M001.
+
+## The catalog
+
+A `ToolSpec` carries a stable id (the provider function name), a display name and
+one-line description, a category, a capability class, the surfaces where the tool
+is structurally allowed, its default state, the hard requirements it needs, an
+optional existing coarse switch that owns its control, and — for a tool family —
+the prefix that dynamically discovered tools share.
+
+| Id | Category | Capability | Surfaces | Default | Requirements | Managed by |
+|---|---|---|---|---|---|---|
+| `web_search` | Search | Network | all | on | search ready | `web_search_enabled` |
+| `web_fetch` | Search | Network | all | on | search ready | `web_search_enabled` |
+| `research` | Search | Network | chat, scheduled, bot | on | search ready, subagent | `web_search_enabled` |
+| `memory_search` | Memory | Read | chat, scheduled, bot | on | memory policy | `memory_enabled` |
+| `schedule_task` | Scheduling | Write | chat, bot, deep research | on | task creation allowed | — |
+| `notify_owner` | Scheduling | Write | scheduled, bot | on | notifications on | — |
+| `list_attachments` | Attachments | Read | chat | on | listable attachment | `attachment_tools_enabled` |
+| `search_attachments` | Attachments | Read | chat | on | ready extraction | `attachment_tools_enabled` |
+| `read_attachment` | Attachments | Read | chat | on | ready extraction | `attachment_tools_enabled` |
+| `write_document` | Documents | Write | chat, scheduled, bot | on | `documents` feature | — |
+| `edit_document` | Documents | Write | chat, scheduled, bot | on | `documents` feature | — |
+| `build_software` | Coding | Execute | chat, scheduled, bot | on | coding runtime ready | `coding_enabled` |
+| `workspace_list` | Workspace | Read | chat, scheduled, bot | on | a live workspace | — |
+| `workspace_read` | Workspace | Read | chat, scheduled, bot | on | a live workspace | — |
+| `workspace_write` | Workspace | Write | chat, scheduled, bot | on | a live workspace | — |
+| `workspace_edit` | Workspace | Write | chat, scheduled, bot | on | a live workspace | — |
+| `workspace_search` | Workspace | Read | chat, scheduled, bot | on | a live workspace | — |
+| `workspace_exec` | Workspace | Execute | chat, scheduled, bot | on | a live workspace | — |
+| `set_bot_name` | Bots | Write | bot | on | bot identity | — |
+| `bot_schedule_wake` | Bots | Write | bot | on | bot identity | — |
+| `set_bot_continuity` | Bots | Write | bot | on | bot identity | — |
+| `bot_check` | Bots | Execute | bot | on | bot identity | — |
+| `memory_propose` | Bots | Write | bot | on | bot identity | — |
+| `plugin` (`plugin__*`) | Plugins | Egress | all | on | plugin consent | — |
+| `browser` (`browser__*`) | Browser | Egress | all | off | Integration M014 | — |
+| `mcp` (`mcp__*`) | MCP | Egress | chat | on | an approved MCP tool | — |
+
+"Surfaces" is the hard matrix: `chat` is an ordinary chat, `scheduled` a task run,
+`bot` a bot-run conversation, and `deep research` replaces `chat` when the run is
+deep. A bot run in an ordinary chat is `chat` plus `bot`. `all` means every
+surface. A tool is advertised only when the run's surface set intersects its
+mask.
+
+The capability class is documentation and the Settings badge. It is **not**
+enforcement: enforcement stays in the tool handler, the surface mask and the
+requirements.
+
+A family entry covers dynamically discovered tools by name prefix
+(`plugin__<plugin>__<tool>`, `mcp__<server>__<tool>`, `browser__<action>`). One
+family toggle governs every tool in the family. A family entry never has a static
+definition, so the completeness test skips it but still asserts its prefix.
+
+## Resolution order
+
+One `ToolSet::resolve(&ToolAvailability, &ToolSettings)` call, once at run start,
+evaluates in this order:
+
+1. **Surface mask.** The run's surface set must intersect the entry's mask.
+2. **Requirements.** Every hard requirement must hold: search readiness, the
+   research subagent, the memory policy, task creation, notifications, a listable
+   or readable attachment, the `documents` feature, the coding runtime, a live
+   workspace, bot identity or plugin consent, or an approved MCP tool. The
+   browser tool is hard `false` until Integration M014 lands.
+3. **Build state.** A tool whose milestone has not landed cannot be enabled; the
+   page shows the milestone as its reason.
+4. **Owner setting.** `tool.<id>.enabled` when present, otherwise the catalog
+   default.
+
+The first three layers are computed by the server from the run shape. They are
+not owner-overridable and no key can widen them. Bot grants (ADR-0020) are the
+identity/consent layer computed before the catalog; this milestone adds no new
+grant model.
+
+The coarse switches remain authoritative for the tools they govern. Their values
+are baked into the hard facts when a run starts (`eggsearch_ready` already
+includes `web_search_enabled`, `memory_allowed` the memory policy and
+`coding_enabled` the coding runtime check), so the catalog never re-derives them.
+The page links to the coarse control instead of duplicating it.
+
+The resolved set is stored in the run's `ToolRunState` and is logged once at
+`debug` (ids only). No event is added. A settings change during a run cannot
+alter that run's schema; the next run resolves a new set.
+
+## Disabled and unavailable
+
+- A disabled tool is absent from the provider schema and refused at dispatch
+  with one JSON tool result:
+  `{untrusted, tool, error: "tool_disabled", code: "tool_disabled", message}`.
+  The handler never runs.
+- A tool that fails a hard requirement is also absent from the schema. A stale
+  call returns `error: "tool_unavailable"` with the specific `code`
+  (`workspace_unavailable`, `coding_unavailable`, `file_tools_unavailable`,
+  `documents_unavailable`, `mcp_unavailable`, …) and a plain message.
+- A name the catalog does not know keeps the existing `Unsupported tool: <name>`
+  path. The guard never invents a policy for a tool it has no entry for.
+- A refusal is a tool result, not a run failure, and it does not mark a bot wake
+  productive.
+
+## Settings keys and reset
+
+- One key shape: `tool.<id>.enabled` with value `"1"` or `"0"`. An absent row
+  means the catalog default. No other key shape is read.
+- The store validates the id shape (`[a-z0-9_]{1,64}`); the server validates the
+  id against the catalog before writing, so a well-shaped unknown id is refused
+  rather than stored.
+- `POST /api/v1/tools/reset` deletes exactly the `tool.%` rows. The coarse
+  switches are untouched.
+- A write is one upsert; a crash leaves the previous value. Two tabs are
+  last-write-wins and the page refetches on focus.
+- A failed settings read at run start falls back to the catalog defaults and logs
+  one bounded warning; the run proceeds.
+
+## Routes
+
+`GET /api/v1/tools` returns:
+
+```json
+{
+  "tools": [
+    {
+      "id": "write_document",
+      "name": "Write a document",
+      "description": "Create a DOCX, XLSX, PPTX or Markdown document as an attachment.",
+      "category": "documents",
+      "capability": "write",
+      "surfaces": ["chat", "scheduled", "bot"],
+      "default_enabled": true,
+      "enabled": true,
+      "available": true,
+      "effective": true,
+      "unavailable_reason": null,
+      "managed_by": null
+    }
+  ],
+  "effective": 12,
+  "overrides": 0,
+  "mcp": { "available": true, "enabled": true, "servers": [] }
+}
+```
+
+`enabled` is the owner's choice (stored value or catalog default), `available` is
+whether the tool exists in this build, and `effective` is whether the choice
+reaches a new ordinary chat. `effective` is a preview: an ordinary chat with a
+configured search integration, no attachments, no workspace and no bot. It never
+widens a hard rule. The preview reads only cheap settings; it does not probe
+Eggsearch or start a VM.
+
+`PATCH /api/v1/tools/{id}` with `{"enabled": bool}` returns the updated row.
+`POST /api/v1/tools/reset` returns the full list after the reset. State-changing
+requests follow the existing admission rules (HOST and ORIGIN). Errors are `400
+tool_id_invalid`, `404 tool_unknown`, `409 tool_unavailable` (enabling a tool whose
+milestone has not landed) and `500 store_error`. `/api/v1/settings` is unchanged.
+
+## Settings → Tools page
+
+`#/settings/tools` renders the catalog. The page has a search filter, one group
+per category, and a row per entry with its name, id, description, capability
+badge, surface badges and a toggle. A row managed by a coarse switch shows a
+"Managed by …" link to Settings instead of a toggle. A row that is not in this
+build shows its milestone and disables the toggle. A row that is on but excluded
+by a hard rule from a new chat says why. The summary states the effective count
+and the next-run rule, and "Reset to defaults" is enabled only when an override
+exists.
+
+`ToolsSettings.svelte` is the component; `tools-state.svelte.ts` owns loading,
+the optimistic toggle with rollback and the reset, and is tested without a
+browser. `routes.ts` parses `#/settings/tools` to
+`{name: 'settings', section: 'tools'}`; an unknown section renders the ordinary
+Settings page. `#/settings` is unchanged.
+
+## MCP relationship
+
+`GET /api/v1/tools` carries `mcp.available`, `mcp.enabled` and `mcp.servers`.
+Integration M015 owns the client, the metadata hash, quarantine on change, the
+per-server allowlist, the per-conversation consent and the approval model; see
+[mcp.md](mcp.md). `available` is true when the MCP host is attached, and the
+Tools page mounts `McpServersSection.svelte` in that case. The catalog adds
+exactly one rule: **the allowlist enables, the catalog disables**. A
+`tool.mcp.enabled` toggle can hide an approved server's tools and can never
+expose an unapproved one; the family is effective only when the kill switch is on
+and at least one tool is approved. This milestone builds no MCP client or
+approval path of its own; it hosts the section.
+
+## Adding a tool
+
+1. Add a `ToolSpec` to `CATALOG` with its surfaces, requirements and default.
+2. Add the id to `tool_definition_candidates` in `main.rs`.
+3. Run the tests: the completeness test asserts one entry per definition with the
+   same name and a stable snapshot of the names, and an unused definition builder
+   is dead code under `-D warnings`.
+
+A definition without an entry cannot reach a provider because the definition
+loop iterates the catalog. An entry without a definition fails the completeness
+test.
+
+## Non-goals and risks
+
+- No per-conversation tool policy: the existing per-chat web-search toggle and
+  memory-off state remain the only conversation-level controls.
+- No user-defined static tools, tool builder, marketplace, per-tool quota,
+  approval prompt or analytics.
+- No change to any tool's execution, budgets or security boundary. The catalog
+  can only subtract from the hard matrix.
+- **Silent degradation.** An owner who disables a tool the model needs gets a
+  worse answer, not an error. The effective count, the per-row state and the
+  refusal result are the only visibility.
+- **Catalog drift.** The capability class is documentation; a wrong class is a
+  policy-label bug, not a security control.
+- **Coarse switches stay separate.** Unifying `web_search_enabled`,
+  `memory_enabled` and `coding_enabled` into per-tool keys is future work.
+- **Two MCP layers.** The allowlist and the catalog toggle must not disagree in
+  the enabling direction; M015 owns the test for both directions, and the
+  catalog toggle never widens the allowlist.

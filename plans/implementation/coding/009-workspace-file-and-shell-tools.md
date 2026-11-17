@@ -1,12 +1,15 @@
 # Coding M009 — Workspace file and shell tools
 
-Status: **ready**. [ADR-0021](../../adrs/ADR-0021-granular-workspace-tools.md)
-accepted 2026-11-16. No code has been written. Post-line milestone after
-M001–M008; owns no migration.
+Status: **closed**, 2026-11-16. [ADR-0021](../../adrs/ADR-0021-granular-workspace-tools.md)
+accepted 2026-11-16. All six work packages are implemented: `coding/tools.rs`,
+the supervisor file tools and one-shot `exec`, the six definitions and dispatch,
+the `workspace` activity phase, docs and the [closure record](../../closure/coding/009-status.md).
+No migration, so `SCHEMA_VERSION` stays 36. Post-line milestone after M001–M008.
 
-Repository baseline: `e13c093` (schema 36, clean tree). Preserve Coding
-M001–M008 behavior, `build_software`, the workspace manager and every existing
-route.
+Repository baseline: `e13c093` (schema 36). Implemented on `52b41af` with the
+Attachments M005 work uncommitted in the same tree; the M009 diff is additive on
+top and preserves Coding M001–M008 behavior, `build_software`, the workspace
+manager and every existing route.
 
 Source roadmap: [coding-roadmap](../../subsystems/coding-roadmap.md). Applicable
 ADRs: [ADR-0021](../../adrs/ADR-0021-granular-workspace-tools.md) (this line),

@@ -1,7 +1,7 @@
 //! SQLite conversation, branch, generation run, and event journal storage.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio::task;
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: i64 = 36;
+pub const SCHEMA_VERSION: i64 = 37;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -603,6 +603,79 @@ fn row_coding_artifact(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodingArtifa
 }
 
 pub const CODING_WORKSPACE_TITLE_MAX_CHARS: usize = 120;
+
+/// Tools M001: the only per-tool setting key shape is `tool.<id>.enabled` with
+/// `id` limited to lowercase ASCII, digits and underscores. The server validates
+/// the id against its catalog before writing; the store owns the shape.
+const TOOL_SETTING_PREFIX: &str = "tool.";
+const TOOL_SETTING_SUFFIX: &str = ".enabled";
+
+fn tool_setting_id(key: &str) -> Option<&str> {
+    let id = key
+        .strip_prefix(TOOL_SETTING_PREFIX)?
+        .strip_suffix(TOOL_SETTING_SUFFIX)?;
+    validate_tool_setting_id(id).ok()?;
+    Some(id)
+}
+
+fn parse_tool_setting(value: &str) -> Option<bool> {
+    match value {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn validate_tool_setting_id(id: &str) -> Result<(), StoreError> {
+    if !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        return Ok(());
+    }
+    Err(StoreError(
+        "A tool setting id must be 1 to 64 lowercase letters, digits or underscores.".into(),
+    ))
+}
+
+/// Integration M015: a server id has the same shape as `mcp.toml` requires, so
+/// a metadata row can never name a server that cannot be configured.
+fn validate_mcp_server_id(id: &str) -> Result<(), StoreError> {
+    if !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
+        })
+    {
+        return Ok(());
+    }
+    Err(StoreError(
+        "An MCP server id must be 1 to 64 lowercase letters, digits, '-' or '_'.".into(),
+    ))
+}
+
+/// A tool name as the server reports it, bounded. The namespaced provider name
+/// is derived at dispatch; the row keeps the server's own name.
+fn validate_mcp_tool_name(name: &str) -> Result<(), StoreError> {
+    if !name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control) {
+        return Ok(());
+    }
+    Err(StoreError("An MCP tool name is invalid.".into()))
+}
+
+fn validate_mcp_consent_id(id: &str) -> Result<(), StoreError> {
+    if !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Ok(());
+    }
+    Err(StoreError("A conversation id is invalid.".into()))
+}
 
 fn validate_coding_workspace_title(title: &str) -> Result<String, StoreError> {
     let title = title.trim();
@@ -2118,6 +2191,39 @@ pub struct ImportPreview {
 pub struct AppendResult {
     pub inserted: bool,
     pub run: RunRecord,
+}
+
+/// Integration M015: one observed MCP tool's pinned metadata and approval
+/// state. The row is the whole allowlist: a server's tools are advertised only
+/// from rows where [`Self::allowed`] is true.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpToolMetadataRow {
+    pub server_id: String,
+    pub tool_name: String,
+    pub metadata_hash: String,
+    pub approved_at_ms: Option<i64>,
+    /// Set when a changed hash re-quarantined the tool or the owner turned it
+    /// off. A quarantined row is never advertised and never callable.
+    pub disabled_at_ms: Option<i64>,
+}
+
+impl McpToolMetadataRow {
+    /// Approved and not subsequently disabled: the current hash may reach the
+    /// model.
+    pub fn allowed(&self) -> bool {
+        self.approved_at_ms.is_some() && self.disabled_at_ms.is_none()
+    }
+
+    /// Observed at least once but not currently allowed.
+    pub fn quarantined(&self) -> bool {
+        self.approved_at_ms.is_none()
+    }
+
+    /// A previously approved tool whose hash changed. The UI shows a review
+    /// card and the dispatch path refuses the call.
+    pub fn changed(&self) -> bool {
+        self.approved_at_ms.is_none() && self.disabled_at_ms.is_some()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -7556,6 +7662,326 @@ impl Store {
         .await
     }
 
+    /// Tools M001: every stored per-tool override as `catalog id -> enabled`.
+    /// Rows that do not have the `tool.<id>.enabled` shape, or that carry a
+    /// value other than `1`/`0`, are ignored so the catalog default applies.
+    pub async fn tool_settings(&self) -> Result<BTreeMap<String, bool>, StoreError> {
+        self.call(|connection| {
+            let mut statement =
+                connection.prepare("SELECT key,value FROM app_settings WHERE key LIKE 'tool.%'")?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut settings = BTreeMap::new();
+            for row in rows {
+                let (key, value) = row?;
+                let Some(id) = tool_setting_id(&key) else {
+                    continue;
+                };
+                if let Some(enabled) = parse_tool_setting(&value) {
+                    settings.insert(id.to_owned(), enabled);
+                }
+            }
+            Ok(settings)
+        })
+        .await
+    }
+
+    /// One stored override. A malformed id is refused, not silently ignored.
+    pub async fn tool_setting(&self, id: String) -> Result<Option<bool>, StoreError> {
+        validate_tool_setting_id(&id)?;
+        self.call(move |connection| {
+            let value: Option<String> = connection
+                .query_row(
+                    "SELECT value FROM app_settings WHERE key=?1",
+                    [format!("tool.{id}.enabled")],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(value.as_deref().and_then(parse_tool_setting))
+        })
+        .await
+    }
+
+    /// A single upsert. A crash leaves the previous value in place.
+    pub async fn set_tool_setting(&self, id: String, enabled: bool) -> Result<(), StoreError> {
+        validate_tool_setting_id(&id)?;
+        self.call(move |connection| {
+            connection.execute(
+                "INSERT INTO app_settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![
+                    format!("tool.{id}.enabled"),
+                    if enabled { "1" } else { "0" }
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Deletes only `tool.%` rows and returns how many were removed. The coarse
+    /// switches (`web_search_enabled`, `memory_enabled`, `coding_enabled`,
+    /// `attachment_tools_enabled`) are untouched.
+    pub async fn reset_tool_settings(&self) -> Result<u64, StoreError> {
+        self.call(|connection| {
+            let removed =
+                connection.execute("DELETE FROM app_settings WHERE key LIKE 'tool.%'", [])?;
+            Ok(removed as u64)
+        })
+        .await
+    }
+
+    // -----------------------------------------------------------------
+    // Integration M015: MCP tool metadata, consent and the kill switch.
+    //
+    // Definitions and secrets live in `mcp.toml`; these rows are the observed
+    // metadata and the owner's approval. The table is local approval state, not
+    // conversation data, so `export_bundle` never reads it and the backup
+    // snapshot scrubs it.
+    // -----------------------------------------------------------------
+
+    /// Every observed tool of one server, ordered by tool name.
+    pub async fn mcp_tool_metadata(
+        &self,
+        server_id: String,
+    ) -> Result<Vec<McpToolMetadataRow>, StoreError> {
+        validate_mcp_server_id(&server_id)?;
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT server_id,tool_name,metadata_hash,approved_at_ms,disabled_at_ms \
+                 FROM mcp_tool_metadata WHERE server_id=?1 ORDER BY tool_name",
+            )?;
+            statement
+                .query_map([server_id], |row| {
+                    Ok(McpToolMetadataRow {
+                        server_id: row.get(0)?,
+                        tool_name: row.get(1)?,
+                        metadata_hash: row.get(2)?,
+                        approved_at_ms: row.get(3)?,
+                        disabled_at_ms: row.get(4)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Records the metadata just observed for one tool and returns the row that
+    /// governs this run.
+    ///
+    /// * first sight inserts a quarantined row;
+    /// * an unchanged hash keeps every approval field exactly as it was;
+    /// * a changed hash resets the approval and stamps `disabled_at_ms`, so the
+    ///   new description cannot reach the model before review.
+    pub async fn observe_mcp_tool(
+        &self,
+        server_id: String,
+        tool_name: String,
+        metadata_hash: String,
+        now_ms: i64,
+    ) -> Result<McpToolMetadataRow, StoreError> {
+        validate_mcp_server_id(&server_id)?;
+        validate_mcp_tool_name(&tool_name)?;
+        if metadata_hash.is_empty() || metadata_hash.len() > 64 {
+            return Err(StoreError("MCP metadata hash is invalid.".into()));
+        }
+        self.call(move |connection| {
+            connection.execute(
+                "INSERT INTO mcp_tool_metadata(server_id,tool_name,metadata_hash) \
+                 VALUES(?1,?2,?3) \
+                 ON CONFLICT(server_id,tool_name) DO UPDATE SET \
+                   metadata_hash=excluded.metadata_hash, \
+                   approved_at_ms=CASE \
+                     WHEN mcp_tool_metadata.metadata_hash=excluded.metadata_hash \
+                     THEN mcp_tool_metadata.approved_at_ms ELSE NULL END, \
+                   disabled_at_ms=CASE \
+                     WHEN mcp_tool_metadata.metadata_hash=excluded.metadata_hash \
+                     THEN mcp_tool_metadata.disabled_at_ms ELSE ?4 END",
+                params![server_id, tool_name, metadata_hash, now_ms],
+            )?;
+            let row = connection.query_row(
+                "SELECT server_id,tool_name,metadata_hash,approved_at_ms,disabled_at_ms \
+                 FROM mcp_tool_metadata WHERE server_id=?1 AND tool_name=?2",
+                params![server_id, tool_name],
+                |row| {
+                    Ok(McpToolMetadataRow {
+                        server_id: row.get(0)?,
+                        tool_name: row.get(1)?,
+                        metadata_hash: row.get(2)?,
+                        approved_at_ms: row.get(3)?,
+                        disabled_at_ms: row.get(4)?,
+                    })
+                },
+            )?;
+            Ok(row)
+        })
+        .await
+    }
+
+    /// Pins the hash the owner reviewed. Conditional on the currently observed
+    /// hash: a review screen that went stale fails closed and returns `false`.
+    pub async fn approve_mcp_tool(
+        &self,
+        server_id: String,
+        tool_name: String,
+        metadata_hash: String,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        validate_mcp_server_id(&server_id)?;
+        validate_mcp_tool_name(&tool_name)?;
+        self.call(move |connection| {
+            let updated = connection.execute(
+                "UPDATE mcp_tool_metadata SET approved_at_ms=?4,disabled_at_ms=NULL \
+                 WHERE server_id=?1 AND tool_name=?2 AND metadata_hash=?3",
+                params![server_id, tool_name, metadata_hash, now_ms],
+            )?;
+            Ok(updated == 1)
+        })
+        .await
+    }
+
+    /// Owner-initiated disable. The row stays, so the tool is not mistaken for
+    /// a brand-new one and the next discovery does not silently approve it.
+    pub async fn disable_mcp_tool(
+        &self,
+        server_id: String,
+        tool_name: String,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        validate_mcp_server_id(&server_id)?;
+        validate_mcp_tool_name(&tool_name)?;
+        self.call(move |connection| {
+            let updated = connection.execute(
+                "UPDATE mcp_tool_metadata SET approved_at_ms=NULL,disabled_at_ms=?3 \
+                 WHERE server_id=?1 AND tool_name=?2",
+                params![server_id, tool_name, now_ms],
+            )?;
+            Ok(updated == 1)
+        })
+        .await
+    }
+
+    /// Removes every metadata row of a deleted server.
+    pub async fn delete_mcp_server_metadata(&self, server_id: String) -> Result<u64, StoreError> {
+        validate_mcp_server_id(&server_id)?;
+        self.call(move |connection| {
+            let removed = connection.execute(
+                "DELETE FROM mcp_tool_metadata WHERE server_id=?1",
+                [server_id],
+            )?;
+            Ok(removed as u64)
+        })
+        .await
+    }
+
+    /// Whether a new tool row for this server already exists. Used by the
+    /// review surface to show "first sight" without re-listing the server.
+    pub async fn mcp_server_has_metadata(&self, server_id: String) -> Result<bool, StoreError> {
+        validate_mcp_server_id(&server_id)?;
+        self.call(move |connection| {
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM mcp_tool_metadata WHERE server_id=?1)",
+                [server_id],
+                |row| row.get(0),
+            )?;
+            Ok(exists)
+        })
+        .await
+    }
+
+    /// Whether any tool is approved and not disabled. The dispatch path uses
+    /// this once per run to decide whether the MCP family can be offered at
+    /// all; the per-server rows then decide which tools.
+    pub async fn mcp_has_approved_tools(&self) -> Result<bool, StoreError> {
+        self.call(|connection| {
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM mcp_tool_metadata \
+                 WHERE approved_at_ms IS NOT NULL AND disabled_at_ms IS NULL)",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(exists)
+        })
+        .await
+    }
+
+    /// Distinct servers with at least one allowed tool, in id order.
+    pub async fn mcp_approved_servers(&self) -> Result<Vec<String>, StoreError> {
+        self.call(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT DISTINCT server_id FROM mcp_tool_metadata \
+                 WHERE approved_at_ms IS NOT NULL AND disabled_at_ms IS NULL \
+                 ORDER BY server_id",
+            )?;
+            statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Per-conversation consent. Deliberately absent means "not consented": a
+    /// new conversation asks again, and deleting the conversation row is enough
+    /// to forget it.
+    pub async fn mcp_consent(&self, conversation_id: String) -> Result<bool, StoreError> {
+        validate_mcp_consent_id(&conversation_id)?;
+        self.setting_flag_dynamic(format!("mcp.consent.{conversation_id}"), false)
+            .await
+    }
+
+    pub async fn set_mcp_consent(
+        &self,
+        conversation_id: String,
+        allowed: bool,
+    ) -> Result<(), StoreError> {
+        validate_mcp_consent_id(&conversation_id)?;
+        self.set_setting_dynamic(format!("mcp.consent.{conversation_id}"), allowed)
+            .await
+    }
+
+    /// The global kill switch. On by default; the server keeps an in-memory
+    /// mirror so an in-flight run refuses new calls immediately.
+    pub async fn mcp_enabled(&self) -> Result<bool, StoreError> {
+        self.setting_flag_dynamic("mcp_enabled".to_owned(), true)
+            .await
+    }
+
+    pub async fn set_mcp_enabled(&self, enabled: bool) -> Result<(), StoreError> {
+        self.set_setting_dynamic("mcp_enabled".to_owned(), enabled)
+            .await
+    }
+
+    async fn setting_flag_dynamic(&self, key: String, fallback: bool) -> Result<bool, StoreError> {
+        self.call(move |connection| {
+            let value: Option<String> = connection
+                .query_row(
+                    "SELECT value FROM app_settings WHERE key=?1",
+                    [key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(match value.as_deref() {
+                Some("1") => true,
+                Some("0") => false,
+                _ => fallback,
+            })
+        })
+        .await
+    }
+
+    async fn set_setting_dynamic(&self, key: String, enabled: bool) -> Result<(), StoreError> {
+        self.call(move |connection| {
+            connection.execute(
+                "INSERT INTO app_settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![key, if enabled { "1" } else { "0" }],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     async fn setting_string(
         &self,
         key: &'static str,
@@ -11406,6 +11832,66 @@ impl Store {
         .await
     }
 
+    /// Attachments M005: append one `document` part to the assistant message
+    /// its run is streaming into. The identity is the attachment id, so a
+    /// repeated flush is a no-op. This is the same message-part column the
+    /// coding cards use; there is no new table or column.
+    pub async fn append_document_part(
+        &self,
+        run_id: String,
+        part: serde_json::Value,
+    ) -> Result<bool, StoreError> {
+        if part.get("type").and_then(serde_json::Value::as_str) != Some("document") {
+            return Err(StoreError(
+                "A document part must carry type `document`.".into(),
+            ));
+        }
+        let encoded = serde_json::to_string(&part)
+            .map_err(|_| StoreError("The document part could not be encoded.".into()))?;
+        if encoded.len() > MAX_CODING_RESULT_PART_BYTES {
+            return Err(StoreError("The document part is too large.".into()));
+        }
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some((branch_id, content_json)) = transaction
+                .query_row(
+                    "SELECT b.id, m.content_json FROM runs r \
+                     JOIN branches b ON b.id=r.branch_id \
+                     JOIN messages m ON m.id=b.tip_message_id \
+                     WHERE r.id=?1 AND m.role='assistant'",
+                    [&run_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .optional()?
+            else {
+                transaction.commit()?;
+                return Ok(false);
+            };
+            let mut parts = match serde_json::from_str::<serde_json::Value>(&content_json) {
+                Ok(serde_json::Value::Array(parts)) => parts,
+                _ => return Err(StoreError("The assistant message is not a part list.".into())),
+            };
+            let attachment_id = part.get("attachment_id").cloned();
+            let duplicate = parts.iter().any(|existing| {
+                existing.get("type").and_then(serde_json::Value::as_str) == Some("document")
+                    && existing.get("attachment_id").cloned() == attachment_id
+            });
+            if duplicate {
+                transaction.commit()?;
+                return Ok(false);
+            }
+            parts.push(part);
+            let updated = serde_json::Value::Array(parts).to_string();
+            transaction.execute(
+                "UPDATE messages SET content_json=?2 WHERE id=(SELECT tip_message_id FROM branches WHERE id=?1)",
+                params![branch_id, updated],
+            )?;
+            transaction.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
     /// Coding M003: drop the extension when the run finishes, is cancelled or
     /// fails, so a later run never inherits a stale deadline.
     pub async fn clear_run_coding_deadline(&self, task_run_id: String) -> Result<(), StoreError> {
@@ -12002,6 +12488,10 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
         if migrated == 35 {
             transaction.execute_batch(include_str!("../migrations/0036_memory_proposals.sql"))?;
             migrated = 36;
+        }
+        if migrated == 36 {
+            transaction.execute_batch(include_str!("../migrations/0037_mcp_tool_metadata.sql"))?;
+            migrated = 37;
         }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
@@ -15833,6 +16323,87 @@ mod tests {
         assert!(!reopened.coding_enabled().await.unwrap());
         reopened.set_coding_enabled(true).await.unwrap();
         assert!(reopened.coding_enabled().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn tool_settings_round_trip_and_reset_leave_the_coarse_switches_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tools.sqlite3");
+        let store = Store::open(path.clone()).await.unwrap();
+        assert!(store.tool_settings().await.unwrap().is_empty());
+        assert_eq!(
+            store.tool_setting("write_document".into()).await.unwrap(),
+            None
+        );
+
+        store
+            .set_tool_setting("write_document".into(), false)
+            .await
+            .unwrap();
+        store
+            .set_tool_setting("plugin".into(), false)
+            .await
+            .unwrap();
+        let settings = store.tool_settings().await.unwrap();
+        assert_eq!(settings.len(), 2);
+        assert_eq!(settings.get("write_document"), Some(&false));
+        assert_eq!(
+            store.tool_setting("write_document".into()).await.unwrap(),
+            Some(false)
+        );
+        store.set_web_search_enabled(false).await.unwrap();
+        store.set_memory_enabled(false).await.unwrap();
+
+        // A restart keeps the rows.
+        drop(store);
+        let reopened = Store::open(path).await.unwrap();
+        assert_eq!(reopened.tool_settings().await.unwrap().len(), 2);
+
+        // A reset deletes only `tool.%` keys.
+        assert_eq!(reopened.reset_tool_settings().await.unwrap(), 2);
+        assert!(reopened.tool_settings().await.unwrap().is_empty());
+        assert!(!reopened.web_search_enabled().await.unwrap());
+        assert!(!reopened.memory_enabled().await.unwrap());
+        assert_eq!(reopened.reset_tool_settings().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn tool_setting_ids_are_shape_checked_and_bad_rows_are_ignored() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tools.sqlite3");
+        let store = Store::open(path.clone()).await.unwrap();
+        for id in [
+            "",
+            "Write_Document",
+            "write-document",
+            "write.document",
+            "a".repeat(65).as_str(),
+        ] {
+            assert!(store.set_tool_setting(id.to_owned(), true).await.is_err());
+            assert!(store.tool_setting(id.to_owned()).await.is_err());
+        }
+        assert!(store.tool_setting("a".repeat(64)).await.is_ok());
+
+        // Rows outside the shape, or with another value, never become overrides.
+        let raw = Store::open(path.clone()).await.unwrap();
+        raw.call(|connection| {
+            for (key, value) in [
+                ("tool.Upper.enabled", "0"),
+                ("tool.short.enabled", "yes"),
+                ("tool..enabled", "0"),
+                ("tool.no_suffix", "0"),
+                ("tool.global", "0"),
+            ] {
+                connection.execute(
+                    "INSERT INTO app_settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    params![key, value],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(raw.tool_settings().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -30520,7 +31091,7 @@ mod tests {
         assert_eq!(next.continuity_refusals, 0);
     }
 
-    fn schema_through_thirty_five() -> Vec<&'static str> {
+    pub(super) fn schema_through_thirty_five() -> Vec<&'static str> {
         let mut migrations = schema_through_thirty_four();
         migrations.push(include_str!(
             "../migrations/0035_bot_continuity_history.sql"
@@ -30681,5 +31252,243 @@ mod tests {
                 .kind,
             "coding"
         );
+    }
+}
+
+#[cfg(test)]
+mod mcp_metadata_tests {
+    use super::*;
+
+    fn schema_through_thirty_six() -> Vec<&'static str> {
+        let mut migrations = super::tests::schema_through_thirty_five();
+        migrations.push(include_str!("../migrations/0036_memory_proposals.sql"));
+        migrations
+    }
+
+    #[tokio::test]
+    async fn mcp_metadata_schema_37_upgrades_a_populated_schema_36_database() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v36.sqlite3");
+        let connection = open_connection(&path).unwrap();
+        for migration in schema_through_thirty_six() {
+            connection.execute_batch(migration).unwrap();
+        }
+        let before: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(before, 36, "the fixture stops one schema short");
+        let now = now_ms();
+        connection
+            .execute_batch(&format!(
+                "BEGIN;\
+                 INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id) VALUES('chat','Legacy chat',{now},{now},'branch');\
+                 INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES('branch','chat','Main',NULL,{now});\
+                 COMMIT;"
+            ))
+            .unwrap();
+        drop(connection);
+
+        let store = Store::open(path).await.unwrap();
+        assert!(store.integrity_check().await.unwrap());
+        let connection = open_connection(store.path()).unwrap();
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(version, 37);
+        let table: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='mcp_tool_metadata')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(table, "the metadata table exists after the upgrade");
+        drop(connection);
+        // The migration is additive: the existing conversation is untouched and
+        // the table starts empty.
+        assert_eq!(store.list_conversations(10, 0).await.unwrap().len(), 1);
+        assert!(
+            store
+                .mcp_tool_metadata("notes".into())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn first_sight_is_quarantined_and_only_review_pins_the_hash() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("mcp.sqlite3"))
+            .await
+            .unwrap();
+        let now = now_ms();
+
+        // First sight: a row exists, but it is quarantined and not allowed.
+        let first = store
+            .observe_mcp_tool("notes".into(), "search".into(), "hash-a".into(), now)
+            .await
+            .unwrap();
+        assert!(first.quarantined());
+        assert!(!first.allowed());
+        assert!(!first.changed());
+        assert_eq!(first.approved_at_ms, None);
+        assert_eq!(first.disabled_at_ms, None);
+
+        // Approval is conditional on the observed hash.
+        assert!(
+            !store
+                .approve_mcp_tool("notes".into(), "search".into(), "stale".into(), now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .approve_mcp_tool("notes".into(), "search".into(), "hash-a".into(), now)
+                .await
+                .unwrap()
+        );
+        let approved = &store.mcp_tool_metadata("notes".into()).await.unwrap()[0];
+        assert!(approved.allowed());
+        assert!(!approved.quarantined());
+
+        // The same hash stays approved: a reconnect or a restart never asks the
+        // owner to review unchanged metadata again.
+        let again = store
+            .observe_mcp_tool(
+                "notes".into(),
+                "search".into(),
+                "hash-a".into(),
+                now + 1_000,
+            )
+            .await
+            .unwrap();
+        assert!(again.allowed());
+        assert_eq!(again.approved_at_ms, Some(now));
+
+        // A changed description or schema re-quarantines the tool and records
+        // why, so the review card can say "changed" rather than "new".
+        let changed = store
+            .observe_mcp_tool(
+                "notes".into(),
+                "search".into(),
+                "hash-b".into(),
+                now + 2_000,
+            )
+            .await
+            .unwrap();
+        assert!(changed.changed());
+        assert!(!changed.allowed());
+        assert_eq!(changed.approved_at_ms, None);
+        assert_eq!(changed.disabled_at_ms, Some(now + 2_000));
+        assert_eq!(changed.metadata_hash, "hash-b");
+    }
+
+    #[tokio::test]
+    async fn a_new_tool_is_quarantined_beside_an_approved_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("mcp.sqlite3"))
+            .await
+            .unwrap();
+        let now = now_ms();
+        store
+            .observe_mcp_tool("issues".into(), "list".into(), "hash-list".into(), now)
+            .await
+            .unwrap();
+        store
+            .approve_mcp_tool("issues".into(), "list".into(), "hash-list".into(), now)
+            .await
+            .unwrap();
+        let added = store
+            .observe_mcp_tool("issues".into(), "create".into(), "hash-create".into(), now)
+            .await
+            .unwrap();
+        assert!(added.quarantined(), "a new tool is never auto-approved");
+        let rows = store.mcp_tool_metadata("issues".into()).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        let list = rows.iter().find(|row| row.tool_name == "list").unwrap();
+        let create = rows.iter().find(|row| row.tool_name == "create").unwrap();
+        assert!(list.allowed());
+        assert!(create.quarantined());
+        // Disabling keeps the row so a later discovery cannot mistake it for a
+        // brand-new tool.
+        assert!(
+            store
+                .disable_mcp_tool("issues".into(), "list".into(), now + 5)
+                .await
+                .unwrap()
+        );
+        let rows = store.mcp_tool_metadata("issues".into()).await.unwrap();
+        let list = rows.iter().find(|row| row.tool_name == "list").unwrap();
+        assert!(list.quarantined());
+        assert!(list.changed());
+        // Deleting the server removes exactly its rows.
+        assert_eq!(
+            store
+                .delete_mcp_server_metadata("issues".into())
+                .await
+                .unwrap(),
+            2
+        );
+        assert!(
+            store
+                .mcp_tool_metadata("issues".into())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn consent_is_per_conversation_and_the_kill_switch_defaults_on() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("mcp.sqlite3"))
+            .await
+            .unwrap();
+        // A conversation that never consented is not consented.
+        assert!(!store.mcp_consent("chat-one".into()).await.unwrap());
+        store
+            .set_mcp_consent("chat-one".into(), true)
+            .await
+            .unwrap();
+        assert!(store.mcp_consent("chat-one".into()).await.unwrap());
+        // A second conversation asks again.
+        assert!(!store.mcp_consent("chat-two".into()).await.unwrap());
+        // Bad ids are refused, not silently stored.
+        assert!(store.mcp_consent(String::new()).await.is_err());
+        assert!(store.set_mcp_consent("a/b".into(), true).await.is_err());
+
+        assert!(store.mcp_enabled().await.unwrap());
+        store.set_mcp_enabled(false).await.unwrap();
+        assert!(!store.mcp_enabled().await.unwrap());
+        store.set_mcp_enabled(true).await.unwrap();
+        assert!(store.mcp_enabled().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn mcp_metadata_never_enters_the_portable_export() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("mcp.sqlite3"))
+            .await
+            .unwrap();
+        store.create_conversation().await.unwrap();
+        store
+            .observe_mcp_tool(
+                "exported-server".into(),
+                "exported-tool".into(),
+                "hash".into(),
+                now_ms(),
+            )
+            .await
+            .unwrap();
+        let bundle = store.export_bundle().await.unwrap();
+        let encoded = serde_json::to_string(&bundle).unwrap();
+        assert!(
+            !encoded.contains("mcp_tool_metadata"),
+            "the export is an allowlist of conversation tables"
+        );
+        assert!(!encoded.contains("exported-server"));
+        assert!(!encoded.contains("exported-tool"));
     }
 }

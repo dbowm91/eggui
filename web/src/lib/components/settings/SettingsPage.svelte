@@ -23,6 +23,8 @@
   import BotsSettings from '../bots/BotsSettings.svelte';
   import MemoryManager from './MemoryManager.svelte';
   import PluginSettings from './PluginSettings.svelte';
+  import ToolsSettings from './ToolsSettings.svelte';
+  import { router } from '../../router.svelte';
 
   let customCapabilityKey = $state('');
   let customCapabilityValue = $state<AttachmentCapabilityValue>('images_allowed');
@@ -252,9 +254,27 @@
         <h1>Settings</h1>
         <p>Appearance, memory, local data, and keyboard shortcuts for this EggUI workspace.</p>
       </div>
+      <nav class="settings-links" aria-label="Settings sections">
+        {#if router.route.name === 'settings' && router.route.section === 'tools'}
+          <a href="#/settings">All settings</a>
+        {:else}
+          <a href="#/settings/tools">Tools</a>
+        {/if}
+      </nav>
     </header>
 
     <div class="settings-grid">
+      {#if router.route.name === 'settings' && router.route.section === 'tools'}
+        <section class="card settings-section" aria-labelledby="tool-catalog-title">
+          <h2 id="tool-catalog-title">Tool catalog</h2>
+          <p>
+            Every tool the model can be offered. A tool that is off is absent from the run's
+            schema and refused if a model still calls it.
+          </p>
+          <ToolsSettings />
+        </section>
+      {/if}
+
       <section class="card settings-section" aria-labelledby="appearance-title">
         <h2 id="appearance-title">Appearance</h2>
         <p>Choose a cyber palette. Each theme is saved in this browser.</p>
@@ -1131,6 +1151,18 @@
 </div>
 
 <style>
+  .settings-links {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+  }
+
+  .settings-links a {
+    color: var(--accent-text);
+    font-size: 13px;
+    font-weight: 600;
+  }
+
   .scheduled-settings-actions {
     display: flex;
     gap: 8px;

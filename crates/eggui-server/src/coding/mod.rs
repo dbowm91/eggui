@@ -24,6 +24,7 @@ mod runtime_manager;
 mod supervisor;
 #[cfg(test)]
 pub(crate) mod test_support;
+pub(crate) mod tools;
 mod workspace;
 mod workspace_routes;
 
@@ -231,3 +232,5 @@ pub fn default_manifest() -> RuntimeManifest {
 mod check_runner_tests;
 #[cfg(test)]
 mod supervisor_tests;
+#[cfg(test)]
+mod tools_tests;
