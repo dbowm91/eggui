@@ -401,6 +401,22 @@
       </button>
     {/if}
     <ModelPicker />
+    {#if app.selectedThinkingLevels.length}
+      <label class="thinking-control">
+        <span class="sr-only">Thinking level</span>
+        <select
+          class="thinking-select"
+          value={app.selectedThinkingLevel}
+          disabled={app.isGenerating}
+          onchange={(event) => app.setThinkingLevel(event.currentTarget.value)}
+        >
+          <option value="">Thinking: Default</option>
+          {#each app.selectedThinkingLevels as level (level)}
+            <option value={level}>{level === 'none' ? 'Thinking: Off' : `Thinking: ${level}`}</option>
+          {/each}
+        </select>
+      </label>
+    {/if}
     <span class="composer-toolbar-spacer"></span>
     {#if app.selectedConversationId}
       <Tooltip.Provider delayDuration={150}>

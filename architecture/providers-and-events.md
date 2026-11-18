@@ -12,6 +12,15 @@ HTTP is accepted only for loopback provider hosts; all remote endpoints must use
 
 The adapter sends a single attempt; it does not retry. Model discovery is explicit, and manually entered model IDs are sent unchanged after a visible warning. `stream_options.include_usage` is requested, but usage is recorded only when the server returns it. Reasoning is emitted only when `reasoning_content` or `reasoning` appears in a delta. `tool_calls` are ignored and are not assistant text. The request does not advertise tools. The fixture server qualifies model discovery, a separate catalog URL, the opt-in session header, successful incremental output, 401 and non-SSE failures, EOF without `[DONE]` as `interrupted`, 429 reporting, terminal completion and cancellation. No real hosted provider is contacted by the automated checks.
 
+## Thinking levels (Provider M004)
+
+Model discovery reads the provider-published `capabilities.reasoning` object when the endpoint returns one. Only an effort scale is represented. `levels` keeps the canonical names `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, deduplicated and ordered low to high; names outside that set are dropped in this milestone. `default` is present only when the catalog declares an `effort` default that is also in the list. A non-object `capabilities` value, a non-object `reasoning`, `supported: false`, a toggle-only entry or an empty scale yields no capability, and the composer shows no control rather than guessing.
+
+The models route adds `thinking: { levels, default, source }` only when the capability exists. `source` is `provider` for catalog data. The composer remembers one level per `connection:model` in local storage, clamps a remembered level to the current model's advertised list, and sends the selection as `reasoning_effort` on chat completions. Default omits the key entirely, which is also what every request did before this milestone. The run row records the effective level; `NULL` means the field was omitted.
+
+The API accepts only the seven canonical names and rejects anything else with `invalid_thinking_level` before a run is created. EggUI never probes for a level and never sends an unadvertised one: OpenCode Go accepts unknown values silently, and at least one model rejects an unadvertised `none` with an upstream error. Toggle controls (`thinking`), token budgets, and native Messages, Responses or Gemini effort fields are out of scope; a later plan owns them. The portable export keeps format 7 and omits the run field when it is `NULL`.
+
+
 ## CodeGG provider configuration (Coding 008)
 
 `build_software` does not call the provider directly. It hands CodeGG an inline

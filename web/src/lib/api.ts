@@ -17,12 +17,18 @@ export type Connection = {
 };
 export type ConnectionInput = { name: string; base_url: string; models_url?: string; clear_models_url?: boolean; api_key_env?: string; api_key?: string; clear_credentials?: boolean; send_opencode_session?: boolean };
 export type ImageCapability = 'allowed' | 'blocked' | 'unknown';
+export type ThinkingCapability = {
+  levels: string[];
+  default: string | null;
+  source: string;
+};
 export type Model = {
   id: string;
   owned_by: string | null;
   input_modalities?: string[];
   image_capability?: ImageCapability;
   capability_source?: 'owner' | 'env' | 'provider' | 'unknown';
+  thinking?: ThinkingCapability;
 };
 export type Conversation = { id: string; title: string; created_at_ms: number; updated_at_ms: number; selected_branch_id: string; archived: boolean; pinned: boolean; folder_id: string | null; folder_name: string | null; instructions?: string | null; model_web_search?: boolean; model_ui?: boolean; model_plugins?: boolean; memory_enabled?: boolean; generating?: boolean };
 export type Message = { id: string; conversation_id: string; branch_id: string; parent_id: string | null; role: string; content_json: string; created_at_ms: number };
@@ -998,7 +1004,7 @@ export type MemoryListQuery = {
 export type MemoryClearResult = { cleared: number };
 export type MemoryRebuildResult = { rebuilt: boolean };
 export type PortableBundle = { format_version: number; sha256: string; data: Record<string, unknown> };
-export type Run = { id: string; conversation_id: string; branch_id: string; parent_message_id: string | null; model_connection_id: string; model_id: string; status: 'queued' | 'streaming' | 'completed' | 'cancelled' | 'failed' | 'interrupted'; last_sequence: number; partial_text: string; partial_reasoning: string; instructions_snapshot?: string | null; project_instructions_snapshot?: string | null; created_at_ms: number; updated_at_ms: number };
+export type Run = { id: string; conversation_id: string; branch_id: string; parent_message_id: string | null; model_connection_id: string; model_id: string; status: 'queued' | 'streaming' | 'completed' | 'cancelled' | 'failed' | 'interrupted'; last_sequence: number; partial_text: string; partial_reasoning: string; instructions_snapshot?: string | null; project_instructions_snapshot?: string | null; thinking_level?: string | null; created_at_ms: number; updated_at_ms: number };
 export type GenerationEvent = { version: number; run_id: string; sequence: number; event: { type: 'text_delta'; text: string } | { type: 'reasoning_delta'; text: string } | { type: 'usage'; input_tokens: number | null; output_tokens: number | null } | { type: 'tool_calls_ready'; calls: { id: string; name: string; arguments: string }[] } | { type: 'tool_activity'; phase: string; label: string; evidence_id?: string | null; aspect_id?: string | null } | { type: 'attachment_grounding'; items: { alias: string; attachment_id: string; name: string; page_start?: number; page_end?: number }[] } | { type: 'widget_ready'; widget_id: string; plugin_id: string; resource_uri: string; tool_call_id: string; tool_name: string; input: Record<string, unknown>; content_text: string; structured_content: unknown; meta: Record<string, unknown>; ui_meta: { prefers_border?: boolean; domain?: string; csp?: unknown } } | { type: 'completed'; finish_reason: string | null; final_text?: string; research_paper?: ResearchPaper; gaps?: string[] } | { type: 'cancelled' } | { type: 'failed'; code: string; message: string } | { type: 'interrupted' } };
 
 export class ApiRequestError extends Error {
@@ -1135,9 +1141,9 @@ export async function releasePluginUiSession(id: string, token: string): Promise
 }
 export async function selectBranch(conversationId: string, branchId: string): Promise<void> { await request(`/api/v1/conversations/${encodeURIComponent(conversationId)}/branches/${encodeURIComponent(branchId)}/select`, { method: 'POST' }); }
 export async function editMessage(conversationId: string, messageId: string, content: string, tool?: 'deepresearch'): Promise<Branch> { return request(`/api/v1/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}/edit`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content, tool }) }); }
-export async function generateFromMessage(messageId: string, model_connection_id: string, model_id: string): Promise<Run> { return request(`/api/v1/messages/${encodeURIComponent(messageId)}/generate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model_connection_id, model_id }) }); }
+export async function generateFromMessage(messageId: string, model_connection_id: string, model_id: string, thinking_level?: string | null): Promise<Run> { return request(`/api/v1/messages/${encodeURIComponent(messageId)}/generate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model_connection_id, model_id, thinking_level: thinking_level ?? null }) }); }
 export async function branchMessage(messageId: string): Promise<Conversation> { return request(`/api/v1/messages/${encodeURIComponent(messageId)}/branch`, { method: 'POST' }); }
-export async function regenerateMessage(messageId: string, model_connection_id: string, model_id: string): Promise<Run> { return request(`/api/v1/messages/${encodeURIComponent(messageId)}/regenerate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model_connection_id, model_id }) }); }
+export async function regenerateMessage(messageId: string, model_connection_id: string, model_id: string, thinking_level?: string | null): Promise<Run> { return request(`/api/v1/messages/${encodeURIComponent(messageId)}/regenerate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model_connection_id, model_id, thinking_level: thinking_level ?? null }) }); }
 export type PatchConversation = { title?: string; instructions?: string; model_web_search?: boolean; model_ui?: boolean; model_plugins?: boolean; memory_enabled?: boolean };
 export async function patchConversation(id: string, body: PatchConversation): Promise<Conversation | undefined> {
   return request(`/api/v1/conversations/${encodeURIComponent(id)}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -1712,7 +1718,7 @@ export async function removeCodingArtifact(id: string): Promise<{ removed: boole
 export async function searchWeb(id: string, query: string): Promise<{ results: WebEvidence[]; warnings: string[] }> { return request(`/api/v1/conversations/${encodeURIComponent(id)}/web-search`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ query, max_results: 5 }) }); }
 export async function conversationEvidence(id: string): Promise<WebEvidence[]> { return request(`/api/v1/conversations/${encodeURIComponent(id)}/evidence`); }
 export async function fetchEvidence(id: string, evidenceId: string): Promise<WebEvidence> { return request(`/api/v1/conversations/${encodeURIComponent(id)}/evidence/${encodeURIComponent(evidenceId)}/fetch`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }); }
-export async function startRun(id: string, body: { user_content: string; tool?: 'deepresearch'; attachment_ids?: string[]; evidence_ids?: string[]; model_connection_id: string; model_id: string }): Promise<Run> {
+export async function startRun(id: string, body: { user_content: string; tool?: 'deepresearch'; attachment_ids?: string[]; evidence_ids?: string[]; model_connection_id: string; model_id: string; thinking_level?: string | null }): Promise<Run> {
   return request(`/api/v1/conversations/${encodeURIComponent(id)}/runs`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 }
 export async function cancelRun(id: string): Promise<Run> {

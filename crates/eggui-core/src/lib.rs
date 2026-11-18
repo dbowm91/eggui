@@ -673,6 +673,10 @@ pub struct RunRecord {
     pub project_instructions_snapshot: Option<String>,
     #[serde(default)]
     pub memory_snapshot: Option<String>,
+    /// Provider M004: the canonical thinking level sent as `reasoning_effort`.
+    /// `None` means the request omitted the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }

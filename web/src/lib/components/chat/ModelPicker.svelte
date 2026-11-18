@@ -9,6 +9,7 @@
     connectionName: string;
     modelId: string;
     favorite: boolean;
+    thinking?: { levels: string[]; default: string | null; source: string };
   };
 
   let open = $state(false);
@@ -25,7 +26,8 @@
           connectionId: connection.id,
           connectionName: connection.name,
           modelId: model.id,
-          favorite: app.favoriteModels.includes(`${connection.id}:${model.id}`)
+          favorite: app.favoriteModels.includes(`${connection.id}:${model.id}`),
+          thinking: model.thinking
         });
       }
       return all;
@@ -159,6 +161,14 @@
                   onclick={() => choose(row)}
                 >
                   <span>{row.modelId}</span>
+                  {#if row.thinking}
+                    <span
+                      class="badge model-thinking-badge"
+                      title={`Thinking levels: ${row.thinking.levels.join(', ')}`}
+                    >
+                      thinking ×{row.thinking.levels.length}
+                    </span>
+                  {/if}
                   {#if imageState !== 'unknown'}
                     <span
                       class="badge model-image-badge"

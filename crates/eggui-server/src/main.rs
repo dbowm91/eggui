@@ -4465,6 +4465,13 @@ async fn list_models(
                     if let Some(modalities) = model.input_modalities {
                         value["input_modalities"] = serde_json::json!(modalities);
                     }
+                    if let Some(thinking) = model.thinking {
+                        value["thinking"] = serde_json::json!({
+                            "levels": thinking.levels,
+                            "default": thinking.default,
+                            "source": thinking.source,
+                        });
+                    }
                     value
                 })
                 .collect::<Vec<_>>();
@@ -5023,6 +5030,9 @@ struct StartRunRequest {
     evidence_ids: Vec<String>,
     model_connection_id: String,
     model_id: String,
+    /// Provider M004: an advertised thinking level, or omitted for Default.
+    #[serde(default)]
+    thinking_level: Option<String>,
 }
 
 async fn start_run(
@@ -5040,6 +5050,15 @@ async fn start_run(
             StatusCode::NOT_FOUND,
             "connection_not_found",
             "That provider connection was not found.",
+        );
+    }
+    if let Some(level) = input.thinking_level.as_deref()
+        && !eggui_integrations::openai::is_canonical_thinking_level(level)
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_thinking_level",
+            "Choose one of the thinking levels the model advertises.",
         );
     }
     // Bots M002/M003: the bot that owns this conversation, if any. The budget
@@ -5151,16 +5170,19 @@ async fn start_run(
     });
     let started = match state
         .store
-        .begin_run(BeginRun {
-            scheduled_task_run_id: None,
-            conversation_id: conversation_id.clone(),
-            user_content,
-            tool,
-            attachments: attachment_parts,
-            evidence_ids: input.evidence_ids,
-            model_connection_id: input.model_connection_id,
-            model_id: input.model_id.clone(),
-        })
+        .begin_run_with_thinking_level(
+            BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: conversation_id.clone(),
+                user_content,
+                tool,
+                attachments: attachment_parts,
+                evidence_ids: input.evidence_ids,
+                model_connection_id: input.model_connection_id,
+                model_id: input.model_id.clone(),
+            },
+            input.thinking_level,
+        )
         .await
     {
         Ok(started) => started,
@@ -5238,6 +5260,9 @@ async fn edit_message(
 struct GenerateMessageRequest {
     model_connection_id: String,
     model_id: String,
+    /// Provider M004: an advertised thinking level, or omitted for Default.
+    #[serde(default)]
+    thinking_level: Option<String>,
 }
 
 async fn generate_from_user(
@@ -5284,15 +5309,34 @@ async fn dispatch_message_generation(
             "That provider connection was not found.",
         );
     }
+    if let Some(level) = input.thinking_level.as_deref()
+        && !eggui_integrations::openai::is_canonical_thinking_level(level)
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_thinking_level",
+            "Choose one of the thinking levels the model advertises.",
+        );
+    }
     let run = if regenerate {
         state
             .store
-            .regenerate_message(id, input.model_connection_id, input.model_id)
+            .regenerate_message(
+                id,
+                input.model_connection_id,
+                input.model_id,
+                input.thinking_level,
+            )
             .await
     } else {
         state
             .store
-            .generate_for_user_message(id, input.model_connection_id, input.model_id)
+            .generate_for_user_message(
+                id,
+                input.model_connection_id,
+                input.model_id,
+                input.thinking_level,
+            )
             .await
     };
     let run = match run {
@@ -13349,6 +13393,7 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
             tools,
             tool_choice,
             next_sequence: Some(next_sequence),
+            reasoning_effort: run.thinking_level.clone(),
         };
         // One bounded retry for transient provider failures. The retry waits
         // 250ms, is cancellable, and never starts after the clock runs out.
@@ -19296,6 +19341,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn models_route_exposes_published_thinking_levels() {
+        async fn thinking_models() -> Json<serde_json::Value> {
+            Json(serde_json::json!({"data":[
+                {"id":"thinker","owned_by":"mock","capabilities":{"reasoning":{"supported":true,"effort":["high","low"]}}},
+                {"id":"plain","owned_by":"mock"}
+            ]}))
+        }
+
+        let provider_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider_address = provider_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let provider_app = Router::new().route("/v1/models", get(thinking_models));
+            let _ = axum::serve(provider_listener, provider_app).await;
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let providers = ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .unwrap();
+        let connection = providers
+            .create(ConnectionInput {
+                name: "Mock provider".into(),
+                base_url: format!("http://{provider_address}/v1"),
+                models_url: None,
+                api_key_env: None,
+                api_key: None,
+                clear_credentials: false,
+                clear_models_url: false,
+                send_opencode_session: None,
+            })
+            .await
+            .unwrap();
+        let store = Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let response = app(AppState::new("127.0.0.1:1", providers, store))
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/api/v1/connections/{}/models", connection.id))
+                    .header(header::HOST, "127.0.0.1:1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value[0]["thinking"]["levels"],
+            serde_json::json!(["low", "high"])
+        );
+        assert_eq!(value[0]["thinking"]["source"], "provider");
+        assert!(value[1].get("thinking").is_none());
+    }
+
+    #[tokio::test]
     async fn configured_mock_provider_run_is_persisted_before_replay() {
         let provider_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let provider_address = provider_listener.local_addr().unwrap();
@@ -24776,6 +24879,7 @@ mod tests {
             instructions_snapshot: None,
             project_instructions_snapshot: None,
             memory_snapshot: None,
+            thinking_level: None,
             created_at_ms: 0,
             updated_at_ms: 0,
         };

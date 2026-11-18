@@ -2544,6 +2544,33 @@ body.sidebar-resizing::after {
   font-size: 12px;
 }
 
+.thinking-control {
+  display: inline-flex;
+  align-items: center;
+}
+
+.thinking-select {
+  height: 28px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.thinking-select:hover:not(:disabled) {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--border) 60%, var(--muted));
+}
+
+.thinking-select:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 .composer-meta {
   display: flex;
   align-items: center;

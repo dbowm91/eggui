@@ -110,6 +110,7 @@ pub async fn generate(
         tools: None,
         tool_choice: None,
         next_sequence: None,
+        reasoning_effort: None,
     };
     let mut receiver = match state.providers.backend.stream_chat(
         connection,

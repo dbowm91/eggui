@@ -794,6 +794,7 @@ async fn planner_call(
         tools: None,
         tool_choice: None,
         next_sequence: None,
+        reasoning_effort: None,
     };
     let mut receiver = state
         .providers
@@ -1040,6 +1041,7 @@ async fn report_model_call(
         tools: None,
         tool_choice: None,
         next_sequence: None,
+        reasoning_effort: None,
     };
     let mut receiver = state
         .providers

@@ -788,6 +788,7 @@ fn discovery_metadata_uses_only_published_facts() {
         owned_by: None,
         input_modalities: None,
         capabilities: capabilities.map(|list| list.into_iter().map(str::to_owned).collect()),
+        thinking: None,
     };
     // Not discovered: no entry.
     assert_eq!(discovery_metadata(&[model(None)], "model-2"), None);

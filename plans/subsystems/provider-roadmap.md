@@ -1,6 +1,6 @@
 # Provider Connectivity Roadmap
 
-Status: M001 closed. M002 is conditionally closed pending a live OpenCode Go smoke. M003 closed. Further protocol families still require separate planning.
+Status: M001 closed. M002 is conditionally closed pending a live OpenCode Go smoke. M003 closed. M004 is conditionally closed (thinking-level capability and effort control; gates pass, commit pending). Further protocol families still require separate planning.
 Refs: `plans/000-long-term-specification.md`, `plans/001-terminology-and-domain-model.md`, ADR-0001, ADR-0002.
 
 ## Purpose / owner
@@ -20,6 +20,7 @@ Foundation M001 is closed. Interface: Persistence M001 for per-run usage and mod
 - **M001 — OpenAI-compatible model discovery and bounded chat streaming** (capability; closed). Configurable local/remote endpoints, model discovery/manual fallback, typed events, connection test and failure/cancel handling. See `plans/closure/provider/001-status.md`.
 - **M002 — OpenCode Go chat-completions qualification** (capability; conditionally closed). Optional absolute model-discovery URL, opt-in `x-opencode-session`, and fixture proof for one chat-completions native Go model. The live smoke was not run. Responses, Messages, and Gemini routes stay out. See `plans/closure/provider/002-status.md`.
 - **M003 — Chat Completions tool-call rounds** (capability; closed). Optional caller-supplied tools, assembled `tool_calls` only after `[DONE]`, and a non-terminal ready event. Tool execution is Integration M002. See `plans/closure/provider/003-status.md`.
+- **M004 — Thinking-level capability and effort control** (capability; conditionally closed). Parse the provider-published `capabilities.reasoning` scale from model discovery, expose the levels in the model picker, and send the selected level as `reasoning_effort`. Default omits the field. Advertised levels only; no probing, no toggle or budget controls, no other provider adapters. See `plans/implementation/provider/004-thinking-level-capability-and-effort.md` and `plans/closure/provider/004-status.md`.
 
 ## User-visible exit / risks
 

@@ -27,6 +27,33 @@ pub struct ModelDescriptor {
     /// array. Kept server-side; the app reads the resolved capability fields.
     #[serde(default, skip_serializing)]
     pub capabilities: Option<Vec<String>>,
+    /// Provider-published thinking controls, when the endpoint returns the
+    /// object-shaped `capabilities.reasoning` metadata. Only an effort scale is
+    /// represented; toggle and token-budget controls are not exposed yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<ThinkingCapability>,
+}
+
+/// One model's provider-published thinking levels.
+///
+/// `levels` is ordered low to high and contains only names the provider
+/// advertised. `default` is present only when the provider declared one and it
+/// is also in `levels`. `source` is `provider` for parsed catalog data; an
+/// owner override, when one is added, would carry a different value.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThinkingCapability {
+    pub levels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    pub source: String,
+}
+
+/// The only level names that may cross the API boundary or the wire.
+const CANONICAL_THINKING_LEVELS: [&str; 7] =
+    ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+pub fn is_canonical_thinking_level(level: &str) -> bool {
+    CANONICAL_THINKING_LEVELS.contains(&level)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -85,6 +112,10 @@ pub struct ChatRequest {
     /// When set, the provider starts its event sequence at this number (Integration M002 multi-round runs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_sequence: Option<u64>,
+    /// Provider M004: an advertised thinking level sent as `reasoning_effort`.
+    /// Omitted entirely when the caller did not choose one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 impl ChatRequest {
@@ -96,6 +127,7 @@ impl ChatRequest {
             tools: None,
             tool_choice: None,
             next_sequence: None,
+            reasoning_effort: None,
         }
     }
 }
@@ -218,6 +250,63 @@ fn capabilities_list(value: Option<serde_json::Value>) -> Option<Vec<String>> {
     (!values.is_empty()).then_some(values)
 }
 
+/// Provider M004: read the object-shaped `capabilities.reasoning` metadata.
+///
+/// Only the effort scale is represented. `supported: false`, a non-object
+/// `reasoning` value, or an effort list with no canonical name yields `None`,
+/// which the UI renders as "no control" rather than guessing.
+fn thinking_capability(value: &serde_json::Value) -> Option<ThinkingCapability> {
+    let reasoning = value.as_object()?.get("reasoning")?.as_object()?;
+    if reasoning
+        .get("supported")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false)
+    {
+        return None;
+    }
+    let levels = bounded_thinking_levels(reasoning.get("effort"));
+    let levels = levels?;
+    let default = reasoning
+        .get("default")
+        .and_then(serde_json::Value::as_object)
+        .filter(|default| default.get("type").and_then(serde_json::Value::as_str) == Some("effort"))
+        .and_then(|default| default.get("value").and_then(serde_json::Value::as_str))
+        .map(str::to_owned)
+        .filter(|value| levels.contains(value));
+    Some(ThinkingCapability {
+        levels,
+        default,
+        source: "provider".into(),
+    })
+}
+
+/// Keep only canonical level names, deduplicated and ordered low to high.
+fn bounded_thinking_levels(value: Option<&serde_json::Value>) -> Option<Vec<String>> {
+    let array = value?.as_array()?;
+    let mut ranked = Vec::new();
+    for item in array.iter().take(64) {
+        let Some(name) = item.as_str() else {
+            continue;
+        };
+        let Some(rank) = CANONICAL_THINKING_LEVELS
+            .iter()
+            .position(|level| *level == name)
+        else {
+            continue;
+        };
+        if !ranked.contains(&rank) {
+            ranked.push(rank);
+        }
+    }
+    ranked.sort_unstable();
+    ranked.truncate(16);
+    let levels = ranked
+        .into_iter()
+        .map(|rank| CANONICAL_THINKING_LEVELS[rank].to_owned())
+        .collect::<Vec<_>>();
+    (!levels.is_empty()).then_some(levels)
+}
+
 #[derive(Debug, Serialize)]
 struct WireChatRequest<'a> {
     model: &'a str,
@@ -230,6 +319,8 @@ struct WireChatRequest<'a> {
     tools: Option<&'a [ToolDefinition]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'a str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -271,6 +362,8 @@ impl OpenAiCompatible {
                 if model.id.trim().is_empty() || model.id.len() > 512 {
                     return Err(ProviderError::MalformedResponse);
                 }
+                let capabilities = model.capabilities;
+                let thinking = capabilities.as_ref().and_then(thinking_capability);
                 Ok(ModelDescriptor {
                     id: model.id,
                     owned_by: model.owned_by.filter(|value| value.len() <= 256),
@@ -279,7 +372,8 @@ impl OpenAiCompatible {
                             .architecture
                             .and_then(|architecture| architecture.input_modalities),
                     ),
-                    capabilities: capabilities_list(model.capabilities),
+                    capabilities: capabilities_list(capabilities),
+                    thinking,
                 })
             })
             .collect()
@@ -370,6 +464,7 @@ async fn stream_chat_task(
         temperature: request.temperature,
         tools,
         tool_choice,
+        reasoning_effort: request.reasoning_effort.as_deref(),
     };
     let request_builder = match client.post(endpoint.as_str()) {
         Ok(builder) => builder
@@ -864,6 +959,13 @@ fn validate_chat_request(request: &ChatRequest) -> Result<(), ProviderError> {
     {
         return Err(ProviderError::InvalidProfile);
     }
+    if request
+        .reasoning_effort
+        .as_deref()
+        .is_some_and(|level| !is_canonical_thinking_level(level))
+    {
+        return Err(ProviderError::InvalidProfile);
+    }
     if let Some(tools) = &request.tools {
         if tools.is_empty() || tools.len() > 32 {
             return Err(ProviderError::InvalidProfile);
@@ -963,6 +1065,104 @@ mod tests {
     use serde_json::{Value, json};
     use std::{convert::Infallible, net::SocketAddr};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn thinking_capability_reads_only_published_canonical_levels() {
+        let graded = json!({
+            "tools": {"supported": true},
+            "reasoning": {
+                "supported": true,
+                "effort": ["high", "low", "bogus", "low"],
+                "toggle": true
+            }
+        });
+        assert_eq!(
+            thinking_capability(&graded),
+            Some(ThinkingCapability {
+                levels: vec!["low".into(), "high".into()],
+                default: None,
+                source: "provider".into(),
+            })
+        );
+
+        let with_default = json!({
+            "reasoning": {
+                "supported": true,
+                "effort": ["low", "high"],
+                "default": {"type": "effort", "value": "high"}
+            }
+        });
+        assert_eq!(
+            thinking_capability(&with_default).and_then(|capability| capability.default),
+            Some("high".into())
+        );
+
+        for value in [
+            json!({"reasoning": {"supported": false, "effort": ["low"]}}),
+            json!({"reasoning": {"supported": true, "toggle": true}}),
+            json!({"reasoning": true}),
+            json!(["vision"]),
+            json!("nope"),
+        ] {
+            assert_eq!(thinking_capability(&value), None, "{value}");
+        }
+
+        let mixed = json!({"reasoning": {"effort": ["medium", 7, null, "max"]}});
+        assert_eq!(
+            thinking_capability(&mixed).unwrap().levels,
+            vec!["medium".to_string(), "max".to_string()]
+        );
+    }
+
+    #[test]
+    fn chat_request_carries_only_canonical_reasoning_effort() {
+        let mut request = ChatRequest::new(
+            "model".into(),
+            vec![ChatMessage {
+                role: "user".into(),
+                content: json!("hi"),
+                ..Default::default()
+            }],
+            None,
+        );
+        assert_eq!(validate_chat_request(&request), Ok(()));
+        request.reasoning_effort = Some("high".into());
+        assert_eq!(validate_chat_request(&request), Ok(()));
+        request.reasoning_effort = Some("ultra".into());
+        assert_eq!(
+            validate_chat_request(&request),
+            Err(ProviderError::InvalidProfile)
+        );
+    }
+
+    #[test]
+    fn wire_request_omits_reasoning_effort_unless_selected() {
+        let messages = vec![ChatMessage {
+            role: "user".into(),
+            content: json!("hi"),
+            ..Default::default()
+        }];
+        let base = WireChatRequest {
+            model: "model",
+            messages: &messages,
+            stream: true,
+            stream_options: StreamOptions {
+                include_usage: true,
+            },
+            temperature: None,
+            tools: None,
+            tool_choice: None,
+            reasoning_effort: None,
+        };
+        let value = serde_json::to_value(&base).unwrap();
+        assert!(value.get("reasoning_effort").is_none());
+        let selected = WireChatRequest {
+            reasoning_effort: Some("high"),
+            ..base
+        };
+        let value = serde_json::to_value(&selected).unwrap();
+        assert_eq!(value["reasoning_effort"], "high");
+    }
 
     #[test]
     fn status_taxonomy_is_distinct_and_unknown_payloads_are_not_text() {
@@ -1094,7 +1294,8 @@ mod tests {
                 id: "small-model".into(),
                 owned_by: Some("test".into()),
                 input_modalities: None,
-                capabilities: None
+                capabilities: None,
+                thinking: None
             }]
         );
 
@@ -1546,7 +1747,8 @@ mod tests {
                 id: "glm-5.3-flash".into(),
                 owned_by: None,
                 input_modalities: None,
-                capabilities: None
+                capabilities: None,
+                thinking: None
             }]
         );
         assert_eq!(probe.lock().await.catalog_hits, 1);
@@ -1714,6 +1916,7 @@ mod tests {
             }]),
             tool_choice: None,
             next_sequence: None,
+            reasoning_effort: None,
         };
         let mut toolish = provider
             .stream_chat(
@@ -1761,6 +1964,7 @@ mod tests {
                     tools: None,
                     tool_choice: Some("none".into()),
                     next_sequence: None,
+                    reasoning_effort: None,
                 },
                 "run-go-finalize".into(),
                 "conversation-test".into(),

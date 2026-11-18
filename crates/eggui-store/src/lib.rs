@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio::task;
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: i64 = 37;
+pub const SCHEMA_VERSION: i64 = 38;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -9097,7 +9097,7 @@ impl Store {
                 let instructions_snapshot = run.instructions_snapshot.as_deref();
                 let project_instructions_snapshot = run.project_instructions_snapshot.as_deref();
                 let memory_snapshot = run.memory_snapshot.as_deref();
-                transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,project_instructions_snapshot,memory_snapshot_json,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",params![run_map[&run.id],conversation_map[&run.conversation_id],branch_map[&run.branch_id],run.parent_message_id.as_ref().map(|id|message_map[id].clone()),run.model_connection_id,run.model_id,status,last_sequence as i64,run.partial_text,run.partial_reasoning,last_sequence as i64,instructions_snapshot,project_instructions_snapshot,memory_snapshot,run.created_at_ms,run.updated_at_ms])?;
+                transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,project_instructions_snapshot,memory_snapshot_json,thinking_level,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",params![run_map[&run.id],conversation_map[&run.conversation_id],branch_map[&run.branch_id],run.parent_message_id.as_ref().map(|id|message_map[id].clone()),run.model_connection_id,run.model_id,status,last_sequence as i64,run.partial_text,run.partial_reasoning,last_sequence as i64,instructions_snapshot,project_instructions_snapshot,memory_snapshot,run.thinking_level.as_deref(),run.created_at_ms,run.updated_at_ms])?;
             }
             let mut imported_events = data
                 .events
@@ -9546,6 +9546,7 @@ impl Store {
         message_id: String,
         model_connection_id: String,
         model_id: String,
+        thinking_level: Option<String>,
     ) -> Result<RunRecord, StoreError> {
         self.call(move |connection| {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -9564,10 +9565,10 @@ impl Store {
             let run_id = Uuid::new_v4().to_string();
             let (instructions_snapshot, project_instructions_snapshot) =
                 instruction_snapshots(&transaction, &conversation_id)?;
-            transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,project_instructions_snapshot,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?9,?9)", params![run_id,conversation_id,branch_id,prompt_id,model_connection_id,model_id,instructions_snapshot,project_instructions_snapshot,now])?;
+            transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,project_instructions_snapshot,thinking_level,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?9,?10,?10)", params![run_id,conversation_id,branch_id,prompt_id,model_connection_id,model_id,instructions_snapshot,project_instructions_snapshot,thinking_level,now])?;
             transaction.execute("UPDATE conversations SET selected_branch_id=?2,updated_at_ms=?3 WHERE id=?1", params![conversation_id,branch_id,now])?;
             transaction.commit()?;
-            Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id:Some(prompt_id),model_connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,project_instructions_snapshot,memory_snapshot:None,created_at_ms:now,updated_at_ms:now })
+            Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id:Some(prompt_id),model_connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,project_instructions_snapshot,memory_snapshot:None,thinking_level,created_at_ms:now,updated_at_ms:now })
         }).await
     }
 
@@ -9576,6 +9577,7 @@ impl Store {
         message_id: String,
         model_connection_id: String,
         model_id: String,
+        thinking_level: Option<String>,
     ) -> Result<RunRecord, StoreError> {
         self.call(move |connection| {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -9589,9 +9591,9 @@ impl Store {
             let run_id = Uuid::new_v4().to_string();
             let (instructions_snapshot, project_instructions_snapshot) =
                 instruction_snapshots(&transaction, &conversation_id)?;
-            transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,project_instructions_snapshot,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?9,?9)", params![run_id,conversation_id,branch_id,message_id,model_connection_id,model_id,instructions_snapshot,project_instructions_snapshot,now])?;
+            transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,project_instructions_snapshot,thinking_level,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?9,?10,?10)", params![run_id,conversation_id,branch_id,message_id,model_connection_id,model_id,instructions_snapshot,project_instructions_snapshot,thinking_level,now])?;
             transaction.commit()?;
-            Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id:Some(message_id),model_connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,project_instructions_snapshot,memory_snapshot:None,created_at_ms:now,updated_at_ms:now })
+            Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id:Some(message_id),model_connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,project_instructions_snapshot,memory_snapshot:None,thinking_level,created_at_ms:now,updated_at_ms:now })
         }).await
     }
 
@@ -10871,6 +10873,17 @@ impl Store {
     }
 
     pub async fn begin_run(&self, request: BeginRun) -> Result<StartedRun, StoreError> {
+        self.begin_run_with_thinking_level(request, None).await
+    }
+
+    /// Provider M004: the ordinary chat path records the canonical thinking
+    /// level it sent. Every other caller keeps `begin_run`, which stores NULL
+    /// and therefore means "the request omitted `reasoning_effort`".
+    pub async fn begin_run_with_thinking_level(
+        &self,
+        request: BeginRun,
+        thinking_level: Option<String>,
+    ) -> Result<StartedRun, StoreError> {
         if request.user_content.len() > 1024 * 1024
             || request
                 .tool
@@ -10924,7 +10937,7 @@ impl Store {
             let run_id = Uuid::new_v4().to_string();
             let (instructions_snapshot, project_instructions_snapshot) =
                 instruction_snapshots(&transaction, &request.conversation_id)?;
-            transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,project_instructions_snapshot,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?9,?9)", params![run_id, request.conversation_id, branch_id, message_id, request.model_connection_id, request.model_id,instructions_snapshot,project_instructions_snapshot,now])?;
+            transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,project_instructions_snapshot,thinking_level,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?9,?10,?10)", params![run_id, request.conversation_id, branch_id, message_id, request.model_connection_id, request.model_id,instructions_snapshot,project_instructions_snapshot,thinking_level,now])?;
             for evidence_id in &request.evidence_ids {
                 transaction.execute("INSERT INTO run_evidence(run_id,conversation_id,evidence_id) VALUES(?1,?2,?3)", params![run_id,request.conversation_id,evidence_id])?;
             }
@@ -10937,7 +10950,7 @@ impl Store {
             transaction.execute("UPDATE conversations SET updated_at_ms=?2 WHERE id=?1", params![request.conversation_id, now])?;
             transaction.commit()?;
             let user_message = MessageRecord { id: message_id, conversation_id: request.conversation_id.clone(), branch_id: branch_id.clone(), parent_id: parent_message_id, role: "user".into(), content_json, created_at_ms: now };
-            let run = RunRecord { id: run_id, conversation_id: request.conversation_id, branch_id, parent_message_id: Some(user_message.id.clone()), model_connection_id: request.model_connection_id, model_id: request.model_id, status: RunStatus::Queued, last_sequence: 0, partial_text: String::new(), partial_reasoning: String::new(), instructions_snapshot, project_instructions_snapshot, memory_snapshot: None, created_at_ms: now, updated_at_ms: now };
+            let run = RunRecord { id: run_id, conversation_id: request.conversation_id, branch_id, parent_message_id: Some(user_message.id.clone()), model_connection_id: request.model_connection_id, model_id: request.model_id, status: RunStatus::Queued, last_sequence: 0, partial_text: String::new(), partial_reasoning: String::new(), instructions_snapshot, project_instructions_snapshot, memory_snapshot: None, thinking_level, created_at_ms: now, updated_at_ms: now };
             Ok(StartedRun { user_message, run })
         }).await
     }
@@ -11019,14 +11032,31 @@ impl Store {
     }
 
     pub async fn retry_run(&self, failed_run_id: String) -> Result<RunRecord, StoreError> {
+        struct PriorRun {
+            conversation_id: String,
+            branch_id: String,
+            parent_message_id: Option<String>,
+            connection_id: String,
+            model_id: String,
+            status: String,
+            thinking_level: Option<String>,
+        }
         self.call(move |connection| {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let prior: Option<(String,String,Option<String>,String,String,String)> = transaction.query_row(
-                "SELECT conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status FROM runs WHERE id=?1",
+            let prior: Option<PriorRun> = transaction.query_row(
+                "SELECT conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,thinking_level FROM runs WHERE id=?1",
                 [&failed_run_id],
-                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)),
+                |row| Ok(PriorRun {
+                    conversation_id: row.get(0)?,
+                    branch_id: row.get(1)?,
+                    parent_message_id: row.get(2)?,
+                    connection_id: row.get(3)?,
+                    model_id: row.get(4)?,
+                    status: row.get(5)?,
+                    thinking_level: row.get(6)?,
+                }),
             ).optional()?;
-            let Some((conversation_id,branch_id,parent_message_id,connection_id,model_id,status)) = prior else {
+            let Some(PriorRun { conversation_id, branch_id, parent_message_id, connection_id, model_id, status, thinking_level }) = prior else {
                 return Err(StoreError("Generation run was not found.".into()));
             };
             if status != "failed" || parent_message_id.is_none() {
@@ -11049,10 +11079,10 @@ impl Store {
                 )
                 .optional()?
                 .unwrap_or((None, None));
-            transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,project_instructions_snapshot,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?9,?9)", params![run_id,conversation_id,branch_id,parent_message_id,connection_id,model_id,instructions_snapshot,project_instructions_snapshot,now])?;
+            transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,project_instructions_snapshot,thinking_level,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?9,?10,?10)", params![run_id,conversation_id,branch_id,parent_message_id,connection_id,model_id,instructions_snapshot,project_instructions_snapshot,thinking_level,now])?;
             transaction.execute("UPDATE conversations SET updated_at_ms=?2 WHERE id=?1", params![conversation_id,now])?;
             transaction.commit()?;
-            Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id,model_connection_id:connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,project_instructions_snapshot,memory_snapshot:None,created_at_ms:now,updated_at_ms:now })
+            Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id,model_connection_id:connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,project_instructions_snapshot,memory_snapshot:None,thinking_level,created_at_ms:now,updated_at_ms:now })
         }).await
     }
 
@@ -12533,6 +12563,10 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
         if migrated == 36 {
             transaction.execute_batch(include_str!("../migrations/0037_mcp_tool_metadata.sql"))?;
             migrated = 37;
+        }
+        if migrated == 37 {
+            transaction.execute_batch(include_str!("../migrations/0038_run_thinking_level.sql"))?;
+            migrated = 38;
         }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
@@ -15304,7 +15338,7 @@ fn remap_id(id: &str, used: &mut HashSet<String>) -> String {
 }
 
 fn load_run(connection: &Connection, id: &str) -> Result<Option<RunRecord>, StoreError> {
-    let mut run = connection.query_row("SELECT id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,instructions_snapshot,project_instructions_snapshot,memory_snapshot_json,created_at_ms,updated_at_ms FROM runs WHERE id=?1", [id], row_run).optional()?;
+    let mut run = connection.query_row("SELECT id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,instructions_snapshot,project_instructions_snapshot,memory_snapshot_json,created_at_ms,updated_at_ms,thinking_level FROM runs WHERE id=?1", [id], row_run).optional()?;
     if let Some(record) = run.as_mut() {
         let (text, reasoning) = reconstruct_content_connection(connection, id)?;
         record.partial_text = text;
@@ -15317,7 +15351,7 @@ fn load_run_tx(
     transaction: &rusqlite::Transaction<'_>,
     id: &str,
 ) -> Result<Option<RunRecord>, StoreError> {
-    let mut run = transaction.query_row("SELECT id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,instructions_snapshot,project_instructions_snapshot,memory_snapshot_json,created_at_ms,updated_at_ms FROM runs WHERE id=?1", [id], row_run).optional()?;
+    let mut run = transaction.query_row("SELECT id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,instructions_snapshot,project_instructions_snapshot,memory_snapshot_json,created_at_ms,updated_at_ms,thinking_level FROM runs WHERE id=?1", [id], row_run).optional()?;
     if let Some(record) = run.as_mut() {
         let (text, reasoning) = reconstruct_content_tx(transaction, id)?;
         record.partial_text = text;
@@ -16168,6 +16202,7 @@ fn row_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         memory_snapshot: row.get(12)?,
         created_at_ms: row.get(13)?,
         updated_at_ms: row.get(14)?,
+        thinking_level: row.get(15)?,
     })
 }
 
@@ -20456,7 +20491,12 @@ mod tests {
             .id
             .clone();
         source
-            .regenerate_message(assistant_id, "connection-id-only".into(), "model-y".into())
+            .regenerate_message(
+                assistant_id,
+                "connection-id-only".into(),
+                "model-y".into(),
+                None,
+            )
             .await
             .unwrap();
         // The in-flight source run is exported but must recover as interrupted in a new instance.
@@ -20746,7 +20786,12 @@ mod tests {
             .unwrap();
         let edit_message_id = edited_branch.tip_message_id.clone().unwrap();
         let edited_run = store
-            .generate_for_user_message(edit_message_id, "connection-b".into(), "model-b".into())
+            .generate_for_user_message(
+                edit_message_id,
+                "connection-b".into(),
+                "model-b".into(),
+                None,
+            )
             .await
             .unwrap();
         store
@@ -20825,7 +20870,12 @@ mod tests {
                 .any(|message| message.content_json.contains("original answer"))
         );
         let regenerated = store
-            .regenerate_message(original_assistant, "connection-c".into(), "model-c".into())
+            .regenerate_message(
+                original_assistant,
+                "connection-c".into(),
+                "model-c".into(),
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -24076,6 +24126,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn thinking_level_is_recorded_on_the_run_and_in_the_export() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let started = store
+            .begin_run_with_thinking_level(
+                BeginRun {
+                    scheduled_task_run_id: None,
+                    conversation_id: conversation.id.clone(),
+                    user_content: "Think hard".into(),
+                    tool: None,
+                    attachments: vec![],
+                    evidence_ids: vec![],
+                    model_connection_id: "connection-a".into(),
+                    model_id: "model-a".into(),
+                },
+                Some("high".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(started.run.thinking_level.as_deref(), Some("high"));
+
+        let bundle = store.export_bundle().await.unwrap();
+        assert_eq!(bundle.data.runs[0].thinking_level.as_deref(), Some("high"));
+
+        store.cancel_run(started.run.id).await.unwrap();
+        let defaulted = start_fixture_run(&store, &conversation.id).await;
+        assert_eq!(defaulted.thinking_level, None);
+        store.cancel_run(defaulted.id).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn run_instruction_snapshots_cover_creation_paths_and_retry() {
         let (_directory, store) = new_store().await;
         let cases: [(Option<&str>, Option<&str>); 4] = [
@@ -24102,7 +24183,7 @@ mod tests {
                 conversation_with_instructions(&store, project, conversation).await;
             let assistant = completed_assistant(&store, &conversation_id, "answer").await;
             let run = store
-                .regenerate_message(assistant, "connection-a".into(), "model-a".into())
+                .regenerate_message(assistant, "connection-a".into(), "model-a".into(), None)
                 .await
                 .unwrap();
             assert_eq!(run.project_instructions_snapshot.as_deref(), project);
@@ -24120,6 +24201,7 @@ mod tests {
                     started.user_message.id,
                     "connection-a".into(),
                     "model-a".into(),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -31307,7 +31389,7 @@ mod mcp_metadata_tests {
     }
 
     #[tokio::test]
-    async fn mcp_metadata_schema_37_upgrades_a_populated_schema_36_database() {
+    async fn mcp_metadata_schema_upgrades_a_populated_schema_36_database() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("v36.sqlite3");
         let connection = open_connection(&path).unwrap();
@@ -31336,7 +31418,6 @@ mod mcp_metadata_tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(version, 37);
         let table: bool = connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='mcp_tool_metadata')",

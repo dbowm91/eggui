@@ -373,6 +373,8 @@ export class AppState {
   checkingId = $state('');
   defaultModel = $state('');
   favoriteModels = $state<string[]>([]);
+  /** Provider M004: remembered thinking level per `connection:model`. */
+  thinkingByModel = $state<Record<string, string>>({});
 
   conversations = $state<Conversation[]>([]);
   folders = $state<Folder[]>([]);
@@ -677,6 +679,39 @@ export class AppState {
   get selectedModelSummary(): Model | undefined {
     return (this.modelsByConnection[this.selectedConnectionId] ?? [])
       .find(model => model.id === this.selectedModelId);
+  }
+
+  /** Thinking levels the selected model advertises; empty means no control. */
+  get selectedThinkingLevels(): string[] {
+    return this.selectedModelSummary?.thinking?.levels ?? [];
+  }
+
+  /**
+   * The level that will be sent. A remembered level that the current model no
+   * longer advertises reads as Default instead of being sent unchecked.
+   */
+  get selectedThinkingLevel(): string {
+    const key = `${this.selectedConnectionId}:${this.selectedModelId}`;
+    const level = this.thinkingByModel[key] ?? '';
+    return this.selectedThinkingLevels.includes(level) ? level : '';
+  }
+
+  setThinkingLevel(level: string) {
+    if (!this.selectedConnectionId || !this.selectedModelId) return;
+    const key = `${this.selectedConnectionId}:${this.selectedModelId}`;
+    const next = { ...this.thinkingByModel };
+    if (!level || !this.selectedThinkingLevels.includes(level)) delete next[key];
+    else next[key] = level;
+    this.thinkingByModel = next;
+    this.store('eggui.thinking', JSON.stringify(next));
+  }
+
+  private rememberThinkingLevel(connectionId: string, modelId: string, level: string | null | undefined) {
+    if (!level) return;
+    const key = `${connectionId}:${modelId}`;
+    if (this.thinkingByModel[key] === level) return;
+    this.thinkingByModel = { ...this.thinkingByModel, [key]: level };
+    this.store('eggui.thinking', JSON.stringify(this.thinkingByModel));
   }
 
   /**
@@ -2209,6 +2244,11 @@ export class AppState {
         try { this.modelsByConnection[connection.id] = JSON.parse(cached) as Model[]; }
         catch { /* A stale local catalog is ignored. */ }
       }
+      const thinking = this.readStorage('eggui.thinking');
+      if (thinking) {
+        try { this.thinkingByModel = JSON.parse(thinking) as Record<string, string>; }
+        catch { /* A stale thinking preference is ignored. */ }
+      }
     } catch (cause) {
       this.fail(cause);
     }
@@ -2284,6 +2324,7 @@ export class AppState {
       if (previousRun) {
         this.selectedConnectionId = previousRun.model_connection_id;
         this.selectedModelId = previousRun.model_id;
+        this.rememberThinkingLevel(previousRun.model_connection_id, previousRun.model_id, previousRun.thinking_level);
         this.liveText = previousRun.partial_text;
         this.liveReasoning = previousRun.partial_reasoning;
         this.activeRun = previousRun;
@@ -3128,7 +3169,7 @@ export class AppState {
       if (this.editingMessageId) {
         const branch = await createEditMessage(this.selectedConversationId, this.editingMessageId, directive.content, directive.tool);
         await this.refreshCurrentConversation();
-        run = await generateFromMessage(branch.tip_message_id!, this.selectedConnectionId, this.selectedModelId);
+        run = await generateFromMessage(branch.tip_message_id!, this.selectedConnectionId, this.selectedModelId, this.selectedThinkingLevel || null);
         this.editingMessageId = '';
       } else {
         run = await startRun(this.selectedConversationId, {
@@ -3137,7 +3178,8 @@ export class AppState {
           attachment_ids: pending.map(item => item.id),
           evidence_ids: this.selectedEvidenceIds,
           model_connection_id: this.selectedConnectionId,
-          model_id: this.selectedModelId
+          model_id: this.selectedModelId,
+          thinking_level: this.selectedThinkingLevel || null
         });
       }
       this.removeStorage(`eggui.draft.${this.selectedConversationId}`);
@@ -3462,7 +3504,7 @@ export class AppState {
     }
     this.runError = '';
     try {
-      const run = await regenerateMessage(id, this.selectedConnectionId, this.selectedModelId);
+      const run = await regenerateMessage(id, this.selectedConnectionId, this.selectedModelId, this.selectedThinkingLevel || null);
       this.activeRun = run;
       this.liveText = '';
       this.liveReasoning = '';
@@ -3524,6 +3566,7 @@ export class AppState {
         this.activeRun = branchRun;
         this.selectedConnectionId = branchRun.model_connection_id;
         this.selectedModelId = branchRun.model_id;
+        this.rememberThinkingLevel(branchRun.model_connection_id, branchRun.model_id, branchRun.thinking_level);
         this.liveText = branchRun.partial_text;
         this.liveReasoning = branchRun.partial_reasoning;
         if (!terminalStatuses.includes(branchRun.status)) {
