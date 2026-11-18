@@ -9,6 +9,7 @@
     ChevronDown,
     ChevronUp,
     Folder,
+    FolderMinus,
     FolderPlus,
     LayoutList,
     Library,
@@ -46,6 +47,7 @@
 
   let folderInputOpen = $state(false);
   let folderName = $state('');
+  let newProjectName = $state('');
   let folderInputEl = $state<HTMLInputElement | null>(null);
   let renameEl = $state<HTMLInputElement | null>(null);
   let recentsExpanded = $state(false);
@@ -91,6 +93,13 @@
     await app.createFolder(folderName);
     folderName = '';
     folderInputOpen = false;
+  }
+
+  async function createProjectAndMove(event: SubmitEvent, conversationId: string) {
+    event.preventDefault();
+    const name = newProjectName.trim();
+    if (!name) return;
+    if (await app.createProjectForConversation(conversationId, name)) newProjectName = '';
   }
 
   async function toggleFolderForm() {
@@ -156,16 +165,32 @@
             {/if}
           </DropdownMenu.Item>
           <DropdownMenu.Separator class="menu-separator" />
+          {#if item.folder_id}
+            <DropdownMenu.Item class="menu-item" onclick={() => void app.moveConversationToFolder(item.id, '')}>
+              <FolderMinus class="icon-sm" aria-hidden="true" /> Remove from project
+            </DropdownMenu.Item>
+            <DropdownMenu.Separator class="menu-separator" />
+          {/if}
           <DropdownMenu.Group>
             <DropdownMenu.GroupHeading class="menu-label">Move to project</DropdownMenu.GroupHeading>
-            <DropdownMenu.Item class="menu-item" onclick={() => void app.moveConversationToFolder(item.id, '')}>
-              <Folder class="icon-sm" aria-hidden="true" /> No project
-            </DropdownMenu.Item>
-            {#each app.folders as folder (folder.id)}
+            {#each app.folders.filter(folder => folder.id !== item.folder_id) as folder (folder.id)}
               <DropdownMenu.Item class="menu-item" onclick={() => void app.moveConversationToFolder(item.id, folder.id)}>
                 <Folder class="icon-sm" aria-hidden="true" /> {folder.name}
               </DropdownMenu.Item>
             {/each}
+            <DropdownMenu.GroupHeading class="menu-label">New Project</DropdownMenu.GroupHeading>
+            <form class="menu-project-create" onsubmit={(event) => void createProjectAndMove(event, item.id)}>
+              <input
+                class="input menu-project-create-input"
+                bind:value={newProjectName}
+                maxlength="80"
+                placeholder="Project name"
+                aria-label="New project name"
+                required
+                onkeydown={(event) => event.stopPropagation()}
+              />
+              <Button variant="secondary" size="sm" type="submit" class="menu-project-create-button">NEW</Button>
+            </form>
           </DropdownMenu.Group>
           <DropdownMenu.Separator class="menu-separator" />
           <DropdownMenu.Item class="menu-item" onclick={() => void app.toggleArchivedFor(item.id)}>
@@ -259,19 +284,9 @@
     {#if expanded > 0}
       <div class="project-chats" id="{scope}-project-{folder.id}">
         {#if chats.length}
-          <ul class="project-chat-list">
+          <ul class="conversation-list">
             {#each chats.slice(0, expanded) as chat (chat.id)}
-              <li>
-                <button
-                  class="project-chat"
-                  type="button"
-                  aria-current={app.selectedConversationId === chat.id ? 'page' : undefined}
-                  title={chat.title}
-                  onclick={() => app.openConversation(chat.id)}
-                >
-                  <span class="project-chat-title">{chat.title}</span>
-                </button>
-              </li>
+              {@render conversationRow(chat)}
             {/each}
           </ul>
         {:else}

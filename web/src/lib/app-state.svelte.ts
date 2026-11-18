@@ -2596,6 +2596,27 @@ export class AppState {
     }
   }
 
+  async createProjectForConversation(conversationId: string, name: string): Promise<boolean> {
+    const projectName = name.trim();
+    if (!projectName) return false;
+    try {
+      const folder = await createFolderApi(projectName);
+      await assignFolder(conversationId, folder.id);
+      await Promise.all([
+        this.loadFolders(),
+        this.loadConversationList(),
+        this.conversationDetail?.conversation.id === conversationId
+          ? this.refreshCurrentConversation()
+          : Promise.resolve()
+      ]);
+      toasts.success('Project created and chat moved.');
+      return true;
+    } catch (cause) {
+      this.fail(cause);
+      return false;
+    }
+  }
+
   /**
    * Apply one project patch and mirror the server response. Throws so a dialog
    * can keep its state and show an inline message; the rename path toasts.

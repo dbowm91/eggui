@@ -220,11 +220,102 @@ test('pinned projects mix with pinned chats and new chats start inside a project
   await expect(nameButton).toHaveAttribute('aria-expanded', 'true');
   const expanded = page.locator(`#sidebar-project-${project.id}`);
   await expect(expanded).toBeVisible();
-  await expect(expanded.locator('.project-chat')).toHaveCount(1);
+  await expect(expanded.locator('.conversation-row')).toHaveCount(1);
   await expect(page.locator('#sidebar-recents-list .conversation-row')).toHaveCount(recentsBefore);
   await nameButton.click();
   await expect(nameButton).toHaveAttribute('aria-expanded', 'false');
   await expect(page.locator(`#sidebar-project-${project.id}`)).toHaveCount(0);
+});
+
+test('chat menus create projects, move chats, and remove project membership', async ({ page, request }) => {
+  await clearWorkspace(request);
+  const source = await createProject(request, 'Source project');
+  const destination = await createProject(request, 'Destination project');
+  const unfiled = await createConversationIn(request);
+  const comparison = await createConversationIn(request);
+  const filed = await createConversationIn(request, source.id);
+
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto('/');
+
+  const unfiledRow = page.locator(`#sidebar-recents-list [data-conversation-id="${unfiled.id}"]`).locator('..');
+  await unfiledRow.getByRole('button', { name: /^Actions for / }).click();
+  await expect(page.getByRole('menuitem', { name: 'Remove from project', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('menuitem', { name: 'No project', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('menuitem', { name: 'Destination project', exact: true })).toBeVisible();
+  await expect(page.getByText('New Project', { exact: true })).toBeVisible();
+
+  const createInput = page.getByRole('textbox', { name: 'New project name' });
+  const createButton = page.getByRole('button', { name: 'NEW', exact: true });
+  await expect(page.locator('.menu-project-create')).toHaveCSS('flex-wrap', 'nowrap');
+  const inputBox = await createInput.boundingBox();
+  const buttonBox = await createButton.boundingBox();
+  expect(inputBox).not.toBeNull();
+  expect(buttonBox).not.toBeNull();
+  expect(inputBox!.x + inputBox!.width).toBeLessThanOrEqual(buttonBox!.x);
+  expect(inputBox!.y).toBeLessThan(buttonBox!.y + buttonBox!.height);
+  expect(buttonBox!.y).toBeLessThan(inputBox!.y + inputBox!.height);
+  await createInput.fill('Created from Recents');
+  await createInput.press('Enter');
+  await expect(page.getByText('Project created and chat moved.')).toBeVisible();
+
+  const recentsProject = (await loadFolders(request)).find(folder => folder.name === 'Created from Recents');
+  expect(recentsProject).toBeDefined();
+  const unfiledDetail = await (await request.get(`/api/v1/conversations/${unfiled.id}`)).json() as { conversation: { folder_id: string | null } };
+  expect(unfiledDetail.conversation.folder_id).toBe(recentsProject!.id);
+  await expect(page.locator(`#sidebar-recents-list [data-conversation-id="${unfiled.id}"]`)).toHaveCount(0);
+
+  const recentsProjectRow = projectRow(page, 'Created from Recents');
+  await recentsProjectRow.getByRole('button', { name: 'Created from Recents', exact: true }).click();
+  const recentsProjectChats = recentsProjectRow.locator('.project-chats');
+  await expect(recentsProjectChats.locator('.conversation-row')).toHaveCount(1);
+  await expect(recentsProjectChats).toHaveCSS('padding-left', '0px');
+  await expect(recentsProjectChats).toHaveCSS('border-left-width', '0px');
+  const movedRow = recentsProjectChats.locator(`[data-conversation-id="${unfiled.id}"]`).locator('..');
+  await expect(movedRow.getByRole('button', { name: 'Pin chat' })).toBeVisible();
+  await expect(movedRow.getByRole('button', { name: /^Actions for / })).toBeVisible();
+  const comparisonRow = page.locator(`#sidebar-recents-list [data-conversation-id="${comparison.id}"]`).locator('..');
+  expect((await movedRow.boundingBox())!.x).toBe((await comparisonRow.boundingBox())!.x);
+
+  await movedRow.getByRole('button', { name: /^Actions for / }).click();
+  await expect(page.getByRole('menuitem', { name: 'Remove from project', exact: true })).toBeVisible();
+  await expect(page.getByRole('menuitem', { name: 'Destination project', exact: true })).toBeVisible();
+  await expect(page.getByRole('menuitem', { name: 'Created from Recents', exact: true })).toHaveCount(0);
+  await expect(page.getByText('New Project', { exact: true })).toBeVisible();
+  const projectInput = page.getByRole('textbox', { name: 'New project name' });
+  await projectInput.fill('Created from Project');
+  await page.getByRole('button', { name: 'NEW', exact: true }).click();
+  await expect(page.getByText('Project created and chat moved.')).toBeVisible();
+
+  const newProjectRow = projectRow(page, 'Created from Project');
+  await expect(newProjectRow).toBeVisible();
+  const projectCreated = (await loadFolders(request)).find(folder => folder.name === 'Created from Project');
+  expect(projectCreated).toBeDefined();
+  const filedDetail = await (await request.get(`/api/v1/conversations/${unfiled.id}`)).json() as { conversation: { folder_id: string | null } };
+  expect(filedDetail.conversation.folder_id).toBe(projectCreated!.id);
+
+  await newProjectRow.getByRole('button', { name: 'Created from Project', exact: true }).click();
+  const newlyFiledRow = newProjectRow.locator(`[data-conversation-id="${unfiled.id}"]`).locator('..');
+  await newlyFiledRow.getByRole('button', { name: /^Actions for / }).click();
+  await page.getByRole('menuitem', { name: 'Remove from project', exact: true }).click();
+  await expect(page.locator(`#sidebar-recents-list [data-conversation-id="${unfiled.id}"]`)).toBeVisible();
+  const removedDetail = await (await request.get(`/api/v1/conversations/${unfiled.id}`)).json() as { conversation: { folder_id: string | null } };
+  expect(removedDetail.conversation.folder_id).toBeNull();
+
+  const returnedRow = page.locator(`#sidebar-recents-list [data-conversation-id="${unfiled.id}"]`).locator('..');
+  await returnedRow.getByRole('button', { name: /^Actions for / }).click();
+  await page.getByRole('menuitem', { name: 'Destination project', exact: true }).click();
+  await expect(page.locator(`#sidebar-recents-list [data-conversation-id="${unfiled.id}"]`)).toHaveCount(0);
+  const destinationDetail = await (await request.get(`/api/v1/conversations/${unfiled.id}`)).json() as { conversation: { folder_id: string | null } };
+  expect(destinationDetail.conversation.folder_id).toBe(destination.id);
+
+  const sourceRow = projectRow(page, 'Source project');
+  await sourceRow.getByRole('button', { name: 'Source project', exact: true }).click();
+  const filedRow = sourceRow.locator(`[data-conversation-id="${filed.id}"]`).locator('..');
+  await filedRow.getByRole('button', { name: /^Actions for / }).click();
+  await expect(page.getByRole('menuitem', { name: 'Remove from project', exact: true })).toBeVisible();
+  await expect(page.getByRole('menuitem', { name: 'Destination project', exact: true })).toBeVisible();
+  await expect(page.getByRole('menuitem', { name: 'Source project', exact: true })).toHaveCount(0);
 });
 
 test('project rename and delete keep the chats', async ({ page, request }) => {
