@@ -25,6 +25,20 @@ export type PetBubble = {
   text: string;
 };
 
+/**
+ * A message from the bot that the owner has not dealt with yet.
+ *
+ * The pet keeps them so the bell can count them and the owner can open them
+ * one at a time. They live in the browser: a pet carries no shared state and
+ * the server never learns what the owner has read.
+ */
+export type PetAlert = {
+  botId: string;
+  messageId: string;
+  text: string;
+  createdAtMs: number;
+};
+
 /** How long a message stays over the pet's head before it fades. */
 export const PET_BUBBLE_MS = 6000;
 /** How long the fade itself takes. */
@@ -33,6 +47,14 @@ export const PET_BUBBLE_FADE_MS = 1200;
 export const PET_SNIPPET_CHARS = 90;
 /** The size of the expanded pet, in pixels. */
 export const PET_SIZE = 72;
+/** How many waiting messages a pet keeps. Older ones fall off the stack. */
+export const PET_ALERT_LIMIT = 20;
+/** The longest a waiting message may be. A notification is a glance. */
+export const PET_ALERT_CHARS = 90;
+/** How much room the dock under the pet takes, in pixels. */
+export const PET_DOCK_HEIGHT = 44;
+/** How much room the window over the pet takes, in pixels. */
+export const PET_WINDOW_HEIGHT = 360;
 /** How often a visible pet checks what its bot said. */
 export const PET_POLL_MS = 6000;
 
@@ -63,8 +85,12 @@ export function petSnippet(text: string, max = PET_SNIPPET_CHARS): string {
 class PetState {
   bindings = $state<Record<string, PetBinding>>({});
   bubbles = $state<Record<string, PetBubble>>({});
+  /** The bot messages the owner has not dealt with yet, oldest first. */
+  alerts = $state<Record<string, PetAlert[]>>({});
   /** Counts workspace changes so a pet can look up the moment a bot speaks. */
   workspaceTick = $state(0);
+  /** Counts the messages the pet has noticed, so a window can refresh. */
+  messageTick = $state(0);
   /** The newest message each pet has already shown, so it never repeats itself. */
   private seen = new Map<string, string>();
   /** The pets that have taken a first look, and so know what is old news. */
@@ -210,6 +236,9 @@ class PetState {
     if (!snippet) return;
     this.seen.set(botId, messageId);
     this.bubbles[botId] = { botId, messageId, text: snippet };
+    // A window over the pet reads this counter: it refreshes when the bot
+    // speaks rather than asking the server on a timer of its own.
+    this.messageTick += 1;
     const timer = this.timers.get(botId);
     if (timer) clearTimeout(timer);
     this.timers.set(
@@ -230,10 +259,46 @@ class PetState {
     delete this.bubbles[botId];
   }
 
+  /** The waiting messages of a pet, oldest first. */
+  alertsFor(botId: string): PetAlert[] {
+    return this.alerts[botId] ?? [];
+  }
+
+  /**
+   * Note a message from the bot that the owner has not dealt with.
+   *
+   * The pet keeps what it has not shown yet: the bell counts them, and the
+   * owner opens them one at a time. The list is bounded, because a pet that
+   * kept every message would be a second inbox.
+   */
+  pushAlert(botId: string, messageId: string, text: string, createdAtMs: number): void {
+    const snippet = petSnippet(text, PET_ALERT_CHARS);
+    if (!snippet) return;
+    const waiting = this.alerts[botId] ?? [];
+    if (waiting.some(alert => alert.messageId === messageId)) return;
+    const next = [...waiting, { botId, messageId, text: snippet, createdAtMs }];
+    this.alerts[botId] = next.slice(-PET_ALERT_LIMIT);
+  }
+
+  /** The owner dealt with one message: it stops waiting. */
+  dismissAlert(botId: string, messageId: string): void {
+    const waiting = this.alerts[botId];
+    if (!waiting) return;
+    const next = waiting.filter(alert => alert.messageId !== messageId);
+    if (next.length) this.alerts[botId] = next;
+    else delete this.alerts[botId];
+  }
+
+  /** The owner read the conversation: nothing is waiting any more. */
+  clearAlerts(botId: string): void {
+    delete this.alerts[botId];
+  }
+
   /** Forget a pet: the bot it followed is gone. */
   forget(botId: string): void {
     delete this.bindings[botId];
     delete this.bubbles[botId];
+    delete this.alerts[botId];
     this.seen.delete(botId);
     this.watching.delete(botId);
     const timer = this.timers.get(botId);

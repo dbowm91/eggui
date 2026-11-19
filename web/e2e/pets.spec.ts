@@ -4,7 +4,8 @@ import { mockProviderUrl } from './test-config';
 
 // Pets M001: the companion that follows a bot. It is pixel art in the
 // sidebar, it opens onto the screen, it is dragged wherever the owner wants
-// it, it says what the bot said and it can be hidden again.
+// it, it says what the bot said, it keeps what the owner has not read and
+// it can be hidden again from its own menu.
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
@@ -76,6 +77,21 @@ async function openPet(page: Page, botId: string) {
   await expect(page.locator('.pet')).toBeVisible();
 }
 
+/** The dock is only there while the owner is near the pet. */
+async function hoverPet(page: Page) {
+  await page.locator('.pet-sprite-button').hover();
+  await expect(page.locator('.pet.is-docked')).toBeVisible();
+}
+
+/** The owner writes to the bot from the pet's own composer. */
+async function writeAtPet(page: Page, text: string) {
+  await page.getByRole('button', { name: 'Write to Pet Bot' }).click();
+  await page.locator('.pet-composer-input').fill(text);
+  await page.locator('.pet-composer-send').click();
+  // Escape folds the dock back to its icons, so the bell is there to be seen.
+  await page.keyboard.press('Escape');
+}
+
 test('the bot icon is a pixel art pet that opens onto the screen', async ({ page, request }) => {
   await createConnection(request);
   const bot = await createBot(request, 'Pet Bot');
@@ -85,7 +101,10 @@ test('the bot icon is a pixel art pet that opens onto the screen', async ({ page
   // The icon is drawn, not an image: it is a grid of coloured rectangles.
   expect(await icon.locator('svg rect').count()).toBeGreaterThan(0);
   await openPet(page, bot.id);
-  await expect(page.getByRole('button', { name: `Hide ${bot.name}'s pet` })).toBeVisible();
+  await expect(page.locator('.pet')).toBeVisible();
+  // The pet is hidden from its own menu, not from a button on the sprite.
+  await page.locator('.pet-sprite-button').click({ button: 'right' });
+  await expect(page.getByRole('menuitem', { name: 'Hide the pet' })).toBeVisible();
 });
 
 test('the pet is dragged around the screen and can be hidden', async ({ page, request }) => {
@@ -103,7 +122,8 @@ test('the pet is dragged around the screen and can be hidden', async ({ page, re
   await page.mouse.up();
   const after = await pet.evaluate(el => (el as HTMLElement).style.left);
   expect(after).not.toBe(before);
-  await page.getByRole('button', { name: `Hide ${bot.name}'s pet` }).click();
+  await page.locator('.pet-sprite-button').click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Hide the pet' }).click();
   await expect(page.locator('.pet')).toHaveCount(0);
 });
 
@@ -124,17 +144,91 @@ test('the pet says what the bot said and the message opens the bot chat', async 
   await openPet(page, bot.id);
   await expect(page.locator('.pet-bubble')).toHaveCount(0);
 
-  // The composer only appears while the owner is near the pet.
-  const composer = page.locator('.pet-composer');
-  await expect(composer).not.toBeVisible();
-  await page.locator('.pet-sprite-button').hover();
-  await expect(composer).toBeVisible();
-  await page.locator('.pet-composer-input').fill('What is next?');
-  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  // The dock is only there while the owner is near the pet.
+  await expect(page.locator('.pet-composer')).toHaveCount(0);
+  await hoverPet(page);
+  await expect(page.getByRole('button', { name: 'Write to Pet Bot' })).toBeVisible();
+  await writeAtPet(page, 'What is next?');
 
   const bubble = page.locator('.pet-bubble');
   await expect(bubble).toContainText('Noted.', { timeout: 30_000 });
   await page.screenshot({ path: resolve(process.cwd(), '../target/pet-with-bubble.png') });
   await bubble.click();
   await expect(page).toHaveURL(new RegExp(bot.conversation_id));
+});
+
+test('the dock counts what the bot said while the owner was elsewhere', async ({ page, request }) => {
+  const connection = await createConnection(request);
+  const bot = await createBot(request, 'Pet Bot');
+  await bindModel(request, bot.id, connection.id);
+  await page.goto(`/#/chat/${bot.conversation_id}`);
+  await chooseModel(page, connection.name);
+  await page.locator('#message-draft').fill('Hello there.');
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await expect(page.locator('.message.message--assistant').last()).toContainText('Noted.', { timeout: 30_000 });
+
+  const other = await createConversation(request);
+  await page.goto(`/#/chat/${other}`);
+  await openPet(page, bot.id);
+  await hoverPet(page);
+  // Nothing is waiting yet, so there is no bell.
+  await expect(page.getByRole('button', { name: /alerts from Pet Bot/ })).toHaveCount(0);
+
+  await writeAtPet(page, 'What is next?');
+  await expect(page.locator('.pet-bubble')).toContainText('Noted.', { timeout: 30_000 });
+  await hoverPet(page);
+  await expect(page.getByRole('button', { name: '1 alert from Pet Bot' })).toBeVisible();
+});
+
+test('the notifications are a stack that opens the message they are about', async ({ page, request }) => {
+  const connection = await createConnection(request);
+  const bot = await createBot(request, 'Pet Bot');
+  await bindModel(request, bot.id, connection.id);
+  await page.goto(`/#/chat/${bot.conversation_id}`);
+  await chooseModel(page, connection.name);
+  await page.locator('#message-draft').fill('Hello there.');
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await expect(page.locator('.message.message--assistant').last()).toContainText('Noted.', { timeout: 30_000 });
+
+  const other = await createConversation(request);
+  await page.goto(`/#/chat/${other}`);
+  await openPet(page, bot.id);
+  await hoverPet(page);
+  await writeAtPet(page, 'What is next?');
+  await expect(page.locator('.pet-bubble')).toContainText('Noted.', { timeout: 30_000 });
+  await hoverPet(page);
+
+  await page.getByRole('button', { name: '1 alert from Pet Bot' }).click();
+  await expect(page.locator('.pet-alert-stack')).toBeVisible();
+  await page.locator('.pet-alert-stack').click();
+  await expect(page.locator('.pet-alert-text')).toContainText('Noted.');
+  await page.locator('.pet-alert-text').click();
+  await expect(page).toHaveURL(new RegExp(bot.conversation_id));
+});
+
+test('the chat window shows the conversation and answers in it', async ({ page, request }) => {
+  const connection = await createConnection(request);
+  const bot = await createBot(request, 'Pet Bot');
+  await bindModel(request, bot.id, connection.id);
+  await page.goto(`/#/chat/${bot.conversation_id}`);
+  await chooseModel(page, connection.name);
+  await page.locator('#message-draft').fill('Hello there.');
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await expect(page.locator('.message.message--assistant').last()).toContainText('Noted.', { timeout: 30_000 });
+
+  const other = await createConversation(request);
+  await page.goto(`/#/chat/${other}`);
+  await openPet(page, bot.id);
+  await hoverPet(page);
+  await page.getByRole('button', { name: 'Open the chat with Pet Bot' }).click();
+
+  const window = page.locator('.pet-chat');
+  await expect(window).toBeVisible();
+  await expect(window.locator('.pet-chat-bubble').filter({ hasText: 'Hello there.' })).toBeVisible({ timeout: 15_000 });
+  await expect(window.locator('.pet-chat-bubble').filter({ hasText: 'Noted.' })).toBeVisible();
+
+  await page.locator('.pet-chat-input').fill('And after that?');
+  await page.locator('.pet-chat-send').click();
+  await expect(window.locator('.pet-chat-row--user').filter({ hasText: 'And after that?' })).toBeVisible();
+  await page.screenshot({ path: resolve(process.cwd(), '../target/pet-chat-window.png') });
 });

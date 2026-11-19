@@ -1116,6 +1116,10 @@ fn app(state: AppState) -> Router {
             "/api/v1/conversations/{id}/latest-message",
             get(latest_conversation_message),
         )
+        .route(
+            "/api/v1/conversations/{id}/messages",
+            get(recent_conversation_messages),
+        )
         .route("/api/v1/conversations/{id}/latest-run", get(latest_run))
         .route(
             "/api/v1/conversations/{id}/organization",
@@ -4937,6 +4941,54 @@ async fn latest_conversation_message(
         }))
         .into_response(),
         Ok(None) => Json(serde_json::json!({ "message": null })).into_response(),
+        Err(_) => store_error(),
+    }
+}
+
+/// GET /api/v1/conversations/{id}/messages
+///
+/// The newest turns of a conversation, for a window that shows a transcript
+/// without loading the whole branch. A pet's chat window is that window: the
+/// owner reads a few turns beside the pet, and the pet asks for a slice
+/// rather than for a bot chat that can run for months.
+#[derive(Deserialize, Default)]
+struct RecentMessagesQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// The longest a message may be in the window. A turn is read, not read
+/// through, so a long answer is cut rather than shipped whole.
+const RECENT_MESSAGE_MAX_CHARS: usize = 2_000;
+
+async fn recent_conversation_messages(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<RecentMessagesQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    match state.store.recent_conversation_messages(id, limit).await {
+        Ok(messages) => {
+            let items: Vec<serde_json::Value> = messages
+                .iter()
+                .filter_map(|message| {
+                    let text = message_text(&message.content_json);
+                    // A wake brief is server-authored context, not a turn: it
+                    // is long, it was never written by the owner, and the chat
+                    // itself never shows it.
+                    if text.trim().is_empty() || crate::bots::brief::is_wake_brief(&text) {
+                        return None;
+                    }
+                    Some(serde_json::json!({
+                        "id": message.id,
+                        "role": message.role,
+                        "text": crate::bots::brief::truncate_chars(&text, RECENT_MESSAGE_MAX_CHARS),
+                        "created_at_ms": message.created_at_ms,
+                    }))
+                })
+                .collect();
+            Json(serde_json::json!({ "messages": items })).into_response()
+        }
         Err(_) => store_error(),
     }
 }
@@ -16030,6 +16082,63 @@ mod tests {
             .unwrap();
         let body = serde_json::from_slice::<serde_json::Value>(&payload).unwrap();
         assert!(body["message"].is_null(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_recent_messages_route_returns_the_window_without_the_wake_briefs() {
+        let (_directory, state) = test_state().await;
+        let bot = state
+            .store
+            .create_bot(Some("Pet Bot".into()))
+            .await
+            .unwrap();
+        let conversation = bot.conversation_id.clone();
+
+        // A wake brief is stored as a user message: it is context, not a turn,
+        // and it never reaches a window the owner reads.
+        state
+            .store
+            .begin_run(eggui_store::BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: conversation.clone(),
+                user_content: "[bot-wake-brief]\nYou are Eggbot.".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: "connection".into(),
+                model_id: "model".into(),
+            })
+            .await
+            .unwrap();
+
+        let response = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/conversations/{conversation}/messages?limit=10"
+                    ))
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let payload = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body = serde_json::from_slice::<serde_json::Value>(&payload).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1, "{body}");
+        assert_eq!(messages[0]["role"], "assistant");
+        assert!(
+            messages[0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("your new bot"),
+            "{body}"
+        );
     }
 
     #[tokio::test]

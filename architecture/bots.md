@@ -698,7 +698,22 @@ it says what the bot said, and it takes the owner back to the message.
   the pet onto the screen; the row's name still opens the chat.
 - A pet is dragged anywhere on the screen, with the pointer or the arrow keys.
   It is clamped to the window, and its place is remembered.
-- The pet has a minimize button that hides it. The sidebar icon opens it again.
+- The pet is hidden from its own menu: a right click on the pet opens a menu
+  with one entry, "Hide the pet". The sidebar icon opens it again. The menu
+  grows as the pet gains more ways to be set up.
+
+### The dock under the pet
+
+- Under the pet sits a small dock of icons, and the dock is only there while
+  the owner is near the pet. It is the same box the whole time: the icons sit
+  in it, and the composer grows out of it.
+- The dock holds two or three buttons: write to the bot, the notifications
+  that are waiting, and the window of the bot's chat. The bell only appears
+  when something is waiting, and it carries the count.
+- The dock touches the pet, so the pointer never crosses a gap on its way
+  from the sprite to the buttons. The owner can reach the buttons.
+- Clicking away from the pet folds the dock back to its icons and closes the
+  window.
 
 ### What the pet says
 
@@ -712,12 +727,39 @@ it says what the bot said, and it takes the owner back to the message.
   message, not the transcript: a bot chat can run for months.
 - The wake brief is never spoken by the pet: the brief is a user message, and
   the pet only speaks assistant messages.
+- A message the owner was already reading is not a notification. The pet only
+  keeps what the bot said while the owner was elsewhere.
+
+### The notifications
+
+- What the pet keeps waits in a stack over its head. The stack is folded
+  until the owner clicks it, and the bell is what closes it again.
+- Every waiting message is a title and a message: the bot's name, and the
+  message cut to one line.
+- Clicking a waiting message opens the bot's chat at that message, and the
+  message stops waiting.
+- Opening the chat window reads the waiting messages away: the owner is
+  looking at the conversation, so nothing is waiting any more.
+
+### The window of the bot's chat
+
+- The chat button opens a small window of the bot's own conversation over the
+  pet. The owner reads a few turns there and can answer from it.
+- The window has no box: the turns float over the workspace as bubbles that
+  are a little see-through. The scrollbar is minimal, and it is only there
+  while the owner scrolls.
+- The window reads `GET /api/v1/conversations/{id}/messages?limit=N`, which
+  returns the newest turns of the conversation's selected branch. The server
+  leaves the wake briefs out: a brief is context, not a turn, and it is far
+  too long to show in a window.
+- What the owner sends from the window goes into the bot's own conversation,
+  so the answer lands where the owner reads it.
 
 ### Talking to the bot
 
-- The pet's composer is hidden until the owner is near it. What it sends goes
-  into the bot's own conversation, so the answer lands where the owner reads
-  it.
+- The pet's composer is hidden until the owner asks for it, by clicking the
+  write button. The send button is an arrow, and it sends what the owner
+  typed.
 - The bot's explicit model binding wins. A bot with no binding uses the
   connection and model the chat is already using, and refuses to send when
   there is neither.
@@ -726,6 +768,8 @@ it says what the bot said, and it takes the owner back to the message.
 
 - A pet is local to this device and this owner; there is no shared pet.
 - A pet never runs the model: it only reads what its bot already said.
+- A pet keeps at most twenty waiting messages. Older ones fall off the stack.
+
 ## Limits stated in the UI
 
 - A bot does not run while the EggUI server is stopped.

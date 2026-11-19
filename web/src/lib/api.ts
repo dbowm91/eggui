@@ -1237,6 +1237,28 @@ export async function latestConversationMessage(conversationId: string): Promise
   return response.message ?? null;
 }
 
+/** Pets M001: one turn of a conversation, for the pet's chat window. */
+export type ConversationMessage = {
+  id: string;
+  role: string;
+  text: string;
+  created_at_ms: number;
+};
+
+/**
+ * The newest turns of a conversation.
+ *
+ * A pet shows a window of the bot's chat, not the whole transcript: the
+ * window asks for the last few turns and the server answers with them, so
+ * a bot chat that has run for months still opens in a moment.
+ */
+export async function conversationMessages(conversationId: string, limit = 50): Promise<ConversationMessage[]> {
+  const response = await request<{ messages: ConversationMessage[] }>(
+    `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages?limit=${limit}`
+  );
+  return response.messages ?? [];
+}
+
 /** Questions M001: the pending questions of one conversation. */
 export async function conversationQuestions(conversationId: string): Promise<QuestionSet[]> {
   const response = await request<{ questions: QuestionSet[] }>(

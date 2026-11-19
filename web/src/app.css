@@ -7454,8 +7454,10 @@ textarea.widget-input {
    Pets M001: the companion that follows a bot.
 
    The pet floats above the workspace, never above a dialog: it is part of
-   the room, not a modal. It says very little, so the bubble is small and
-   short-lived, and the composer only appears while the owner is near it.
+   the room, not a modal. Under it sits a small dock of icons that is there
+   while the owner is near the pet, and over it float the two things the
+   dock can open: the notifications the owner has not read, and a window of
+   the bot's chat.
    --------------------------------------------------------------------------- */
 
 .pet-layer {
@@ -7500,27 +7502,74 @@ textarea.widget-input {
   display: block;
 }
 
-.pet-minimize {
+/* The dock is a small box of icons under the pet, and the composer when the
+   owner is writing. It touches the pet, so the pointer never crosses a gap
+   and the buttons stay reachable while the owner moves towards them. */
+.pet-dock {
   position: absolute;
-  top: -7px;
-  right: -7px;
-  display: inline-flex;
+  top: calc(100% - 2px);
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
   align-items: center;
-  justify-content: center;
-  width: 21px;
-  height: 21px;
-  padding: 0;
+  padding: 3px;
   border: 1px solid var(--glass-border);
-  border-radius: 999px;
+  border-radius: var(--radius-md);
   background: var(--surface-raised);
-  color: var(--muted);
+  box-shadow: var(--shadow-popover);
   opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
   transition: opacity 120ms ease;
 }
 
-.pet:hover .pet-minimize,
-.pet:focus-within .pet-minimize {
+.pet.is-docked .pet-dock {
   opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+}
+
+.pet-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.pet-action {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.pet-action:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+
+/* The bell carries the count of what is waiting. */
+.pet-action-count {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--danger);
+  color: var(--surface);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 14px;
+  text-align: center;
 }
 
 /* The bubble says one thing and then gets out of the way. */
@@ -7553,31 +7602,12 @@ textarea.widget-input {
   }
 }
 
-/* The composer is only there while the owner is looking at the pet. */
+/* The composer is the dock grown: the same box, with a field in it. */
 .pet-composer {
-  position: absolute;
-  top: calc(100% + 10px);
-  left: 50%;
-  transform: translateX(-50%);
   display: flex;
   align-items: center;
   gap: 6px;
-  width: 224px;
-  padding: 6px;
-  border: 1px solid var(--glass-border);
-  border-radius: var(--radius-md);
-  background: var(--surface-raised);
-  box-shadow: var(--shadow-popover);
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
-  transition: opacity 120ms ease;
-}
-
-.pet.is-open .pet-composer {
-  opacity: 1;
-  visibility: visible;
-  pointer-events: auto;
+  width: 264px;
 }
 
 .pet-composer-input {
@@ -7585,31 +7615,247 @@ textarea.widget-input {
   min-width: 0;
 }
 
+.pet-composer-send,
+.pet-chat-send {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  padding: 0;
+}
+
 /* Near an edge the pet's speech hangs off the pet instead of over it, so
-   the composer and the bubble never leave the window. */
-.pet.is-anchored-right .pet-composer,
+   the dock, the window and the bubble never leave the window. */
+.pet.is-anchored-right .pet-dock,
+.pet.is-anchored-right .pet-window,
 .pet.is-anchored-right .pet-bubble {
   left: auto;
   right: 0;
   transform: none;
 }
 
-.pet.is-anchored-left .pet-composer,
+.pet.is-anchored-left .pet-dock,
+.pet.is-anchored-left .pet-window,
 .pet.is-anchored-left .pet-bubble {
   left: 0;
   right: auto;
   transform: none;
 }
 
-/* A pet low in the window has no room under it, so its composer goes over
-   the pet and the bubble steps aside for it. */
-.pet.is-raised .pet-composer {
+/* A pet low in the window has no room under it, so the dock goes over the
+   pet and the bubble steps aside for it. */
+.pet.is-dock-above .pet-dock {
   top: auto;
-  bottom: calc(100% + 10px);
+  bottom: calc(100% - 2px);
 }
 
-.pet.is-raised .pet-bubble {
-  bottom: calc(100% + 62px);
+.pet.is-dock-above .pet-bubble {
+  bottom: calc(100% + 52px);
+}
+
+/* A pet high in the window has no room over it, so the window goes under the
+   pet, and under the dock when the dock is over the pet. */
+.pet.is-window-below .pet-window {
+  bottom: auto;
+  top: calc(100% + 44px);
+}
+
+.pet.is-dock-above.is-window-below .pet-window {
+  top: calc(100% + 8px);
+}
+
+.pet.is-dock-above:not(.is-window-below) .pet-window {
+  bottom: calc(100% + 52px);
+}
+
+/* The window over the pet: a stack of notifications, or a window of the
+   bot's chat. It has no box of its own: what floats in it carries the
+   shape, so the workspace stays visible behind it. */
+.pet-window {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2;
+}
+
+.pet-alerts {
+  width: 250px;
+}
+
+.pet-alert-stack {
+  display: block;
+  position: relative;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+}
+
+/* The stack: the cards under the top one, so the pile reads as a pile. */
+.pet-alert-stack::before,
+.pet-alert-stack::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 100%;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--surface-raised) 55%, transparent);
+}
+
+.pet-alert-stack::before {
+  bottom: -9px;
+  opacity: 0.6;
+}
+
+.pet-alert-stack::after {
+  bottom: -5px;
+  opacity: 0.8;
+}
+
+.pet-alert-list {
+  display: grid;
+  gap: 8px;
+}
+
+.pet-alert {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+}
+
+.pet-alert-title {
+  padding: 1px 7px;
+  border: 1px solid var(--glass-border);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface-raised) 72%, transparent);
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.pet-alert-text {
+  max-width: 100%;
+  padding: 6px 9px;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--surface-raised) 78%, transparent);
+  box-shadow: var(--shadow-popover);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pet-alert-empty {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* The chat window: bubbles that float over the workspace, each one a little
+   see-through, with a scrollbar that is only there while the owner scrolls. */
+.pet-chat {
+  display: flex;
+  flex-direction: column;
+  width: 300px;
+  max-height: 320px;
+}
+
+.pet-chat-scroll {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+  max-height: 268px;
+  overflow-y: auto;
+  padding: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+
+.pet-chat-scroll.is-scrolling {
+  scrollbar-color: color-mix(in srgb, var(--muted) 55%, transparent) transparent;
+}
+
+.pet-chat-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.pet-chat-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.pet-chat-scroll::-webkit-scrollbar-thumb {
+  border-radius: 3px;
+  background: transparent;
+}
+
+.pet-chat-scroll.is-scrolling::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--muted) 55%, transparent);
+}
+
+.pet-chat-row {
+  display: flex;
+}
+
+.pet-chat-row--user {
+  justify-content: flex-end;
+}
+
+.pet-chat-bubble {
+  max-width: 92%;
+  padding: 6px 9px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--surface-raised) 72%, transparent);
+  box-shadow: var(--shadow-popover);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.pet-chat-row--user .pet-chat-bubble {
+  border-bottom-right-radius: var(--radius-xs);
+}
+
+.pet-chat-row--assistant .pet-chat-bubble {
+  border-bottom-left-radius: var(--radius-xs);
+}
+
+.pet-chat-note {
+  margin: 0;
+  padding: 6px 9px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.pet-chat-composer {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 2px 2px;
+}
+
+.pet-chat-input {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 /* The sidebar icon is the pet itself, small. */
@@ -7644,8 +7890,7 @@ textarea.widget-input {
     animation: none;
   }
 
-  .pet-minimize,
-  .pet-composer {
+  .pet-dock {
     transition: none;
   }
 }

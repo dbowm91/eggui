@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { tick } from 'svelte';
 
 vi.mock('../../api', async importOriginal => {
   const actual = await importOriginal<typeof import('../../api')>();
   return {
     ...actual,
-    startRun: vi.fn()
+    startRun: vi.fn(),
+    conversationMessages: vi.fn()
   };
 });
 
@@ -26,12 +28,19 @@ function bot(overrides: Partial<BotRecord> = {}): BotRecord {
   } as BotRecord;
 }
 
+function petElement(container: HTMLElement): HTMLElement {
+  return container.querySelector('.pet') as HTMLElement;
+}
+
 describe('pet', () => {
   beforeEach(() => {
     localStorage.clear();
     petState.bindings = {};
     petState.bubbles = {};
+    petState.alerts = {};
+    petState.messageTick = 0;
     vi.mocked(api.startRun).mockResolvedValue({} as never);
+    vi.mocked(api.conversationMessages).mockResolvedValue([]);
   });
 
   afterEach(() => {
@@ -60,21 +69,34 @@ describe('pet', () => {
     expect(open).toHaveBeenCalledWith('conv-1', 'message-1');
   });
 
-  it('the composer is hidden until the owner is near the pet', async () => {
+  it('the dock is hidden until the owner is near the pet', async () => {
     const { container } = render(Pet, { props: { bot: bot() } });
-    const pet = container.querySelector('.pet') as HTMLElement;
-    expect(pet.classList.contains('is-open')).toBe(false);
+    const pet = petElement(container);
+    expect(pet.classList.contains('is-docked')).toBe(false);
     await fireEvent.pointerEnter(pet);
-    expect(pet.classList.contains('is-open')).toBe(true);
+    expect(pet.classList.contains('is-docked')).toBe(true);
     await fireEvent.pointerLeave(pet);
-    expect(pet.classList.contains('is-open')).toBe(false);
+    expect(pet.classList.contains('is-docked')).toBe(false);
+  });
+
+  it('the dock keeps the write and the chat buttons', async () => {
+    render(Pet, { props: { bot: bot() } });
+    expect(screen.getByRole('button', { name: 'Write to Eggbot' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Open the chat with Eggbot' })).toBeTruthy();
+  });
+
+  it('the write button grows the dock into the composer', async () => {
+    render(Pet, { props: { bot: bot() } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Write to Eggbot' }));
+    expect(screen.getByPlaceholderText('Message Eggbot')).toBeTruthy();
   });
 
   it('a message typed at the pet reaches the bot', async () => {
     render(Pet, { props: { bot: bot() } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Write to Eggbot' }));
     const input = screen.getByPlaceholderText('Message Eggbot');
     await fireEvent.input(input, { target: { value: 'What is next?' } });
-    await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
     expect(api.startRun).toHaveBeenCalledWith('conv-1', {
       user_content: 'What is next?',
       model_connection_id: 'connection-1',
@@ -82,10 +104,62 @@ describe('pet', () => {
     });
   });
 
-  it('the pet can be hidden', async () => {
+  it('the bell only appears when the bot has alerts, and it counts them', async () => {
+    render(Pet, { props: { bot: bot() } });
+    expect(screen.queryByRole('button', { name: /alerts from Eggbot/ })).toBeNull();
+    petState.pushAlert('bot-1', 'message-1', 'The build is green.', 1);
+    petState.pushAlert('bot-1', 'message-2', 'The tests pass.', 2);
+    await tick();
+    const bell = screen.getByRole('button', { name: '2 alerts from Eggbot' });
+    expect(bell.textContent).toContain('2');
+  });
+
+  it('the notifications are a stack that opens the message they are about', async () => {
+    const open = vi.spyOn(app, 'openMessage').mockReturnValue(undefined);
+    petState.pushAlert('bot-1', 'message-1', 'The build is green.', 1);
+    render(Pet, { props: { bot: bot() } });
+    await tick();
+    await fireEvent.click(screen.getByRole('button', { name: '1 alert from Eggbot' }));
+    // The stack is folded until the owner opens it.
+    const stack = screen.getByRole('button', { name: 'Show 1 alert from Eggbot' });
+    await fireEvent.click(stack);
+    await fireEvent.click(
+      screen.getByRole('button', { name: 'Open the message from Eggbot: The build is green.' })
+    );
+    expect(open).toHaveBeenCalledWith('conv-1', 'message-1');
+  });
+
+  it('the chat window shows the conversation and answers in it', async () => {
+    vi.mocked(api.conversationMessages).mockResolvedValue([
+      { id: 'message-1', role: 'assistant', text: 'The build is green.', created_at_ms: 1 }
+    ]);
+    render(Pet, { props: { bot: bot() } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Open the chat with Eggbot' }));
+    await waitFor(() => expect(screen.getByText('The build is green.')).toBeTruthy());
+    const input = screen.getByPlaceholderText('Message Eggbot');
+    await fireEvent.input(input, { target: { value: 'What is next?' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+    expect(api.startRun).toHaveBeenCalledWith('conv-1', {
+      user_content: 'What is next?',
+      model_connection_id: 'connection-1',
+      model_id: 'model-1'
+    });
+  });
+
+  it('the chat window reads the waiting notifications away', async () => {
+    petState.pushAlert('bot-1', 'message-1', 'The build is green.', 1);
+    render(Pet, { props: { bot: bot() } });
+    await tick();
+    await fireEvent.click(screen.getByRole('button', { name: 'Open the chat with Eggbot' }));
+    expect(petState.alertsFor('bot-1')).toHaveLength(0);
+  });
+
+  it('the pet can be hidden from its own menu', async () => {
     petState.expand('bot-1');
     render(Pet, { props: { bot: bot() } });
-    await fireEvent.click(screen.getByRole('button', { name: "Hide Eggbot's pet" }));
+    await fireEvent.contextMenu(screen.getByRole('button', { name: /^Eggbot's pet/ }));
+    const item = await screen.findByRole('menuitem', { name: 'Hide the pet' });
+    await fireEvent.click(item);
     expect(petState.binding('bot-1').expanded).toBe(false);
   });
 

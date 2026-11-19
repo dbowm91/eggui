@@ -1,5 +1,6 @@
 <script lang="ts">
   import { latestConversationMessage } from '../../api';
+  import { app } from '../../app-state.svelte';
   import { botsState } from '../../bots-state.svelte';
   import { petState, PET_POLL_MS } from '../../pets/pet-state.svelte';
   import Pet from './Pet.svelte';
@@ -36,6 +37,11 @@
           continue;
         }
         petState.showBubble(bot.id, message.id, message.text);
+        // A message the owner is already reading is not a notification: the
+        // bell counts what was said while the owner was elsewhere.
+        if (app.selectedConversationId !== bot.conversation_id) {
+          petState.pushAlert(bot.id, message.id, message.text, message.created_at_ms);
+        }
       }
     } finally {
       polling = false;

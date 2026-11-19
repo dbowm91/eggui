@@ -9279,6 +9279,41 @@ impl Store {
         .await
     }
 
+    /// The newest messages of a conversation's selected branch.
+    ///
+    /// A pet's chat window shows a slice of the transcript, not the whole
+    /// branch: a bot chat can run for months, and the window needs the last
+    /// few turns, not every one of them. The chain is walked from the branch
+    /// tip, so the shallowest rows are the newest ones; they are reversed
+    /// here so the caller reads the window the way the chat does.
+    pub async fn recent_conversation_messages(
+        &self,
+        conversation_id: String,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, StoreError> {
+        self.call(move |connection| {
+            let branch = connection
+                .query_row(
+                    "SELECT selected_branch_id FROM conversations WHERE id=?1",
+                    [&conversation_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?;
+            let Some(Some(branch_id)) = branch else {
+                return Ok(Vec::new());
+            };
+            let mut statement = connection.prepare(
+                "WITH RECURSIVE chain(id,parent_id,conversation_id,branch_id,role,content_json,created_at_ms,depth) AS (SELECT id,parent_id,conversation_id,branch_id,role,content_json,created_at_ms,0 FROM messages WHERE id=(SELECT tip_message_id FROM branches WHERE id=?1) UNION ALL SELECT m.id,m.parent_id,m.conversation_id,m.branch_id,m.role,m.content_json,m.created_at_ms,c.depth+1 FROM messages m JOIN chain c ON m.id=c.parent_id) SELECT id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms FROM chain ORDER BY depth ASC LIMIT ?2",
+            )?;
+            let mut messages = statement
+                .query_map(params![&branch_id, limit as i64], row_message)?
+                .collect::<Result<Vec<_>, _>>()?;
+            messages.reverse();
+            Ok(messages)
+        })
+        .await
+    }
+
     pub async fn get_message(&self, id: String) -> Result<Option<MessageRecord>, StoreError> {
         self.call(move |connection| {
             Ok(connection
@@ -18323,6 +18358,50 @@ mod tests {
                 .iter()
                 .any(|item| item.message_id == result.message_id)
         }));
+    }
+
+    #[tokio::test]
+    async fn recent_conversation_messages_returns_the_newest_turns_in_order() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let connection = open_connection(store.path()).unwrap();
+        let mut parent: Option<String> = None;
+        for index in 0..5 {
+            let id = format!("recent-{index:02}");
+            let content =
+                serde_json::json!([{ "type":"text", "text":format!("turn {index}") }]).to_string();
+            connection
+                .execute(
+                    "INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES(?1,?2,?3,?4,'assistant',?5,?6)",
+                    params![id, conversation.id, conversation.selected_branch_id, parent, content, index],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "UPDATE branches SET tip_message_id=?2 WHERE id=?1",
+                    params![conversation.selected_branch_id, id],
+                )
+                .unwrap();
+            parent = Some(id);
+        }
+        drop(connection);
+
+        // The window is the newest turns, read the way the chat reads them.
+        let window = store
+            .recent_conversation_messages(conversation.id.clone(), 3)
+            .await
+            .unwrap();
+        assert_eq!(window.len(), 3);
+        assert!(window[0].content_json.contains("turn 2"), "{:?}", window);
+        assert!(window[1].content_json.contains("turn 3"), "{:?}", window);
+        assert!(window[2].content_json.contains("turn 4"), "{:?}", window);
+
+        // A window wider than the conversation is the whole conversation.
+        let all = store
+            .recent_conversation_messages(conversation.id.clone(), 50)
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 5);
     }
 
     #[tokio::test]
