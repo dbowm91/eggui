@@ -24,7 +24,7 @@
             : ''
   );
 
-  const messageCount = $derived(app.conversationDetail?.messages.length ?? 0);
+  const messageCount = $derived(app.visibleMessages.length);
   const branchCount = $derived(app.conversationDetail?.branches.length ?? 0);
   const conversationMemoryOn = $derived(app.currentConversation?.memory_enabled !== false);
   let dragDepth = $state(0);
@@ -196,17 +196,19 @@
             >
               <BookOpen class="icon-sm" aria-hidden="true" /><span class="context-label">Instructions</span>
             </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              label={app.webEvidence.length ? `Sources ${app.webEvidence.length}` : 'Sources'}
-              title="Web sources"
-              class="context-toggle {app.contextPanel === 'sources' ? 'is-active' : ''}"
-              onclick={() => app.toggleContextPanel('sources')}
-            >
-              <Globe2 class="icon-sm" aria-hidden="true" /><span class="context-label">Sources</span>
-              {#if app.webEvidence.length}<span class="badge">{app.webEvidence.length}</span>{/if}
-            </Button>
+            {#if !botConversation}
+              <Button
+                variant="ghost"
+                size="sm"
+                label={app.webEvidence.length ? `Sources ${app.webEvidence.length}` : 'Sources'}
+                title="Web sources"
+                class="context-toggle {app.contextPanel === 'sources' ? 'is-active' : ''}"
+                onclick={() => app.toggleContextPanel('sources')}
+              >
+                <Globe2 class="icon-sm" aria-hidden="true" /><span class="context-label">Sources</span>
+                {#if app.webEvidence.length}<span class="badge">{app.webEvidence.length}</span>{/if}
+              </Button>
+            {/if}
             <Button
               variant="ghost"
               size="sm"

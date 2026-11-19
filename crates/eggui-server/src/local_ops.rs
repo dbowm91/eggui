@@ -147,6 +147,21 @@ pub fn backup(data_dir: &Path, archive_path: &Path) -> Result<(), String> {
                 .execute_batch("DELETE FROM mcp_tool_metadata; VACUUM;")
                 .map_err(|_| "MCP metadata could not be removed from the snapshot.")?;
         }
+        // Bot MCP grants and one-use approvals are machine-local capability
+        // state. A restore starts them paused and requires the owner to grant
+        // tools again; pending argument payloads are removed from free pages.
+        let has_bot_mcp_state: bool = snapshot_db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='bot_mcp_tool_grants')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| "Database schema could not be inspected.")?;
+        if has_bot_mcp_state {
+            snapshot_db
+                .execute_batch("DELETE FROM bot_mcp_tool_grants; DELETE FROM bot_mcp_approvals; UPDATE bot_capability_settings SET capabilities_paused=1; VACUUM;")
+                .map_err(|_| "Bot MCP capability state could not be removed from the snapshot.")?;
+        }
         let ids = referenced_ids(&snapshot_db)?;
         drop(snapshot_db);
 
@@ -1239,6 +1254,72 @@ mod tests {
                 .metadata_hash,
             "hash-a"
         );
+
+        let bot = store.create_bot(Some("Backup bot".into())).await.unwrap();
+        let bot_id = bot.id.clone();
+        let metadata_hash = "a".repeat(64);
+        store
+            .observe_mcp_tool(
+                "bot-server".into(),
+                "write".into(),
+                metadata_hash.clone(),
+                3,
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .approve_mcp_tool(
+                    "bot-server".into(),
+                    "write".into(),
+                    metadata_hash.clone(),
+                    4
+                )
+                .await
+                .unwrap()
+        );
+        store
+            .grant_bot_mcp_tool(
+                bot_id.clone(),
+                "bot-server".into(),
+                "write".into(),
+                metadata_hash.clone(),
+                5,
+            )
+            .await
+            .unwrap();
+        let args = serde_json::json!({"text":"backup-only argument"});
+        let (args_json, args_hash) = crate::mcp::canonical_arguments(&args);
+        store
+            .request_bot_mcp_approval(
+                bot_id.clone(),
+                "bot-server".into(),
+                "write".into(),
+                metadata_hash,
+                args_json,
+                args_hash,
+                "backup-run".into(),
+                6,
+                6 + eggui_store::BOT_MCP_APPROVAL_TTL_MS,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .list_bot_mcp_grants(bot_id.clone())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .list_bot_mcp_approvals(bot_id.clone(), 20)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
         drop(store);
 
         let archive = root.path().join("backup.tar.gz");
@@ -1256,6 +1337,24 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "no approval survives a backup"
+        );
+        assert!(
+            restored
+                .list_bot_mcp_grants(bot_id.clone())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            restored
+                .list_bot_mcp_approvals(bot_id.clone(), 20)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            restored.bot_capabilities_paused(bot_id).await.unwrap(),
+            "restored bots start with MCP capabilities paused"
         );
     }
 }

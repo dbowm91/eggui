@@ -278,7 +278,7 @@ const server = createServer(async (request, response) => {
   }
   if (request.url === '/v1/models' && request.method === 'GET') {
     response.writeHead(200, { 'Content-Type': 'application/json' });
-    const ids = ['fixture-model', 'vision-meta-model', 'text-meta-model', 'slow-model', 'throttle-model', 'markdown-model', 'chart-model', 'chart-bad-model', 'chart-encode-model', 'widget-model', 'widget-form-model', 'widget-bad-model', 'ui-chart-model', 'query-chart-model', 'plugin-model', 'plugin-hostile-model', 'plugin-stream-model', 'plugin-chrome-model', 'plugin-unlisted-model', 'plugin-controls-model', 'tool-loop-model', 'task-model', 'multi-search-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-all-fail-model', 'deep-verifier-fail', 'deep-audit-fail-model', 'deep-slow-writer', 'attachment-citation-model', 'attachment-no-text-model', 'file-tool-model', 'file-tool-budget-model', 'file-tool-scope-model', 'file-tool-off-model', 'workspace-tool-model', 'mcp-model', 'mcp-orphan-model', 'mcp-crash-model', 'mcp-slow-model', 'mcp-http-model', 'document-model', 'browser-model', 'browser-private-model', 'browser-credential-model', 'bot-model', 'bot-heavy-model', 'bot-unmetered-model', 'bot-slow-wake-model', 'thinking-model'];
+    const ids = ['fixture-model', 'vision-meta-model', 'text-meta-model', 'slow-model', 'throttle-model', 'markdown-model', 'chart-model', 'chart-bad-model', 'chart-encode-model', 'widget-model', 'widget-form-model', 'widget-bad-model', 'ui-chart-model', 'query-chart-model', 'plugin-model', 'plugin-hostile-model', 'plugin-stream-model', 'plugin-chrome-model', 'plugin-unlisted-model', 'plugin-controls-model', 'tool-loop-model', 'task-model', 'question-model', 'multi-search-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-all-fail-model', 'deep-verifier-fail', 'deep-audit-fail-model', 'deep-slow-writer', 'attachment-citation-model', 'attachment-no-text-model', 'file-tool-model', 'file-tool-budget-model', 'file-tool-scope-model', 'file-tool-off-model', 'workspace-tool-model', 'mcp-model', 'mcp-orphan-model', 'mcp-crash-model', 'mcp-slow-model', 'mcp-http-model', 'document-model', 'browser-model', 'browser-private-model', 'browser-credential-model', 'bot-model', 'bot-heavy-model', 'bot-unmetered-model', 'bot-slow-wake-model', 'thinking-model'];
     response.end(JSON.stringify({
       data: ids.map(id => id === 'thinking-model'
         ? { id, owned_by: 'eggui-e2e', capabilities: { reasoning: { supported: true, effort: ['low', 'high', 'max'] } } }
@@ -1010,6 +1010,41 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
       if (response.destroyed) return;
       response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece }, finish_reason: null }] })}\n\n`);
       await wait(config.pace);
+    }
+    response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+    response.end('data: [DONE]\n\n');
+    return;
+  }
+  if (body.model === 'question-model') {
+    // Questions M001: ask two structured questions, then use the answers.
+    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    response.flushHeaders();
+    if (toolMessages.length === 0) {
+      const call = {
+        id: 'call_fixture_ask_question',
+        type: 'function',
+        function: {
+          name: 'ask_question',
+          arguments: JSON.stringify({
+            questions: [
+              { question: 'Which runtime should I target?', options: ['Linux VM', 'Local machine'] },
+              { question: 'How urgent is this?', options: ['Now', 'Today', 'This week'] }
+            ]
+          })
+        }
+      };
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, ...call }] } }] })}\n\n`);
+      await wait(30);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+    const answered = String(toolMessages.at(-1)?.content ?? '');
+    const summary = answered.includes('Linux VM') ? 'Linux VM' : 'the local machine';
+    for (const piece of [`Thanks for the answers. `, `I will target ${summary} and keep the report short.`]) {
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece }, finish_reason: null }] })}\n\n`);
+      await wait(30);
     }
     response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
     response.end('data: [DONE]\n\n');

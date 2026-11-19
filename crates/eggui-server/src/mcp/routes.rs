@@ -238,6 +238,16 @@ pub async fn review_server(
     if let Some(response) = host_unavailable(&state) {
         return response;
     }
+    // Serialize Settings discovery with the global kill switch. The read gate
+    // spans connect/list so shutdown cannot be followed by a review reconnect.
+    let _execution_guard = state.mcp.execution_gate().read().await;
+    if !state.mcp.kill_switch() {
+        return api_error(
+            StatusCode::CONFLICT,
+            "mcp_disabled",
+            "MCP is turned off in Settings.",
+        );
+    }
     match state.mcp.discover(&id).await {
         Ok(result) => Json(result).into_response(),
         Err(error) => {
@@ -299,12 +309,33 @@ pub async fn disable_tool(
     if let Some(response) = host_unavailable(&state) {
         return response;
     }
+    // Drain and block owner-approved bot invocations until the tool is disabled
+    // and its grants/approvals have been revoked.
+    let _execution_guard = state.mcp.execution_gate().write().await;
     match state
         .store
-        .disable_mcp_tool(id, tool.clone(), now_ms())
+        .disable_mcp_tool(id.clone(), tool.clone(), now_ms())
         .await
     {
-        Ok(true) => Json(json!({ "tool": tool, "state": "changed" })).into_response(),
+        Ok(true) => {
+            if let Err(error) = state
+                .store
+                .revoke_bot_mcp_tool(
+                    id.clone(),
+                    tool.clone(),
+                    now_ms(),
+                    "owner_mcp_tool_disabled".into(),
+                )
+                .await
+            {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "store_error",
+                    &error.to_string(),
+                );
+            }
+            Json(json!({ "tool": tool, "state": "changed" })).into_response()
+        }
         Ok(false) => api_error(
             StatusCode::NOT_FOUND,
             "mcp_tool_unknown",
@@ -325,8 +356,8 @@ pub struct KillSwitchInput {
 
 /// `POST /api/v1/mcp/kill-switch`
 ///
-/// Disabling kills every live stdio client and flips the in-memory mirror, so
-/// an in-flight run refuses its next call instead of waiting for its end.
+/// Disabling drains active discovery and owner-approved invocations before
+/// flipping the in-memory mirror and shutting down live stdio clients.
 pub async fn kill_switch(
     State(state): State<AppState>,
     Json(input): Json<KillSwitchInput>,
@@ -334,16 +365,59 @@ pub async fn kill_switch(
     if let Some(response) = host_unavailable(&state) {
         return response;
     }
-    if let Err(error) = state.store.set_mcp_enabled(input.enabled).await {
-        return api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            &error.to_string(),
-        );
-    }
-    state.mcp.set_kill_switch(input.enabled);
+    // This write gate drains active calls and discovery and prevents proposals
+    // or approvals from crossing a global switch transition. Update the mirror
+    // only after readers drain: discovery holds a read guard through connect/list.
+    let _execution_guard = state.mcp.execution_gate().write().await;
+    let was_enabled = state.mcp.kill_switch();
     if !input.enabled {
+        state.mcp.set_kill_switch(false);
         state.mcp.shutdown_all().await;
+        let setting_result = state.store.set_mcp_enabled(false).await;
+        // Still scrub approvals if persisting the setting failed. If this also
+        // fails, the switch remains off in memory and the route reports failure.
+        let revocation_result = state
+            .store
+            .revoke_all_pending_bot_mcp_approvals(now_ms(), "global_kill_switch".into())
+            .await;
+        if let Err(error) = setting_result {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                &error.to_string(),
+            );
+        }
+        if revocation_result.is_err() {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                "The MCP kill switch is off, but pending bot approvals could not be invalidated.",
+            );
+        }
+    } else {
+        // If the switch was off, invalidate any proposals left by an earlier
+        // interrupted transition before making MCP available again.
+        if !was_enabled
+            && state
+                .store
+                .revoke_all_pending_bot_mcp_approvals(now_ms(), "global_switch_reenabled".into())
+                .await
+                .is_err()
+        {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                "Pending bot MCP approvals could not be invalidated; MCP remains off.",
+            );
+        }
+        if let Err(error) = state.store.set_mcp_enabled(true).await {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                &error.to_string(),
+            );
+        }
+        state.mcp.set_kill_switch(true);
     }
     Json(json!({ "enabled": input.enabled })).into_response()
 }
@@ -370,8 +444,9 @@ pub struct ConsentInput {
 
 /// `PUT /api/v1/conversations/{id}/mcp-consent`
 ///
-/// The first MCP use in a conversation needs this flag; a later call in the
-/// same conversation does not; a new conversation starts false.
+/// This is a per-conversation override. Owner-created ordinary chats seed the
+/// new-chat default at creation; conversations without a stored opt-in remain
+/// fail-closed.
 pub async fn set_consent(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,

@@ -18,7 +18,14 @@ use sha2::{Digest, Sha256};
 use tokio::task;
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: i64 = 38;
+mod bot_mcp;
+pub use bot_mcp::{
+    BOT_MCP_ACTION_BUDGET, BOT_MCP_ACTIONS_PER_LOCAL_DAY, BOT_MCP_APPROVAL_INVALID,
+    BOT_MCP_APPROVAL_LIMIT, BOT_MCP_APPROVAL_TTL_MS, BOT_MCP_GLOBAL_DISABLED,
+    BOT_MCP_GRANT_INVALID, BotMcpApproval, BotMcpAuditRecord, BotMcpToolGrant,
+};
+
+pub const SCHEMA_VERSION: i64 = 39;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -1069,6 +1076,22 @@ pub struct BotRecord {
     pub model_connection_id: Option<String>,
     #[serde(default)]
     pub model_id: Option<String>,
+    /// The bot's newest wake failed on its provider connection. The store
+    /// cannot know it, so the server fills it at the HTTP boundary.
+    #[serde(default)]
+    pub connection_problem: bool,
+    /// The provider error code behind that failure.
+    #[serde(default)]
+    pub connection_error: Option<String>,
+    /// The bot has work in flight: a wake, or a scheduled task run in its
+    /// conversation. The store cannot know it, so the server fills it at the
+    /// HTTP boundary.
+    #[serde(default)]
+    pub running_work: bool,
+    /// The bot asked the owner a question and is waiting for the answer. The
+    /// store cannot know it, so the server fills it at the HTTP boundary.
+    #[serde(default)]
+    pub pending_question: bool,
 }
 
 fn default_bot_dream_hour() -> i64 {
@@ -6239,6 +6262,36 @@ impl Store {
         .await
     }
 
+    /// The bots whose newest wake failed on its provider connection, with the
+    /// provider error code.
+    ///
+    /// The newest wake decides: a provider failure that a later successful
+    /// wake has cleared is not a problem anymore, and a wake that failed for
+    /// another reason (a budget, a cancelled run) is not a connection
+    /// problem at all.
+    pub async fn bots_with_provider_failures(
+        &self,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT bot_id,error_code FROM bot_wakes
+                 WHERE state='failed'
+                   AND error_code IN ('provider_unreachable','provider_timeout','provider_rate_limited','provider_error')
+                   AND id=(SELECT n.id FROM bot_wakes n WHERE n.bot_id=bot_wakes.bot_id
+                            ORDER BY n.created_at_ms DESC, n.id DESC LIMIT 1)",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut failures = Vec::new();
+            for row in rows {
+                failures.push(row?);
+            }
+            Ok(failures)
+        })
+        .await
+    }
+
     /// Record the model of the owner's last ordinary run in the bot
     /// conversation. A wake never calls this, so it can never rebind itself.
     pub async fn set_bot_model_binding(
@@ -7963,9 +8016,9 @@ impl Store {
         .await
     }
 
-    /// Per-conversation consent. Deliberately absent means "not consented": a
-    /// new conversation asks again, and deleting the conversation row is enough
-    /// to forget it.
+    /// Per-conversation consent. A missing key remains fail-closed; the owner-
+    /// facing chat API seeds its new-chat default explicitly, while internal and
+    /// bot conversations remain unconsented unless separately authorized.
     pub async fn mcp_consent(&self, conversation_id: String) -> Result<bool, StoreError> {
         validate_mcp_consent_id(&conversation_id)?;
         self.setting_flag_dynamic(format!("mcp.consent.{conversation_id}"), false)
@@ -11031,6 +11084,28 @@ impl Store {
         .await
     }
 
+    /// The active run of one conversation, if there is one.
+    ///
+    /// A bot works through wakes and through the scheduled tasks its own
+    /// conversations own. Both are runs in the bot's conversation, so this one
+    /// lookup finds whatever the bot is doing right now.
+    pub async fn active_run_for_conversation(
+        &self,
+        conversation_id: String,
+    ) -> Result<Option<RunRecord>, StoreError> {
+        self.call(move |connection| {
+            let id: Option<String> = connection
+                .query_row(
+                    "SELECT id FROM runs WHERE conversation_id=?1 AND status IN ('queued','streaming') ORDER BY created_at_ms DESC,id DESC LIMIT 1",
+                    [&conversation_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match id { Some(id) => load_run(connection, &id), None => Ok(None) }
+        })
+        .await
+    }
+
     pub async fn retry_run(&self, failed_run_id: String) -> Result<RunRecord, StoreError> {
         struct PriorRun {
             conversation_id: String,
@@ -12567,6 +12642,11 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
         if migrated == 37 {
             transaction.execute_batch(include_str!("../migrations/0038_run_thinking_level.sql"))?;
             migrated = 38;
+        }
+        if migrated == 38 {
+            transaction
+                .execute_batch(include_str!("../migrations/0039_bot_mcp_capabilities.sql"))?;
+            migrated = 39;
         }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
@@ -15484,6 +15564,10 @@ fn row_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotRecord> {
         model_connection_id: row.get(28)?,
         model_id: row.get(29)?,
         idle_wake_streak: row.get(30)?,
+        connection_problem: false,
+        connection_error: None,
+        running_work: false,
+        pending_question: false,
     })
 }
 

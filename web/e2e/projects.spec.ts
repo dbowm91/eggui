@@ -97,10 +97,13 @@ test('project settings save identity, instructions, and memory mode', async ({ p
   await page.goto('/');
   await expect(page.getByText('Projects', { exact: true })).toBeVisible();
 
-  await page.getByRole('button', { name: 'Create project' }).click();
-  await page.getByLabel('Project name').fill('Research desk');
+  const projectNameInput = page.getByLabel('Project name');
+  await expect(projectNameInput).toBeVisible();
+  await projectNameInput.fill('Research desk');
   await page.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(projectRow(page, 'Research desk')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Create project' })).toBeVisible();
+  await expect(page.getByLabel('Project name')).toHaveCount(0);
   await page.screenshot({ path: resolve(evidence, 'project-row.png'), fullPage: true });
 
   const [created] = await loadFolders(request);
@@ -157,6 +160,56 @@ test('project settings save identity, instructions, and memory mode', async ({ p
   await page.getByRole('dialog', { name: 'Project settings' }).getByRole('button', { name: 'Cancel' }).click();
   await expect(page.getByRole('dialog', { name: 'Project settings' })).toHaveCount(0);
   expect(consoleErrors).toEqual([]);
+});
+
+test('empty Projects area offers inline creation and hides an empty move group', async ({ page, request }) => {
+  await clearWorkspace(request);
+  const pinnedProject = await createProject(request, 'Pinned only');
+  const pinnedUpdate = await request.patch('/api/v1/folders/' + pinnedProject.id, { headers, data: { pinned: true } });
+  expect(pinnedUpdate.ok()).toBe(true);
+
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto('/');
+
+  const projectsSection = page.locator('section[aria-label="Projects"]');
+  await expect(projectsSection).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Projects', exact: true })).toHaveCount(0);
+  await expect(projectRow(page, 'Pinned only')).toBeVisible();
+  const form = projectsSection.locator('.folder-create-form');
+  const input = projectsSection.getByLabel('Project name');
+  const add = projectsSection.getByRole('button', { name: 'Add', exact: true });
+  await expect(input).toBeVisible();
+  await expect(add).toBeVisible();
+  await expect(form).toHaveCSS('flex-wrap', 'nowrap');
+  const inputBox = await input.boundingBox();
+  const addBox = await add.boundingBox();
+  expect(inputBox).not.toBeNull();
+  expect(addBox).not.toBeNull();
+  expect(inputBox!.x + inputBox!.width).toBeLessThanOrEqual(addBox!.x);
+  expect(inputBox!.y).toBeLessThan(addBox!.y + addBox!.height);
+  expect(addBox!.y).toBeLessThan(inputBox!.y + inputBox!.height);
+
+  await input.fill('Only unpinned project');
+  await add.click();
+  await expect(projectRow(page, 'Only unpinned project')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Create project' })).toBeVisible();
+  await expect(page.getByLabel('Project name')).toHaveCount(0);
+
+  const project = (await loadFolders(request)).find(folder => folder.name === 'Only unpinned project');
+  expect(project).toBeDefined();
+  const removed = await request.delete('/api/v1/folders/' + pinnedProject.id, { headers: { Origin: origin } });
+  expect(removed.status()).toBe(204);
+  const chat = await createConversationIn(request, project!.id);
+  await page.reload();
+
+  const row = projectRow(page, 'Only unpinned project');
+  await expect(row).toBeVisible();
+  await row.getByRole('button', { name: 'Only unpinned project', exact: true }).click();
+  const chatRow = row.locator('[data-conversation-id="' + chat.id + '"]').locator('..');
+  await chatRow.getByRole('button', { name: /^Actions for / }).click();
+  await expect(page.getByText('Move to project', { exact: true })).toHaveCount(0);
+  await expect(page.getByText('New Project', { exact: true })).toBeVisible();
+  await expect(page.getByRole('menuitem', { name: 'Remove from project', exact: true })).toBeVisible();
 });
 
 test('pinned projects mix with pinned chats and new chats start inside a project', async ({ page, request }) => {

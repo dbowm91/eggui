@@ -12,7 +12,6 @@
   import MessageBody from './MessageBody.svelte';
   import PluginWidget from './PluginWidget.svelte';
   import MessageSources from './MessageSources.svelte';
-  import ResearchBundleCard from './ResearchBundleCard.svelte';
   import ResearchPaperCard from './ResearchPaperCard.svelte';
   import WorkPanel from './WorkPanel.svelte';
   import CodingResultCard from '../coding/CodingResultCard.svelte';
@@ -35,6 +34,7 @@
   const gaps = $derived(app.messageGaps(message.content_json));
   const incomplete = $derived(app.messageIncomplete(message.content_json));
   const work = $derived(app.messageWork(message.content_json));
+  const hasResearchDetails = $derived(isAssistant && (researchBundles.length > 0 || gaps.length > 0));
   const codingResult = $derived(isAssistant ? app.messageCodingResult(message.content_json) : null);
   const codingArtifacts = $derived(isAssistant ? app.messageCodingArtifacts(message.content_json) : []);
   const documentParts = $derived(isAssistant ? app.messageDocuments(message.content_json) : []);
@@ -69,13 +69,15 @@
 >
   <time class="sr-only" datetime={new Date(message.created_at_ms).toISOString()}>{timestamp}</time>
 
-  {#if work}
+  {#if work || hasResearchDetails}
     <WorkPanel
-      durationMs={work.duration_ms}
-      reasoning={work.reasoning}
-      reasoningTruncated={work.reasoning_truncated}
-      events={work.events}
-      eventsTruncated={work.events_truncated}
+      durationMs={work?.duration_ms ?? null}
+      reasoning={work?.reasoning ?? ''}
+      reasoningTruncated={work?.reasoning_truncated ?? false}
+      events={work?.events ?? []}
+      eventsTruncated={work?.events_truncated ?? false}
+      researchBundles={isAssistant ? researchBundles : []}
+      gaps={isAssistant ? gaps : []}
     />
   {/if}
 
@@ -107,13 +109,6 @@
         {/each}
       </div>
     {/if}
-    {#if isAssistant && researchBundles.length}
-      <div class="message-bundles">
-        {#each researchBundles as bundle, index (index)}
-          <ResearchBundleCard {bundle} parallel={researchBundles.length > 1} />
-        {/each}
-      </div>
-    {/if}
     {#if isAssistant && pluginWidgets.length}
       <div class="message-plugins">
         {#each pluginWidgets as widget (widget.widget_id)}
@@ -131,19 +126,6 @@
       <p class="message-usage" role="note" title="Files whose excerpts were sent to the model for this answer.">
         {attachmentUsageLabel}
       </p>
-    {/if}
-    {#if isAssistant && gaps.length}
-      <section class="message-notice" aria-label="Evidence gaps">
-        <p class="message-notice-title">
-          <span class="message-notice-icon"><Info class="icon-sm" aria-hidden="true" /></span>
-          Evidence gaps
-        </p>
-        <ul class="message-notice-list" dir="auto">
-          {#each gaps as gap, index (index)}
-            <li>{gap}</li>
-          {/each}
-        </ul>
-      </section>
     {/if}
     {#if isAssistant && incomplete}
       <section class="message-notice" aria-label="Response incomplete">
@@ -247,12 +229,6 @@
 </article>
 
 <style>
-  .message-bundles {
-    display: grid;
-    gap: 10px;
-    margin-top: 12px;
-  }
-
   .message-artifacts,
   .message-documents {
     display: grid;
@@ -290,20 +266,6 @@
     display: flex;
     flex: 0 0 auto;
     color: var(--muted);
-  }
-
-  .message-notice-list {
-    display: grid;
-    gap: 4px;
-    margin: 0;
-    padding-left: 18px;
-    color: var(--muted);
-    font-size: 13px;
-    line-height: 1.5;
-  }
-
-  .message-notice-list li {
-    overflow-wrap: anywhere;
   }
 
   .message-notice-text {

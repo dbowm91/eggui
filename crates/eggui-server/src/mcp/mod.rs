@@ -38,6 +38,7 @@ use std::{
 use eggui_store::{McpToolMetadataRow, Store, StoreError};
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use client::{CallOutcome, ClientHandle, McpClientError, ToolDescriptor};
@@ -50,6 +51,14 @@ use metadata::{ToolState, metadata_hash};
 pub const MAX_MCP_CALLS_PER_RUN: u32 = 12;
 /// Per-run wall clock measured from the first accepted MCP call.
 pub const MCP_RUN_WALL_CLOCK_MS: i64 = 10 * 60 * 1000;
+
+/// Compact JSON serialization used for parameter-bound bot approvals. serde_json
+/// Values serialize with deterministic object-key ordering in this build.
+pub fn canonical_arguments(arguments: &Value) -> (String, String) {
+    let serialized = serde_json::to_string(arguments).unwrap_or_else(|_| "{}".to_owned());
+    let hash = format!("{:x}", Sha256::digest(serialized.as_bytes()));
+    (serialized, hash)
+}
 /// Two calls in flight per server. A third waits for a permit.
 const SERVER_PERMITS: usize = 2;
 /// Discovery during a run is bounded so a black-hole server cannot stall a
@@ -104,6 +113,7 @@ pub struct McpRunTool {
     pub server_id: String,
     pub server_name: String,
     pub tool_name: String,
+    pub metadata_hash: String,
     pub description: String,
     pub input_schema: Value,
 }
@@ -218,6 +228,10 @@ struct Inner {
     /// The global kill switch, mirrored in memory so an in-flight run refuses
     /// the next call immediately rather than at the next run.
     enabled: AtomicBool,
+    /// Serializes the global MCP kill switch with every invocation/proposal.
+    execution_gate: tokio::sync::RwLock<()>,
+    /// Per-bot gates serialize approvals with pause and grant revocation.
+    bot_execution_gates: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
     available: bool,
     /// Runs currently advertising each server. A server is shut down only when
     /// the last run that used it ends; a second concurrent chat must not lose
@@ -291,6 +305,8 @@ impl McpHost {
                 config: RwLock::new(config),
                 states: tokio::sync::Mutex::new(states),
                 enabled: AtomicBool::new(enabled),
+                execution_gate: tokio::sync::RwLock::new(()),
+                bot_execution_gates: tokio::sync::Mutex::new(HashMap::new()),
                 available,
                 active_runs: std::sync::Mutex::new(HashMap::new()),
                 #[cfg(test)]
@@ -309,6 +325,22 @@ impl McpHost {
 
     pub fn set_kill_switch(&self, enabled: bool) {
         self.inner.enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Gate held by tool dispatches and owner-approved bot invocations. The
+    /// kill-switch route takes the write side before changing the switch.
+    pub fn execution_gate(&self) -> &tokio::sync::RwLock<()> {
+        &self.inner.execution_gate
+    }
+
+    /// A per-bot gate held across approval consumption and transport. Pause and
+    /// grant-revocation routes take the write side to fence in-flight actions.
+    pub async fn bot_execution_gate(&self, bot_id: &str) -> Arc<tokio::sync::RwLock<()>> {
+        let mut gates = self.inner.bot_execution_gates.lock().await;
+        gates
+            .entry(bot_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(())))
+            .clone()
     }
 
     pub fn servers(&self) -> Vec<ServerEntry> {
@@ -362,6 +394,9 @@ impl McpHost {
         }
         self.shutdown_server(id).await;
         if let Some(store) = self.inner.store.as_ref() {
+            store
+                .revoke_bot_mcp_server(id.to_owned(), now_ms(), "server_removed".into())
+                .await?;
             store.delete_mcp_server_metadata(id.to_owned()).await?;
         }
         self.inner.states.lock().await.remove(id);
@@ -479,16 +514,55 @@ impl McpHost {
         })
     }
 
-    /// The run-time discovery: only servers with an approved tool are
-    /// contacted, only approved-and-unchanged tools are advertised, and a
-    /// failure is a skipped server rather than a failed run.
+    /// Ordinary-chat discovery. Approved owner tools are advertised; the
+    /// conversation consent gate is enforced by the caller and executor.
     pub async fn run_tools(&self) -> McpRunState {
+        self.run_tools_for(None).await
+    }
+
+    /// Bot discovery intersects owner-approved MCP metadata with an explicit
+    /// grant for this bot and exact metadata hash. No grant means no server is
+    /// contacted and no tool is advertised.
+    pub async fn run_tools_for_bot(&self, bot_id: &str) -> McpRunState {
+        self.run_tools_for(Some(bot_id)).await
+    }
+
+    async fn run_tools_for(&self, bot_id: Option<&str>) -> McpRunState {
+        let _execution_guard = self.inner.execution_gate.read().await;
         let mut state = McpRunState::default();
         if !self.kill_switch() {
             return state;
         }
+        let grants = if let Some(bot_id) = bot_id {
+            let Some(store) = self.inner.store.as_ref() else {
+                return state;
+            };
+            if store
+                .bot_capabilities_paused(bot_id.to_owned())
+                .await
+                .unwrap_or(true)
+            {
+                return state;
+            }
+            match store.list_bot_mcp_grants(bot_id.to_owned()).await {
+                Ok(grants) => grants,
+                Err(_) => return state,
+            }
+        } else {
+            Vec::new()
+        };
         let approved = self.approved_servers().await;
         for id in approved {
+            if !self.kill_switch() {
+                return McpRunState::default();
+            }
+            if let Some(bot_id) = bot_id
+                && !grants.iter().any(|grant| {
+                    grant.bot_id == bot_id && grant.server_id == id && grant.revoked_at_ms.is_none()
+                })
+            {
+                continue;
+            }
             let Some(entry) = self.entry(&id) else {
                 continue;
             };
@@ -505,15 +579,37 @@ impl McpHost {
                 if !tool.state.allowed() {
                     continue;
                 }
+                if let Some(bot_id) = bot_id
+                    && !grants.iter().any(|grant| {
+                        grant.bot_id == bot_id
+                            && grant.server_id == entry.id
+                            && grant.tool_name == tool.name
+                            && grant.metadata_hash == tool.metadata_hash
+                            && grant.revoked_at_ms.is_none()
+                    })
+                {
+                    continue;
+                }
+                let mut description = advertise_description(&entry.name, &tool.description);
+                if bot_id.is_some() {
+                    description = format!(
+                        "{description} Bot MCP calls create a single-use owner approval; they are never executed by an unattended wake."
+                    );
+                    description.truncate(2048);
+                }
                 state.advertised.push(McpRunTool {
                     namespaced,
                     server_id: entry.id.clone(),
                     server_name: entry.name.clone(),
                     tool_name: tool.name,
-                    description: advertise_description(&entry.name, &tool.description),
+                    metadata_hash: tool.metadata_hash,
+                    description,
                     input_schema: tool.input_schema,
                 });
             }
+        }
+        if !self.kill_switch() {
+            return McpRunState::default();
         }
         state
     }

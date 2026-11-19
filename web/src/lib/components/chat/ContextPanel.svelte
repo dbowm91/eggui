@@ -365,17 +365,22 @@
             <input
               type="checkbox"
               aria-describedby="conversation-mcp-help"
-              checked={app.mcpConsent}
-              disabled={!app.online || app.mcpConsentLoading}
+              checked={!bot && app.mcpConsent}
+              disabled={!app.online || app.mcpConsentLoading || Boolean(bot)}
               onchange={(event) => void app.toggleMcpConsent((event.currentTarget as HTMLInputElement).checked)}
             />
             <span>Let the model use MCP tools</span>
           </label>
-          <p class="hint" id="conversation-mcp-help">
-            Off in a new chat. Turning it on lets this conversation use the MCP tools you
-            approved in Settings → Tools. A tool result is untrusted data, and a new chat asks
-            again.
-          </p>
+          {#if bot}
+            <p class="hint" id="conversation-mcp-help">
+              MCP tools are unavailable in bot runs until per-bot grants and owner approvals are implemented.
+            </p>
+          {:else}
+            <p class="hint" id="conversation-mcp-help">
+              On by default for new chats. Turn this off to block this conversation from using MCP tools
+              approved in Settings → Tools. Tool results are untrusted data.
+            </p>
+          {/if}
           {#if app.enabledPlugins.length}
             <ul class="context-plugin-list" aria-label="Enabled plugins">
               {#each app.enabledPlugins as plugin (plugin.id)}

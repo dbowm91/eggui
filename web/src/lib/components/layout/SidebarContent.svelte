@@ -10,7 +10,6 @@
     ChevronUp,
     Folder,
     FolderMinus,
-    FolderPlus,
     LayoutList,
     Library,
     LoaderCircle,
@@ -57,6 +56,7 @@
   let profileTrigger: HTMLElement | null = null;
 
   const recents = $derived(app.recentConversations);
+  const unpinnedProjects = $derived(app.unpinnedProjects);
   const visible = $derived(visibleRecents(recents, recentsExpanded));
   const hasMore = $derived(recents.length > RECENT_VISIBLE_LIMIT);
   const atLoadCap = $derived(app.conversations.length >= RECENT_LOAD_LIMIT);
@@ -93,6 +93,7 @@
     await app.createFolder(folderName);
     folderName = '';
     folderInputOpen = false;
+    app.openSidebarSection('projects');
   }
 
   async function createProjectAndMove(event: SubmitEvent, conversationId: string) {
@@ -172,12 +173,14 @@
             <DropdownMenu.Separator class="menu-separator" />
           {/if}
           <DropdownMenu.Group>
-            <DropdownMenu.GroupHeading class="menu-label">Move to project</DropdownMenu.GroupHeading>
-            {#each app.folders.filter(folder => folder.id !== item.folder_id) as folder (folder.id)}
-              <DropdownMenu.Item class="menu-item" onclick={() => void app.moveConversationToFolder(item.id, folder.id)}>
-                <Folder class="icon-sm" aria-hidden="true" /> {folder.name}
-              </DropdownMenu.Item>
-            {/each}
+            {#if app.folders.some(folder => folder.id !== item.folder_id)}
+              <DropdownMenu.GroupHeading class="menu-label">Move to project</DropdownMenu.GroupHeading>
+              {#each app.folders.filter(folder => folder.id !== item.folder_id) as folder (folder.id)}
+                <DropdownMenu.Item class="menu-item" onclick={() => void app.moveConversationToFolder(item.id, folder.id)}>
+                  <Folder class="icon-sm" aria-hidden="true" /> {folder.name}
+                </DropdownMenu.Item>
+              {/each}
+            {/if}
             <DropdownMenu.GroupHeading class="menu-label">New Project</DropdownMenu.GroupHeading>
             <form class="menu-project-create" onsubmit={(event) => void createProjectAndMove(event, item.id)}>
               <input
@@ -322,6 +325,21 @@
   <BotSidebarRow {bot} />
 {/snippet}
 
+{#snippet projectCreateForm()}
+  <form class="inline-actions folder-create-form" onsubmit={createFolder}>
+    <input
+      class="input"
+      bind:value={folderName}
+      bind:this={folderInputEl}
+      maxlength="80"
+      placeholder="Project name"
+      aria-label="Project name"
+      required
+    />
+    <Button variant="secondary" size="sm" type="submit">Add</Button>
+  </form>
+{/snippet}
+
 <div class="sidebar-content">
   <div class="sidebar-body">
     <div class="sidebar-primary">
@@ -390,37 +408,33 @@
       </SidebarSection>
     {/if}
 
-    <SidebarSection
-      id="{scope}-projects"
-      title="Projects"
-      open={app.sidebarSections.projects}
-      ontoggle={() => app.toggleSidebarSection('projects')}
-    >
-      {#snippet action()}
-        <button type="button" aria-label="Create project" title="Create project" onclick={() => void toggleFolderForm()}>
-          <FolderPlus class="icon-sm" aria-hidden="true" />
-        </button>
-      {/snippet}
-      {#if folderInputOpen}
-        <form class="inline-actions folder-create-form" onsubmit={createFolder}>
-          <input
-            class="input"
-            bind:value={folderName}
-            bind:this={folderInputEl}
-            maxlength="80"
-            placeholder="Project name"
-            aria-label="Project name"
-            required
-          />
-          <Button variant="secondary" type="submit">Add</Button>
-        </form>
-      {/if}
-      <ul class="project-list">
-        {#each app.unpinnedProjects as folder (folder.id)}
-          {@render projectRow(folder)}
-        {/each}
-      </ul>
-    </SidebarSection>
+    {#if unpinnedProjects.length}
+      <SidebarSection
+        id="{scope}-projects"
+        title="Projects"
+        open={app.sidebarSections.projects}
+        ontoggle={() => app.toggleSidebarSection('projects')}
+      >
+        {#snippet action()}
+          <button type="button" aria-label="Create project" title="Create project" onclick={() => void toggleFolderForm()}>
+            <Plus class="icon-sm" aria-hidden="true" />
+          </button>
+        {/snippet}
+        {#if folderInputOpen}
+          {@render projectCreateForm()}
+        {/if}
+        <ul class="project-list">
+          {#each unpinnedProjects as folder (folder.id)}
+            {@render projectRow(folder)}
+          {/each}
+        </ul>
+      </SidebarSection>
+    {:else if !app.booting}
+      <section class="sidebar-section sidebar-projects-empty" aria-label="Projects">
+        <p class="sidebar-label"><span>Projects</span></p>
+        {@render projectCreateForm()}
+      </section>
+    {/if}
 
     {#if recents.length}
       <SidebarSection

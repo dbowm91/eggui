@@ -117,6 +117,12 @@ test('sidebar width drags, clamps, persists, and resets', async ({ page, request
 test('sections collapse independently and remember their state', async ({ page, request }) => {
   await mkdir(evidence, { recursive: true });
   await clearConversations(request);
+  const existingFolders = await (await request.get('/api/v1/folders')).json() as Array<{ id: string }>;
+  for (const folder of existingFolders) {
+    await request.delete(`/api/v1/folders/${folder.id}`, { headers: { Origin: origin } });
+  }
+  const projectResponse = await request.post('/api/v1/folders', { headers, data: { name: 'Sidebar section fixture' } });
+  expect(projectResponse.status()).toBe(201);
   const seeded = await seedConversations(request, 1);
 
   await page.setViewportSize({ width: 1280, height: 900 });
@@ -232,7 +238,9 @@ test('fresh sidebars hide empty sections and keep destinations under search', as
   // A fresh install has no Pinned and no empty Recents section.
   await expect(page.locator('section[aria-label="Pinned conversations"]')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Recents', exact: true })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Projects', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Projects', exact: true })).toHaveCount(0);
+  const emptyProjects = page.locator('section[aria-label="Projects"]');
+  await expect(emptyProjects.getByLabel('Project name')).toBeVisible();
 
   // Library, Scheduled, Notifications and Show archive sit between search and the sections.
   const nav = page.locator('.sidebar-nav');
@@ -244,7 +252,7 @@ test('fresh sidebars hide empty sections and keep destinations under search', as
   expect(await page.evaluate(() => {
     const searchEl = document.querySelector('.sidebar-search');
     const navEl = document.querySelector('.sidebar-nav');
-    const projects = document.querySelector('#sidebar-projects-content');
+    const projects = document.querySelector('section[aria-label="Projects"]');
     if (!searchEl || !navEl || !projects) return false;
     const afterSearch = Boolean(searchEl.compareDocumentPosition(navEl) & Node.DOCUMENT_POSITION_FOLLOWING);
     const beforeSections = Boolean(navEl.compareDocumentPosition(projects) & Node.DOCUMENT_POSITION_FOLLOWING);

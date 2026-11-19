@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, waitFor } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import MessageList from './MessageList.svelte';
 import { app } from '../../app-state.svelte';
@@ -160,6 +160,46 @@ afterEach(() => {
   app.runFinishedAt = null;
   clearWidgetHtmlCache();
   vi.restoreAllMocks();
+});
+
+describe('MessageList research details', () => {
+  it('keeps research bundles and evidence gaps inside the collapsed Worked disclosure', async () => {
+    const content = JSON.stringify([
+      { type: 'text', text: 'Here is the concise answer.' },
+      {
+        type: 'research_bundle',
+        bundle_id: 'bundle-1',
+        question: 'What did the sources establish?',
+        tier: 'standard',
+        summary: 'Two reliable sources support the same conclusion.',
+        claims: [],
+        sources: [],
+        coverage: [],
+        gaps: [],
+        source_count: 2,
+        elapsed_ms: 1_250
+      },
+      { type: 'gaps', items: ['No independent replication was located.'] }
+    ]);
+    app.conversationDetail = detail([assistantMessage(content)]);
+
+    const { container } = render(MessageList);
+    const workPanel = container.querySelector('.work-panel') as HTMLDetailsElement | null;
+
+    expect(container.querySelector('.message-bubble')?.textContent).toContain('Here is the concise answer.');
+    expect(container.querySelector('.message-bundles')).toBeNull();
+    expect(container.querySelector('.message-notice[aria-label="Evidence gaps"]')).toBeNull();
+    expect(workPanel).not.toBeNull();
+    expect(workPanel?.open).toBe(false);
+    expect(workPanel?.querySelector('.research-bundle')).not.toBeNull();
+    expect(workPanel?.querySelector('[aria-label="Evidence gaps"]')).not.toBeNull();
+
+    await fireEvent.click(workPanel!.querySelector('summary')!);
+
+    expect(workPanel?.open).toBe(true);
+    expect(workPanel?.textContent).toContain('No independent replication was located.');
+    expect(workPanel?.textContent).toContain('Two reliable sources support the same conclusion.');
+  });
 });
 
 describe('MessageList one mount per widget per run', () => {

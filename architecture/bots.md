@@ -250,8 +250,15 @@ owner can pin a known id. Clearing the pair returns the bot to the `no_model`
 skip; a wake never supplies its own model.
 
 The wake brief is bounded: identity and standing instructions, the trigger and
-its reason, open loops, remaining budget, and one rule — do only what is due,
+its reason, open loops, remaining budget, and one rule - do only what is due,
 then schedule the next wake or stop.
+
+The brief is stored as the wake run's `user` message, so the model reads it as
+its instructions. The chat does not show it: a bot's conversation runs for
+months, and a long, repeated context block on every wake would bury the
+owner's own turns. The marker `[bot-wake-brief]` on the first line is the one
+predicate the server uses, and the web filters on the same marker. The brief
+stays in the transcript the model reads.
 
 Memory M009: the brief is composed from one `build_bot_context` call, and the
 memory snapshot of exactly the block inside it is persisted as the run's

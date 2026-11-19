@@ -377,7 +377,8 @@ export type ToolCategoryName =
   | 'workspace'
   | 'browser'
   | 'mcp'
-  | 'plugins';
+  | 'plugins'
+  | 'questions';
 export type ToolCapabilityName = 'read' | 'write' | 'execute' | 'network' | 'egress';
 export type ToolSurfaceName = 'chat' | 'scheduled' | 'bot' | 'deep_research';
 export type ToolRow = {
@@ -770,6 +771,18 @@ export type BotRecord = {
    */
   model_connection_id?: string | null;
   model_id?: string | null;
+  /**
+   * The bot's newest wake failed on its provider connection. The sidebar shows
+   * a warning symbol for it. Optional so a web build still renders against a
+   * server that does not model it yet.
+   */
+  connection_problem?: boolean;
+  /** The provider error code behind that failure. */
+  connection_error?: string | null;
+  /** The bot has work in flight: a wake, or a scheduled task run in its chat. */
+  running_work?: boolean;
+  /** The bot asked the owner a question and is waiting for the answer. */
+  pending_question?: boolean;
 };
 /**
  * Bots M004: the continuity payload behind the Settings memory panel. It is
@@ -839,6 +852,31 @@ export type BotPatch = Partial<
     | 'model_id'
   >
 >;
+export type BotMcpAvailableTool = { server_id: string; server_name: string; tool_name: string; metadata_hash: string };
+export type BotMcpToolGrant = {
+  id: string; bot_id: string; server_id: string; tool_name: string; metadata_hash: string;
+  granted_at_ms: number; revoked_at_ms: number | null;
+};
+export type BotMcpApproval = {
+  id: string; bot_id: string; server_id: string; tool_name: string; metadata_hash: string;
+  arguments: Record<string, unknown>; arguments_hash: string; requesting_run_id: string;
+  status: string; created_at_ms: number; expires_at_ms: number;
+};
+export type BotMcpAudit = {
+  id: number; bot_id: string; capability: string; server_id: string | null; tool_name: string;
+  arguments_hash: string | null; run_id: string | null; approval_id: string | null;
+  decision: 'allowed' | 'denied' | 'expired' | 'revoked'; reason: string; created_at_ms: number;
+};
+export type BotMcpCapabilities = {
+  capabilities_paused: boolean; global_mcp_enabled: boolean; actions_today: number;
+  actions_per_local_day: number; available_tools: BotMcpAvailableTool[];
+  grants: BotMcpToolGrant[]; pending_approvals: BotMcpApproval[]; audit: BotMcpAudit[];
+};
+export type BotMcpExecution = {
+  status: 'executed'; server_id: string; tool_name: string; requesting_run_id: string;
+  content_text: string; structured: unknown; truncated: boolean; is_error: boolean;
+};
+
 export type BotUsageDay = {
   day: string;
   input_tokens: number;
@@ -1005,7 +1043,7 @@ export type MemoryClearResult = { cleared: number };
 export type MemoryRebuildResult = { rebuilt: boolean };
 export type PortableBundle = { format_version: number; sha256: string; data: Record<string, unknown> };
 export type Run = { id: string; conversation_id: string; branch_id: string; parent_message_id: string | null; model_connection_id: string; model_id: string; status: 'queued' | 'streaming' | 'completed' | 'cancelled' | 'failed' | 'interrupted'; last_sequence: number; partial_text: string; partial_reasoning: string; instructions_snapshot?: string | null; project_instructions_snapshot?: string | null; thinking_level?: string | null; created_at_ms: number; updated_at_ms: number };
-export type GenerationEvent = { version: number; run_id: string; sequence: number; event: { type: 'text_delta'; text: string } | { type: 'reasoning_delta'; text: string } | { type: 'usage'; input_tokens: number | null; output_tokens: number | null } | { type: 'tool_calls_ready'; calls: { id: string; name: string; arguments: string }[] } | { type: 'tool_activity'; phase: string; label: string; evidence_id?: string | null; aspect_id?: string | null } | { type: 'attachment_grounding'; items: { alias: string; attachment_id: string; name: string; page_start?: number; page_end?: number }[] } | { type: 'widget_ready'; widget_id: string; plugin_id: string; resource_uri: string; tool_call_id: string; tool_name: string; input: Record<string, unknown>; content_text: string; structured_content: unknown; meta: Record<string, unknown>; ui_meta: { prefers_border?: boolean; domain?: string; csp?: unknown } } | { type: 'completed'; finish_reason: string | null; final_text?: string; research_paper?: ResearchPaper; gaps?: string[] } | { type: 'cancelled' } | { type: 'failed'; code: string; message: string } | { type: 'interrupted' } };
+export type GenerationEvent = { version: number; run_id: string; sequence: number; event: { type: 'text_delta'; text: string } | { type: 'reasoning_delta'; text: string } | { type: 'usage'; input_tokens: number | null; output_tokens: number | null } | { type: 'tool_calls_ready'; calls: { id: string; name: string; arguments: string }[] } | { type: 'tool_activity'; phase: string; label: string; evidence_id?: string | null; aspect_id?: string | null } | { type: 'question_ready'; question_id: string; conversation_id: string; questions: PendingQuestion[] } | { type: 'attachment_grounding'; items: { alias: string; attachment_id: string; name: string; page_start?: number; page_end?: number }[] } | { type: 'widget_ready'; widget_id: string; plugin_id: string; resource_uri: string; tool_call_id: string; tool_name: string; input: Record<string, unknown>; content_text: string; structured_content: unknown; meta: Record<string, unknown>; ui_meta: { prefers_border?: boolean; domain?: string; csp?: unknown } } | { type: 'completed'; finish_reason: string | null; final_text?: string; research_paper?: ResearchPaper; gaps?: string[] } | { type: 'cancelled' } | { type: 'failed'; code: string; message: string } | { type: 'interrupted' } };
 
 export class ApiRequestError extends Error {
   readonly status: number;
@@ -1077,11 +1115,11 @@ export async function exportBundle(): Promise<PortableBundle> { return request('
 export async function importBundle(bundle: PortableBundle, mode: 'merge' | 'replace', dry_run: boolean): Promise<{ preview: { conversations: number; branches: number; messages: number; runs: number; existing_id_conflicts: number }; imported: boolean }> {
   return request('/api/v1/import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ bundle, mode, dry_run }) });
 }
-export async function createConversation(folderId?: string): Promise<Conversation> {
+export async function createConversation(folderId?: string, mcpConsent = true): Promise<Conversation> {
   return request('/api/v1/conversations', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: folderId ? JSON.stringify({ folder_id: folderId }) : '{}'
+    body: JSON.stringify({ ...(folderId ? { folder_id: folderId } : {}), mcp_consent: mcpConsent })
   });
 }
 export async function conversation(id: string): Promise<ConversationDetail> { return request(`/api/v1/conversations/${encodeURIComponent(id)}`); }
@@ -1153,6 +1191,53 @@ export async function deleteConversation(id: string, deleteDerivedMemories = fal
   const query = `?delete_derived_memories=${deleteDerivedMemories ? 'true' : 'false'}`;
   return request(`/api/v1/conversations/${encodeURIComponent(id)}${query}`, { method: 'DELETE' });
 }
+/** Questions M001: one structured question the agent asked. */
+export type QuestionOption = { id: string; label: string };
+export type PendingQuestion = {
+  id: string;
+  prompt: string;
+  options: QuestionOption[];
+  allow_freeform: boolean;
+  allow_skip: boolean;
+};
+/** The owner's answer to one question. */
+export type QuestionAnswer = {
+  question_id: string;
+  option_id?: string | null;
+  text?: string | null;
+  skipped: boolean;
+};
+/** One pending question set a run is waiting on. */
+export type QuestionSet = {
+  id: string;
+  run_id: string;
+  conversation_id: string;
+  questions: PendingQuestion[];
+  created_at_ms: number;
+};
+
+/** Questions M001: the pending questions of one conversation. */
+export async function conversationQuestions(conversationId: string): Promise<QuestionSet[]> {
+  const response = await request<{ questions: QuestionSet[] }>(
+    `/api/v1/conversations/${encodeURIComponent(conversationId)}/questions`
+  );
+  return response.questions ?? [];
+}
+
+/** Questions M001: read one pending question set. */
+export async function question(questionId: string): Promise<QuestionSet> {
+  return request(`/api/v1/questions/${encodeURIComponent(questionId)}`);
+}
+
+/** Questions M001: answer a pending question set and wake the run. */
+export async function answerQuestion(questionId: string, answers: QuestionAnswer[]): Promise<void> {
+  await request(`/api/v1/questions/${encodeURIComponent(questionId)}/answer`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ answers })
+  });
+}
+
 export async function latestRun(id: string): Promise<Run | null> { return request(`/api/v1/conversations/${encodeURIComponent(id)}/latest-run`); }
 
 // Scheduled tasks M001. All mutations stay JSON; no new raw-body route exists.
@@ -1227,6 +1312,9 @@ export async function tempIncreaseBot(id: string, extra: number): Promise<BotRec
 export async function botUsage(id: string, days?: number): Promise<BotUsageDay[]> {
   const query = days === undefined ? '' : `?days=${encodeURIComponent(String(days))}`;
   return request(`/api/v1/bots/${encodeURIComponent(id)}/usage${query}`);
+}
+export async function stopBot(id: string): Promise<BotRecord> {
+  return request(`/api/v1/bots/${encodeURIComponent(id)}/stop`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
 }
 export async function pauseBot(id: string): Promise<BotRecord> {
   return request(`/api/v1/bots/${encodeURIComponent(id)}/pause`, { method: 'POST' });
@@ -1637,6 +1725,32 @@ export async function updateTool(id: string, enabled: boolean): Promise<ToolRow>
   });
 }
 export async function resetTools(): Promise<ToolList> { return request('/api/v1/tools/reset', { method: 'POST' }); }
+/** Bots M005: per-bot grants and exact-parameter MCP approvals. */
+export async function botMcpCapabilities(id: string): Promise<BotMcpCapabilities> {
+  return request('/api/v1/bots/' + encodeURIComponent(id) + '/mcp-capabilities');
+}
+export async function setBotMcpCapabilitiesPaused(id: string, capabilitiesPaused: boolean): Promise<{ capabilities_paused: boolean }> {
+  return request('/api/v1/bots/' + encodeURIComponent(id) + '/mcp-capabilities', {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ capabilities_paused: capabilitiesPaused })
+  });
+}
+export async function grantBotMcpTool(id: string, serverId: string, toolName: string): Promise<BotMcpToolGrant> {
+  return request('/api/v1/bots/' + encodeURIComponent(id) + '/mcp-grants', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ server_id: serverId, tool_name: toolName })
+  });
+}
+export async function revokeBotMcpGrant(id: string, grantId: string): Promise<void> {
+  await request<void>('/api/v1/bots/' + encodeURIComponent(id) + '/mcp-grants/' + encodeURIComponent(grantId), { method: 'DELETE' });
+}
+export async function approveBotMcpApproval(id: string, approvalId: string): Promise<BotMcpExecution> {
+  return request('/api/v1/bots/' + encodeURIComponent(id) + '/mcp-approvals/' + encodeURIComponent(approvalId) + '/approve', { method: 'POST' });
+}
+export async function denyBotMcpApproval(id: string, approvalId: string): Promise<{ status: string }> {
+  return request('/api/v1/bots/' + encodeURIComponent(id) + '/mcp-approvals/' + encodeURIComponent(approvalId) + '/deny', { method: 'POST' });
+}
+
 export async function mcpList(): Promise<McpPayload> { return request('/api/v1/mcp'); }
 export async function addMcpServer(input: McpServerInput): Promise<McpPayload> {
   return request('/api/v1/mcp/servers', {

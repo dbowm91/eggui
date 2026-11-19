@@ -1,9 +1,9 @@
 <script lang="ts">
-  import { BookOpenCheck, ChevronRight } from '@lucide/svelte';
+  import { ChevronRight } from '@lucide/svelte';
   import type { ResearchBundlePart } from '../../api';
   import { formatDuration } from '../../format';
 
-  let { bundle, parallel = false }: { bundle: ResearchBundlePart; parallel?: boolean } = $props();
+  let { bundle }: { bundle: ResearchBundlePart } = $props();
 
   const sourceCount = $derived(bundle.source_count || bundle.sources.length);
   const tierLabel = $derived(bundle.tier === 'thorough' ? 'Thorough' : 'Standard');
@@ -23,19 +23,11 @@
   }
 </script>
 
-<section class="research-bundle" aria-label="Research bundle: {bundle.question || 'evidence bundle'}">
+<section class="research-bundle" aria-label="Research details: {bundle.aspect || bundle.question || 'evidence bundle'}">
   <header class="bundle-header">
-    <span class="bundle-icon" aria-hidden="true"><BookOpenCheck class="icon-sm" /></span>
-    <span class="bundle-title">Research bundle</span>
-    <span class="badge badge--accent bundle-tier">{tierLabel}</span>
-    {#if bundle.aspect}
-      <span class="bundle-aspect" dir="auto">{bundle.aspect}</span>
-    {/if}
-    {#if parallel}
-      <span class="badge bundle-parallel" title="One of several parallel evidence bundles">Parallel</span>
-    {/if}
+    <span class="bundle-title" dir="auto">{bundle.aspect || bundle.question || 'Research findings'}</span>
     <span class="bundle-meta">
-      {formatDuration(bundle.elapsed_ms)} · {sourceCount} {sourceCount === 1 ? 'source' : 'sources'}
+      {tierLabel} · {formatDuration(bundle.elapsed_ms)} · {sourceCount} {sourceCount === 1 ? 'source' : 'sources'}
     </span>
   </header>
 
@@ -139,15 +131,10 @@
 <style>
   .research-bundle {
     display: grid;
-    gap: 10px;
-    max-width: 720px;
-    border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--border));
-    border-radius: var(--radius-md);
-    background:
-      linear-gradient(135deg, color-mix(in srgb, var(--accent) 6%, transparent), transparent 65%),
-      var(--surface);
+    gap: 7px;
+    min-width: 0;
     color: var(--text);
-    padding: 13px 14px;
+    padding: 0;
   }
 
   .bundle-header {
@@ -157,33 +144,11 @@
     gap: 7px;
   }
 
-  .bundle-icon {
-    display: flex;
-    flex: 0 0 auto;
-    color: var(--accent);
-  }
-
   .bundle-title {
-    font-size: 13px;
-    font-weight: 650;
-  }
-
-  .bundle-tier {
-    min-height: 20px;
-    padding: 1px 7px;
-    font-size: 11px;
-  }
-
-  .bundle-aspect {
-    color: var(--muted);
+    color: var(--text);
     font-size: 12px;
+    font-weight: 650;
     overflow-wrap: anywhere;
-  }
-
-  .bundle-parallel {
-    min-height: 20px;
-    padding: 1px 7px;
-    font-size: 11px;
   }
 
   .bundle-meta {

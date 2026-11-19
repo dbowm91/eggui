@@ -16,6 +16,7 @@ vi.mock('./api', async importOriginal => {
 
 import * as api from './api';
 import { scheduledState } from './scheduled-state.svelte';
+import { toasts } from './toasts.svelte';
 import type { NotificationRecord, ScheduledTask, ScheduledTaskRun } from './api';
 
 function notification(overrides: Partial<NotificationRecord> = {}): NotificationRecord {
@@ -198,12 +199,30 @@ describe('task selection', () => {
     expect(scheduledState.runs).toHaveLength(0);
   });
 
-  it('loads the task that owns a conversation for the in-chat banner', async () => {
+  it('loads the task that owns a conversation for the in-chat toast', async () => {
     vi.mocked(api.scheduledTasks).mockResolvedValue([task()]);
     await scheduledState.loadForConversation('conv-1');
     expect(api.scheduledTasks).toHaveBeenCalledWith('conv-1');
     expect(scheduledState.conversationTask?.id).toBe('task-1');
     await scheduledState.loadForConversation(null);
     expect(scheduledState.conversationTask).toBeNull();
+  });
+
+  it('raises one toast for a task that appears while its chat is open', async () => {
+    toasts.clear();
+    // A task that was already attached when the chat opened is not announced.
+    vi.mocked(api.scheduledTasks).mockResolvedValue([task()]);
+    await scheduledState.loadForConversation('conv-toast');
+    expect(toasts.items).toHaveLength(0);
+    // A task created while the chat is open raises a toast, never a banner.
+    vi.mocked(api.scheduledTasks).mockResolvedValue([task({ id: 'task-2' })]);
+    await scheduledState.loadForConversation('conv-toast');
+    expect(toasts.items).toHaveLength(1);
+    expect(toasts.items[0].message).toContain('Scheduled task');
+    expect(toasts.items[0].message).toContain('next run');
+    // The same task is not announced twice.
+    await scheduledState.loadForConversation('conv-toast');
+    expect(toasts.items).toHaveLength(1);
+    toasts.clear();
   });
 });

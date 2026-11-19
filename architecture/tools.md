@@ -29,6 +29,7 @@ the prefix that dynamically discovered tools share.
 | `research` | Search | Network | chat, scheduled, bot | on | search ready, subagent | `web_search_enabled` |
 | `memory_search` | Memory | Read | chat, scheduled, bot | on | memory policy | `memory_enabled` |
 | `schedule_task` | Scheduling | Write | chat, bot, deep research | on | task creation allowed | — |
+| `ask_question` | Questions | Execute | chat, bot | on | — | — |
 | `notify_owner` | Scheduling | Write | scheduled, bot | on | notifications on | — |
 | `list_attachments` | Attachments | Read | chat | on | listable attachment | `attachment_tools_enabled` |
 | `search_attachments` | Attachments | Read | chat | on | ready extraction | `attachment_tools_enabled` |
@@ -166,6 +167,42 @@ Eggsearch or start a VM.
 requests follow the existing admission rules (HOST and ORIGIN). Errors are `400
 tool_id_invalid`, `404 tool_unknown`, `409 tool_unavailable` (enabling a tool whose
 milestone has not landed) and `500 store_error`. `/api/v1/settings` is unchanged.
+
+## The question flow
+
+`ask_question` is the one tool that parks a run. The agent calls it with one
+to five questions; the run waits until the owner answers, the run is stopped, or
+thirty minutes pass.
+
+The server owns the ids. A question gets `q1`, `q2`, … and its options get
+`q1o1`, `q1o2`, …, so an answer can never name a question that was not asked
+and an option id stays stable for the life of the set. A question always
+accepts a typed answer and is always skippable: the owner is never boxed into
+the agent's list, and a question that cannot be skipped is a question that can
+block a run forever.
+
+The pending set lives in a process-local registry, not in the database. The run
+that waits and the code that holds the answer are the same process, and a
+restart already reaps a running run as interrupted. Three routes read and write
+it:
+
+- `GET /api/v1/questions/{id}` returns one pending set. A client that
+  reconnected after missing the live event reads the card from here.
+- `POST /api/v1/questions/{id}/answer` takes `{"answers": [...]}`, validates
+  each answer against the question that was asked, and wakes the run. The
+  answers travel back to the model as the tool result, so the transcript never
+  grows a question message.
+- `GET /api/v1/conversations/{id}/questions` returns the pending sets of one
+  conversation. The sidebar reads the bot row instead, but the route is what a
+  reconnecting client uses.
+
+The card reaches a live client through the run's own event stream as a
+non-terminal `question_ready` event, so a client that is watching sees it
+without a second request.
+
+A scheduled task run cannot ask: nobody is watching it, so the question would
+only park the run until it timed out. A bot wake can ask, and the bot row in
+the sidebar marks the bot while it waits.
 
 ## Settings → Tools page
 

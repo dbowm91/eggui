@@ -29,6 +29,7 @@ pub enum ToolCategory {
     Browser,
     Mcp,
     Plugins,
+    Questions,
 }
 
 /// What a tool can do, for the Settings badge. This is documentation and UI,
@@ -392,6 +393,18 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
     },
     ToolSpec {
+        id: "ask_question",
+        name: "Ask the owner",
+        description: "Ask the owner one or more structured questions and wait for the answers.",
+        category: ToolCategory::Questions,
+        capability: CapabilityClass::Execute,
+        surfaces: SurfaceMask::CHAT.union(SurfaceMask::BOT),
+        default_enabled: true,
+        requirements: &[],
+        managed_by: None,
+        family_prefix: None,
+    },
+    ToolSpec {
         id: "notify_owner",
         name: "Notify the owner",
         description: "Queue one local notification from a scheduled or bot run.",
@@ -734,10 +747,9 @@ pub const CATALOG: &[ToolSpec] = &[
         description: "Tools from owner-added MCP servers (mcp__*).",
         category: ToolCategory::Mcp,
         capability: CapabilityClass::Egress,
-        // Ordinary chat only. Deep research never receives MCP tools, and a
-        // scheduled run does not either in this milestone; a bot run is chat
-        // plus bot and is refused at dispatch without an ADR-0020 grant.
-        surfaces: SurfaceMask::CHAT,
+        // Ordinary chat and explicitly granted bot runs. Deep research and
+        // scheduled runs never receive MCP tools.
+        surfaces: SurfaceMask::CHAT.union(SurfaceMask::BOT),
         default_enabled: true,
         requirements: &[Requirement::McpApproved],
         managed_by: None,

@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, env};
+use std::{collections::BTreeMap, env, time::Duration};
 
 use eggfetch_core::{Client, Timeout};
 use eggui_core::{GENERATION_EVENT_VERSION, GenerationEvent, GenerationEventKind, ToolCallReady};
@@ -116,6 +116,14 @@ pub struct ChatRequest {
     /// Omitted entirely when the caller did not choose one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// Retry a transient provider failure instead of ending the run.
+    ///
+    /// A bot wake sets this: nobody is watching it, so a provider that is
+    /// briefly busy must not end the bot's turn. An ordinary chat does not set
+    /// it: the owner is watching, sees the failure, and retries the response
+    /// by hand.
+    #[serde(default)]
+    pub retry_transient_failures: bool,
 }
 
 impl ChatRequest {
@@ -128,6 +136,7 @@ impl ChatRequest {
             tool_choice: None,
             next_sequence: None,
             reasoning_effort: None,
+            retry_transient_failures: false,
         }
     }
 }
@@ -466,44 +475,49 @@ async fn stream_chat_task(
         tool_choice,
         reasoning_effort: request.reasoning_effort.as_deref(),
     };
-    let request_builder = match client.post(endpoint.as_str()) {
-        Ok(builder) => builder
-            .header("Accept", "text/event-stream")
-            .header("Content-Type", "application/json")
-            .timeout(Timeout::from_secs(connection.timeout_seconds))
-            .json(&payload),
-        Err(_) => {
-            send_terminal(&sender, &run_id, 1, failed(ProviderError::InvalidProfile)).await;
-            return;
+    let session = if connection.send_opencode_session {
+        session_header_value(&conversation_id)
+    } else {
+        None
+    };
+    // A provider that is briefly unreachable must not end a bot's turn. The
+    // retry happens before the first byte of the stream is read, so it never
+    // duplicates output the model already sent. An ordinary chat does not
+    // retry: its owner sees the failure and retries the response by hand.
+    let mut attempt: u32 = 1;
+    let mut delay = PROVIDER_RETRY_BASE_DELAY;
+    let mut response = loop {
+        let result = tokio::select! {
+            _ = sender.closed() => return,
+            result = provider_request(
+                &client,
+                endpoint.as_str(),
+                &payload,
+                secret_value.as_deref(),
+                session.as_deref(),
+                connection.timeout_seconds,
+            ) => result,
+        };
+        match result {
+            Ok(response) => break response,
+            Err(error) => {
+                if !request.retry_transient_failures
+                    || attempt >= PROVIDER_RETRY_ATTEMPTS
+                    || !is_retryable(&error)
+                {
+                    send_terminal(&sender, &run_id, 1, failed(error)).await;
+                    return;
+                }
+                // The wait grows, so a struggling provider is not hammered.
+                tokio::select! {
+                    _ = sender.closed() => return,
+                    _ = tokio::time::sleep(delay) => {}
+                }
+                delay = (delay * 2).min(PROVIDER_RETRY_MAX_DELAY);
+                attempt += 1;
+            }
         }
     };
-    let mut builder = match request_builder {
-        Ok(builder) => builder,
-        Err(_) => {
-            send_terminal(&sender, &run_id, 1, failed(ProviderError::InvalidProfile)).await;
-            return;
-        }
-    };
-    if let Some(secret) = secret_value {
-        builder = builder.header("Authorization", &format!("Bearer {secret}"));
-    }
-    if connection.send_opencode_session
-        && let Some(session) = session_header_value(&conversation_id)
-    {
-        builder = builder.header("x-opencode-session", session);
-    }
-    let send = builder.send();
-    let mut response = tokio::select! {
-        _ = sender.closed() => return,
-        result = send => match result {
-            Ok(response) => response,
-            Err(error) => { send_terminal(&sender, &run_id, 1, failed(classify_transport(error))).await; return; }
-        }
-    };
-    if let Err(error) = check_status(response.status().as_u16()) {
-        send_terminal(&sender, &run_id, 1, failed(error)).await;
-        return;
-    }
     if !response
         .headers()
         .get("content-type")
@@ -903,6 +917,59 @@ fn secret(connection: &ProviderConnection) -> Result<Option<String>, ProviderErr
         .transpose()
 }
 
+/// How many times a provider request is tried before the run fails.
+const PROVIDER_RETRY_ATTEMPTS: u32 = 3;
+/// The first backoff wait. Each further wait doubles it.
+const PROVIDER_RETRY_BASE_DELAY: Duration = Duration::from_millis(750);
+/// The ceiling on one backoff wait.
+const PROVIDER_RETRY_MAX_DELAY: Duration = Duration::from_secs(8);
+
+/// True when a failed provider request is worth trying again.
+///
+/// A transport failure, a timeout, a rate limit and a server error are all
+/// transient: the provider is busy, not refusing. A rejected key, a forbidden
+/// key and a malformed response are not, and retrying them only delays the
+/// news the owner needs.
+fn is_retryable(error: &ProviderError) -> bool {
+    match error {
+        ProviderError::Transport | ProviderError::Timeout | ProviderError::RateLimited => true,
+        ProviderError::Upstream { status } => *status >= 500,
+        _ => false,
+    }
+}
+
+/// One provider request: build it, send it, and check the status.
+///
+/// The body is sent whole, so a failed attempt leaves nothing half-written
+/// for the next one to inherit.
+async fn provider_request(
+    client: &Client,
+    endpoint: &str,
+    payload: &WireChatRequest<'_>,
+    secret_value: Option<&str>,
+    session: Option<&str>,
+    timeout_seconds: u64,
+) -> Result<eggfetch_core::Response, ProviderError> {
+    let builder = client
+        .post(endpoint)
+        .map_err(|_| ProviderError::InvalidProfile)?
+        .header("Accept", "text/event-stream")
+        .header("Content-Type", "application/json")
+        .timeout(Timeout::from_secs(timeout_seconds))
+        .json(payload)
+        .map_err(|_| ProviderError::InvalidProfile)?;
+    let mut builder = builder;
+    if let Some(secret) = secret_value {
+        builder = builder.header("Authorization", &format!("Bearer {secret}"));
+    }
+    if let Some(session) = session {
+        builder = builder.header("x-opencode-session", session);
+    }
+    let response = builder.send().await.map_err(classify_transport)?;
+    check_status(response.status().as_u16())?;
+    Ok(response)
+}
+
 fn classify_transport(error: impl std::fmt::Display) -> ProviderError {
     if error.to_string().to_ascii_lowercase().contains("timeout") {
         ProviderError::Timeout
@@ -1253,6 +1320,104 @@ mod tests {
             .header(header::CONTENT_TYPE, "text/event-stream")
             .body(Body::from_stream(chunks))
             .unwrap()
+    }
+
+
+    /// Questions M001: a bot wake retries a rate-limited provider, because
+    /// nobody is watching it. An ordinary chat does not: its owner sees the
+    /// failure and retries the response by hand.
+    #[tokio::test]
+    async fn only_a_bot_request_retries_a_rate_limited_provider() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let counter = counter.clone();
+                async move {
+                    if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        return Response::builder()
+                            .status(429)
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+                    let chunks = vec![
+                        Ok::<_, Infallible>(Bytes::from_static(
+                            b"data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        )),
+                        Ok(Bytes::from_static(b"data: [DONE]\n\n")),
+                    ];
+                    Response::builder()
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from_stream(futures_util::stream::iter(chunks)))
+                        .unwrap()
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let provider = OpenAiCompatible::default();
+        let connection = ProviderConnection::from_input(crate::catalog::ConnectionInput {
+            name: "Flaky".into(),
+            base_url: format!("http://{address}/v1"),
+            models_url: None,
+            api_key_env: None,
+            api_key: None,
+            clear_credentials: false,
+            clear_models_url: false,
+            send_opencode_session: None,
+        })
+        .unwrap();
+        let request = |retry: bool| ChatRequest {
+            model: "flaky".into(),
+            messages: vec![ChatMessage {
+                role: "user".into(),
+                content: serde_json::json!("hello"),
+                ..Default::default()
+            }],
+            temperature: None,
+            tools: None,
+            tool_choice: None,
+            next_sequence: None,
+            reasoning_effort: None,
+            retry_transient_failures: retry,
+        };
+
+        // An ordinary chat: the rate limit ends the run and the owner retries.
+        let mut ordinary = provider
+            .stream_chat(
+                connection.clone(),
+                request(false),
+                "run-ordinary".into(),
+                "conversation-test".into(),
+            )
+            .unwrap();
+        assert!(
+            matches!(ordinary.recv().await.unwrap().event, GenerationEventKind::Failed { ref code, .. } if code == "provider_rate_limited")
+        );
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // A bot wake: the provider is tried again and the answer arrives.
+        let mut bot = provider
+            .stream_chat(
+                connection,
+                request(true),
+                "run-bot".into(),
+                "conversation-test".into(),
+            )
+            .unwrap();
+        let mut answered = false;
+        while let Some(event) = bot.recv().await {
+            if matches!(event.event, GenerationEventKind::TextDelta { .. }) {
+                answered = true;
+            }
+        }
+        assert!(answered, "the retried request streams the answer");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        server.abort();
     }
 
     async fn mock_provider() -> (
@@ -1917,6 +2082,7 @@ mod tests {
             tool_choice: None,
             next_sequence: None,
             reasoning_effort: None,
+            retry_transient_failures: false,
         };
         let mut toolish = provider
             .stream_chat(
@@ -1965,6 +2131,7 @@ mod tests {
                     tool_choice: Some("none".into()),
                     next_sequence: None,
                     reasoning_effort: None,
+                    retry_transient_failures: false,
                 },
                 "run-go-finalize".into(),
                 "conversation-test".into(),

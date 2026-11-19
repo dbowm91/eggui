@@ -8,6 +8,7 @@ vi.mock('../../api', async importOriginal => {
     bots: vi.fn(),
     botChecks: vi.fn(),
     botWakes: vi.fn(),
+    botMcpCapabilities: vi.fn(),
     patchBot: vi.fn()
   };
 });
@@ -63,6 +64,18 @@ beforeEach(() => {
   vi.mocked(api.bots).mockResolvedValue([]);
   vi.mocked(api.botChecks).mockResolvedValue([]);
   vi.mocked(api.botWakes).mockResolvedValue([]);
+  // The MCP panel loads with the settings page. Left unmocked it fails on the
+  // relative URL and adds a second alert the model editor test never expects.
+  vi.mocked(api.botMcpCapabilities).mockResolvedValue({
+    capabilities_paused: false,
+    global_mcp_enabled: true,
+    actions_today: 0,
+    actions_per_local_day: 0,
+    available_tools: [],
+    grants: [],
+    pending_approvals: [],
+    audit: []
+  });
   vi.mocked(api.patchBot).mockResolvedValue(bot());
   botsState.bots = [];
   botsState.loading = false;

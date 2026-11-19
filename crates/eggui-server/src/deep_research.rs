@@ -795,6 +795,7 @@ async fn planner_call(
         tool_choice: None,
         next_sequence: None,
         reasoning_effort: None,
+        retry_transient_failures: false,
     };
     let mut receiver = state
         .providers
@@ -830,6 +831,8 @@ async fn planner_call(
                 }
                 // Coding M004: not part of a planner/verifier provider stream.
                 GenerationEventKind::CodingArtifact { .. } => {}
+                // Questions M001: the server emits this, never the provider.
+                GenerationEventKind::QuestionReady { .. } => {}
                 GenerationEventKind::Failed { .. } => {
                     return Err("The planner provider request failed.".to_string());
                 }
@@ -1042,6 +1045,7 @@ async fn report_model_call(
         tool_choice: None,
         next_sequence: None,
         reasoning_effort: None,
+        retry_transient_failures: false,
     };
     let mut receiver = state
         .providers
@@ -1077,6 +1081,8 @@ async fn report_model_call(
                 }
                 // Coding M004: not part of a planner/verifier provider stream.
                 GenerationEventKind::CodingArtifact { .. } => {}
+                // Questions M001: the server emits this, never the provider.
+                GenerationEventKind::QuestionReady { .. } => {}
                 GenerationEventKind::Failed { .. } => {
                     return Err("The report provider request failed.".to_string());
                 }

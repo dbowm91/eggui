@@ -13,6 +13,7 @@
   import BotChecksPanel from './BotChecksPanel.svelte';
   import BotIcon from './BotIcon.svelte';
   import BotMemoryPanel from './BotMemoryPanel.svelte';
+  import BotMcpCapabilities from './BotMcpCapabilities.svelte';
   import BotModelEditor from './BotModelEditor.svelte';
   import BotWakePanel from './BotWakePanel.svelte';
 
@@ -136,6 +137,7 @@
           <BotWakePanel {bot} />
           <BotChecksPanel {bot} />
           <BotMemoryPanel {bot} />
+          <BotMcpCapabilities {bot} />
         </li>
       {/each}
     </ul>

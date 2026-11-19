@@ -53,21 +53,24 @@ test('a model with published levels exposes the control and records the level', 
   });
 
   const { picker, option } = await chooseModel(page, connection.name, 'thinking-model');
-  await expect(option.locator('.model-thinking-badge')).toHaveText('thinking ×3');
+  await expect(option.locator('.model-thinking-badge')).toHaveCount(0);
   await option.dispatchEvent('click');
   await expect(picker).toHaveCount(0);
 
-  const select = page.locator('.thinking-select');
-  await expect(select).toBeVisible();
-  await expect(select).toHaveValue('');
+  const trigger = page.locator('.thinking-picker-trigger');
+  await expect(trigger).toBeVisible();
+  await expect(trigger).toHaveText('Default');
+  await expect(trigger).toHaveAccessibleName('Thinking level: Default');
+  await trigger.focus();
+  await expect(trigger).toBeFocused();
+  await trigger.click();
 
-  // The control is a native select, so it carries the browser's own keyboard
-  // behaviour; the gate asserts its label, focusability and value change.
-  await expect(select).toHaveAccessibleName('Thinking level');
-  await select.focus();
-  await expect(select).toBeFocused();
-
-  await select.selectOption('high');
+  const thinkingPicker = page.locator('.thinking-picker-content');
+  await expect(thinkingPicker).toBeVisible();
+  await expect(thinkingPicker.locator('.model-option > span:first-child')).toHaveText([
+    'Default', 'low', 'high', 'max'
+  ]);
+  await thinkingPicker.getByRole('option', { name: 'high', exact: true }).click();
   await page.locator('#message-draft').fill('Which level is set?');
   await page.locator('.send-button').click();
   await expect(page.getByText('streamed fixture')).toBeVisible({ timeout: 15_000 });
@@ -80,7 +83,7 @@ test('a model with published levels exposes the control and records the level', 
   expect(run.thinking_level).toBe('high');
 
   await page.reload();
-  await expect(page.locator('.thinking-select')).toHaveValue('high');
+  await expect(page.locator('.thinking-picker-trigger')).toHaveText('high');
 });
 
 test('a model without published levels has no thinking control', async ({ page, request }) => {
@@ -91,5 +94,5 @@ test('a model without published levels has no thinking control', async ({ page, 
   await expect(option.locator('.model-thinking-badge')).toHaveCount(0);
   await option.dispatchEvent('click');
   await expect(picker).toHaveCount(0);
-  await expect(page.locator('.thinking-select')).toHaveCount(0);
+  await expect(page.locator('.thinking-picker-trigger')).toHaveCount(0);
 });

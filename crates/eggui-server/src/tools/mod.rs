@@ -317,6 +317,7 @@ mod tests {
                 "research",
                 "memory_search",
                 "schedule_task",
+                "ask_question",
                 "list_attachments",
                 "search_attachments",
                 "read_attachment",

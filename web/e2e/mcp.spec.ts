@@ -53,11 +53,9 @@ async function newChat(page: Page, request: APIRequestContext) {
   expect(created.status()).toBe(201);
   const conversation = await created.json() as { id: string };
   await page.goto(`/#/chat/${conversation.id}`);
-  const consent = await request.put(`/api/v1/conversations/${conversation.id}/mcp-consent`, {
-    headers,
-    data: { allowed: true }
-  });
+  const consent = await request.get(`/api/v1/conversations/${conversation.id}/mcp-consent`);
   expect(consent.status()).toBe(200);
+  expect(await consent.json()).toEqual({ allowed: true });
   return conversation.id as string;
 }
 
@@ -155,6 +153,23 @@ test.beforeAll(async ({ request }) => {
 
 test.afterAll(async ({ request }) => {
   await deleteServer(request);
+});
+
+test('new owner chats default MCP consent on and retain a creation-time opt-out', async ({ request }) => {
+  const created = await request.post('/api/v1/conversations', { headers, data: {} });
+  expect(created.status()).toBe(201);
+  const defaultChat = await created.json() as { id: string };
+  const defaultConsent = await request.get('/api/v1/conversations/' + defaultChat.id + '/mcp-consent');
+  expect(await defaultConsent.json()).toEqual({ allowed: true });
+
+  const optedOut = await request.post('/api/v1/conversations', {
+    headers,
+    data: { mcp_consent: false }
+  });
+  expect(optedOut.status()).toBe(201);
+  const optedOutChat = await optedOut.json() as { id: string };
+  const optedOutConsent = await request.get('/api/v1/conversations/' + optedOutChat.id + '/mcp-consent');
+  expect(await optedOutConsent.json()).toEqual({ allowed: false });
 });
 
 test('the server manager approves two tools, calls one, quarantines a change and deletes', async ({ page, request }) => {

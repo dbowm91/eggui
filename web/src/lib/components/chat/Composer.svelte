@@ -1,7 +1,7 @@
 <script lang="ts">
   import { flushSync } from 'svelte';
-  import { DropdownMenu, Tooltip } from 'bits-ui';
-  import { CircleStop, Globe2, Image, LibraryBig, Paperclip, Plus, Send, Telescope, X } from '@lucide/svelte';
+  import { DropdownMenu, Popover, Tooltip } from 'bits-ui';
+  import { ChevronDown, CircleStop, Globe2, Image, LibraryBig, Paperclip, Plus, Send, Telescope, X } from '@lucide/svelte';
   import { app } from '../../app-state.svelte';
   import type { Attachment } from '../../api';
   import { formatBytes } from '../../format';
@@ -14,6 +14,7 @@
   let fileInput = $state<HTMLInputElement | undefined>(undefined);
   let dragging = $state(false);
   let toolMenuOpen = $state(false);
+  let thinkingOpen = $state(false);
   let libraryOpen = $state(false);
   let mention = $state<{ start: number; query: string } | null>(null);
   let mentionIndex = $state(0);
@@ -88,6 +89,11 @@
       title: 'This format is stored as an opaque download in this milestone.',
       retry: false
     };
+  }
+
+  function chooseThinkingLevel(level: string) {
+    app.setThinkingLevel(level);
+    thinkingOpen = false;
   }
 
   function drop(event: DragEvent) {
@@ -402,20 +408,54 @@
     {/if}
     <ModelPicker />
     {#if app.selectedThinkingLevels.length}
-      <label class="thinking-control">
-        <span class="sr-only">Thinking level</span>
-        <select
-          class="thinking-select"
-          value={app.selectedThinkingLevel}
-          disabled={app.isGenerating}
-          onchange={(event) => app.setThinkingLevel(event.currentTarget.value)}
-        >
-          <option value="">Thinking: Default</option>
-          {#each app.selectedThinkingLevels as level (level)}
-            <option value={level}>{level === 'none' ? 'Thinking: Off' : `Thinking: ${level}`}</option>
-          {/each}
-        </select>
-      </label>
+      <div class="thinking-control">
+        <Popover.Root bind:open={thinkingOpen}>
+          <Popover.Trigger
+            class="btn btn--ghost btn--sm model-picker-trigger thinking-picker-trigger"
+            aria-label="Thinking level: {app.selectedThinkingLevel || 'Default'}"
+            disabled={app.isGenerating}
+          >
+            <span>{app.selectedThinkingLevel || 'Default'}</span>
+            <ChevronDown class="icon-sm" aria-hidden="true" />
+          </Popover.Trigger>
+          <Popover.Portal>
+            <Popover.Content
+              class="popover-content model-picker-content thinking-picker-content"
+              side="top"
+              sideOffset={8}
+              align="start"
+              preventScroll={false}
+            >
+              <div class="model-picker-list thinking-picker-list" role="listbox" aria-label="Thinking levels">
+                <button
+                  class="model-option"
+                  type="button"
+                  role="option"
+                  aria-selected={!app.selectedThinkingLevel}
+                  disabled={app.isGenerating}
+                  onclick={() => chooseThinkingLevel('')}
+                >
+                  <span>Default</span>
+                  {#if !app.selectedThinkingLevel}<span class="model-option-check" aria-hidden="true">✓</span>{/if}
+                </button>
+                {#each app.selectedThinkingLevels as level (level)}
+                  <button
+                    class="model-option"
+                    type="button"
+                    role="option"
+                    aria-selected={app.selectedThinkingLevel === level}
+                    disabled={app.isGenerating}
+                    onclick={() => chooseThinkingLevel(level)}
+                  >
+                    <span>{level}</span>
+                    {#if app.selectedThinkingLevel === level}<span class="model-option-check" aria-hidden="true">✓</span>{/if}
+                  </button>
+                {/each}
+              </div>
+            </Popover.Content>
+          </Popover.Portal>
+        </Popover.Root>
+      </div>
     {/if}
     <span class="composer-toolbar-spacer"></span>
     {#if app.selectedConversationId}

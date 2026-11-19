@@ -92,6 +92,7 @@ beforeEach(() => {
   app.conversations = [];
   app.selectedConversationId = '';
   app.conversationDetail = null;
+  app.mcpConsent = true;
   app.projectRenameId = '';
   app.projectRenameDraft = '';
 });
@@ -227,9 +228,26 @@ describe('new chat drafts', () => {
     app.messageDraft = 'hello there';
     await app.sendMessage();
 
-    expect(vi.mocked(api.createConversation)).toHaveBeenCalledWith('f1');
+    expect(vi.mocked(api.createConversation)).toHaveBeenCalledWith('f1', true);
     expect(app.draftFolderId).toBeNull();
     expect(app.selectedConversationId).toBe('c9');
+  });
+
+  it('passes a draft MCP opt-out into conversation creation', async () => {
+    app.folders = [folder()];
+    app.online = true;
+    app.selectedConnectionId = 'conn';
+    app.selectedModelId = 'model';
+    const created = conversation({ id: 'c11' });
+    vi.mocked(api.createConversation).mockResolvedValue(created);
+    vi.mocked(api.conversations).mockResolvedValue([created]);
+
+    await app.newConversationInFolder('f1');
+    await app.toggleMcpConsent(false);
+    app.messageDraft = 'hello';
+    await app.sendMessage();
+
+    expect(vi.mocked(api.createConversation)).toHaveBeenCalledWith('f1', false);
   });
 
   it('starts a project-home chat only when a model is ready', async () => {
@@ -244,7 +262,7 @@ describe('new chat drafts', () => {
     vi.mocked(api.createConversation).mockResolvedValue(created);
     vi.mocked(api.conversations).mockResolvedValue([created]);
     await expect(app.startProjectChat('f1', '  hello  ')).resolves.toBe(true);
-    expect(vi.mocked(api.createConversation)).toHaveBeenCalledWith('f1');
+    expect(vi.mocked(api.createConversation)).toHaveBeenCalledWith('f1', true);
     expect(vi.mocked(api.startRun)).toHaveBeenCalled();
   });
 });

@@ -9,6 +9,7 @@
   import PluginWidget from './PluginWidget.svelte';
   import WidgetReadyCard from './WidgetReadyCard.svelte';
   import MessageSources from './MessageSources.svelte';
+  import QuestionCard from './QuestionCard.svelte';
   import WorkPanel from './WorkPanel.svelte';
 
   function terminalLabel(status: string): string {
@@ -25,6 +26,9 @@
 
   const liveSourceContent = $derived(app.messageSourceText(app.liveText));
   const branchAttachments = $derived(app.branchAttachments());
+  // A bot wake brief is context, not a turn: it stays in the transcript the
+  // model reads and never reaches the chat.
+  const visible = $derived(app.visibleMessages);
 
   /**
    * One mount per widget per run: the terminal partial article renders live
@@ -66,8 +70,8 @@
       <div class="skeleton skeleton-block"></div>
       <div class="skeleton skeleton-block skeleton-block--short"></div>
     {:else if app.conversationDetail}
-      {#each app.conversationDetail.messages as message, index (message.id)}
-        {#if startsNewDay(app.conversationDetail.messages, index)}
+      {#each visible as message, index (message.id)}
+        {#if startsNewDay(visible, index)}
           <div class="message-day" role="separator">
             <span>{formatDayDivider(message.created_at_ms)}</span>
           </div>
@@ -105,6 +109,10 @@
         {/if}
       </article>
     {/if}
+
+    {#each app.pendingQuestionList as pending (pending.id)}
+      <QuestionCard set={pending} />
+    {/each}
 
     {#if app.activeRun && !app.isGenerating && ['cancelled', 'failed', 'interrupted'].includes(app.activeRun.status) && (app.liveText || app.liveReasoning || app.workEvents.length || terminalWidgets.length)}
       <article class="message message--assistant" aria-label="Partial assistant message">

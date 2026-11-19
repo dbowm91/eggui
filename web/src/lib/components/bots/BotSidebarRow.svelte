@@ -1,11 +1,12 @@
 <script lang="ts">
   import { DropdownMenu } from 'bits-ui';
-  import { CalendarPlus, MoreHorizontal, Pause, Play, Sunrise, Trash2, Wallet } from '@lucide/svelte';
+  import { CalendarPlus, CircleHelp, MoreHorizontal, Pause, Play, Square, Sunrise, Trash2, TriangleAlert, Wallet } from '@lucide/svelte';
   import { tick } from 'svelte';
   import type { BotRecord } from '../../api';
   import { app } from '../../app-state.svelte';
   import {
     BOT_OUT_OF_BUDGET_EXPLANATION,
+    botsState,
     botIsWorking,
     botWakeCap,
     botWakesToday,
@@ -53,6 +54,10 @@
   async function wakeNow() {
     if (!canWake(bot)) return;
     await app.wakeBot(bot.id);
+  }
+
+  async function stopWork() {
+    await botsState.stop(bot.id);
   }
 
   async function retire() {
@@ -110,6 +115,22 @@
     {#if blocked}
       <span class="sr-only">Out of budget</span>
     {/if}
+    {#if bot.connection_problem}
+      <span
+        class="bot-warning"
+        aria-label="Connection problem"
+        title={bot.connection_error
+          ? `The provider connection failed: ${bot.connection_error}`
+          : 'The provider connection failed.'}
+      >
+        <TriangleAlert class="icon-sm" aria-hidden="true" />
+      </span>
+    {/if}
+    {#if bot.pending_question || app.botHasPendingQuestion(bot.conversation_id)}
+      <span class="bot-question" aria-label="Waiting for your answer" title="Waiting for your answer">
+        <CircleHelp class="icon-sm" aria-hidden="true" />
+      </span>
+    {/if}
     {#if bot.unread_count > 0}
       <span
         class="nav-dot"
@@ -158,6 +179,11 @@
         </div>
       {/if}
       <DropdownMenu.Separator class="menu-separator" />
+      {#if bot.running_work}
+        <DropdownMenu.Item class="menu-item" onSelect={() => void stopWork()}>
+          <Square class="icon-sm" aria-hidden="true" /> Stop running work
+        </DropdownMenu.Item>
+      {/if}
       <DropdownMenu.Item
         class="menu-item"
         disabled={stateActionDisabled}

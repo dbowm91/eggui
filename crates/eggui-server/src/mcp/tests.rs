@@ -217,6 +217,47 @@ async fn a_failing_connection_reconnects_once_then_stays_failed() {
 }
 
 #[tokio::test]
+async fn execution_gates_serialize_kill_switch_pause_and_invoke() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let (_directory, _store, host) = host().await;
+
+    let global_read = host.execution_gate().read().await;
+    let global_written = Arc::new(AtomicBool::new(false));
+    let writer_host = host.clone();
+    let writer_done = global_written.clone();
+    let global_writer = tokio::spawn(async move {
+        let _guard = writer_host.execution_gate().write().await;
+        writer_host.set_kill_switch(false);
+        writer_done.store(true, Ordering::SeqCst);
+    });
+    tokio::task::yield_now().await;
+    assert!(!global_written.load(Ordering::SeqCst));
+    drop(global_read);
+    global_writer.await.unwrap();
+    assert!(global_written.load(Ordering::SeqCst));
+    assert!(!host.kill_switch());
+
+    let bot_gate = host.bot_execution_gate("bot-one").await;
+    let bot_read = bot_gate.read().await;
+    let bot_written = Arc::new(AtomicBool::new(false));
+    let writer_done = bot_written.clone();
+    let writer_gate = bot_gate.clone();
+    let bot_writer = tokio::spawn(async move {
+        let _guard = writer_gate.write().await;
+        writer_done.store(true, Ordering::SeqCst);
+    });
+    tokio::task::yield_now().await;
+    assert!(!bot_written.load(Ordering::SeqCst));
+    drop(bot_read);
+    bot_writer.await.unwrap();
+    assert!(bot_written.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
 async fn the_kill_switch_stops_advertisement_and_calls() {
     let (_directory, store, host) = host().await;
     host.test_add_server("notes", true);

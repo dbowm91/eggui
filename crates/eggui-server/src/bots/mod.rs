@@ -13,6 +13,7 @@ use axum::{
 };
 use eggui_store::{BotBudgetPatch, BotModelBinding, BotRecord};
 use serde::{Deserialize, Deserializer};
+use std::collections::HashMap;
 
 use crate::coding::WorkspaceError;
 use crate::{AppState, api_error, now_ms, store_error};
@@ -23,6 +24,7 @@ pub(crate) mod checks;
 pub(crate) mod compaction;
 pub(crate) mod context;
 pub(crate) mod dream;
+pub(crate) mod mcp;
 pub(crate) mod wakes;
 
 pub(crate) use budget::LocalDay;
@@ -37,6 +39,9 @@ pub(crate) use budget::LocalDay;
 /// this pass is already newer than `last_dream_at_ms` and makes the dream due in
 /// the same pass — "dream after compaction" without waiting for the floor.
 pub(crate) async fn maintain(state: &AppState) {
+    // Expired approvals have no execution value; scrub their retained arguments
+    // even if the owner never opens the bot settings panel again.
+    let _ = state.store.expire_bot_mcp_approvals(None, now_ms()).await;
     wakes::watchdog(state).await;
     compaction::run(state).await;
     dream::schedule_due(state).await;
@@ -139,7 +144,49 @@ async fn decorated(state: &AppState, mut bot: BotRecord) -> BotRecord {
         .count_bot_wakes_created_between(bot.id.clone(), start, end)
         .await
         .unwrap_or(0);
+    if let Some(code) = connection_failures(state).await.get(&bot.id) {
+        bot.connection_problem = true;
+        bot.connection_error = Some(code.clone());
+    }
+    bot.running_work = has_running_work(state, &bot).await;
+    bot.pending_question = has_pending_question(state, &bot);
     bot
+}
+
+/// True when the bot asked the owner a question and is still waiting. The
+/// sidebar marks the bot so the question is findable from anywhere.
+fn has_pending_question(state: &AppState, bot: &BotRecord) -> bool {
+    !state
+        .questions
+        .for_conversation(&bot.conversation_id)
+        .is_empty()
+}
+
+/// True when the bot has work in flight: a wake, or a scheduled task run in
+/// its conversation. The sidebar offers to stop it.
+async fn has_running_work(state: &AppState, bot: &BotRecord) -> bool {
+    if bot.wake_running {
+        return true;
+    }
+    state
+        .store
+        .active_run_for_conversation(bot.conversation_id.clone())
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+/// The bots whose newest wake failed on its provider connection, with the
+/// provider error code. The sidebar shows a warning symbol for these.
+async fn connection_failures(state: &AppState) -> HashMap<String, String> {
+    state
+        .store
+        .bots_with_provider_failures()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
 }
 
 async fn decorated_many(state: &AppState, bots: Vec<BotRecord>) -> Vec<BotRecord> {
@@ -167,6 +214,7 @@ async fn decorated_many(state: &AppState, bots: Vec<BotRecord>) -> Vec<BotRecord
         .bot_wake_counts_by_bot(start, end)
         .await
         .unwrap_or_default();
+    let failures = connection_failures(state).await;
     bots.into_iter()
         .map(|mut bot| {
             bot.usage_today = usage.get(&bot.id).copied().unwrap_or(0);
@@ -177,9 +225,22 @@ async fn decorated_many(state: &AppState, bots: Vec<BotRecord>) -> Vec<BotRecord
             bot.allowance_today = bot.allowance_at(now);
             bot.remaining_today = (bot.allowance_today - bot.usage_today).max(0);
             bot.wakes_today = wakes.get(&bot.id).copied().unwrap_or(0);
+            if let Some(code) = failures.get(&bot.id) {
+                bot.connection_problem = true;
+                bot.connection_error = Some(code.clone());
+            }
             bot
         })
         .collect()
+}
+
+/// Fill the derived fields that need one lookup per bot.
+async fn with_derived_work(state: &AppState, mut bots: Vec<BotRecord>) -> Vec<BotRecord> {
+    for bot in bots.iter_mut() {
+        bot.running_work = has_running_work(state, bot).await;
+        bot.pending_question = has_pending_question(state, bot);
+    }
+    bots
 }
 
 fn invalid_budget() -> Response {
@@ -199,7 +260,10 @@ struct CreateBotRequest {
 /// `GET /api/v1/bots` — active, then paused, then retired.
 pub(crate) async fn list_bots(State(state): State<AppState>) -> Response {
     match state.store.list_bots().await {
-        Ok(bots) => Json(decorated_many(&state, bots).await).into_response(),
+        Ok(bots) => {
+            let bots = decorated_many(&state, bots).await;
+            Json(with_derived_work(&state, bots).await).into_response()
+        }
         Err(_) => store_error(),
     }
 }
@@ -466,6 +530,71 @@ pub(crate) async fn pause_bot(
     }
 }
 
+/// `POST /api/v1/bots/{id}/stop`
+///
+/// Stop whatever the bot is running right now. A bot works through wakes and
+/// through the scheduled tasks its own conversations own, and both are runs,
+/// so one action discontinues the current one. The bot itself is kept:
+/// stopping work is not retiring the bot.
+pub(crate) async fn stop_bot(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let bot = match state.store.get_bot(id.clone()).await {
+        Ok(Some(bot)) => bot,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "bot_not_found",
+                "That bot no longer exists.",
+            );
+        }
+        Err(_) => return store_error(),
+    };
+    let run = match state
+        .store
+        .active_run_for_conversation(bot.conversation_id.clone())
+        .await
+    {
+        Ok(Some(run)) => run,
+        Ok(None) => {
+            return api_error(
+                StatusCode::CONFLICT,
+                "bot_not_running",
+                "That bot is not running anything right now.",
+            );
+        }
+        Err(_) => return store_error(),
+    };
+    match state.store.cancel_run(run.id.clone()).await {
+        Ok(_) => {
+            if let Some(cancel) = state
+                .cancellations
+                .lock()
+                .expect("cancel map poisoned")
+                .get(&run.id)
+            {
+                let _ = cancel.send(true);
+            }
+            // Questions M001: the stopped run releases the question it was
+            // waiting on.
+            state.questions.cancel_run(&run.id);
+            wakes::finish_for_run(
+                &state,
+                &run.id,
+                &eggui_core::GenerationEventKind::Cancelled,
+            )
+            .await;
+            changed(&state);
+            match state.store.get_bot(id).await {
+                Ok(Some(bot)) => Json(decorated(&state, bot).await).into_response(),
+                _ => store_error(),
+            }
+        }
+        Err(error) => bot_error(error),
+    }
+}
+
 /// `POST /api/v1/bots/{id}/resume`
 pub(crate) async fn resume_bot(
     State(state): State<AppState>,
@@ -492,8 +621,14 @@ pub(crate) async fn retire_bot(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    let bot_gate = state.mcp.bot_execution_gate(&id).await;
+    let _execution_guard = bot_gate.write().await;
     match state.store.retire_bot(id).await {
         Ok(bot) => {
+            let _ = state
+                .store
+                .revoke_pending_bot_mcp_approvals(bot.id.clone(), now_ms(), "bot_retired".into())
+                .await;
             changed(&state);
             Json(decorated(&state, bot).await).into_response()
         }
@@ -1204,10 +1339,20 @@ pub(crate) async fn delete_bot(
         Ok(None) => return bot_not_found(),
         Err(_) => return store_error(),
     };
-    if bot.state != "retired"
-        && let Err(error) = state.store.retire_bot(id.clone()).await
     {
-        return bot_error(error);
+        // Retire under the same per-bot gate as owner-approved MCP calls. Once
+        // this transition completes, no consumed approval can start transport.
+        let bot_gate = state.mcp.bot_execution_gate(&id).await;
+        let _execution_guard = bot_gate.write().await;
+        if bot.state != "retired"
+            && let Err(error) = state.store.retire_bot(id.clone()).await
+        {
+            return bot_error(error);
+        }
+        let _ = state
+            .store
+            .revoke_pending_bot_mcp_approvals(id.clone(), now_ms(), "bot_retired".into())
+            .await;
     }
     match state
         .store

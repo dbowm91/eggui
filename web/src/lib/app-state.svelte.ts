@@ -16,6 +16,8 @@ import {
   probeCodingWorkspace as probeCodingWorkspaceApi,
   startCodingWorkspace as startCodingWorkspaceApi,
   stopCodingWorkspace as stopCodingWorkspaceApi,
+  answerQuestion as answerQuestionApi,
+  conversationQuestions as fetchConversationQuestions,
   clearMemories as clearMemoriesApi,
   connections as fetchConnections,
   conversations as fetchConversations,
@@ -89,6 +91,9 @@ import {
   ApiRequestError,
   type Conversation,
   type ConversationDetail,
+  type Message,
+  type QuestionAnswer,
+  type QuestionSet,
   type EggsearchStatus,
   type AppSettings,
   type CodingRuntimeStatus,
@@ -216,6 +221,7 @@ import { liveWidgetPart, parseWidgetParts, MAX_MESSAGE_WIDGETS } from './plugins
 import { clearWidgetConsent, clearWidgetLinkAttribution } from './plugin-bridge';
 import { clearWidgetLinkThrottle } from './link-throttle';
 import { workEventsByAspect as groupWorkEventsByAspect } from './work-events';
+import { visibleMessages } from './wake-brief';
 
 type ConnectionForm = {
   name: string;
@@ -552,11 +558,16 @@ export class AppState {
   private pendingContextPanel: { conversationId: string; panel: 'bot-context' } | null = null;
   memoryToggleBusy = $state(false);
 
+  /** Questions M001: the pending question sets, keyed by question id. */
+  pendingQuestions = $state<Record<string, QuestionSet>>({});
+  /** The question set whose answer is being sent, so the card can lock. */
+  questionBusy = $state('');
+
   plugins = $state<PluginSummary[]>([]);
   pluginsLoading = $state(false);
   pluginsError = $state('');
-  /** Integration M015: per-conversation MCP consent. Off until the owner enables it. */
-  mcpConsent = $state(false);
+  /** Integration M015: per-chat MCP consent; new ordinary chat drafts default on. */
+  mcpConsent = $state(true);
   mcpConsentLoading = $state(false);
   private mcpConsentConversationId = '';
   pluginAddBusy = $state(false);
@@ -643,6 +654,35 @@ export class AppState {
 
   findPlugin(id: string): PluginSummary | undefined {
     return this.plugins.find(plugin => plugin.id === id);
+  }
+
+  /**
+   * The pending question sets of the open conversation. A run that asked a
+   * question is waiting, so the chat shows its card and the sidebar shows a
+   * marker on the bot that asked.
+   */
+  get pendingQuestionList(): QuestionSet[] {
+    const conversationId = this.selectedConversationId;
+    if (!conversationId) return [];
+    return Object.values(this.pendingQuestions).filter(
+      set => set.conversation_id === conversationId
+    );
+  }
+
+  /** True when a bot is waiting for the owner to answer a question. */
+  botHasPendingQuestion(conversationId: string): boolean {
+    return Object.values(this.pendingQuestions).some(
+      set => set.conversation_id === conversationId
+    );
+  }
+
+  /**
+   * The messages the chat shows. A bot wake brief is server-authored context
+   * rather than a turn the owner wrote, so it stays in the transcript the model
+   * reads and never reaches the screen.
+   */
+  get visibleMessages(): Message[] {
+    return visibleMessages(this.conversationDetail?.messages ?? []);
   }
 
   get contextBytes(): number {
@@ -2281,6 +2321,9 @@ export class AppState {
     this.monitorControllers.clear();
     this.loadingConversationId = id;
     this.selectedConversationId = id;
+    this.mcpConsent = false;
+    this.mcpConsentLoading = false;
+    this.mcpConsentConversationId = '';
     this.conversationDetail = null;
     this.activeRun = null;
     this.liveText = '';
@@ -2318,6 +2361,7 @@ export class AppState {
       this.widgetSnapshots = sanitizeWidgetSnapshots(snapshots);
       this.instructionsDraft = this.conversationDetail.conversation.instructions ?? '';
       this.webEvidence = await conversationEvidence(id).catch(() => []);
+      void this.loadPendingQuestions(id);
       const savedDraft = await getDraft(id);
       if (savedDraft?.content) this.messageDraft = savedDraft.content;
       const previousRun = await latestRun(id);
@@ -2361,6 +2405,9 @@ export class AppState {
     this.monitorControllers.clear();
     this.selectedConversationId = '';
     this.conversationDetail = null;
+    this.mcpConsent = true;
+    this.mcpConsentLoading = false;
+    this.mcpConsentConversationId = '';
     this.activeRun = null;
     this.liveText = '';
     this.liveReasoning = '';
@@ -2967,7 +3014,7 @@ export class AppState {
   async loadMcpConsent(): Promise<void> {
     const id = this.selectedConversationId;
     if (!id) {
-      this.mcpConsent = false;
+      this.mcpConsent = true;
       this.mcpConsentConversationId = '';
       return;
     }
@@ -2985,7 +3032,10 @@ export class AppState {
 
   async toggleMcpConsent(checked: boolean): Promise<void> {
     const id = this.selectedConversationId;
-    if (!id) return;
+    if (!id) {
+      this.mcpConsent = checked;
+      return;
+    }
     const previous = this.mcpConsent;
     this.mcpConsent = checked;
     try {
@@ -3175,7 +3225,10 @@ export class AppState {
     try {
       if (!this.selectedConversationId) {
         const draft = this.messageDraft;
-        const created = await createConversation(this.draftFolderId ?? undefined);
+        const created = await createConversation(
+          this.draftFolderId ?? undefined,
+          this.mcpConsent
+        );
         this.draftFolderId = null;
         this.conversations = [created, ...this.conversations];
         await this.selectConversation(created.id);
@@ -3619,6 +3672,8 @@ export class AppState {
     this.activeRun = { ...this.activeRun, status, last_sequence: cursor };
     this.runFinishedAt = Date.now();
     this.setConversationGenerating(this.activeRun.conversation_id, false);
+    // Questions M001: a finished run is no longer waiting for an answer.
+    this.dropQuestionsForRun(runId);
     if (error) this.runError = error;
   }
 
@@ -3674,6 +3729,21 @@ export class AppState {
             }];
             this.activeRun = { ...this.activeRun!, last_sequence: cursor };
           } else if (item.event.type === 'tool_calls_ready') {
+            this.activeRun = { ...this.activeRun!, last_sequence: cursor };
+          } else if (item.event.type === 'question_ready') {
+            // Questions M001: the run is waiting for the owner. The card is
+            // shown from the event, so a reconnecting client catches up from
+            // the replayed stream.
+            this.pendingQuestions = {
+              ...this.pendingQuestions,
+              [item.event.question_id]: {
+                id: item.event.question_id,
+                run_id: run.id,
+                conversation_id: item.event.conversation_id,
+                questions: item.event.questions,
+                created_at_ms: Date.now()
+              }
+            };
             this.activeRun = { ...this.activeRun!, last_sequence: cursor };
           } else if (item.event.type === 'widget_ready') {
             const widget = liveWidgetPart(item.event as unknown as Record<string, unknown>);
@@ -3755,11 +3825,63 @@ export class AppState {
       this.activeRun = run;
       this.runFinishedAt = Date.now();
       this.setConversationGenerating(run.conversation_id, false);
+      this.dropQuestionsForRun(run.id);
     } catch (cause) {
       this.fail(cause);
     } finally {
       this.stopping = false;
     }
+  }
+
+  /**
+   * Questions M001: answer a pending question set and let the run continue.
+   *
+   * The answers travel to the run as its tool result, so the transcript keeps
+   * only the agent's own messages.
+   */
+  async answerQuestion(questionId: string, answers: QuestionAnswer[]): Promise<boolean> {
+    this.questionBusy = questionId;
+    try {
+      await answerQuestionApi(questionId, answers);
+      const next = { ...this.pendingQuestions };
+      delete next[questionId];
+      this.pendingQuestions = next;
+      return true;
+    } catch (cause) {
+      toasts.error(cause instanceof Error ? cause.message : 'The answer could not be sent.');
+      return false;
+    } finally {
+      this.questionBusy = '';
+    }
+  }
+
+  /** Forget the questions of one run. A finished run is no longer waiting. */
+  dropQuestionsForRun(runId: string): void {
+    const next: Record<string, QuestionSet> = {};
+    let changed = false;
+    for (const [id, set] of Object.entries(this.pendingQuestions)) {
+      if (set.run_id === runId) {
+        changed = true;
+        continue;
+      }
+      next[id] = set;
+    }
+    if (changed) this.pendingQuestions = next;
+  }
+
+  /**
+   * Load the pending questions of a conversation. A reload that missed the
+   * live event still finds the card the run is waiting on.
+   */
+  async loadPendingQuestions(conversationId: string): Promise<void> {
+    const sets = await fetchConversationQuestions(conversationId).catch(() => [] as QuestionSet[]);
+    const next = { ...this.pendingQuestions };
+    let changed = false;
+    for (const set of sets) {
+      next[set.id] = set;
+      changed = true;
+    }
+    if (changed) this.pendingQuestions = next;
   }
 
   messageContent(contentJson: string) {

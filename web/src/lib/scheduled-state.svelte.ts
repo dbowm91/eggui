@@ -21,6 +21,7 @@ import {
   type ScheduledTaskRun
 } from './api';
 import { toasts } from './toasts.svelte';
+import { formatNextRun } from './scheduled';
 
 const BROWSER_NOTIFICATIONS_KEY = 'eggui.browserNotifications';
 
@@ -69,8 +70,14 @@ class ScheduledState {
   );
   private lastSeenSeq = 0;
   private seeded = false;
-  /** The chat currently open, so a task created by a model refresh shows its banner. */
+  /** The chat currently open, so a task created by a model refreshes its toast. */
   private lastConversationId: string | null = null;
+  /**
+   * Task ids already seen per conversation. A task that was already attached
+   * when the chat opened is not announced; only one that appears while the
+   * chat is open raises a toast, so the banner never becomes a toast spam.
+   */
+  private seenTaskIds = new Map<string, Set<string>>();
 
   get selectedTask(): ScheduledTask | null {
     return this.tasks.find(task => task.id === this.selectedTaskId) ?? null;
@@ -109,8 +116,27 @@ class ScheduledState {
     try {
       const tasks = await scheduledTasks(conversationId);
       this.conversationTask = tasks[0] ?? null;
+      this.announceNewTasks(conversationId, tasks);
     } catch {
       this.conversationTask = null;
+    }
+  }
+
+  /**
+   * A scheduled task never owns a banner in the chat. It raises one toast
+   * instead, when it appears while its conversation is open.
+   */
+  private announceNewTasks(conversationId: string, tasks: ScheduledTask[]): void {
+    const seen = this.seenTaskIds.get(conversationId);
+    if (!seen) {
+      this.seenTaskIds.set(conversationId, new Set(tasks.map(task => task.id)));
+      return;
+    }
+    for (const task of tasks) {
+      if (seen.has(task.id)) continue;
+      seen.add(task.id);
+      const next = formatNextRun(task.next_run_at_ms, task.timezone);
+      toasts.info(`Scheduled task · ${task.title} · next run ${next}`);
     }
   }
 

@@ -14,7 +14,8 @@ export const TOOL_CATEGORY_ORDER: ToolCategoryName[] = [
   'workspace',
   'browser',
   'mcp',
-  'plugins'
+  'plugins',
+  'questions'
 ];
 
 export const TOOL_CATEGORY_LABELS: Record<ToolCategoryName, string> = {
@@ -28,7 +29,8 @@ export const TOOL_CATEGORY_LABELS: Record<ToolCategoryName, string> = {
   workspace: 'Workspace',
   browser: 'Browser',
   mcp: 'MCP',
-  plugins: 'Plugins'
+  plugins: 'Plugins',
+  questions: 'Questions'
 };
 
 const CAPABILITY_LABELS: Record<ToolCapabilityName, string> = {

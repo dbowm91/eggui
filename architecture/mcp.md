@@ -198,10 +198,14 @@ data)`, capped at 2,048 characters. The arguments schema is the tool's own JSON
 Schema and is capped at 64 KiB; a non-object or oversized schema disables the
 tool.
 
-One call is checked in this order: bot grant → conversation consent → kill
-switch → approved-and-unchanged metadata → per-run budget → argument object →
-transport. A refusal is a `tool`-role JSON payload with `untrusted: true`, a
-typed `error`, and a fixed message; it never fails the run.
+An ordinary-chat call is checked in this order: conversation consent → global
+kill switch → approved-and-unchanged metadata → per-run budget → argument object
+→ transport. A bot call instead requires an active per-bot grant and the global
+switch, then creates an owner-approval proposal; it cannot reach transport from
+an unattended run. The owner-approval route rechecks the live grant, metadata and
+switches, atomically consumes the exact stored arguments, then calls the tool
+once. Refusals are `tool`-role JSON payloads with `untrusted: true`, a typed
+`error`, and a fixed message; they never fail the run.
 
 | Limit | Value |
 |---|---|
@@ -244,30 +248,47 @@ Typed errors: `mcp_unavailable`, `mcp_server_failed`, `mcp_tool_quarantined`,
 Consent is per conversation and stored as `mcp.consent.<conversation_id>` in
 `app_settings` (no schema change):
 
-- a new conversation starts **false**; the first MCP use is refused with
-  `mcp_not_approved` and the chat shows a "Let the model use MCP tools"
-  checkbox in the context panel;
-- later calls in the same conversation do not ask again;
-- a new conversation asks again.
+- owner-created ordinary chats (including branches) start **on**; the owner can
+  turn the context-panel "Let the model use MCP tools" setting off for that chat;
+- the create route persists the default explicitly, so existing chats retain
+  their recorded value and a missing key remains fail-closed;
+- internal conversations and bot chats are not seeded with this default. Bot MCP
+  access is governed by bot-specific grants and owner approvals (below), never
+  by ordinary-chat consent.
 
-This is deliberately distinct from the per-tool approval: approval decides
-*whether the tool exists*, consent decides *whether this conversation may use
-it*.
+This is deliberately distinct from per-tool approval: approval decides
+*whether the tool exists*, and consent decides *whether this ordinary conversation
+may use it*. A bot grant separately decides whether that bot may propose a call;
+it does not supply the required one-time owner approval.
 
 ## 7. Bots
 
-ADR-0020 makes MCP a bot capability (`mcp.register`, `mcp.invoke`) with
-parameter-bound, single-use owner approvals. Bots M005 — the grant executor —
-has not landed, so this build ships the refusal half:
+The Bots M005 MCP-invocation slice adds owner-controlled bot grants at schema
+39 (migration `0039`). It implements only `mcp.invoke`; registering MCP
+servers and the other ADR-0020 capabilities remain out of scope. Ordinary-chat
+consent and bot grants are independent: neither grants access to the other
+surface.
 
-- a bot run never advertises an MCP tool (the run does not discover for a bot);
-- a provider-supplied `mcp__…` call in a bot run is refused with
-  `mcp_not_approved`, with or without a conversation consent flag;
-- no `mcp.register` or `mcp.invoke` grant can be created yet.
+- Bot discovery advertises only general-MCP tools that are currently approved
+  by the owner and have an active, per-bot grant bound to the same tool metadata
+  hash. A bot grant does not replace ordinary MCP tool approval.
+- Every bot invocation becomes a pending owner proposal; an unattended wake
+  cannot execute it. The proposal stores canonical arguments and their hash, the
+  tool metadata hash and the requesting run.
+- Owner approval is short-lived (15 minutes), single-use and bound to that exact
+  bot, tool metadata and argument hash. The executor consumes it atomically and
+  calls the MCP tool with the saved arguments directly; it does not resume a
+  model run or accept replacement arguments. Replay, expiry, mismatch, grant
+  revocation, metadata change or a paused capability fails closed.
+- The per-bot pause and global MCP kill switch remain authoritative and
+  invalidate pending approvals. A separate per-bot local-day action limit is 20.
+  Audit rows retain decision metadata and hashes, never argument values.
+- Backup snapshots remove bot MCP grants and pending approvals and restore bots
+  with MCP capabilities paused. The owner must explicitly re-grant access.
 
-When Bots M005 lands, the bot path must add the grant check *before* this
-refusal, consume the approval atomically in the executor, and keep the global
-and per-bot kill switches authoritative. Until then, MCP is ordinary-chat only.
+The full ADR-0020 milestone is not complete: bot registration, settings/plugin
+mutation, skill authoring and external-send capabilities are not implemented.
+See the [M005 implementation plan](../plans/implementation/bots/005-mcp-invocation-grants.md).
 
 ## 8. Process hygiene
 

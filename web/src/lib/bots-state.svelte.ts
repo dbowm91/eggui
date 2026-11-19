@@ -22,6 +22,7 @@ import {
   resumeBot as resumeBotApi,
   retireBot as retireBotApi,
   runBotCheck as runBotCheckApi,
+  stopBot as stopBotApi,
   tempIncreaseBot as tempIncreaseBotApi,
   wakeBot as wakeBotApi,
   type BotCheck,
@@ -687,6 +688,19 @@ class BotsState {
 
   async pause(id: string): Promise<boolean> {
     return this.runAction(id, () => pauseBotApi(id), 'Bot paused.', 'The bot could not be paused.');
+  }
+
+  /**
+   * Stop whatever the bot is running right now: a wake, or a scheduled task
+   * run in the bot's chat. The bot is kept; only its current work ends.
+   */
+  async stop(id: string): Promise<boolean> {
+    return this.runAction(
+      id,
+      () => stopBotApi(id),
+      'The bot stopped what it was running.',
+      'The bot could not stop what it was running.'
+    );
   }
 
   /**

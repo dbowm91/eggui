@@ -1,0 +1,196 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import {
+    approveBotMcpApproval, botMcpCapabilities, denyBotMcpApproval,
+    grantBotMcpTool, revokeBotMcpGrant, setBotMcpCapabilitiesPaused,
+    type BotMcpAvailableTool, type BotMcpCapabilities, type BotMcpExecution, type BotMcpToolGrant, type BotRecord
+  } from '../../api';
+  import Button from '../ui/Button.svelte';
+
+  export let bot: BotRecord;
+  let state: BotMcpCapabilities | null = null;
+  let loading = false;
+  let busy = '';
+  let error = '';
+  let notice = '';
+  let selected = '';
+  let latestExecution: BotMcpExecution | null = null;
+  let grantOptions: BotMcpAvailableTool[] = [];
+
+  $: grantOptions = (state?.available_tools ?? []).filter(tool =>
+    !(state?.grants ?? []).some(grant => grant.server_id === tool.server_id
+      && grant.tool_name === tool.tool_name && grant.metadata_hash === tool.metadata_hash)
+  );
+
+  async function refresh() {
+    loading = true;
+    error = '';
+    try { state = await botMcpCapabilities(bot.id); }
+    catch (cause) { error = cause instanceof Error ? cause.message : 'Could not load bot MCP capabilities.'; }
+    finally { loading = false; }
+  }
+
+  async function perform(key: string, action: () => Promise<unknown>, message: string) {
+    busy = key; error = ''; notice = '';
+    try { await action(); notice = message; await refresh(); }
+    catch (cause) { error = cause instanceof Error ? cause.message : 'The MCP capability action failed.'; }
+    finally { busy = ''; }
+  }
+
+  async function addGrant() {
+    const tool = grantOptions[Number(selected)];
+    if (!tool) return;
+    await perform('grant', () => grantBotMcpTool(bot.id, tool.server_id, tool.tool_name), 'MCP tool grant added.');
+    selected = '';
+  }
+  async function revoke(grant: BotMcpToolGrant) {
+    await perform(grant.id, () => revokeBotMcpGrant(bot.id, grant.id), 'MCP tool grant revoked.');
+  }
+  async function approve(id: string) {
+    busy = id; error = ''; notice = ''; latestExecution = null;
+    try {
+      latestExecution = await approveBotMcpApproval(bot.id, id);
+      notice = 'The exact MCP call was executed once.';
+      await refresh();
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : 'The MCP approval could not be executed.';
+      await refresh();
+    } finally { busy = ''; }
+  }
+  async function deny(id: string) {
+    await perform(id, () => denyBotMcpApproval(bot.id, id), 'MCP call denied.');
+  }
+  async function togglePaused() {
+    if (!state) return;
+    const resume = state.capabilities_paused;
+    await perform('pause', () => setBotMcpCapabilitiesPaused(bot.id, !resume),
+      resume ? 'Bot MCP capabilities resumed.' : 'Bot MCP capabilities paused; pending approvals were revoked.');
+  }
+  function time(ms: number): string { return new Date(ms).toLocaleString(); }
+
+  onMount(() => { void refresh(); });
+</script>
+
+<section class="bot-mcp-panel" aria-label="MCP capabilities for {bot.name}">
+  <div class="panel-head">
+    <div>
+      <h4>MCP capabilities</h4>
+      <p>Grants are per approved tool. Every bot call waits for your one-time approval; unattended wakes never execute MCP calls.</p>
+    </div>
+    <Button variant={state?.capabilities_paused ? 'primary' : 'secondary'} size="sm" disabled={!state || busy === 'pause'} onclick={() => void togglePaused()}>
+      {state?.capabilities_paused ? 'Resume MCP' : 'Pause MCP'}
+    </Button>
+  </div>
+
+  {#if state}
+    <p class="status-line">
+      {#if state.capabilities_paused}Bot MCP is paused.{:else}Bot MCP is enabled.{/if}
+      {#if !state.global_mcp_enabled} The global MCP switch is off in Settings → Tools.{/if}
+      {#if state.global_mcp_enabled} {state.actions_today} of {state.actions_per_local_day} owner-approved calls used today.{/if}
+    </p>
+  {/if}
+  {#if loading && !state}<p class="hint">Loading MCP controls…</p>{/if}
+  {#if error}<p class="error-text" role="alert">{error}</p>{/if}
+  {#if notice}<p class="hint" role="status">{notice}</p>{/if}
+
+  {#if state}
+    <div class="grant-form">
+      <label for="bot-mcp-tool-{bot.id}">Grant an owner-approved tool</label>
+      <div class="grant-controls">
+        <select id="bot-mcp-tool-{bot.id}" bind:value={selected} disabled={!grantOptions.length || busy === 'grant'}>
+          <option value="">{grantOptions.length ? 'Choose an MCP tool…' : 'No ungranted approved tools'}</option>
+          {#each grantOptions as tool, index (tool.server_id + ':' + tool.tool_name + ':' + tool.metadata_hash)}
+            <option value={String(index)}>{tool.server_name} · {tool.tool_name}</option>
+          {/each}
+        </select>
+        <Button variant="secondary" size="sm" disabled={!selected || busy === 'grant'} onclick={() => void addGrant()}>
+          {busy === 'grant' ? 'Granting…' : 'Grant'}
+        </Button>
+      </div>
+      {#if !state.available_tools.length}<p class="hint">Approve and enable an MCP tool in Settings → Tools before granting it to a bot.</p>{/if}
+    </div>
+
+    <div class="subsection">
+      <h5>Current grants</h5>
+      {#if state.grants.length}
+        <ul>
+          {#each state.grants as grant (grant.id)}
+            <li class="grant-row">
+              <span><strong>{grant.server_id}</strong> · {grant.tool_name}</span>
+              <Button variant="ghost" size="sm" disabled={busy === grant.id} onclick={() => void revoke(grant)}>Revoke</Button>
+            </li>
+          {/each}
+        </ul>
+      {:else}<p class="hint">No MCP tools are granted to this bot.</p>{/if}
+    </div>
+
+    <div class="subsection">
+      <h5>Pending owner approvals ({state.pending_approvals.length})</h5>
+      {#if state.pending_approvals.length}
+        <ul class="approval-list">
+          {#each state.pending_approvals as approval (approval.id)}
+            <li class="approval-card">
+              <div class="approval-title"><strong>{approval.server_id} · {approval.tool_name}</strong><span>Expires {time(approval.expires_at_ms)}</span></div>
+              <p>Run {approval.requesting_run_id}</p>
+              <details>
+                <summary>Review exact arguments</summary>
+                <pre>{JSON.stringify(approval.arguments, null, 2)}</pre>
+                <small>SHA-256 {approval.arguments_hash}</small>
+              </details>
+              <div class="approval-actions">
+                <Button variant="primary" size="sm" disabled={busy === approval.id || state.capabilities_paused || !state.global_mcp_enabled} onclick={() => void approve(approval.id)}>
+                  {busy === approval.id ? 'Executing…' : 'Approve and execute once'}
+                </Button>
+                <Button variant="ghost" size="sm" disabled={busy === approval.id} onclick={() => void deny(approval.id)}>Deny</Button>
+              </div>
+            </li>
+          {/each}
+        </ul>
+      {:else}<p class="hint">No pending MCP calls.</p>{/if}
+    </div>
+
+    {#if latestExecution}
+      <div class="execution-result" role="status">
+        <h5>One-time call result · {latestExecution.tool_name}</h5>
+        <pre>{latestExecution.content_text}</pre>
+        {#if latestExecution.is_error}<p class="error-text">The MCP tool reported an error.</p>{/if}
+      </div>
+    {/if}
+
+    <div class="subsection">
+      <h5>Recent audit</h5>
+      {#if state.audit.length}
+        <ul class="audit-list">
+          {#each state.audit.slice(0, 12) as event (event.id)}
+            <li><span>{event.decision} · {event.tool_name}</span><small>{event.reason} · {time(event.created_at_ms)}</small></li>
+          {/each}
+        </ul>
+      {:else}<p class="hint">No MCP capability activity recorded.</p>{/if}
+    </div>
+  {/if}
+</section>
+
+<style>
+  .bot-mcp-panel { display: grid; gap: 10px; min-width: 0; border-top: 1px solid var(--border); padding-top: 10px; }
+  .panel-head, .grant-controls, .approval-title, .approval-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .panel-head > div { min-width: 0; }
+  h4, h5, p { margin: 0; }
+  h4 { font-size: 14px; }
+  h5 { font-size: 12px; }
+  .panel-head p, .hint, .status-line, small, .approval-title span { color: var(--muted); font-size: 12px; }
+  .grant-form, .subsection { display: grid; gap: 6px; }
+  .grant-form label { font-size: 12px; font-weight: 600; }
+  .grant-controls select { min-width: 0; flex: 1; }
+  ul { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; }
+  .grant-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .approval-card { display: grid; gap: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px; }
+  .approval-title { align-items: flex-start; }
+  .approval-title span { text-align: right; }
+  .approval-card p { overflow-wrap: anywhere; color: var(--muted); font-size: 11px; }
+  details { min-width: 0; }
+  summary { cursor: pointer; font-size: 12px; font-weight: 600; }
+  pre { max-height: 220px; overflow: auto; margin: 6px 0; padding: 8px; border-radius: var(--radius-sm); background: var(--surface-raised, var(--surface)); font: 11px/1.45 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .approval-actions { justify-content: flex-start; flex-wrap: wrap; }
+  .audit-list li { display: grid; gap: 2px; font-size: 12px; }
+  .execution-result { display: grid; gap: 4px; }
+</style>

@@ -64,6 +64,7 @@ mod memory_eval;
 mod memory_quote;
 mod memory_worker;
 mod plugins;
+mod questions;
 mod remote_assets;
 mod research_audit;
 mod research_paper;
@@ -514,6 +515,10 @@ struct AppState {
     /// Coding M004: one-hour, in-memory preview grants. The sandbox listener
     /// serves them; the API mints and revokes them.
     previews: coding::PreviewRegistry,
+    /// Questions M001: the pending structured questions a run is waiting on.
+    /// Process-local by design: the waiting run and the answer arrive in the
+    /// same process, and a restart reaps a running run as interrupted.
+    questions: questions::QuestionRegistry,
     #[cfg(feature = "test-fixtures")]
     test_stream_release: Arc<Notify>,
     #[cfg(feature = "test-fixtures")]
@@ -578,6 +583,7 @@ impl AppState {
             document_parts: CodingResults::default(),
             browser: browser::BrowserManager::new(),
             previews: coding::PreviewRegistry::default(),
+            questions: questions::QuestionRegistry::default(),
             #[cfg(feature = "test-fixtures")]
             test_stream_release: Arc::new(Notify::new()),
             #[cfg(feature = "test-fixtures")]
@@ -1029,7 +1035,25 @@ fn app(state: AppState) -> Router {
                 .delete(bots::delete_bot),
         )
         .route("/api/v1/bots/{id}/pause", post(bots::pause_bot))
+        .route(
+            "/api/v1/bots/{id}/mcp-capabilities",
+            get(bots::mcp::get_capabilities).patch(bots::mcp::set_capabilities_paused),
+        )
+        .route("/api/v1/bots/{id}/mcp-grants", post(bots::mcp::grant_tool))
+        .route(
+            "/api/v1/bots/{id}/mcp-grants/{grant_id}",
+            delete(bots::mcp::revoke_tool),
+        )
+        .route(
+            "/api/v1/bots/{id}/mcp-approvals/{approval_id}/approve",
+            post(bots::mcp::approve_invocation),
+        )
+        .route(
+            "/api/v1/bots/{id}/mcp-approvals/{approval_id}/deny",
+            post(bots::mcp::deny_invocation),
+        )
         .route("/api/v1/bots/{id}/resume", post(bots::resume_bot))
+        .route("/api/v1/bots/{id}/stop", post(bots::stop_bot))
         .route("/api/v1/bots/{id}/retire", post(bots::retire_bot))
         .route("/api/v1/bots/{id}/re-enlist", post(bots::reenlist_bot))
         .route("/api/v1/bots/{id}/temp-increase", post(bots::temp_increase))
@@ -1070,6 +1094,12 @@ fn app(state: AppState) -> Router {
         .route(
             "/api/v1/bots/{id}/checks/{check_id}/runs",
             get(bots::checks::check_runs_route),
+        )
+        .route("/api/v1/questions/{id}", get(get_question))
+        .route("/api/v1/questions/{id}/answer", post(answer_question))
+        .route(
+            "/api/v1/conversations/{id}/questions",
+            get(list_conversation_questions),
         )
         .route("/api/v1/export", get(export_data))
         .route(
@@ -4825,28 +4855,40 @@ async fn list_conversations(
 struct CreateConversationRequest {
     #[serde(default)]
     folder_id: Option<String>,
+    #[serde(default)]
+    mcp_consent: Option<bool>,
 }
 
-/// Accepts an empty body, `{}`, or `{"folder_id": "..."}`. The body is read as
-/// bytes so a body-less request still creates an unfiled chat instead of
-/// failing content negotiation.
+/// Accepts an empty body, `{}`, or a JSON object with an optional folder and
+/// MCP-consent override. Ordinary new chats default to MCP consent on; the body
+/// is read as bytes so a body-less request still creates an unfiled chat.
 async fn create_conversation(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
-    let folder_id = if body.is_empty() {
-        None
+    let (folder_id, mcp_consent) = if body.is_empty() {
+        (None, true)
     } else {
         match serde_json::from_slice::<CreateConversationRequest>(&body) {
-            Ok(input) => input.folder_id,
+            Ok(input) => (input.folder_id, input.mcp_consent.unwrap_or(true)),
             Err(_) => {
                 return api_error(
                     StatusCode::BAD_REQUEST,
                     "invalid_request",
-                    "Send a JSON object with an optional folder_id.",
+                    "Send a JSON object with an optional folder_id and mcp_consent.",
                 );
             }
         }
     };
     match state.store.create_conversation_in_folder(folder_id).await {
-        Ok(conversation) => (StatusCode::CREATED, Json(conversation)).into_response(),
+        Ok(conversation) => {
+            if state
+                .store
+                .set_mcp_consent(conversation.id.clone(), mcp_consent)
+                .await
+                .is_err()
+            {
+                return store_error();
+            }
+            (StatusCode::CREATED, Json(conversation)).into_response()
+        }
         Err(error) if error.0 == eggui_store::PROJECT_NOT_FOUND => api_error(
             StatusCode::NOT_FOUND,
             "folder_not_found",
@@ -5275,7 +5317,17 @@ async fn generate_from_user(
 
 async fn branch_message(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.branch_message_to_new_conversation(id).await {
-        Ok(conversation) => (StatusCode::CREATED, Json(conversation)).into_response(),
+        Ok(conversation) => {
+            if state
+                .store
+                .set_mcp_consent(conversation.id.clone(), true)
+                .await
+                .is_err()
+            {
+                return store_error();
+            }
+            (StatusCode::CREATED, Json(conversation)).into_response()
+        }
         Err(error) if error.0.contains("not found") => {
             api_error(StatusCode::NOT_FOUND, "message_not_found", &error.0)
         }
@@ -5533,6 +5585,7 @@ fn tool_definition_candidates(id: &str) -> Vec<ToolDefinition> {
         "memory_search" => vec![memory_tool_definition()],
         "schedule_task" => vec![schedule_task_definition()],
         "notify_owner" => vec![notify_owner_definition()],
+        "ask_question" => vec![ask_question_definition()],
         "list_attachments" => vec![list_attachments_definition()],
         "search_attachments" => vec![search_attachments_definition()],
         "read_attachment" => vec![read_attachment_definition()],
@@ -6146,6 +6199,44 @@ fn notify_owner_definition() -> ToolDefinition {
                     "source_url": { "type": "string", "description": "Optional HTTP or HTTPS source link." }
                 },
                 "required": ["title","body","dedupe_key"],
+                "additionalProperties": false
+            }),
+        },
+    }
+}
+
+/// Questions M001: the structured question the agent asks the owner.
+fn ask_question_definition() -> ToolDefinition {
+    ToolDefinition {
+        tool_type: "function".into(),
+        function: ToolFunctionDefinition {
+            name: "ask_question".into(),
+            description: "Ask the owner one or more questions and wait for the answers. Use it when the work cannot continue without the owner's decision. The owner sees the questions as a card: they can pick one of your options, type their own answer, or skip a question and move on. Ask only what you cannot decide yourself, and ask at most five questions in one call.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "questions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 5,
+                        "description": "The questions to ask, in the order the owner should answer them.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "question": { "type": "string", "description": "The question to ask, at most 500 characters." },
+                                "options": {
+                                    "type": "array",
+                                    "maxItems": 8,
+                                    "description": "Optional choices. The owner may still type their own answer instead.",
+                                    "items": { "type": "string" }
+                                }
+                            },
+                            "required": ["question"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["questions"],
                 "additionalProperties": false
             }),
         },
@@ -9786,6 +9877,159 @@ async fn handle_notify_owner(
     }
 }
 
+/// Questions M001: how long a run waits for the owner to answer.
+const QUESTION_WAIT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// One question in the shape the model sends it.
+#[derive(serde::Deserialize)]
+struct AskQuestionInput {
+    question: String,
+    #[serde(default)]
+    options: Vec<String>,
+}
+
+/// Questions M001: the agent asks, the owner answers, the run continues.
+///
+/// The run parks here until the owner answers, the run is stopped, or the wait
+/// times out. The answers come back as the tool result, so the model reads
+/// what the owner chose and the transcript never grows a question message.
+async fn handle_ask_question(
+    state: &AppState,
+    run: &eggui_core::RunRecord,
+    call: &ToolCallReady,
+    tools: &ToolRunState,
+    cancel: &tokio::sync::watch::Receiver<bool>,
+) -> ChatMessage {
+    // A scheduled task run has no owner watching it, so a question would only
+    // park the run until it timed out. A bot wake can ask: its chat is open.
+    if tools.scheduled_task_run_id.is_some() {
+        return tool_message(
+            call,
+            "ask_question was rejected: a scheduled task run cannot ask the owner a question.",
+        );
+    }
+    let Some(arguments) = parse_tool_arguments(call, 16 * 1024) else {
+        return tool_message(call, "Invalid ask_question arguments.");
+    };
+    let Some(raw) = arguments.get("questions").and_then(serde_json::Value::as_array) else {
+        return tool_message(call, "ask_question needs a questions array.");
+    };
+    let mut asked = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let Ok(input) = serde_json::from_value::<AskQuestionInput>(entry.clone()) else {
+            return tool_message(call, "ask_question received a malformed question.");
+        };
+        asked.push(eggui_core::PendingQuestion {
+            id: String::new(),
+            prompt: input.question,
+            options: input
+                .options
+                .into_iter()
+                .map(|label| eggui_core::QuestionOption { id: String::new(), label })
+                .collect(),
+            allow_freeform: true,
+            allow_skip: true,
+        });
+    }
+    let questions = match questions::build_questions(&asked) {
+        Ok(questions) => questions,
+        Err(reason) => {
+            return tool_message(call, format!("ask_question was rejected: {reason}"));
+        }
+    };
+
+    let question_id = Uuid::new_v4().to_string();
+    let receiver = state.questions.register(questions::QuestionSet {
+        id: question_id.clone(),
+        run_id: run.id.clone(),
+        conversation_id: run.conversation_id.clone(),
+        questions: questions.clone(),
+        created_at_ms: current_time_ms(),
+    });
+    // The sidebar marks a bot that is waiting for an answer, so the bot list
+    // is refetched when the question appears.
+    state.workspace_notify.notify_waiters();
+
+    // The card reaches the client through the run's own event stream, so a
+    // reconnecting client reads the same question the run is waiting on.
+    {
+        let _guard = state.activity_lock.lock().await;
+        let Ok(sequence) = next_event_sequence(state, &run.id).await else {
+            state.questions.cancel(&question_id);
+            return tool_message(call, "The question could not be shown.");
+        };
+        let appended = append_run_event(
+            state,
+            GenerationEvent {
+                version: eggui_core::GENERATION_EVENT_VERSION,
+                run_id: run.id.clone(),
+                sequence,
+                event: GenerationEventKind::QuestionReady {
+                    question_id: question_id.clone(),
+                    conversation_id: run.conversation_id.clone(),
+                    questions: questions.clone(),
+                },
+            },
+        )
+        .await
+        .is_ok();
+        if !appended {
+            state.questions.cancel(&question_id);
+            return tool_message(call, "The question could not be shown.");
+        }
+    }
+    let _ = append_activity(
+        state,
+        &run.id,
+        "question",
+        &format!("Waiting for your answer · {}", questions[0].prompt),
+    )
+    .await;
+
+    let mut cancel_rx = cancel.clone();
+    let mut stopped = false;
+    let answers = tokio::select! {
+        result = receiver => result.ok(),
+        _ = wait_for_cancel(&mut cancel_rx) => {
+            stopped = true;
+            None
+        }
+        _ = tokio::time::sleep(QUESTION_WAIT_TIMEOUT) => None,
+    };
+    let Some(answers) = answers else {
+        state.questions.cancel(&question_id);
+        return if stopped {
+            tool_message(call, "The run was stopped before the question was answered.")
+        } else {
+            tool_message(
+                call,
+                "Nobody answered the question in time. Continue with what you have and say what you assumed.",
+            )
+        };
+    };
+    let answers = match questions::validate_answers(&questions, &answers) {
+        Ok(answers) => answers,
+        Err(reason) => {
+            return tool_message(call, format!("The answers were rejected: {reason}"));
+        }
+    };
+    tool_message(call, questions::answer_payload(&questions, &answers))
+}
+
+/// Completes when the run is cancelled. It is cancel-safe: dropping it does
+/// not consume the cancellation, and a closed channel ends the wait.
+async fn wait_for_cancel(cancel: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        let cancelled = *cancel.borrow_and_update();
+        if cancelled {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// `set_bot_name` handler. Gated to the bot that owns this run's conversation;
 /// a conflict is a refusal, never a second rename. The store updates the bot
 /// row, the hidden folder, the onboarding flag and the profile memory in one
@@ -10502,22 +10746,34 @@ async fn handle_mcp_tool(
     tools: &mut ToolRunState,
     cancel: &tokio::sync::watch::Receiver<bool>,
 ) -> Option<ChatMessage> {
-    if tools.bot_id.is_some() {
-        let message = "MCP tools need an owner capability grant for this bot; this run has none.";
-        let _ = append_activity(state, &run.id, "error", &tool_label(message)).await;
-        return Some(file_tool_error(call, "mcp_not_approved", message));
-    }
-    let consent = state
-        .store
-        .mcp_consent(run.conversation_id.clone())
-        .await
-        .unwrap_or(false);
-    if !consent {
-        let message = "MCP tools are not enabled for this chat. The owner enables them in the chat's context panel.";
-        let _ = append_activity(state, &run.id, "error", &tool_label(message)).await;
-        return Some(file_tool_error(call, "mcp_not_approved", message));
+    if tools.bot_id.is_none() {
+        let consent = state
+            .store
+            .mcp_consent(run.conversation_id.clone())
+            .await
+            .unwrap_or(false);
+        if !consent {
+            let message = "MCP tools are not enabled for this chat. The owner enables them in the chat's context panel.";
+            let _ = append_activity(state, &run.id, "error", &tool_label(message)).await;
+            return Some(file_tool_error(call, "mcp_not_approved", message));
+        }
     }
     if !state.mcp.kill_switch() {
+        if let Some(bot_id) = tools.bot_id.as_deref() {
+            let _ = state
+                .store
+                .record_bot_mcp_audit(
+                    bot_id.to_owned(),
+                    None,
+                    call.name.clone(),
+                    None,
+                    Some(run.id.clone()),
+                    "denied".into(),
+                    "global_kill_switch".into(),
+                    mcp::now_ms(),
+                )
+                .await;
+        }
         return Some(file_tool_error(
             call,
             "mcp_unavailable",
@@ -10535,8 +10791,27 @@ async fn handle_mcp_tool(
                 "mcp_tool_quarantined",
                 "That MCP tool has not been approved, or its metadata changed and needs review.",
             ),
+            None if tools.bot_id.is_some() => (
+                "mcp_not_approved",
+                "This bot has no active grant for that MCP tool.",
+            ),
             None => ("mcp_tool_unknown", "That MCP tool does not exist."),
         };
+        if let Some(bot_id) = tools.bot_id.as_deref() {
+            let _ = state
+                .store
+                .record_bot_mcp_audit(
+                    bot_id.to_owned(),
+                    None,
+                    call.name.clone(),
+                    None,
+                    Some(run.id.clone()),
+                    "denied".into(),
+                    "tool_not_granted_or_advertised".into(),
+                    mcp::now_ms(),
+                )
+                .await;
+        }
         let _ = append_activity(state, &run.id, "error", &tool_label(message)).await;
         return Some(file_tool_error(call, code, message));
     };
@@ -10567,9 +10842,134 @@ async fn handle_mcp_tool(
     };
     let Some(arguments) = arguments else {
         let message = "MCP tool arguments must be one JSON object of at most 64 KiB.";
+        if let Some(bot_id) = tools.bot_id.as_deref() {
+            let _ = state
+                .store
+                .record_bot_mcp_audit(
+                    bot_id.to_owned(),
+                    None,
+                    call.name.clone(),
+                    None,
+                    Some(run.id.clone()),
+                    "denied".into(),
+                    "invalid_arguments".into(),
+                    mcp::now_ms(),
+                )
+                .await;
+        }
         let _ = append_activity(state, &run.id, "error", &tool_label(message)).await;
         return Some(file_tool_error(call, "argument_invalid", message));
     };
+
+    if let Some(bot_id) = tools.bot_id.clone() {
+        let (_, arguments_hash) = mcp::canonical_arguments(&arguments);
+        let paused = state
+            .store
+            .bot_capabilities_paused(bot_id.clone())
+            .await
+            .unwrap_or(true);
+        let granted = state
+            .store
+            .has_active_bot_mcp_grant(
+                bot_id.clone(),
+                tool.server_id.clone(),
+                tool.tool_name.clone(),
+                tool.metadata_hash.clone(),
+            )
+            .await
+            .unwrap_or(false);
+        if paused || !granted {
+            let _ = state
+                .store
+                .record_bot_mcp_audit(
+                    bot_id.clone(),
+                    Some(tool.server_id.clone()),
+                    tool.tool_name.clone(),
+                    Some(arguments_hash),
+                    Some(run.id.clone()),
+                    "denied".into(),
+                    if paused {
+                        "capabilities_paused"
+                    } else {
+                        "grant_revoked"
+                    }
+                    .into(),
+                    mcp::now_ms(),
+                )
+                .await;
+            return Some(file_tool_error(
+                call,
+                "mcp_not_approved",
+                "This bot's MCP capability is paused or its tool grant is no longer active.",
+            ));
+        }
+        if tools.mcp.started_ms.is_none() {
+            tools.mcp.started_ms = Some(now);
+        }
+        tools.mcp.calls += 1;
+        match crate::bots::mcp::request_invocation_approval(
+            state, &bot_id, &run.id, &tool, &arguments,
+        )
+        .await
+        {
+            Ok(approval) => {
+                state.workspace_notify.notify_waiters();
+                let message = format!("MCP call proposed for owner approval: {}.", tool.tool_name);
+                let _ = append_activity(state, &run.id, "mcp", &tool_label(&message)).await;
+                return Some(file_tool_message(
+                    call,
+                    serde_json::json!({
+                        "untrusted":true,
+                        "approval_required":true,
+                        "approval_id":approval.id,
+                        "server":tool.server_id,
+                        "server_name":tool.server_name,
+                        "tool":tool.tool_name,
+                        "arguments_hash":approval.arguments_hash,
+                        "expires_at_ms":approval.expires_at_ms,
+                        "message":"The owner must review the exact arguments and approve this one-time MCP call."
+                    }),
+                ));
+            }
+            Err(error) => {
+                let _ = state
+                    .store
+                    .record_bot_mcp_audit(
+                        bot_id,
+                        Some(tool.server_id.clone()),
+                        tool.tool_name.clone(),
+                        Some(arguments_hash),
+                        Some(run.id.clone()),
+                        "denied".into(),
+                        "approval_request_rejected".into(),
+                        mcp::now_ms(),
+                    )
+                    .await;
+                let (code, message) = if error.0 == eggui_store::BOT_MCP_GRANT_INVALID {
+                    (
+                        "mcp_not_approved",
+                        "This bot's MCP grant or capability state changed; the call was denied.",
+                    )
+                } else if error.0 == eggui_store::BOT_MCP_GLOBAL_DISABLED {
+                    (
+                        "mcp_unavailable",
+                        "MCP tools are turned off in Settings → Tools.",
+                    )
+                } else if error.0.contains("too many pending") {
+                    (
+                        "mcp_approval_limit",
+                        "This bot already has too many pending MCP approvals.",
+                    )
+                } else {
+                    (
+                        "store_error",
+                        "The MCP approval request could not be saved.",
+                    )
+                };
+                return Some(file_tool_error(call, code, message));
+            }
+        }
+    }
 
     if tools.mcp.started_ms.is_none() {
         tools.mcp.started_ms = Some(now);
@@ -10578,6 +10978,15 @@ async fn handle_mcp_tool(
     let label = mcp::activity_label(&tool.server_id, &tool.tool_name, &arguments);
     let _ = append_activity(state, &run.id, "mcp", &tool_label(&label)).await;
 
+    // Serialize ordinary MCP transport calls with the global kill switch.
+    let _execution_guard = state.mcp.execution_gate().read().await;
+    if !state.mcp.kill_switch() {
+        return Some(file_tool_error(
+            call,
+            "mcp_unavailable",
+            "MCP tools are turned off in Settings → Tools.",
+        ));
+    }
     let mut cancel = cancel.clone();
     let started = std::time::Instant::now();
     let result = tokio::select! {
@@ -11062,6 +11471,10 @@ async fn execute_tool_calls(
         }
         if name == "notify_owner" {
             out.push(handle_notify_owner(state, run, &call, tools).await);
+            continue;
+        }
+        if name == "ask_question" {
+            out.push(handle_ask_question(state, run, &call, tools, cancel).await);
             continue;
         }
         if name == "set_bot_name" {
@@ -12865,8 +13278,14 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
             .await
             .unwrap_or(false)
     };
-    let mcp_run_state = if mcp_active && mcp_consent {
-        state.mcp.run_tools().await
+    let mcp_run_state = if mcp_active {
+        if let Some(bot) = bot.as_ref() {
+            state.mcp.run_tools_for_bot(&bot.id).await
+        } else if mcp_consent {
+            state.mcp.run_tools().await
+        } else {
+            mcp::McpRunState::default()
+        }
     } else {
         mcp::McpRunState::default()
     };
@@ -13394,6 +13813,11 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
             tool_choice,
             next_sequence: Some(next_sequence),
             reasoning_effort: run.thinking_level.clone(),
+            // A bot wake has no owner watching it, so a provider that is
+            // briefly busy must not end the bot's turn. An ordinary chat
+            // keeps the hand-retry flow: the owner sees the failure and
+            // retries the response.
+            retry_transient_failures: bot.is_some(),
         };
         // One bounded retry for transient provider failures. The retry waits
         // 250ms, is cancellable, and never starts after the clock runs out.
@@ -14860,6 +15284,9 @@ async fn cancel_run(State(state): State<AppState>, AxumPath(id): AxumPath<String
             {
                 let _ = cancel.send(true);
             }
+            // Questions M001: a stopped run releases the question it was
+            // waiting on, so the card does not outlive the run.
+            state.questions.cancel_run(&id);
             // Bots M003: the owner's cancel settles the wake too. Only a run
             // that is actually cancelled may settle it; a run that already
             // completed is left to its own terminal outcome. The store
@@ -14873,6 +15300,100 @@ async fn cancel_run(State(state): State<AppState>, AxumPath(id): AxumPath<String
             api_error(StatusCode::NOT_FOUND, "run_not_found", &error.0)
         }
         Err(_) => store_error(),
+    }
+}
+
+/// Questions M001: one pending question set, as the client sees it.
+#[derive(serde::Serialize)]
+struct QuestionResponse {
+    id: String,
+    run_id: String,
+    conversation_id: String,
+    questions: Vec<eggui_core::PendingQuestion>,
+    created_at_ms: i64,
+}
+
+impl From<questions::QuestionSet> for QuestionResponse {
+    fn from(set: questions::QuestionSet) -> Self {
+        Self {
+            id: set.id,
+            run_id: set.run_id,
+            conversation_id: set.conversation_id,
+            questions: set.questions,
+            created_at_ms: set.created_at_ms,
+        }
+    }
+}
+
+/// The owner's answers to one question set.
+#[derive(serde::Deserialize)]
+struct AnswerQuestionBody {
+    #[serde(default)]
+    answers: Vec<questions::QuestionAnswer>,
+}
+
+/// GET /api/v1/questions/{id}
+///
+/// A reconnecting client reads the question it was waiting on from here, so
+/// the card survives a reload that missed the live event.
+async fn get_question(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+    match state.questions.get(&id) {
+        Some(set) => Json(QuestionResponse::from(set)).into_response(),
+        None => api_error(
+            StatusCode::NOT_FOUND,
+            "question_not_found",
+            "That question is no longer pending.",
+        ),
+    }
+}
+
+/// GET /api/v1/conversations/{id}/questions
+///
+/// The pending questions of one conversation. The sidebar reads it to know
+/// that a bot is waiting for an answer.
+async fn list_conversation_questions(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let sets: Vec<QuestionResponse> = state
+        .questions
+        .for_conversation(&id)
+        .into_iter()
+        .map(QuestionResponse::from)
+        .collect();
+    Json(serde_json::json!({ "questions": sets })).into_response()
+}
+
+/// POST /api/v1/questions/{id}/answer
+///
+/// The answer wakes the run that asked. An unknown or already answered
+/// question is refused rather than silently ignored.
+async fn answer_question(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<AnswerQuestionBody>,
+) -> Response {
+    let Some(set) = state.questions.get(&id) else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "question_not_found",
+            "That question is no longer pending.",
+        );
+    };
+    let answers = match questions::validate_answers(&set.questions, &body.answers) {
+        Ok(answers) => answers,
+        Err(reason) => return api_error(StatusCode::BAD_REQUEST, "invalid_answer", &reason),
+    };
+    if state.questions.answer(&id, answers) {
+        // The bot is no longer waiting, so the sidebar marker clears.
+        state.workspace_notify.notify_waiters();
+        Json(serde_json::json!({ "answered": true })).into_response()
+    } else {
+        api_error(
+            StatusCode::CONFLICT,
+            "question_not_pending",
+            "That question was already answered.",
+        )
     }
 }
 
@@ -17227,32 +17748,32 @@ mod tests {
 
     #[test]
     fn file_tools_are_advertised_only_for_branch_documents_and_ready_state() {
-        let empty = without_documents(
+        let empty = without_questions(without_documents(
             run_tool_definitions(ToolAvailability::default()).unwrap_or_default(),
-        );
+        ));
         assert!(empty.is_empty());
 
-        let list_only = without_documents(
+        let list_only = without_questions(without_documents(
             run_tool_definitions(ToolAvailability {
                 attachments_listable: true,
                 ..Default::default()
             })
             .unwrap(),
-        );
+        ));
         let names = list_only
             .iter()
             .map(|definition| definition.function.name.as_str())
             .collect::<Vec<_>>();
         assert_eq!(names, vec!["list_attachments"]);
 
-        let all_files = without_documents(
+        let all_files = without_questions(without_documents(
             run_tool_definitions(ToolAvailability {
                 attachments_listable: true,
                 attachments_readable: true,
                 ..Default::default()
             })
             .unwrap(),
-        );
+        ));
         let names = all_files
             .iter()
             .map(|definition| definition.function.name.as_str())
@@ -17307,14 +17828,14 @@ mod tests {
 
         // A disabled setting is represented by both flags being false.
         assert!(
-            without_documents(
+            without_questions(without_documents(
                 run_tool_definitions(ToolAvailability {
                     attachments_listable: false,
                     attachments_readable: false,
                     ..Default::default()
                 })
                 .unwrap()
-            )
+            ))
             .is_empty()
         );
     }
@@ -17324,23 +17845,23 @@ mod tests {
     #[test]
     fn workspace_tools_are_advertised_only_with_a_workspace() {
         assert!(
-            without_documents(
+            without_questions(without_documents(
                 run_tool_definitions(ToolAvailability {
                     workspace_present: false,
                     ..Default::default()
                 })
                 .unwrap()
-            )
+            ))
             .is_empty()
         );
 
-        let definitions = without_documents(
+        let definitions = without_questions(without_documents(
             run_tool_definitions(ToolAvailability {
                 workspace_present: true,
                 ..Default::default()
             })
             .unwrap(),
-        );
+        ));
         let names = definitions
             .iter()
             .map(|definition| definition.function.name.as_str())
@@ -17386,14 +17907,14 @@ mod tests {
         );
 
         // The tools are additive beside the coding tool.
-        let both = without_documents(
+        let both = without_questions(without_documents(
             run_tool_definitions(ToolAvailability {
                 coding_allowed: true,
                 workspace_present: true,
                 ..Default::default()
             })
             .unwrap(),
-        );
+        ));
         assert_eq!(both.len(), 7);
     }
 
@@ -23303,6 +23824,16 @@ mod tests {
             .collect()
     }
 
+    /// Questions M001: the question tool is advertised on every chat and bot
+    /// surface, so a test about another tool filters it out the way it
+    /// filters the document tools.
+    fn without_questions(definitions: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
+        definitions
+            .into_iter()
+            .filter(|definition| definition.function.name != "ask_question")
+            .collect()
+    }
+
     /// Positional shorthand for the pre-M004 test matrix. File-tool flags are
     /// set by the specific M004 definition tests.
     fn tool_availability(
@@ -23364,10 +23895,10 @@ mod tests {
                 .any(|definition| definition.function.name == "memory_search")
         );
         assert!(
-            without_documents(
+            without_questions(without_documents(
                 run_tool_definitions(tool_availability(false, false, true, false, false, false))
                     .unwrap()
-            )
+            ))
             .is_empty()
         );
         let deep =
@@ -26237,7 +26768,7 @@ mod tests {
         assert!(!coding_available(false, true, true, "not_installed"));
         assert!(!coding_available(false, true, true, "error"));
 
-        let definitions = without_documents(
+        let definitions = without_questions(without_documents(
             run_tool_definitions(ToolAvailability {
                 browser_ready: false,
                 eggsearch_ready: false,
@@ -26256,7 +26787,7 @@ mod tests {
                 mcp_allowed: false,
             })
             .unwrap(),
-        );
+        ));
         assert_eq!(definitions.len(), 1);
         assert_eq!(definitions[0].function.name, "build_software");
         assert_eq!(
@@ -31046,7 +31577,9 @@ mod tests {
     fn m005_definitions_are_two_strict_functions() {
         // Tools M001: documents are on by default for an ordinary chat, and the
         // catalog emits exactly the two entries.
-        let definitions = run_tool_definitions(ToolAvailability::default()).unwrap();
+        let definitions = without_questions(
+            run_tool_definitions(ToolAvailability::default()).unwrap(),
+        );
         assert_eq!(definitions.len(), 2);
         assert_eq!(definitions[0].function.name, "write_document");
         assert_eq!(definitions[1].function.name, "edit_document");
@@ -31295,6 +31828,7 @@ mod tests {
                 "research",
                 "memory_search",
                 "schedule_task",
+                "ask_question",
                 "notify_owner",
                 "list_attachments",
                 "search_attachments",
@@ -31883,6 +32417,246 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tool_disable_waits_for_inflight_bot_mcp_execution() {
+        let (_directory, store, state, _run, host) = mcp_fixture_state().await;
+        host.test_add_server("notes", true);
+        host.test_fake("notes", vec![mcp_descriptor("search", "Search notes.")]);
+        let _ = host.discover("notes").await.unwrap();
+        approve_mcp_tool(&store, "notes", "search").await;
+        let metadata_hash = store.mcp_tool_metadata("notes".into()).await.unwrap()[0]
+            .metadata_hash
+            .clone();
+        let bot_id = store
+            .create_bot(Some("Gate test bot".into()))
+            .await
+            .unwrap()
+            .id;
+        store
+            .grant_bot_mcp_tool(
+                bot_id.clone(),
+                "notes".into(),
+                "search".into(),
+                metadata_hash.clone(),
+                now_ms(),
+            )
+            .await
+            .unwrap();
+
+        // This is the same global read gate held across consume and transport.
+        let in_flight = host.execution_gate().read().await;
+        let router = app(state);
+        let disable = tokio::spawn(async move {
+            router
+                .oneshot(memory_http(
+                    Method::POST,
+                    "/api/v1/mcp/servers/notes/tools/search/disable".into(),
+                    None,
+                ))
+                .await
+                .unwrap()
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !disable.is_finished(),
+            "disable must drain active invocations"
+        );
+        assert!(
+            store
+                .has_active_bot_mcp_grant(
+                    bot_id.clone(),
+                    "notes".into(),
+                    "search".into(),
+                    metadata_hash.clone(),
+                )
+                .await
+                .unwrap()
+        );
+
+        drop(in_flight);
+        assert_eq!(disable.await.unwrap().status(), StatusCode::OK);
+        assert!(
+            !store
+                .has_active_bot_mcp_grant(bot_id, "notes".into(), "search".into(), metadata_hash,)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn kill_switch_changes_only_after_mcp_discovery_and_calls_drain() {
+        let (_directory, _store, state, _run, host) = mcp_fixture_state().await;
+        let active_reader = host.execution_gate().read().await;
+        let router = app(state);
+        let disable = tokio::spawn(async move {
+            router
+                .oneshot(memory_http(
+                    Method::POST,
+                    "/api/v1/mcp/kill-switch".into(),
+                    Some(serde_json::json!({"enabled": false})),
+                ))
+                .await
+                .unwrap()
+        });
+        tokio::task::yield_now().await;
+        assert!(!disable.is_finished(), "kill switch must wait for readers");
+        assert!(
+            host.kill_switch(),
+            "discovery must not reconnect after shutdown"
+        );
+
+        drop(active_reader);
+        assert_eq!(disable.await.unwrap().status(), StatusCode::OK);
+        assert!(!host.kill_switch());
+    }
+
+    #[tokio::test]
+    async fn stale_metadata_approval_preserves_other_bots_newer_hash_grant() {
+        let (_directory, store, state, run, host) = mcp_fixture_state().await;
+        host.test_add_server("notes", true);
+        host.test_fake("notes", vec![mcp_descriptor("search", "Search notes v1.")]);
+        let _ = host.discover("notes").await.unwrap();
+        approve_mcp_tool(&store, "notes", "search").await;
+        let old_hash = store.mcp_tool_metadata("notes".into()).await.unwrap()[0]
+            .metadata_hash
+            .clone();
+        let stale_bot = store
+            .create_bot(Some("Stale approval bot".into()))
+            .await
+            .unwrap()
+            .id;
+        let current_bot = store
+            .create_bot(Some("Current grant bot".into()))
+            .await
+            .unwrap()
+            .id;
+        store
+            .grant_bot_mcp_tool(
+                stale_bot.clone(),
+                "notes".into(),
+                "search".into(),
+                old_hash.clone(),
+                now_ms(),
+            )
+            .await
+            .unwrap();
+        let (arguments_json, arguments_hash) =
+            mcp::canonical_arguments(&serde_json::json!({"query": "stale"}));
+        let now = now_ms();
+        let pending = store
+            .request_bot_mcp_approval(
+                stale_bot.clone(),
+                "notes".into(),
+                "search".into(),
+                old_hash,
+                arguments_json,
+                arguments_hash,
+                run.id,
+                now,
+                now + eggui_store::BOT_MCP_APPROVAL_TTL_MS,
+            )
+            .await
+            .unwrap();
+
+        host.test_fake("notes", vec![mcp_descriptor("search", "Search notes v2.")]);
+        let _ = host.discover("notes").await.unwrap();
+        let new_hash = store.mcp_tool_metadata("notes".into()).await.unwrap()[0]
+            .metadata_hash
+            .clone();
+        assert_ne!(new_hash, pending.metadata_hash);
+        assert!(
+            store
+                .approve_mcp_tool("notes".into(), "search".into(), new_hash.clone(), now_ms())
+                .await
+                .unwrap()
+        );
+        store
+            .grant_bot_mcp_tool(
+                current_bot.clone(),
+                "notes".into(),
+                "search".into(),
+                new_hash.clone(),
+                now_ms(),
+            )
+            .await
+            .unwrap();
+
+        let router = app(state);
+        let response = router
+            .oneshot(memory_http(
+                Method::POST,
+                format!(
+                    "/api/v1/bots/{stale_bot}/mcp-approvals/{}/approve",
+                    pending.id
+                ),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response_json(response).await["code"],
+            "bot_mcp_approval_revoked"
+        );
+        assert!(
+            store
+                .has_active_bot_mcp_grant(current_bot, "notes".into(), "search".into(), new_hash,)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .get_bot_mcp_approval(stale_bot, pending.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn settings_review_refuses_to_discover_while_mcp_is_disabled() {
+        let (_directory, store, state, _run, host) = mcp_fixture_state().await;
+        host.test_add_server("notes", true);
+        host.test_fake("notes", vec![mcp_descriptor("search", "Search notes v1.")]);
+        let _ = host.discover("notes").await.unwrap();
+        approve_mcp_tool(&store, "notes", "search").await;
+        let original_hash = store.mcp_tool_metadata("notes".into()).await.unwrap()[0]
+            .metadata_hash
+            .clone();
+        let router = app(state);
+        let disabled = router
+            .clone()
+            .oneshot(memory_http(
+                Method::POST,
+                "/api/v1/mcp/kill-switch".into(),
+                Some(serde_json::json!({"enabled": false})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(disabled.status(), StatusCode::OK);
+
+        host.test_fake(
+            "notes",
+            vec![mcp_descriptor(
+                "search",
+                "Search notes changed after shutdown.",
+            )],
+        );
+        let response = router
+            .oneshot(memory_http(
+                Method::POST,
+                "/api/v1/mcp/servers/notes/review".into(),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response_json(response).await["code"], "mcp_disabled");
+        let rows = store.mcp_tool_metadata("notes".into()).await.unwrap();
+        assert_eq!(rows[0].metadata_hash, original_hash);
+        assert!(rows[0].allowed());
+    }
+
+    #[tokio::test]
     async fn mcp_tools_are_advertised_only_after_approval_and_never_in_deep_or_plugin_namespace() {
         let (_directory, store, state, _run, host) = mcp_fixture_state().await;
         host.test_add_server("notes", true);
@@ -32007,7 +32781,8 @@ mod tests {
         assert_eq!(again.role, "tool");
         assert_eq!(host.test_calls("notes").len(), 2);
 
-        // A new conversation starts unconsented.
+        // Direct store-created conversations stay fail-closed; owner-created
+        // chats receive their default consent through the HTTP create route.
         let other = store.create_conversation().await.unwrap();
         assert!(!store.mcp_consent(other.id).await.unwrap());
 
@@ -32076,6 +32851,270 @@ mod tests {
         // Restoring the switch does not lose the approval rows.
         host.set_kill_switch(true);
         assert!(store.mcp_has_approved_tools().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn bot_mcp_grants_propose_exact_calls_and_owner_approval_executes_once() {
+        let (_directory, store, state, run, host) = mcp_fixture_state().await;
+        host.test_add_server("notes", true);
+        host.test_fake("notes", vec![mcp_descriptor("search", "Search notes.")]);
+        let _ = host.discover("notes").await.unwrap();
+        approve_mcp_tool(&store, "notes", "search").await;
+        let bot = store.create_bot(Some("Grant test".into())).await.unwrap();
+        let metadata = store
+            .mcp_tool_metadata("notes".into())
+            .await
+            .unwrap()
+            .remove(0);
+        assert!(
+            host.run_tools_for_bot(&bot.id).await.advertised.is_empty(),
+            "no grant means no advertisement"
+        );
+        store
+            .grant_bot_mcp_tool(
+                bot.id.clone(),
+                "notes".into(),
+                "search".into(),
+                metadata.metadata_hash.clone(),
+                mcp::now_ms(),
+            )
+            .await
+            .unwrap();
+
+        let mut tools = plugin_tool_state();
+        tools.tool_set = ToolSet::resolve(
+            &ToolAvailability {
+                bot_identity: true,
+                mcp_allowed: true,
+                ..Default::default()
+            },
+            &ToolSettings::default(),
+        );
+        tools.bot_id = Some(bot.id.clone());
+        tools.mcp = host.run_tools_for_bot(&bot.id).await;
+        assert_eq!(tools.mcp.advertised.len(), 1);
+        assert!(
+            !store
+                .mcp_consent(bot.conversation_id.clone())
+                .await
+                .unwrap(),
+            "a bot grant is independent of conversation consent"
+        );
+
+        let proposal = call_mcp(
+            &state,
+            &run,
+            &mut tools,
+            "mcp__notes__search",
+            serde_json::json!({"query":"private phrase"}),
+        )
+        .await;
+        let body: serde_json::Value =
+            serde_json::from_str(proposal.content.as_str().unwrap()).unwrap();
+        assert_eq!(body["approval_required"], true);
+        assert_eq!(body["tool"], "search");
+        assert!(
+            host.test_calls("notes").is_empty(),
+            "the wake only proposes"
+        );
+        let approval_id = body["approval_id"].as_str().unwrap().to_owned();
+        let pending = store
+            .get_bot_mcp_approval(bot.id.clone(), approval_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.arguments["query"], "private phrase");
+        assert_eq!(pending.requesting_run_id, run.id);
+
+        let router = app(state.clone());
+        let response = router
+            .clone()
+            .oneshot(memory_http(
+                Method::POST,
+                format!(
+                    "/api/v1/bots/{}/mcp-approvals/{approval_id}/approve",
+                    bot.id
+                ),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let executed = response_json(response).await;
+        assert_eq!(executed["status"], "executed");
+        assert_eq!(executed["content_text"], r#"{"query":"private phrase"}"#);
+        assert_eq!(host.test_calls("notes").len(), 1);
+
+        let replay = router
+            .clone()
+            .oneshot(memory_http(
+                Method::POST,
+                format!(
+                    "/api/v1/bots/{}/mcp-approvals/{approval_id}/approve",
+                    bot.id
+                ),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            host.test_calls("notes").len(),
+            1,
+            "a consumed approval cannot be replayed"
+        );
+        let audit = store.list_bot_mcp_audit(bot.id.clone(), 20).await.unwrap();
+        assert!(audit.iter().any(|event| event.decision == "allowed"
+            && event.approval_id.as_deref() == Some(approval_id.as_str())));
+        assert!(
+            !serde_json::to_string(&audit)
+                .unwrap()
+                .contains("private phrase"),
+            "audit rows never store arguments"
+        );
+
+        // An approval hash cannot be substituted, even by a direct executor call.
+        let tamper = call_mcp(
+            &state,
+            &run,
+            &mut tools,
+            "mcp__notes__search",
+            serde_json::json!({"query":"tamper"}),
+        )
+        .await;
+        let tamper_value: serde_json::Value =
+            serde_json::from_str(tamper.content.as_str().unwrap()).unwrap();
+        let tamper_id = tamper_value["approval_id"].as_str().unwrap().to_owned();
+        let (day_start, day_end) = bots::LocalDay::for_state(&state)
+            .await
+            .day_bounds_ms(mcp::now_ms());
+        assert!(
+            store
+                .consume_bot_mcp_approval(
+                    bot.id.clone(),
+                    tamper_id.clone(),
+                    "f".repeat(64),
+                    mcp::now_ms(),
+                    day_start,
+                    day_end
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .get_bot_mcp_approval(bot.id.clone(), tamper_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            host.test_calls("notes").len(),
+            1,
+            "a changed parameter hash never reaches MCP"
+        );
+
+        // The per-bot kill switch revokes its pending approvals.
+        let paused_request = call_mcp(
+            &state,
+            &run,
+            &mut tools,
+            "mcp__notes__search",
+            serde_json::json!({"query":"pause"}),
+        )
+        .await;
+        let paused_value: serde_json::Value =
+            serde_json::from_str(paused_request.content.as_str().unwrap()).unwrap();
+        let paused_id = paused_value["approval_id"].as_str().unwrap().to_owned();
+        let paused = router
+            .clone()
+            .oneshot(memory_http(
+                Method::PATCH,
+                format!("/api/v1/bots/{}/mcp-capabilities", bot.id),
+                Some(serde_json::json!({"capabilities_paused":true})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(paused.status(), StatusCode::OK);
+        assert!(
+            store
+                .get_bot_mcp_approval(bot.id.clone(), paused_id.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(host.test_calls("notes").len(), 1);
+        let unpause = router
+            .clone()
+            .oneshot(memory_http(
+                Method::PATCH,
+                format!("/api/v1/bots/{}/mcp-capabilities", bot.id),
+                Some(serde_json::json!({"capabilities_paused":false})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unpause.status(), StatusCode::OK);
+
+        // Denial scrubs the saved arguments and never invokes the server.
+        let denied_request = call_mcp(
+            &state,
+            &run,
+            &mut tools,
+            "mcp__notes__search",
+            serde_json::json!({"query":"deny"}),
+        )
+        .await;
+        let denied_value: serde_json::Value =
+            serde_json::from_str(denied_request.content.as_str().unwrap()).unwrap();
+        let denied_id = denied_value["approval_id"].as_str().unwrap().to_owned();
+        let denied = router
+            .clone()
+            .oneshot(memory_http(
+                Method::POST,
+                format!("/api/v1/bots/{}/mcp-approvals/{denied_id}/deny", bot.id),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::OK);
+        assert!(
+            store
+                .get_bot_mcp_approval(bot.id.clone(), denied_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(host.test_calls("notes").len(), 1);
+
+        // The global kill switch invalidates pending approvals too.
+        let global_request = call_mcp(
+            &state,
+            &run,
+            &mut tools,
+            "mcp__notes__search",
+            serde_json::json!({"query":"global"}),
+        )
+        .await;
+        let global_value: serde_json::Value =
+            serde_json::from_str(global_request.content.as_str().unwrap()).unwrap();
+        let global_id = global_value["approval_id"].as_str().unwrap().to_owned();
+        let killed = router
+            .oneshot(memory_http(
+                Method::POST,
+                "/api/v1/mcp/kill-switch".into(),
+                Some(serde_json::json!({"enabled":false})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(killed.status(), StatusCode::OK);
+        assert!(
+            store
+                .get_bot_mcp_approval(bot.id.clone(), global_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(host.test_calls("notes").len(), 1);
     }
 
     #[tokio::test]

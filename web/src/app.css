@@ -1175,12 +1175,20 @@ body.sidebar-resizing::after {
 }
 
 .folder-create-form {
+  flex-wrap: nowrap;
+  gap: 6px;
   margin: 0 4px 8px;
 }
 
 .folder-create-form .input {
+  flex: 1 1 auto;
+  min-width: 0;
   min-height: 36px;
   font-size: 13px;
+}
+
+.folder-create-form > button {
+  flex: 0 0 auto;
 }
 
 .folder-chip {
@@ -1456,6 +1464,24 @@ body.sidebar-resizing::after {
   align-items: center;
   gap: 5px;
   margin-left: 2px;
+}
+
+/* A bot that is waiting for an answer to one of its questions. */
+.bot-question {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  margin-left: 2px;
+  color: var(--accent);
+}
+
+/* A bot whose provider connection failed on its newest wake. */
+.bot-warning {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  margin-left: 2px;
+  color: var(--warning, var(--accent));
 }
 
 .bot-working-dot {
@@ -2629,26 +2655,12 @@ body.sidebar-resizing::after {
   align-items: center;
 }
 
-.thinking-select {
-  height: 28px;
-  padding: 0 6px;
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  background: var(--surface);
-  color: var(--muted);
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
+.thinking-picker-content {
+  width: min(220px, calc(100vw - 24px));
 }
 
-.thinking-select:hover:not(:disabled) {
-  color: var(--text);
-  border-color: color-mix(in srgb, var(--border) 60%, var(--muted));
-}
-
-.thinking-select:disabled {
-  opacity: 0.55;
-  cursor: default;
+.thinking-picker-list {
+  margin-top: 0;
 }
 
 .composer-meta {

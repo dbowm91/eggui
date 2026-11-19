@@ -101,12 +101,12 @@ test('a task is created from chat, runs now, notifies, edits, pauses, resumes an
   await chooseModel(page, connection.name, 'task-model');
 
   await send(page, 'Check https://example.com/status every hour and tell me only when a new Codex reset is announced.');
-  // The fixture model streams schedule_task; the banner appears in the chat.
-  const banner = page.locator('.task-banner');
-  await expect(banner).toBeVisible({ timeout: 30_000 });
-  await expect(banner).toContainText('Scheduled task · Codex reset watch');
-  await expect(banner).toContainText('not this chat');
-  await page.screenshot({ path: resolve(evidence, '01-chat-banner-desktop.png'), fullPage: false });
+  // The fixture model streams schedule_task; it raises one toast and never a banner.
+  const toast = page.locator('.toast-region .toast').filter({ hasText: 'Scheduled task · Codex reset watch' });
+  await expect(toast).toBeVisible({ timeout: 30_000 });
+  await expect(toast).toContainText('next run');
+  await expect(page.locator('.task-banner')).toHaveCount(0);
+  await page.screenshot({ path: resolve(evidence, '01-chat-task-toast-desktop.png'), fullPage: false });
 
   // The Scheduled page lists the model-created task.
   await page.locator('.sidebar-nav .nav-row', { hasText: 'Scheduled' }).click();
@@ -141,7 +141,7 @@ test('a task is created from chat, runs now, notifies, edits, pauses, resumes an
   await page.screenshot({ path: resolve(evidence, '03-notification-bell-desktop.png'), fullPage: false });
   await popover.getByRole('button', { name: /New Codex reset announced/ }).click();
   await expect(page).toHaveURL(/#\/chat\//);
-  await expect(page.locator('.task-banner')).toBeVisible();
+  await expect(page.locator('.task-banner')).toHaveCount(0);
 
   // Edit every major field through the editor.
   await page.goto('/#/scheduled');
@@ -209,7 +209,8 @@ test('manual creation validates the form, stops a run, and the mobile drawer rea
   await editor.getByRole('checkbox', { name: /Allow web search/ }).uncheck();
   await editor.getByLabel('Connection').selectOption(connection.id);
   const modelOption = editor.getByLabel('Model');
-  await expect(modelOption.locator('option', { hasText: 'slow-model' })).toHaveCount(1, { timeout: 15_000 });
+  // An exact match: the model list also carries `mcp-slow-model`.
+  await expect(modelOption.locator('option', { hasText: /^slow-model$/ })).toHaveCount(1, { timeout: 15_000 });
   await modelOption.selectOption('slow-model');
   await editor.getByRole('button', { name: 'Create task' }).click();
   await expect(editor).toHaveCount(0);

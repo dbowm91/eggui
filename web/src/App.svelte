@@ -13,9 +13,7 @@
   import Sidebar from './lib/components/layout/Sidebar.svelte';
   import TopBar from './lib/components/layout/TopBar.svelte';
   import ScheduledTasksPage from './lib/components/scheduled/ScheduledTasksPage.svelte';
-  import TaskBanner from './lib/components/scheduled/TaskBanner.svelte';
   import NotificationPanel from './lib/components/layout/NotificationPanel.svelte';
-  import { scheduledState } from './lib/scheduled-state.svelte';
   import SettingsPage from './lib/components/settings/SettingsPage.svelte';
   import MemoryEditor from './lib/components/settings/MemoryEditor.svelte';
   import ConfirmDialog from './lib/components/ui/ConfirmDialog.svelte';
@@ -86,9 +84,6 @@
       {:else if projectRoute}
         <ProjectHome folderId={projectRoute.folderId} />
       {:else}
-        {#if router.route.name === 'chat' && scheduledState.conversationTask}
-          <TaskBanner task={scheduledState.conversationTask} />
-        {/if}
         <ChatWorkspace />
       {/if}
     </div>

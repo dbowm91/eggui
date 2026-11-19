@@ -267,8 +267,9 @@ export and backup, exactly like `plugins.toml` and `providers.toml`.
 - Dispatch: an approved tool is advertised; a quarantined tool is not; a call to
   a quarantined tool is refused; a 13th call is `budget_exhausted`; a result is
   wrapped with provenance and never enters a system message.
-- Consent: first use in a conversation requires approval; a second call in the
-  same conversation does not; a new conversation asks again.
+- Consent: owner-created ordinary chats start consented and can opt out in the
+  context panel; the creation route persists the choice. Existing/internal chats
+  with no stored key remain fail-closed. Bots still require ADR-0020 grants.
 - Bots: without a grant the tools are absent; with a grant and no approval the
   call is refused; the kill switch disables every tool.
 - Definitions: `mcp__` tools never collide with `plugin__`; deep research never

@@ -328,8 +328,10 @@ the browser crash test both fail without it.
    row) is true. A user with no server sees the same inactive row.
 3. **Consent lives in `app_settings`.** `mcp.consent.<conversation_id>` avoids a
    column on `conversations`, because the plan fixes migration 0037 to one new
-   table and no change to existing tables. The context panel reads/writes it;
-   a new conversation starts false.
+   table and no change to existing tables. The context panel reads/writes it.
+   M015 initially defaulted new chats off; on 2026-11-18, owner direction changed
+   ordinary owner-created chats to seed consent on (with opt-out). Existing,
+   internal, and bot conversations are not backfilled and remain fail-closed.
 4. **`mcp_tool_metadata` is scrubbed from backups.** The plan says the metadata
    is local configuration state excluded from backup. `local_ops::backup`
    deletes the rows from the snapshot (not from the live DB), so a restore

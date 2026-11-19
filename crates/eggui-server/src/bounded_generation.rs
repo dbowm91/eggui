@@ -111,6 +111,7 @@ pub async fn generate(
         tool_choice: None,
         next_sequence: None,
         reasoning_effort: None,
+        retry_transient_failures: false,
     };
     let mut receiver = match state.providers.backend.stream_chat(
         connection,
@@ -210,6 +211,8 @@ async fn collect_bounded(
             GenerationEventKind::ToolCallsReady { .. } => return Err(BoundedError::ToolCalls),
             // Coding M004: not part of a plain bounded provider stream.
             GenerationEventKind::CodingArtifact { .. } => {}
+            // Questions M001: the server emits this, never the provider.
+            GenerationEventKind::QuestionReady { .. } => {}
             GenerationEventKind::Usage {
                 input_tokens: input,
                 output_tokens: output,

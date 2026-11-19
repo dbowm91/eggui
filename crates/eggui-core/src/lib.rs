@@ -108,6 +108,17 @@ pub enum GenerationEventKind {
         entrypoint: bool,
         previewable: bool,
     },
+    /// Non-terminal: the run asked the owner one or more structured questions
+    /// and is waiting for the answers (Questions M001). The questions travel
+    /// with the event so a client can render the card without a second
+    /// request, and the question id is the handle the answer route takes.
+    /// Additive over event version 1; a client that does not know the kind
+    /// ignores it.
+    QuestionReady {
+        question_id: String,
+        conversation_id: String,
+        questions: Vec<PendingQuestion>,
+    },
     Completed {
         finish_reason: Option<String>,
         /// Final assistant text when server post-processing replaces the streamed draft.
@@ -147,6 +158,32 @@ pub struct ToolCallReady {
     pub id: String,
     pub name: String,
     pub arguments: String,
+}
+
+/// One structured question the run is waiting on (Questions M001).
+///
+/// The prompt is the question the agent asked. The options are the choices
+/// the agent offered; the owner may pick one, type their own answer, or skip
+/// the question. An empty options list means the question is free-form only.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingQuestion {
+    pub id: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<QuestionOption>,
+    /// True when the owner may type an answer that is not one of the options.
+    #[serde(default)]
+    pub allow_freeform: bool,
+    /// True when the owner may skip this question and move on.
+    #[serde(default)]
+    pub allow_skip: bool,
+}
+
+/// One choice the agent offered for a question.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuestionOption {
+    pub id: String,
+    pub label: String,
 }
 
 /// Sanitized subset of MCP Apps `_meta.ui` that the renderer may need.
