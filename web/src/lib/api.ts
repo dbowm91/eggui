@@ -1216,6 +1216,27 @@ export type QuestionSet = {
   created_at_ms: number;
 };
 
+/** Pets M001: the newest thing the assistant said in a conversation. */
+export type LatestMessage = {
+  id: string;
+  role: string;
+  text: string;
+  created_at_ms: number;
+};
+
+/**
+ * The newest assistant message of a conversation.
+ *
+ * A pet follows one bot and asks for this instead of the transcript: a bot
+ * chat can run for months, and the pet needs one line, not the whole history.
+ */
+export async function latestConversationMessage(conversationId: string): Promise<LatestMessage | null> {
+  const response = await request<{ message: LatestMessage | null }>(
+    `/api/v1/conversations/${encodeURIComponent(conversationId)}/latest-message`
+  );
+  return response.message ?? null;
+}
+
 /** Questions M001: the pending questions of one conversation. */
 export async function conversationQuestions(conversationId: string): Promise<QuestionSet[]> {
   const response = await request<{ questions: QuestionSet[] }>(

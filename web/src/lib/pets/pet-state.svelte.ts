@@ -1,0 +1,286 @@
+// Pets M001: the companion that follows one bot.
+//
+// The binding is local: the sprite sheet belongs to the owner, not to the
+// server, and a pet carries no shared state. The server only ever sees the
+// messages the pet reads, and those are ordinary conversation messages.
+
+import { startRun, type BotRecord } from '../api';
+import { toasts } from '../toasts.svelte';
+import { DEFAULT_PET_SPRITE_ID } from './sprites';
+
+export type PetBinding = {
+  botId: string;
+  spriteId: string;
+  /** The pet's top-left corner in the viewport, in pixels. */
+  x: number;
+  y: number;
+  /** False until the pet has been placed on screen for the first time. */
+  placed: boolean;
+  expanded: boolean;
+};
+
+export type PetBubble = {
+  botId: string;
+  messageId: string;
+  text: string;
+};
+
+/** How long a message stays over the pet's head before it fades. */
+export const PET_BUBBLE_MS = 6000;
+/** How long the fade itself takes. */
+export const PET_BUBBLE_FADE_MS = 1200;
+/** The longest a bubble may be. A pet says a little, not a paragraph. */
+export const PET_SNIPPET_CHARS = 90;
+/** The size of the expanded pet, in pixels. */
+export const PET_SIZE = 72;
+/** How often a visible pet checks what its bot said. */
+export const PET_POLL_MS = 6000;
+
+const PET_STORAGE_KEY = 'eggui.pets';
+/** The bubble sits above the pet, so the pet never sits higher than this. */
+const PET_MIN_Y = 96;
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), Math.max(min, max));
+}
+
+/**
+ * The short form of a message a pet says out loud.
+ *
+ * A pet is a glance, not a reader: the words are cut at a word boundary and
+ * never run past one line of speech.
+ */
+export function petSnippet(text: string, max = PET_SNIPPET_CHARS): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  if (clean.length <= max) return clean;
+  const cut = clean.slice(0, max);
+  const space = cut.lastIndexOf(' ');
+  const body = space > max * 0.6 ? cut.slice(0, space) : cut;
+  return `${body.replace(/[\s,.;:!?-]+$/, '')}…`;
+}
+
+class PetState {
+  bindings = $state<Record<string, PetBinding>>({});
+  bubbles = $state<Record<string, PetBubble>>({});
+  /** Counts workspace changes so a pet can look up the moment a bot speaks. */
+  workspaceTick = $state(0);
+  /** The newest message each pet has already shown, so it never repeats itself. */
+  private seen = new Map<string, string>();
+  /** The pets that have taken a first look, and so know what is old news. */
+  private watching = new Set<string>();
+  private timers = new Map<string, ReturnType<typeof setTimeout>>();
+  private persistTimer: ReturnType<typeof setTimeout> | undefined;
+  private loaded = false;
+
+  /** Read the saved pets. The first read wins; later calls do nothing. */
+  init(): void {
+    if (this.loaded) return;
+    this.loaded = true;
+    try {
+      const raw = localStorage.getItem(PET_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as Record<string, PetBinding>;
+      for (const [botId, binding] of Object.entries(parsed)) {
+        if (!binding || typeof binding.spriteId !== 'string') continue;
+        this.bindings[botId] = {
+          botId,
+          spriteId: binding.spriteId,
+          x: Number(binding.x) || 0,
+          y: Number(binding.y) || 0,
+          placed: binding.placed === true,
+          expanded: binding.expanded === true
+        };
+      }
+    } catch {
+      // A corrupt pet file is ignored; the pets come back as new ones.
+    }
+  }
+
+  private persist(): void {
+    try {
+      localStorage.setItem(PET_STORAGE_KEY, JSON.stringify(this.bindings));
+    } catch {
+      // The pet stays in memory when storage is unavailable.
+    }
+  }
+
+  /** Writes are coalesced: a drag must not write the file on every frame. */
+  private persistSoon(): void {
+    if (this.persistTimer) clearTimeout(this.persistTimer);
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = undefined;
+      this.persist();
+    }, 200);
+  }
+
+  /** Write the saved pets now, so a drag that ends is kept. */
+  flush(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = undefined;
+    }
+    this.persist();
+  }
+
+  /** The binding for a bot, whether or not it has one yet. */
+  binding(botId: string): PetBinding {
+    return this.bindings[botId] ?? {
+      botId,
+      spriteId: DEFAULT_PET_SPRITE_ID,
+      x: 0,
+      y: 0,
+      placed: false,
+      expanded: false
+    };
+  }
+
+  /** Give a bot a pet if it has none. */
+  ensure(botId: string): PetBinding {
+    if (!this.bindings[botId]) {
+      this.bindings[botId] = {
+        botId,
+        spriteId: DEFAULT_PET_SPRITE_ID,
+        x: 0,
+        y: 0,
+        placed: false,
+        expanded: false
+      };
+      this.persist();
+    }
+    // Read it back rather than keeping the object that was written: the
+    // stored copy is the one the state owns, and only that one is reactive.
+    return this.bindings[botId];
+  }
+
+  expand(botId: string): void {
+    const binding = this.ensure(botId);
+    if (binding.expanded) return;
+    binding.expanded = true;
+    this.persist();
+  }
+
+  minimize(botId: string): void {
+    const binding = this.ensure(botId);
+    if (!binding.expanded) return;
+    binding.expanded = false;
+    this.clearBubble(botId);
+    this.persist();
+  }
+
+  toggle(botId: string): void {
+    if (this.binding(botId).expanded) this.minimize(botId);
+    else this.expand(botId);
+  }
+
+  /** Move a pet, keeping it on screen. */
+  move(botId: string, x: number, y: number): void {
+    const binding = this.ensure(botId);
+    const width = typeof window === 'undefined' ? PET_SIZE : window.innerWidth;
+    const height = typeof window === 'undefined' ? PET_SIZE : window.innerHeight;
+    binding.x = clamp(Math.round(x), 0, Math.max(0, width - PET_SIZE));
+    binding.y = clamp(Math.round(y), PET_MIN_Y, Math.max(PET_MIN_Y, height - PET_SIZE));
+    binding.placed = true;
+    this.persistSoon();
+  }
+
+  /** The newest message this pet has already shown. */
+  seenMessage(botId: string): string | undefined {
+    return this.seen.get(botId);
+  }
+
+  /** Record a message without showing it: it is the baseline, not news. */
+  noteMessage(botId: string, messageId: string): void {
+    this.seen.set(botId, messageId);
+  }
+
+  /** True once the pet has taken its first look at a conversation. */
+  isWatching(botId: string): boolean {
+    return this.watching.has(botId);
+  }
+
+  /** Mark the pet as looking; what it sees now is the baseline. */
+  beginWatching(botId: string): void {
+    this.watching.add(botId);
+  }
+
+  /** Raise a message over the pet's head. */
+  showBubble(botId: string, messageId: string, text: string): void {
+    const snippet = petSnippet(text);
+    if (!snippet) return;
+    this.seen.set(botId, messageId);
+    this.bubbles[botId] = { botId, messageId, text: snippet };
+    const timer = this.timers.get(botId);
+    if (timer) clearTimeout(timer);
+    this.timers.set(
+      botId,
+      setTimeout(() => {
+        this.timers.delete(botId);
+        delete this.bubbles[botId];
+      }, PET_BUBBLE_MS + PET_BUBBLE_FADE_MS)
+    );
+  }
+
+  clearBubble(botId: string): void {
+    const timer = this.timers.get(botId);
+    if (timer) {
+      clearTimeout(timer);
+      this.timers.delete(botId);
+    }
+    delete this.bubbles[botId];
+  }
+
+  /** Forget a pet: the bot it followed is gone. */
+  forget(botId: string): void {
+    delete this.bindings[botId];
+    delete this.bubbles[botId];
+    this.seen.delete(botId);
+    this.watching.delete(botId);
+    const timer = this.timers.get(botId);
+    if (timer) {
+      clearTimeout(timer);
+      this.timers.delete(botId);
+    }
+    this.persist();
+  }
+
+  /** A workspace change may mean the bot just spoke. */
+  notifyWorkspaceChanged(): void {
+    this.workspaceTick += 1;
+  }
+
+  /**
+   * Send a message to the bot from its pet.
+   *
+   * The pet writes into the bot's own conversation, so the answer lands where
+   * the owner would read it. The bot's own model wins; the caller's model is
+   * the fallback for a bot that has not chosen one yet.
+   */
+  async send(
+    bot: BotRecord,
+    text: string,
+    fallback: { connectionId: string; modelId: string }
+  ): Promise<boolean> {
+    const content = text.trim();
+    if (!content) return false;
+    const connectionId = bot.model_connection_id || fallback.connectionId;
+    const modelId = bot.model_id || fallback.modelId;
+    if (!connectionId || !modelId) {
+      toasts.info('This bot has no model yet. Choose one in Settings first.');
+      return false;
+    }
+    try {
+      await startRun(bot.conversation_id, {
+        user_content: content,
+        model_connection_id: connectionId,
+        model_id: modelId
+      });
+      return true;
+    } catch (cause) {
+      toasts.error(cause instanceof Error ? cause.message : 'The message could not be sent.');
+      return false;
+    }
+  }
+}
+
+export const petState = new PetState();

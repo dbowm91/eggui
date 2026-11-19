@@ -9250,6 +9250,35 @@ impl Store {
         }).await
     }
 
+    /// The newest assistant message of a conversation's selected branch.
+    ///
+    /// A pet follows one bot and needs the latest thing it said, not the
+    /// transcript: a bot chat can run for months, so the whole branch is never
+    /// loaded to answer this question. The chain is walked from the branch tip
+    /// and the first assistant message found wins, which is the newest one.
+    pub async fn latest_assistant_message(
+        &self,
+        conversation_id: String,
+    ) -> Result<Option<MessageRecord>, StoreError> {
+        self.call(move |connection| {
+            let branch = connection
+                .query_row(
+                    "SELECT selected_branch_id FROM conversations WHERE id=?1",
+                    [&conversation_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?;
+            let Some(Some(branch_id)) = branch else {
+                return Ok(None);
+            };
+            let mut statement = connection.prepare(
+                "WITH RECURSIVE chain(id,parent_id,conversation_id,branch_id,role,content_json,created_at_ms,depth) AS (SELECT id,parent_id,conversation_id,branch_id,role,content_json,created_at_ms,0 FROM messages WHERE id=(SELECT tip_message_id FROM branches WHERE id=?1) UNION ALL SELECT m.id,m.parent_id,m.conversation_id,m.branch_id,m.role,m.content_json,m.created_at_ms,c.depth+1 FROM messages m JOIN chain c ON m.id=c.parent_id) SELECT id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms FROM chain WHERE role='assistant' ORDER BY depth ASC LIMIT 1",
+            )?;
+            Ok(statement.query_row([&branch_id], row_message).optional()?)
+        })
+        .await
+    }
+
     pub async fn get_message(&self, id: String) -> Result<Option<MessageRecord>, StoreError> {
         self.call(move |connection| {
             Ok(connection
@@ -17253,6 +17282,39 @@ mod tests {
             )
             .unwrap();
         assert_eq!(columns, 1);
+    }
+
+    #[tokio::test]
+    async fn the_latest_assistant_message_is_the_newest_reply_on_the_branch() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let first = completed_assistant(&store, &conversation.id, "first reply").await;
+        let second = completed_assistant(&store, &conversation.id, "second reply").await;
+        let latest = store
+            .latest_assistant_message(conversation.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.id, second);
+        assert_ne!(latest.id, first);
+        assert!(latest.content_json.contains("second reply"));
+        // A conversation that never spoke has nothing for a pet to say.
+        let quiet = store.create_conversation().await.unwrap();
+        assert!(
+            store
+                .latest_assistant_message(quiet.id.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // A conversation that does not exist is not an error either.
+        assert!(
+            store
+                .latest_assistant_message("missing".into())
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

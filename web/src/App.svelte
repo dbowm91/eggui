@@ -14,6 +14,7 @@
   import TopBar from './lib/components/layout/TopBar.svelte';
   import ScheduledTasksPage from './lib/components/scheduled/ScheduledTasksPage.svelte';
   import NotificationPanel from './lib/components/layout/NotificationPanel.svelte';
+  import PetLayer from './lib/components/pets/PetLayer.svelte';
   import SettingsPage from './lib/components/settings/SettingsPage.svelte';
   import MemoryEditor from './lib/components/settings/MemoryEditor.svelte';
   import ConfirmDialog from './lib/components/ui/ConfirmDialog.svelte';
@@ -91,6 +92,7 @@
 </div>
 
 <NotificationPanel />
+<PetLayer />
 <CommandPalette />
 <SearchDialog />
 <ProjectSettingsDialog />

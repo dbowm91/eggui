@@ -18,7 +18,9 @@
   import { confirmDialog } from '../../confirm.svelte';
   import { formatDayDivider } from '../../format';
   import BotBudgetEditor from './BotBudgetEditor.svelte';
-  import BotIcon from './BotIcon.svelte';
+  import PetSprite from '../pets/PetSprite.svelte';
+  import { petSprite } from '../../pets/sprites';
+  import { petState } from '../../pets/pet-state.svelte';
 
   // Bots M002: one sidebar row. The row container is not a button, so the open
   // action and the `...` trigger are siblings rather than nested buttons.
@@ -96,12 +98,22 @@
   data-bot-id={bot.id}
 >
   <button
+    class="bot-pet"
+    class:is-expanded={petState.binding(bot.id).expanded}
+    type="button"
+    aria-label="Show {bot.name}'s pet"
+    title="Show {bot.name}'s pet"
+    onclick={() => petState.toggle(bot.id)}
+  >
+    <PetSprite sprite={petSprite(petState.binding(bot.id).spriteId)} size={32} />
+  </button>
+
+  <button
     class="bot-open"
     type="button"
     aria-current={current ? 'page' : undefined}
     onclick={() => app.openConversation(bot.conversation_id)}
   >
-    <BotIcon icon={bot.icon} color={bot.color} />
     <span class="bot-name">{bot.name}</span>
     {#if working}
       <span class="bot-working" data-bot-working>

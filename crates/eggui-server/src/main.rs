@@ -1112,6 +1112,10 @@ fn app(state: AppState) -> Router {
                 .patch(patch_conversation)
                 .delete(delete_conversation),
         )
+        .route(
+            "/api/v1/conversations/{id}/latest-message",
+            get(latest_conversation_message),
+        )
         .route("/api/v1/conversations/{id}/latest-run", get(latest_run))
         .route(
             "/api/v1/conversations/{id}/organization",
@@ -4909,6 +4913,30 @@ async fn get_conversation(
             "conversation_not_found",
             "That conversation was not found.",
         ),
+        Err(_) => store_error(),
+    }
+}
+
+/// GET /api/v1/conversations/{id}/latest-message
+///
+/// The newest thing the assistant said in a conversation. A pet follows one
+/// bot and asks for this instead of the transcript: a bot chat can run for
+/// months, and the pet needs one line, not the whole history.
+async fn latest_conversation_message(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.store.latest_assistant_message(id).await {
+        Ok(Some(message)) => Json(serde_json::json!({
+            "message": {
+                "id": message.id,
+                "role": message.role,
+                "text": message_text(&message.content_json),
+                "created_at_ms": message.created_at_ms,
+            }
+        }))
+        .into_response(),
+        Ok(None) => Json(serde_json::json!({ "message": null })).into_response(),
         Err(_) => store_error(),
     }
 }
@@ -15940,6 +15968,68 @@ mod tests {
             .unwrap();
         let state = AppState::new("127.0.0.1:1", providers, store);
         (directory, state)
+    }
+
+    #[tokio::test]
+    async fn the_latest_message_route_reports_the_newest_thing_a_bot_said() {
+        let (_directory, state) = test_state().await;
+        let bot = state
+            .store
+            .create_bot(Some("Pet Bot".into()))
+            .await
+            .unwrap();
+        let quiet = state.store.create_conversation().await.unwrap();
+        let bot_conversation = bot.conversation_id.clone();
+        let quiet_conversation = quiet.id.clone();
+
+        let response = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/conversations/{bot_conversation}/latest-message"
+                    ))
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let payload = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let message =
+            serde_json::from_slice::<serde_json::Value>(&payload).unwrap()["message"].clone();
+        assert_eq!(message["role"], "assistant");
+        assert!(
+            message["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("your new bot"),
+            "the pet says what the bot actually said"
+        );
+
+        // A conversation that never spoke has nothing for a pet to say.
+        let response = app(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/conversations/{quiet_conversation}/latest-message"
+                    ))
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let payload = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body = serde_json::from_slice::<serde_json::Value>(&payload).unwrap();
+        assert!(body["message"].is_null(), "{body}");
     }
 
     #[tokio::test]

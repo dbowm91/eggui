@@ -7450,3 +7450,202 @@ textarea.widget-input {
     from { transform: translateY(18px); opacity: 0; }
   }
 }
+/* ---------------------------------------------------------------------------
+   Pets M001: the companion that follows a bot.
+
+   The pet floats above the workspace, never above a dialog: it is part of
+   the room, not a modal. It says very little, so the bubble is small and
+   short-lived, and the composer only appears while the owner is near it.
+   --------------------------------------------------------------------------- */
+
+.pet-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  /* The layer spans the screen but catches nothing: only the pets do. */
+  pointer-events: none;
+}
+
+.pet {
+  position: fixed;
+  width: 72px;
+  height: 72px;
+  pointer-events: auto;
+}
+
+.pet-figure {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
+.pet-sprite-button {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: grab;
+  /* The pet is dragged, so the browser must not scroll the page instead. */
+  touch-action: none;
+  filter: drop-shadow(0 2px 3px rgb(0 0 0 / 30%));
+}
+
+.pet-figure.is-dragging .pet-sprite-button {
+  cursor: grabbing;
+}
+
+.pet-sprite {
+  display: block;
+}
+
+.pet-minimize {
+  position: absolute;
+  top: -7px;
+  right: -7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 21px;
+  height: 21px;
+  padding: 0;
+  border: 1px solid var(--glass-border);
+  border-radius: 999px;
+  background: var(--surface-raised);
+  color: var(--muted);
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.pet:hover .pet-minimize,
+.pet:focus-within .pet-minimize {
+  opacity: 1;
+}
+
+/* The bubble says one thing and then gets out of the way. */
+.pet-bubble {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: 230px;
+  padding: 7px 10px;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-popover);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: left;
+  cursor: pointer;
+  animation: pet-bubble-life 7.2s ease forwards;
+}
+
+@keyframes pet-bubble-life {
+  0%, 83% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+/* The composer is only there while the owner is looking at the pet. */
+.pet-composer {
+  position: absolute;
+  top: calc(100% + 10px);
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 224px;
+  padding: 6px;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-popover);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+.pet.is-open .pet-composer {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+}
+
+.pet-composer-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* Near an edge the pet's speech hangs off the pet instead of over it, so
+   the composer and the bubble never leave the window. */
+.pet.is-anchored-right .pet-composer,
+.pet.is-anchored-right .pet-bubble {
+  left: auto;
+  right: 0;
+  transform: none;
+}
+
+.pet.is-anchored-left .pet-composer,
+.pet.is-anchored-left .pet-bubble {
+  left: 0;
+  right: auto;
+  transform: none;
+}
+
+/* A pet low in the window has no room under it, so its composer goes over
+   the pet and the bubble steps aside for it. */
+.pet.is-raised .pet-composer {
+  top: auto;
+  bottom: calc(100% + 10px);
+}
+
+.pet.is-raised .pet-bubble {
+  bottom: calc(100% + 62px);
+}
+
+/* The sidebar icon is the pet itself, small. */
+.bot-pet {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  cursor: pointer;
+}
+
+.bot-pet:hover {
+  background: var(--surface-raised);
+}
+
+.bot-pet.is-expanded {
+  background: var(--surface-raised);
+}
+
+.bot-row.is-paused .bot-pet {
+  opacity: 0.55;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pet-bubble {
+    animation: none;
+  }
+
+  .pet-minimize,
+  .pet-composer {
+    transition: none;
+  }
+}

@@ -168,6 +168,7 @@ import {
 import { toasts } from './toasts.svelte';
 import { scheduledState } from './scheduled-state.svelte';
 import { botsState } from './bots-state.svelte';
+import { petState } from './pets/pet-state.svelte';
 import { confirmDialog } from './confirm.svelte';
 import { codingWorkspaceErrorMessage } from './coding-workspaces';
 import { codingResultFromContent } from './coding-delegation';
@@ -556,6 +557,8 @@ export class AppState {
   contextPanel = $state<'instructions' | 'sources' | 'details' | 'bot-context' | null>(null);
   /** Bots M008: a panel requested before its conversation finished loading. */
   private pendingContextPanel: { conversationId: string; panel: 'bot-context' } | null = null;
+  /** Pets M001: a message the owner jumped to from a pet's bubble. */
+  private pendingMessageJump: { conversationId: string; messageId: string } | null = null;
   memoryToggleBusy = $state(false);
 
   /** Questions M001: the pending question sets, keyed by question id. */
@@ -1058,6 +1061,7 @@ export class AppState {
     this.started = true;
     theme.init();
     router.init();
+    petState.init();
     document.addEventListener('click', this.onDocumentClick);
     document.addEventListener('keydown', this.onGlobalKeydown);
     this.defaultModel = this.readStorage('eggui.defaultModel') ?? '';
@@ -1077,6 +1081,7 @@ export class AppState {
       this.workspaceSubscription = subscribeToWorkspaceEvents(scope => {
         scheduledState.onWorkspaceChanged(scope);
         botsState.onWorkspaceChanged(scope);
+        petState.notifyWorkspaceChanged();
       });
       await Promise.all([
         this.loadConnections(),
@@ -2317,6 +2322,9 @@ export class AppState {
     if (this.pendingContextPanel && this.pendingContextPanel.conversationId !== id) {
       this.pendingContextPanel = null;
     }
+    if (this.pendingMessageJump && this.pendingMessageJump.conversationId !== id) {
+      this.pendingMessageJump = null;
+    }
     for (const controller of this.monitorControllers.values()) controller.abort();
     this.monitorControllers.clear();
     this.loadingConversationId = id;
@@ -2385,7 +2393,15 @@ export class AppState {
       document.title = `${this.conversationDetail.conversation.title} · EggUI`;
       void this.loadConversationList();
       await tick();
-      this.scrollToLatest();
+      // A pet's bubble points at one message, so the jump lands on that
+      // message rather than on the newest one.
+      const jump = this.pendingMessageJump;
+      if (jump && jump.conversationId === id) {
+        this.pendingMessageJump = null;
+        this.scrollToMessage(jump.messageId);
+      } else {
+        this.scrollToLatest();
+      }
       // A Settings "open context" request waits for this conversation's load;
       // selectConversation cleared the panel when it started.
       if (this.pendingContextPanel?.conversationId === id) {
@@ -2394,6 +2410,7 @@ export class AppState {
       }
     } catch (cause) {
       if (this.pendingContextPanel?.conversationId === id) this.pendingContextPanel = null;
+      if (this.pendingMessageJump?.conversationId === id) this.pendingMessageJump = null;
       this.fail(cause);
     } finally {
       if (this.loadingConversationId === id) this.loadingConversationId = '';
@@ -2438,6 +2455,31 @@ export class AppState {
   openConversation(id: string) {
     this.closeSidebar();
     router.navigate(`/chat/${encodeURIComponent(id)}`);
+  }
+
+  /**
+   * Open a conversation and scroll to one message.
+   *
+   * A pet's bubble points at a specific message, so the jump has to survive
+   * the conversation loading first.
+   */
+  openMessage(conversationId: string, messageId: string) {
+    if (this.selectedConversationId === conversationId && this.conversationDetail) {
+      void tick().then(() => this.scrollToMessage(messageId));
+      return;
+    }
+    this.pendingMessageJump = { conversationId, messageId };
+    this.openConversation(conversationId);
+  }
+
+  /** Scroll one message into view. A message that is not here is not shown. */
+  scrollToMessage(messageId: string) {
+    const element = document.getElementById(`message-${messageId}`);
+    if (!element) {
+      this.scrollToLatest();
+      return;
+    }
+    element.scrollIntoView({ block: 'center', behavior: 'smooth' });
   }
 
   /**
@@ -2774,7 +2816,10 @@ export class AppState {
   }
 
   async retireBot(id: string): Promise<boolean> {
-    return botsState.retire(id);
+    const retired = await botsState.retire(id);
+    // A retired bot leaves the sidebar, so its pet leaves with it.
+    if (retired) petState.forget(id);
+    return retired;
   }
 
   async reenlistBot(id: string): Promise<boolean> {

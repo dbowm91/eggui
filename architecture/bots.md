@@ -679,6 +679,53 @@ exactly one `Bot name` note is live. The generic conversation delete refuses a
 bot conversation with `bot_conversation_locked`, so the bot delete route remains
 the only path that stops the workspace and removes its files.
 
+## The pet companion (M001)
+
+A bot can have a pet: a small pixel character that floats above the workspace
+and follows the bot around. The pet is a companion, not a second assistant —
+it says what the bot said, and it takes the owner back to the message.
+
+### What the pet is
+
+- A pet is a sprite sheet — a grid of palette keys — drawn as SVG rectangles at
+  an integer scale, so the pixels stay square. One pet ships with EggUI: a
+  chicken in a little top hat. The starter pet is the only sprite for now; the
+  owner chooses a pet per bot later.
+- The binding between a bot and its pet is local: the sprite sheet belongs to
+  the owner, not to the server, and the server never sees it. The binding, the
+  position and the expanded state are kept in the browser.
+- The bot's row in the sidebar shows the pet, miniaturised. Clicking it opens
+  the pet onto the screen; the row's name still opens the chat.
+- A pet is dragged anywhere on the screen, with the pointer or the arrow keys.
+  It is clamped to the window, and its place is remembered.
+- The pet has a minimize button that hides it. The sidebar icon opens it again.
+
+### What the pet says
+
+- The pet raises a short bubble over its head when its bot says something new.
+  The bubble is cut to one short line, holds for six seconds and fades.
+- The first thing a pet sees is its baseline, not news: it does not replay the
+  messages it missed while it was hidden.
+- Clicking the bubble opens the bot's chat at that message.
+- The pet reads `GET /api/v1/conversations/{id}/latest-message`, which returns
+  the newest assistant message on the conversation's selected branch. It is one
+  message, not the transcript: a bot chat can run for months.
+- The wake brief is never spoken by the pet: the brief is a user message, and
+  the pet only speaks assistant messages.
+
+### Talking to the bot
+
+- The pet's composer is hidden until the owner is near it. What it sends goes
+  into the bot's own conversation, so the answer lands where the owner reads
+  it.
+- The bot's explicit model binding wins. A bot with no binding uses the
+  connection and model the chat is already using, and refuses to send when
+  there is neither.
+
+### Limits stated in the UI
+
+- A pet is local to this device and this owner; there is no shared pet.
+- A pet never runs the model: it only reads what its bot already said.
 ## Limits stated in the UI
 
 - A bot does not run while the EggUI server is stopped.
