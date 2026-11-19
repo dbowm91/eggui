@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { ArrowDown } from '@lucide/svelte';
   import type { BotRecord, ConversationMessage } from '../../api';
 
   let {
@@ -19,21 +20,59 @@
   let scrollTimer: ReturnType<typeof setTimeout> | undefined;
 
   /**
-   * The window shows the end of the conversation.
+   * Whether the window follows the conversation.
    *
-   * The scroll happens after the new turns are in the DOM, so the owner
-   * lands on the newest message rather than on the top of the list.
+   * It follows while the owner is at the end of it, and stops as soon as
+   * they scroll up: a scroll up is a reading position, and a turn that
+   * arrives then must not take the window away from them.
    */
+  let following = $state(true);
+  /** The last place the owner was at, so a scroll up can be told apart. */
+  let lastScrollTop = 0;
+  /** The turns that arrived while the owner was reading further up. */
+  let waiting = $state(0);
+  /** How many turns the window showed the last time it looked. */
+  let shown = 0;
+
   $effect(() => {
     messages;
     loading;
     queueMicrotask(() => {
-      if (scroller) scroller.scrollTop = scroller.scrollHeight;
+      if (!scroller) return;
+      // The scroll happens after the new turns are in the DOM, so the owner
+      // lands on the newest message rather than on the top of the list.
+      if (following) {
+        scroller.scrollTop = scroller.scrollHeight;
+        waiting = 0;
+        shown = messages.length;
+        return;
+      }
+      // The owner is reading further up, so the new turn waits at the end
+      // of the conversation and the window says so. A turn that arrives
+      // out of sight must never look like a turn that never came.
+      waiting += Math.max(0, messages.length - shown);
+      shown = messages.length;
     });
   });
 
+  /** Take the owner to the turns that are waiting at the end. */
+  function jumpToEnd() {
+    following = true;
+    waiting = 0;
+    if (scroller) scroller.scrollTop = scroller.scrollHeight;
+  }
+
   /** The scrollbar is bright while the owner scrolls, and then it gets out of the way. */
   function onScroll() {
+    const element = scroller;
+    if (element) {
+      const distance = element.scrollHeight - element.scrollTop - element.clientHeight;
+      // Scrolling up is the owner reading: the window stops following the
+      // conversation there. Scrolling back to the end starts it again.
+      if (element.scrollTop < lastScrollTop) following = false;
+      else if (distance < 24) following = true;
+      lastScrollTop = element.scrollTop;
+    }
     scrolling = true;
     if (scrollTimer) clearTimeout(scrollTimer);
     scrollTimer = setTimeout(() => (scrolling = false), SCROLL_HINT_MS);
@@ -62,3 +101,10 @@
     {/if}
   </div>
 </div>
+
+{#if waiting > 0}
+  <button class="pet-chat-new" type="button" onclick={jumpToEnd} aria-label="Show the new turns">
+    <ArrowDown class="icon-sm" aria-hidden="true" />
+    {waiting}
+  </button>
+{/if}

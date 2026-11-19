@@ -286,10 +286,72 @@ test('the chat window shows the history of the bot and scrolls through it', asyn
   expect(measure.scrollHeight).toBeGreaterThan(measure.clientHeight);
   expect(measure.thumb).not.toBe('rgba(0, 0, 0, 0)');
 
-  // Scrolling up reaches the oldest turn in the window.
+  // Scrolling up reaches the oldest turn in the window, and it stays
+  // there: the window follows the conversation, not the owner.
   await scroller.evaluate(element => (element.scrollTop = 0));
-  await expect(page.locator('.pet-chat-bubble').filter({ hasText: 'Question number 0' })).toBeVisible();
+  await page.waitForTimeout(1500);
+  const scrolled = await scroller.evaluate(element => ({
+    top: element.scrollTop,
+    max: element.scrollHeight - element.clientHeight
+  }));
+  expect(scrolled.top).toBe(0);
+  // The oldest turn is on the screen, not merely in the page.
+  const oldest = (await page
+    .locator('.pet-chat-bubble')
+    .filter({ hasText: 'Question number 0' })
+    .boundingBox())!;
+  const frame = (await scroller.boundingBox())!;
+  expect(oldest.y).toBeGreaterThanOrEqual(frame.y - 1);
+  expect(oldest.y + oldest.height).toBeLessThanOrEqual(frame.y + frame.height + 1);
   await page.screenshot({ path: resolve(process.cwd(), '../target/pet-chat-history.png') });
+
+  // A turn that arrives while the owner reads further up waits at the end
+  // of the conversation, and the window says so. A turn that arrives out
+  // of sight must never look like a turn that never came.
+  await page.locator('.pet-composer-input').fill('And one more thing?');
+  await page.locator('.pet-composer-send').click();
+  const cue = page.locator('.pet-chat-new');
+  await expect(cue).toBeVisible({ timeout: 15_000 });
+  // The owner is still reading: the window did not take the place they
+  // chose.
+  const stillThere = await scroller.evaluate(element => element.scrollTop);
+  expect(stillThere).toBe(0);
+  await cue.click();
+  const newest = (await page
+    .locator('.pet-chat-row--user')
+    .filter({ hasText: 'And one more thing?' })
+    .boundingBox())!;
+  expect(newest.y).toBeGreaterThanOrEqual(frame.y - 1);
+  expect(newest.y + newest.height).toBeLessThanOrEqual(frame.y + frame.height + 1);
+});
+
+test('the chat window asks for the transcript now and then, not for ever', async ({ page, request }) => {
+  const connection = await createConnection(request);
+  const bot = await createBot(request, 'Pet Bot');
+  await bindModel(request, bot.id, connection.id);
+  await page.goto(`/#/chat/${bot.conversation_id}`);
+  await chooseModel(page, connection.name);
+  await page.locator('#message-draft').fill('Hello there.');
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await expect(page.locator('.message.message--assistant').last()).toContainText('Noted.', { timeout: 30_000 });
+
+  let asked = 0;
+  page.on('request', req => {
+    if (req.url().includes('/messages?limit=40')) asked += 1;
+  });
+
+  const other = await createConversation(request);
+  await page.goto(`/#/chat/${other}`);
+  await openPet(page, bot.id);
+  await hoverPet(page);
+  await page.getByRole('button', { name: 'Open the chat with Pet Bot' }).click();
+  await expect(page.locator('.pet-chat-bubble').filter({ hasText: 'Noted.' })).toBeVisible({ timeout: 15_000 });
+
+  // The window looks for new turns now and then. A window that asked for
+  // the same transcript again and again would keep the owner from reading
+  // it, and would keep the server busy for as long as it was open.
+  await page.waitForTimeout(5000);
+  expect(asked).toBeLessThan(5);
 });
 
 test('the messages go under the pet when the pet is too high for them', async ({ page, request }) => {

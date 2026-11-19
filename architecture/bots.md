@@ -767,6 +767,15 @@ it says what the bot said, and it takes the owner back to the message.
 - The window shows the newest forty turns and scrolls back through them. It
   keeps the turns it already shows while it asks for the newest ones, so a
   refresh never blanks the conversation.
+- The window looks for new turns now and then, and on the moment the pet
+  notices that its bot spoke. A refresh that changes nothing changes
+  nothing: the window must not ask the server for the same transcript for
+  as long as it is open, or the owner could never read it.
+- The window follows the conversation while the owner is at the end of it.
+  A scroll up is a reading position and is kept: a turn that arrives then
+  waits at the end of the conversation, and a small cue over the window says
+  how many turns are waiting. A turn that arrives out of sight must never
+  look like a turn that never came.
 - The window reads `GET /api/v1/conversations/{id}/messages?limit=N`, which
   returns the newest turns of the conversation's selected branch. The server
   leaves the wake briefs out: a brief is context, not a turn, and it is far
@@ -782,6 +791,9 @@ it says what the bot said, and it takes the owner back to the message.
 - The send button is an arrow, and it sends what the owner typed. The turn
   appears in the window at once: a question that has not appeared yet reads
   as a broken window.
+- The owner's own turn stays in the window until the server has it. A
+  refresh in between keeps the turn at the end rather than dropping it, so
+  the owner's message never blinks out of the window.
 - The bot's explicit model binding wins. A bot with no binding uses the
   connection and model the chat is already using, and refuses to send when
   there is neither.

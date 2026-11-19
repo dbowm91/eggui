@@ -7767,13 +7767,19 @@ textarea.widget-input {
 }
 
 /* The turns sit at the end of the conversation, so a short chat reads as a
-   chat rather than as a page of text. */
+   chat rather than as a page of text. The margin does that work rather
+   than `justify-content: flex-end`: a flex container that overflows at
+   its end cannot be scrolled back to its start in every browser, and the
+   oldest turn of a long conversation has to be reachable. */
 .pet-chat-list {
   display: flex;
   flex-direction: column;
   gap: 6px;
   min-height: 100%;
-  justify-content: flex-end;
+}
+
+.pet-chat-list > :first-child {
+  margin-top: auto;
 }
 
 .pet-chat-scroll.is-scrolling {
@@ -7795,6 +7801,27 @@ textarea.widget-input {
 
 .pet-chat-scroll.is-scrolling::-webkit-scrollbar-thumb {
   background: color-mix(in srgb, var(--muted) 80%, transparent);
+}
+
+/* A turn that arrived while the owner was reading further up waits at
+   the end of the conversation, and the window says so: a turn that arrives
+   out of sight must never look like a turn that never came. */
+.pet-chat-new {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 8px;
+  border: 1px solid var(--glass-border);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface-raised) 88%, transparent);
+  box-shadow: var(--shadow-popover);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
 }
 
 .pet-chat-row {

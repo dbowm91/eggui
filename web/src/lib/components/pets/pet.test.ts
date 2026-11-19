@@ -146,6 +146,44 @@ describe('pet', () => {
     });
   });
 
+  it('the window asks for the transcript once, not once per answer', async () => {
+    // The server answers with a new list every time, the way a fetch does.
+    // A window that kept asking would never stop, so the tenth answer never
+    // comes: the test has to fail rather than hang.
+    let asked = 0;
+    vi.mocked(api.conversationMessages).mockImplementation(async () => {
+      asked += 1;
+      if (asked > 10) return new Promise(() => {});
+      return [{ id: 'message-1', role: 'assistant', text: 'The build is green.', created_at_ms: 1 }];
+    });
+    render(Pet, { props: { bot: bot() } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Open the chat with Eggbot' }));
+    await waitFor(() => expect(screen.getByText('The build is green.')).toBeTruthy());
+    // A refresh that changes nothing must not start the next one: the
+    // window would ask the server for the same transcript for as long as
+    // it is open, and the owner could never read the conversation.
+    await new Promise(resolve => setTimeout(resolve, 60));
+    expect(asked).toBeLessThanOrEqual(2);
+  });
+
+  it("the owner's own turn stays in the window while the server catches up", async () => {
+    vi.mocked(api.conversationMessages).mockResolvedValue([
+      { id: 'message-1', role: 'assistant', text: 'The build is green.', created_at_ms: 1 }
+    ]);
+    render(Pet, { props: { bot: bot() } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Open the chat with Eggbot' }));
+    await waitFor(() => expect(screen.getByText('The build is green.')).toBeTruthy());
+    const input = screen.getByPlaceholderText('Message Eggbot');
+    await fireEvent.input(input, { target: { value: 'What is next?' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+    expect(screen.getByText('What is next?')).toBeTruthy();
+    // The server has not stored the turn yet, so the refresh that follows
+    // must keep the owner's own turn at the end of the window.
+    petState.messageTick += 1;
+    await waitFor(() => expect(vi.mocked(api.conversationMessages).mock.calls.length).toBeGreaterThan(1));
+    expect(screen.getByText('What is next?')).toBeTruthy();
+  });
+
   it('the chat window reads the waiting notifications away', async () => {
     petState.pushAlert('bot-1', 'message-1', 'The build is green.', 1);
     render(Pet, { props: { bot: bot() } });

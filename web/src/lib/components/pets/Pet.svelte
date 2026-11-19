@@ -1,7 +1,7 @@
 <script lang="ts">
   import { ContextMenu } from 'bits-ui';
   import { ArrowUp, Bell, EyeOff, MessageSquarePlus, MessagesSquare } from '@lucide/svelte';
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { conversationMessages, type BotRecord, type ConversationMessage } from '../../api';
   import { app } from '../../app-state.svelte';
   import { petState, PET_SIZE } from '../../pets/pet-state.svelte';
@@ -164,13 +164,63 @@
    */
   const WINDOW_MESSAGES = 40;
 
+  /** How often the window looks for a turn that arrived without a bubble. */
+  const WINDOW_REFRESH_MS = 4000;
+
+  /** The prefix of the id of a turn the owner has just sent. */
+  const PENDING_ID = 'pending-';
+
+  /**
+   * True when two lists of turns show the same thing.
+   *
+   * A refresh that changes nothing must not write a new list: a new list is
+   * a new scroll position, and the owner would lose their place in the
+   * conversation every few seconds.
+   */
+  function sameTurns(left: ConversationMessage[], right: ConversationMessage[]): boolean {
+    return (
+      left.length === right.length &&
+      left.every((message, index) => {
+        const other = right[index];
+        return other.id === message.id && other.text === message.text;
+      })
+    );
+  }
+
+  /**
+   * The turns the window shows, with the owner's own turn still on its way
+   * kept at the end.
+   *
+   * The server may not have stored the owner's turn yet, so a refresh that
+   * dropped it would make the owner's message blink out of the window.
+   */
+  function withPending(
+    fetched: ConversationMessage[],
+    shown: ConversationMessage[]
+  ): ConversationMessage[] {
+    const stored = new Set(fetched.map(message => message.id));
+    const waiting = shown.filter(
+      message => message.id.startsWith(PENDING_ID) && !stored.has(message.id)
+    );
+    return waiting.length ? [...fetched, ...waiting] : fetched;
+  }
+
   async function loadMessages() {
+    // The read of the turns is untracked on purpose. The effect that calls
+    // this must depend on the bot speaking, not on the turns it just
+    // fetched: a tracked read makes every fetch start the next one, and
+    // the window then asks the server for the same transcript two hundred
+    // times a second until the owner gives up on it.
+    const shown = untrack(() => messages);
     // The window keeps the turns it already shows while it asks for the
     // newest ones: a refresh that blanks the conversation reads as a broken
     // window.
-    if (!messages.length) loading = true;
+    if (!shown.length) loading = true;
     try {
-      messages = await conversationMessages(bot.conversation_id, WINDOW_MESSAGES);
+      const fetched = await conversationMessages(bot.conversation_id, WINDOW_MESSAGES);
+      const next = withPending(fetched, shown);
+      if (sameTurns(next, shown)) return;
+      messages = next;
     } catch {
       // A server that cannot be reached leaves the window as it was.
     } finally {
@@ -184,6 +234,15 @@
     petState.messageTick;
     if (!chatOpen) return;
     void loadMessages();
+  });
+
+  // A turn can also arrive without a bubble: a scheduled run, a question
+  // answered somewhere else. The window looks for itself now and then, so
+  // those turns show up as well.
+  $effect(() => {
+    if (!chatOpen) return;
+    const timer = setInterval(() => void loadMessages(), WINDOW_REFRESH_MS);
+    return () => clearInterval(timer);
   });
 
   // The blink: the eyes are gone for a moment, now and then.
@@ -330,7 +389,7 @@
     pending += 1;
     messages = [
       ...messages,
-      { id: `pending-${pending}`, role: 'user', text, created_at_ms: Date.now() }
+      { id: `${PENDING_ID}${pending}`, role: 'user', text, created_at_ms: Date.now() }
     ];
   }
 </script>
