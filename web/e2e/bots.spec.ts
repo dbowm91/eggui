@@ -313,6 +313,20 @@ test('a dream writes a bounded continuity note that Settings shows', async ({ pa
   await expect(memory).not.toContainText('No continuity note yet');
   await page.screenshot({ path: resolve(evidence, '09-bot-continuity-note.png'), fullPage: false });
 
+  // The note is installed while the dream runs, but the dream schedule is
+  // stamped when the wake settles, so the stamp can arrive a moment later.
+  await expect
+    .poll(
+      async () => {
+        const current = await (
+          await request.get(`/api/v1/bots/${bot.id}/continuity`)
+        ).json() as { last_dream_at_ms: number | null };
+        return current.last_dream_at_ms;
+      },
+      { timeout: 30_000, intervals: [1_000] }
+    )
+    .not.toBeNull();
+
   const continuity = await (await request.get(`/api/v1/bots/${bot.id}/continuity`)).json() as {
     continuity: string | null;
     continuity_version: number;

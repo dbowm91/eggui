@@ -408,6 +408,13 @@ export class AppState {
   selectedConnectionId = $state('');
   selectedModelId = $state('');
   messageDraft = $state('');
+  /**
+   * The conversation the composer text belongs to. It stays empty while the
+   * text is unclaimed — typed before any conversation was selected — so a
+   * conversation load can tell the owner's typing from a stale draft and
+   * never replace what someone wrote.
+   */
+  draftOwnerId = $state('');
   activeRun = $state<Run | null>(null);
   liveText = $state('');
   widgetSnapshots = $state<Record<string, WidgetSnapshot>>({});
@@ -2352,7 +2359,18 @@ export class AppState {
     this.editingTitle = false;
     this.titleDraft = '';
     this.editingMessageId = '';
-    this.messageDraft = this.readStorage(`eggui.draft.${id}`) ?? '';
+    // A conversation can finish loading after the owner has started typing, so
+    // the composer text is theirs and a load must never replace it. Text that
+    // belongs to another conversation was already stored under that one.
+    const ownerTyped = this.draftOwnerId === id || (this.draftOwnerId === '' && Boolean(this.messageDraft));
+    if (this.draftOwnerId !== id) {
+      if (ownerTyped) {
+        // Typed before this conversation was selected, so it was never stored.
+        this.saveDraftValue(this.messageDraft);
+      } else {
+        this.messageDraft = this.readStorage(`eggui.draft.${id}`) ?? '';
+      }
+    }
     try {
       const pending = this.readStorage(`eggui.attachments.${id}`);
       this.pendingAttachments = pending ? JSON.parse(pending) as Attachment[] : [];
@@ -2371,7 +2389,11 @@ export class AppState {
       this.webEvidence = await conversationEvidence(id).catch(() => []);
       void this.loadPendingQuestions(id);
       const savedDraft = await getDraft(id);
-      if (savedDraft?.content) this.messageDraft = savedDraft.content;
+      // The owner's typing wins over the stored copy: the load can complete
+      // after they start typing, and their text is not a draft to restore.
+      if (savedDraft?.content && !ownerTyped && this.draftOwnerId !== id) {
+        this.messageDraft = savedDraft.content;
+      }
       const previousRun = await latestRun(id);
       if (previousRun) {
         this.selectedConnectionId = previousRun.model_connection_id;
@@ -2444,6 +2466,7 @@ export class AppState {
     clearWidgetLinkThrottle();
     this.pendingAttachments = [];
     this.messageDraft = '';
+    this.draftOwnerId = '';
     this.contextPanel = null;
     this.pendingContextPanel = null;
     this.editingTitle = false;
@@ -3317,6 +3340,7 @@ export class AppState {
       this.usage = { input: null, output: null };
       this.setConversationGenerating(run.conversation_id, true);
       this.messageDraft = '';
+      this.draftOwnerId = '';
       this.pendingAttachments = [];
       this.showJumpToLatest = false;
       await this.refreshCurrentConversation();
@@ -3607,6 +3631,7 @@ export class AppState {
   async editPrompt(id: string, content: string) {
     this.editingMessageId = id;
     this.messageDraft = content;
+    this.draftOwnerId = this.selectedConversationId;
     await tick();
     document.getElementById('message-draft')?.focus();
   }
@@ -3614,6 +3639,7 @@ export class AppState {
   cancelEdit() {
     this.editingMessageId = '';
     this.messageDraft = '';
+    this.draftOwnerId = '';
   }
 
   async regenerate(id: string) {
@@ -4123,6 +4149,7 @@ export class AppState {
     const prompt = codingArtifactContinuePrompt(artifact.title);
     this.editingMessageId = '';
     this.messageDraft = prompt;
+    this.draftOwnerId = this.selectedConversationId;
     await tick();
     const input = document.getElementById('message-draft') as HTMLTextAreaElement | null;
     input?.focus();
@@ -4270,6 +4297,7 @@ export class AppState {
       return false;
     }
     this.messageDraft = value;
+    this.draftOwnerId = this.selectedConversationId;
     await this.sendMessage();
     return true;
   }
@@ -4356,8 +4384,12 @@ export class AppState {
   }
 
   saveDraftValue(content: string) {
-    if (!this.selectedConversationId) return;
     const id = this.selectedConversationId;
+    // The text belongs to this conversation from here on, even when there is
+    // no conversation to store it under yet: a chat that is still loading
+    // must not eat what the owner typed into it.
+    this.draftOwnerId = id;
+    if (!id) return;
     this.store(`eggui.draft.${id}`, content);
     if (this.draftSaveTimer) clearTimeout(this.draftSaveTimer);
     this.draftSaveTimer = setTimeout(() => { void saveDraftApi(id, content).catch(() => {}); }, 300);
