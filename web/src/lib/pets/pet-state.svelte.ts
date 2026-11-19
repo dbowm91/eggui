@@ -4,9 +4,9 @@
 // server, and a pet carries no shared state. The server only ever sees the
 // messages the pet reads, and those are ordinary conversation messages.
 
-import { startRun, type BotRecord } from '../api';
+import { startRun, type BotRecord, type Run } from '../api';
 import { toasts } from '../toasts.svelte';
-import { DEFAULT_PET_SPRITE_ID } from './sprites';
+import { DEFAULT_PET_SPRITE_ID } from './pet-library.svelte';
 
 export type PetBinding = {
   botId: string;
@@ -96,6 +96,13 @@ class PetState {
   messageTick = $state(0);
   /** The bots whose conversation has a run in flight. */
   working = $state<Record<string, boolean>>({});
+  /**
+   * The status of the last run of each bot.
+   *
+   * The pet keeps it so it can say that a run failed: a pet that only knows
+   * that a run ended would look the same whether the work succeeded or not.
+   */
+  runStatus = $state<Record<string, Run['status']>>({});
   /** The newest message each pet has already shown, so it never repeats itself. */
   private seen = new Map<string, string>();
   /** The pets that have taken a first look, and so know what is old news. */
@@ -184,6 +191,18 @@ class PetState {
     return this.bindings[botId];
   }
 
+  /**
+   * Give the bot a different pet.
+   *
+   * The pet is the owner's, so the choice is kept beside the rest of the
+   * pet's state and nowhere else.
+   */
+  setSprite(botId: string, spriteId: string): void {
+    const binding = this.ensure(botId);
+    binding.spriteId = spriteId;
+    this.persist();
+  }
+
   expand(botId: string): void {
     const binding = this.ensure(botId);
     if (binding.expanded) return;
@@ -234,6 +253,17 @@ class PetState {
   setWorking(botId: string, working: boolean): void {
     if (working) this.working[botId] = true;
     else delete this.working[botId];
+  }
+
+  /** Record how the last run of a bot ended. */
+  setRunStatus(botId: string, status: Run['status'] | null): void {
+    if (status) this.runStatus[botId] = status;
+    else delete this.runStatus[botId];
+  }
+
+  /** True when the last run of a bot failed. */
+  runFailed(botId: string): boolean {
+    return this.runStatus[botId] === 'failed';
   }
 
   /** Record a message without showing it: it is the baseline, not news. */
@@ -320,6 +350,8 @@ class PetState {
     delete this.bindings[botId];
     delete this.bubbles[botId];
     delete this.alerts[botId];
+    delete this.working[botId];
+    delete this.runStatus[botId];
     this.seen.delete(botId);
     this.watching.delete(botId);
     const timer = this.timers.get(botId);

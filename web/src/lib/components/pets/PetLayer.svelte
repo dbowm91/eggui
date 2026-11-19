@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import { latestConversationMessage, latestRun } from '../../api';
   import { app } from '../../app-state.svelte';
   import { botsState } from '../../bots-state.svelte';
+  import { petLibrary } from '../../pets/pet-library.svelte';
   import { petState, PET_BUSY_POLL_MS, PET_POLL_MS } from '../../pets/pet-state.svelte';
   import Pet from './Pet.svelte';
 
@@ -54,6 +56,12 @@
       polling = false;
     }
   }
+
+  // The pets the owner brought live on the server, so they are read once
+  // when the app starts rather than every time a pet is opened.
+  onMount(() => {
+    void petLibrary.load();
+  });
 
   $effect(() => {
     const ids = expanded.map(bot => bot.id).join(',');

@@ -7,7 +7,8 @@ vi.mock('../../api', async importOriginal => {
   return {
     ...actual,
     startRun: vi.fn(),
-    conversationMessages: vi.fn()
+    conversationMessages: vi.fn(),
+    listPets: vi.fn()
   };
 });
 
@@ -39,9 +40,11 @@ describe('pet', () => {
     petState.bubbles = {};
     petState.alerts = {};
     petState.working = {};
+    petState.runStatus = {};
     petState.messageTick = 0;
     vi.mocked(api.startRun).mockResolvedValue({} as never);
     vi.mocked(api.conversationMessages).mockResolvedValue([]);
+    vi.mocked(api.listPets).mockResolvedValue([]);
   });
 
   afterEach(() => {
@@ -49,7 +52,16 @@ describe('pet', () => {
     vi.restoreAllMocks();
   });
 
-  it('is drawn in pixel art', () => {
+  it('is drawn from its sprite sheet', () => {
+    const { container } = render(Pet, { props: { bot: bot() } });
+    // The pigeon ships with the app, and it is a sheet rather than pixel art.
+    const sheet = container.querySelector('.pet-sprite--atlas');
+    expect(sheet).toBeTruthy();
+    expect(sheet?.getAttribute('style')).toContain('background-position');
+  });
+
+  it('is drawn in pixel art when the pet is the starter one', () => {
+    petState.setSprite('bot-1', 'chicken-top-hat');
     const { container } = render(Pet, { props: { bot: bot() } });
     const svg = container.querySelector('svg');
     expect(svg).toBeTruthy();
@@ -273,6 +285,49 @@ describe('pet', () => {
     const item = await screen.findByRole('menuitem', { name: 'Hide the pet' });
     await fireEvent.click(item);
     expect(petState.binding('bot-1').expanded).toBe(false);
+  });
+
+  it('the pet runs while the bot is working', async () => {
+    const { container } = render(Pet, { props: { bot: bot() } });
+    const sprite = () => container.querySelector('[data-animation]') as HTMLElement;
+    expect(sprite().getAttribute('data-animation')).toBe('idle');
+    petState.setWorking('bot-1', true);
+    await tick();
+    expect(sprite().getAttribute('data-animation')).toBe('running');
+  });
+
+  it('the pet says so when the run failed', async () => {
+    const { container } = render(Pet, { props: { bot: bot() } });
+    petState.setRunStatus('bot-1', 'failed');
+    await tick();
+    const sprite = container.querySelector('[data-animation]') as HTMLElement;
+    expect(sprite.getAttribute('data-animation')).toBe('failed');
+  });
+
+  it('the pet looks up when something is waiting', async () => {
+    const { container } = render(Pet, { props: { bot: bot() } });
+    petState.pushAlert('bot-1', 'message-1', 'The build is green.', 1);
+    await tick();
+    const sprite = container.querySelector('[data-animation]') as HTMLElement;
+    expect(sprite.getAttribute('data-animation')).toBe('waiting');
+  });
+
+  it('the pet menu offers the list of pets', async () => {
+    render(Pet, { props: { bot: bot() } });
+    await fireEvent.contextMenu(screen.getByRole('button', { name: /^Eggbot's pet/ }));
+    const item = await screen.findByRole('menuitem', { name: 'Choose a pet' });
+    await fireEvent.click(item);
+    expect(await screen.findByRole('button', { name: 'Pigeon' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Top-hat chicken' })).toBeTruthy();
+  });
+
+  it('the owner picks the pet the bot has', async () => {
+    render(Pet, { props: { bot: bot() } });
+    await fireEvent.contextMenu(screen.getByRole('button', { name: /^Eggbot's pet/ }));
+    const item = await screen.findByRole('menuitem', { name: 'Choose a pet' });
+    await fireEvent.click(item);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Top-hat chicken' }));
+    expect(petState.binding('bot-1').spriteId).toBe('chicken-top-hat');
   });
 
   it('the pet can be dragged', async () => {

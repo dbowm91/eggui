@@ -1,6 +1,6 @@
 <script lang="ts">
   import { ContextMenu } from 'bits-ui';
-  import { ArrowUp, Bell, EyeOff, MessageSquarePlus, MessagesSquare } from '@lucide/svelte';
+  import { ArrowUp, Bell, EyeOff, MessageSquarePlus, MessagesSquare, Palette } from '@lucide/svelte';
   import { onMount, tick, untrack } from 'svelte';
   import { conversationMessages, type BotRecord, type ConversationMessage } from '../../api';
   import { app } from '../../app-state.svelte';
@@ -11,11 +11,14 @@
     PET_ALERT_STACK_HEIGHT,
     PET_ICON_DOCK_HEIGHT,
     PET_INPUT_HEIGHT,
+    PET_PICKER_HEIGHT,
     PET_WINDOW_HEIGHT
   } from '../../pets/pet-layout';
-  import { petSprite, PET_BLINK_FRAME, PET_TALK_FRAME } from '../../pets/sprites';
+  import { petLibrary, petSprite } from '../../pets/pet-library.svelte';
+  import type { PetAnimation } from '../../pets/pet-format';
   import PetAlerts from './PetAlerts.svelte';
   import PetChat from './PetChat.svelte';
+  import PetPicker from './PetPicker.svelte';
   import PetSprite from './PetSprite.svelte';
 
   let { bot }: { bot: BotRecord } = $props();
@@ -33,6 +36,8 @@
   let chatOpen = $state(false);
   /** The stack of notifications. */
   let alertsOpen = $state(false);
+  /** The list of pets the owner can choose from. */
+  let petsOpen = $state(false);
   /** The stack is folded until the owner opens it. */
   let alertsExpanded = $state(false);
   let hovered = $state(false);
@@ -44,7 +49,9 @@
   let bubbleEl = $state<HTMLElement | null>(null);
   /** How tall the bubble is, so the panels know which side of the pet it fits on. */
   let bubbleHeight = $state(0);
-  let drag = $state<{ pointerId: number; offsetX: number; offsetY: number } | null>(null);
+  let drag = $state<{ pointerId: number; offsetX: number; offsetY: number; lastX: number } | null>(null);
+  /** Which way the pet is being pulled, so it runs that way while it moves. */
+  let dragDirection = $state<-1 | 0 | 1>(0);
   /** The turns of the bot's chat that the window shows. */
   let messages = $state<ConversationMessage[]>([]);
   let loading = $state(false);
@@ -52,9 +59,24 @@
   let failed = $state(false);
   let pending = 0;
 
-  // The pet talks while the bot is working: the owner is elsewhere, and
-  // the pet is the one that says the answer is on its way.
-  const frame = $derived(bubble || working ? PET_TALK_FRAME : blink ? PET_BLINK_FRAME : 0);
+  /**
+   * What the pet is doing.
+   *
+   * The sheet has a row for each of these, so the state of the pet and the
+   * art that shows it are the same thing: a pet whose run failed says so, a
+   * pet being dragged runs the way it is being pulled, a pet with an answer
+   * to hand shows it, a pet whose bot is working runs, and a pet with
+   * something waiting looks up.
+   */
+  const animation = $derived.by((): PetAnimation => {
+    if (petState.runFailed(bot.id)) return 'failed';
+    if (dragDirection < 0) return 'running-left';
+    if (dragDirection > 0) return 'running-right';
+    if (bubble) return 'review';
+    if (working) return 'running';
+    if (alerts.length) return 'waiting';
+    return 'idle';
+  });
 
   /**
    * The size of the screen the pet is on.
@@ -92,6 +114,7 @@
    */
   const windowHeight = $derived.by(() => {
     if (chatOpen) return PET_WINDOW_HEIGHT;
+    if (petsOpen) return PET_PICKER_HEIGHT;
     if (!alertsOpen) return 0;
     if (!alertsExpanded) return PET_ALERT_STACK_HEIGHT;
     return Math.min(PET_ALERT_LIST_HEIGHT, 24 + alerts.length * 56);
@@ -155,7 +178,7 @@
    * The dock is there while the owner is near the pet, and while one of the
    * panels is open: the bell that opened a panel is how the owner closes it.
    */
-  const docked = $derived(hovered || composing || alertsOpen || chatOpen);
+  const docked = $derived(hovered || composing || alertsOpen || chatOpen || petsOpen);
 
   /** The bell says how much is waiting, in the words a reader expects. */
   const alertLabel = $derived(
@@ -188,6 +211,7 @@
     composing = false;
     chatOpen = false;
     alertsExpanded = false;
+    petsOpen = false;
   }
 
   onMount(() => {
@@ -326,19 +350,24 @@
     drag = {
       pointerId: event.pointerId,
       offsetX: event.clientX - rect.left,
-      offsetY: event.clientY - rect.top
+      offsetY: event.clientY - rect.top,
+      lastX: event.clientX
     };
     event.preventDefault();
   }
 
   function onPointerMove(event: PointerEvent) {
     if (!drag || drag.pointerId !== event.pointerId) return;
+    // The pet runs the way it is being pulled.
+    dragDirection = event.clientX < drag.lastX ? -1 : event.clientX > drag.lastX ? 1 : 0;
+    drag.lastX = event.clientX;
     petState.move(bot.id, event.clientX - drag.offsetX, event.clientY - drag.offsetY);
   }
 
   function onPointerUp(event: PointerEvent) {
     if (!drag || drag.pointerId !== event.pointerId) return;
     drag = null;
+    dragDirection = 0;
     petState.flush();
   }
 
@@ -372,6 +401,7 @@
     composing = false;
     chatOpen = false;
     alertsExpanded = false;
+    petsOpen = false;
   }
 
   function onFocusOut(event: FocusEvent) {
@@ -407,6 +437,7 @@
       petState.clearBubble(bot.id);
       alertsOpen = false;
       alertsExpanded = false;
+      petsOpen = false;
     }
     composing = false;
   }
@@ -417,8 +448,34 @@
     if (alertsOpen) {
       chatOpen = false;
       alertsExpanded = false;
+      petsOpen = false;
     }
     composing = false;
+  }
+
+  /**
+   * The list of pets, or the pet the bot has.
+   *
+   * The menu is where the pet is set up, so the list of pets hangs from the
+   * same place the window of the chat does.
+   */
+  function togglePets() {
+    petsOpen = !petsOpen;
+    if (petsOpen) {
+      chatOpen = false;
+      alertsOpen = false;
+      alertsExpanded = false;
+      // The pets the owner brought live on the server, so the list is read
+      // when it is opened rather than kept in step with the app.
+      void petLibrary.load();
+    }
+    composing = false;
+  }
+
+  /** The owner picked a pet for this bot. */
+  function choosePet(spriteId: string) {
+    petState.setSprite(bot.id, spriteId);
+    petsOpen = false;
   }
 
   async function send() {
@@ -497,11 +554,14 @@
         onpointercancel={onPointerUp}
         onkeydown={onKeyDown}
       >
-        <PetSprite {sprite} {frame} size={PET_SIZE} />
+        <PetSprite {sprite} {animation} {blink} size={PET_SIZE} />
       </button>
     </ContextMenu.Trigger>
     <ContextMenu.Portal>
       <ContextMenu.Content class="menu-content" sideOffset={6}>
+        <ContextMenu.Item class="menu-item" onclick={togglePets}>
+          <Palette class="icon-sm" aria-hidden="true" /> Choose a pet
+        </ContextMenu.Item>
         <ContextMenu.Item class="menu-item" onclick={() => petState.minimize(bot.id)}>
           <EyeOff class="icon-sm" aria-hidden="true" /> Hide the pet
         </ContextMenu.Item>
@@ -516,6 +576,10 @@
   {:else if alertsOpen}
     <div class="pet-window pet-alerts" style={windowStyle}>
       <PetAlerts {bot} {alerts} expanded={alertsExpanded} onexpand={() => (alertsExpanded = true)} />
+    </div>
+  {:else if petsOpen}
+    <div class="pet-window pet-picker-window" style={windowStyle}>
+      <PetPicker current={binding.spriteId} onchoose={choosePet} />
     </div>
   {/if}
 

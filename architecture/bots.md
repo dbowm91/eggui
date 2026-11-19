@@ -687,13 +687,16 @@ it says what the bot said, and it takes the owner back to the message.
 
 ### What the pet is
 
-- A pet is a sprite sheet — a grid of palette keys — drawn as SVG rectangles at
-  an integer scale, so the pixels stay square. One pet ships with EggUI: a
-  chicken in a little top hat. The starter pet is the only sprite for now; the
-  owner chooses a pet per bot later.
-- The binding between a bot and its pet is local: the sprite sheet belongs to
-  the owner, not to the server, and the server never sees it. The binding, the
-  position and the expanded state are kept in the browser.
+- A pet is a sprite sheet. One pet ships with EggUI as pixel art — a grid of
+  palette keys drawn as SVG rectangles at an integer scale, so the pixels stay
+  square: a chicken in a little top hat. Every other pet is a sheet: one PNG
+  in the atlas format, with a row per animation.
+- The owner chooses a pet per bot, from the list in the pet's own menu. The
+  choice is kept beside the rest of the pet's state, in the browser.
+- The binding between a bot and its pet is local: the binding, the position and
+  the expanded state are kept in the browser, and the server never learns
+  which bot has which pet. The art itself is the owner's: it ships with the
+  app or it sits in the owner's own data directory.
 - The bot's row in the sidebar shows the pet, miniaturised. Clicking it opens
   the pet onto the screen; the row's name still opens the chat.
 - A pet is dragged anywhere on the screen, with the pointer or the arrow keys.
@@ -701,6 +704,53 @@ it says what the bot said, and it takes the owner back to the message.
 - The pet is hidden from its own menu: a right click on the pet opens a menu
   with one entry, "Hide the pet". The sidebar icon opens it again. The menu
   grows as the pet gains more ways to be set up.
+
+### The shape of a pet
+
+A pet that is a sheet follows the atlas format, version 2. The format is the
+one a pet made with ChatGPT arrives in, so a pet can be imported as it was
+drawn rather than redrawn.
+
+- The sheet is one PNG of 1536 by 2288 pixels: eight columns of cells, each
+  cell 192 by 208 pixels, and eleven rows of them. One row is one animation.
+- The rows are the animations, and each row holds its own number of frames:
+  idle (six), running right (eight), running left (eight), waving (four),
+  jumping (five), failed (eight), waiting (six), running (six) and review
+  (six). The last two rows hold the sixteen look directions, in steps of
+  22.5 degrees. EggUI keeps those two rows in the format and does not turn
+  the head yet.
+- The sheet carries no timing, so the pace of each animation is the app's. The
+  quiet ones move slowly enough to be a glance; the busy ones move fast
+  enough to read as work rather than as a picture that is stuck.
+- A cell is drawn as it is: the art keeps the shape the sheet gives it, so a
+  bird is not stretched to fill a square that was drawn for a chicken.
+- The state of the pet and the art that shows it are the same thing. A pet
+  whose run failed shows the failed row, a pet being dragged runs the way it
+  is being pulled, a pet with an answer to hand shows the review row, a pet
+  whose bot is working runs, and a pet with something waiting shows the
+  waiting row.
+
+### Where a pet comes from
+
+- A pet that ships with the app is installed by a script:
+  `node scripts/import-pet.mjs <folder>`, where the folder is the one the pet
+  was made in. The script finds the sheet in the folder, checks that it is a
+  sheet of the right size, and writes it and a manifest into
+  `web/src/lib/pets/assets/`. The app finds the pets there; nothing keeps a
+  list of them, so installing one is a matter of dropping its files in.
+- A pet the owner brings is a sheet the server keeps, under `pets/` in the
+  data directory. The owner adds one from the same list: the sheet is read by
+  the browser and sent to the server, which checks it is a PNG of the right
+  size before it keeps it. A sheet of the wrong size is refused, because it
+  would be drawn from the wrong cells.
+- A pet that the owner brought is served to every browser on the machine, so
+  the pet is the same pet in every tab rather than a picture in one of them.
+- The two kinds of pet live apart: a pet the owner brought has an id that
+  starts with `uploaded-`, so a pet the owner brings with the same name as one
+  that ships is still a choice of its own.
+- The binding between a bot and its pet is still local to the browser. The
+  server holds the sheet, because the owner put it there; it never learns
+  which bot has which pet.
 
 ### The dock under the pet
 

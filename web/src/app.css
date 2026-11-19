@@ -7508,6 +7508,14 @@ textarea.widget-input {
   display: block;
 }
 
+/* A pet drawn from a sheet: one cell of the sheet is the pet, and the sheet
+   is scaled down to fit the cell. The pixels stay sharp rather than turning
+   into a blur, because a pet is drawn in pixels. */
+.pet-sprite--atlas {
+  background-repeat: no-repeat;
+  image-rendering: pixelated;
+}
+
 /* The dock is a small box of icons under the pet, and the composer when the
    owner is writing. It touches the pet, so the pointer never crosses a gap
    and the buttons stay reachable while the owner moves towards them. */
@@ -7992,4 +8000,107 @@ textarea.widget-input {
   .pet-dock {
     transition: none;
   }
+}
+
+/* The list of pets the owner can choose from. It floats over the workspace
+   like the window of the chat does, and each pet is shown as itself rather
+   than as a name, because the point is to see which one it is. */
+.pet-picker-window {
+  width: 220px;
+}
+
+.pet-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-popover);
+}
+
+.pet-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 132px;
+  overflow-y: auto;
+}
+
+.pet-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pet-picker-pet {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pet-picker-pet:hover {
+  background: var(--surface);
+}
+
+.pet-picker-pet.is-current {
+  border-color: var(--accent);
+}
+
+.pet-picker-name {
+  flex: 1;
+  overflow: hidden;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pet-picker-origin {
+  padding: 1px 5px;
+  border-radius: var(--radius-full);
+  background: var(--bg-soft);
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.pet-picker-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.pet-picker-remove:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+
+.pet-picker-upload {
+  justify-content: center;
+}
+
+.pet-picker-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.pet-picker-note--error {
+  color: var(--danger);
 }

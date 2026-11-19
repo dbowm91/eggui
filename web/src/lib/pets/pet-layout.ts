@@ -20,6 +20,8 @@ export const PET_PANEL_GAP = 10;
 export const PET_WINDOW_HEIGHT = 260;
 /** The smallest the window may become when the screen has no room for it. */
 export const PET_WINDOW_MIN_HEIGHT = 140;
+/** The height of the list of pets the owner can choose from. */
+export const PET_PICKER_HEIGHT = 210;
 /** The height of the input box in the dock. */
 export const PET_INPUT_HEIGHT = 40;
 /** The height of the row of icons in the dock. */

@@ -19,7 +19,7 @@
   import { formatDayDivider } from '../../format';
   import BotBudgetEditor from './BotBudgetEditor.svelte';
   import PetSprite from '../pets/PetSprite.svelte';
-  import { petSprite } from '../../pets/sprites';
+  import { petSprite } from '../../pets/pet-library.svelte';
   import { petState } from '../../pets/pet-state.svelte';
 
   // Bots M002: one sidebar row. The row container is not a button, so the open

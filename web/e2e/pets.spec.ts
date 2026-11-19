@@ -97,19 +97,76 @@ async function writeAtPet(page: Page, text: string) {
   await page.keyboard.press('Escape');
 }
 
-test('the bot icon is a pixel art pet that opens onto the screen', async ({ page, request }) => {
+test('the bot icon is a pet that opens onto the screen', async ({ page, request }) => {
   await createConnection(request);
   const bot = await createBot(request, 'Pet Bot');
   await page.goto(`/#/chat/${bot.conversation_id}`);
   const icon = petIcon(page, bot.id);
   await expect(icon).toBeVisible();
-  // The icon is drawn, not an image: it is a grid of coloured rectangles.
-  expect(await icon.locator('svg rect').count()).toBeGreaterThan(0);
+  // The icon is the pet itself: the pigeon that ships is a sheet of cells,
+  // and the icon shows one cell of it.
+  const cell = icon.locator('.pet-sprite--atlas');
+  expect(await cell.count()).toBe(1);
+  // The sheet is really drawn, not only placed: the picture is there and the
+  // server has it.
+  const sheetUrl = await cell.evaluate(
+    element => getComputedStyle(element).backgroundImage.match(/url\("?([^")]+)"?\)/)?.[1] ?? ''
+  );
+  expect(sheetUrl).toContain('.png');
+  expect((await request.get(sheetUrl)).status()).toBe(200);
   await openPet(page, bot.id);
   await expect(page.locator('.pet')).toBeVisible();
   // The pet is hidden from its own menu, not from a button on the sprite.
   await page.locator('.pet-sprite-button').click({ button: 'right' });
   await expect(page.getByRole('menuitem', { name: 'Hide the pet' })).toBeVisible();
+});
+
+test('the pet menu offers the pets, and the owner picks one', async ({ page, request }) => {
+  await createConnection(request);
+  const bot = await createBot(request, 'Pet Bot');
+  await page.goto(`/#/chat/${bot.conversation_id}`);
+  await openPet(page, bot.id);
+  await page.locator('.pet-sprite-button').click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Choose a pet' }).click();
+
+  const picker = page.locator('.pet-picker');
+  await expect(picker).toBeVisible();
+  // The pet that ships and the starter pet are both there.
+  await expect(picker.getByRole('button', { name: 'Pigeon', exact: true })).toBeVisible();
+  await expect(picker.getByRole('button', { name: 'Top-hat chicken' })).toBeVisible();
+
+  // The owner picks the other one, and the pet is drawn as that one.
+  await picker.getByRole('button', { name: 'Top-hat chicken' }).click();
+  await expect(page.locator('.pet-sprite-button svg')).toBeVisible();
+  await expect(page.locator('.pet-sprite-button svg rect')).not.toHaveCount(0);
+});
+
+test('a pet the owner brings is served to every browser', async ({ page, request }) => {
+  await createConnection(request);
+  const bot = await createBot(request, 'Pet Bot');
+  await page.goto(`/#/chat/${bot.conversation_id}`);
+  await openPet(page, bot.id);
+  await page.locator('.pet-sprite-button').click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Choose a pet' }).click();
+  const picker = page.locator('.pet-picker');
+  await expect(picker).toBeVisible();
+
+  // The owner brings a pet of their own: a sheet in the atlas format.
+  await picker.locator('input[type="file"]').setInputFiles(
+    resolve(process.cwd(), 'src/lib/pets/assets/pigeon.png')
+  );
+  await expect(picker.getByRole('button', { name: 'Pigeon yours' })).toBeVisible({ timeout: 30_000 });
+
+  // The server holds it, so another browser on the machine finds it too.
+  const listed = await (await request.get('/api/v1/pets')).json() as { id: string }[];
+  expect(listed.map(pet => pet.id)).toContain('uploaded-pigeon');
+  const sheet = await request.get('/api/v1/pets/uploaded-pigeon/spritesheet');
+  expect(sheet.status()).toBe(200);
+  expect(sheet.headers()['content-type']).toContain('image/png');
+
+  // The owner takes it away again.
+  await page.getByRole('button', { name: 'Remove Pigeon' }).click();
+  await expect(picker.getByRole('button', { name: 'Pigeon yours' })).toHaveCount(0);
 });
 
 test('the pet is dragged around the screen and can be hidden', async ({ page, request }) => {

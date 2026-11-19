@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { chickenTopHat, PET_SPRITES, petSprite, spriteRects } from './sprites';
+import { chickenTopHat, PET_SPRITES, spriteRects } from './sprites';
 
 describe('pet sprites', () => {
   it('every frame is a grid of the sprite size', () => {
@@ -47,8 +47,4 @@ describe('pet sprites', () => {
     expect(talk[9]).not.toBe(idle[9]);
   });
 
-  it('an unknown sprite falls back to the starter pet', () => {
-    expect(petSprite('missing').id).toBe(chickenTopHat.id);
-    expect(petSprite(null).id).toBe(chickenTopHat.id);
-  });
 });

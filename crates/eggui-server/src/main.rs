@@ -63,6 +63,7 @@ mod memory;
 mod memory_eval;
 mod memory_quote;
 mod memory_worker;
+mod pets;
 mod plugins;
 mod questions;
 mod remote_assets;
@@ -998,6 +999,14 @@ fn app(state: AppState) -> Router {
         )
         .route("/api/v1/library/trash/empty", post(library::empty_trash))
         .route("/api/v1/library/storage", get(library::storage))
+        .route(
+            "/api/v1/pets",
+            get(pets::list_pets)
+                .post(pets::upload_pet)
+                .layer(DefaultBodyLimit::max(pets::MAX_SHEET_BYTES)),
+        )
+        .route("/api/v1/pets/{id}/spritesheet", get(pets::read_pet_sheet))
+        .route("/api/v1/pets/{id}", delete(pets::delete_pet))
         .route(
             "/api/v1/messages/{message_id}/widget-snapshots",
             post(create_widget_snapshot),
@@ -15575,12 +15584,14 @@ async fn admission(State(state): State<AppState>, request: Request, next: Next) 
             .and_then(|v| v.split(';').next())
             .map(str::trim)
             .unwrap_or_default();
-        // The raw upload route is the only state-changing endpoint that does
-        // not carry JSON. Exempt it by route, not by a content-type allowlist:
-        // the upload handler classifies the bytes itself.
-        let is_attachment_upload =
-            request.uri().path() == "/api/v1/attachments" && *request.method() == Method::POST;
-        if body_declared && content_type != "application/json" && !is_attachment_upload {
+        // The raw upload routes are the only state-changing endpoints that
+        // do not carry JSON. Exempt them by route, not by a content-type
+        // allowlist: each upload handler classifies the bytes itself.
+        let is_raw_upload = matches!(
+            (request.uri().path(), request.method()),
+            ("/api/v1/attachments", &Method::POST) | ("/api/v1/pets", &Method::POST)
+        );
+        if body_declared && content_type != "application/json" && !is_raw_upload {
             return with_security_headers(
                 &state,
                 api_error(
@@ -33409,5 +33420,185 @@ mod tests {
             .unwrap();
         assert_eq!(mcp_row["available"], true);
         assert_eq!(mcp_row["effective"], true);
+    }
+
+    /// A PNG of a given size, for the pet routes.
+    ///
+    /// The server reads the header of a sheet and nothing else, so a sheet
+    /// with a header of the right size is all the route needs to be given.
+    fn pet_sheet(width: u32, height: u32) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = 0xffff_ffffu32;
+            for byte in bytes {
+                crc ^= u32::from(*byte);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        fn chunk(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(body);
+            let mut crc_input = Vec::new();
+            crc_input.extend_from_slice(kind);
+            crc_input.extend_from_slice(body);
+            out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+            out
+        }
+        let mut header = Vec::new();
+        header.extend_from_slice(&width.to_be_bytes());
+        header.extend_from_slice(&height.to_be_bytes());
+        header.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        bytes.extend_from_slice(&chunk(b"IHDR", &header));
+        bytes.extend_from_slice(&chunk(b"IEND", &[]));
+        bytes
+    }
+
+    #[tokio::test]
+    async fn the_pet_routes_keep_a_pet_the_owner_brought() {
+        let (_directory, state) = test_state().await;
+        let router = app(state);
+        let sheet = pet_sheet(pets::WIDTH, pets::HEIGHT);
+
+        let response = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/pets?name=Pigeon")
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .header(header::CONTENT_TYPE, "image/png")
+                    .body(Body::from(sheet.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let created = response_json(response).await;
+        assert_eq!(created["id"], "uploaded-pigeon");
+        assert_eq!(created["name"], "Pigeon");
+        assert_eq!(created["sprite_version_number"], 2);
+        assert_eq!(created["atlas"]["width"], 1536);
+        assert_eq!(created["atlas"]["height"], 2288);
+        assert_eq!(created["sha256"].as_str().unwrap().len(), 64);
+
+        // The list holds it, so every browser on the machine finds it.
+        let response = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/v1/pets")
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let listed = response_json(response).await;
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["id"], "uploaded-pigeon");
+
+        // The sheet is served as a picture, so the browser can draw it.
+        let response = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/v1/pets/uploaded-pigeon/spritesheet")
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+
+        // And the owner can take it away again.
+        let response = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/v1/pets/uploaded-pigeon")
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn the_pet_route_refuses_a_sheet_that_is_not_a_pet() {
+        let (_directory, state) = test_state().await;
+        let router = app(state);
+
+        // A picture of the wrong size would be drawn from the wrong cells.
+        let response = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/pets?name=Square")
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .header(header::CONTENT_TYPE, "image/png")
+                    .body(Body::from(pet_sheet(192, 208)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let refused = response_json(response).await;
+        assert_eq!(refused["code"], "pet_wrong_size");
+
+        // Something that is not a picture at all.
+        let response = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/pets?name=Text")
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .header(header::CONTENT_TYPE, "text/plain")
+                    .body(Body::from("not a sheet"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let refused = response_json(response).await;
+        assert_eq!(refused["code"], "pet_not_a_png");
+    }
+
+    #[tokio::test]
+    async fn the_pet_sheet_route_refuses_to_walk_out_of_the_pets_folder() {
+        let (_directory, state) = test_state().await;
+        let router = app(state);
+        let response = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/v1/pets/..%2F..%2Fetc/spritesheet")
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 }

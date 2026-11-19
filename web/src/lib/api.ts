@@ -1941,3 +1941,58 @@ async function apiErrorFromResponse(response: Response, fallback: string): Promi
   } catch { /* Keep the bounded generic status message. */ }
   return new ApiRequestError(response.status, code, message, retryAfterMs);
 }
+
+/** Pets M002: the pet sheets the owner brought with them. */
+export type PetRecord = {
+  id: string;
+  name: string;
+  description: string;
+  sprite_version_number: number;
+  atlas: {
+    columns: number;
+    rows: number;
+    cell_width: number;
+    cell_height: number;
+    width: number;
+    height: number;
+  };
+};
+
+/** The pets the owner brought, as the server holds them. */
+export async function listPets(): Promise<PetRecord[]> {
+  return request('/api/v1/pets');
+}
+
+/** Where the sheet of an uploaded pet is served from. */
+export function petSpritesheetUrl(id: string): string {
+  return `/api/v1/pets/${encodeURIComponent(id)}/spritesheet`;
+}
+
+/**
+ * Bring a pet sheet to the server.
+ *
+ * The sheet is the body of the request and the name rides in the query, so
+ * one request installs one pet and the server never has to read a multipart
+ * body it does not need.
+ */
+export async function uploadPet(file: File, name: string, description = ''): Promise<PetRecord> {
+  const params = new URLSearchParams({ name });
+  if (description) params.set('description', description);
+  const response = await fetch(`/api/v1/pets?${params.toString()}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': file.type || 'application/octet-stream',
+      Accept: 'application/json'
+    },
+    body: file
+  });
+  if (!response.ok) {
+    throw await apiErrorFromResponse(response, `The pet could not be added (${response.status}).`);
+  }
+  return response.json() as Promise<PetRecord>;
+}
+
+/** Take a pet away again. */
+export async function deletePet(id: string): Promise<void> {
+  await request(`/api/v1/pets/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
