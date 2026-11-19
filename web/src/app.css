@@ -7455,9 +7455,15 @@ textarea.widget-input {
 
    The pet floats above the workspace, never above a dialog: it is part of
    the room, not a modal. Under it sits a small dock of icons that is there
-   while the owner is near the pet, and over it float the two things the
+   while the owner is near the pet, and beside it float the two things the
    dock can open: the notifications the owner has not read, and a window of
    the bot's chat.
+
+   Where the panels sit is decided in code rather than in CSS: the pet is
+   dragged anywhere on the screen, so the window of the chat goes over the
+   pet when there is room for it and under it when there is not. The styles
+   here say what a panel looks like and how it is anchored to the side of
+   the screen; the place of each panel comes with the element.
    --------------------------------------------------------------------------- */
 
 .pet-layer {
@@ -7507,7 +7513,6 @@ textarea.widget-input {
    and the buttons stay reachable while the owner moves towards them. */
 .pet-dock {
   position: absolute;
-  top: calc(100% - 2px);
   left: 50%;
   transform: translateX(-50%);
   display: flex;
@@ -7575,7 +7580,6 @@ textarea.widget-input {
 /* The bubble says one thing and then gets out of the way. */
 .pet-bubble {
   position: absolute;
-  bottom: calc(100% + 10px);
   left: 50%;
   transform: translateX(-50%);
   width: max-content;
@@ -7584,8 +7588,8 @@ textarea.widget-input {
   border: 1px solid var(--glass-border);
   border-radius: var(--radius-md);
   background: var(--surface-raised);
-  box-shadow: var(--shadow-popover);
   color: var(--text);
+  box-shadow: var(--shadow-popover);
   font-size: 12px;
   line-height: 1.45;
   text-align: left;
@@ -7615,8 +7619,7 @@ textarea.widget-input {
   min-width: 0;
 }
 
-.pet-composer-send,
-.pet-chat-send {
+.pet-composer-send {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -7624,7 +7627,7 @@ textarea.widget-input {
   padding: 0;
 }
 
-/* Near an edge the pet's speech hangs off the pet instead of over it, so
+/* Near an edge the pet's panels hang off the pet instead of over it, so
    the dock, the window and the bubble never leave the window. */
 .pet.is-anchored-right .pet-dock,
 .pet.is-anchored-right .pet-window,
@@ -7642,38 +7645,11 @@ textarea.widget-input {
   transform: none;
 }
 
-/* A pet low in the window has no room under it, so the dock goes over the
-   pet and the bubble steps aside for it. */
-.pet.is-dock-above .pet-dock {
-  top: auto;
-  bottom: calc(100% - 2px);
-}
-
-.pet.is-dock-above .pet-bubble {
-  bottom: calc(100% + 52px);
-}
-
-/* A pet high in the window has no room over it, so the window goes under the
-   pet, and under the dock when the dock is over the pet. */
-.pet.is-window-below .pet-window {
-  bottom: auto;
-  top: calc(100% + 44px);
-}
-
-.pet.is-dock-above.is-window-below .pet-window {
-  top: calc(100% + 8px);
-}
-
-.pet.is-dock-above:not(.is-window-below) .pet-window {
-  bottom: calc(100% + 52px);
-}
-
-/* The window over the pet: a stack of notifications, or a window of the
-   bot's chat. It has no box of its own: what floats in it carries the
-   shape, so the workspace stays visible behind it. */
+/* The window of the bot's chat, and the stack of notifications: they float
+   over the workspace, and what floats in them carries the shape, so the
+   workspace stays visible behind it. */
 .pet-window {
   position: absolute;
-  bottom: calc(100% + 10px);
   left: 50%;
   transform: translateX(-50%);
   z-index: 2;
@@ -7690,8 +7666,9 @@ textarea.widget-input {
   padding: 0;
   border: 0;
   background: transparent;
-  cursor: pointer;
+  color: inherit;
   text-align: left;
+  cursor: pointer;
 }
 
 /* The stack: the cards under the top one, so the pile reads as a pile. */
@@ -7719,7 +7696,10 @@ textarea.widget-input {
 
 .pet-alert-list {
   display: grid;
+  align-content: start;
   gap: 8px;
+  max-height: 100%;
+  overflow-y: auto;
 }
 
 .pet-alert {
@@ -7730,8 +7710,9 @@ textarea.widget-input {
   padding: 0;
   border: 0;
   background: transparent;
-  cursor: pointer;
+  color: inherit;
   text-align: left;
+  cursor: pointer;
 }
 
 .pet-alert-title {
@@ -7768,29 +7749,35 @@ textarea.widget-input {
 }
 
 /* The chat window: bubbles that float over the workspace, each one a little
-   see-through, with a scrollbar that is only there while the owner scrolls. */
+   see-through, over a scrollbar that is small and only bright while the
+   owner is scrolling. */
 .pet-chat {
   display: flex;
   flex-direction: column;
   width: 300px;
-  max-height: 320px;
 }
 
 .pet-chat-scroll {
-  display: flex;
   flex: 1 1 auto;
-  flex-direction: column;
-  gap: 6px;
   min-height: 0;
-  max-height: 268px;
   overflow-y: auto;
   padding: 2px;
   scrollbar-width: thin;
-  scrollbar-color: transparent transparent;
+  scrollbar-color: color-mix(in srgb, var(--muted) 45%, transparent) transparent;
+}
+
+/* The turns sit at the end of the conversation, so a short chat reads as a
+   chat rather than as a page of text. */
+.pet-chat-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 100%;
+  justify-content: flex-end;
 }
 
 .pet-chat-scroll.is-scrolling {
-  scrollbar-color: color-mix(in srgb, var(--muted) 55%, transparent) transparent;
+  scrollbar-color: color-mix(in srgb, var(--muted) 80%, transparent) transparent;
 }
 
 .pet-chat-scroll::-webkit-scrollbar {
@@ -7803,11 +7790,11 @@ textarea.widget-input {
 
 .pet-chat-scroll::-webkit-scrollbar-thumb {
   border-radius: 3px;
-  background: transparent;
+  background: color-mix(in srgb, var(--muted) 45%, transparent);
 }
 
 .pet-chat-scroll.is-scrolling::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--muted) 55%, transparent);
+  background: color-mix(in srgb, var(--muted) 80%, transparent);
 }
 
 .pet-chat-row {
@@ -7845,19 +7832,6 @@ textarea.widget-input {
   font-size: 12px;
 }
 
-.pet-chat-composer {
-  display: flex;
-  flex: 0 0 auto;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 2px 2px;
-}
-
-.pet-chat-input {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
 /* The sidebar icon is the pet itself, small. */
 .bot-pet {
   display: inline-flex;
@@ -7870,6 +7844,7 @@ textarea.widget-input {
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
+  color: inherit;
   cursor: pointer;
 }
 

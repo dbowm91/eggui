@@ -227,8 +227,103 @@ test('the chat window shows the conversation and answers in it', async ({ page, 
   await expect(window.locator('.pet-chat-bubble').filter({ hasText: 'Hello there.' })).toBeVisible({ timeout: 15_000 });
   await expect(window.locator('.pet-chat-bubble').filter({ hasText: 'Noted.' })).toBeVisible();
 
-  await page.locator('.pet-chat-input').fill('And after that?');
-  await page.locator('.pet-chat-send').click();
+  // The messages float over the pet and the input box sits under it, and the
+  // whole of it is on the screen.
+  const pet = (await page.locator('.pet').boundingBox())!;
+  const chat = (await window.boundingBox())!;
+  const composer = (await page.locator('.pet-composer').boundingBox())!;
+  expect(chat.y + chat.height).toBeLessThanOrEqual(pet.y + 4);
+  expect(composer.y).toBeGreaterThanOrEqual(pet.y + pet.height - 4);
+  expect(chat.y).toBeGreaterThanOrEqual(0);
+  expect(chat.y + chat.height).toBeLessThanOrEqual(page.viewportSize()!.height);
+
+  await page.locator('.pet-composer-input').fill('And after that?');
+  await page.locator('.pet-composer-send').click();
   await expect(window.locator('.pet-chat-row--user').filter({ hasText: 'And after that?' })).toBeVisible();
   await page.screenshot({ path: resolve(process.cwd(), '../target/pet-chat-window.png') });
+});
+
+test('the chat window shows the history of the bot and scrolls through it', async ({ page, request }) => {
+  const connection = await createConnection(request);
+  const bot = await createBot(request, 'Pet Bot');
+  await bindModel(request, bot.id, connection.id);
+  await page.goto(`/#/chat/${bot.conversation_id}`);
+  await chooseModel(page, connection.name);
+
+  // A conversation with more turns than the window has room for.
+  for (let index = 0; index < 6; index += 1) {
+    const answered = await page.locator('.message.message--assistant').count();
+    await page.locator('#message-draft').fill(`Question number ${index}`);
+    await page.getByRole('button', { name: 'Send message', exact: true }).click();
+    // The bot answers before the next question is asked.
+    await expect(page.locator('.message.message--assistant')).toHaveCount(answered + 1, {
+      timeout: 30_000
+    });
+  }
+
+  const other = await createConversation(request);
+  await page.goto(`/#/chat/${other}`);
+  await openPet(page, bot.id);
+  await hoverPet(page);
+  await page.getByRole('button', { name: 'Open the chat with Pet Bot' }).click();
+
+  const scroller = page.locator('.pet-chat-scroll');
+  await expect(scroller).toBeVisible();
+  await expect(page.locator('.pet-chat-bubble').filter({ hasText: 'Question number 5' })).toBeVisible({
+    timeout: 15_000
+  });
+
+  // The window is a window: there is more history above than fits, and the
+  // scrollbar that says so is there.
+  const measure = await scroller.evaluate(element => {
+    const thumb = getComputedStyle(element, '::-webkit-scrollbar-thumb').backgroundColor;
+    return {
+      scrollHeight: element.scrollHeight,
+      clientHeight: element.clientHeight,
+      thumb
+    };
+  });
+  expect(measure.scrollHeight).toBeGreaterThan(measure.clientHeight);
+  expect(measure.thumb).not.toBe('rgba(0, 0, 0, 0)');
+
+  // Scrolling up reaches the oldest turn in the window.
+  await scroller.evaluate(element => (element.scrollTop = 0));
+  await expect(page.locator('.pet-chat-bubble').filter({ hasText: 'Question number 0' })).toBeVisible();
+  await page.screenshot({ path: resolve(process.cwd(), '../target/pet-chat-history.png') });
+});
+
+test('the messages go under the pet when the pet is too high for them', async ({ page, request }) => {
+  const connection = await createConnection(request);
+  const bot = await createBot(request, 'Pet Bot');
+  await bindModel(request, bot.id, connection.id);
+  await page.goto(`/#/chat/${bot.conversation_id}`);
+  await chooseModel(page, connection.name);
+  await page.locator('#message-draft').fill('Hello there.');
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await expect(page.locator('.message.message--assistant').last()).toContainText('Noted.', { timeout: 30_000 });
+
+  const other = await createConversation(request);
+  await page.goto(`/#/chat/${other}`);
+  await openPet(page, bot.id);
+  await hoverPet(page);
+  await page.getByRole('button', { name: 'Open the chat with Pet Bot' }).click();
+  await expect(page.locator('.pet-chat-bubble').filter({ hasText: 'Noted.' })).toBeVisible({ timeout: 15_000 });
+
+  // The pet is dragged to the top of the screen, where the messages no
+  // longer fit over it.
+  const sprite = (await page.locator('.pet-sprite-button').boundingBox())!;
+  await page.mouse.move(sprite.x + sprite.width / 2, sprite.y + sprite.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(sprite.x + sprite.width / 2, sprite.y + sprite.height / 2 - 700, { steps: 12 });
+  await page.mouse.up();
+
+  // The messages go under the pet, above the input box, and all of it is
+  // still on the screen.
+  const pet = (await page.locator('.pet').boundingBox())!;
+  const chat = (await page.locator('.pet-chat').boundingBox())!;
+  const composer = (await page.locator('.pet-composer').boundingBox())!;
+  expect(chat.y).toBeGreaterThanOrEqual(pet.y + pet.height - 4);
+  expect(composer.y).toBeGreaterThanOrEqual(chat.y + chat.height - 4);
+  expect(chat.y + chat.height).toBeLessThanOrEqual(page.viewportSize()!.height);
+  await page.screenshot({ path: resolve(process.cwd(), '../target/pet-chat-window-high.png') });
 });

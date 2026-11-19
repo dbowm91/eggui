@@ -741,13 +741,32 @@ it says what the bot said, and it takes the owner back to the message.
 - Opening the chat window reads the waiting messages away: the owner is
   looking at the conversation, so nothing is waiting any more.
 
+### Where the panels sit
+
+- The pet is a fixed point that the owner drags anywhere on the screen, so the
+  panels around it are placed in code rather than in CSS. The rules are in
+  this order: the messages go over the pet and the input box goes under it;
+  when the pet is too high for the messages to fit over it, the messages go
+  under the pet, above the input box; and when neither side has room for
+  everything, the panels go over the pet as one block, the messages first
+  and the input box under them.
+- Every arrangement keeps all of it on the screen. The window is the size it
+  asks for unless the screen says otherwise, and the dock touches the pet, so
+  the pointer never crosses a gap on its way to the buttons.
+
 ### The window of the bot's chat
 
 - The chat button opens a small window of the bot's own conversation over the
   pet. The owner reads a few turns there and can answer from it.
+- The turns are the window and the input box is the dock: the conversation
+  floats over the pet and the composer sits under it, so the two read as one
+  column with the pet in the middle of them.
 - The window has no box: the turns float over the workspace as bubbles that
-  are a little see-through. The scrollbar is minimal, and it is only there
+  are a little see-through. The scrollbar is minimal, and it is brighter
   while the owner scrolls.
+- The window shows the newest forty turns and scrolls back through them. It
+  keeps the turns it already shows while it asks for the newest ones, so a
+  refresh never blanks the conversation.
 - The window reads `GET /api/v1/conversations/{id}/messages?limit=N`, which
   returns the newest turns of the conversation's selected branch. The server
   leaves the wake briefs out: a brief is context, not a turn, and it is far
@@ -758,8 +777,11 @@ it says what the bot said, and it takes the owner back to the message.
 ### Talking to the bot
 
 - The pet's composer is hidden until the owner asks for it, by clicking the
-  write button. The send button is an arrow, and it sends what the owner
-  typed.
+  write button. Opening the chat window brings the composer back under the
+  pet, so the owner can answer without reaching for the chat.
+- The send button is an arrow, and it sends what the owner typed. The turn
+  appears in the window at once: a question that has not appeared yet reads
+  as a broken window.
 - The bot's explicit model binding wins. A bot with no binding uses the
   connection and model the chat is already using, and refuses to send when
   there is neither.

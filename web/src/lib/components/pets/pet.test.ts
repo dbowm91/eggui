@@ -154,6 +154,32 @@ describe('pet', () => {
     expect(petState.alertsFor('bot-1')).toHaveLength(0);
   });
 
+
+  it('the messages float over the pet and the input box sits under it', async () => {
+    const { container } = render(Pet, { props: { bot: bot() } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Open the chat with Eggbot' }));
+    const window = container.querySelector('.pet-window') as HTMLElement;
+    // The window hangs over the pet: it is pinned to the bottom of it.
+    expect(window.getAttribute('style')).toContain('bottom: calc(100% + 10px)');
+    // The input box is under the pet, touching it.
+    const dock = container.querySelector('.pet-dock') as HTMLElement;
+    expect(dock.getAttribute('style')).toBe('top: 70px;');
+  });
+
+  it('the messages go under the pet when the pet is too high for them', async () => {
+    const { container } = render(Pet, { props: { bot: bot() } });
+    // The pet is dragged to the top of the screen, where there is no room
+    // for the messages over it.
+    petState.move('bot-1', 200, 0);
+    await fireEvent.click(screen.getByRole('button', { name: 'Open the chat with Eggbot' }));
+    const window = container.querySelector('.pet-window') as HTMLElement;
+    // The window is pinned to the top of the pet and reaches down.
+    expect(window.getAttribute('style')).toContain('top: calc(100% + 10px)');
+    // The input box is below the messages, so it is further down still.
+    const dock = container.querySelector('.pet-dock') as HTMLElement;
+    expect(dock.getAttribute('style')).toBe('top: 352px;');
+  });
+
   it('the pet can be hidden from its own menu', async () => {
     petState.expand('bot-1');
     render(Pet, { props: { bot: bot() } });

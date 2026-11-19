@@ -51,10 +51,6 @@ export const PET_SIZE = 72;
 export const PET_ALERT_LIMIT = 20;
 /** The longest a waiting message may be. A notification is a glance. */
 export const PET_ALERT_CHARS = 90;
-/** How much room the dock under the pet takes, in pixels. */
-export const PET_DOCK_HEIGHT = 44;
-/** How much room the window over the pet takes, in pixels. */
-export const PET_WINDOW_HEIGHT = 360;
 /** How often a visible pet checks what its bot said. */
 export const PET_POLL_MS = 6000;
 

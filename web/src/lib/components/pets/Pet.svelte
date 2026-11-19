@@ -2,9 +2,17 @@
   import { ContextMenu } from 'bits-ui';
   import { ArrowUp, Bell, EyeOff, MessageSquarePlus, MessagesSquare } from '@lucide/svelte';
   import { onMount, tick } from 'svelte';
-  import type { BotRecord } from '../../api';
+  import { conversationMessages, type BotRecord, type ConversationMessage } from '../../api';
   import { app } from '../../app-state.svelte';
-  import { petState, PET_DOCK_HEIGHT, PET_SIZE, PET_WINDOW_HEIGHT } from '../../pets/pet-state.svelte';
+  import { petState, PET_SIZE } from '../../pets/pet-state.svelte';
+  import {
+    petLayout,
+    PET_ALERT_LIST_HEIGHT,
+    PET_ALERT_STACK_HEIGHT,
+    PET_ICON_DOCK_HEIGHT,
+    PET_INPUT_HEIGHT,
+    PET_WINDOW_HEIGHT
+  } from '../../pets/pet-layout';
   import { petSprite, PET_BLINK_FRAME, PET_TALK_FRAME } from '../../pets/sprites';
   import PetAlerts from './PetAlerts.svelte';
   import PetChat from './PetChat.svelte';
@@ -31,37 +39,76 @@
   let container = $state<HTMLDivElement | null>(null);
   let composerInput = $state<HTMLInputElement | null>(null);
   let drag = $state<{ pointerId: number; offsetX: number; offsetY: number } | null>(null);
+  /** The turns of the bot's chat that the window shows. */
+  let messages = $state<ConversationMessage[]>([]);
+  let loading = $state(false);
+  let pending = 0;
 
   const frame = $derived(bubble ? PET_TALK_FRAME : blink ? PET_BLINK_FRAME : 0);
+
+  /**
+   * The size of the screen the pet is on.
+   *
+   * The panels are placed against the edges of the screen, so a window that
+   * is resized has to place them again.
+   */
+  let viewport = $state({
+    width: typeof window === 'undefined' ? 1280 : window.innerWidth,
+    height: typeof window === 'undefined' ? 800 : window.innerHeight
+  });
 
   /**
    * The pet is anchored to the side it is nearest, so its dock and its window
    * never leave the screen.
    */
   const anchor = $derived.by(() => {
-    if (typeof window === 'undefined') return '';
     const centre = binding.x + PET_SIZE / 2;
-    const reach = 240;
-    if (centre + reach > window.innerWidth) return 'is-anchored-right';
+    // The reach is the widest panel: the window of the bot's chat.
+    const reach = 300;
+    if (centre + reach > viewport.width) return 'is-anchored-right';
     if (centre - reach < 0) return 'is-anchored-left';
     return '';
   });
 
   /**
-   * The dock goes under the pet, and over it when the pet is too low for the
-   * dock to fit. The window goes over the pet, and under it when the pet is
-   * too high. The two never share a side.
+   * The dock holds the input box while the owner is writing, and the row of
+   * icons the rest of the time.
    */
-  const dockAbove = $derived.by(() => {
-    if (typeof window === 'undefined') return false;
-    return binding.y + PET_SIZE + PET_DOCK_HEIGHT > window.innerHeight;
+  const dockHeight = $derived(composing || chatOpen ? PET_INPUT_HEIGHT : PET_ICON_DOCK_HEIGHT);
+
+  /**
+   * The height of the open window: the chat of the bot, or the stack of
+   * notifications, folded or spread out.
+   */
+  const windowHeight = $derived.by(() => {
+    if (chatOpen) return PET_WINDOW_HEIGHT;
+    if (!alertsOpen) return 0;
+    if (!alertsExpanded) return PET_ALERT_STACK_HEIGHT;
+    return Math.min(PET_ALERT_LIST_HEIGHT, 24 + alerts.length * 56);
   });
 
-  const windowBelow = $derived.by(() => {
-    if (typeof window === 'undefined') return false;
-    const room = binding.y - (dockAbove ? PET_DOCK_HEIGHT + 12 : 0);
-    return room < PET_WINDOW_HEIGHT;
-  });
+  /**
+   * Where the window and the dock sit.
+   *
+   * The messages go over the pet and the input box under it. When the pet is
+   * too high for that, the messages go under the pet, above the input box.
+   */
+  const layout = $derived(
+    petLayout({
+      petTop: binding.y,
+      petSize: PET_SIZE,
+      viewportHeight: viewport.height,
+      dockHeight,
+      windowHeight
+    })
+  );
+
+  /** The window hangs from the top of the pet or from the bottom of it. */
+  const windowStyle = $derived(
+    layout.windowAnchor === 'bottom'
+      ? `bottom: calc(100% + ${layout.windowOffset}px); height: ${layout.windowHeight}px;`
+      : `top: calc(100% + ${layout.windowOffset}px); height: ${layout.windowHeight}px;`
+  );
 
   /**
    * The dock is there while the owner is near the pet, and while one of the
@@ -78,10 +125,14 @@
   // cover the conversation. The pet is only mounted while it is expanded, so
   // this runs once and the place is kept.
   onMount(() => {
-    if (binding.placed) return;
-    const width = typeof window === 'undefined' ? PET_SIZE : window.innerWidth;
-    const height = typeof window === 'undefined' ? PET_SIZE : window.innerHeight;
-    petState.move(bot.id, width - PET_SIZE - 24, height - PET_SIZE - 84);
+    if (!binding.placed) {
+      petState.move(bot.id, viewport.width - PET_SIZE - 24, viewport.height - PET_SIZE - 84);
+    }
+    const onResize = () => {
+      viewport = { width: window.innerWidth, height: window.innerHeight };
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
   });
 
   /**
@@ -105,6 +156,34 @@
       document.removeEventListener('pointerdown', onDocumentPointerDown, true);
       document.removeEventListener('keydown', onDocumentKeyDown);
     };
+  });
+
+  /**
+   * The turns the window shows. A window is a glance, not an archive: the
+   * owner reads the last few turns beside the pet.
+   */
+  const WINDOW_MESSAGES = 40;
+
+  async function loadMessages() {
+    // The window keeps the turns it already shows while it asks for the
+    // newest ones: a refresh that blanks the conversation reads as a broken
+    // window.
+    if (!messages.length) loading = true;
+    try {
+      messages = await conversationMessages(bot.conversation_id, WINDOW_MESSAGES);
+    } catch {
+      // A server that cannot be reached leaves the window as it was.
+    } finally {
+      loading = false;
+    }
+  }
+
+  // The pet already knows when the bot spoke, so the window refreshes then
+  // rather than asking the server on a timer of its own.
+  $effect(() => {
+    petState.messageTick;
+    if (!chatOpen) return;
+    void loadMessages();
   });
 
   // The blink: the eyes are gone for a moment, now and then.
@@ -244,15 +323,21 @@
       connectionId: app.selectedConnectionId,
       modelId: app.selectedModelId
     });
-    if (sent) draft = '';
+    if (!sent) return;
+    draft = '';
+    // The owner's own turn is shown at once: the window is a conversation,
+    // and a question that has not appeared yet reads as a broken window.
+    pending += 1;
+    messages = [
+      ...messages,
+      { id: `pending-${pending}`, role: 'user', text, created_at_ms: Date.now() }
+    ];
   }
 </script>
 
 <div
   class="pet {anchor}"
   class:is-docked={docked}
-  class:is-dock-above={dockAbove}
-  class:is-window-below={windowBelow}
   bind:this={container}
   style="left: {binding.x}px; top: {binding.y}px;"
   data-pet-id={bot.id}
@@ -267,6 +352,7 @@
     <button
       class="pet-bubble"
       type="button"
+      style="bottom: calc(100% + {layout.bubbleGap}px);"
       title="Open this message in {bot.name}'s chat"
       onclick={() => app.openMessage(bot.conversation_id, bubble.messageId)}
     >
@@ -298,8 +384,18 @@
     </ContextMenu.Portal>
   </ContextMenu.Root>
 
-  <div class="pet-dock">
-    {#if composing}
+  {#if chatOpen}
+    <div class="pet-window pet-chat" style={windowStyle}>
+      <PetChat {bot} {messages} {loading} />
+    </div>
+  {:else if alertsOpen}
+    <div class="pet-window pet-alerts" style={windowStyle}>
+      <PetAlerts {bot} {alerts} expanded={alertsExpanded} onexpand={() => (alertsExpanded = true)} />
+    </div>
+  {/if}
+
+  <div class="pet-dock" style="top: {layout.dockTop}px;">
+    {#if composing || chatOpen}
       <form
         class="pet-composer"
         onsubmit={(event: SubmitEvent) => {
@@ -356,15 +452,4 @@
       </div>
     {/if}
   </div>
-
-  {#if chatOpen}
-    <PetChat {bot} />
-  {:else if alertsOpen}
-    <PetAlerts
-      {bot}
-      {alerts}
-      expanded={alertsExpanded}
-      onexpand={() => (alertsExpanded = true)}
-    />
-  {/if}
 </div>
