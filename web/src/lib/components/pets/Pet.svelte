@@ -24,6 +24,8 @@
   const sprite = $derived(petSprite(binding.spriteId));
   const bubble = $derived(petState.bubbles[bot.id]);
   const alerts = $derived(petState.alerts[bot.id] ?? []);
+  /** True while the bot's conversation has a run in flight. */
+  const working = $derived(petState.isWorking(bot.id));
 
   /** The dock shows the composer while the owner is writing. */
   let composing = $state(false);
@@ -42,9 +44,13 @@
   /** The turns of the bot's chat that the window shows. */
   let messages = $state<ConversationMessage[]>([]);
   let loading = $state(false);
+  /** True when the last attempt to load the turns failed. */
+  let failed = $state(false);
   let pending = 0;
 
-  const frame = $derived(bubble ? PET_TALK_FRAME : blink ? PET_BLINK_FRAME : 0);
+  // The pet talks while the bot is working: the owner is elsewhere, and
+  // the pet is the one that says the answer is on its way.
+  const frame = $derived(bubble || working ? PET_TALK_FRAME : blink ? PET_BLINK_FRAME : 0);
 
   /**
    * The size of the screen the pet is on.
@@ -218,11 +224,16 @@
     if (!shown.length) loading = true;
     try {
       const fetched = await conversationMessages(bot.conversation_id, WINDOW_MESSAGES);
+      failed = false;
       const next = withPending(fetched, shown);
       if (sameTurns(next, shown)) return;
       messages = next;
     } catch {
-      // A server that cannot be reached leaves the window as it was.
+      // A server that cannot be reached leaves the window as it was, and the
+      // window says so. An empty window that claims there is nothing to read
+      // is a lie: the owner has to be able to tell "the bot has said nothing"
+      // from "the turns could not be fetched".
+      failed = true;
     } finally {
       loading = false;
     }
@@ -384,6 +395,9 @@
     });
     if (!sent) return;
     draft = '';
+    // The bot has the message now, so it is working: the pet says so at
+    // once, rather than at the next look.
+    petState.setWorking(bot.id, true);
     // The owner's own turn is shown at once: the window is a conversation,
     // and a question that has not appeared yet reads as a broken window.
     pending += 1;
@@ -407,16 +421,31 @@
   onfocusin={() => (hovered = true)}
   onfocusout={onFocusOut}
 >
-  {#if bubble && !chatOpen && !alertsOpen}
-    <button
-      class="pet-bubble"
-      type="button"
-      style="bottom: calc(100% + {layout.bubbleGap}px);"
-      title="Open this message in {bot.name}'s chat"
-      onclick={() => app.openMessage(bot.conversation_id, bubble.messageId)}
-    >
-      {bubble.text}
-    </button>
+  {#if !chatOpen && !alertsOpen}
+    {#if bubble}
+      <button
+        class="pet-bubble"
+        type="button"
+        style="bottom: calc(100% + {layout.bubbleGap}px);"
+        title="Open this message in {bot.name}'s chat"
+        onclick={() => app.openMessage(bot.conversation_id, bubble.messageId)}
+      >
+        {bubble.text}
+      </button>
+    {:else if working}
+      <!-- The bot is working. The pet says so over its own head, so the
+           owner knows the answer is on its way without opening the chat. -->
+      <div
+        class="pet-bubble pet-bubble--working"
+        role="status"
+        style="bottom: calc(100% + {layout.bubbleGap}px);"
+        aria-label="{bot.name} is working"
+      >
+        <span class="pet-thinking-dot"></span>
+        <span class="pet-thinking-dot"></span>
+        <span class="pet-thinking-dot"></span>
+      </div>
+    {/if}
   {/if}
 
   <ContextMenu.Root>
@@ -445,7 +474,7 @@
 
   {#if chatOpen}
     <div class="pet-window pet-chat" style={windowStyle}>
-      <PetChat {bot} {messages} {loading} />
+      <PetChat {bot} {messages} {loading} {working} {failed} onretry={() => void loadMessages()} />
     </div>
   {:else if alertsOpen}
     <div class="pet-window pet-alerts" style={windowStyle}>

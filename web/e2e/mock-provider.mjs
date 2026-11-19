@@ -278,7 +278,7 @@ const server = createServer(async (request, response) => {
   }
   if (request.url === '/v1/models' && request.method === 'GET') {
     response.writeHead(200, { 'Content-Type': 'application/json' });
-    const ids = ['fixture-model', 'vision-meta-model', 'text-meta-model', 'slow-model', 'throttle-model', 'markdown-model', 'chart-model', 'chart-bad-model', 'chart-encode-model', 'widget-model', 'widget-form-model', 'widget-bad-model', 'ui-chart-model', 'query-chart-model', 'plugin-model', 'plugin-hostile-model', 'plugin-stream-model', 'plugin-chrome-model', 'plugin-unlisted-model', 'plugin-controls-model', 'tool-loop-model', 'task-model', 'question-model', 'multi-search-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-all-fail-model', 'deep-verifier-fail', 'deep-audit-fail-model', 'deep-slow-writer', 'attachment-citation-model', 'attachment-no-text-model', 'file-tool-model', 'file-tool-budget-model', 'file-tool-scope-model', 'file-tool-off-model', 'workspace-tool-model', 'mcp-model', 'mcp-orphan-model', 'mcp-crash-model', 'mcp-slow-model', 'mcp-http-model', 'document-model', 'browser-model', 'browser-private-model', 'browser-credential-model', 'bot-model', 'bot-heavy-model', 'bot-unmetered-model', 'bot-slow-wake-model', 'thinking-model'];
+    const ids = ['fixture-model', 'vision-meta-model', 'text-meta-model', 'slow-model', 'throttle-model', 'markdown-model', 'chart-model', 'chart-bad-model', 'chart-encode-model', 'widget-model', 'widget-form-model', 'widget-bad-model', 'ui-chart-model', 'query-chart-model', 'plugin-model', 'plugin-hostile-model', 'plugin-stream-model', 'plugin-chrome-model', 'plugin-unlisted-model', 'plugin-controls-model', 'tool-loop-model', 'task-model', 'question-model', 'multi-search-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-all-fail-model', 'deep-verifier-fail', 'deep-audit-fail-model', 'deep-slow-writer', 'attachment-citation-model', 'attachment-no-text-model', 'file-tool-model', 'file-tool-budget-model', 'file-tool-scope-model', 'file-tool-off-model', 'workspace-tool-model', 'mcp-model', 'mcp-orphan-model', 'mcp-crash-model', 'mcp-slow-model', 'mcp-http-model', 'document-model', 'browser-model', 'browser-private-model', 'browser-credential-model', 'bot-model', 'bot-heavy-model', 'bot-unmetered-model', 'bot-slow-wake-model', 'bot-steps-model', 'thinking-model'];
     response.end(JSON.stringify({
       data: ids.map(id => id === 'thinking-model'
         ? { id, owned_by: 'eggui-e2e', capabilities: { reasoning: { supported: true, effort: ['low', 'high', 'max'] } } }
@@ -1410,7 +1410,7 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     }
     return;
   }
-  if (body.model === 'bot-model' || body.model === 'bot-heavy-model' || body.model === 'bot-unmetered-model' || body.model === 'bot-slow-wake-model') {
+  if (body.model === 'bot-model' || body.model === 'bot-heavy-model' || body.model === 'bot-unmetered-model' || body.model === 'bot-slow-wake-model' || body.model === 'bot-steps-model') {
     const textOf = message => typeof message.content === 'string'
       ? message.content
       : Array.isArray(message.content)
@@ -1478,6 +1478,28 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     // An onboarding reply: rename the bot once, then the tool result arrives.
     if (/call yourself/i.test(userText) && toolMessages.length === 0) {
       await toolCall('set_bot_name', { name: 'Ada' });
+      return;
+    }
+    // A long, stepped answer. The pet window has to carry it, and the
+    // owner has to see that the bot is working while it streams, so the
+    // pieces arrive slowly enough for the thinking dots to be there.
+    if (body.model === 'bot-steps-model') {
+      for (const piece of [
+        'Here is the plan. ',
+        'Step one: read the request. ',
+        'Step two: check the facts against the sources. ',
+        'Step three: work out what it means. ',
+        'Step four: say it plainly. ',
+        'That is the whole answer.'
+      ]) {
+        if (closed) return;
+        response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece }, finish_reason: null }] })}\n\n`);
+        await wait(400);
+      }
+      if (!closed) {
+        response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], ...usageFields })}\n\n`);
+        response.end('data: [DONE]\n\n');
+      }
       return;
     }
     for (const piece of ['Noted. ', 'I will keep that in mind.']) {

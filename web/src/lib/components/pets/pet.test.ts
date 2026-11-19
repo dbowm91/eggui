@@ -38,6 +38,7 @@ describe('pet', () => {
     petState.bindings = {};
     petState.bubbles = {};
     petState.alerts = {};
+    petState.working = {};
     petState.messageTick = 0;
     vi.mocked(api.startRun).mockResolvedValue({} as never);
     vi.mocked(api.conversationMessages).mockResolvedValue([]);
@@ -182,6 +183,30 @@ describe('pet', () => {
     petState.messageTick += 1;
     await waitFor(() => expect(vi.mocked(api.conversationMessages).mock.calls.length).toBeGreaterThan(1));
     expect(screen.getByText('What is next?')).toBeTruthy();
+  });
+
+  it('the pet says the bot is working while it works', async () => {
+    render(Pet, { props: { bot: bot() } });
+    expect(screen.queryByLabelText('Eggbot is working')).toBeNull();
+    petState.setWorking('bot-1', true);
+    await tick();
+    // The owner is elsewhere: the pet says so over its own head.
+    expect(screen.getByLabelText('Eggbot is working')).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: 'Open the chat with Eggbot' }));
+    await waitFor(() => expect(screen.getAllByLabelText('Eggbot is working').length).toBeGreaterThan(0));
+    petState.setWorking('bot-1', false);
+    await tick();
+    expect(screen.queryByLabelText('Eggbot is working')).toBeNull();
+  });
+
+  it('the window says the turns could not be loaded, and never says there is nothing', async () => {
+    vi.mocked(api.conversationMessages).mockRejectedValue(new Error('the server is not there'));
+    render(Pet, { props: { bot: bot() } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Open the chat with Eggbot' }));
+    await waitFor(() => expect(screen.getByText(/could not be loaded/)).toBeTruthy());
+    // An empty window that claims there is nothing to read is a lie: the
+    // owner has to be able to tell a quiet bot from a broken window.
+    expect(screen.queryByText('Nothing here yet.')).toBeNull();
   });
 
   it('the chat window reads the waiting notifications away', async () => {

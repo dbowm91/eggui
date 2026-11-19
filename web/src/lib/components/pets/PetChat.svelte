@@ -1,15 +1,25 @@
 <script lang="ts">
   import { ArrowDown } from '@lucide/svelte';
   import type { BotRecord, ConversationMessage } from '../../api';
+  import { app } from '../../app-state.svelte';
 
   let {
     bot,
     messages,
-    loading
+    loading,
+    working,
+    failed,
+    onretry
   }: {
     bot: BotRecord;
     messages: ConversationMessage[];
     loading: boolean;
+    /** True while the bot's conversation has a run in flight. */
+    working: boolean;
+    /** True when the last attempt to load the turns failed. */
+    failed: boolean;
+    /** Ask for the turns again. */
+    onretry?: () => void;
   } = $props();
 
   /** How long the scrollbar stays bright after the owner scrolls. */
@@ -90,14 +100,26 @@
   <div class="pet-chat-list">
     {#if loading}
       <p class="pet-chat-note">Loading…</p>
-    {:else if !messages.length}
-      <p class="pet-chat-note">Nothing here yet.</p>
+    {:else if failed && !messages.length}
+      <p class="pet-chat-note pet-chat-note--error">
+        The turns could not be loaded. The server may be an older build.
+      </p>
+      {#if onretry}
+        <button class="pet-chat-retry" type="button" onclick={onretry}>Try again</button>
+      {/if}
     {:else}
       {#each messages as message (message.id)}
         <div class="pet-chat-row pet-chat-row--{message.role}">
-          <div class="pet-chat-bubble">{message.text}</div>
+          <div class="pet-chat-bubble">{@html app.renderMessage(message.text)}</div>
         </div>
       {/each}
+    {/if}
+    {#if working}
+      <div class="pet-chat-row pet-chat-row--assistant">
+        <div class="pet-chat-bubble pet-chat-thinking" role="status" aria-label="{bot.name} is working">
+          <span></span><span></span><span></span>
+        </div>
+      </div>
     {/if}
   </div>
 </div>

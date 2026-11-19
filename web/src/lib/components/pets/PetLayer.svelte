@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { latestConversationMessage } from '../../api';
+  import { latestConversationMessage, latestRun } from '../../api';
   import { app } from '../../app-state.svelte';
   import { botsState } from '../../bots-state.svelte';
-  import { petState, PET_POLL_MS } from '../../pets/pet-state.svelte';
+  import { petState, PET_BUSY_POLL_MS, PET_POLL_MS } from '../../pets/pet-state.svelte';
   import Pet from './Pet.svelte';
 
   // Only the bots the owner opened a pet for are on screen.
@@ -24,6 +24,13 @@
     try {
       for (const bot of botsState.bots) {
         if (!petState.binding(bot.id).expanded) continue;
+        // Is the bot working? The pet says so while the owner is elsewhere,
+        // so the owner does not have to open the chat to find out.
+        const run = await latestRun(bot.conversation_id).catch(() => null);
+        petState.setWorking(
+          bot.id,
+          run?.status === 'queued' || run?.status === 'streaming'
+        );
         const message = await latestConversationMessage(bot.conversation_id).catch(() => null);
         if (!message) {
           if (!petState.isWatching(bot.id)) petState.beginWatching(bot.id);
@@ -61,6 +68,15 @@
   $effect(() => {
     petState.workspaceTick;
     void poll();
+  });
+
+  // While a bot is working the pet looks more often. The owner is waiting
+  // for the answer, and the pet is the one that says it is on its way.
+  $effect(() => {
+    const busy = expanded.some(bot => petState.isWorking(bot.id));
+    if (!busy) return;
+    const timer = setInterval(() => void poll(), PET_BUSY_POLL_MS);
+    return () => clearInterval(timer);
   });
 </script>
 

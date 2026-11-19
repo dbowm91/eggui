@@ -729,6 +729,14 @@ it says what the bot said, and it takes the owner back to the message.
   the pet only speaks assistant messages.
 - A message the owner was already reading is not a notification. The pet only
   keeps what the bot said while the owner was elsewhere.
+- While the bot is working the pet shows three breathing dots over its head
+  instead of a bubble, and it holds its talking sprite frame. The pet is the
+  glance that says the answer is on its way, so the owner does not have to
+  open the chat to find out that the bot is at work.
+- The pet reads `GET /api/v1/conversations/{id}/latest-run`: a run that is
+  queued or streaming means the bot is working. The layer looks every two
+  seconds while a bot is busy and every six seconds otherwise, and sending
+  from the pet says so at once rather than at the next look.
 
 ### The notifications
 
@@ -780,6 +788,14 @@ it says what the bot said, and it takes the owner back to the message.
   returns the newest turns of the conversation's selected branch. The server
   leaves the wake briefs out: a brief is context, not a turn, and it is far
   too long to show in a window.
+- The window renders the turns with the chat's own markdown renderer, at the
+  size of the window, so the bot's answer reads the way it reads in the chat.
+- The window shows the same dots at the end of the transcript while the bot
+  is working, and they go away when the answer lands.
+- A window that cannot fetch the turns says so and offers a retry. It never
+  says there is nothing to read: an empty window that looks like a quiet bot
+  is a lie, and a server that is an older build has no transcript endpoint
+  at all.
 - What the owner sends from the window goes into the bot's own conversation,
   so the answer lands where the owner reads it.
 

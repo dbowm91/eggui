@@ -7832,6 +7832,34 @@ textarea.widget-input {
   justify-content: flex-end;
 }
 
+/* The turns are read in the window, so they read the way the chat reads:
+   the same markdown, at the size of the window. */
+.pet-chat-bubble .markdown {
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.pet-chat-bubble .markdown h1,
+.pet-chat-bubble .markdown h2,
+.pet-chat-bubble .markdown h3,
+.pet-chat-bubble .markdown h4 {
+  margin: 8px 0 3px;
+  font-size: 12px;
+}
+
+.pet-chat-bubble .markdown p,
+.pet-chat-bubble .markdown ul,
+.pet-chat-bubble .markdown ol,
+.pet-chat-bubble .markdown blockquote,
+.pet-chat-bubble .markdown pre {
+  margin: 0 0 6px;
+}
+
+.pet-chat-bubble .markdown ul,
+.pet-chat-bubble .markdown ol {
+  padding-left: 16px;
+}
+
 .pet-chat-bubble {
   max-width: 92%;
   padding: 6px 9px;
@@ -7857,6 +7885,75 @@ textarea.widget-input {
   padding: 6px 9px;
   color: var(--muted);
   font-size: 12px;
+}
+
+/* The turns could not be fetched. The owner has to be able to tell that
+   apart from a bot that has nothing to say. */
+.pet-chat-note--error {
+  color: var(--danger);
+}
+
+.pet-chat-retry {
+  align-self: flex-start;
+  margin: 2px 0 0 9px;
+  padding: 3px 9px;
+  border: 1px solid var(--glass-border);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface-raised) 78%, transparent);
+  color: var(--text);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+/* The bot is working: three dots that breathe while it thinks, so the owner
+   knows the answer is on its way without opening the chat. */
+.pet-chat-thinking {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 9px 10px;
+}
+
+.pet-thinking-dot,
+.pet-chat-thinking span {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--muted);
+  animation: pet-thinking 1.2s ease-in-out infinite;
+}
+
+.pet-thinking-dot:nth-child(2),
+.pet-chat-thinking span:nth-child(2) {
+  animation-delay: 0.16s;
+}
+
+.pet-thinking-dot:nth-child(3),
+.pet-chat-thinking span:nth-child(3) {
+  animation-delay: 0.32s;
+}
+
+/* The dots over the pet's head say the same thing. */
+.pet-bubble--working {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 10px 12px;
+  cursor: default;
+}
+
+@keyframes pet-thinking {
+  0%,
+  70%,
+  100% {
+    opacity: 0.3;
+    transform: translateY(0);
+  }
+
+  35% {
+    opacity: 1;
+    transform: translateY(-1px);
+  }
 }
 
 /* The sidebar icon is the pet itself, small. */

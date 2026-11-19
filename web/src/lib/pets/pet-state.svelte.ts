@@ -53,6 +53,8 @@ export const PET_ALERT_LIMIT = 20;
 export const PET_ALERT_CHARS = 90;
 /** How often a visible pet checks what its bot said. */
 export const PET_POLL_MS = 6000;
+/** How often a pet checks again while its bot is working. */
+export const PET_BUSY_POLL_MS = 2000;
 
 const PET_STORAGE_KEY = 'eggui.pets';
 /** The bubble sits above the pet, so the pet never sits higher than this. */
@@ -87,6 +89,8 @@ class PetState {
   workspaceTick = $state(0);
   /** Counts the messages the pet has noticed, so a window can refresh. */
   messageTick = $state(0);
+  /** The bots whose conversation has a run in flight. */
+  working = $state<Record<string, boolean>>({});
   /** The newest message each pet has already shown, so it never repeats itself. */
   private seen = new Map<string, string>();
   /** The pets that have taken a first look, and so know what is old news. */
@@ -209,6 +213,22 @@ class PetState {
   /** The newest message this pet has already shown. */
   seenMessage(botId: string): string | undefined {
     return this.seen.get(botId);
+  }
+
+  /**
+   * True while the bot's conversation has a run in flight.
+   *
+   * The pet is the glance that says the bot is working, so the owner does
+   * not have to open the chat to find out.
+   */
+  isWorking(botId: string): boolean {
+    return this.working[botId] === true;
+  }
+
+  /** Say whether the bot is working. */
+  setWorking(botId: string, working: boolean): void {
+    if (working) this.working[botId] = true;
+    else delete this.working[botId];
   }
 
   /** Record a message without showing it: it is the baseline, not news. */

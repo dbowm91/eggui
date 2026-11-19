@@ -39,16 +39,21 @@ async function createBot(request: APIRequestContext, name: string): Promise<BotP
 }
 
 /** The bot talks with this model, so its replies are the ones the pet says. */
-async function bindModel(request: APIRequestContext, botId: string, connectionId: string) {
+async function bindModel(
+  request: APIRequestContext,
+  botId: string,
+  connectionId: string,
+  model = 'bot-model'
+) {
   const patched = await request.patch(`/api/v1/bots/${botId}`, {
     headers,
-    data: { model_connection_id: connectionId, model_id: 'bot-model' }
+    data: { model_connection_id: connectionId, model_id: model }
   });
   expect(patched.status()).toBe(200);
 }
 
 /** The chat talks with the bot's model, so the replies are the ones the pet says. */
-async function chooseModel(page: Page, connectionName: string) {
+async function chooseModel(page: Page, connectionName: string, model = 'bot-model') {
   await page.locator('.model-picker-trigger').click();
   await expect(page.locator('.model-picker-content')).toBeVisible();
   const picker = page.locator('.model-picker-content');
@@ -56,7 +61,7 @@ async function chooseModel(page: Page, connectionName: string) {
   await expect(connections.first()).toBeVisible();
   const connection = connections.filter({ hasText: connectionName }).first();
   await (await connection.count() ? connection : connections.first()).dispatchEvent('click');
-  const option = picker.locator('.model-option').filter({ hasText: 'bot-model' }).first();
+  const option = picker.locator('.model-option').filter({ hasText: model }).first();
   await expect(option).toBeVisible({ timeout: 15_000 });
   await option.dispatchEvent('click');
   await expect(picker).toHaveCount(0);
@@ -295,14 +300,11 @@ test('the chat window shows the history of the bot and scrolls through it', asyn
     max: element.scrollHeight - element.clientHeight
   }));
   expect(scrolled.top).toBe(0);
-  // The oldest turn is on the screen, not merely in the page.
-  const oldest = (await page
-    .locator('.pet-chat-bubble')
-    .filter({ hasText: 'Question number 0' })
-    .boundingBox())!;
+  // The oldest turn of the window is on the screen, not merely in the page.
+  const firstTurn = (await page.locator('.pet-chat-row').first().boundingBox())!;
   const frame = (await scroller.boundingBox())!;
-  expect(oldest.y).toBeGreaterThanOrEqual(frame.y - 1);
-  expect(oldest.y + oldest.height).toBeLessThanOrEqual(frame.y + frame.height + 1);
+  expect(firstTurn.y).toBeGreaterThanOrEqual(frame.y - 1);
+  expect(firstTurn.y).toBeLessThanOrEqual(frame.y + frame.height);
   await page.screenshot({ path: resolve(process.cwd(), '../target/pet-chat-history.png') });
 
   // A turn that arrives while the owner reads further up waits at the end
@@ -323,6 +325,48 @@ test('the chat window shows the history of the bot and scrolls through it', asyn
     .boundingBox())!;
   expect(newest.y).toBeGreaterThanOrEqual(frame.y - 1);
   expect(newest.y + newest.height).toBeLessThanOrEqual(frame.y + frame.height + 1);
+});
+
+test('the window carries a long answer and says the bot is working', async ({ page, request }) => {
+  const connection = await createConnection(request);
+  const bot = await createBot(request, 'Pet Bot');
+  // A model that answers in steps, slowly enough for the pet to show that
+  // the bot is working while it works.
+  await bindModel(request, bot.id, connection.id, 'bot-steps-model');
+  await page.goto(`/#/chat/${bot.conversation_id}`);
+  await chooseModel(page, connection.name, 'bot-steps-model');
+  await page.locator('#message-draft').fill('Give me the plan.');
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await expect(page.locator('.message.message--assistant').last()).toContainText('That is the whole answer.', {
+    timeout: 30_000
+  });
+
+  const other = await createConversation(request);
+  await page.goto(`/#/chat/${other}`);
+  await openPet(page, bot.id);
+  await hoverPet(page);
+  await page.getByRole('button', { name: 'Open the chat with Pet Bot' }).click();
+
+  const window = page.locator('.pet-chat');
+  await expect(window).toBeVisible();
+  // The whole answer is in the window, not only its first line.
+  await expect(window.locator('.pet-chat-bubble').filter({ hasText: 'That is the whole answer.' })).toBeVisible({
+    timeout: 15_000
+  });
+  await expect(window.locator('.pet-chat-bubble').filter({ hasText: 'Step two' })).toBeVisible();
+  await expect(window.locator('.pet-chat-bubble').filter({ hasText: 'Give me the plan.' })).toBeVisible();
+
+  // The bot works, and the window says so while it works: the owner is
+  // waiting for the answer and does not have to watch the chat to know.
+  await page.locator('.pet-composer-input').fill('And again?');
+  await page.locator('.pet-composer-send').click();
+  await expect(window.locator('.pet-chat-thinking')).toBeVisible({ timeout: 15_000 });
+  // The dots go away when the answer is there.
+  await expect(window.locator('.pet-chat-thinking')).toHaveCount(0, { timeout: 30_000 });
+  await expect(
+    window.locator('.pet-chat-bubble').filter({ hasText: 'That is the whole answer.' })
+  ).toHaveCount(2, { timeout: 30_000 });
+  await page.screenshot({ path: resolve(process.cwd(), '../target/pet-chat-thinking.png') });
 });
 
 test('the chat window asks for the transcript now and then, not for ever', async ({ page, request }) => {
