@@ -679,7 +679,7 @@ exactly one `Bot name` note is live. The generic conversation delete refuses a
 bot conversation with `bot_conversation_locked`, so the bot delete route remains
 the only path that stops the workspace and removes its files.
 
-## The pet companion (M001)
+## The pet companion (Pets M001)
 
 A bot can have a pet: a small pixel character that floats above the workspace
 and follows the bot around. The pet is a companion, not a second assistant —

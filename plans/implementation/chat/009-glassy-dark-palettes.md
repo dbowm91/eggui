@@ -2,7 +2,7 @@
 
 Status: **closed** — the four palettes and planned UI/theme integration are implemented. Svelte diagnostics, production build, Chromium visual/accessibility gates, and focused theme/bridge tests under Node 22.23.5 pass, and the full web unit suite passes in full. The owner resolved the remaining Dark/Light boundary question on 2026-11-19 by scoping the 3:1 meaningful-boundary criterion to the four new palettes and preserving the Dark and Light color values unchanged. No schema, API, provider, export, or CSP change was made.
 
-Repository baseline: 27171ee on main (2026-11-18). The current working tree contains the preceding Cyber Red/Green/Blue removal and Dark/Light cleanup, plus unrelated uncommitted work; implementation must preserve those changes. If work starts from the baseline commit without that cleanup, WP1 includes it.
+Repository baseline: 27171ee on main (2026-11-18). The working tree at that point contained the preceding Cyber Red/Green/Blue removal and Dark/Light cleanup, plus unrelated uncommitted work; the implementation preserved those changes. If work starts from the baseline commit without that cleanup, WP1 includes it.
 
 Source roadmap: [Chat Experience Roadmap](../../subsystems/chat-roadmap.md)
 

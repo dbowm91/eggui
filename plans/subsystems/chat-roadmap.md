@@ -1,6 +1,6 @@
 # Chat Experience Roadmap
 
-Status: M001 through M007 closed at implementation commit `41deeb3`; M008, the owner-requested sidebar density and project home changes, is closed at `ea69ca1`; M009, the glassy dark palette family, is closed with its implementation still uncommitted.
+Status: M001 through M007 closed at implementation commit `41deeb3`; M008, the owner-requested sidebar density and project home changes, is closed at `ea69ca1`; M009, the glassy dark palette family, is closed at `e06d697`.
 Refs: `plans/000-long-term-specification.md`, `plans/001-terminology-and-domain-model.md`, ADR-0001, ADR-0003, ADR-0012.
 
 ## Purpose / owner

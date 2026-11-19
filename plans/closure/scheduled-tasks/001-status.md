@@ -2,7 +2,7 @@
 
 Status: **closed**
 
-Implementation is in the working tree at `87c3c58` plus uncommitted changes. No commit was made. SQLite schema moved 18 → **19**; `MEMORY_RETRIEVAL_VERSION` stays 4; the portable export format stays **7**. Attachments M002 and all Memory closure records were left untouched.
+Implementation is committed. `d1eae2b` carries the schema 19 core and the scheduler, and `827717d` carries the in-chat toast rework that replaced the task banner. SQLite schema moved 18 → **19**; `MEMORY_RETRIEVAL_VERSION` stays 4; the portable export format stays **7**. Attachments M002 and all Memory closure records were left untouched.
 
 Recommendation: **closed**. All ten acceptance criteria are met with server, unit, browser and restart evidence; the three stop conditions that were testable were checked and none triggered.
 
