@@ -409,9 +409,10 @@ export function hostTheme(themeName: string): 'light' | 'dark' {
 const SANDBOX_THEME_COLORS: Record<string, SandboxColors | undefined> = {
   light: { background: '#eaf1f6', text: '#0a1720' },
   dark: { background: '#000000', text: '#f4f4f5' },
-  'cyber-red': { background: '#0b0406', text: '#ffe9ef' },
-  'cyber-green': { background: '#030906', text: '#e4fff0' },
-  'cyber-blue': { background: '#03060d', text: '#e2f3ff' }
+  tidal: { background: '#071014', text: '#f0f6f5' },
+  plum: { background: '#100b12', text: '#f7f1f8' },
+  ember: { background: '#100d0a', text: '#f7f3ed' },
+  pine: { background: '#08100d', text: '#f1f6f2' }
 };
 
 const HEX_COLOR = /^#[0-9a-f]{6}$/i;

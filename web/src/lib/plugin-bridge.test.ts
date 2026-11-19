@@ -536,7 +536,7 @@ describe('helpers', () => {
     expect(sandboxOrigin('javascript:alert(1)')).toBeNull();
     expect(sandboxOrigin('not a url')).toBeNull();
     expect(hostTheme('light')).toBe('light');
-    expect(hostTheme('cyber-blue')).toBe('dark');
+    expect(hostTheme('dark')).toBe('dark');
     expect(WIDGET_PROXY_SANDBOX).toBe('allow-scripts allow-same-origin allow-forms');
   });
 
@@ -545,19 +545,34 @@ describe('helpers', () => {
       theme: 'light',
       colors: { background: '#eaf1f6', text: '#0a1720' }
     });
-    expect(sandboxTheme('cyber-green')).toEqual({
+    expect(sandboxTheme('dark')).toEqual({
       theme: 'dark',
-      colors: { background: '#030906', text: '#e4fff0' }
-    });
-    expect(sandboxTheme('cyber-blue')).toEqual({
-      theme: 'dark',
-      colors: { background: '#03060d', text: '#e2f3ff' }
+      colors: { background: '#000000', text: '#f4f4f5' }
     });
     // An unknown palette falls back to neutral colors in the right mode.
     expect(sandboxTheme('unknown')).toEqual({
       theme: 'dark',
       colors: { background: '#121212', text: '#f4f4f5' }
     });
+  });
+
+  it('keeps each glass palette in dark host mode with matching sandbox colors', () => {
+    const palettes = {
+      tidal: { background: '#071014', text: '#f0f6f5' },
+      plum: { background: '#100b12', text: '#f7f1f8' },
+      ember: { background: '#100d0a', text: '#f7f3ed' },
+      pine: { background: '#08100d', text: '#f1f6f2' }
+    };
+    for (const [name, colors] of Object.entries(palettes)) {
+      expect(hostTheme(name)).toBe('dark');
+      expect(sandboxTheme(name)).toEqual({ theme: 'dark', colors });
+    }
+    for (const removed of ['cyber-red', 'cyber-green', 'cyber-blue', 'unknown']) {
+      expect(sandboxTheme(removed)).toEqual({
+        theme: 'dark',
+        colors: { background: '#121212', text: '#f4f4f5' }
+      });
+    }
   });
 
   it('clamps heights', () => {

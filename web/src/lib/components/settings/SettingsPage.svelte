@@ -278,7 +278,7 @@
 
       <section class="card settings-section" aria-labelledby="appearance-title">
         <h2 id="appearance-title">Appearance</h2>
-        <p>Choose a cyber palette. Each theme is saved in this browser.</p>
+        <p>Choose an appearance theme. Your selection is saved in this browser.</p>
         <div class="settings-row">
           <div class="settings-row-label">
             <h3>Theme</h3>

@@ -1,4 +1,4 @@
-export type ThemeName = 'light' | 'dark' | 'cyber-red' | 'cyber-green' | 'cyber-blue';
+export type ThemeName = 'light' | 'dark' | 'tidal' | 'plum' | 'ember' | 'pine';
 
 export type ThemeDefinition = {
   value: ThemeName;
@@ -7,25 +7,32 @@ export type ThemeDefinition = {
 };
 
 export const themes: ThemeDefinition[] = [
-  { value: 'cyber-red', label: 'Cyber Red', description: 'Crimson neon' },
-  { value: 'cyber-green', label: 'Cyber Green', description: 'Terminal glow' },
-  { value: 'cyber-blue', label: 'Cyber Blue', description: 'Ion blue' },
   { value: 'dark', label: 'Dark', description: 'Ink and violet' },
-  { value: 'light', label: 'Light', description: 'Frosted bright' }
+  { value: 'light', label: 'Light', description: 'Frosted bright' },
+  { value: 'tidal', label: 'Tidal Glass', description: 'Teal glass · slate' },
+  { value: 'plum', label: 'Plum Mist', description: 'Plum mist · rose' },
+  { value: 'ember', label: 'Ember Glass', description: 'Brass · terracotta' },
+  { value: 'pine', label: 'Pine Glass', description: 'Pine · sage/lilac' }
 ];
 
-export const defaultTheme: ThemeName = 'cyber-blue';
+export const defaultTheme: ThemeName = 'dark';
 const storageKey = 'eggui.theme';
 const themeColors: Record<ThemeName, string> = {
   light: '#eef4f8',
   dark: '#000000',
-  'cyber-red': '#0b0406',
-  'cyber-green': '#030906',
-  'cyber-blue': '#03060d'
+  tidal: '#071014',
+  plum: '#100b12',
+  ember: '#100d0a',
+  pine: '#08100d'
 };
 
 function isTheme(value: string | null): value is ThemeName {
-  return value === 'light' || value === 'dark' || value === 'cyber-red' || value === 'cyber-green' || value === 'cyber-blue';
+  return value === 'light'
+    || value === 'dark'
+    || value === 'tidal'
+    || value === 'plum'
+    || value === 'ember'
+    || value === 'pine';
 }
 
 function prefersDark(): boolean {
@@ -56,7 +63,7 @@ class ThemeController {
   private initialized = false;
 
   get label() {
-    return themes.find(item => item.value === this.mode)?.label ?? 'Cyber Blue';
+    return themes.find(item => item.value === this.mode)?.label ?? 'Dark';
   }
 
   init() {

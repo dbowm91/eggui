@@ -1,12 +1,13 @@
 (function () {
   var themes = {
     light: '#eef4f8',
-    dark: '#0b0d10',
-    'cyber-red': '#0b0406',
-    'cyber-green': '#030906',
-    'cyber-blue': '#03060d'
+    dark: '#000000',
+    tidal: '#071014',
+    plum: '#100b12',
+    ember: '#100d0a',
+    pine: '#08100d'
   };
-  var name = 'cyber-blue';
+  var name = 'dark';
   try {
     var stored = localStorage.getItem('eggui.theme');
     if (stored === 'system') {
@@ -15,7 +16,7 @@
       name = stored;
     }
   } catch (error) {
-    name = 'cyber-blue';
+    name = 'dark';
   }
   document.documentElement.dataset.theme = name;
   document.documentElement.dataset.themeMode = name;

@@ -1375,13 +1375,6 @@ test('primary routes have no critical or serious accessibility violations', asyn
   await page.keyboard.press('Escape');
   await page.goto('/#/settings');
   await page.screenshot({ path: resolve(milestoneEvidence, 'settings-desktop.png'), fullPage: true });
-  await page.getByRole('button', { name: 'Cyber Red' }).click();
-  await expect(page.locator('html')).toHaveAttribute('data-theme', 'cyber-red');
-  await page.waitForTimeout(350);
-  await scanAccessibility(page, 'settings cyber red');
-  await page.screenshot({ path: resolve(milestoneEvidence, 'settings-cyber-red.png'), fullPage: true });
-  await page.getByRole('button', { name: 'Cyber Green' }).click();
-  await expect(page.locator('html')).toHaveAttribute('data-theme', 'cyber-green');
   await page.getByRole('button', { name: 'Light' }).click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
   await page.waitForTimeout(350);

@@ -198,7 +198,7 @@ Gate: pinning a project moves it into the mixed Pinned list; unpinning returns i
 ### 6.5 Icons and colors
 
 - Add `web/src/lib/project-catalog.ts` with 24–26 curated Lucide icons and 8–10 named colors. Suggested icon keys: `folder`, `briefcase`, `book-open`, `graduation-cap`, `code`, `flask-conical`, `lightbulb`, `pen-line`, `palette`, `chart-line`, `globe`, `home`, `heart`, `star`, `rocket`, `target`, `calendar`, `music`, `camera`, `gamepad-2`, `dumbbell`, `utensils`, `plane`, `leaf`, `shield`, `wrench`. Confirm each export exists at the pinned `@lucide/svelte` version.
-- Suggested color keys: `slate`, `blue`, `violet`, `green`, `amber`, `orange`, `rose`, `teal`, `cyan`. Each maps to a theme-aware CSS token across the five appearances (light, dark, cyber-red, cyber-green, cyber-blue), with contrast that keeps the icon legible against the sidebar surface; the icon remains decorative beside the name.
+- Suggested color keys: `slate`, `blue`, `violet`, `green`, `amber`, `orange`, `rose`, `teal`, `cyan`. Each maps to a theme-aware CSS token across the light and dark appearances, with contrast that keeps the icon legible against the sidebar surface; the icon remains decorative beside the name.
 - Add `ProjectIcon.svelte`: resolve the key to a component; unknown keys fall back to `Folder`; unknown colors fall back to `slate`; set `data-icon`/`data-color`; `aria-hidden="true"`.
 - Add `ProjectIconPicker.svelte`: a labelled icon grid and color row, implemented as radio groups or buttons with `aria-pressed`; visible focus; selected state; a Reset action to `folder`/`slate`. No custom hex or SVG upload.
 - Add CSS for each color key using `[data-color="..."]`; no inline styles. Keep the default color neutral.

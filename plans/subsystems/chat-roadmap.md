@@ -1,6 +1,6 @@
 # Chat Experience Roadmap
 
-Status: M001 through M007 closed at implementation commit `41deeb3`; M008, the owner-requested sidebar density and project home changes, is closed at `ea69ca1`.
+Status: M001 through M007 closed at implementation commit `41deeb3`; M008, the owner-requested sidebar density and project home changes, is closed at `ea69ca1`; M009, the glassy dark palette family, is closed with its implementation still uncommitted.
 Refs: `plans/000-long-term-specification.md`, `plans/001-terminology-and-domain-model.md`, ADR-0001, ADR-0003, ADR-0012.
 
 ## Purpose / owner
@@ -25,6 +25,8 @@ M001 is closed against Foundation, Provider and Persistence M001. M002 hard: Cha
 - **M006 — Sidebar navigation shell** (polish; closed at `41deeb3`). A draggable, persisted desktop width; Pinned, Projects, and Recents as independent collapsible sections; one undated Recents list with an 8/all toggle over the first 100 loaded conversations; and an icon-only pin on each chat row. No schema, API, export, event, provider, or CSP change. See `plans/implementation/chat/006-sidebar-navigation-shell.md`.
 - **M008 — Sidebar density and project home** (polish; closed at `ea69ca1`). One-line Recents with no project label and no `All chats` filter; a project name expands its last five chats with More/Less; a `Project home` page at `#/project/<id>` with recency-ordered lazy loading and a composer; and no conversation record until the first message is sent. Adds an optional `folder_id` filter to the existing conversation list route. See `plans/implementation/chat/008-sidebar-density-and-project-home.md`.
 - **M007 — Projects as first-class workspaces** (capability; closed at `41deeb3`). Project pin, icon, and color; project rows with new chat, rename, settings, and delete; project instructions applied to future runs through a run snapshot; the existing project memory modes surfaced in project settings; schema 15 and export format 6. Deleting a project keeps its chats, per the owner decision. No chat-level icons or per-project model/tool defaults. See `plans/implementation/chat/007-projects-as-first-class-workspaces.md` and [ADR-0012](../adrs/ADR-0012-project-identity-and-project-instructions.md).
+
+- **M009 — Glassy dark palette family** (polish; closed). Adds four subdued dark palettes—Tidal Glass, Plum Mist, Ember Glass and Pine Glass—with matched radial-glow backgrounds and glass tokens; preserves Dark/Light and the standard MCP Apps theme contract. Focused theme/bridge tests, browser visual/axe checks and the full web unit suite pass. The 3:1 meaningful-boundary criterion applies to the four new palettes, which meet it; by owner decision on 2026-11-19 the preserved Dark/Light border tokens keep their current values and their measured contrast. No schema or API change. See `plans/implementation/chat/009-glassy-dark-palettes.md` and [closure evidence](../closure/chat/009-status.md).
 
 ## User-visible exit / risks
 
