@@ -47,8 +47,15 @@ export type PetLayout = {
   windowHeight: number;
   /** The top of the dock, measured from the top of the pet. */
   dockTop: number;
-  /** The gap the speech bubble keeps above the pet. */
+  /** The gap the speech bubble keeps from the pet. */
   bubbleGap: number;
+  /**
+   * Which side of the pet the speech bubble sits on.
+   *
+   * The bubble says over the pet's head when there is room for it there, and
+   * under the pet when the pet is at the top of the screen.
+   */
+  bubbleAnchor: 'top' | 'bottom';
 };
 
 export type PetLayoutOptions = {
@@ -62,6 +69,8 @@ export type PetLayoutOptions = {
   dockHeight: number;
   /** The height the window would like to be, or zero when no window is open. */
   windowHeight: number;
+  /** The height of the speech bubble, or zero when the pet has nothing to say. */
+  bubbleHeight: number;
 };
 
 /**
@@ -72,7 +81,7 @@ export type PetLayoutOptions = {
  * read as one column of panels with the pet in the middle of them.
  */
 export function petLayout(options: PetLayoutOptions): PetLayout {
-  const { petTop, petSize, viewportHeight, dockHeight, windowHeight } = options;
+  const { petTop, petSize, viewportHeight, dockHeight, windowHeight, bubbleHeight } = options;
   const petBottom = petTop + petSize;
   const above = Math.max(0, petTop - PET_EDGE);
   const below = Math.max(0, viewportHeight - petBottom - PET_EDGE);
@@ -80,13 +89,24 @@ export function petLayout(options: PetLayoutOptions): PetLayout {
   if (!windowHeight) {
     // Only the dock is open. It goes under the pet when there is room for
     // it, and over it when the pet is at the bottom of the screen.
-    const under = below >= dockHeight + PET_DOCK_OVERLAP;
+    //
+    // The bubble says over the pet's head when there is room for it there.
+    // A pet at the top of the screen has none, so the bubble goes under the
+    // pet and the dock moves down to make room for it.
+    const bubbleBelow = bubbleHeight > 0 && above < bubbleHeight + PET_PANEL_GAP;
+    const bubbleRoom = bubbleBelow ? bubbleHeight + 2 * PET_PANEL_GAP : 0;
+    const under = below - bubbleRoom >= dockHeight + PET_DOCK_OVERLAP;
     return {
       windowAnchor: 'bottom',
       windowOffset: PET_PANEL_GAP,
       windowHeight: 0,
-      dockTop: under ? petSize - PET_DOCK_OVERLAP : -(dockHeight + PET_DOCK_OVERLAP),
-      bubbleGap: under ? PET_PANEL_GAP : PET_PANEL_GAP + dockHeight + PET_DOCK_OVERLAP
+      dockTop: under
+        ? petSize - PET_DOCK_OVERLAP + bubbleRoom
+        : -(dockHeight + PET_DOCK_OVERLAP),
+      bubbleGap: bubbleBelow
+        ? PET_PANEL_GAP
+        : under ? PET_PANEL_GAP : PET_PANEL_GAP + dockHeight + PET_DOCK_OVERLAP,
+      bubbleAnchor: bubbleBelow ? 'bottom' : 'top'
     };
   }
 
@@ -97,7 +117,8 @@ export function petLayout(options: PetLayoutOptions): PetLayout {
       windowOffset: PET_PANEL_GAP,
       windowHeight,
       dockTop: petSize - PET_DOCK_OVERLAP,
-      bubbleGap: PET_PANEL_GAP
+      bubbleGap: PET_PANEL_GAP,
+      bubbleAnchor: 'top'
     };
   }
 
@@ -109,7 +130,8 @@ export function petLayout(options: PetLayoutOptions): PetLayout {
       windowOffset: PET_PANEL_GAP,
       windowHeight,
       dockTop: petSize + PET_PANEL_GAP + windowHeight + PET_PANEL_GAP,
-      bubbleGap: PET_PANEL_GAP
+      bubbleGap: PET_PANEL_GAP,
+      bubbleAnchor: 'top'
     };
   }
 
@@ -122,6 +144,7 @@ export function petLayout(options: PetLayoutOptions): PetLayout {
     windowOffset: PET_PANEL_GAP + dockHeight + PET_PANEL_GAP,
     windowHeight: height,
     dockTop: -(PET_PANEL_GAP + dockHeight),
-    bubbleGap: PET_PANEL_GAP + dockHeight + PET_DOCK_OVERLAP
+    bubbleGap: PET_PANEL_GAP + dockHeight + PET_DOCK_OVERLAP,
+    bubbleAnchor: 'top'
   };
 }

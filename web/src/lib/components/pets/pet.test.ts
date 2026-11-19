@@ -243,6 +243,29 @@ describe('pet', () => {
     expect(dock.getAttribute('style')).toBe('top: 352px;');
   });
 
+  it('the pet can be dragged to the top of the screen', async () => {
+    const { container } = render(Pet, { props: { bot: bot() } });
+    // The pet may sit at the very top of the screen: the bubble that says
+    // over its head moves under the pet when there is no room above.
+    petState.move('bot-1', 200, 0);
+    await tick();
+    expect(petElement(container).getAttribute('style')).toContain('top: 0px');
+  });
+
+  it('the bubble says under the pet when the pet is at the top of the screen', async () => {
+    // The bubble is as tall as a long answer, so it cannot go over the pet's
+    // head when the pet is at the top of the screen.
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(40);
+    petState.showBubble('bot-1', 'message-1', 'The build is green.');
+    const { container } = render(Pet, { props: { bot: bot() } });
+    petState.move('bot-1', 200, 0);
+    await tick();
+    const bubble = container.querySelector('.pet-bubble') as HTMLElement;
+    // The bubble hangs from the bottom of the pet, not from the top of its
+    // head, so the whole of it is on the screen.
+    expect(bubble.getAttribute('style')).toContain('top: calc(100% + 10px)');
+  });
+
   it('the pet can be hidden from its own menu', async () => {
     petState.expand('bot-1');
     render(Pet, { props: { bot: bot() } });

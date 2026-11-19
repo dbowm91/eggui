@@ -751,6 +751,11 @@ it says what the bot said, and it takes the owner back to the message.
 
 ### Where the panels sit
 
+- The pet may sit at the very top of the screen, above the bar of the app. The
+  bubble that says over the pet's head moves under the pet when there is no
+  room for it above, and the dock moves down to make room for it. How much
+  room the bubble needs depends on how much the pet has to say, so the bubble
+  is measured rather than guessed.
 - The pet is a fixed point that the owner drags anywhere on the screen, so the
   panels around it are placed in code rather than in CSS. The rules are in
   this order: the messages go over the pet and the input box goes under it;

@@ -57,8 +57,13 @@ export const PET_POLL_MS = 6000;
 export const PET_BUSY_POLL_MS = 2000;
 
 const PET_STORAGE_KEY = 'eggui.pets';
-/** The bubble sits above the pet, so the pet never sits higher than this. */
-const PET_MIN_Y = 96;
+/**
+ * The pet may sit at the very top of the screen.
+ *
+ * The bubble that says over the pet's head moves under the pet when there is
+ * no room for it above, so the pet itself is not kept below the top bar.
+ */
+const PET_MIN_Y = 0;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), Math.max(min, max));

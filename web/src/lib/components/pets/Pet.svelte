@@ -40,6 +40,10 @@
   let blink = $state(false);
   let container = $state<HTMLDivElement | null>(null);
   let composerInput = $state<HTMLInputElement | null>(null);
+  /** The bubble that says over the pet's head. */
+  let bubbleEl = $state<HTMLElement | null>(null);
+  /** How tall the bubble is, so the panels know which side of the pet it fits on. */
+  let bubbleHeight = $state(0);
   let drag = $state<{ pointerId: number; offsetX: number; offsetY: number } | null>(null);
   /** The turns of the bot's chat that the window shows. */
   let messages = $state<ConversationMessage[]>([]);
@@ -105,8 +109,39 @@
       petSize: PET_SIZE,
       viewportHeight: viewport.height,
       dockHeight,
-      windowHeight
+      windowHeight,
+      bubbleHeight
     })
+  );
+
+  /**
+   * The bubble says over the pet's head when there is room for it there, and
+   * under the pet when the pet is at the top of the screen.
+   *
+   * How much room there is depends on how much the bubble says, so the
+   * bubble is measured rather than guessed.
+   */
+  $effect(() => {
+    const el = bubbleEl;
+    if (!el) {
+      bubbleHeight = 0;
+      return;
+    }
+    const measure = () => {
+      bubbleHeight = el.offsetHeight;
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  });
+
+  /** The bubble hangs from the top of the pet or from the bottom of it. */
+  const bubbleStyle = $derived(
+    layout.bubbleAnchor === 'top'
+      ? `bottom: calc(100% + ${layout.bubbleGap}px);`
+      : `top: calc(100% + ${layout.bubbleGap}px);`
   );
 
   /** The window hangs from the top of the pet or from the bottom of it. */
@@ -426,7 +461,8 @@
       <button
         class="pet-bubble"
         type="button"
-        style="bottom: calc(100% + {layout.bubbleGap}px);"
+        bind:this={bubbleEl}
+        style={bubbleStyle}
         title="Open this message in {bot.name}'s chat"
         onclick={() => app.openMessage(bot.conversation_id, bubble.messageId)}
       >
@@ -438,7 +474,8 @@
       <div
         class="pet-bubble pet-bubble--working"
         role="status"
-        style="bottom: calc(100% + {layout.bubbleGap}px);"
+        bind:this={bubbleEl}
+        style={bubbleStyle}
         aria-label="{bot.name} is working"
       >
         <span class="pet-thinking-dot"></span>

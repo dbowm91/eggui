@@ -55,7 +55,9 @@ describe('pet state', () => {
   it('a pet stays on the screen it is dragged on', () => {
     petState.move('bot-1', -500, -500);
     expect(petState.binding('bot-1').x).toBe(0);
-    expect(petState.binding('bot-1').y).toBeGreaterThan(0);
+    // The pet may sit at the very top of the screen: the bubble that says
+    // over its head moves under the pet when there is no room above.
+    expect(petState.binding('bot-1').y).toBe(0);
     petState.move('bot-1', 99999, 99999);
     expect(petState.binding('bot-1').x).toBeLessThanOrEqual(window.innerWidth);
     expect(petState.binding('bot-1').y).toBeLessThanOrEqual(window.innerHeight);

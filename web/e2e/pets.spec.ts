@@ -162,6 +162,47 @@ test('the pet says what the bot said and the message opens the bot chat', async 
   await expect(page).toHaveURL(new RegExp(bot.conversation_id));
 });
 
+test('the pet reaches the top of the screen and its bubble stays on it', async ({ page, request }) => {
+  const connection = await createConnection(request);
+  const bot = await createBot(request, 'Pet Bot');
+  await bindModel(request, bot.id, connection.id);
+  // The bot speaks once, so the pet has a baseline and not a first impression.
+  await page.goto(`/#/chat/${bot.conversation_id}`);
+  await chooseModel(page, connection.name);
+  await page.locator('#message-draft').fill('Hello there.');
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await expect(page.locator('.message.message--assistant').last()).toContainText('Noted.', { timeout: 30_000 });
+
+  // Leave the bot's chat, so the pet's message has to bring the owner back.
+  const other = await createConversation(request);
+  await page.goto(`/#/chat/${other}`);
+  await openPet(page, bot.id);
+  await hoverPet(page);
+  await writeAtPet(page, 'What is next?');
+
+  const bubble = page.locator('.pet-bubble');
+  await expect(bubble).toContainText('Noted.', { timeout: 30_000 });
+
+  // Drag the pet to the very top of the screen.
+  const sprite = (await page.locator('.pet-sprite-button').boundingBox())!;
+  await page.mouse.move(sprite.x + sprite.width / 2, sprite.y + sprite.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(sprite.x + sprite.width / 2, sprite.y + sprite.height / 2 - 700, { steps: 12 });
+  await page.mouse.up();
+
+  // The pet is at the top: it is not held below the bar of the app.
+  const pet = (await page.locator('.pet').boundingBox())!;
+  expect(pet.y).toBeLessThanOrEqual(1);
+  expect(pet.y).toBeGreaterThanOrEqual(0);
+
+  // The bubble says under the pet, and the whole of it is on the screen.
+  const said = (await bubble.boundingBox())!;
+  expect(said.y).toBeGreaterThanOrEqual(0);
+  expect(said.y + said.height).toBeLessThanOrEqual(page.viewportSize()!.height);
+  expect(said.y).toBeGreaterThanOrEqual(pet.y + pet.height - 4);
+  await page.screenshot({ path: resolve(process.cwd(), '../target/pet-at-the-top.png') });
+});
+
 test('the dock counts what the bot said while the owner was elsewhere', async ({ page, request }) => {
   const connection = await createConnection(request);
   const bot = await createBot(request, 'Pet Bot');
