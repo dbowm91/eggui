@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:11320/mcp";
@@ -130,6 +130,15 @@ pub struct EggsearchInfo {
     pub tools: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EggsearchProviderStatus {
+    pub id: String,
+    pub status: String,
+    pub consecutive_failures: u32,
+    pub recent_failure_class: Option<String>,
+    pub recent_failure_message: Option<String>,
+}
+
 /// Optional filters and result sizing for a regular web search (ADR-0009).
 #[derive(Debug, Clone, Default)]
 pub struct SearchOptions {
@@ -215,11 +224,14 @@ impl std::fmt::Display for RpcError {
     }
 }
 
+type ProviderStatusCache = Arc<Mutex<Option<(Instant, Vec<EggsearchProviderStatus>)>>>;
+
 #[derive(Clone, Debug)]
 pub struct EggsearchClient {
     endpoint: Url,
     client: Client,
     session: Arc<Mutex<Option<Session>>>,
+    provider_status_cache: ProviderStatusCache,
 }
 
 impl EggsearchClient {
@@ -249,6 +261,7 @@ impl EggsearchClient {
             endpoint,
             client,
             session: Arc::new(Mutex::new(None)),
+            provider_status_cache: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -285,6 +298,20 @@ impl EggsearchClient {
             }
         }
         Err("Eggsearch MCP session could not be re-established.".into())
+    }
+
+    /// Reads the existing health tool; successful responses are shared across runs.
+    pub async fn provider_status(&self) -> Result<Vec<EggsearchProviderStatus>, String> {
+        let mut cache = self.provider_status_cache.lock().await;
+        if let Some((checked_at, providers)) = cache.as_ref()
+            && checked_at.elapsed() < Duration::from_secs(60)
+        {
+            return Ok(providers.clone());
+        }
+        let value = self.call_tool("provider_status", json!({})).await?;
+        let providers = parse_provider_status(&value)?;
+        *cache = Some((Instant::now(), providers.clone()));
+        Ok(providers)
     }
 
     pub async fn search(
@@ -679,6 +706,41 @@ impl EggsearchClient {
             .ok_or(RpcError::Malformed)?;
         Ok((value, session))
     }
+}
+
+fn parse_provider_status(value: &Value) -> Result<Vec<EggsearchProviderStatus>, String> {
+    let rows = value
+        .get("providers")
+        .and_then(Value::as_array)
+        .ok_or("Eggsearch returned no provider status list.")?;
+    Ok(rows
+        .iter()
+        .take(32)
+        .filter_map(|row| {
+            let id = row.get("id")?.as_str()?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let bounded = |key: &str, limit: usize| {
+                row.get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| value.chars().take(limit).collect::<String>())
+            };
+            Some(EggsearchProviderStatus {
+                id: id.chars().take(80).collect(),
+                status: bounded("status", 32).unwrap_or_else(|| "unknown".into()),
+                consecutive_failures: row
+                    .get("consecutive_failures")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default()
+                    .min(u32::MAX as u64) as u32,
+                recent_failure_class: bounded("recent_failure_class", 80),
+                recent_failure_message: bounded("recent_failure_message", 240),
+            })
+        })
+        .collect())
 }
 
 fn search_arguments(options: &SearchOptions) -> Value {

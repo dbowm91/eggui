@@ -45,7 +45,8 @@ const SURFACE_LABELS: Record<ToolSurfaceName, string> = {
   chat: 'Chat',
   scheduled: 'Scheduled',
   bot: 'Bot',
-  deep_research: 'Deep research'
+  deep_research: 'Deep research',
+  agent: 'Agent'
 };
 
 const MANAGED_BY_LABELS: Record<string, string> = {

@@ -95,6 +95,7 @@ import {
   type QuestionAnswer,
   type QuestionSet,
   type EggsearchStatus,
+  type EggsearchProviderStatus,
   type AppSettings,
   type CodingRuntimeStatus,
   type CodingDelegationSettings,
@@ -115,6 +116,7 @@ import {
   type SearchResult,
   type Folder,
   type FolderPatch,
+  type ImportPreviewCounts,
   type PortableBundle,
   type Attachment,
   type AttachmentExtraction,
@@ -370,7 +372,23 @@ function sanitizeWidgetSnapshots(value: unknown): Record<string, WidgetSnapshot>
   return snapshots;
 }
 
-export class AppState {
+export /** The agent sections of a bundle are only present in the newer export formats,
+ * so the preview names them when the server counted them. */
+function describeAgentImport(p: ImportPreviewCounts): string {
+  const parts: string[] = [];
+  if (p.bots) parts.push(`${p.bots} root bots`);
+  if (p.agents) parts.push(`${p.agents} agents (${p.leads ?? 0} leads, ${p.subagents ?? 0} subagents)`);
+  if (p.task_groups) parts.push(`${p.task_groups} task groups`);
+  if (p.task_items) parts.push(`${p.task_items} work items`);
+  if (p.agent_messages) parts.push(`${p.agent_messages} agent messages`);
+  if (p.agent_notes) parts.push(`${p.agent_notes} notes`);
+  if (p.blackboard_entries) parts.push(`${p.blackboard_entries} blackboard entries`);
+  if (p.unowned_agents) parts.push(`${p.unowned_agents} agents without a parent`);
+  if (p.archived_ephemeral) parts.push(`${p.archived_ephemeral} ephemeral agents archived`);
+  return parts.length ? ' ' + parts.join(', ') + '.' : '';
+}
+
+class AppState {
   online = $state(false);
   booting = $state(true);
   bootError = $state('');
@@ -445,6 +463,9 @@ export class AppState {
   eggsearchBusy = $state(false);
   eggsearchConfigured = $state(false);
   webSearchEnabled = $state(true);
+  webSearchDegradedFallback = $state(true);
+  webSearchAllowUnlistedFetch = $state(true);
+  webSearchRecoveryBusy = $state('');
   webSearchSettingBusy = $state(false);
   webSearchMaxTier = $state<WebSearchTier>(defaultWebSearchMaxTier);
   webSearchStandardDeadline = $state(defaultWebSearchStandardDeadline);
@@ -462,6 +483,13 @@ export class AppState {
   eggsearchTools = $state<string[]>([]);
   eggsearchEndpoint = $state('');
   eggsearchVersion = $state('');
+  eggsearchReadiness = $state('unavailable');
+  eggsearchCacheAgeMs = $state<number | null>(null);
+  eggsearchLastProbeMs = $state<number | null>(null);
+  eggsearchLastOkAtMs = $state<number | null>(null);
+  eggsearchLastError = $state('');
+  eggsearchProviderStatusError = $state('');
+  eggsearchProviders = $state<EggsearchProviderStatus[]>([]);
   webSearchQuery = $state('');
   webSearchBusy = $state(false);
   webEvidence = $state<WebEvidence[]>([]);
@@ -1112,6 +1140,8 @@ export class AppState {
 
   applyAppSettings(settings: AppSettings) {
     this.webSearchEnabled = settings.web_search_enabled;
+    this.webSearchDegradedFallback = settings.web_search_degraded_fallback ?? true;
+    this.webSearchAllowUnlistedFetch = settings.web_search_allow_unlisted_fetch ?? true;
     const coding = settings.coding;
     if (coding) {
       this.codingEnabled = coding.enabled;
@@ -1228,6 +1258,26 @@ export class AppState {
       this.fail(cause);
     } finally {
       this.webSearchSettingBusy = false;
+    }
+  }
+
+  async setWebSearchRecoverySetting(
+    key: 'web_search_degraded_fallback' | 'web_search_allow_unlisted_fetch',
+    event: Event
+  ) {
+    const enabled = (event.currentTarget as HTMLInputElement).checked;
+    this.webSearchRecoveryBusy = key;
+    try {
+      const patch: Partial<AppSettings> = key === 'web_search_degraded_fallback'
+        ? { web_search_degraded_fallback: enabled }
+        : { web_search_allow_unlisted_fetch: enabled };
+      this.applyAppSettings(await updateAppSettings(patch));
+      const label = key === 'web_search_degraded_fallback' ? 'Weak evidence fallback' : 'Unlisted public fetch';
+      toasts.success(`${label} ${enabled ? 'enabled' : 'disabled'}.`);
+    } catch (cause) {
+      this.fail(cause);
+    } finally {
+      this.webSearchRecoveryBusy = '';
     }
   }
 
@@ -2225,6 +2275,13 @@ export class AppState {
     this.eggsearchTools = status.tools ?? [];
     this.eggsearchEndpoint = status.endpoint ?? '';
     this.eggsearchVersion = status.server_version ?? '';
+    this.eggsearchReadiness = status.readiness ?? (status.enabled ? 'ready' : 'unavailable');
+    this.eggsearchCacheAgeMs = status.cache_age_ms ?? null;
+    this.eggsearchLastProbeMs = status.last_probe_ms ?? null;
+    this.eggsearchLastOkAtMs = status.last_ok_at_ms ?? null;
+    this.eggsearchLastError = status.last_error ?? '';
+    this.eggsearchProviders = status.providers ?? [];
+    this.eggsearchProviderStatusError = status.provider_status_error ?? '';
   }
 
   async refreshEggsearchStatus() {
@@ -2235,6 +2292,10 @@ export class AppState {
     } catch (cause) {
       this.eggsearchEnabled = false;
       this.eggsearchTools = [];
+      this.eggsearchReadiness = 'unavailable';
+      this.eggsearchLastError = this.message(cause);
+      this.eggsearchProviders = [];
+      this.eggsearchProviderStatusError = 'Provider health could not be checked.';
       this.eggsearchMessage = this.message(cause);
     } finally {
       this.eggsearchBusy = false;
@@ -2269,6 +2330,18 @@ export class AppState {
     }
     if (route.name === 'library') {
       document.title = 'Library · EggUI';
+      return;
+    }
+    if (route.name === 'groups') {
+      document.title = 'Group board · EggUI';
+      return;
+    }
+    if (route.name === 'queue') {
+      document.title = 'Owner queue · EggUI';
+      return;
+    }
+    if (route.name === 'agents') {
+      document.title = 'Agents · EggUI';
       return;
     }
     if (route.name === 'project') {
@@ -4428,7 +4501,7 @@ export class AppState {
       const result = await importBundle(bundle, this.importMode, true);
       this.importBundleDraft = bundle;
       const p = result.preview;
-      this.importPreview = `${p.conversations} conversations, ${p.branches} branches, ${p.messages} messages, ${p.runs} runs; ${p.existing_id_conflicts ?? 0} conversation ID conflicts will be remapped.`;
+      this.importPreview = `${p.conversations} conversations, ${p.branches} branches, ${p.messages} messages, ${p.runs} runs; ${p.existing_id_conflicts ?? 0} conversation ID conflicts will be remapped.${describeAgentImport(p)}`;
     } catch (cause) {
       this.fail(cause);
     }

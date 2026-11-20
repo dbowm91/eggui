@@ -18,14 +18,37 @@ use sha2::{Digest, Sha256};
 use tokio::task;
 use uuid::Uuid;
 
+mod agent_grants;
+mod agent_memory;
+mod agents;
 mod bot_mcp;
+mod portable;
+pub use agent_grants::{
+    AGENT_GRANT_DENIED, AGENT_GRANT_INVALID, AgentAuditEntry, AgentGrant, MEMORY_EVIDENCE_INVALID,
+    QuarantinedMemory,
+};
+pub use agent_memory::{AgentMemoryBundle, AgentMemoryEpisode, AgentMemorySummaryNode};
+pub use agents::{
+    AGENT_BUDGET_RAISE_REFUSED, AGENT_CYCLE, AGENT_INVALID, AGENT_LIMIT_REACHED,
+    AGENT_TOKEN_BUDGET_EXCEEDED, AGENT_UNKNOWN, ActiveGroupSummary, AgentMessageRecord,
+    AgentNoteRecord, AgentPatch, AgentRecord, AgentTreeNode, AgentUsageRollup, AgentWakeRecord,
+    BlackboardEntryRecord, DelegateAgent, DelegationResult, GROUP_INVALID, GROUP_UNKNOWN,
+    ITEM_INVALID, ITEM_UNKNOWN, NewAgent, NewTaskGroup, NewTaskItem, OwnerQueueItem,
+    SLOT_BUDGET_EXCEEDED, STATE_INVALID, TaskEvent, TaskGroupDetail, TaskGroupPatch,
+    TaskGroupRecord, TaskGroupRollup, TaskItemPatch, TaskItemRecord,
+};
 pub use bot_mcp::{
     BOT_MCP_ACTION_BUDGET, BOT_MCP_ACTIONS_PER_LOCAL_DAY, BOT_MCP_APPROVAL_INVALID,
     BOT_MCP_APPROVAL_LIMIT, BOT_MCP_APPROVAL_TTL_MS, BOT_MCP_GLOBAL_DISABLED,
     BOT_MCP_GRANT_INVALID, BotMcpApproval, BotMcpAuditRecord, BotMcpToolGrant,
 };
+pub use portable::{
+    PortableAgent, PortableAgentMessage, PortableAgentNote, PortableBlackboardEntry, PortableBot,
+    PortableMemoryEpisode, PortableMemorySummaryNode, PortableTaskEvent, PortableTaskGroup,
+    PortableTaskGroupCost, PortableTaskItem, TaskGroupArchive,
+};
 
-pub const SCHEMA_VERSION: i64 = 39;
+pub const SCHEMA_VERSION: i64 = 44;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -984,6 +1007,12 @@ pub struct FolderRecord {
     /// Owner-authored project instructions. Never memory; immutable per run.
     #[serde(default)]
     pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
 }
 
 /// One bot as the owner API exposes it. `unread_count` and
@@ -1148,6 +1177,8 @@ pub struct MemoryProposal {
     pub created_at_ms: i64,
     pub resolved_at_ms: Option<i64>,
     pub resolution_note: Option<String>,
+    pub expires_at_ms: Option<i64>,
+    pub stale_reason: Option<String>,
 }
 
 /// The candidate a proposal asks the owner to apply. Every field is validated
@@ -1675,6 +1706,8 @@ pub const MEMORY_PROPOSAL_NEEDS_CONFIRMATION: &str = "proposal_needs_confirmatio
 pub const MEMORY_PROPOSAL_TARGET_MISSING: &str = "proposal_target_missing";
 pub const MEMORY_PROPOSAL_TARGET_SUPERSEDED: &str = "proposal_target_superseded";
 pub const MEMORY_PROPOSAL_TARGET_OUT_OF_SCOPE: &str = "proposal_target_out_of_scope";
+pub const MEMORY_PROPOSAL_TARGET_CHANGED: &str = "proposal_target_changed";
+pub const MEMORY_PROPOSAL_EXPIRED: &str = "proposal_expired";
 pub const BOT_DREAM_HOUR_INVALID: &str = "The dream hour must be a whole number between 0 and 23.";
 pub const DEFAULT_BOT_DREAM_HOUR: i64 = 3;
 pub const DEFAULT_BOT_DREAM_TOKEN_CAP: i64 = 5_000_000;
@@ -1711,7 +1744,7 @@ pub const MEMORY_KINDS: [&str; 8] = [
     "other",
 ];
 pub const MEMORY_SENSITIVITIES: [&str; 2] = ["normal", "sensitive"];
-pub const MEMORY_STATUSES: [&str; 2] = ["active", "superseded"];
+pub const MEMORY_STATUSES: [&str; 3] = ["active", "superseded", "quarantined"];
 /// Reasons a row can be archived. Historical rows predate the column and stay
 /// null; pruning would need a third value and a separate plan.
 pub const MEMORY_SUPERSEDED_REASONS: [&str; 2] = ["contradicted", "duplicate"];
@@ -1725,7 +1758,7 @@ pub const MEMORY_MAINTENANCE_TIMEOUT: Duration = Duration::from_secs(60);
 /// queued: maintenance must never write while memory is off.
 pub const MEMORY_PAUSED: &str = "Memory is paused. Resume memory before consolidating.";
 
-pub const MEMORY_ORIGINS: [&str; 4] = ["manual", "explicit", "import", "inferred"];
+pub const MEMORY_ORIGINS: [&str; 5] = ["manual", "explicit", "import", "inferred", "autonomous"];
 /// How far a memory item's stored evidence can be attributed. `owner` means the
 /// quoted text was stated by the owner, `assistant` means it only appears in
 /// assistant text, `mixed` means the same quote occurs in both, and `unknown`
@@ -1992,6 +2025,10 @@ pub struct WebEvidence {
 pub struct PortableConversation {
     pub conversation: ConversationSummary,
     pub title_is_manual: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2181,6 +2218,26 @@ pub struct ExportData {
     pub memories: Vec<MemoryItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub widget_snapshots: Vec<WidgetSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bots: Vec<PortableBot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<PortableAgent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_messages: Vec<PortableAgentMessage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_notes: Vec<PortableAgentNote>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blackboard_entries: Vec<PortableBlackboardEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_groups: Vec<PortableTaskGroup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_items: Vec<PortableTaskItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_events: Vec<PortableTaskEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub episodes: Vec<PortableMemoryEpisode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub summary_nodes: Vec<PortableMemorySummaryNode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2208,6 +2265,18 @@ pub struct ImportPreview {
     /// Malformed or unsupported Tier 3 widget parts/events dropped on import.
     pub dropped_widgets: usize,
     pub existing_id_conflicts: usize,
+    pub bots: usize,
+    pub agents: usize,
+    pub leads: usize,
+    pub subagents: usize,
+    pub agent_messages: usize,
+    pub agent_notes: usize,
+    pub blackboard_entries: usize,
+    pub task_groups: usize,
+    pub task_items: usize,
+    pub unowned_agents: usize,
+    pub archived_ephemeral: usize,
+    pub archived_overflow: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -3301,6 +3370,29 @@ impl Store {
             .await
     }
 
+    pub async fn web_search_degraded_fallback(&self) -> Result<bool, StoreError> {
+        self.setting_flag("web_search_degraded_fallback", true)
+            .await
+    }
+
+    pub async fn set_web_search_degraded_fallback(&self, enabled: bool) -> Result<(), StoreError> {
+        self.set_setting_flag("web_search_degraded_fallback", enabled)
+            .await
+    }
+
+    pub async fn web_search_allow_unlisted_fetch(&self) -> Result<bool, StoreError> {
+        self.setting_flag("web_search_allow_unlisted_fetch", true)
+            .await
+    }
+
+    pub async fn set_web_search_allow_unlisted_fetch(
+        &self,
+        enabled: bool,
+    ) -> Result<(), StoreError> {
+        self.set_setting_flag("web_search_allow_unlisted_fetch", enabled)
+            .await
+    }
+
     pub async fn web_search_subagent_model(&self) -> Result<String, StoreError> {
         let value = self.setting_string("web_search_subagent_model", "").await?;
         Ok(value.chars().take(MAX_SUBAGENT_MODEL_CHARS).collect())
@@ -3462,7 +3554,7 @@ impl Store {
         let limit = limit.clamp(1, 100) as i64;
         let offset = offset.min(1_000_000) as i64;
         self.call(move |connection| {
-            let mut statement = connection.prepare("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled,model_ui,model_plugins FROM conversations WHERE (?1 OR archived=0) ORDER BY pinned DESC,updated_at_ms DESC LIMIT ?2 OFFSET ?3")?;
+            let mut statement = connection.prepare("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled,model_ui,model_plugins FROM conversations WHERE (?1 OR archived=0) AND NOT EXISTS(SELECT 1 FROM agents a LEFT JOIN bots ab ON ab.id=a.bot_id WHERE a.conversation_id=conversations.id OR ab.conversation_id=conversations.id) ORDER BY pinned DESC,updated_at_ms DESC LIMIT ?2 OFFSET ?3")?;
             let rows = statement.query_map(params![include_archived,limit,offset], row_conversation)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
         }).await
@@ -3479,7 +3571,7 @@ impl Store {
         let limit = limit.clamp(1, 100) as i64;
         let offset = offset.min(1_000_000) as i64;
         self.call(move |connection| {
-            let mut statement = connection.prepare("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled,model_ui,model_plugins FROM conversations WHERE archived=0 AND EXISTS(SELECT 1 FROM conversation_folders cf WHERE cf.conversation_id=conversations.id AND cf.folder_id=?1) ORDER BY updated_at_ms DESC,id LIMIT ?2 OFFSET ?3")?;
+            let mut statement = connection.prepare("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled,model_ui,model_plugins FROM conversations WHERE archived=0 AND EXISTS(SELECT 1 FROM conversation_folders cf WHERE cf.conversation_id=conversations.id AND cf.folder_id=?1) AND NOT EXISTS(SELECT 1 FROM agents a LEFT JOIN bots ab ON ab.id=a.bot_id WHERE a.conversation_id=conversations.id OR ab.conversation_id=conversations.id) ORDER BY updated_at_ms DESC,id LIMIT ?2 OFFSET ?3")?;
             let rows = statement.query_map(params![folder_id,limit,offset], row_conversation)?;
             rows.collect::<Result<Vec<_>,_>>().map_err(Into::into)
         }).await
@@ -3501,7 +3593,7 @@ impl Store {
         let limit = limit.clamp(1, 50) as i64;
         let offset = offset.min(1_000_000) as i64;
         self.call(move |connection| {
-            let mut statement = connection.prepare("SELECT f.message_id,f.conversation_id,c.title,f.branch_id,b.name,f.role,snippet(message_fts,5,'[',']','…',14),m.created_at_ms FROM message_fts f JOIN conversations c ON c.id=f.conversation_id JOIN branches b ON b.id=f.branch_id JOIN messages m ON m.id=f.message_id WHERE message_fts MATCH ?1 AND (?2 OR c.archived=0) ORDER BY bm25(message_fts),m.created_at_ms DESC LIMIT ?3 OFFSET ?4")?;
+            let mut statement = connection.prepare("SELECT f.message_id,f.conversation_id,c.title,f.branch_id,b.name,f.role,snippet(message_fts,5,'[',']','…',14),m.created_at_ms FROM message_fts f JOIN conversations c ON c.id=f.conversation_id JOIN branches b ON b.id=f.branch_id JOIN messages m ON m.id=f.message_id WHERE message_fts MATCH ?1 AND (?2 OR c.archived=0) AND NOT EXISTS(SELECT 1 FROM agents a LEFT JOIN bots ab ON ab.id=a.bot_id WHERE a.conversation_id=c.id OR ab.conversation_id=c.id) ORDER BY bm25(message_fts),m.created_at_ms DESC LIMIT ?3 OFFSET ?4")?;
             let rows = statement.query_map(params![query,include_archived,limit,offset], |row| Ok(SearchResult { message_id:row.get(0)?,conversation_id:row.get(1)?,conversation_title:row.get(2)?,branch_id:row.get(3)?,branch_name:row.get(4)?,role:row.get(5)?,snippet:row.get(6)?,created_at_ms:row.get(7)? }))?;
             rows.collect::<Result<Vec<_>,_>>().map_err(Into::into)
         }).await
@@ -4289,6 +4381,16 @@ impl Store {
             if !exists {
                 return Ok(false);
             }
+            let agent_folder: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agents WHERE folder_id=?1)",
+                [&id],
+                |row| row.get(0),
+            )?;
+            if agent_folder {
+                return Err(StoreError(
+                    "Agent memory folders cannot be deleted as projects.".into(),
+                ));
+            }
             // Settle pending extraction before the assignment cascade makes the
             // surviving chats look global. Without this, a queued job would
             // promote project text into global memory after the project is gone.
@@ -4428,6 +4530,10 @@ impl Store {
             transaction.execute(
                 "INSERT INTO conversation_folders(conversation_id,folder_id) VALUES(?1,?2)",
                 params![conversation_id, folder_id],
+            )?;
+            transaction.execute(
+                "INSERT INTO agents(id,bot_id,kind,parent_agent_id,depth,lifetime,state,name,instructions,conversation_id,folder_id,workspace_id,model_connection_id,model_id,slot_budget,daily_token_budget,created_at_ms,updated_at_ms) SELECT ?1,b.id,'main',NULL,0,'persistent',b.state,b.name,b.instructions,NULL,NULL,(SELECT cw.id FROM coding_workspaces cw WHERE cw.conversation_id=b.conversation_id AND cw.deleted_at_ms IS NULL ORDER BY cw.created_at_ms DESC LIMIT 1),b.model_connection_id,b.model_id,0,b.daily_token_budget,?2,?2 FROM bots b WHERE b.id=?3",
+                params![Uuid::new_v4().to_string(), now, bot_id],
             )?;
             let seed =
                 serde_json::json!([{ "type": "text", "text": BOT_ONBOARDING_MESSAGE }]).to_string();
@@ -5553,9 +5659,39 @@ impl Store {
             if !folder_exists {
                 return Err(StoreError(PROJECT_DELETED.into()));
             }
+            let target_state: Option<(String, String, String, String, Option<String>)> =
+                if let Some(target_id) = target.as_deref() {
+                    transaction
+                        .query_row(
+                            "SELECT title,content,status,scope,folder_id FROM memories WHERE id=?1",
+                            [target_id],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                        )
+                        .optional()?
+                } else {
+                    None
+                };
+            let target_hash = target_state
+                .as_ref()
+                .map(|(target_title, target_content, _, _, _)| {
+                    memory_content_hash(target_title, target_content)
+                });
+            let stale_reason = match target_state.as_ref() {
+                Some((_, _, status, _, _)) if status != "active" => {
+                    Some("The target memory is no longer active.")
+                }
+                Some((_, _, _, scope, target_folder))
+                    if scope != "project" || target_folder.as_deref() != Some(folder_id.as_str()) =>
+                {
+                    Some("The target memory is outside this proposal's folder.")
+                }
+                None if target.is_some() => Some("The target memory no longer exists."),
+                _ => None,
+            };
             let id = Uuid::new_v4().to_string();
+            let created_at_ms = now_ms();
             transaction.execute(
-                "INSERT INTO memory_proposals(id,bot_id,folder_id,action,target_memory_id,title,content,kind,retrieval_keys,entities_json,importance,confidence,evidence_quote,evidence_message_id,evidence_role,rationale,requires_owner,status,content_hash,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,'pending',?18,?19)",
+                "INSERT INTO memory_proposals(id,bot_id,folder_id,action,target_memory_id,title,content,kind,retrieval_keys,entities_json,importance,confidence,evidence_quote,evidence_message_id,evidence_role,rationale,requires_owner,status,content_hash,created_at_ms,target_hash,stale_reason) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,'pending',?18,?19,?20,?21)",
                 params![
                     id,
                     bot_id,
@@ -5575,7 +5711,9 @@ impl Store {
                     rationale,
                     requires_owner,
                     content_hash,
-                    now_ms()
+                    created_at_ms,
+                    target_hash,
+                    stale_reason
                 ],
             )?;
             let proposal = load_memory_proposal(&transaction, &id)?
@@ -5660,29 +5798,87 @@ impl Store {
             let Some(proposal) = load_memory_proposal(&transaction, &id)? else {
                 return Err(StoreError(MEMORY_PROPOSAL_NOT_FOUND.into()));
             };
+            if proposal.status == "expired" {
+                return Err(StoreError(MEMORY_PROPOSAL_EXPIRED.into()));
+            }
             if proposal.status != "pending" {
                 return Err(StoreError(MEMORY_PROPOSAL_RESOLVED.into()));
+            }
+            let now = now_ms();
+            if proposal.expires_at_ms.is_some_and(|expires_at_ms| expires_at_ms <= now) {
+                transaction.execute(
+                    "UPDATE memory_proposals SET status='expired',resolved_at_ms=?2,resolution_note='expired',stale_reason='The proposal expired before owner review.' WHERE id=?1 AND status='pending'",
+                    params![id, now],
+                )?;
+                transaction.commit()?;
+                return Err(StoreError(MEMORY_PROPOSAL_EXPIRED.into()));
+            }
+            if proposal.target_memory_id.is_none()
+                && matches!(proposal.action.as_str(), "supersede" | "merge")
+            {
+                set_memory_proposal_stale_tx(
+                    &transaction,
+                    &id,
+                    "The target memory no longer exists.",
+                )?;
+                transaction.commit()?;
+                return Err(StoreError(MEMORY_PROPOSAL_TARGET_MISSING.into()));
             }
             if proposal.requires_owner && !confirm_protected {
                 return Err(StoreError(MEMORY_PROPOSAL_NEEDS_CONFIRMATION.into()));
             }
             let mut supersede = None;
             if let Some(target_id) = proposal.target_memory_id.as_deref() {
-                let target: Option<(String, String, Option<String>, String)> = transaction
-                    .query_row(
-                        "SELECT status,scope,folder_id,evidence_role FROM memories WHERE id=?1",
-                        [target_id],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                    )
-                    .optional()?;
-                let Some((status, scope, folder_id, target_role)) = target else {
+                let target: Option<(String, String, String, String, Option<String>, String)> =
+                    transaction
+                        .query_row(
+                            "SELECT title,content,status,scope,folder_id,evidence_role FROM memories WHERE id=?1",
+                            [target_id],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+                        )
+                        .optional()?;
+                let Some((target_title, target_content, status, scope, folder_id, target_role)) = target else {
+                    set_memory_proposal_stale_tx(
+                        &transaction,
+                        &id,
+                        "The target memory no longer exists.",
+                    )?;
+                    transaction.commit()?;
                     return Err(StoreError(MEMORY_PROPOSAL_TARGET_MISSING.into()));
                 };
                 if status != "active" {
+                    set_memory_proposal_stale_tx(
+                        &transaction,
+                        &id,
+                        "The target memory is no longer active.",
+                    )?;
+                    transaction.commit()?;
                     return Err(StoreError(MEMORY_PROPOSAL_TARGET_SUPERSEDED.into()));
                 }
                 if scope != "project" || folder_id.as_deref() != Some(proposal.folder_id.as_str()) {
+                    set_memory_proposal_stale_tx(
+                        &transaction,
+                        &id,
+                        "The target memory is outside this proposal's folder.",
+                    )?;
+                    transaction.commit()?;
                     return Err(StoreError(MEMORY_PROPOSAL_TARGET_OUT_OF_SCOPE.into()));
+                }
+                let expected_target_hash: Option<String> = transaction.query_row(
+                    "SELECT target_hash FROM memory_proposals WHERE id=?1",
+                    [&id],
+                    |row| row.get(0),
+                )?;
+                if expected_target_hash.is_some_and(|expected| {
+                    expected != memory_content_hash(&target_title, &target_content)
+                }) {
+                    set_memory_proposal_stale_tx(
+                        &transaction,
+                        &id,
+                        "The target memory changed after this proposal was created.",
+                    )?;
+                    transaction.commit()?;
+                    return Err(StoreError(MEMORY_PROPOSAL_TARGET_CHANGED.into()));
                 }
                 // Assistant-derived evidence never displaces owner evidence,
                 // even when the owner applies it: the confirmation gate above is
@@ -5703,7 +5899,6 @@ impl Store {
                     },
                 ));
             }
-            let now = now_ms();
             let new_id = Uuid::new_v4().to_string();
             let content_hash = memory_content_hash(&proposal.title, &proposal.content);
             transaction.execute(
@@ -5733,11 +5928,33 @@ impl Store {
                 )?;
             }
             transaction.execute(
-                "UPDATE memory_proposals SET status='applied',resolved_at_ms=?2,resolution_note=?3 WHERE id=?1",
+                "UPDATE memory_proposals SET status='applied',resolved_at_ms=?2,resolution_note=?3,stale_reason=NULL WHERE id=?1",
                 params![id, now, format!("applied as memory {new_id}")],
             )?;
             transaction.commit()?;
             Ok(new_id)
+        })
+        .await
+    }
+
+    /// Record why a pending proposal's stored evidence could not be resolved.
+    /// The proposal remains pending so the owner can review or reject it.
+    pub async fn mark_memory_proposal_stale(
+        &self,
+        id: String,
+        reason: String,
+    ) -> Result<bool, StoreError> {
+        let reason = reason.trim().to_owned();
+        if reason.is_empty() || char_len(&reason) > 300 {
+            return Err(StoreError(
+                "A proposal stale reason must be 1 to 300 characters.".into(),
+            ));
+        }
+        self.call(move |connection| {
+            Ok(connection.execute(
+                "UPDATE memory_proposals SET stale_reason=?2 WHERE id=?1 AND status='pending'",
+                params![id, reason],
+            )? == 1)
         })
         .await
     }
@@ -5768,19 +5985,25 @@ impl Store {
         .await
     }
 
-    /// Mark pending proposals whose target vanished or is no longer active as
-    /// expired. Returns how many changed. Called from the bot maintenance pass
-    /// and on demand by the list route.
+    /// Mark proposals with stale targets without resolving them, so the owner
+    /// can still inspect the candidate and its evidence. Called by maintenance
+    /// and on demand by the proposal list route.
     pub async fn expire_memory_proposals(&self, bot_id: String) -> Result<u32, StoreError> {
         self.call(move |connection| {
             let changed = connection.execute(
-                "UPDATE memory_proposals SET status='expired',resolved_at_ms=?2,resolution_note='target_missing'
-                 WHERE bot_id=?1 AND status='pending'
-                   AND (target_memory_id IS NULL AND action IN ('supersede','merge')
-                        OR NOT EXISTS (SELECT 1 FROM memories m
-                                       WHERE m.id=memory_proposals.target_memory_id
-                                         AND m.status='active'))",
-                params![bot_id, now_ms()],
+                "UPDATE memory_proposals
+                 SET stale_reason=CASE
+                   WHEN target_memory_id IS NULL THEN 'The target memory no longer exists.'
+                   WHEN NOT EXISTS (SELECT 1 FROM memories m WHERE m.id=memory_proposals.target_memory_id AND m.status='active') THEN 'The target memory is no longer active.'
+                   ELSE 'The target memory is outside the proposal folder.'
+                 END
+                 WHERE bot_id=?1 AND status='pending' AND action IN ('supersede','merge')
+                   AND stale_reason IS NULL
+                   AND (target_memory_id IS NULL OR NOT EXISTS (
+                     SELECT 1 FROM memories m WHERE m.id=memory_proposals.target_memory_id
+                       AND m.status='active' AND m.scope='project' AND m.folder_id=memory_proposals.folder_id
+                   ))",
+                [bot_id],
             )?;
             Ok(changed as u32)
         })
@@ -6269,9 +6492,7 @@ impl Store {
     /// wake has cleared is not a problem anymore, and a wake that failed for
     /// another reason (a budget, a cancelled run) is not a connection
     /// problem at all.
-    pub async fn bots_with_provider_failures(
-        &self,
-    ) -> Result<Vec<(String, String)>, StoreError> {
+    pub async fn bots_with_provider_failures(&self) -> Result<Vec<(String, String)>, StoreError> {
         self.call(move |connection| {
             let mut statement = connection.prepare(
                 "SELECT bot_id,error_code FROM bot_wakes
@@ -7585,6 +7806,10 @@ impl Store {
                 params![conversation_id, branch_id],
                 row_conversation_summary,
             )?;
+            agent_memory::upsert_conversation_node(
+                &transaction, &conversation_id, &branch_id, record.through_message_id.as_deref(),
+                "Conversation summary", &record.summary, record.updated_at_ms,
+            )?;
             transaction.commit()?;
             Ok(SummaryUpdate::Written(record))
         })
@@ -7702,6 +7927,9 @@ impl Store {
                 "SELECT folder_id,summary,source_version,updated_at_ms,previous_summary,previous_updated_at_ms,rejected_updates FROM project_summaries WHERE folder_id=?1",
                 [&folder_id],
                 row_project_summary,
+            )?;
+            agent_memory::upsert_project_node(
+                &transaction, &folder_id, &record.summary, record.updated_at_ms,
             )?;
             transaction.commit()?;
             Ok(SummaryUpdate::Written(record))
@@ -8877,7 +9105,7 @@ impl Store {
             // appears in the Projects UI or a folder picker. It stays reachable
             // by id for memory reads and writes.
             let mut statement = connection.prepare(&format!(
-                "SELECT {FOLDER_COLUMNS} FROM folders WHERE bot_id IS NULL ORDER BY pinned DESC,name COLLATE NOCASE,id"
+                "SELECT {FOLDER_COLUMNS} FROM folders WHERE bot_id IS NULL AND NOT EXISTS(SELECT 1 FROM agents a WHERE a.folder_id=folders.id) ORDER BY pinned DESC,name COLLATE NOCASE,id"
             ))?;
             statement
                 .query_map([], row_folder)?
@@ -8904,6 +9132,9 @@ impl Store {
                 icon: DEFAULT_PROJECT_ICON.into(),
                 color: DEFAULT_PROJECT_COLOR.into(),
                 instructions: None,
+                bot_id: None,
+                agent_id: None,
+                group_id: None,
             };
             connection
                 .execute(
@@ -8958,7 +9189,7 @@ impl Store {
         self.call(|connection| {
             let transaction = connection.unchecked_transaction()?;
             let mut conversations_stmt = transaction.prepare("SELECT c.id,c.title,c.created_at_ms,c.updated_at_ms,c.selected_branch_id,c.archived,c.pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=c.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=c.id),c.instructions,c.model_web_search,c.memory_enabled,c.model_ui,c.model_plugins,c.title_is_manual FROM conversations c ORDER BY c.created_at_ms,c.id")?;
-            let conversations = conversations_stmt.query_map([], |row| Ok(PortableConversation { conversation:row_conversation(row)?,title_is_manual:row.get::<_,i64>(14)? != 0 }))?.collect::<Result<Vec<_>,_>>()?;
+            let mut conversations = conversations_stmt.query_map([], |row| Ok(PortableConversation { conversation:row_conversation(row)?,title_is_manual:row.get::<_,i64>(14)? != 0,agent_id:None,group_id:None }))?.collect::<Result<Vec<_>,_>>()?;
             drop(conversations_stmt);
             let mut branches_stmt = transaction.prepare("SELECT id,conversation_id,name,tip_message_id,created_at_ms,parent_branch_id,fork_message_id FROM branches ORDER BY created_at_ms,id")?;
             let branches = branches_stmt.query_map([], row_branch)?.collect::<Result<Vec<_>,_>>()?;
@@ -8966,17 +9197,25 @@ impl Store {
             let mut messages_stmt = transaction.prepare("SELECT id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms FROM messages ORDER BY created_at_ms,id")?;
             let messages = messages_stmt.query_map([], row_message)?.collect::<Result<Vec<_>,_>>()?;
             drop(messages_stmt);
-            let mut run_ids_stmt = transaction.prepare("SELECT id FROM runs ORDER BY created_at_ms,id")?;
+            let mut run_ids_stmt = transaction.prepare("SELECT id FROM runs WHERE status NOT IN ('queued','streaming') ORDER BY created_at_ms,id")?;
             let run_ids = run_ids_stmt.query_map([], |row| row.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
             drop(run_ids_stmt);
             let mut runs = Vec::with_capacity(run_ids.len());
             for run_id in run_ids { runs.push(load_run(&transaction, &run_id)?.ok_or_else(|| StoreError("Stored run disappeared during export.".into()))?); }
-            let mut events_stmt = transaction.prepare("SELECT event_json FROM run_events ORDER BY run_id,sequence")?;
+            let mut events_stmt = transaction.prepare("SELECT event_json FROM run_events WHERE run_id IN (SELECT id FROM runs WHERE status NOT IN ('queued','streaming')) ORDER BY run_id,sequence")?;
             let events = events_stmt.query_map([], |row| row.get::<_,String>(0))?.map(|row| serde_json::from_str(&row?).map_err(|_| rusqlite::Error::InvalidQuery)).collect::<Result<Vec<GenerationEvent>,_>>()?;
             drop(events_stmt);
             let mut folders_stmt = transaction.prepare(&format!("SELECT {FOLDER_COLUMNS} FROM folders ORDER BY name,id"))?;
-            let folders = folders_stmt.query_map([], row_folder)?.collect::<Result<Vec<_>,_>>()?;
+            let mut folders = folders_stmt.query_map([], row_folder)?.collect::<Result<Vec<_>,_>>()?;
             drop(folders_stmt);
+            let sections = portable::export_sections(&transaction)?;
+            for folder in &mut folders {
+                folder.bot_id = sections.bots.iter().find(|bot| bot.folder_id.as_deref() == Some(folder.id.as_str())).map(|bot| bot.id.clone());
+                folder.agent_id = sections.agents.iter().find(|agent| agent.folder_id.as_deref() == Some(folder.id.as_str())).map(|agent| agent.id.clone());
+            }
+            for portable in &mut conversations {
+                portable.agent_id = sections.agents.iter().find(|agent| agent.conversation_id.as_deref() == Some(portable.conversation.id.as_str())).map(|agent| agent.id.clone());
+            }
             let mut assignments_stmt = transaction.prepare("SELECT conversation_id,folder_id FROM conversation_folders ORDER BY conversation_id")?;
             let folder_assignments = assignments_stmt.query_map([], |row| Ok(FolderAssignment { conversation_id:row.get(0)?,folder_id:row.get(1)? }))?.collect::<Result<Vec<_>,_>>()?;
             drop(assignments_stmt);
@@ -9007,11 +9246,28 @@ impl Store {
             }) || runs
                 .iter()
                 .any(|run| run.project_instructions_snapshot.is_some());
-            // 7 is the evidence format: portable memory items carry
-            // `evidence_role`. It takes the highest precedence, so a bundle that
-            // contains any memory exports as 7 and formats 1-6 import the field
-            // as `unknown`.
-            let format_version = if !memories.is_empty() {
+            // Format 10 adds quarantined/autonomous memory; 9 adds episodic
+            // memory; 8 carries the owner-visible agent and task system. Each
+            // higher tier wins, while older bundles omit empty new sections.
+            let has_autonomous_memory = memories.iter().any(|memory| {
+                memory.origin == "autonomous" || memory.status == "quarantined"
+            });
+            let has_memory_hierarchy = !sections.episodes.is_empty() || !sections.summary_nodes.is_empty();
+            let has_agents = !sections.bots.is_empty()
+                || !sections.agents.is_empty()
+                || !sections.agent_messages.is_empty()
+                || !sections.agent_notes.is_empty()
+                || !sections.blackboard_entries.is_empty()
+                || !sections.task_groups.is_empty()
+                || !sections.task_items.is_empty()
+                || !sections.task_events.is_empty();
+            let format_version = if has_autonomous_memory {
+                10
+            } else if has_memory_hierarchy {
+                9
+            } else if has_agents {
+                8
+            } else if !memories.is_empty() {
                 7
             } else if has_project_data {
                 6
@@ -9022,7 +9278,15 @@ impl Store {
             } else {
                 4
             };
-            let data = ExportData { format_version,conversations,branches,messages,runs,events,folders,folder_assignments,memories,widget_snapshots };
+            let data = ExportData {
+                format_version, conversations, branches, messages, runs, events, folders,
+                folder_assignments, memories, widget_snapshots, bots:sections.bots,
+                agents:sections.agents, agent_messages:sections.agent_messages,
+                agent_notes:sections.agent_notes, blackboard_entries:sections.blackboard_entries,
+                task_groups:sections.task_groups, task_items:sections.task_items,
+                task_events:sections.task_events, episodes:sections.episodes,
+                summary_nodes:sections.summary_nodes,
+            };
             let sha256 = checksum(&data)?;
             Ok(ExportBundle { format_version,sha256,data })
         }).await
@@ -9069,9 +9333,17 @@ impl Store {
             if mode==ImportMode::Replace {
                 let active:i64=transaction.query_row("SELECT count(*) FROM runs WHERE status IN ('queued','streaming')",[],|row|row.get(0))?;
                 if active>0 { return Err(StoreError("Stop active generations before replacing local conversations.".into())); }
+                transaction.execute("DELETE FROM memory_embeddings",[])?;
+                transaction.execute("DELETE FROM memory_episodes",[])?;
+                transaction.execute("DELETE FROM memory_summary_nodes",[])?;
                 transaction.execute("DELETE FROM memories",[])?;
-                transaction.execute("DELETE FROM conversations",[])?;
-                transaction.execute("DELETE FROM folders",[])?;
+                transaction.execute("DELETE FROM agent_messages",[])?;
+                transaction.execute("DELETE FROM agent_notes",[])?;
+                transaction.execute("DELETE FROM blackboard_entries",[])?;
+                transaction.execute("DELETE FROM task_groups",[])?;
+                transaction.execute("DELETE FROM agents WHERE parent_agent_id IS NOT NULL",[])?;
+                transaction.execute("DELETE FROM conversations WHERE id NOT IN (SELECT conversation_id FROM bots)",[])?;
+                transaction.execute("DELETE FROM folders WHERE bot_id IS NULL",[])?;
             }
             let mut folder_ids=read_id_set(&transaction,"folders")?;
             let mut folder_map=HashMap::new();
@@ -9185,13 +9457,21 @@ impl Store {
                 } else {
                     "unknown"
                 };
-                transaction.execute("INSERT INTO memories(id,scope,folder_id,kind,title,content,retrieval_keys,confidence,importance,sensitivity,pinned,origin,status,valid_from_ms,valid_to_ms,superseded_by,source_conversation_id,source_message_id,source_run_id,source_label,source_excerpt,created_at_ms,updated_at_ms,last_used_at_ms,use_count,user_edited,content_hash,evidence_role) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,NULL,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)",params![memory_map[&memory.id],memory.scope,folder_id,memory.kind,memory.title,memory.content,memory.retrieval_keys,memory.confidence,memory.importance,memory.sensitivity,i64::from(memory.pinned),memory.origin,memory.status,memory.valid_from_ms,memory.valid_to_ms,source_conversation_id,source_message_id,source_run_id,memory.source_label,memory.source_excerpt,memory.created_at_ms,memory.updated_at_ms,memory.last_used_at_ms,memory.use_count,i64::from(memory.user_edited),content_hash,evidence_role])?;
+                let origin = if format_version < 10 && memory.origin == "autonomous" { "manual" } else { &memory.origin };
+                let status = if format_version < 10 && memory.status == "quarantined" { "active" } else { &memory.status };
+                transaction.execute("INSERT INTO memories(id,scope,folder_id,kind,title,content,retrieval_keys,confidence,importance,sensitivity,pinned,origin,status,valid_from_ms,valid_to_ms,superseded_by,source_conversation_id,source_message_id,source_run_id,source_label,source_excerpt,created_at_ms,updated_at_ms,last_used_at_ms,use_count,user_edited,content_hash,evidence_role) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,NULL,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)",params![memory_map[&memory.id],memory.scope,folder_id,memory.kind,memory.title,memory.content,memory.retrieval_keys,memory.confidence,memory.importance,memory.sensitivity,i64::from(memory.pinned),origin,status,memory.valid_from_ms,memory.valid_to_ms,source_conversation_id,source_message_id,source_run_id,memory.source_label,memory.source_excerpt,memory.created_at_ms,memory.updated_at_ms,memory.last_used_at_ms,memory.use_count,i64::from(memory.user_edited),content_hash,evidence_role])?;
                 insert_memory_entities(&transaction,&memory_map[&memory.id],&memory.entities)?;
             }
             for memory in &data.memories {
                 if let Some(target) = memory.superseded_by.as_ref().and_then(|id| memory_map.get(id)) {
                     transaction.execute("UPDATE memories SET superseded_by=?2 WHERE id=?1",params![memory_map[&memory.id],target])?;
                 }
+            }
+            if format_version >= 8 {
+                portable::import_sections(
+                    &transaction, &data, format_version, &folder_map, &conversation_map,
+                    &message_map, &run_map, &mut preview,
+                )?;
             }
             for snapshot in &data.widget_snapshots {
                 let Some(message_id) = message_map.get(&snapshot.message_id) else {
@@ -11052,9 +11332,31 @@ impl Store {
                 transaction.execute("UPDATE conversations SET title=substr(?2,1,80) WHERE id=?1 AND title='New conversation' AND title_is_manual=0", params![request.conversation_id, title_candidate])?;
             }
             let run_id = Uuid::new_v4().to_string();
+            let agent_id: Option<String> = transaction.query_row(
+                "SELECT id FROM agents WHERE conversation_id=?1 OR bot_id=(SELECT id FROM bots WHERE conversation_id=?1) LIMIT 1",
+                [&request.conversation_id], |row| row.get(0),
+            ).optional()?;
+            let task_item: Option<(String, String)> = if let Some(agent_id) = agent_id.as_deref() {
+                let is_child: bool = transaction.query_row(
+                    "SELECT parent_agent_id IS NOT NULL FROM agents WHERE id=?1", [agent_id], |row| row.get(0),
+                )?;
+                if is_child {
+                    transaction.query_row(
+                        "SELECT id,group_id FROM task_items WHERE assignee_agent_id=?1 AND state='queued' ORDER BY created_at_ms,id LIMIT 1",
+                        [agent_id], |row| Ok((row.get(0)?,row.get(1)?)),
+                    ).optional()?
+                } else { None }
+            } else { None };
+            let task_item_id = task_item.as_ref().map(|(id,_)| id.clone());
+            if let (Some(_), Some((item_id, _))) = (agent_id.as_deref(), task_item.as_ref()) {
+                transaction.execute("UPDATE task_items SET state='running',attempts=attempts+1,updated_at_ms=?2 WHERE id=?1 AND state='queued'", params![item_id,now])?;
+            }
             let (instructions_snapshot, project_instructions_snapshot) =
                 instruction_snapshots(&transaction, &request.conversation_id)?;
-            transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,project_instructions_snapshot,thinking_level,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?9,?10,?10)", params![run_id, request.conversation_id, branch_id, message_id, request.model_connection_id, request.model_id,instructions_snapshot,project_instructions_snapshot,thinking_level,now])?;
+            transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,agent_id,task_item_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,project_instructions_snapshot,thinking_level,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'queued',0,'','',0,?9,?10,?11,?12,?12)", params![run_id, request.conversation_id, branch_id, agent_id, task_item_id, message_id, request.model_connection_id, request.model_id,instructions_snapshot,project_instructions_snapshot,thinking_level,now])?;
+            if let (Some(agent_id), Some((item_id, group_id))) = (agent_id.as_deref(), task_item.as_ref()) {
+                transaction.execute("INSERT INTO task_events(id,group_id,item_id,agent_id,kind,body,run_id,created_at_ms) VALUES(?1,?2,?3,?4,'started','Agent run started.',?5,?6)", params![Uuid::new_v4().to_string(),group_id,item_id,agent_id,run_id,now])?;
+            }
             for evidence_id in &request.evidence_ids {
                 transaction.execute("INSERT INTO run_evidence(run_id,conversation_id,evidence_id) VALUES(?1,?2,?3)", params![run_id,request.conversation_id,evidence_id])?;
             }
@@ -11073,12 +11375,27 @@ impl Store {
     }
 
     pub async fn append_event(&self, event: GenerationEvent) -> Result<AppendResult, StoreError> {
+        self.append_event_with_parts(event, Vec::new()).await
+    }
+
+    /// Append one generation event and commit the run's assistant message with
+    /// the run's pending message parts.
+    ///
+    /// A completed run's document and coding cards are parts of its assistant
+    /// message. Flushing them in a later transaction lets a client that reads
+    /// the transcript the moment the run ends see a message without its cards,
+    /// so the parts are committed with the message instead.
+    pub async fn append_event_with_parts(
+        &self,
+        event: GenerationEvent,
+        parts: Vec<serde_json::Value>,
+    ) -> Result<AppendResult, StoreError> {
         if event.version != GENERATION_EVENT_VERSION || event.sequence == 0 {
             return Err(StoreError(
                 "Unsupported or invalid generation event.".into(),
             ));
         }
-        self.call(move |connection| append_event_tx(connection, event))
+        self.call(move |connection| append_event_tx(connection, event, &parts))
             .await
     }
 
@@ -11973,12 +12290,12 @@ impl Store {
         run_id: String,
         part: serde_json::Value,
     ) -> Result<bool, StoreError> {
-        let part_type = part
-            .get("type")
-            .and_then(serde_json::Value::as_str)
-            .filter(|kind| matches!(*kind, "coding_result" | "coding_artifact"))
-            .ok_or_else(|| StoreError("A coding part must carry a known type.".into()))?
-            .to_owned();
+        if !matches!(
+            part.get("type").and_then(serde_json::Value::as_str),
+            Some("coding_result" | "coding_artifact")
+        ) {
+            return Err(StoreError("A coding part must carry a known type.".into()));
+        }
         let encoded = serde_json::to_string(&part)
             .map_err(|_| StoreError("The coding part could not be encoded.".into()))?;
         if encoded.len() > MAX_CODING_RESULT_PART_BYTES {
@@ -12007,30 +12324,10 @@ impl Store {
             // One card per completed coding call and one card per captured
             // artifact; a repeated flush is a no-op. The artifact identity is
             // its row id; the result identity is the M003 signature.
-            let artifact_identity = part.get("artifact_id").cloned();
-            let duplicate = parts.iter().any(|existing| {
-                if existing.get("type").and_then(serde_json::Value::as_str) != Some(part_type.as_str()) {
-                    return false;
-                }
-                if part_type == "coding_artifact" {
-                    existing.get("artifact_id").cloned() == artifact_identity
-                } else {
-                    (
-                        existing.get("workspace_id").cloned(),
-                        existing.get("elapsed_seconds").cloned(),
-                        existing.get("summary").cloned(),
-                    ) == (
-                        part.get("workspace_id").cloned(),
-                        part.get("elapsed_seconds").cloned(),
-                        part.get("summary").cloned(),
-                    )
-                }
-            });
-            if duplicate {
+            if !push_unique_part(&mut parts, part) {
                 transaction.commit()?;
                 return Ok(false);
             }
-            parts.push(part);
             let updated = serde_json::Value::Array(parts).to_string();
             transaction.execute(
                 "UPDATE messages SET content_json=?2 WHERE id=(SELECT tip_message_id FROM branches WHERE id=?1)",
@@ -12081,16 +12378,11 @@ impl Store {
                 Ok(serde_json::Value::Array(parts)) => parts,
                 _ => return Err(StoreError("The assistant message is not a part list.".into())),
             };
-            let attachment_id = part.get("attachment_id").cloned();
-            let duplicate = parts.iter().any(|existing| {
-                existing.get("type").and_then(serde_json::Value::as_str) == Some("document")
-                    && existing.get("attachment_id").cloned() == attachment_id
-            });
-            if duplicate {
+            // The identity is the attachment id, so a repeated flush is a no-op.
+            if !push_unique_part(&mut parts, part) {
                 transaction.commit()?;
                 return Ok(false);
             }
-            parts.push(part);
             let updated = serde_json::Value::Array(parts).to_string();
             transaction.execute(
                 "UPDATE messages SET content_json=?2 WHERE id=(SELECT tip_message_id FROM branches WHERE id=?1)",
@@ -12712,6 +13004,34 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
                 .execute_batch(include_str!("../migrations/0039_bot_mcp_capabilities.sql"))?;
             migrated = 39;
         }
+        if migrated == 39 {
+            transaction.execute_batch(include_str!(
+                "../migrations/0040_agents_groups_and_work_items.sql"
+            ))?;
+            migrated = 40;
+        }
+        if migrated == 40 {
+            transaction.execute_batch(include_str!(
+                "../migrations/0041_agent_delegation_and_wakes.sql"
+            ))?;
+            migrated = 41;
+        }
+        if migrated == 41 {
+            transaction.execute_batch(include_str!(
+                "../migrations/0042_lead_autonomy_and_lifecycle.sql"
+            ))?;
+            migrated = 42;
+        }
+        if migrated == 42 {
+            transaction.execute_batch(include_str!("../migrations/0043_agent_memory.sql"))?;
+            migrated = 43;
+        }
+        if migrated == 43 {
+            transaction.execute_batch(include_str!(
+                "../migrations/0044_agent_grants_and_quarantine.sql"
+            ))?;
+            migrated = 44;
+        }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
                 "No migration path exists for this database schema.".into(),
@@ -12889,6 +13209,7 @@ fn max_event_bytes(event: &GenerationEventKind) -> usize {
 fn append_event_tx(
     connection: &mut Connection,
     event: GenerationEvent,
+    extra_parts: &[serde_json::Value],
 ) -> Result<AppendResult, StoreError> {
     if event.run_id.is_empty() || event.run_id.len() > 128 {
         return Err(StoreError("Invalid run identifier.".into()));
@@ -13028,6 +13349,7 @@ fn append_event_tx(
                     &checkpoint_reasoning,
                     gaps,
                     None,
+                    extra_parts,
                 )?;
             }
             GenerationEventKind::Failed { code, message }
@@ -13043,6 +13365,7 @@ fn append_event_tx(
                     &checkpoint_reasoning,
                     &[],
                     Some((code, message)),
+                    &[],
                 )?;
             }
             _ => {}
@@ -13060,6 +13383,9 @@ fn append_event_tx(
                 now_ms()
             ],
         )?;
+    }
+    if terminal && matches!(&event.event, GenerationEventKind::Completed { .. }) {
+        let _ = agent_memory::insert_chat_episode(&transaction, &event.run_id, now_ms())?;
     }
     transaction.commit()?;
     let run = load_run(connection, &event.run_id)?
@@ -13251,6 +13577,40 @@ fn cited_memory_item_ids(text: &str, snapshot: &MemorySnapshot) -> Vec<String> {
     cited
 }
 
+/// Push one message part unless the message already carries it.
+///
+/// The identity of a part is its attachment, its artifact row or its result
+/// signature, so flushing the same card twice is a no-op.
+fn push_unique_part(parts: &mut Vec<serde_json::Value>, part: serde_json::Value) -> bool {
+    let Some(part_type) = part.get("type").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    let duplicate = parts.iter().any(|existing| {
+        if existing.get("type").and_then(serde_json::Value::as_str) != Some(part_type) {
+            return false;
+        }
+        match part_type {
+            "document" => {
+                existing.get("attachment_id").cloned() == part.get("attachment_id").cloned()
+            }
+            "coding_artifact" => {
+                existing.get("artifact_id").cloned() == part.get("artifact_id").cloned()
+            }
+            // A coding result has no row id of its own. Two turns in the
+            // same workspace can finish inside the same rounded second and
+            // report the same summary, so a field signature would collapse
+            // two real results into one card. Full equality keeps both and
+            // still drops the identical re-flush of one card.
+            _ => existing == &part,
+        }
+    });
+    if duplicate {
+        return false;
+    }
+    parts.push(part);
+    true
+}
+
 fn commit_assistant_message(
     transaction: &rusqlite::Transaction<'_>,
     run_id: &str,
@@ -13259,6 +13619,7 @@ fn commit_assistant_message(
     reasoning: &str,
     gaps: &[String],
     incomplete: Option<(&str, &str)>,
+    extra_parts: &[serde_json::Value],
 ) -> Result<(), StoreError> {
     let (conversation_id, branch_id, parent_id, memory_snapshot, run_started_at): (
         String,
@@ -13394,6 +13755,23 @@ fn commit_assistant_message(
         {
             parts.push(part);
         }
+    }
+    // The run's pending cards belong to this message. They are committed with
+    // it, so a reader that fetches the transcript the moment the run ends sees
+    // the cards instead of a message that is still being written.
+    for part in extra_parts {
+        let Some(part_type) = part.get("type").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if !matches!(part_type, "document" | "coding_result" | "coding_artifact") {
+            continue;
+        }
+        let encoded = serde_json::to_string(part)
+            .map_err(|_| StoreError("The message part could not be encoded.".into()))?;
+        if encoded.len() > MAX_CODING_RESULT_PART_BYTES {
+            continue;
+        }
+        push_unique_part(&mut parts, part.clone());
     }
     let content_json = serde_json::Value::Array(parts).to_string();
     transaction.execute("INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES(?1,?2,?3,?4,'assistant',?5,?6)", params![message_id, conversation_id, branch_id, parent_id, content_json, now])?;
@@ -15126,7 +15504,7 @@ fn sanitize_widget_parts(content_json: &str, format_version: u32) -> (String, us
 }
 
 fn validate_export(bundle: &ExportBundle) -> Result<ImportPreview, StoreError> {
-    if !matches!(bundle.format_version, 1..=7)
+    if !matches!(bundle.format_version, 1..=10)
         || bundle.data.format_version != bundle.format_version
     {
         return Err(StoreError("Unsupported export format version.".into()));
@@ -15146,7 +15524,20 @@ fn validate_export(bundle: &ExportBundle) -> Result<ImportPreview, StoreError> {
         dropped_widget_snapshots: 0,
         dropped_widgets: 0,
         existing_id_conflicts: 0,
+        bots: 0,
+        agents: 0,
+        leads: 0,
+        subagents: 0,
+        agent_messages: 0,
+        agent_notes: 0,
+        blackboard_entries: 0,
+        task_groups: 0,
+        task_items: 0,
+        unowned_agents: 0,
+        archived_ephemeral: 0,
+        archived_overflow: 0,
     };
+    portable::validate_sections(bundle, &mut preview)?;
     if preview.conversations > 10_000
         || preview.branches > 100_000
         || preview.messages > 100_000
@@ -15578,6 +15969,9 @@ fn row_folder(row: &rusqlite::Row<'_>) -> rusqlite::Result<FolderRecord> {
         icon: row.get(5)?,
         color: row.get(6)?,
         instructions: row.get(7)?,
+        bot_id: None,
+        agent_id: None,
+        group_id: None,
     })
 }
 
@@ -15645,7 +16039,7 @@ fn bot_select(where_clause: &str, order: &str) -> String {
 const BOT_WAKE_COLUMNS: &str = "id,bot_id,trigger,reason,state,scheduled_for_ms,claimed_at_ms,started_at_ms,heartbeat_at_ms,finished_at_ms,run_id,error_code,error_message,created_at_ms,lease_token,productive";
 
 /// The proposal columns, in the exact order `row_memory_proposal` reads them.
-const MEMORY_PROPOSAL_COLUMNS: &str = "id,bot_id,folder_id,action,target_memory_id,title,content,kind,retrieval_keys,entities_json,importance,confidence,evidence_quote,evidence_message_id,evidence_role,rationale,requires_owner,status,content_hash,created_at_ms,resolved_at_ms,resolution_note";
+const MEMORY_PROPOSAL_COLUMNS: &str = "id,bot_id,folder_id,action,target_memory_id,title,content,kind,retrieval_keys,entities_json,importance,confidence,evidence_quote,evidence_message_id,evidence_role,rationale,requires_owner,status,content_hash,created_at_ms,resolved_at_ms,resolution_note,expires_at_ms,stale_reason";
 
 fn row_memory_proposal(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryProposal> {
     let entities_json: String = row.get(9)?;
@@ -15672,6 +16066,8 @@ fn row_memory_proposal(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryPropos
         created_at_ms: row.get(19)?,
         resolved_at_ms: row.get(20)?,
         resolution_note: row.get(21)?,
+        expires_at_ms: row.get(22)?,
+        stale_reason: row.get(23)?,
     })
 }
 
@@ -15686,6 +16082,18 @@ fn load_memory_proposal(
             row_memory_proposal,
         )
         .optional()?)
+}
+
+fn set_memory_proposal_stale_tx(
+    transaction: &rusqlite::Transaction<'_>,
+    id: &str,
+    reason: &str,
+) -> Result<(), StoreError> {
+    transaction.execute(
+        "UPDATE memory_proposals SET stale_reason=?2 WHERE id=?1 AND status='pending'",
+        params![id, reason],
+    )?;
+    Ok(())
 }
 
 /// The continuity columns, in the exact order `row_bot_memory_state` reads them.
@@ -16451,6 +16859,22 @@ mod tests {
             .id
     }
 
+    /// The parts of the conversation's last assistant message.
+    async fn assistant_parts(store: &Store, conversation_id: &str) -> Vec<serde_json::Value> {
+        let conversation = store
+            .get_conversation(conversation_id.into())
+            .await
+            .unwrap()
+            .unwrap();
+        let message = conversation
+            .messages
+            .into_iter()
+            .rev()
+            .find(|message| message.role == "assistant")
+            .expect("the completed run stored an assistant message");
+        serde_json::from_str(&message.content_json).unwrap()
+    }
+
     fn widget_snapshot_fixture(message_id: &str, widget_id: &str) -> NewWidgetSnapshot {
         NewWidgetSnapshot {
             message_id: message_id.into(),
@@ -16532,6 +16956,126 @@ mod tests {
                 0o700
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_completed_run_commits_its_pending_cards_with_the_assistant_message() {
+        let (_dir, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let started = begin(&store, &conversation.id).await;
+        let document = serde_json::json!({
+            "type": "document",
+            "attachment_id": "attachment-a",
+            "library_asset_id": "library-a",
+            "name": "report.docx",
+            "media_type": "application/octet-stream",
+            "bytes": 12,
+            "format": "docx",
+            "title": "Report",
+            "warnings": [],
+        });
+        store
+            .append_event_with_parts(
+                event(
+                    &started.run.id,
+                    1,
+                    GenerationEventKind::Completed {
+                        finish_reason: Some("stop".into()),
+                        final_text: Some("done".into()),
+                        research_paper: None,
+                        gaps: vec![],
+                    },
+                ),
+                vec![document.clone()],
+            )
+            .await
+            .unwrap();
+        // The card is part of the message the run committed, so a reader that
+        // fetches the transcript the moment the run ends already sees it.
+        let parts = assistant_parts(&store, &conversation.id).await;
+        assert!(
+            parts.contains(&document),
+            "the committed message carries the pending card"
+        );
+        // The backstop flush of a card the message already carries is a no-op.
+        assert!(
+            !store
+                .append_document_part(started.run.id.clone(), document.clone())
+                .await
+                .unwrap()
+        );
+        let parts = assistant_parts(&store, &conversation.id).await;
+        assert_eq!(
+            parts.iter().filter(|part| *part == &document).count(),
+            1,
+            "the card is not written twice"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_coding_results_in_one_run_are_both_kept() {
+        let (_dir, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let started = begin(&store, &conversation.id).await;
+        // Two coding turns in the same workspace that finish inside the same
+        // rounded second and report the same summary are still two results.
+        // The card identity must not collapse them into one.
+        let first = serde_json::json!({
+            "type": "coding_result",
+            "workspace_id": "workspace-a",
+            "workspace_title": "Repo",
+            "summary": "Ran the tests",
+            "changed_files": ["src/a.rs"],
+            "changed_files_total": 1,
+            "artifacts": [],
+            "elapsed_seconds": 2,
+            "warnings": [],
+        });
+        let second = serde_json::json!({
+            "type": "coding_result",
+            "workspace_id": "workspace-a",
+            "workspace_title": "Repo",
+            "summary": "Ran the tests",
+            "changed_files": ["src/b.rs"],
+            "changed_files_total": 1,
+            "artifacts": [],
+            "elapsed_seconds": 2,
+            "warnings": [],
+        });
+        store
+            .append_event_with_parts(
+                event(
+                    &started.run.id,
+                    1,
+                    GenerationEventKind::Completed {
+                        finish_reason: Some("stop".into()),
+                        final_text: Some("done".into()),
+                        research_paper: None,
+                        gaps: vec![],
+                    },
+                ),
+                vec![first.clone(), second.clone()],
+            )
+            .await
+            .unwrap();
+        let parts = assistant_parts(&store, &conversation.id).await;
+        assert!(
+            parts.contains(&first) && parts.contains(&second),
+            "both coding results are kept, got {parts:?}"
+        );
+        // The backstop flush of a card the message already carries is a no-op.
+        assert!(
+            !store
+                .append_coding_part(started.run.id.clone(), first.clone())
+                .await
+                .unwrap()
+        );
+        let parts = assistant_parts(&store, &conversation.id).await;
+        assert_eq!(
+            parts.iter().filter(|part| *part == &first).count(),
+            1,
+            "the card is not written twice"
+        );
     }
 
     #[tokio::test]
@@ -16740,6 +17284,28 @@ mod tests {
             reopened.deep_research_deadline_seconds().await.unwrap(),
             3_600
         );
+    }
+
+    #[tokio::test]
+    async fn search_truthfulness_settings_default_on_and_persist() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory
+            .path()
+            .join("search-truthfulness-settings.sqlite3");
+        let store = Store::open(path.clone()).await.unwrap();
+        assert!(store.web_search_degraded_fallback().await.unwrap());
+        assert!(store.web_search_allow_unlisted_fetch().await.unwrap());
+
+        store.set_web_search_degraded_fallback(false).await.unwrap();
+        store
+            .set_web_search_allow_unlisted_fetch(false)
+            .await
+            .unwrap();
+        drop(store);
+
+        let reopened = Store::open(path).await.unwrap();
+        assert!(!reopened.web_search_degraded_fallback().await.unwrap());
+        assert!(!reopened.web_search_allow_unlisted_fetch().await.unwrap());
     }
 
     #[tokio::test]
@@ -20715,7 +21281,7 @@ mod tests {
             .unwrap()
             .id
             .clone();
-        source
+        let in_flight = source
             .regenerate_message(
                 assistant_id,
                 "connection-id-only".into(),
@@ -20724,8 +21290,16 @@ mod tests {
             )
             .await
             .unwrap();
-        // The in-flight source run is exported but must recover as interrupted in a new instance.
+        // Live run state is local; only terminal run history is portable.
         let bundle = source.export_bundle().await.unwrap();
+        assert!(bundle.data.runs.iter().all(|run| run.id != in_flight.id));
+        assert!(
+            bundle
+                .data
+                .events
+                .iter()
+                .all(|event| event.run_id != in_flight.id)
+        );
         assert_eq!(validate_export(&bundle).unwrap().messages, 2);
         let (_target_dir, target) = new_store().await;
         let preview = target
@@ -20748,12 +21322,19 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(restored.branches.len(), 2);
-        let runs = target
-            .latest_run_for_conversation(original_id.clone())
+        assert!(
+            target
+                .latest_run_for_conversation(original_id.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let restored_terminal = target
+            .get_run(bundle.data.runs[0].id.clone())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(runs.status, RunStatus::Interrupted);
+        assert_eq!(restored_terminal.status, RunStatus::Completed);
         let main_branch = restored
             .branches
             .iter()
@@ -22327,21 +22908,104 @@ mod tests {
             .await
             .unwrap();
         store.delete_memory(target.id.clone()).await.unwrap();
-        // The target is gone, so the proposal expires rather than applying.
+        // A missing target is recorded, but the proposal stays reviewable.
         assert_eq!(
             store.expire_memory_proposals(bot.id.clone()).await.unwrap(),
             1
         );
-        let expired = store.memory_proposal(pending.id).await.unwrap().unwrap();
-        assert_eq!(expired.status, "expired");
-        assert_eq!(expired.resolution_note.as_deref(), Some("target_missing"));
+        let stale = store.memory_proposal(pending.id).await.unwrap().unwrap();
+        assert_eq!(stale.status, "pending");
+        assert_eq!(
+            stale.stale_reason.as_deref(),
+            Some("The target memory no longer exists.")
+        );
         assert_eq!(
             store
-                .apply_memory_proposal(expired.id, false, "owner".into())
+                .apply_memory_proposal(stale.id, false, "owner".into())
                 .await
                 .unwrap_err()
                 .0,
-            MEMORY_PROPOSAL_RESOLVED
+            MEMORY_PROPOSAL_TARGET_MISSING
+        );
+    }
+
+    #[tokio::test]
+    async fn changed_targets_and_expired_proposals_are_typed_and_reviewable() {
+        let (_directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Ada".into())).await.unwrap();
+        let target = store
+            .create_memory(memory_input(
+                "project",
+                Some(&bot.folder_id),
+                "fact",
+                "Before edit",
+                "The original target text.",
+                false,
+            ))
+            .await
+            .unwrap();
+        let stale = store
+            .create_memory_proposal(proposal(&bot, "merge", Some(&target.id), "Candidate merge"))
+            .await
+            .unwrap();
+        store
+            .call({
+                let target_id = target.id.clone();
+                move |connection| {
+                    connection.execute(
+                        "UPDATE memories SET title='After edit',content='Changed target text.' WHERE id=?1",
+                        [target_id],
+                    )?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .apply_memory_proposal(stale.id.clone(), false, "owner".into())
+                .await
+                .unwrap_err()
+                .0,
+            MEMORY_PROPOSAL_TARGET_CHANGED
+        );
+        let stale = store.memory_proposal(stale.id).await.unwrap().unwrap();
+        assert_eq!(stale.status, "pending");
+        assert_eq!(
+            stale.stale_reason.as_deref(),
+            Some("The target memory changed after this proposal was created.")
+        );
+
+        let expired = store
+            .create_memory_proposal(proposal(&bot, "promote", None, "Expired candidate"))
+            .await
+            .unwrap();
+        store
+            .call({
+                let id = expired.id.clone();
+                move |connection| {
+                    connection.execute(
+                        "UPDATE memory_proposals SET expires_at_ms=?2 WHERE id=?1",
+                        params![id, now_ms().saturating_sub(1)],
+                    )?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .apply_memory_proposal(expired.id.clone(), false, "owner".into())
+                .await
+                .unwrap_err()
+                .0,
+            MEMORY_PROPOSAL_EXPIRED
+        );
+        let expired = store.memory_proposal(expired.id).await.unwrap().unwrap();
+        assert_eq!(expired.status, "expired");
+        assert_eq!(
+            expired.stale_reason.as_deref(),
+            Some("The proposal expired before owner review.")
         );
     }
 
@@ -22562,6 +23226,19 @@ mod tests {
                     ..Default::default()
                 }),
             )
+            .await
+            .unwrap();
+        store
+            .append_event(event(
+                &started.run.id,
+                1,
+                GenerationEventKind::Completed {
+                    finish_reason: Some("stop".into()),
+                    final_text: None,
+                    research_paper: None,
+                    gaps: vec![],
+                },
+            ))
             .await
             .unwrap();
         let bundle = store.export_bundle().await.unwrap();
@@ -24371,11 +25048,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(started.run.thinking_level.as_deref(), Some("high"));
+        store
+            .append_event(event(
+                &started.run.id,
+                1,
+                GenerationEventKind::Completed {
+                    finish_reason: Some("stop".into()),
+                    final_text: None,
+                    research_paper: None,
+                    gaps: vec![],
+                },
+            ))
+            .await
+            .unwrap();
 
         let bundle = store.export_bundle().await.unwrap();
         assert_eq!(bundle.data.runs[0].thinking_level.as_deref(), Some("high"));
 
-        store.cancel_run(started.run.id).await.unwrap();
         let defaulted = start_fixture_run(&store, &conversation.id).await;
         assert_eq!(defaulted.thinking_level, None);
         store.cancel_run(defaulted.id).await.unwrap();
@@ -24592,6 +25281,19 @@ mod tests {
             .await
             .unwrap();
         let run = start_fixture_run(&source, &conversation.id).await;
+        source
+            .append_event(event(
+                &run.id,
+                1,
+                GenerationEventKind::Completed {
+                    finish_reason: Some("stop".into()),
+                    final_text: None,
+                    research_paper: None,
+                    gaps: vec![],
+                },
+            ))
+            .await
+            .unwrap();
 
         let bundle = source.export_bundle().await.unwrap();
         assert_eq!(bundle.format_version, 6);
@@ -24706,6 +25408,19 @@ mod tests {
             .await
             .unwrap();
         let run = start_fixture_run(&source, &conversation.id).await;
+        source
+            .append_event(event(
+                &run.id,
+                1,
+                GenerationEventKind::Completed {
+                    finish_reason: Some("stop".into()),
+                    final_text: None,
+                    research_paper: None,
+                    gaps: vec![],
+                },
+            ))
+            .await
+            .unwrap();
         let bundle = source.export_bundle().await.unwrap();
         assert_eq!(bundle.format_version, 6);
 

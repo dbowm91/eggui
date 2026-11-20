@@ -74,6 +74,7 @@ pub(crate) async fn tick(
     // settled wake is visible before anything new is claimed, and the task work
     // below keeps priority in the start phase.
     crate::bots::wakes::reconcile(state).await;
+    crate::agents::reconcile(state).await;
     if now_ms().saturating_sub(*last_maintenance) >= MAINTENANCE_INTERVAL_MS {
         maintenance(state).await;
         *last_maintenance = now_ms();
@@ -83,11 +84,27 @@ pub(crate) async fn tick(
     // this pass can start in the same tick.
     if now_ms().saturating_sub(*last_bot_maintenance) >= BOT_MAINTENANCE_INTERVAL_MS {
         crate::bots::maintain(state).await;
+        crate::agents::maintain(state).await;
+        let now = now_ms();
+        let notices = state
+            .store
+            .claim_proposal_expiry_notices(now, 200)
+            .await
+            .unwrap_or_default();
+        let expired = state
+            .store
+            .expire_due_memory_proposals(now)
+            .await
+            .unwrap_or_default();
+        if !notices.is_empty() || !expired.is_empty() {
+            state.workspace_notify.notify_waiters();
+        }
         *last_bot_maintenance = now_ms();
     }
     start_due(state).await;
     // At most one bot wake per tick, after every due task had its chance.
     crate::bots::wakes::start_due(state).await;
+    crate::agents::start_due(state).await;
     Ok(())
 }
 
@@ -96,6 +113,7 @@ pub(crate) async fn tick(
 pub(crate) async fn recover(state: &AppState) -> Result<(), String> {
     reconcile_running(state).await;
     crate::bots::wakes::reconcile(state).await;
+    crate::agents::reconcile(state).await;
     let running: Vec<String> = state
         .store
         .running_scheduled_task_runs()

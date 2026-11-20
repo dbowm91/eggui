@@ -579,12 +579,8 @@ pub(crate) async fn stop_bot(
             // Questions M001: the stopped run releases the question it was
             // waiting on.
             state.questions.cancel_run(&run.id);
-            wakes::finish_for_run(
-                &state,
-                &run.id,
-                &eggui_core::GenerationEventKind::Cancelled,
-            )
-            .await;
+            wakes::finish_for_run(&state, &run.id, &eggui_core::GenerationEventKind::Cancelled)
+                .await;
             changed(&state);
             match state.store.get_bot(id).await {
                 Ok(Some(bot)) => Json(decorated(&state, bot).await).into_response(),
@@ -931,8 +927,8 @@ pub(crate) async fn bot_continuity(
 }
 
 /// `GET /api/v1/bots/{id}/memory-proposals?status=pending` — the owner's review
-/// queue. `expire` runs first so a proposal whose target was deleted is shown as
-/// expired rather than offering an apply that cannot succeed.
+/// queue. Stale targets are annotated before listing, but remain pending so the
+/// owner can inspect or reject the proposal.
 #[derive(Deserialize, Default)]
 pub(crate) struct MemoryProposalQuery {
     #[serde(default)]
@@ -1063,6 +1059,16 @@ pub(crate) async fn apply_memory_proposal_route(
             "That memory proposal was not found.",
         );
     }
+    if proposal.status == "expired" {
+        return api_error(
+            StatusCode::CONFLICT,
+            eggui_store::MEMORY_PROPOSAL_EXPIRED,
+            proposal
+                .stale_reason
+                .as_deref()
+                .unwrap_or("That proposal has expired."),
+        );
+    }
     if proposal.status != "pending" {
         return api_error(
             StatusCode::CONFLICT,
@@ -1091,26 +1097,14 @@ pub(crate) async fn apply_memory_proposal_route(
         .find(|message| message.role == "user")
         .map(|message| message.id.clone())
     else {
-        return api_error(
-            StatusCode::CONFLICT,
-            "quote_unresolved",
-            "The conversation no longer contains the evidence for this proposal.",
-        );
+        return proposal_quote_unresolved(&state, &proposal_id).await;
     };
     let Some((segments, _)) = crate::memory_quote::transcript_segments(&detail, &through) else {
-        return api_error(
-            StatusCode::CONFLICT,
-            "quote_unresolved",
-            "The conversation no longer contains the evidence for this proposal.",
-        );
+        return proposal_quote_unresolved(&state, &proposal_id).await;
     };
     let Some(resolution) = crate::memory_quote::resolve_quote(&proposal.evidence_quote, &segments)
     else {
-        return api_error(
-            StatusCode::CONFLICT,
-            "quote_unresolved",
-            "The conversation no longer contains the evidence for this proposal.",
-        );
+        return proposal_quote_unresolved(&state, &proposal_id).await;
     };
     match state
         .store
@@ -1193,6 +1187,21 @@ pub(crate) async fn reject_memory_proposal_route(
 /// The branch a proposal's evidence came from. The bot has one conversation and
 /// one selected branch; the branch that holds the quoted message is the one to
 /// re-resolve against.
+async fn proposal_quote_unresolved(state: &AppState, proposal_id: &str) -> Response {
+    let _ = state
+        .store
+        .mark_memory_proposal_stale(
+            proposal_id.to_owned(),
+            "The evidence quote no longer resolves in the current conversation.".into(),
+        )
+        .await;
+    api_error(
+        StatusCode::CONFLICT,
+        "quote_unresolved",
+        "The conversation no longer contains the evidence for this proposal.",
+    )
+}
+
 async fn proposal_branch(state: &AppState, bot: &BotRecord) -> String {
     state
         .store
@@ -1209,9 +1218,11 @@ fn proposal_error(error: eggui_store::StoreError) -> Response {
         eggui_store::MEMORY_PROPOSAL_NOT_FOUND => (StatusCode::NOT_FOUND, error.0.clone()),
         eggui_store::MEMORY_PROPOSAL_RESOLVED => (StatusCode::CONFLICT, error.0.clone()),
         eggui_store::MEMORY_PROPOSAL_NEEDS_CONFIRMATION => (StatusCode::CONFLICT, error.0.clone()),
+        eggui_store::MEMORY_PROPOSAL_EXPIRED => (StatusCode::CONFLICT, error.0.clone()),
         eggui_store::MEMORY_PROPOSAL_TARGET_MISSING => (StatusCode::CONFLICT, error.0.clone()),
         eggui_store::MEMORY_PROPOSAL_TARGET_SUPERSEDED => (StatusCode::CONFLICT, error.0.clone()),
         eggui_store::MEMORY_PROPOSAL_TARGET_OUT_OF_SCOPE => (StatusCode::CONFLICT, error.0.clone()),
+        eggui_store::MEMORY_PROPOSAL_TARGET_CHANGED => (StatusCode::CONFLICT, error.0.clone()),
         _ => (StatusCode::BAD_REQUEST, "memory_proposal_failed".to_owned()),
     };
     api_error(status, &code, &error.0)

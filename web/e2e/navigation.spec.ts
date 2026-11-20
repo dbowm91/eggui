@@ -153,19 +153,21 @@ test('a project expands to its last five chats with more and less', async ({ pag
   await expect(nameButton).toHaveAttribute('aria-expanded', 'false');
   await nameButton.click();
   await expect(nameButton).toHaveAttribute('aria-expanded', 'true');
-  await expect(expanded.locator('.project-chat')).toHaveCount(5);
-  await expect(expanded.locator('.project-chat').first()).toContainText('Project chat 07');
+  // A project's inline chats reuse the shared conversation row, so they carry
+  // `.conversation-row` and not a project-specific class.
+  await expect(expanded.locator('.conversation-row')).toHaveCount(5);
+  await expect(expanded.locator('.conversation-row').first()).toContainText('Project chat 07');
   const more = expanded.getByRole('button', { name: 'More' });
   await expect(more).toBeVisible();
   await expect(expanded.getByRole('button', { name: 'Less' })).toHaveCount(0);
   await page.screenshot({ path: resolve(evidence, 'project-expanded-five.png'), fullPage: true });
 
   await more.click();
-  await expect(expanded.locator('.project-chat')).toHaveCount(7);
+  await expect(expanded.locator('.conversation-row')).toHaveCount(7);
   await expect(expanded.getByRole('button', { name: 'More' })).toHaveCount(0);
   await page.screenshot({ path: resolve(evidence, 'project-expanded-more.png'), fullPage: true });
   await expanded.getByRole('button', { name: 'Less' }).click();
-  await expect(expanded.locator('.project-chat')).toHaveCount(5);
+  await expect(expanded.locator('.conversation-row')).toHaveCount(5);
 
   await nameButton.click();
   await expect(expanded).toHaveCount(0);

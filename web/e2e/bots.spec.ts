@@ -692,7 +692,9 @@ test('a continuity rewrite keeps the previous note and refuses a collapse', asyn
   const order = await panel
     .locator('[data-context-section]')
     .evaluateAll(nodes => nodes.map(node => node.getAttribute('data-context-section')));
-  expect(order).toEqual(['summary', 'continuity', 'outcomes', 'tail', 'memory']);
+  // The team section is part of the wake context since A004: the root sees who
+  // needs it.
+  expect(order).toEqual(['summary', 'continuity', 'outcomes', 'team', 'tail', 'memory']);
   await page.screenshot({ path: resolve(evidence, '18-bot-wake-outcomes.png'), fullPage: false });
 });
 

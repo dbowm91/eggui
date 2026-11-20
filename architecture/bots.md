@@ -12,6 +12,34 @@ A fresh install seeds one unconfigured bot named `Eggbot`, so the sidebar always
 starts with a bot to set up; otherwise the owner creates bots explicitly. No bot
 wake starts without remaining budget.
 
+## Root agent (A002)
+
+Schema 40 projects every bot into one persistent `main` agent row. The bot
+remains canonical for its conversation, hidden memory folder, wake lifecycle and
+budget; root name, state, model and token-budget fields stay synchronized. The
+root's slot budget bounds active descendants. Leads and subagents share the
+root's coding workspace when one exists, while each persistent agent keeps its
+own hidden memory folder. See [Agents](agents.md) for hierarchy and work-object
+invariants.
+
+Delegation (A003) starts at the root. The root may create leads and subagents,
+and a lead may delegate further while its slot and token budgets hold. The root
+remains the only agent that speaks to the owner: a child's question travels
+through `agent_messages` and wakes its parent, never the owner. The root's own
+runs keep `bot_wakes`; non-root agents use the separate `agent_wakes` queue, so
+the two queues never claim the same agent.
+
+A004 gives the root authority over the team without changing the root's
+owner-facing role. Before each provider call, the root checks the bot's own
+allowance and the aggregate root ledger (bot usage plus descendant agent usage).
+Exhaustion stops the run and notifies the parent; a root exhaustion pauses the
+bot through the existing budget path. The root wake brief and wake context
+preview share a bounded Team section (4 KiB, up to eight agents) with state,
+active group, spend, unread messages and the one owner-queue item needing
+attention. Team data is a status summary, not a transcript. The owner queue is
+only the root's questions and team items requiring human attention; a child's
+question remains internal to its parent. See Agents (agents.md).
+
 ```mermaid
 flowchart LR
   Owner[Owner] -->|creates, names, pauses| Bot[bot row]

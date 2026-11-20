@@ -589,8 +589,9 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   expect((await request.post('/api/v1/search/rebuild', { headers, data: '{}' })).status()).toBe(204);
   const exported = await (await request.get('/api/v1/export')).json();
   // Formats 4-6 are selected by widget and project data that may exist in the
-  // shared fixture database; any of them is a valid export of this conversation.
-  expect([3, 4, 5, 6, 7]).toContain(exported.format_version);
+  // shared fixture database, 7 by memory and 8-10 by the agent sections; any of
+  // them is a valid export of this conversation.
+  expect([3, 4, 5, 6, 7, 8, 9, 10]).toContain(exported.format_version);
   expect(typeof exported.sha256).toBe('string');
   expect(JSON.stringify(exported)).not.toContain('EGGUI_TEST_PROVIDER_KEY');
   const preflight = await request.post('/api/v1/import', { headers, data: { bundle: exported, mode: 'merge', dry_run: true } });
@@ -1193,7 +1194,13 @@ test('model web search runs through the framed MCP contract and keeps one clean 
     tools?: Array<{ function: { name: string } }>;
     messages: Array<{ role: string; content?: string; tool_calls?: unknown[] }>;
   };
-  expect(lastRequest.tools?.map(tool => tool.function.name)).toEqual(['web_search', 'web_fetch', 'research', 'memory_search', 'schedule_task', 'ask_question', 'write_document', 'edit_document']);
+  // Plugin tools depend on a global install that other specs manage, so this
+  // assertion covers the core catalog and its order; plugin exposure has its
+  // own spec.
+  const advertisedTools = (lastRequest.tools ?? [])
+    .map(tool => tool.function.name)
+    .filter(name => !name.startsWith('plugin__'));
+  expect(advertisedTools).toEqual(['web_search', 'web_fetch', 'research', 'memory_search', 'schedule_task', 'ask_question', 'write_document', 'edit_document']);
   const toolMessages = lastRequest.messages.filter(message => message.role === 'tool');
   expect(toolMessages).toHaveLength(2);
   const serialized = JSON.stringify(lastRequest.messages);

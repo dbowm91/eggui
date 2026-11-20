@@ -93,6 +93,7 @@ describe('tool row presentation', () => {
   it('labels capabilities and surfaces', () => {
     expect(capabilityLabel('execute')).toBe('Execute');
     expect(surfaceLabel('deep_research')).toBe('Deep research');
+    expect(surfaceLabel('agent')).toBe('Agent');
     expect(managedByLabel('web_search_enabled')).toBe('Web search');
     expect(managedByLabel('memory_enabled')).toBe('Memory');
     expect(managedByLabel('coding_enabled')).toBe('Coding');

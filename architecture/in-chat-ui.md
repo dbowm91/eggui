@@ -876,3 +876,8 @@ The application-shell CSP is unchanged except for `frame-src` on the proxy origi
 - `wasm-unsafe-eval`: <https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy/script-src>
 - Pyodide size/startup: <https://pyodide.org/en/stable/project/roadmap.html>
 - DuckDB-WASM size: <https://www.npmjs.com/package/@duckdb/duckdb-wasm>
+
+
+## 13. A007 — Agent console and owner queue
+
+The owner queue is a cross-agent control surface, not an inline chat or a second conversation UI. A007 exposes `#/agents`, agent detail, `#/groups/{id}` and `#/queue`; the root chat remains the primary conversational interface. The queue reads `GET /api/v1/owner-queue?root_agent_id=`, can waive a review item, and answers a root question only when a structured `question_id` is available. A root-message row with only a message ID remains read-only; the client never sends that ID to the unrelated structured question endpoint. The current server contract does not yet demonstrate root-message resolution. See [Agent console architecture](agents-console.md) and the [A007 closure record](../plans/closure/autonomy/007-status.md) for the route gaps, evidence matrix and screenshots.

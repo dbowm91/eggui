@@ -5034,7 +5034,14 @@ async fn the_wake_replay_bounds_outcomes_and_proves_the_hint_changes_recall() {
             .iter()
             .map(|section| section.section)
             .collect::<Vec<_>>(),
-        vec!["summary", "continuity", "outcomes", "tail", "memory"]
+        vec![
+            "summary",
+            "continuity",
+            "outcomes",
+            "team",
+            "tail",
+            "memory"
+        ]
     );
     let outcomes_section = with_hint
         .sections

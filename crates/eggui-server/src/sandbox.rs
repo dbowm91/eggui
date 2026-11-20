@@ -381,6 +381,7 @@ pub async fn start(
     addr: SocketAddr,
     sessions: SandboxSessions,
     previews: PreviewRegistry,
+    app_origin: String,
 ) -> Result<SandboxListener, String> {
     if !addr.ip().is_loopback() {
         return Err("the sandbox listener must bind to a loopback address".into());
@@ -392,10 +393,12 @@ pub async fn start(
         .local_addr()
         .map_err(|error| format!("cannot read the widget sandbox address: {error}"))?;
     let allowed_host: Arc<str> = bound.to_string().into();
+    let app_origin: Arc<str> = app_origin.into();
     let state = SandboxState {
         sessions,
         previews,
         allowed_host,
+        app_origin,
     };
     let router = Router::new()
         .route("/sandbox.html", get(sandbox_page))
@@ -443,6 +446,7 @@ struct SandboxState {
     /// Coding M004: the same in-memory grant table the API mints into.
     previews: PreviewRegistry,
     allowed_host: Arc<str>,
+    app_origin: Arc<str>,
 }
 
 async fn sandbox_admission(
@@ -463,15 +467,16 @@ async fn sandbox_admission(
             StatusCode::MISDIRECTED_REQUEST,
             "text/plain; charset=utf-8",
             "Sandbox host mismatch.",
-            "default-src 'none'; frame-ancestors 'none'",
+            &sandbox_error_csp(state.app_origin.as_ref()),
         );
     }
-    sandbox_headers(next.run(request).await)
+    sandbox_headers(next.run(request).await, state.app_origin.as_ref())
 }
 
 /// Adds only the headers every sandbox response needs. The per-session CSP is
-/// set by the page handler; responses without one get `default-src 'none'`.
-fn sandbox_headers(mut response: Response) -> Response {
+/// set by the page handler; responses without one get an inert CSP allowing
+/// only the app origin to frame the response.
+fn sandbox_headers(mut response: Response, app_origin: &str) -> Response {
     let headers = response.headers_mut();
     headers
         .entry(header::X_CONTENT_TYPE_OPTIONS)
@@ -482,10 +487,28 @@ fn sandbox_headers(mut response: Response) -> Response {
     headers
         .entry(header::CACHE_CONTROL)
         .or_insert_with(|| HeaderValue::from_static("no-store"));
+    let default_csp = sandbox_error_csp(app_origin);
     headers
         .entry(header::CONTENT_SECURITY_POLICY)
-        .or_insert_with(|| HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"));
+        .or_insert_with(|| {
+            HeaderValue::from_str(&default_csp).unwrap_or_else(|_| {
+                HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'")
+            })
+        });
     response
+}
+
+/// The CSP for a sandbox page the app origin is allowed to frame. A
+/// configured origin that cannot be a header value falls back to refusing
+/// framing, so an unusable origin never panics a request handler and never
+/// leaves a page without a CSP at all.
+fn sandbox_error_csp(app_origin: &str) -> String {
+    let candidate = format!("default-src 'none'; frame-ancestors {app_origin}");
+    if HeaderValue::from_str(&candidate).is_ok() {
+        candidate
+    } else {
+        "default-src 'none'; frame-ancestors 'none'".to_owned()
+    }
 }
 
 fn sandbox_response(status: StatusCode, content_type: &str, body: &str, csp: &str) -> Response {
@@ -524,19 +547,19 @@ async fn sandbox_page(
             StatusCode::NOT_FOUND,
             "text/plain; charset=utf-8",
             "Sandbox session not found.",
-            "default-src 'none'; frame-ancestors 'none'",
+            &sandbox_error_csp(state.app_origin.as_ref()),
         ),
         ClaimOutcome::Expired => sandbox_response(
             StatusCode::GONE,
             "text/plain; charset=utf-8",
             "Sandbox session expired.",
-            "default-src 'none'; frame-ancestors 'none'",
+            &sandbox_error_csp(state.app_origin.as_ref()),
         ),
         ClaimOutcome::AlreadyActive => sandbox_response(
             StatusCode::CONFLICT,
             "text/plain; charset=utf-8",
             "Sandbox session is already in use.",
-            "default-src 'none'; frame-ancestors 'none'",
+            &sandbox_error_csp(state.app_origin.as_ref()),
         ),
         ClaimOutcome::Claimed(descriptor) => {
             let html = page_html(&descriptor);
@@ -928,6 +951,7 @@ process.stdout.write(JSON.stringify({
             "127.0.0.1:0".parse().unwrap(),
             sessions.clone(),
             previews.clone(),
+            "http://127.0.0.1:4173".to_owned(),
         )
         .await
         .unwrap();
@@ -936,6 +960,38 @@ process.stdout.write(JSON.stringify({
 
     fn test_client() -> reqwest::Client {
         reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    fn assert_app_origin_frame_ancestors(headers: &axum::http::HeaderMap) {
+        let csp = headers
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|value| value.to_str().ok())
+            .expect("sandbox error response should carry a CSP");
+        assert_eq!(
+            csp,
+            "default-src 'none'; frame-ancestors http://127.0.0.1:4173"
+        );
+        assert!(!csp.contains("frame-ancestors 'none'"));
+    }
+
+    #[test]
+    fn sandbox_headers_default_allows_the_app_origin_and_preserves_existing_csp() {
+        let response = sandbox_headers(Response::new(Body::empty()), "http://127.0.0.1:4173");
+        assert_app_origin_frame_ancestors(response.headers());
+
+        let mut response = Response::new(Body::empty());
+        response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'none'; frame-ancestors http://widget.example"),
+        );
+        let response = sandbox_headers(response, "http://127.0.0.1:4173");
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|value| value.to_str().ok()),
+            Some("default-src 'none'; frame-ancestors http://widget.example")
+        );
     }
 
     #[tokio::test]
@@ -987,6 +1043,7 @@ process.stdout.write(JSON.stringify({
             .await
             .unwrap();
         assert_eq!(rebound.status(), StatusCode::MISDIRECTED_REQUEST);
+        assert_app_origin_frame_ancestors(rebound.headers());
     }
 
     #[tokio::test]
@@ -1026,6 +1083,7 @@ process.stdout.write(JSON.stringify({
             .await
             .unwrap();
         assert_eq!(second.status(), StatusCode::CONFLICT);
+        assert_app_origin_frame_ancestors(second.headers());
 
         let missing = client
             .get(format!("http://{addr}/sandbox.html?session=missing"))
@@ -1033,6 +1091,7 @@ process.stdout.write(JSON.stringify({
             .await
             .unwrap();
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_app_origin_frame_ancestors(missing.headers());
 
         let mut expired = descriptor;
         expired.expires_at_ms = now_ms() - 1;
@@ -1043,6 +1102,7 @@ process.stdout.write(JSON.stringify({
             .await
             .unwrap();
         assert_eq!(gone.status(), StatusCode::GONE);
+        assert_app_origin_frame_ancestors(gone.headers());
     }
 
     #[test]
@@ -1098,8 +1158,8 @@ process.stdout.write(JSON.stringify({
         for _ in 1..MAX_SESSIONS {
             sessions.create(descriptor()).unwrap();
         }
-        // Strictly younger than 30 s: a load still in flight.
-        sessions.backdate(&recent, ABANDONED_AWAITING_MS - 1);
+        // Comfortably younger than 30 s: a load still in flight.
+        sessions.backdate(&recent, ABANDONED_AWAITING_MS / 2);
         assert_eq!(
             sessions.create(descriptor()).unwrap_err(),
             SessionCreateError::Busy

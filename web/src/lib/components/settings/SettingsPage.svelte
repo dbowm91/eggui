@@ -52,6 +52,12 @@
     )
   );
 
+  function formatHealthTimestamp(value: number | null) {
+    if (value === null) return 'Not recorded';
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? 'Not recorded' : date.toLocaleString();
+  }
+
   function capabilityValue(event: Event, key: string) {
     const value = (event.currentTarget as HTMLSelectElement).value;
     void app.setAttachmentCapability(key, value === '' ? null : value as AttachmentCapabilityValue);
@@ -308,12 +314,79 @@
           </label>
         </div>
         <p class="hint"><Globe2 class="icon-sm" aria-hidden="true" /> {app.eggsearchMessage}</p>
-        {#if !app.eggsearchEnabled && app.eggsearchConfigured && app.eggsearchEndpoint}
+        {#if app.eggsearchConfigured && app.eggsearchEndpoint}
           <p class="hint">Endpoint: <code>{app.eggsearchEndpoint}</code></p>
           <Button variant="ghost" size="sm" onclick={() => void app.refreshEggsearchStatus()} disabled={app.eggsearchBusy}>
             {app.eggsearchBusy ? 'Checking…' : 'Check again'}
           </Button>
         {/if}
+
+        <div class="settings-subsection" aria-labelledby="eggsearch-health-title">
+          <h3 id="eggsearch-health-title">Eggsearch health</h3>
+          <p class="hint">
+            Readiness: <strong>{app.eggsearchReadiness}</strong> · Last probe: {formatHealthTimestamp(app.eggsearchLastProbeMs)}
+            {#if app.eggsearchCacheAgeMs !== null} · Last success {Math.floor(app.eggsearchCacheAgeMs / 1000)} seconds ago{/if}
+          </p>
+          {#if app.eggsearchLastOkAtMs !== null}
+            <p class="hint">Last successful probe: {formatHealthTimestamp(app.eggsearchLastOkAtMs)}</p>
+          {/if}
+          {#if app.eggsearchLastError}
+            <p class="hint">Last readiness error: {app.eggsearchLastError}</p>
+          {/if}
+          {#if app.eggsearchProviderStatusError}
+            <p class="hint">Provider health: {app.eggsearchProviderStatusError}</p>
+          {:else if app.eggsearchProviders.length}
+            <div class="provider-health-list" aria-label="Eggsearch provider health">
+              {#each app.eggsearchProviders as provider (provider.id)}
+                <div class="settings-row">
+                  <div class="settings-row-label">
+                    <h4>{provider.id} · {provider.status}</h4>
+                    <p>{provider.consecutive_failures} consecutive failures</p>
+                    {#if provider.recent_failure_class || provider.recent_failure_message}
+                      <p>Recent failure: {provider.recent_failure_class ?? 'unknown'}{provider.recent_failure_message ? ` · ${provider.recent_failure_message}` : ''}</p>
+                    {/if}
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {:else}
+            <p class="hint">No provider health rows were returned.</p>
+          {/if}
+        </div>
+
+        <div class="settings-row">
+          <div class="settings-row-label">
+            <h3>Weak evidence fallback</h3>
+            <p>When no stronger cards remain, include at most three blocklist-checked weak cards labelled with their quality. They are untrusted evidence; answers should be qualified, not presented as conclusive.</p>
+          </div>
+          <label class="check-row">
+            <input
+              type="checkbox"
+              aria-label="Weak evidence fallback"
+              checked={app.webSearchDegradedFallback}
+              disabled={app.webSearchRecoveryBusy !== ''}
+              onchange={(event) => void app.setWebSearchRecoverySetting('web_search_degraded_fallback', event)}
+            />
+            <span>{app.webSearchDegradedFallback ? 'On' : 'Off'}</span>
+          </label>
+        </div>
+
+        <div class="settings-row">
+          <div class="settings-row-label">
+            <h3>Bounded unlisted fetch</h3>
+            <p>Allow at most two public HTTP(S) URLs per run outside its search results. Scheme, host, private-address and redirect checks still apply.</p>
+          </div>
+          <label class="check-row">
+            <input
+              type="checkbox"
+              aria-label="Allow unlisted public fetch"
+              checked={app.webSearchAllowUnlistedFetch}
+              disabled={app.webSearchRecoveryBusy !== ''}
+              onchange={(event) => void app.setWebSearchRecoverySetting('web_search_allow_unlisted_fetch', event)}
+            />
+            <span>{app.webSearchAllowUnlistedFetch ? 'On' : 'Off'}</span>
+          </label>
+        </div>
 
         <div class="settings-row">
           <div class="settings-row-label">
@@ -1090,6 +1163,7 @@
           <div class="settings-row-label">
             <h3>Export conversations</h3>
             <p>Download a checksummed JSON archive of conversation and run history.</p>
+            <p>Newer bundles also carry the agent tree: root bots, leads and subagents with their budgets, task groups, work items, agent messages, notes, blackboard entries and memory. Capability grants, approvals, usage and wakes stay on this machine. Every imported agent is restored paused, so nothing runs until you resume it.</p>
           </div>
           <Button variant="secondary" onclick={() => void app.downloadExport()}>
             <Download class="icon-sm" aria-hidden="true" /> Export JSON

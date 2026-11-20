@@ -56,7 +56,8 @@ impl SurfaceMask {
     pub const SCHEDULED: Self = Self(1 << 1);
     pub const BOT: Self = Self(1 << 2);
     pub const DEEP: Self = Self(1 << 3);
-    pub const ALL: Self = Self(0b1111);
+    pub const AGENT: Self = Self(1 << 4);
+    pub const ALL: Self = Self(0b1_1111);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -74,6 +75,7 @@ impl SurfaceMask {
             (Self::SCHEDULED, "scheduled"),
             (Self::BOT, "bot"),
             (Self::DEEP, "deep_research"),
+            (Self::AGENT, "agent"),
         ] {
             if self.intersects(mask) {
                 names.push(name);
@@ -124,6 +126,8 @@ pub enum Requirement {
     /// (Integration M014). Computed by the server; the catalog is the only
     /// consumer, so there is no second exposure decision outside it.
     BrowserReady,
+    DelegationAllowed,
+    AgentIdentity,
 }
 
 impl Requirement {
@@ -144,6 +148,8 @@ impl Requirement {
             Self::PluginsConsented => "plugin_unavailable",
             Self::McpApproved => "mcp_unavailable",
             Self::BrowserReady => "browser_unavailable",
+            Self::DelegationAllowed => "delegation_unavailable",
+            Self::AgentIdentity => "agent_identity_unavailable",
         }
     }
 
@@ -167,6 +173,8 @@ impl Requirement {
             Self::BrowserReady => {
                 "The browser is not available. Turn it on in Settings and install Chrome, Chromium, Edge or Brave."
             }
+            Self::DelegationAllowed => "This agent has no available delegation slots.",
+            Self::AgentIdentity => "This run does not belong to an agent.",
         }
     }
 
@@ -186,6 +194,8 @@ impl Requirement {
             Self::PluginsConsented => facts.plugins_allowed,
             Self::McpApproved => facts.mcp_allowed,
             Self::BrowserReady => facts.browser_ready,
+            Self::DelegationAllowed => facts.delegation_allowed,
+            Self::AgentIdentity => facts.agent_identity,
         }
     }
 }
@@ -218,12 +228,18 @@ pub struct ToolAvailability {
     /// the supported browsers is installed. It is a hard fact, never a per-run
     /// owner toggle; the nine catalog entries stay individually disableable.
     pub browser_ready: bool,
+    pub agent_identity: bool,
+    pub agent_depth: u32,
+    pub delegation_allowed: bool,
 }
 
 impl ToolAvailability {
     /// The surface set this run is. Deep research replaces ordinary chat; a
     /// scheduled run is its own surface; a bot run is chat plus bot.
     pub fn surfaces(&self) -> SurfaceMask {
+        if self.agent_identity && !self.bot_identity {
+            return SurfaceMask::AGENT;
+        }
         let base = if self.deep_requested {
             SurfaceMask::DEEP
         } else if self.scheduled {
@@ -231,8 +247,13 @@ impl ToolAvailability {
         } else {
             SurfaceMask::CHAT
         };
-        if self.bot_identity {
+        let base = if self.bot_identity {
             base.union(SurfaceMask::BOT)
+        } else {
+            base
+        };
+        if self.agent_identity {
+            base.union(SurfaceMask::AGENT)
         } else {
             base
         }
@@ -326,7 +347,8 @@ impl ToolSpec {
 
 const CHAT_OR_LATER: SurfaceMask = SurfaceMask::CHAT
     .union(SurfaceMask::SCHEDULED)
-    .union(SurfaceMask::BOT);
+    .union(SurfaceMask::BOT)
+    .union(SurfaceMask::AGENT);
 
 /// The catalog. Order is the definition order a provider sees.
 pub const CATALOG: &[ToolSpec] = &[
@@ -621,6 +643,174 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
     },
     ToolSpec {
+        id: "delegate_agent",
+        name: "Delegate work",
+        description: "Delegate one bounded work item to a child agent.",
+        category: ToolCategory::Bots,
+        capability: CapabilityClass::Write,
+        surfaces: SurfaceMask::BOT.union(SurfaceMask::AGENT),
+        default_enabled: true,
+        requirements: &[Requirement::DelegationAllowed],
+        managed_by: None,
+        family_prefix: None,
+    },
+    ToolSpec {
+        id: "ask_parent",
+        name: "Ask parent agent",
+        description: "Ask the parent agent a question and wait for its answer.",
+        category: ToolCategory::Questions,
+        capability: CapabilityClass::Write,
+        surfaces: SurfaceMask::AGENT,
+        default_enabled: true,
+        requirements: &[Requirement::AgentIdentity],
+        managed_by: None,
+        family_prefix: None,
+    },
+    ToolSpec {
+        id: "answer_agent",
+        name: "Answer an agent",
+        description: "Answer an internal question from a child agent.",
+        category: ToolCategory::Questions,
+        capability: CapabilityClass::Write,
+        surfaces: SurfaceMask::BOT.union(SurfaceMask::AGENT),
+        default_enabled: true,
+        requirements: &[Requirement::AgentIdentity],
+        managed_by: None,
+        family_prefix: None,
+    },
+    ToolSpec {
+        id: "report_parent",
+        name: "Report to parent",
+        description: "Submit a structured result for parent review.",
+        category: ToolCategory::Bots,
+        capability: CapabilityClass::Write,
+        surfaces: SurfaceMask::AGENT,
+        default_enabled: true,
+        requirements: &[Requirement::AgentIdentity],
+        managed_by: None,
+        family_prefix: None,
+    },
+    ToolSpec {
+        id: "request_capability",
+        name: "Request a capability",
+        description: "Request an additional capability from the parent agent.",
+        category: ToolCategory::Bots,
+        capability: CapabilityClass::Write,
+        surfaces: SurfaceMask::AGENT,
+        default_enabled: true,
+        requirements: &[Requirement::AgentIdentity],
+        managed_by: None,
+        family_prefix: None,
+    },
+    ToolSpec {
+        id: "grant_capability",
+        name: "Grant an agent capability",
+        description: "Grant a descendant only a capability in the current effective set.",
+        category: ToolCategory::Bots,
+        capability: CapabilityClass::Write,
+        surfaces: SurfaceMask::AGENT,
+        default_enabled: true,
+        requirements: &[Requirement::AgentIdentity],
+        managed_by: None,
+        family_prefix: None,
+    },
+    ToolSpec {
+        id: "revoke_capability",
+        name: "Revoke an agent capability",
+        description: "Revoke a grant made by this agent or a descendant grant.",
+        category: ToolCategory::Bots,
+        capability: CapabilityClass::Write,
+        surfaces: SurfaceMask::AGENT,
+        default_enabled: true,
+        requirements: &[Requirement::AgentIdentity],
+        managed_by: None,
+        family_prefix: None,
+    },
+    ToolSpec {
+        id: "resolve_capability_request",
+        name: "Resolve a capability request",
+        description: "Grant, deny or escalate a descendant capability request.",
+        category: ToolCategory::Bots,
+        capability: CapabilityClass::Write,
+        surfaces: SurfaceMask::AGENT,
+        default_enabled: true,
+        requirements: &[Requirement::AgentIdentity],
+        managed_by: None,
+        family_prefix: None,
+    },
+    ToolSpec {
+        id: "memory_remember",
+        name: "Remember task evidence",
+        description: "Store a bounded evidence-backed note in agent quarantine.",
+        category: ToolCategory::Memory,
+        capability: CapabilityClass::Write,
+        surfaces: SurfaceMask::AGENT,
+        default_enabled: true,
+        requirements: &[Requirement::AgentIdentity],
+        managed_by: None,
+        family_prefix: None,
+    },
+    ToolSpec {
+        id: "request_budget",
+        name: "Request a budget",
+        description: "Request additional token budget from the parent agent.",
+        category: ToolCategory::Bots,
+        capability: CapabilityClass::Write,
+        surfaces: SurfaceMask::AGENT,
+        default_enabled: true,
+        requirements: &[Requirement::AgentIdentity],
+        managed_by: None,
+        family_prefix: None,
+    },
+    ToolSpec {
+        id: "request_slots",
+        name: "Request slots",
+        description: "Request additional delegation slots from the parent agent.",
+        category: ToolCategory::Bots,
+        capability: CapabilityClass::Write,
+        surfaces: SurfaceMask::AGENT,
+        default_enabled: true,
+        requirements: &[Requirement::AgentIdentity],
+        managed_by: None,
+        family_prefix: None,
+    },
+    ToolSpec {
+        id: "manage_agent",
+        name: "Manage an agent",
+        description: "The root agent can pause, activate, archive, delete, repurpose, supersede or move agents.",
+        category: ToolCategory::Bots,
+        capability: CapabilityClass::Write,
+        surfaces: SurfaceMask::BOT.union(SurfaceMask::AGENT),
+        default_enabled: true,
+        requirements: &[Requirement::AgentIdentity],
+        managed_by: None,
+        family_prefix: None,
+    },
+    ToolSpec {
+        id: "manage_subagent",
+        name: "Manage a subagent",
+        description: "A lead manages agents in its own subtree.",
+        category: ToolCategory::Bots,
+        capability: CapabilityClass::Write,
+        surfaces: SurfaceMask::AGENT,
+        default_enabled: true,
+        requirements: &[Requirement::AgentIdentity],
+        managed_by: None,
+        family_prefix: None,
+    },
+    ToolSpec {
+        id: "task_verify",
+        name: "Verify delegated work",
+        description: "Verify or reject another agent's completed work item.",
+        category: ToolCategory::Bots,
+        capability: CapabilityClass::Write,
+        surfaces: SurfaceMask::BOT.union(SurfaceMask::AGENT),
+        default_enabled: true,
+        requirements: &[Requirement::AgentIdentity],
+        managed_by: None,
+        family_prefix: None,
+    },
+    ToolSpec {
         id: "plugin",
         name: "Plugin tools",
         description: "Tools exposed by an enabled MCP Apps plugin (plugin__*).",
@@ -747,9 +937,11 @@ pub const CATALOG: &[ToolSpec] = &[
         description: "Tools from owner-added MCP servers (mcp__*).",
         category: ToolCategory::Mcp,
         capability: CapabilityClass::Egress,
-        // Ordinary chat and explicitly granted bot runs. Deep research and
-        // scheduled runs never receive MCP tools.
-        surfaces: SurfaceMask::CHAT.union(SurfaceMask::BOT),
+        // Ordinary chat, explicitly granted bot runs and capability-checked
+        // agent runs. Deep research and scheduled runs never receive MCP tools.
+        surfaces: SurfaceMask::CHAT
+            .union(SurfaceMask::BOT)
+            .union(SurfaceMask::AGENT),
         default_enabled: true,
         requirements: &[Requirement::McpApproved],
         managed_by: None,

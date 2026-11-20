@@ -7,10 +7,11 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     time::{Duration, Instant},
 };
 
-use eggui_integrations::eggsearch::{EggsearchClient, Evidence, SearchOptions};
+use eggui_integrations::eggsearch::{EggsearchClient, EggsearchInfo, Evidence, SearchOptions};
 use sha2::{Digest, Sha256};
 use url::Url;
 
@@ -41,6 +42,82 @@ pub const DEFAULT_RESOLVER_HOSTS: &[&str] = &[
 ];
 pub const MAX_RESOLVER_EXTRA_HOSTS: usize = 32;
 pub const MAX_RESOLVER_HOST_CHARS: usize = 253;
+pub const MAX_DEGRADED_EVIDENCE: usize = 3;
+pub const READINESS_CACHE_TTL_MS: i64 = 10 * 60 * 1000;
+
+/// Process-local capability state survives a failed probe only while the last
+/// successful result is recent enough to avoid advertising a stale contract.
+#[derive(Debug, Clone, Default)]
+pub struct EggsearchReadiness {
+    pub tools: Vec<String>,
+    pub server_name: Option<String>,
+    pub server_version: Option<String>,
+    pub protocol: Option<String>,
+    pub checked_at_ms: Option<i64>,
+    pub last_ok_at_ms: Option<i64>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchRunStatus {
+    pub readiness: String,
+    pub cache_age_ms: Option<i64>,
+    pub degraded_fallback_enabled: bool,
+    pub allow_unlisted_fetch: bool,
+    pub unlisted_fetches: u32,
+}
+
+impl Default for SearchRunStatus {
+    fn default() -> Self {
+        Self {
+            readiness: "unavailable".into(),
+            cache_age_ms: None,
+            degraded_fallback_enabled: true,
+            allow_unlisted_fetch: true,
+            unlisted_fetches: 0,
+        }
+    }
+}
+
+impl EggsearchReadiness {
+    pub fn record_success(&mut self, info: EggsearchInfo, now_ms: i64) {
+        self.tools = info.tools;
+        self.server_name = Some(info.server_name);
+        self.server_version = Some(info.server_version);
+        self.protocol = Some(info.protocol);
+        self.checked_at_ms = Some(now_ms);
+        self.last_ok_at_ms = Some(now_ms);
+        self.last_error = None;
+    }
+
+    pub fn record_failure(&mut self, error: &str, now_ms: i64) {
+        self.checked_at_ms = Some(now_ms);
+        self.last_error = Some(error.chars().take(240).collect());
+    }
+
+    pub fn state(&self, now_ms: i64) -> &'static str {
+        match self.last_ok_at_ms {
+            Some(last_ok) if now_ms.saturating_sub(last_ok) <= READINESS_CACHE_TTL_MS => {
+                if self.checked_at_ms == Some(last_ok) {
+                    "ready"
+                } else {
+                    "cached"
+                }
+            }
+            Some(_) if self.last_error.is_some() => "degraded",
+            _ => "unavailable",
+        }
+    }
+
+    pub fn is_ready(&self, now_ms: i64) -> bool {
+        matches!(self.state(now_ms), "ready" | "cached")
+    }
+
+    pub fn cache_age_ms(&self, now_ms: i64) -> Option<i64> {
+        self.last_ok_at_ms
+            .map(|last_ok| now_ms.saturating_sub(last_ok).max(0))
+    }
+}
 
 const BLOCKLIST_DOMAINS: &[&str] = &[
     "pinterest.com",
@@ -218,6 +295,7 @@ impl FilterTrace {
 #[derive(Debug, Clone)]
 pub struct FilterOutcome {
     pub kept: Vec<Evidence>,
+    pub degraded: Vec<Evidence>,
     pub trace: FilterTrace,
     pub exact_target: bool,
 }
@@ -310,12 +388,15 @@ fn evidence_matches_target(ev: &Evidence, normalized_target: &str) -> bool {
     haystack.contains(normalized_target)
 }
 
-/// Drops noise before results enter the main context. Blocklisted and weak
-/// cards are never resurrected: the labelled fallback is chosen only from cards
-/// that passed those checks and were dropped for lookalike/limit/diversity
-/// reasons. When nothing survives, the result is empty so the caller can emit
-/// `no_relevant_evidence`. Trace reasons: `weak`, `lookalike`, `duplicate`,
-/// `domain_diversity`, `blocklist`, `limit`, `all_dropped_fallback`.
+/// Drops noise before results enter the main context. Blocklisted and duplicate
+/// cards never reappear anywhere. Weak cards never enter `kept`; up to three are
+/// retained in `degraded` so the caller can offer them only as an explicitly
+/// labelled and qualified fallback. The all-dropped fallback is chosen only from
+/// cards that passed the blocklist and weakness checks and were dropped for
+/// lookalike/limit/diversity reasons. When nothing survives, `kept` is empty so
+/// the caller can emit `no_relevant_evidence`. Trace reasons: `weak`,
+/// `lookalike`, `duplicate`, `domain_diversity`, `blocklist`, `limit`,
+/// `all_dropped_fallback`.
 pub fn filter_evidence(items: Vec<Evidence>, target: Option<&str>, limit: usize) -> FilterOutcome {
     let total = items.len();
     let mut trace = FilterTrace {
@@ -327,6 +408,7 @@ pub fn filter_evidence(items: Vec<Evidence>, target: Option<&str>, limit: usize)
 
     let mut seen = HashSet::new();
     let mut eligible: Vec<Evidence> = Vec::new();
+    let mut degraded = Vec::new();
     for ev in items {
         if !seen.insert(canonical_key(&ev.url)) {
             bump_reason(&mut trace.reasons, "duplicate");
@@ -338,6 +420,9 @@ pub fn filter_evidence(items: Vec<Evidence>, target: Option<&str>, limit: usize)
         }
         if is_weak(&ev) {
             bump_reason(&mut trace.reasons, "weak");
+            if degraded.len() < MAX_DEGRADED_EVIDENCE {
+                degraded.push(ev);
+            }
             continue;
         }
         eligible.push(ev);
@@ -434,9 +519,78 @@ pub fn filter_evidence(items: Vec<Evidence>, target: Option<&str>, limit: usize)
     trace.dropped = total.saturating_sub(trace.kept);
     FilterOutcome {
         kept: diverse,
+        degraded,
         trace,
         exact_target,
     }
+}
+
+/// Rejects obvious non-public destinations before Eggsearch sees an unlisted URL.
+/// Eggsearch still owns DNS resolution and redirect checks for every hop.
+pub fn unlisted_fetch_url_allowed(value: &str) -> bool {
+    let Ok(url) = Url::parse(value) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") || url.username() != "" || url.password().is_some()
+    {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if let Ok(address) = host.parse::<IpAddr>() {
+        return match address {
+            IpAddr::V4(address) => public_ipv4(address),
+            IpAddr::V6(address) => public_ipv6(address),
+        };
+    }
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    !host.is_empty()
+        && host.contains('.')
+        && ![
+            "localhost",
+            "local",
+            "internal",
+            "lan",
+            "home",
+            "test",
+            "invalid",
+            "example",
+        ]
+        .iter()
+        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+}
+
+fn public_ipv4(address: Ipv4Addr) -> bool {
+    let [a, b, c, _] = address.octets();
+    !(a == 0
+        || a == 10
+        || a == 127
+        || a >= 224
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && (b == 0 || b == 168))
+        || (a == 192 && b == 88 && c == 99)
+        || (a == 198 && (b == 18 || b == 19 || b == 51 && c == 100))
+        || (a == 203 && b == 0 && c == 113))
+}
+
+fn public_ipv6(address: Ipv6Addr) -> bool {
+    let segments = address.segments();
+    if segments[..5] == [0, 0, 0, 0, 0] && segments[5] == 0xffff {
+        let mapped = Ipv4Addr::new(
+            (segments[6] >> 8) as u8,
+            segments[6] as u8,
+            (segments[7] >> 8) as u8,
+            segments[7] as u8,
+        );
+        return public_ipv4(mapped);
+    }
+    let first = segments[0];
+    (first & 0xe000) == 0x2000
+        && !(first == 0x2001 && segments[1] == 0x0db8)
+        && !(first == 0x2001 && segments[1] == 0x0002)
 }
 
 fn has_code_or_docs_signal(lower: &str) -> bool {
@@ -1586,6 +1740,76 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[test]
+    fn readiness_cache_keeps_recent_success_and_expires_to_unavailable() {
+        let mut cache = EggsearchReadiness::default();
+        assert_eq!(cache.state(1_000), "unavailable");
+        assert!(!cache.is_ready(1_000));
+
+        cache.record_success(
+            EggsearchInfo {
+                server_name: "eggsearch".into(),
+                server_version: "0.4.4".into(),
+                protocol: "2025-03-26".into(),
+                tools: vec!["web_search".into(), "web_fetch".into()],
+            },
+            1_000,
+        );
+        assert_eq!(cache.state(1_000), "ready");
+        assert!(cache.is_ready(1_000));
+
+        cache.record_failure("probe timed out", 2_000);
+        assert_eq!(cache.state(2_000), "cached");
+        assert!(cache.is_ready(2_000));
+        assert_eq!(cache.cache_age_ms(2_000), Some(1_000));
+
+        assert_eq!(cache.state(READINESS_CACHE_TTL_MS + 1_001), "degraded");
+        assert!(!cache.is_ready(READINESS_CACHE_TTL_MS + 1_001));
+        assert_eq!(
+            cache.tools.len(),
+            2,
+            "a failed probe never clears last success"
+        );
+    }
+
+    #[test]
+    fn unlisted_fetch_accepts_public_urls_and_refuses_private_or_special_hosts() {
+        assert!(unlisted_fetch_url_allowed("https://example.com/public"));
+        assert!(!unlisted_fetch_url_allowed("file:///etc/passwd"));
+        assert!(!unlisted_fetch_url_allowed("http://127.0.0.1:8080/"));
+        assert!(!unlisted_fetch_url_allowed("http://10.0.0.2/"));
+        assert!(!unlisted_fetch_url_allowed("http://[::1]/"));
+        assert!(!unlisted_fetch_url_allowed("http://[fc00::1]/"));
+        assert!(!unlisted_fetch_url_allowed("http://service.local/"));
+        assert!(!unlisted_fetch_url_allowed("http://user:pass@example.com/"));
+    }
+
+    #[test]
+    fn weak_only_filter_outcome_is_capped_at_three_cards() {
+        let items = (0..8)
+            .map(|index| {
+                let url = format!("https://weak-{index}.example/post");
+                card(
+                    &format!("weak-{index}"),
+                    "weak source",
+                    &url,
+                    "low confidence item",
+                    "weak",
+                    "low",
+                    "unknown",
+                    "web",
+                )
+            })
+            .collect();
+        let outcome = filter_evidence(items, None, 8);
+        assert!(outcome.kept.is_empty());
+        assert_eq!(outcome.degraded.len(), 3);
+        assert_eq!(outcome.trace.total, 8);
+        assert_eq!(outcome.trace.kept, 0);
+        assert_eq!(outcome.trace.dropped, 8);
+        assert!(outcome.degraded.iter().all(|ev| is_weak(ev)));
     }
 
     #[test]

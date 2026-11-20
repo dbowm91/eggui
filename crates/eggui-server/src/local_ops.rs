@@ -162,6 +162,21 @@ pub fn backup(data_dir: &Path, archive_path: &Path) -> Result<(), String> {
                 .execute_batch("DELETE FROM bot_mcp_tool_grants; DELETE FROM bot_mcp_approvals; UPDATE bot_capability_settings SET capabilities_paused=1; VACUUM;")
                 .map_err(|_| "Bot MCP capability state could not be removed from the snapshot.")?;
         }
+        // A006: agent grants and the per-root MCP switch are also machine-local
+        // capability state. A restored tree has no MCP grant and remains paused
+        // until the owner explicitly designates access again.
+        let has_agent_grants: bool = snapshot_db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_grants')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| "Database schema could not be inspected.")?;
+        if has_agent_grants {
+            snapshot_db
+                .execute_batch("DELETE FROM agent_grants; UPDATE app_settings SET value='0' WHERE key GLOB 'mcp.agent_root.*.enabled'; INSERT OR REPLACE INTO app_settings(key,value) SELECT 'mcp.agent_root.' || id || '.enabled','0' FROM agents WHERE kind='main' AND parent_agent_id IS NULL; VACUUM;")
+                .map_err(|_| "Agent MCP capability state could not be removed from the snapshot.")?;
+        }
         let ids = referenced_ids(&snapshot_db)?;
         drop(snapshot_db);
 
@@ -1320,6 +1335,37 @@ mod tests {
                 .len(),
             1
         );
+        let root_agent_id = store
+            .list_agents(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|node| node.agent.bot_id.as_deref() == Some(bot_id.as_str()))
+            .expect("the bot has a root agent")
+            .agent
+            .id;
+        store
+            .create_agent_grant(
+                root_agent_id.clone(),
+                "mcp_server:agent-server".into(),
+                serde_json::json!({}),
+                None,
+                None,
+                true,
+                7,
+            )
+            .await
+            .unwrap();
+        store
+            .set_agent_mcp_enabled(root_agent_id.clone(), true, 8)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .agent_mcp_enabled(root_agent_id.clone())
+                .await
+                .unwrap()
+        );
         drop(store);
 
         let archive = root.path().join("backup.tar.gz");
@@ -1351,6 +1397,18 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+        assert!(
+            restored
+                .list_agent_grants(root_agent_id.clone())
+                .await
+                .unwrap()
+                .is_empty(),
+            "agent grants do not survive a backup"
+        );
+        assert!(
+            !restored.agent_mcp_enabled(root_agent_id).await.unwrap(),
+            "restored agent trees start with MCP capabilities paused"
         );
         assert!(
             restored.bot_capabilities_paused(bot_id).await.unwrap(),

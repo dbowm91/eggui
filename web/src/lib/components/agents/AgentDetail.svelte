@@ -1,0 +1,56 @@
+<script lang="ts">
+  import type { AgentDetail as AgentDetailRecord, AgentTreeNode, OwnerLifecycleRequest } from '../../api';
+  import { agentsState } from '../../agents-state.svelte';
+  import { formatAbsoluteTimestamp } from '../../format';
+  import { formatTokenCount } from '../../bots-state.svelte';
+  import AgentBudget from './AgentBudget.svelte';
+  import AgentGrants from './AgentGrants.svelte';
+  import AgentLifecycle from './AgentLifecycle.svelte';
+  import AgentMessages from './AgentMessages.svelte';
+  import AgentNotes from './AgentNotes.svelte';
+
+  let { detail, tree, viewerAgentId }: { detail: AgentDetailRecord; tree: AgentTreeNode[]; viewerAgentId: string } = $props();
+  const agent = $derived(detail.agent);
+
+  function act(input: OwnerLifecycleRequest): Promise<void> {
+    if (input.action === 'pause') return agentsState.transitionAgent(agent.id, 'pause');
+    if (input.action === 'activate' || input.action === 'resume') return agentsState.transitionAgent(agent.id, 'resume');
+    if (input.action === 'archive') return agentsState.transitionAgent(agent.id, 'archive');
+    return agentsState.manageLifecycle(agent.id, input);
+  }
+  function refresh(): void { void agentsState.load(agent.id); }
+</script>
+
+<section class="agent-detail" aria-labelledby="agent-detail-heading">
+  <div class="agent-detail-heading">
+    <h2 id="agent-detail-heading">Agent overview</h2>
+    <span class="agent-state" data-state={agent.superseded_by ? 'superseded' : agent.state}>{agent.superseded_by ? 'superseded' : agent.state}</span>
+  </div>
+  <dl class="agent-metrics">
+    <div><dt>Identity</dt><dd>{agent.name} · {agent.kind} · {agent.lifetime}</dd></div>
+    <div><dt>Parent</dt><dd>{agent.parent_agent_id ?? 'Root agent'}</dd></div>
+    <div><dt>Activity</dt><dd>{agent.state === 'active' ? 'Active' : agent.state === 'paused' ? 'Paused' : agent.state}</dd></div>
+    <div><dt>Active group</dt><dd>{agent.active_group?.title ?? 'None'}</dd></div>
+    <div><dt>Unread messages</dt><dd>{agent.unread_count ?? 0}</dd></div>
+    <div><dt>Last activity</dt><dd>{agent.last_activity_at_ms ? formatAbsoluteTimestamp(agent.last_activity_at_ms) : 'No activity recorded'}</dd></div>
+    <div><dt>Slots</dt><dd>{agent.slots_used} used of {agent.slot_budget} · {agent.slots_available} available</dd></div>
+    <div><dt>Daily token budget</dt><dd>{formatTokenCount(agent.daily_token_budget)}</dd></div>
+  </dl>
+
+  <AgentLifecycle {agent} {tree} pending={agentsState.actionPending} onaction={act} />
+  <AgentBudget {agent} onchanged={refresh} />
+  <AgentGrants agentId={agent.id} />
+  <AgentMessages agentId={agent.id} {viewerAgentId} />
+  <AgentNotes {agent} {viewerAgentId} />
+</section>
+
+<style>
+  .agent-detail { margin: 1rem 0; padding: 1rem; border: 1px solid var(--border, #d5d5d5); border-radius: .75rem; }
+  .agent-detail-heading { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem; }
+  .agent-detail-heading h2 { margin: 0 0 .75rem; }
+  .agent-state { display: inline-block; padding: .15rem .5rem; border: 1px solid currentColor; border-radius: 999px; font-size: .8rem; text-transform: capitalize; }
+  .agent-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: .65rem 1rem; margin: .85rem 0 0; }
+  .agent-metrics div { min-width: 0; }
+  .agent-metrics dt { color: var(--muted); font-size: .8rem; }
+  .agent-metrics dd { margin: .15rem 0 0; overflow-wrap: anywhere; }
+</style>

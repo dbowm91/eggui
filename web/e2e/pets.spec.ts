@@ -12,7 +12,10 @@ const origin = `http://127.0.0.1:${port}`;
 const headers = { Origin: origin, 'Content-Type': 'application/json' };
 const mockBaseUrl = mockProviderUrl;
 
-test.describe.configure({ timeout: 180_000 });
+// One test below sends six chat turns and waits up to 30s for each answer, so
+// the inner waits alone can consume 180s before the pet assertions run. The
+// file budget has to exceed the sum of its own inner timeouts.
+test.describe.configure({ timeout: 300_000 });
 
 type BotPayload = { id: string; name: string; conversation_id: string };
 

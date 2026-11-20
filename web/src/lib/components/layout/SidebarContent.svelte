@@ -23,10 +23,11 @@
     SquarePen,
     Trash2
   } from '@lucide/svelte';
-  import { tick } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { app } from '../../app-state.svelte';
   import { router } from '../../router.svelte';
   import { scheduledState } from '../../scheduled-state.svelte';
+  import { ownerQueueState } from '../../owner-queue-state.svelte';
   import NotificationBell from './NotificationBell.svelte';
   import { formatAbsoluteTimestamp } from '../../format';
   import type { BotRecord, Conversation, Folder as Project } from '../../api';
@@ -111,6 +112,8 @@
       folderInputEl?.focus();
     }
   }
+
+  onMount(() => ownerQueueState.attach());
 
 </script>
 
@@ -354,6 +357,27 @@
     </button>
 
     <div class="sidebar-nav">
+      <button
+        class="nav-row"
+        class:is-current={router.route.name === 'agents' || router.route.name === 'groups' || router.route.name === 'queue'}
+        type="button"
+        aria-current={router.route.name === 'agents' || router.route.name === 'groups' || router.route.name === 'queue' ? 'page' : undefined}
+        onclick={() => { app.closeSidebar(); window.location.hash = '/agents'; }}
+      >
+        <Boxes class="icon-sm" aria-hidden="true" /> Agents
+        {#if ownerQueueState.attentionCount > 0}
+          <span class="menu-meta" aria-label={ownerQueueState.attentionCount + ' items need an owner decision'}>{ownerQueueState.attentionCount}</span>
+        {/if}
+      </button>
+      <button
+        class="nav-row"
+        class:is-current={router.route.name === 'queue'}
+        type="button"
+        aria-current={router.route.name === 'queue' ? 'page' : undefined}
+        onclick={() => { app.closeSidebar(); window.location.hash = '/queue'; }}
+      >
+        <LayoutList class="icon-sm" aria-hidden="true" /> Owner queue
+      </button>
       <button
         class="nav-row"
         class:is-current={router.route.name === 'library'}

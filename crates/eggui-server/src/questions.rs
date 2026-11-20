@@ -66,10 +66,7 @@ struct Pending {
 
 impl QuestionRegistry {
     /// Register a question set and hand back the receiver the run waits on.
-    pub fn register(
-        &self,
-        set: QuestionSet,
-    ) -> oneshot::Receiver<Vec<QuestionAnswer>> {
+    pub fn register(&self, set: QuestionSet) -> oneshot::Receiver<Vec<QuestionAnswer>> {
         let (sender, receiver) = oneshot::channel();
         let id = set.id.clone();
         if let Ok(mut pending) = self.inner.lock() {
@@ -146,9 +143,7 @@ impl QuestionRegistry {
 /// The model does not choose the ids: the server assigns them, so an answer
 /// can never name a question that was not asked, and the option ids stay
 /// stable for the life of the set.
-pub fn build_questions(
-    questions: &[PendingQuestion],
-) -> Result<Vec<PendingQuestion>, String> {
+pub fn build_questions(questions: &[PendingQuestion]) -> Result<Vec<PendingQuestion>, String> {
     if questions.is_empty() {
         return Err("ask at least one question".into());
     }
@@ -233,14 +228,22 @@ pub fn validate_answers(
             continue;
         };
         if let Some(option_id) = answer.option_id.as_ref() {
-            if !question.options.iter().any(|option| &option.id == option_id) {
+            if !question
+                .options
+                .iter()
+                .any(|option| &option.id == option_id)
+            {
                 return Err(format!(
                     "option {option_id} is not one of the options of question {}",
                     question.id
                 ));
             }
         }
-        let text = answer.text.as_ref().map(|value| value.trim()).filter(|value| !value.is_empty());
+        let text = answer
+            .text
+            .as_ref()
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty());
         if let Some(text) = text {
             if text.chars().count() > MAX_ANSWER_CHARS {
                 return Err(format!(
@@ -268,10 +271,7 @@ pub fn validate_answers(
 /// than invent an answer.
 pub fn answer_payload(questions: &[PendingQuestion], answers: &[QuestionAnswer]) -> String {
     let mut payload = serde_json::Map::new();
-    payload.insert(
-        "answered".into(),
-        serde_json::Value::Bool(true),
-    );
+    payload.insert("answered".into(), serde_json::Value::Bool(true));
     let entries: Vec<serde_json::Value> = questions
         .iter()
         .map(|question| {
@@ -288,7 +288,10 @@ pub fn answer_payload(questions: &[PendingQuestion], answers: &[QuestionAnswer])
                 })
                 .map(|option| option.label.clone());
             let mut entry = serde_json::Map::new();
-            entry.insert("question".into(), serde_json::Value::String(question.prompt.clone()));
+            entry.insert(
+                "question".into(),
+                serde_json::Value::String(question.prompt.clone()),
+            );
             if let Some(label) = option_label {
                 entry.insert("selected".into(), serde_json::Value::String(label));
             }
@@ -381,7 +384,11 @@ mod tests {
 
     #[test]
     fn the_payload_reports_the_choice_the_answer_and_the_skips() {
-        let built = build_questions(&[asked("Which runtime?", &["VM", "Local"]), asked("Anything?", &[])]).unwrap();
+        let built = build_questions(&[
+            asked("Which runtime?", &["VM", "Local"]),
+            asked("Anything?", &[]),
+        ])
+        .unwrap();
         let answers = vec![QuestionAnswer {
             question_id: "q1".into(),
             option_id: Some("q1o1".into()),

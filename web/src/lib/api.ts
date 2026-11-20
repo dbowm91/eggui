@@ -185,7 +185,14 @@ export type WidgetPart = {
 };
 
 export type WebEvidence = { id: string; conversation_id: string; title: string; url: string; snippet: string; trust: string; content_snapshot: string | null; snapshot_sha256: string | null; created_at_ms: number; fetched_at_ms: number | null };
-export type EggsearchStatus = { enabled: boolean; configured: boolean; message: string; configuration_error: string | null; endpoint: string | null; server_name: string | null; server_version: string | null; protocol: string | null; tools: string[] };
+export type EggsearchProviderStatus = { id: string; status: string; consecutive_failures: number; recent_failure_class: string | null; recent_failure_message: string | null };
+export type EggsearchStatus = {
+  enabled: boolean; configured: boolean; message: string; configuration_error: string | null;
+  endpoint: string | null; server_name: string | null; server_version: string | null; protocol: string | null; tools: string[];
+  readiness?: 'ready' | 'cached' | 'degraded' | 'unavailable'; cache_age_ms?: number | null;
+  last_probe_ms?: number | null; last_ok_at_ms?: number | null; last_error?: string | null;
+  providers?: EggsearchProviderStatus[]; provider_status_error?: string | null;
+};
 export type WebSearchTier = 'standard' | 'thorough';
 export type CodingRuntimeState = 'unsupported' | 'not_installed' | 'verifying' | 'ready' | 'updating' | 'error';
 export type CodingRuntimeIssue = { code: string; message: string };
@@ -380,7 +387,7 @@ export type ToolCategoryName =
   | 'plugins'
   | 'questions';
 export type ToolCapabilityName = 'read' | 'write' | 'execute' | 'network' | 'egress';
-export type ToolSurfaceName = 'chat' | 'scheduled' | 'bot' | 'deep_research';
+export type ToolSurfaceName = 'chat' | 'scheduled' | 'bot' | 'deep_research' | 'agent';
 export type ToolRow = {
   id: string;
   name: string;
@@ -459,6 +466,10 @@ export type ToolList = {
 
 export type AppSettings = {
   web_search_enabled: boolean;
+  /** A001: allow up to three labelled weak cards when no strong evidence remains. */
+  web_search_degraded_fallback?: boolean;
+  /** A001: allow at most two public, policy-checked fetches outside run search results. */
+  web_search_allow_unlisted_fetch?: boolean;
   memory_enabled: boolean;
   memory_auto_capture: boolean;
   memory_sensitive_auto_capture: boolean;
@@ -683,6 +694,58 @@ export type BotCheckPatch = {
   condition?: BotCheckCondition;
   state?: BotCheckState;
 };
+/** A002: an agent is a bot-root, lead or subagent in a local hierarchy. */
+export type AgentKind = 'main' | 'lead' | 'subagent';
+export type AgentLifetime = 'persistent' | 'ephemeral';
+export type AgentState = 'provisioning' | 'active' | 'paused' | 'blocked' | 'retired' | 'archived' | 'deleted';
+export type AgentRecord = {
+  id: string; bot_id: string | null; kind: AgentKind; parent_agent_id: string | null; depth: number;
+  lifetime: AgentLifetime; state: AgentState; name: string; instructions: string | null;
+  conversation_id: string | null; folder_id: string | null; workspace_id: string | null;
+  model_connection_id: string | null; model_id: string | null; slot_budget: number;
+  daily_token_budget: number; created_at_ms: number; updated_at_ms: number;
+  retired_at_ms: number | null; archived_at_ms: number | null; superseded_by: string | null;
+  unread_count?: number; spent_tokens_today?: number; blockers?: string[];
+};
+export type AgentGrantRecord = { id: string; agent_id: string; capability: string; scope: Record<string, unknown> | null; granted_by_agent_id: string | null; granted_at_ms: number; expires_at_ms: number | null; revoked_at_ms: number | null };
+export type AgentAuditEntry = { id: string; agent_id: string; group_id: string | null; run_id: string | null; kind: string; capability: string | null; server_id: string | null; tool_id: string | null; outcome: string; detail_json: string | null; created_at_ms: number };
+export type MemoryQuarantineItem = { id: string; title: string; content: string; kind: string; origin: string; status: string; confidence: number; evidence_role: string; created_at_ms: number; updated_at_ms: number };
+export type AgentMemoryEpisode = { id: string; agent_id: string; scope: MemoryScope; folder_id: string | null; conversation_id: string | null; group_id: string | null; title: string; summary: string; source: 'task' | 'wake' | 'chat' | 'import'; started_at_ms: number; ended_at_ms: number; through_message_id: string | null; created_at_ms: number };
+export type AgentMemorySummaryNode = { id: string; agent_id: string; scope: MemoryScope; folder_id: string | null; parent_id: string | null; level: number; title: string; summary: string; through_message_id: string | null; version: number; updated_at_ms: number };
+export type AgentMemoryBundle = { agent_id: string; folder_id: string | null; lifetime: AgentLifetime; state: AgentState; read_only: boolean; memories: MemoryItem[]; episodes: AgentMemoryEpisode[]; nodes: AgentMemorySummaryNode[] };
+export type ActiveAgentGroup = { id: string; title: string; state: string };
+export type AgentTreeNode = AgentRecord & { slots_used: number; slots_available: number; active_group: ActiveAgentGroup | null; last_activity_at_ms: number; children: AgentTreeNode[] };
+export type AgentDetail = { agent: AgentTreeNode; groups: TaskGroupRecord[] };
+export type NewAgent = { parent_agent_id: string; name: string; kind?: 'lead' | 'subagent'; lifetime?: AgentLifetime; instructions?: string | null; slot_budget?: number; daily_token_budget?: number; model_connection_id?: string | null; model_id?: string | null };
+export type AgentPatch = { name?: string; instructions?: string | null; slot_budget?: number; daily_token_budget?: number; model_connection_id?: string | null; model_id?: string | null };
+export type TaskGroupState = 'proposed' | 'active' | 'paused' | 'blocked' | 'review' | 'done' | 'archived' | 'cancelled' | 'failed';
+export type TaskItemState = 'proposed' | 'queued' | 'running' | 'blocked' | 'review' | 'done' | 'cancelled' | 'failed';
+export type TaskGroupRecord = { id: string; lead_agent_id: string; parent_group_id: string | null; title: string; goal: string; state: TaskGroupState; priority: number; budget_tokens: number; spent_tokens: number; deadline_ms: number | null; repurposed_from_group_id: string | null; created_at_ms: number; updated_at_ms: number };
+export type NewTaskGroup = { id?: string; lead_agent_id: string; parent_group_id?: string | null; title: string; goal: string; priority?: number; budget_tokens?: number; deadline_ms?: number | null };
+export type TaskGroupPatch = { title?: string; goal?: string; priority?: number; budget_tokens?: number; deadline_ms?: number | null };
+export type TaskItemRecord = { id: string; group_id: string; parent_item_id: string | null; title: string; goal: string; acceptance: string; state: TaskItemState; assignee_agent_id: string | null; budget_tokens: number; spent_tokens: number; deadline_ms: number | null; result_json: string | null; verification: 'unverified' | 'verified' | 'rejected'; verified_by_agent_id: string | null; blocked_reason: string | null; attempts: number; created_at_ms: number; updated_at_ms: number; verified_at_ms: number | null; waived_by_owner: boolean };
+export type NewTaskItem = { id?: string; parent_item_id?: string | null; title: string; goal: string; acceptance: string; assignee_agent_id?: string | null; budget_tokens?: number; deadline_ms?: number | null };
+export type TaskItemPatch = { title?: string; goal?: string; acceptance?: string; state?: TaskItemState; assignee_agent_id?: string | null; budget_tokens?: number; deadline_ms?: number | null; blocked_reason?: string | null; result_json?: string | null };
+export type AgentTaskEvent = { id: string; group_id: string; item_id: string | null; agent_id: string | null; kind: string; body: string; run_id: string | null; created_at_ms: number };
+export type TaskGroupRollup = { total_items: number; done_items: number; blocked_items: number; active_items: number; spent_tokens: number; budget_tokens: number };
+export type TaskGroupDetail = { group: TaskGroupRecord; items: TaskItemRecord[]; events: AgentTaskEvent[]; rollup: TaskGroupRollup };
+export type AgentUsageRollup = { root_agent_id: string; day: string; input_tokens: number; output_tokens: number; cached_tokens: number; calls: number };
+export type AgentNoteRecord = { id: string; author_agent_id: string; subject_agent_id: string; body: string; tags: string; created_at_ms: number; updated_at_ms: number };
+export type BlackboardEntryRecord = { id: string; group_id: string; author_agent_id: string; kind: 'finding' | 'claim' | 'decision' | 'question' | 'artifact' | 'status'; title: string; body: string; tags: string; status: 'open' | 'resolved' | 'superseded'; created_at_ms: number; updated_at_ms: number };
+export type OwnerQueueItem = { id: string; kind: string; group_id: string | null; group_title: string | null; item_id: string | null; agent_id: string | null; reason: string; created_at_ms: number; question_id?: string; approval_id?: string; bot_id?: string; server_id?: string; capability?: string; scope?: string | null; expires_at_ms?: number | null; expected_updated_at_ms?: number; title?: string; content?: string };
+/** `budget` and `slots` change one allocation without a lifecycle side effect. */
+export type OwnerLifecycleAction = 'pause' | 'resume' | 'activate' | 'archive' | 'delete' | 'repurpose' | 'supersede' | 'move' | 'budget' | 'slots';
+export type OwnerLifecycleRequest = { action: OwnerLifecycleAction; reason: string; new_goal?: string; budget?: number; slot_budget?: number; new_parent_agent_id?: string; new_group_id?: string };
+export type AgentMessageRecord = { id: string; from_agent_id: string; to_agent_id: string; group_id: string | null; item_id: string | null; kind: string; body: string; status: string; created_at_ms: number; read_at_ms: number | null; answered_at_ms: number | null };
+export type CutRequest = { root_agent_id: string; reason: string };
+export type CutPlanRequest = { request_message_id: string; plan: string };
+export type CutDecisionRequest = { root_agent_id: string; request_message_id: string; decision: 'approve' | 'force'; selected_agent_ids?: string[] };
+export type AgentLifecycleResult = { agent?: AgentRecord; group?: TaskGroupRecord; item?: TaskItemRecord; agent_id?: string; deleted?: boolean };
+export type CreateAgentNote = { author_agent_id: string; body: string; tags?: string };
+export type UpdateAgentNote = { actor_agent_id: string; body: string; tags?: string };
+export type CreateBlackboardEntry = { author_agent_id: string; kind: BlackboardEntryRecord['kind']; title: string; body: string; tags?: string };
+export type UpdateBlackboardEntry = { actor_agent_id: string; kind: BlackboardEntryRecord['kind']; title: string; body: string; tags?: string; status: BlackboardEntryRecord['status'] };
+
 export type BotRecord = {
   id: string;
   name: string;
@@ -1112,8 +1175,19 @@ export async function getDraft(id: string): Promise<Draft | null> { return reque
 export async function saveDraft(id: string, content: string): Promise<void> { await request(`/api/v1/conversations/${encodeURIComponent(id)}/draft`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content }) }); }
 export async function clearDraft(id: string): Promise<void> { await request(`/api/v1/conversations/${encodeURIComponent(id)}/draft`, { method: 'DELETE' }); }
 export async function exportBundle(): Promise<PortableBundle> { return request('/api/v1/export'); }
-export async function importBundle(bundle: PortableBundle, mode: 'merge' | 'replace', dry_run: boolean): Promise<{ preview: { conversations: number; branches: number; messages: number; runs: number; existing_id_conflicts: number }; imported: boolean }> {
+export type ImportPreviewCounts = {
+  conversations: number; branches: number; messages: number; runs: number; existing_id_conflicts: number;
+  bots?: number; agents?: number; leads?: number; subagents?: number; agent_messages?: number;
+  agent_notes?: number; blackboard_entries?: number; task_groups?: number; task_items?: number;
+  unowned_agents?: number; archived_ephemeral?: number;
+};
+export async function importBundle(bundle: PortableBundle, mode: 'merge' | 'replace', dry_run: boolean): Promise<{ preview: ImportPreviewCounts; imported: boolean }> {
   return request('/api/v1/import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ bundle, mode, dry_run }) });
+}
+/** A008: the human-readable archive of one group. Markdown is for reading and JSON is
+ * for machines; neither is an import source — only the full export bundle is. */
+export async function taskGroupArchive(id: string, format: 'md' | 'json' = 'md'): Promise<string> {
+  return request(`/api/v1/task-groups/${encodeURIComponent(id)}/export?format=${encodeURIComponent(format)}`);
 }
 export async function createConversation(folderId?: string, mcpConsent = true): Promise<Conversation> {
   return request('/api/v1/conversations', {
@@ -1325,6 +1399,135 @@ export async function markAllNotificationsRead(): Promise<void> {
 export async function deleteNotification(id: string): Promise<void> {
   await request(`/api/v1/notifications/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
+export async function agentMessages(id: string, viewerAgentId: string): Promise<AgentMessageRecord[]> {
+  const response = await request<AgentMessageRecord[] | { messages?: AgentMessageRecord[] }>(
+    '/api/v1/agents/' + encodeURIComponent(id) + '/messages?viewer_agent_id=' + encodeURIComponent(viewerAgentId)
+  );
+  return Array.isArray(response) ? response : response.messages ?? [];
+}
+/** The owner answers a root agent's question from the console queue. */
+export async function answerAgentQuestion(rootAgentId: string, messageId: string, answer: string): Promise<AgentMessageRecord> {
+  return request('/api/v1/agents/' + encodeURIComponent(rootAgentId) + '/questions/' + encodeURIComponent(messageId) + '/answer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ answer }) });
+}
+export async function agentGrants(id: string): Promise<AgentGrantRecord[]> {
+  const response = await request<AgentGrantRecord[] | { grants?: AgentGrantRecord[] }>('/api/v1/agents/' + encodeURIComponent(id) + '/grants');
+  return Array.isArray(response) ? response : response.grants ?? [];
+}
+export async function createAgentGrant(input: { agent_id: string; capability: string; scope?: Record<string, unknown>; expires_at_ms?: number }): Promise<AgentGrantRecord> {
+  const { agent_id, ...body } = input;
+  return request('/api/v1/agents/' + encodeURIComponent(agent_id) + '/grants', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+}
+export async function revokeAgentGrant(agentId: string, grantId: string): Promise<{ revoked: boolean; revoked_at_ms: number }> {
+  return request('/api/v1/agents/' + encodeURIComponent(agentId) + '/grants/' + encodeURIComponent(grantId), { method: 'DELETE' });
+}
+/** The owner resolves an agent's capability request from the queue: grant or deny. */
+export async function resolveCapabilityRequest(rootAgentId: string, messageId: string, decision: 'grant' | 'deny'): Promise<{ resolved: boolean; decision: string }> {
+  return request('/api/v1/agents/' + encodeURIComponent(rootAgentId) + '/capability-requests/' + encodeURIComponent(messageId), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ decision }) });
+}
+export async function agentAudit(id: string): Promise<AgentAuditEntry[]> {
+  const response = await request<AgentAuditEntry[] | { entries?: AgentAuditEntry[] }>('/api/v1/agents/' + encodeURIComponent(id) + '/audit');
+  return Array.isArray(response) ? response : response.entries ?? [];
+}
+export async function memoryQuarantine(): Promise<MemoryQuarantineItem[]> {
+  const response = await request<MemoryQuarantineItem[] | { items?: MemoryQuarantineItem[] }>('/api/v1/agent-memories/quarantined');
+  return Array.isArray(response) ? response : response.items ?? [];
+}
+export async function promoteMemoryQuarantine(id: string, expectedUpdatedAtMs: number): Promise<{ promoted: boolean }> {
+  return request('/api/v1/agent-memories/quarantined/' + encodeURIComponent(id) + '/promote', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ expected_updated_at_ms: expectedUpdatedAtMs }) });
+}
+export async function rejectMemoryQuarantine(id: string, reason: string): Promise<{ rejected: boolean }> {
+  return request('/api/v1/agent-memories/quarantined/' + encodeURIComponent(id) + '/reject', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason }) });
+}
+export async function editMemoryQuarantine(id: string, input: { title: string; content: string }): Promise<{ id: string; title: string; content: string; updated_at_ms: number }> {
+  return request('/api/v1/agent-memories/quarantined/' + encodeURIComponent(id), { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) });
+}
+
+export async function agentTree(root?: string): Promise<AgentTreeNode[]> {
+  return request('/api/v1/agents' + (root ? '?root=' + encodeURIComponent(root) : ''));
+}
+export async function getAgent(id: string): Promise<AgentDetail> { return request('/api/v1/agents/' + encodeURIComponent(id)); }
+export async function getAgentMemory(id: string, viewerAgentId: string): Promise<AgentMemoryBundle> {
+  return request('/api/v1/agents/' + encodeURIComponent(id) + '/memory?viewer_agent_id=' + encodeURIComponent(viewerAgentId));
+}
+export async function createAgent(input: NewAgent): Promise<AgentRecord> {
+  return request('/api/v1/agents', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) });
+}
+export async function patchAgent(id: string, patch: AgentPatch): Promise<AgentRecord> {
+  return request('/api/v1/agents/' + encodeURIComponent(id), { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch) });
+}
+export async function pauseAgent(id: string): Promise<AgentRecord> { return request('/api/v1/agents/' + encodeURIComponent(id) + '/pause', { method: 'POST' }); }
+export async function resumeAgent(id: string): Promise<AgentRecord> { return request('/api/v1/agents/' + encodeURIComponent(id) + '/resume', { method: 'POST' }); }
+export async function archiveAgent(id: string): Promise<AgentRecord> { return request('/api/v1/agents/' + encodeURIComponent(id) + '/archive', { method: 'POST' }); }
+export async function ownerQueue(rootAgentId: string): Promise<OwnerQueueItem[]> {
+  return request('/api/v1/owner-queue?root_agent_id=' + encodeURIComponent(rootAgentId));
+}
+export async function manageAgentLifecycle(id: string, input: OwnerLifecycleRequest): Promise<AgentLifecycleResult> {
+  return request('/api/v1/agents/' + encodeURIComponent(id) + '/lifecycle', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) });
+}
+export async function requestAgentCut(leadId: string, input: CutRequest): Promise<AgentMessageRecord> {
+  return request('/api/v1/agents/' + encodeURIComponent(leadId) + '/cut-request', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) });
+}
+export async function replyAgentCutPlan(leadId: string, input: CutPlanRequest): Promise<AgentMessageRecord> {
+  return request('/api/v1/agents/' + encodeURIComponent(leadId) + '/cut-plan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) });
+}
+export async function decideAgentCut(leadId: string, input: CutDecisionRequest): Promise<AgentMessageRecord> {
+  return request('/api/v1/agents/' + encodeURIComponent(leadId) + '/cut-decision', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) });
+}
+export async function agentNotes(subjectAgentId: string, viewerAgentId: string): Promise<AgentNoteRecord[]> {
+  return request('/api/v1/agents/' + encodeURIComponent(subjectAgentId) + '/notes?viewer_agent_id=' + encodeURIComponent(viewerAgentId));
+}
+export async function createAgentNote(subjectAgentId: string, input: CreateAgentNote): Promise<AgentNoteRecord> {
+  return request('/api/v1/agents/' + encodeURIComponent(subjectAgentId) + '/notes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) });
+}
+export async function updateAgentNote(id: string, input: UpdateAgentNote): Promise<AgentNoteRecord> {
+  return request('/api/v1/agent-notes/' + encodeURIComponent(id), { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) });
+}
+export async function deleteAgentNote(id: string, viewerAgentId: string): Promise<void> {
+  await request('/api/v1/agent-notes/' + encodeURIComponent(id) + '?viewer_agent_id=' + encodeURIComponent(viewerAgentId), { method: 'DELETE' });
+}
+export async function blackboardEntries(groupId: string, viewerAgentId: string): Promise<BlackboardEntryRecord[]> {
+  return request('/api/v1/task-groups/' + encodeURIComponent(groupId) + '/blackboard?viewer_agent_id=' + encodeURIComponent(viewerAgentId));
+}
+export async function createBlackboardEntry(groupId: string, input: CreateBlackboardEntry): Promise<BlackboardEntryRecord> {
+  return request('/api/v1/task-groups/' + encodeURIComponent(groupId) + '/blackboard', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) });
+}
+export async function updateBlackboardEntry(id: string, input: UpdateBlackboardEntry): Promise<BlackboardEntryRecord> {
+  return request('/api/v1/blackboard-entries/' + encodeURIComponent(id), { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) });
+}
+export async function deleteBlackboardEntry(id: string, viewerAgentId: string): Promise<void> {
+  await request('/api/v1/blackboard-entries/' + encodeURIComponent(id) + '?viewer_agent_id=' + encodeURIComponent(viewerAgentId), { method: 'DELETE' });
+}
+export async function waiveTaskItem(id: string, notes = ''): Promise<TaskItemRecord> {
+  return request('/api/v1/task-items/' + encodeURIComponent(id) + '/waive', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ notes }) });
+}
+export async function taskGroups(leadAgentId?: string, state?: TaskGroupState): Promise<TaskGroupRecord[]> {
+  const params = new URLSearchParams();
+  if (leadAgentId) params.set('lead_agent_id', leadAgentId);
+  if (state) params.set('state', state);
+  const query = params.toString();
+  return request('/api/v1/task-groups' + (query ? '?' + query : ''));
+}
+export async function createTaskGroup(input: NewTaskGroup): Promise<TaskGroupRecord> {
+  return request('/api/v1/task-groups', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) });
+}
+export async function getTaskGroup(id: string): Promise<TaskGroupDetail> { return request('/api/v1/task-groups/' + encodeURIComponent(id)); }
+export async function patchTaskGroup(id: string, patch: TaskGroupPatch): Promise<TaskGroupRecord> {
+  return request('/api/v1/task-groups/' + encodeURIComponent(id), { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch) });
+}
+export async function transitionTaskGroup(id: string, action: 'pause' | 'resume' | 'cancel'): Promise<TaskGroupRecord> {
+  return request('/api/v1/task-groups/' + encodeURIComponent(id) + '/' + action, { method: 'POST' });
+}
+export async function createTaskItem(groupId: string, input: NewTaskItem): Promise<TaskItemRecord> {
+  return request('/api/v1/task-groups/' + encodeURIComponent(groupId) + '/items', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) });
+}
+export async function patchTaskItem(id: string, patch: TaskItemPatch): Promise<TaskItemRecord> {
+  return request('/api/v1/task-items/' + encodeURIComponent(id), { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch) });
+}
+export async function taskEvents(groupId: string, after?: number): Promise<AgentTaskEvent[]> {
+  const query = after === undefined ? '' : '?after=' + encodeURIComponent(String(after));
+  return request('/api/v1/task-groups/' + encodeURIComponent(groupId) + '/events' + query);
+}
+
 export async function bots(): Promise<BotRecord[]> {
   return request('/api/v1/bots');
 }

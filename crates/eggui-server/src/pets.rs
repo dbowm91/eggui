@@ -300,7 +300,10 @@ pub(crate) async fn upload_pet(
         return storage_error();
     }
     let manifest = serde_json::to_string_pretty(&record).unwrap_or_default();
-    if tokio::fs::write(folder.join("pet.json"), manifest).await.is_err() {
+    if tokio::fs::write(folder.join("pet.json"), manifest)
+        .await
+        .is_err()
+    {
         return storage_error();
     }
     (StatusCode::CREATED, Json(record)).into_response()

@@ -186,6 +186,24 @@ impl ToolSet {
         self.enabled.contains(id)
     }
 
+    /// Further attenuate a child agent's resolved tool set. This can only
+    /// remove tools; the catalog's hard surface and requirement checks remain
+    /// authoritative.
+    pub fn restrict_to(&mut self, allowed: &[String]) {
+        for spec in CATALOG {
+            if allowed.iter().any(|name| name == spec.id) {
+                continue;
+            }
+            self.enabled.remove(spec.id);
+            if let Some(resolved) = self.resolved.get_mut(spec.id) {
+                resolved.enabled = false;
+                if resolved.blocked.is_none() {
+                    resolved.reason = Some("This tool is not in the parent agent's allowlist.");
+                }
+            }
+        }
+    }
+
     /// Enabled ids in catalog order, for the once-per-run debug log.
     pub fn enabled_ids(&self) -> Vec<&'static str> {
         CATALOG
@@ -249,6 +267,8 @@ impl Requirement {
             Self::PluginsConsented,
             Self::McpApproved,
             Self::BrowserReady,
+            Self::DelegationAllowed,
+            Self::AgentIdentity,
         ]
         .into_iter()
         .find(|requirement| requirement.code() == code)
@@ -601,6 +621,36 @@ mod tests {
     }
 
     #[test]
+    fn a004_agent_tools_are_identity_gated_and_have_agent_surfaces() {
+        let availability = ToolAvailability {
+            agent_identity: true,
+            bot_identity: true,
+            ..full_chat()
+        };
+        let set = ToolSet::resolve(&availability, &ToolSettings::default());
+        for id in ["manage_agent", "manage_subagent", "task_verify"] {
+            assert!(set.contains(id), "{id} should be available to an agent run");
+            assert!(entry(id).is_some());
+        }
+        assert_eq!(
+            entry("manage_agent").unwrap().surfaces.names(),
+            vec!["bot", "agent"]
+        );
+        assert_eq!(
+            entry("manage_subagent").unwrap().surfaces.names(),
+            vec!["agent"]
+        );
+        assert_eq!(
+            entry("task_verify").unwrap().surfaces.names(),
+            vec!["bot", "agent"]
+        );
+        let ordinary = ToolSet::resolve(&full_chat(), &ToolSettings::default());
+        assert!(!ordinary.contains("manage_agent"));
+        assert!(!ordinary.contains("manage_subagent"));
+        assert!(!ordinary.contains("task_verify"));
+    }
+
+    #[test]
     fn rows_cover_every_entry_and_report_the_build_state() {
         let settings = ToolSettings::default();
         let set = ToolSet::resolve(&full_chat(), &settings);
@@ -615,7 +665,10 @@ mod tests {
         assert!(write.enabled);
         assert!(write.available);
         assert!(write.effective);
-        assert_eq!(write.surfaces.names(), vec!["chat", "scheduled", "bot"]);
+        assert_eq!(
+            write.surfaces.names(),
+            vec!["chat", "scheduled", "bot", "agent"]
+        );
     }
 
     #[test]

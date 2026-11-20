@@ -3,6 +3,9 @@
   import { app } from './lib/app-state.svelte';
   import { router } from './lib/router.svelte';
   import ChatWorkspace from './lib/components/chat/ChatWorkspace.svelte';
+  import AgentsPage from './lib/components/agents/AgentsPage.svelte';
+  import GroupBoard from './lib/components/agents/GroupBoard.svelte';
+  import OwnerQueue from './lib/components/agents/OwnerQueue.svelte';
   import ConnectionsPage from './lib/components/connections/ConnectionsPage.svelte';
   import LibraryPage from './lib/components/library/LibraryPage.svelte';
   import CommandPalette from './lib/components/layout/CommandPalette.svelte';
@@ -34,6 +37,12 @@
           ? 'Library · EggUI'
           : router.route.name === 'scheduled'
           ? 'Scheduled · EggUI'
+        : router.route.name === 'groups'
+          ? 'Group board · EggUI'
+        : router.route.name === 'queue'
+          ? 'Owner queue · EggUI'
+        : router.route.name === 'agents'
+          ? 'Agents · EggUI'
         : projectRoute
           ? `${projectTitle} · EggUI`
           : app.currentConversation?.title
@@ -82,6 +91,12 @@
         <SettingsPage />
       {:else if router.route.name === 'scheduled'}
         <ScheduledTasksPage />
+      {:else if router.route.name === 'groups'}
+        <GroupBoard groupId={router.route.groupId} />
+      {:else if router.route.name === 'queue'}
+        <OwnerQueue />
+      {:else if router.route.name === 'agents'}
+        <AgentsPage agentId={router.route.agentId} />
       {:else if projectRoute}
         <ProjectHome folderId={projectRoute.folderId} />
       {:else}

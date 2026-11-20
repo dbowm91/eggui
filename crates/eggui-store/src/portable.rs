@@ -1,0 +1,1102 @@
+//! Portable records for the durable agent system. Runtime and capability state stays local.
+use super::*;
+use rusqlite::{Connection, OptionalExtension, Transaction};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortableBot {
+    pub id: String,
+    pub name: String,
+    pub icon: String,
+    pub color: String,
+    pub instructions: Option<String>,
+    pub onboarding: String,
+    pub conversation_id: String,
+    pub folder_id: Option<String>,
+    pub model_connection_id: Option<String>,
+    pub model_id: Option<String>,
+    pub daily_token_budget: i64,
+    pub continuity: Option<String>,
+    pub continuity_version: i64,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortableAgent {
+    pub id: String,
+    pub bot_id: Option<String>,
+    pub kind: String,
+    pub parent_agent_id: Option<String>,
+    pub depth: i64,
+    pub lifetime: String,
+    pub state: String,
+    pub name: String,
+    pub instructions: Option<String>,
+    pub conversation_id: Option<String>,
+    pub folder_id: Option<String>,
+    pub model_connection_id: Option<String>,
+    pub model_id: Option<String>,
+    pub daily_token_budget: i64,
+    pub slot_budget: i64,
+    pub continuity: Option<String>,
+    pub continuity_version: i64,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortableAgentMessage {
+    pub id: String,
+    pub from_agent_id: String,
+    pub to_agent_id: String,
+    pub group_id: Option<String>,
+    pub item_id: Option<String>,
+    pub kind: String,
+    pub body: String,
+    pub status: String,
+    pub created_at_ms: i64,
+    pub answered_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortableAgentNote {
+    pub id: String,
+    pub author_agent_id: String,
+    pub subject_agent_id: String,
+    pub body: String,
+    pub tags: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortableBlackboardEntry {
+    pub id: String,
+    pub group_id: String,
+    pub author_agent_id: String,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub tags: String,
+    pub status: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortableTaskGroup {
+    pub id: String,
+    pub lead_agent_id: String,
+    pub parent_group_id: Option<String>,
+    pub title: String,
+    pub goal: String,
+    pub state: String,
+    pub priority: i64,
+    pub budget_tokens: i64,
+    pub spent_tokens: i64,
+    pub deadline_ms: Option<i64>,
+    pub repurposed_from_group_id: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortableTaskItem {
+    pub id: String,
+    pub group_id: String,
+    pub parent_item_id: Option<String>,
+    pub title: String,
+    pub goal: String,
+    pub acceptance: String,
+    pub state: String,
+    pub assignee_agent_id: Option<String>,
+    pub budget_tokens: i64,
+    pub spent_tokens: i64,
+    pub deadline_ms: Option<i64>,
+    pub result_json: Option<String>,
+    pub verification: String,
+    pub verified_by_agent_id: Option<String>,
+    pub blocked_reason: Option<String>,
+    pub attempts: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub verified_at_ms: Option<i64>,
+    pub waived_by_owner: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortableTaskEvent {
+    pub id: String,
+    pub group_id: String,
+    pub item_id: Option<String>,
+    pub agent_id: Option<String>,
+    pub kind: String,
+    pub body: String,
+    pub run_id: Option<String>,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortableMemoryEpisode {
+    pub id: String,
+    pub agent_id: String,
+    pub scope: String,
+    pub folder_id: Option<String>,
+    pub conversation_id: Option<String>,
+    pub group_id: Option<String>,
+    pub title: String,
+    pub summary: String,
+    pub source: String,
+    pub started_at_ms: i64,
+    pub ended_at_ms: i64,
+    pub through_message_id: Option<String>,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortableMemorySummaryNode {
+    pub id: String,
+    pub agent_id: String,
+    pub scope: String,
+    pub folder_id: Option<String>,
+    pub parent_id: Option<String>,
+    pub level: i64,
+    pub title: String,
+    pub summary: String,
+    pub through_message_id: Option<String>,
+    pub version: i64,
+    pub updated_at_ms: i64,
+}
+
+pub(super) struct PortableSections {
+    pub(super) bots: Vec<PortableBot>,
+    pub(super) agents: Vec<PortableAgent>,
+    pub(super) agent_messages: Vec<PortableAgentMessage>,
+    pub(super) agent_notes: Vec<PortableAgentNote>,
+    pub(super) blackboard_entries: Vec<PortableBlackboardEntry>,
+    pub(super) task_groups: Vec<PortableTaskGroup>,
+    pub(super) task_items: Vec<PortableTaskItem>,
+    pub(super) task_events: Vec<PortableTaskEvent>,
+    pub(super) episodes: Vec<PortableMemoryEpisode>,
+    pub(super) summary_nodes: Vec<PortableMemorySummaryNode>,
+}
+
+pub(super) fn export_sections(connection: &Connection) -> Result<PortableSections, StoreError> {
+    let bots = connection.prepare("SELECT b.id,b.name,b.icon,b.color,b.instructions,b.onboarding,b.conversation_id,(SELECT f.id FROM folders f WHERE f.bot_id=b.id),b.model_connection_id,b.model_id,b.daily_token_budget,b.continuity,b.continuity_version,b.created_at_ms FROM bots b ORDER BY b.created_at_ms,b.id")?
+        .query_map([], |r| Ok(PortableBot { id:r.get(0)?,name:r.get(1)?,icon:r.get(2)?,color:r.get(3)?,instructions:r.get(4)?,onboarding:r.get(5)?,conversation_id:r.get(6)?,folder_id:r.get(7)?,model_connection_id:r.get(8)?,model_id:r.get(9)?,daily_token_budget:r.get(10)?,continuity:r.get(11)?,continuity_version:r.get(12)?,created_at_ms:r.get(13)? }))?.collect::<Result<Vec<_>,_>>()?;
+    let agents = connection.prepare("SELECT a.id,a.bot_id,a.kind,a.parent_agent_id,a.depth,a.lifetime,a.state,a.name,a.instructions,a.conversation_id,a.folder_id,a.model_connection_id,a.model_id,a.daily_token_budget,a.slot_budget,CASE WHEN a.kind='main' THEN b.continuity ELSE NULL END,CASE WHEN a.kind='main' THEN b.continuity_version ELSE 0 END,a.created_at_ms FROM agents a LEFT JOIN bots b ON b.id=a.bot_id ORDER BY a.created_at_ms,a.id")?
+        .query_map([], |r| Ok(PortableAgent { id:r.get(0)?,bot_id:r.get(1)?,kind:r.get(2)?,parent_agent_id:r.get(3)?,depth:r.get(4)?,lifetime:r.get(5)?,state:r.get(6)?,name:r.get(7)?,instructions:r.get(8)?,conversation_id:r.get(9)?,folder_id:r.get(10)?,model_connection_id:r.get(11)?,model_id:r.get(12)?,daily_token_budget:r.get(13)?,slot_budget:r.get(14)?,continuity:r.get(15)?,continuity_version:r.get(16)?,created_at_ms:r.get(17)? }))?.collect::<Result<Vec<_>,_>>()?;
+    let agent_messages = connection.prepare("SELECT id,from_agent_id,to_agent_id,group_id,item_id,kind,body,status,created_at_ms,answered_at_ms FROM agent_messages ORDER BY created_at_ms,id")?
+        .query_map([], |r| Ok(PortableAgentMessage { id:r.get(0)?,from_agent_id:r.get(1)?,to_agent_id:r.get(2)?,group_id:r.get(3)?,item_id:r.get(4)?,kind:r.get(5)?,body:r.get(6)?,status:r.get(7)?,created_at_ms:r.get(8)?,answered_at_ms:r.get(9)? }))?.collect::<Result<Vec<_>,_>>()?;
+    let agent_notes = connection.prepare("SELECT id,author_agent_id,subject_agent_id,body,tags,created_at_ms,updated_at_ms FROM agent_notes ORDER BY created_at_ms,id")?
+        .query_map([], |r| Ok(PortableAgentNote { id:r.get(0)?,author_agent_id:r.get(1)?,subject_agent_id:r.get(2)?,body:r.get(3)?,tags:r.get(4)?,created_at_ms:r.get(5)?,updated_at_ms:r.get(6)? }))?.collect::<Result<Vec<_>,_>>()?;
+    let blackboard_entries = connection.prepare("SELECT id,group_id,author_agent_id,kind,title,body,tags,status,created_at_ms,updated_at_ms FROM blackboard_entries ORDER BY created_at_ms,id")?
+        .query_map([], |r| Ok(PortableBlackboardEntry { id:r.get(0)?,group_id:r.get(1)?,author_agent_id:r.get(2)?,kind:r.get(3)?,title:r.get(4)?,body:r.get(5)?,tags:r.get(6)?,status:r.get(7)?,created_at_ms:r.get(8)?,updated_at_ms:r.get(9)? }))?.collect::<Result<Vec<_>,_>>()?;
+    let task_groups = connection.prepare("SELECT id,lead_agent_id,parent_group_id,title,goal,state,priority,budget_tokens,spent_tokens,deadline_ms,repurposed_from_group_id,created_at_ms,updated_at_ms FROM task_groups ORDER BY created_at_ms,id")?
+        .query_map([], |r| Ok(PortableTaskGroup { id:r.get(0)?,lead_agent_id:r.get(1)?,parent_group_id:r.get(2)?,title:r.get(3)?,goal:r.get(4)?,state:r.get(5)?,priority:r.get(6)?,budget_tokens:r.get(7)?,spent_tokens:r.get(8)?,deadline_ms:r.get(9)?,repurposed_from_group_id:r.get(10)?,created_at_ms:r.get(11)?,updated_at_ms:r.get(12)? }))?.collect::<Result<Vec<_>,_>>()?;
+    let task_items = connection.prepare("SELECT id,group_id,parent_item_id,title,goal,acceptance,state,assignee_agent_id,budget_tokens,spent_tokens,deadline_ms,result_json,verification,verified_by_agent_id,blocked_reason,attempts,created_at_ms,updated_at_ms,verified_at_ms,waived_by_owner FROM task_items ORDER BY created_at_ms,id")?
+        .query_map([], |r| Ok(PortableTaskItem { id:r.get(0)?,group_id:r.get(1)?,parent_item_id:r.get(2)?,title:r.get(3)?,goal:r.get(4)?,acceptance:r.get(5)?,state:r.get(6)?,assignee_agent_id:r.get(7)?,budget_tokens:r.get(8)?,spent_tokens:r.get(9)?,deadline_ms:r.get(10)?,result_json:r.get(11)?,verification:r.get(12)?,verified_by_agent_id:r.get(13)?,blocked_reason:r.get(14)?,attempts:r.get(15)?,created_at_ms:r.get(16)?,updated_at_ms:r.get(17)?,verified_at_ms:r.get(18)?,waived_by_owner:r.get::<_,i64>(19)? != 0 }))?.collect::<Result<Vec<_>,_>>()?;
+    let task_events = connection.prepare("SELECT id,group_id,item_id,agent_id,kind,body,run_id,created_at_ms FROM task_events ORDER BY created_at_ms,id")?
+        .query_map([], |r| Ok(PortableTaskEvent { id:r.get(0)?,group_id:r.get(1)?,item_id:r.get(2)?,agent_id:r.get(3)?,kind:r.get(4)?,body:r.get(5)?,run_id:r.get(6)?,created_at_ms:r.get(7)? }))?.collect::<Result<Vec<_>,_>>()?;
+    let episodes = connection.prepare("SELECT id,agent_id,scope,folder_id,conversation_id,group_id,title,summary,source,started_at_ms,ended_at_ms,through_message_id,created_at_ms FROM memory_episodes ORDER BY created_at_ms,id")?
+        .query_map([], |r| Ok(PortableMemoryEpisode { id:r.get(0)?,agent_id:r.get(1)?,scope:r.get(2)?,folder_id:r.get(3)?,conversation_id:r.get(4)?,group_id:r.get(5)?,title:r.get(6)?,summary:r.get(7)?,source:r.get(8)?,started_at_ms:r.get(9)?,ended_at_ms:r.get(10)?,through_message_id:r.get(11)?,created_at_ms:r.get(12)? }))?.collect::<Result<Vec<_>,_>>()?;
+    let summary_nodes = connection.prepare("SELECT id,agent_id,scope,folder_id,parent_id,level,title,summary,through_message_id,version,updated_at_ms FROM memory_summary_nodes ORDER BY level,id")?
+        .query_map([], |r| Ok(PortableMemorySummaryNode { id:r.get(0)?,agent_id:r.get(1)?,scope:r.get(2)?,folder_id:r.get(3)?,parent_id:r.get(4)?,level:r.get(5)?,title:r.get(6)?,summary:r.get(7)?,through_message_id:r.get(8)?,version:r.get(9)?,updated_at_ms:r.get(10)? }))?.collect::<Result<Vec<_>,_>>()?;
+    Ok(PortableSections {
+        bots,
+        agents,
+        agent_messages,
+        agent_notes,
+        blackboard_entries,
+        task_groups,
+        task_items,
+        task_events,
+        episodes,
+        summary_nodes,
+    })
+}
+
+pub(super) fn validate_sections(
+    bundle: &ExportBundle,
+    preview: &mut ImportPreview,
+) -> Result<(), StoreError> {
+    let d = &bundle.data;
+    preview.bots = d.bots.len();
+    preview.agents = d.agents.len();
+    preview.leads = d.agents.iter().filter(|a| a.kind == "lead").count();
+    preview.subagents = d.agents.iter().filter(|a| a.kind == "subagent").count();
+    preview.agent_messages = d.agent_messages.len();
+    preview.agent_notes = d.agent_notes.len();
+    preview.blackboard_entries = d.blackboard_entries.len();
+    preview.task_groups = d.task_groups.len();
+    preview.task_items = d.task_items.len();
+    preview.archived_ephemeral = d
+        .agents
+        .iter()
+        .filter(|a| a.lifetime == "ephemeral")
+        .count();
+
+    let has_agents = !d.bots.is_empty()
+        || !d.agents.is_empty()
+        || !d.agent_messages.is_empty()
+        || !d.agent_notes.is_empty()
+        || !d.blackboard_entries.is_empty()
+        || !d.task_groups.is_empty()
+        || !d.task_items.is_empty()
+        || !d.task_events.is_empty();
+    if (bundle.format_version < 8 && has_agents)
+        || (bundle.format_version < 9 && (!d.episodes.is_empty() || !d.summary_nodes.is_empty()))
+    {
+        return Err(StoreError(
+            "Export format does not support the included agent or memory hierarchy records.".into(),
+        ));
+    }
+    if d.bots.len() > 10
+        || d.agents.len() > 500
+        || d.task_groups.len() > 10_000
+        || d.task_items.len() > 100_000
+        || d.agent_messages.len() > 1_000_000
+        || d.agent_notes.len() > 200_000
+        || d.blackboard_entries.len() > 200_000
+        || d.task_events.len() > 1_000_000
+        || d.episodes.len() > 1_000_000
+        || d.summary_nodes.len() > 200_000
+    {
+        return Err(StoreError(
+            "Export exceeds the supported agent record limits.".into(),
+        ));
+    }
+    let unique =
+        |ids: Vec<&str>| -> bool { ids.iter().copied().collect::<HashSet<_>>().len() == ids.len() };
+    if !unique(d.bots.iter().map(|r| r.id.as_str()).collect())
+        || !unique(d.agents.iter().map(|r| r.id.as_str()).collect())
+        || !unique(d.agent_messages.iter().map(|r| r.id.as_str()).collect())
+        || !unique(d.agent_notes.iter().map(|r| r.id.as_str()).collect())
+        || !unique(d.blackboard_entries.iter().map(|r| r.id.as_str()).collect())
+        || !unique(d.task_groups.iter().map(|r| r.id.as_str()).collect())
+        || !unique(d.task_items.iter().map(|r| r.id.as_str()).collect())
+        || !unique(d.task_events.iter().map(|r| r.id.as_str()).collect())
+        || !unique(d.episodes.iter().map(|r| r.id.as_str()).collect())
+        || !unique(d.summary_nodes.iter().map(|r| r.id.as_str()).collect())
+    {
+        return Err(StoreError(
+            "Export contains duplicate agent record identifiers.".into(),
+        ));
+    }
+
+    let bots: HashSet<&str> = d.bots.iter().map(|r| r.id.as_str()).collect();
+    let agents: HashMap<&str, &PortableAgent> =
+        d.agents.iter().map(|r| (r.id.as_str(), r)).collect();
+    let groups: HashSet<&str> = d.task_groups.iter().map(|r| r.id.as_str()).collect();
+    let items: HashSet<&str> = d.task_items.iter().map(|r| r.id.as_str()).collect();
+    let summary_nodes: HashSet<&str> = d.summary_nodes.iter().map(|r| r.id.as_str()).collect();
+    let conversations: HashSet<&str> = d
+        .conversations
+        .iter()
+        .map(|r| r.conversation.id.as_str())
+        .collect();
+    let folders: HashSet<&str> = d.folders.iter().map(|r| r.id.as_str()).collect();
+    let mut root_bots = HashSet::new();
+    let mut bot_conversations = HashSet::new();
+    for bot in &d.bots {
+        if bot.id.is_empty()
+            || bot.name.trim().is_empty()
+            || bot.name.chars().count() > 60
+            || !conversations.contains(bot.conversation_id.as_str())
+            || !bot_conversations.insert(bot.conversation_id.as_str())
+            || bot
+                .folder_id
+                .as_ref()
+                .is_some_and(|id| !folders.contains(id.as_str()))
+            || !matches!(bot.onboarding.as_str(), "pending" | "complete")
+            || bot.daily_token_budget < 0
+            || bot.continuity.as_ref().is_some_and(|s| s.len() > 8192)
+        {
+            return Err(StoreError(
+                "Export contains an invalid root bot record.".into(),
+            ));
+        }
+    }
+    for a in &d.agents {
+        if a.id.is_empty()
+            || a.name.trim().is_empty()
+            || a.name.chars().count() > 60
+            || a.conversation_id
+                .as_ref()
+                .is_some_and(|id| !conversations.contains(id.as_str()))
+            || a.folder_id
+                .as_ref()
+                .is_some_and(|id| !folders.contains(id.as_str()))
+            || a.continuity.as_ref().is_some_and(|s| s.len() > 8192)
+            || !matches!(a.kind.as_str(), "main" | "lead" | "subagent")
+            || !matches!(a.lifetime.as_str(), "ephemeral" | "persistent")
+            || !matches!(
+                a.state.as_str(),
+                "provisioning"
+                    | "active"
+                    | "paused"
+                    | "blocked"
+                    | "retired"
+                    | "archived"
+                    | "deleted"
+            )
+            || a.slot_budget < 0
+            || a.daily_token_budget < 0
+            || a.instructions.as_ref().is_some_and(|s| s.len() > 8000)
+        {
+            return Err(StoreError(
+                "Export contains an invalid agent record.".into(),
+            ));
+        }
+        match a.kind.as_str() {
+            "main" if a.parent_agent_id.is_none() && a.lifetime == "persistent" => {
+                let Some(bot_id) = a.bot_id.as_deref() else {
+                    return Err(StoreError("Root agent has no bot identity.".into()));
+                };
+                if !bots.contains(bot_id) || !root_bots.insert(bot_id) {
+                    return Err(StoreError(
+                        "Root agent bot identity is missing or duplicated.".into(),
+                    ));
+                }
+            }
+            "lead" if a.parent_agent_id.is_some() && a.lifetime == "persistent" => {}
+            "subagent" if a.parent_agent_id.is_some() => {}
+            _ => {
+                return Err(StoreError(
+                    "Agent kind, parent, and lifetime do not form a valid tree.".into(),
+                ));
+            }
+        }
+        if a.kind != "main" && a.bot_id.is_some() {
+            return Err(StoreError(
+                "Only root agents may carry a bot identity.".into(),
+            ));
+        }
+        if a.kind != "main" && a.lifetime == "persistent" && a.folder_id.is_none() {
+            return Err(StoreError(
+                "Persistent agents require a portable memory folder.".into(),
+            ));
+        }
+        if a.lifetime == "ephemeral" && a.folder_id.is_some() {
+            return Err(StoreError(
+                "Ephemeral agents cannot carry a memory folder.".into(),
+            ));
+        }
+    }
+    if root_bots.len() != bots.len() {
+        return Err(StoreError(
+            "Every portable bot must have exactly one root agent.".into(),
+        ));
+    }
+    for portable in &d.conversations {
+        if portable
+            .agent_id
+            .as_ref()
+            .is_some_and(|id| !agents.contains_key(id.as_str()))
+            || portable
+                .group_id
+                .as_ref()
+                .is_some_and(|id| !groups.contains(id.as_str()))
+        {
+            return Err(StoreError(
+                "Conversation has an invalid agent or group link.".into(),
+            ));
+        }
+    }
+    for folder in &d.folders {
+        if folder
+            .bot_id
+            .as_ref()
+            .is_some_and(|id| !bots.contains(id.as_str()))
+            || folder
+                .agent_id
+                .as_ref()
+                .is_some_and(|id| !agents.contains_key(id.as_str()))
+            || folder
+                .group_id
+                .as_ref()
+                .is_some_and(|id| !groups.contains(id.as_str()))
+        {
+            return Err(StoreError(
+                "Folder has an invalid bot, agent, or group link.".into(),
+            ));
+        }
+    }
+    for a in &d.agents {
+        if let Some(parent) = a.parent_agent_id.as_deref() {
+            let Some(parent_record) = agents.get(parent) else {
+                preview.unowned_agents += 1;
+                return Err(StoreError(
+                    "Agent parent is missing; refusing to flatten an unowned subtree.".into(),
+                ));
+            };
+            if parent == a.id
+                || parent_record.kind == "subagent"
+                    && parent_record.lifetime == "ephemeral"
+                    && a.lifetime == "persistent"
+            {
+                return Err(StoreError("Agent parent relationship is invalid.".into()));
+            }
+        }
+    }
+    for start in agents.keys() {
+        let mut seen = HashSet::new();
+        let mut current = Some(*start);
+        while let Some(id) = current {
+            if !seen.insert(id) {
+                return Err(StoreError("Agent hierarchy contains a cycle.".into()));
+            }
+            current = agents.get(id).and_then(|a| a.parent_agent_id.as_deref());
+        }
+    }
+    for group in &d.task_groups {
+        if agents
+            .get(group.lead_agent_id.as_str())
+            .is_none_or(|agent| agent.kind != "lead")
+            || !matches!(
+                group.state.as_str(),
+                "proposed"
+                    | "active"
+                    | "paused"
+                    | "blocked"
+                    | "review"
+                    | "done"
+                    | "archived"
+                    | "cancelled"
+                    | "failed"
+            )
+            || group.title.trim().is_empty()
+            || group.title.chars().count() > 120
+            || group.goal.trim().is_empty()
+            || group.goal.len() > 8000
+            || !(1..=5).contains(&group.priority)
+            || group.budget_tokens < 0
+            || group.spent_tokens < 0
+            || group
+                .parent_group_id
+                .as_ref()
+                .is_some_and(|id| !groups.contains(id.as_str()))
+            || group
+                .repurposed_from_group_id
+                .as_ref()
+                .is_some_and(|id| !groups.contains(id.as_str()))
+        {
+            return Err(StoreError(
+                "Task group has an invalid lead, parent, or state.".into(),
+            ));
+        }
+    }
+    for item in &d.task_items {
+        if !groups.contains(item.group_id.as_str())
+            || item
+                .parent_item_id
+                .as_ref()
+                .is_some_and(|id| !items.contains(id.as_str()))
+            || item.title.trim().is_empty()
+            || item.title.chars().count() > 160
+            || item.goal.trim().is_empty()
+            || item.goal.len() > 8000
+            || item.acceptance.trim().is_empty()
+            || item.acceptance.len() > 4000
+            || !matches!(
+                item.state.as_str(),
+                "proposed"
+                    | "queued"
+                    | "running"
+                    | "blocked"
+                    | "review"
+                    | "done"
+                    | "cancelled"
+                    | "failed"
+            )
+            || item.budget_tokens < 0
+            || item.spent_tokens < 0
+            || item.result_json.as_ref().is_some_and(|v| v.len() > 32768)
+            || item
+                .assignee_agent_id
+                .as_ref()
+                .is_some_and(|id| !agents.contains_key(id.as_str()))
+            || item
+                .verified_by_agent_id
+                .as_ref()
+                .is_some_and(|id| !agents.contains_key(id.as_str()))
+            || !matches!(
+                item.verification.as_str(),
+                "unverified" | "verified" | "rejected"
+            )
+        {
+            return Err(StoreError(
+                "Task item has an invalid group, parent, agent, or verification.".into(),
+            ));
+        }
+    }
+    for e in &d.task_events {
+        if !groups.contains(e.group_id.as_str())
+            || e.item_id
+                .as_ref()
+                .is_some_and(|id| !items.contains(id.as_str()))
+            || e.agent_id
+                .as_ref()
+                .is_some_and(|id| !agents.contains_key(id.as_str()))
+            || !matches!(
+                e.kind.as_str(),
+                "created"
+                    | "state"
+                    | "delegated"
+                    | "started"
+                    | "completed"
+                    | "failed"
+                    | "verified"
+                    | "rejected"
+                    | "blocked"
+                    | "note"
+                    | "lifecycle"
+                    | "moved"
+            )
+            || e.body.is_empty()
+            || e.body.len() > 4000
+        {
+            return Err(StoreError(
+                "Task event has an invalid group, item, or agent.".into(),
+            ));
+        }
+    }
+    for m in &d.agent_messages {
+        if !agents.contains_key(m.from_agent_id.as_str())
+            || !agents.contains_key(m.to_agent_id.as_str())
+            || m.group_id
+                .as_ref()
+                .is_some_and(|id| !groups.contains(id.as_str()))
+            || m.item_id
+                .as_ref()
+                .is_some_and(|id| !items.contains(id.as_str()))
+            || !matches!(
+                m.kind.as_str(),
+                "question" | "answer" | "report" | "request" | "decision" | "note"
+            )
+            || !matches!(m.status.as_str(), "open" | "answered" | "closed")
+            || m.body.is_empty()
+            || m.body.len() > 16000
+        {
+            return Err(StoreError(
+                "Agent message has an invalid reference or state.".into(),
+            ));
+        }
+    }
+    for n in &d.agent_notes {
+        if !agents.contains_key(n.author_agent_id.as_str())
+            || !agents.contains_key(n.subject_agent_id.as_str())
+            || n.body.is_empty()
+            || n.body.len() > 4000
+            || n.tags.len() > 400
+        {
+            return Err(StoreError(
+                "Agent note has an invalid author or subject.".into(),
+            ));
+        }
+    }
+    for b in &d.blackboard_entries {
+        if !groups.contains(b.group_id.as_str())
+            || !agents.contains_key(b.author_agent_id.as_str())
+            || !matches!(
+                b.kind.as_str(),
+                "finding" | "claim" | "decision" | "question" | "artifact" | "status"
+            )
+            || b.title.is_empty()
+            || b.title.len() > 160
+            || b.body.is_empty()
+            || b.body.len() > 8000
+            || b.tags.len() > 400
+            || !matches!(b.status.as_str(), "open" | "resolved" | "superseded")
+        {
+            return Err(StoreError(
+                "Blackboard entry has an invalid group, author, or state.".into(),
+            ));
+        }
+    }
+    for e in &d.episodes {
+        if !agents.contains_key(e.agent_id.as_str())
+            || !matches!(e.scope.as_str(), "global" | "project")
+            || e.folder_id
+                .as_ref()
+                .is_some_and(|id| !folders.contains(id.as_str()))
+            || (e.scope == "global" && e.folder_id.is_some())
+            || (e.scope == "project" && e.folder_id.is_none())
+            || e.conversation_id
+                .as_ref()
+                .is_some_and(|id| !conversations.contains(id.as_str()))
+            || e.group_id
+                .as_ref()
+                .is_some_and(|id| !groups.contains(id.as_str()))
+            || e.title.is_empty()
+            || e.title.len() > 200
+            || e.summary.is_empty()
+            || e.summary.len() > 4096
+        {
+            return Err(StoreError(
+                "Memory episode has an invalid agent, group, or scope.".into(),
+            ));
+        }
+    }
+    for n in &d.summary_nodes {
+        if !agents.contains_key(n.agent_id.as_str())
+            || !matches!(n.scope.as_str(), "global" | "project")
+            || n.folder_id
+                .as_ref()
+                .is_some_and(|id| !folders.contains(id.as_str()))
+            || (n.scope == "global" && n.folder_id.is_some())
+            || (n.scope == "project" && n.folder_id.is_none())
+            || n.parent_id
+                .as_ref()
+                .is_some_and(|id| !summary_nodes.contains(id.as_str()))
+            || n.title.is_empty()
+            || n.title.len() > 200
+            || n.summary.is_empty()
+            || n.summary.len() > 4096
+            || !(0..=3).contains(&n.level)
+            || n.version < 1
+        {
+            return Err(StoreError(
+                "Memory summary node has an invalid agent, parent, or scope.".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn table_ids(tx: &Transaction<'_>, table: &str) -> Result<HashSet<String>, StoreError> {
+    let mut stmt = tx.prepare(&format!("SELECT id FROM {table}"))?;
+    Ok(stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<HashSet<_>, _>>()?)
+}
+
+fn allocate_id(source: &str, used: &mut HashSet<String>) -> String {
+    if used.insert(source.to_owned()) {
+        return source.to_owned();
+    }
+    loop {
+        let id = Uuid::new_v4().to_string();
+        if used.insert(id.clone()) {
+            return id;
+        }
+    }
+}
+
+fn mapped(map: &HashMap<String, String>, id: Option<&String>) -> Option<String> {
+    id.and_then(|value| map.get(value)).cloned()
+}
+
+pub(super) fn import_sections(
+    tx: &Transaction<'_>,
+    data: &ExportData,
+    format_version: u32,
+    folder_map: &HashMap<String, String>,
+    conversation_map: &HashMap<String, String>,
+    message_map: &HashMap<String, String>,
+    run_map: &HashMap<String, String>,
+    preview: &mut ImportPreview,
+) -> Result<(), StoreError> {
+    if format_version < 8 {
+        return Ok(());
+    }
+    let now = now_ms();
+    let mut bot_state = HashMap::<String, String>::new();
+    let mut bot_folder_map = HashMap::<String, String>::new();
+    let mut live_roots: i64 = tx.query_row(
+        "SELECT count(*) FROM bots WHERE state<>'retired'",
+        [],
+        |r| r.get(0),
+    )?;
+
+    for bot in &data.bots {
+        let current: Option<String> = tx
+            .query_row("SELECT state FROM bots WHERE id=?1", [&bot.id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let may_run = current.as_deref().is_some_and(|s| s != "retired") || live_roots < 3;
+        let state = if may_run { "paused" } else { "retired" };
+        if current.is_none() && state != "retired"
+            || current.as_deref() == Some("retired") && state != "retired"
+        {
+            live_roots += 1;
+        }
+        let retired_at = if state == "retired" { Some(now) } else { None };
+        let conversation_id = conversation_map.get(&bot.conversation_id).ok_or_else(|| {
+            StoreError("Root bot conversation is missing from the import.".into())
+        })?;
+        let folder_source = bot.folder_id.as_ref().or_else(|| {
+            data.folders
+                .iter()
+                .find(|f| f.bot_id.as_deref() == Some(bot.id.as_str()))
+                .map(|f| &f.id)
+        });
+        let folder_id = mapped(folder_map, folder_source);
+        tx.execute("INSERT INTO bots(id,name,icon,color,conversation_id,instructions,onboarding,state,pause_reason,created_at_ms,updated_at_ms,retired_at_ms,daily_token_budget,model_connection_id,model_id,continuity,continuity_version) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'imported',?9,?10,?11,?12,?13,?14,?15,?16) ON CONFLICT(id) DO UPDATE SET name=excluded.name,icon=excluded.icon,color=excluded.color,conversation_id=excluded.conversation_id,instructions=excluded.instructions,onboarding=excluded.onboarding,state=excluded.state,pause_reason='imported',updated_at_ms=excluded.updated_at_ms,retired_at_ms=excluded.retired_at_ms,daily_token_budget=excluded.daily_token_budget,model_connection_id=excluded.model_connection_id,model_id=excluded.model_id,continuity=excluded.continuity,continuity_version=excluded.continuity_version",
+            params![bot.id,bot.name,bot.icon,bot.color,conversation_id,bot.instructions,bot.onboarding,state,bot.created_at_ms,now,retired_at,bot.daily_token_budget,bot.model_connection_id,bot.model_id,bot.continuity,bot.continuity_version])?;
+        if let Some(folder_id) = folder_id {
+            let changed = tx.execute(
+                "UPDATE folders SET bot_id=?2 WHERE id=?1 AND (bot_id IS NULL OR bot_id=?2)",
+                params![folder_id, bot.id],
+            )?;
+            if changed != 1 {
+                return Err(StoreError(
+                    "Root bot folder conflicts with a local bot folder.".into(),
+                ));
+            }
+            bot_folder_map.insert(bot.id.clone(), folder_id);
+        }
+        bot_state.insert(bot.id.clone(), state.to_owned());
+    }
+
+    let mut agent_ids = table_ids(tx, "agents")?;
+    let mut agent_map = HashMap::<String, String>::new();
+    let mut agent_depth = HashMap::<String, i64>::new();
+    let main_by_bot: HashMap<&str, &PortableAgent> = data
+        .agents
+        .iter()
+        .filter(|a| a.kind == "main")
+        .filter_map(|a| a.bot_id.as_deref().map(|bot| (bot, a)))
+        .collect();
+    for bot in &data.bots {
+        let root = main_by_bot
+            .get(bot.id.as_str())
+            .ok_or_else(|| StoreError("Root bot has no root agent record.".into()))?;
+        let existing: Option<String> = tx
+            .query_row("SELECT id FROM agents WHERE bot_id=?1", [&bot.id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let id = existing.unwrap_or_else(|| allocate_id(&root.id, &mut agent_ids));
+        agent_ids.insert(id.clone());
+        agent_map.insert(root.id.clone(), id.clone());
+        agent_depth.insert(root.id.clone(), 0);
+    }
+    for a in data.agents.iter().filter(|a| a.kind != "main") {
+        let id = allocate_id(&a.id, &mut agent_ids);
+        agent_map.insert(a.id.clone(), id);
+    }
+
+    let mut conversation_agent = HashMap::<String, String>::new();
+    for c in &data.conversations {
+        if let Some(agent_id) = &c.agent_id {
+            conversation_agent.insert(agent_id.clone(), c.conversation.id.clone());
+        }
+    }
+    let mut folder_agent = HashMap::<String, String>::new();
+    for f in &data.folders {
+        if let Some(agent_id) = &f.agent_id {
+            folder_agent.insert(agent_id.clone(), f.id.clone());
+        }
+    }
+    let root_agents = data
+        .agents
+        .iter()
+        .filter(|a| a.kind == "main")
+        .collect::<Vec<_>>();
+    for a in root_agents {
+        let bot_id = a
+            .bot_id
+            .as_ref()
+            .ok_or_else(|| StoreError("Root agent has no bot identity.".into()))?;
+        let id = &agent_map[&a.id];
+        let state = bot_state
+            .get(bot_id)
+            .map(String::as_str)
+            .unwrap_or("paused");
+        let source_conversation = a
+            .conversation_id
+            .as_ref()
+            .or_else(|| conversation_agent.get(&a.id));
+        let conversation = source_conversation
+            .and_then(|value| conversation_map.get(value))
+            .cloned()
+            .or_else(|| {
+                data.bots
+                    .iter()
+                    .find(|b| b.id == *bot_id)
+                    .and_then(|b| conversation_map.get(&b.conversation_id))
+                    .cloned()
+            });
+        let folder_source = a.folder_id.as_ref().or_else(|| folder_agent.get(&a.id));
+        let folder = folder_source
+            .and_then(|value| folder_map.get(value))
+            .cloned()
+            .or_else(|| bot_folder_map.get(bot_id).cloned());
+        tx.execute("INSERT INTO agents(id,bot_id,kind,parent_agent_id,depth,lifetime,state,name,instructions,conversation_id,folder_id,workspace_id,model_connection_id,model_id,slot_budget,daily_token_budget,created_at_ms,updated_at_ms,retired_at_ms,archived_at_ms,superseded_by) VALUES(?1,?2,'main',NULL,0,'persistent',?3,?4,?5,?6,?7,NULL,?8,?9,?10,?11,?12,?13,?14,NULL,NULL) ON CONFLICT(id) DO UPDATE SET bot_id=excluded.bot_id,parent_agent_id=NULL,depth=0,lifetime='persistent',state=excluded.state,name=excluded.name,instructions=excluded.instructions,conversation_id=excluded.conversation_id,folder_id=excluded.folder_id,model_connection_id=excluded.model_connection_id,model_id=excluded.model_id,slot_budget=excluded.slot_budget,daily_token_budget=excluded.daily_token_budget,updated_at_ms=excluded.updated_at_ms,retired_at_ms=excluded.retired_at_ms,archived_at_ms=NULL,superseded_by=NULL",
+            params![id,bot_id,state,a.name,a.instructions,conversation,a.folder_id.as_ref().and_then(|v|folder_map.get(v)).cloned().or(folder),a.model_connection_id,a.model_id,a.slot_budget,a.daily_token_budget,a.created_at_ms,now,(state=="retired").then_some(now)])?;
+    }
+
+    let mut pending = data
+        .agents
+        .iter()
+        .filter(|a| a.kind != "main")
+        .collect::<Vec<_>>();
+    pending.sort_by(|a, b| {
+        a.created_at_ms
+            .cmp(&b.created_at_ms)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut inserted = HashSet::<String>::new();
+    inserted.extend(
+        data.agents
+            .iter()
+            .filter(|a| a.kind == "main")
+            .map(|a| a.id.clone()),
+    );
+    let mut slot_used = HashMap::<String, i64>::new();
+    while !pending.is_empty() {
+        let before = pending.len();
+        let mut remain = Vec::new();
+        for a in pending {
+            let Some(parent_source) = a.parent_agent_id.as_ref() else {
+                return Err(StoreError(
+                    "Agent parent is missing; refusing to flatten the tree.".into(),
+                ));
+            };
+            if !inserted.contains(parent_source) {
+                remain.push(a);
+                continue;
+            }
+            let parent = &agent_map[parent_source];
+            let parent_record = data
+                .agents
+                .iter()
+                .find(|p| p.id == *parent_source)
+                .ok_or_else(|| StoreError("Agent parent record is missing.".into()))?;
+            let depth = agent_depth
+                .get(parent_source)
+                .copied()
+                .unwrap_or(parent_record.depth)
+                + 1;
+            let charge = a.slot_budget.saturating_add(1);
+            let used = slot_used.entry(parent_source.clone()).or_default();
+            let overflow = parent_record.state == "active"
+                && a.state == "active"
+                && used.saturating_add(charge) > parent_record.slot_budget;
+            if parent_record.state == "active" && a.state == "active" && !overflow {
+                *used = used.saturating_add(charge);
+            }
+            if overflow {
+                preview.archived_overflow += 1;
+            }
+            let state = if a.lifetime == "ephemeral" || overflow {
+                "archived"
+            } else {
+                "paused"
+            };
+            let conversation_source = a
+                .conversation_id
+                .as_ref()
+                .or_else(|| conversation_agent.get(&a.id));
+            let conversation = conversation_source
+                .and_then(|v| conversation_map.get(v))
+                .cloned();
+            let folder_source = a.folder_id.as_ref().or_else(|| folder_agent.get(&a.id));
+            let folder = if a.lifetime == "ephemeral" {
+                None
+            } else {
+                folder_source.and_then(|v| folder_map.get(v)).cloned()
+            };
+            tx.execute("INSERT INTO agents(id,bot_id,kind,parent_agent_id,depth,lifetime,state,name,instructions,conversation_id,folder_id,workspace_id,model_connection_id,model_id,slot_budget,daily_token_budget,created_at_ms,updated_at_ms,retired_at_ms,archived_at_ms,superseded_by) VALUES(?1,NULL,?2,?3,?4,?5,?6,?7,?8,?9,?10,NULL,?11,?12,?13,?14,?15,?16,NULL,?17,NULL)",
+                params![agent_map[&a.id],a.kind,parent,depth,a.lifetime,state,a.name,a.instructions,conversation,folder,a.model_connection_id,a.model_id,a.slot_budget,a.daily_token_budget,a.created_at_ms,now,(state=="archived").then_some(now)])?;
+            agent_depth.insert(a.id.clone(), depth);
+            inserted.insert(a.id.clone());
+        }
+        if remain.len() == before {
+            return Err(StoreError(
+                "Agent hierarchy is cyclic or incomplete; refusing import.".into(),
+            ));
+        }
+        pending = remain;
+    }
+
+    let mut group_ids = table_ids(tx, "task_groups")?;
+    let mut group_map = HashMap::new();
+    for g in &data.task_groups {
+        group_map.insert(g.id.clone(), allocate_id(&g.id, &mut group_ids));
+    }
+    let mut pending_groups = data.task_groups.iter().collect::<Vec<_>>();
+    let mut inserted_groups = HashSet::new();
+    while !pending_groups.is_empty() {
+        let before = pending_groups.len();
+        let mut remain = Vec::new();
+        for g in pending_groups {
+            if g.parent_group_id
+                .as_ref()
+                .is_some_and(|p| !inserted_groups.contains(p))
+            {
+                remain.push(g);
+                continue;
+            }
+            let lead = agent_map.get(&g.lead_agent_id).ok_or_else(|| {
+                StoreError("Task group owner is missing; refusing to flatten the group.".into())
+            })?;
+            tx.execute("INSERT INTO task_groups(id,lead_agent_id,parent_group_id,title,goal,state,priority,budget_tokens,spent_tokens,deadline_ms,repurposed_from_group_id,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                params![group_map[&g.id],lead,g.parent_group_id.as_ref().map(|p|group_map[p].clone()),g.title,g.goal,g.state,g.priority,g.budget_tokens,g.spent_tokens,g.deadline_ms,g.repurposed_from_group_id.as_ref().map(|p|group_map[p].clone()),g.created_at_ms,g.updated_at_ms])?;
+            inserted_groups.insert(g.id.clone());
+        }
+        if remain.len() == before {
+            return Err(StoreError(
+                "Task group ancestry is cyclic or incomplete.".into(),
+            ));
+        }
+        pending_groups = remain;
+    }
+    let mut item_ids = table_ids(tx, "task_items")?;
+    let mut item_map = HashMap::new();
+    for item in &data.task_items {
+        item_map.insert(item.id.clone(), allocate_id(&item.id, &mut item_ids));
+    }
+    let mut pending_items = data.task_items.iter().collect::<Vec<_>>();
+    let mut inserted_items = HashSet::new();
+    while !pending_items.is_empty() {
+        let before = pending_items.len();
+        let mut remain = Vec::new();
+        for item in pending_items {
+            if item
+                .parent_item_id
+                .as_ref()
+                .is_some_and(|p| !inserted_items.contains(p))
+            {
+                remain.push(item);
+                continue;
+            }
+            tx.execute("INSERT INTO task_items(id,group_id,parent_item_id,title,goal,acceptance,state,assignee_agent_id,budget_tokens,spent_tokens,deadline_ms,result_json,verification,verified_by_agent_id,blocked_reason,attempts,created_at_ms,updated_at_ms,verified_at_ms,waived_by_owner) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+                params![item_map[&item.id],group_map[&item.group_id],item.parent_item_id.as_ref().map(|p|item_map[p].clone()),item.title,item.goal,item.acceptance,item.state,item.assignee_agent_id.as_ref().and_then(|id|agent_map.get(id)).cloned(),item.budget_tokens,item.spent_tokens,item.deadline_ms,item.result_json,item.verification,item.verified_by_agent_id.as_ref().and_then(|id|agent_map.get(id)).cloned(),item.blocked_reason,item.attempts,item.created_at_ms,item.updated_at_ms,item.verified_at_ms,i64::from(item.waived_by_owner)])?;
+            inserted_items.insert(item.id.clone());
+        }
+        if remain.len() == before {
+            return Err(StoreError(
+                "Task item ancestry is cyclic or incomplete.".into(),
+            ));
+        }
+        pending_items = remain;
+    }
+    let mut event_ids = table_ids(tx, "task_events")?;
+    for e in &data.task_events {
+        tx.execute("INSERT INTO task_events(id,group_id,item_id,agent_id,kind,body,run_id,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![allocate_id(&e.id,&mut event_ids),group_map[&e.group_id],e.item_id.as_ref().map(|id|item_map[id].clone()),e.agent_id.as_ref().and_then(|id|agent_map.get(id)).cloned(),e.kind,e.body,e.run_id.as_ref().and_then(|id|run_map.get(id)).cloned(),e.created_at_ms])?;
+    }
+    let mut message_ids = table_ids(tx, "agent_messages")?;
+    for m in &data.agent_messages {
+        let close_open_question = m.kind == "question" && m.status == "open";
+        let mut body = m.body.clone();
+        if close_open_question {
+            body.push_str("\n[Imported unanswered question closed during restore.]");
+        }
+        let answered_at = if close_open_question {
+            Some(now)
+        } else {
+            m.answered_at_ms
+        };
+        tx.execute("INSERT INTO agent_messages(id,from_agent_id,to_agent_id,group_id,item_id,kind,body,status,created_at_ms,read_at_ms,answered_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL,?10)",
+            params![allocate_id(&m.id,&mut message_ids),agent_map[&m.from_agent_id],agent_map[&m.to_agent_id],m.group_id.as_ref().and_then(|id|group_map.get(id)).cloned(),m.item_id.as_ref().and_then(|id|item_map.get(id)).cloned(),m.kind,body,if close_open_question {"closed"} else {m.status.as_str()},m.created_at_ms,answered_at])?;
+    }
+    let mut note_ids = table_ids(tx, "agent_notes")?;
+    for n in &data.agent_notes {
+        tx.execute("INSERT INTO agent_notes(id,author_agent_id,subject_agent_id,body,tags,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![allocate_id(&n.id,&mut note_ids),agent_map[&n.author_agent_id],agent_map[&n.subject_agent_id],n.body,n.tags,n.created_at_ms,n.updated_at_ms])?;
+    }
+    let mut blackboard_ids = table_ids(tx, "blackboard_entries")?;
+    for b in &data.blackboard_entries {
+        tx.execute("INSERT INTO blackboard_entries(id,group_id,author_agent_id,kind,title,body,tags,status,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![allocate_id(&b.id,&mut blackboard_ids),group_map[&b.group_id],agent_map[&b.author_agent_id],b.kind,b.title,b.body,b.tags,b.status,b.created_at_ms,b.updated_at_ms])?;
+    }
+
+    if format_version >= 9 {
+        let mut episode_ids = table_ids(tx, "memory_episodes")?;
+        for e in &data.episodes {
+            tx.execute("INSERT INTO memory_episodes(id,agent_id,scope,folder_id,conversation_id,group_id,title,summary,source,started_at_ms,ended_at_ms,through_message_id,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                params![allocate_id(&e.id,&mut episode_ids),agent_map[&e.agent_id],e.scope,e.folder_id.as_ref().and_then(|id|folder_map.get(id)).cloned(),e.conversation_id.as_ref().and_then(|id|conversation_map.get(id)).cloned(),e.group_id.as_ref().and_then(|id|group_map.get(id)).cloned(),e.title,e.summary,e.source,e.started_at_ms,e.ended_at_ms,e.through_message_id.as_ref().and_then(|id|message_map.get(id)).cloned(),e.created_at_ms])?;
+        }
+        let mut node_ids = table_ids(tx, "memory_summary_nodes")?;
+        let mut node_map = HashMap::new();
+        for n in &data.summary_nodes {
+            node_map.insert(n.id.clone(), allocate_id(&n.id, &mut node_ids));
+        }
+        let mut pending = data.summary_nodes.iter().collect::<Vec<_>>();
+        let mut inserted = HashSet::new();
+        while !pending.is_empty() {
+            let before = pending.len();
+            let mut remain = Vec::new();
+            for n in pending {
+                if n.parent_id
+                    .as_ref()
+                    .is_some_and(|parent| !inserted.contains(parent))
+                {
+                    remain.push(n);
+                    continue;
+                }
+                tx.execute("INSERT INTO memory_summary_nodes(id,agent_id,scope,folder_id,parent_id,level,title,summary,through_message_id,version,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                    params![node_map[&n.id],agent_map[&n.agent_id],n.scope,n.folder_id.as_ref().and_then(|id|folder_map.get(id)).cloned(),n.parent_id.as_ref().map(|id|node_map[id].clone()),n.level,n.title,n.summary,n.through_message_id.as_ref().and_then(|id|message_map.get(id)).cloned(),n.version,n.updated_at_ms])?;
+                inserted.insert(n.id.clone());
+            }
+            if remain.len() == before {
+                return Err(StoreError(
+                    "Memory summary ancestry is cyclic or incomplete.".into(),
+                ));
+            }
+            pending = remain;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortableTaskGroupCost {
+    pub group_budget_tokens: i64,
+    pub group_spent_tokens: i64,
+    pub item_budget_tokens: i64,
+    pub item_spent_tokens: i64,
+}
+
+/// A derived, read-only snapshot. It is deliberately not shaped as ExportData.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskGroupArchive {
+    pub group: PortableTaskGroup,
+    pub items: Vec<PortableTaskItem>,
+    pub events: Vec<PortableTaskEvent>,
+    pub messages: Vec<PortableAgentMessage>,
+    pub notes: Vec<PortableAgentNote>,
+    pub blackboard_entries: Vec<PortableBlackboardEntry>,
+    pub cost: PortableTaskGroupCost,
+}
+
+impl Store {
+    pub async fn task_group_archive(
+        &self,
+        group_id: String,
+    ) -> Result<Option<TaskGroupArchive>, StoreError> {
+        self.call(move |connection| {
+            let group=connection.query_row("SELECT id,lead_agent_id,parent_group_id,title,goal,state,priority,budget_tokens,spent_tokens,deadline_ms,repurposed_from_group_id,created_at_ms,updated_at_ms FROM task_groups WHERE id=?1",[&group_id],|r|Ok(PortableTaskGroup{id:r.get(0)?,lead_agent_id:r.get(1)?,parent_group_id:r.get(2)?,title:r.get(3)?,goal:r.get(4)?,state:r.get(5)?,priority:r.get(6)?,budget_tokens:r.get(7)?,spent_tokens:r.get(8)?,deadline_ms:r.get(9)?,repurposed_from_group_id:r.get(10)?,created_at_ms:r.get(11)?,updated_at_ms:r.get(12)?})).optional()?;
+            let Some(group)=group else { return Ok(None); };
+            let items={
+                let mut s=connection.prepare("SELECT id,group_id,parent_item_id,title,goal,acceptance,state,assignee_agent_id,budget_tokens,spent_tokens,deadline_ms,result_json,verification,verified_by_agent_id,blocked_reason,attempts,created_at_ms,updated_at_ms,verified_at_ms,waived_by_owner FROM task_items WHERE group_id=?1 ORDER BY created_at_ms,id")?;
+                s.query_map([&group_id],|r|Ok(PortableTaskItem{id:r.get(0)?,group_id:r.get(1)?,parent_item_id:r.get(2)?,title:r.get(3)?,goal:r.get(4)?,acceptance:r.get(5)?,state:r.get(6)?,assignee_agent_id:r.get(7)?,budget_tokens:r.get(8)?,spent_tokens:r.get(9)?,deadline_ms:r.get(10)?,result_json:r.get(11)?,verification:r.get(12)?,verified_by_agent_id:r.get(13)?,blocked_reason:r.get(14)?,attempts:r.get(15)?,created_at_ms:r.get(16)?,updated_at_ms:r.get(17)?,verified_at_ms:r.get(18)?,waived_by_owner:r.get::<_,i64>(19)?!=0}))?.collect::<Result<Vec<_>,_>>()?
+            };
+            let events={
+                let mut s=connection.prepare("SELECT id,group_id,item_id,agent_id,kind,body,run_id,created_at_ms FROM task_events WHERE group_id=?1 ORDER BY created_at_ms,id")?;
+                s.query_map([&group_id],|r|Ok(PortableTaskEvent{id:r.get(0)?,group_id:r.get(1)?,item_id:r.get(2)?,agent_id:r.get(3)?,kind:r.get(4)?,body:r.get(5)?,run_id:r.get(6)?,created_at_ms:r.get(7)?}))?.collect::<Result<Vec<_>,_>>()?
+            };
+            let messages={
+                let mut s=connection.prepare("SELECT id,from_agent_id,to_agent_id,group_id,item_id,kind,body,status,created_at_ms,answered_at_ms FROM agent_messages WHERE group_id=?1 ORDER BY created_at_ms,id")?;
+                s.query_map([&group_id],|r|Ok(PortableAgentMessage{id:r.get(0)?,from_agent_id:r.get(1)?,to_agent_id:r.get(2)?,group_id:r.get(3)?,item_id:r.get(4)?,kind:r.get(5)?,body:r.get(6)?,status:r.get(7)?,created_at_ms:r.get(8)?,answered_at_ms:r.get(9)?}))?.collect::<Result<Vec<_>,_>>()?
+            };
+            let notes={
+                let mut s=connection.prepare("WITH RECURSIVE team(id) AS (SELECT lead_agent_id FROM task_groups WHERE id=?1 UNION ALL SELECT a.id FROM agents a JOIN team t ON a.parent_agent_id=t.id), participants(id) AS (SELECT id FROM team UNION SELECT assignee_agent_id FROM task_items WHERE group_id=?1 AND assignee_agent_id IS NOT NULL) SELECT id,author_agent_id,subject_agent_id,body,tags,created_at_ms,updated_at_ms FROM agent_notes WHERE author_agent_id IN (SELECT id FROM participants) OR subject_agent_id IN (SELECT id FROM participants) ORDER BY created_at_ms,id")?;
+                s.query_map([&group_id],|r|Ok(PortableAgentNote{id:r.get(0)?,author_agent_id:r.get(1)?,subject_agent_id:r.get(2)?,body:r.get(3)?,tags:r.get(4)?,created_at_ms:r.get(5)?,updated_at_ms:r.get(6)?}))?.collect::<Result<Vec<_>,_>>()?
+            };
+            let blackboard_entries={
+                let mut s=connection.prepare("SELECT id,group_id,author_agent_id,kind,title,body,tags,status,created_at_ms,updated_at_ms FROM blackboard_entries WHERE group_id=?1 ORDER BY created_at_ms,id")?;
+                s.query_map([&group_id],|r|Ok(PortableBlackboardEntry{id:r.get(0)?,group_id:r.get(1)?,author_agent_id:r.get(2)?,kind:r.get(3)?,title:r.get(4)?,body:r.get(5)?,tags:r.get(6)?,status:r.get(7)?,created_at_ms:r.get(8)?,updated_at_ms:r.get(9)?}))?.collect::<Result<Vec<_>,_>>()?
+            };
+            let item_budget_tokens=items.iter().map(|item|item.budget_tokens).sum();
+            let item_spent_tokens=items.iter().map(|item|item.spent_tokens).sum();
+            Ok(Some(TaskGroupArchive{cost:PortableTaskGroupCost{group_budget_tokens:group.budget_tokens,group_spent_tokens:group.spent_tokens,item_budget_tokens,item_spent_tokens},group,items,events,messages,notes,blackboard_entries}))
+        }).await
+    }
+}
+
+#[cfg(test)]
+#[path = "portable_tests.rs"]
+mod tests;

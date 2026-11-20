@@ -4,7 +4,10 @@ export type Route =
   | { name: 'connections' }
   | { name: 'settings'; section: string | null }
   | { name: 'scheduled'; taskId: string | null }
-  | { name: 'library'; assetId: string | null };
+  | { name: 'library'; assetId: string | null }
+  | { name: 'agents'; agentId: string | null }
+  | { name: 'groups'; groupId: string | null }
+  | { name: 'queue' };
 
 function decodeSegment(raw: string): string {
   try {
@@ -46,6 +49,13 @@ export function parseHash(hash: string): Route {
     }
     return { name: 'chat', conversationId: null };
   }
+  if (parts[0] === 'agents') {
+    return { name: 'agents', agentId: parts[1] ? decodeSegment(parts[1]) : null };
+  }
+  if (parts[0] === 'groups') {
+    return { name: 'groups', groupId: parts[1] ? decodeSegment(parts[1]) : null };
+  }
+  if (parts[0] === 'queue') return { name: 'queue' };
   if (parts[0] === 'connections') return { name: 'connections' };
   if (parts[0] === 'library') {
     // Coding M004: `#/library?asset=<library_asset_id>` focuses one saved file.
@@ -71,6 +81,9 @@ export function parseHash(hash: string): Route {
 }
 
 export function routePath(route: Route): string {
+  if (route.name === 'agents') return route.agentId ? `/agents/${encodeURIComponent(route.agentId)}` : '/agents';
+  if (route.name === 'groups') return route.groupId ? `/groups/${encodeURIComponent(route.groupId)}` : '/groups';
+  if (route.name === 'queue') return '/queue';
   if (route.name === 'project') return `/project/${encodeURIComponent(route.folderId)}`;
   if (route.name === 'connections') return '/connections';
   if (route.name === 'library') {

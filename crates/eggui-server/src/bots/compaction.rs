@@ -50,9 +50,8 @@ pub(crate) async fn run(state: &AppState) {
         return;
     };
     for bot in bots.into_iter().filter(|bot| bot.state == "active") {
-        // Bots M013: a proposal whose target was deleted or superseded expires
-        // on the pass, so the owner's review queue never offers an apply that
-        // cannot succeed.
+        // A006: annotate stale proposal targets on the pass without resolving
+        // them, so the owner can still review or reject the proposal.
         let _ = state.store.expire_memory_proposals(bot.id.clone()).await;
         let _ = compact_bot(state, &bot).await;
     }

@@ -6,7 +6,7 @@ EggUI has three web paths: an explicit per-conversation Sources search/fetch/Inc
 
 Eggsearch is auto-detected at `http://127.0.0.1:11320/mcp`. `EGGUI_EGGSEARCH_URL` overrides the endpoint; set it to `off` to disable the integration. Invalid, remote, credential-bearing, or non-HTTP endpoints are rejected. EggUI remains usable without Eggsearch.
 
-`GET /api/v1/integrations/eggsearch` performs a bounded live MCP capability check and reports `enabled`, `configured`, `message`, the endpoint, server identity/version, negotiated protocol, and the advertised tools. `enabled` means the server answered and advertised `web_search` and `web_fetch`. Ordinary chat then exposes `web_search` and `web_fetch`; the additional `research` function is advertised only when the persisted `web_search_subagent_enabled` setting is on, which is the default. `repo_map` and `repo_fetch` are optional worker/resolver capabilities: when Eggsearch does not advertise them, repository reads degrade to generic search and fetch with a visible warning rather than failing the run. Deep research additionally requires `research_search` and `batch_fetch`; the composer disables it with a reason when either is absent. If Eggsearch starts later, **Check again** refreshes the status without restarting EggUI.
+`GET /api/v1/integrations/eggsearch` performs a bounded MCP capability probe and reports `enabled`, `configured`, `message`, endpoint, server identity/version, negotiated protocol, advertised tools, readiness, probe timestamps, bounded last error, and provider status. Readiness is `ready`, `cached`, `degraded`, or `unavailable`. A successful process-local capability result is reused after a failed probe for up to ten minutes; the last successful probe and the latest failure remain visible in Settings. Runs use this shared state without waiting for a probe, and a failed probe does not erase a still-valid success. `enabled` means the current or recent capability result advertised `web_search` and `web_fetch`. Ordinary chat exposes `web_search` and `web_fetch`; the additional `research` function is advertised only when the persisted `web_search_subagent_enabled` setting is on, which is the default. `repo_map` and `repo_fetch` are optional worker/resolver capabilities: when Eggsearch does not advertise them, repository reads degrade to generic search and fetch with a visible warning rather than failing the run. Deep research additionally requires `research_search` and `batch_fetch`; the composer disables it with a reason when either is absent. **Check again** refreshes the status without restarting EggUI.
 
 The client negotiates the MCP legacy initialize handshake, accepts `2025-03-26` or `2025-06-18`, reuses one session, validates `tools/list`, and retries once after an expired-session `404`. It pins the loopback HTTP endpoint and does not follow redirects. The stateless `2026-07-28` handshake is deferred with general MCP interoperability.
 
@@ -16,7 +16,7 @@ Eggsearch frames untrusted fields as `<<<EXTERNAL_UNTRUSTED field=... id=...>>>`
 
 Search results preserve Eggsearch `quality` and metadata through the tool payload and a run-local evidence map: `relevance`, `confidence`, `authority`, `evidence_role`, `source_kind`, `quality_reasons`, and `uncertainty_reasons`. The model receives a compact metadata line with the filtered cards, not raw page text. The filter records counts and reasons in a trace that appears in the work activity and diagnostics.
 
-A search that yields no kept card returns `no_relevant_evidence` with the queries tried; it never returns a silent empty list. Search warnings merge legacy and structured warnings. A retrieval failure with no usable results is an error, not an empty success. Fetched text is capped and hashed after bounding.
+When no strong card survives, the default-on `web_search_degraded_fallback` setting may return up to three weak cards that passed dedupe and blocklist checks. Each is labelled `weak` with its authority, confidence, and relevance, framed as untrusted content, and accompanied by instructions to qualify the answer. If the fallback is off or no weak card survives, the result is `no_relevant_evidence` with queries, filter trace, and a bounded provider-health summary. Search warnings merge legacy and structured warnings. A retrieval failure with no usable results is an error, not an empty success. Fetched text is capped and hashed after bounding.
 
 ## Explicit path
 
@@ -68,13 +68,13 @@ Filtering is deterministic before the main context. The filter:
 
 - deduplicates canonical URLs, ignoring fragments and trailing slashes;
 - drops blocklisted aggregator/lookalike domains;
-- drops cards with weak relevance, low confidence, and authority below high, keeping official/high-confidence cards even when relevance is weak;
+- drops cards with weak relevance, low confidence, and authority below high, keeping official/high-confidence cards even when relevance is weak; weak cards are retained separately, after dedupe and blocklist checks, in a maximum-three-card fallback set and are returned only when `web_search_degraded_fallback` is on and no strong cards remain;
 - for package, repository, or reference-like targets, prefers exact entity matches and keeps non-exact cards only as a labelled fallback (at most two, marked `lookalike`), never resurrecting blocklisted or weak cards;
 - keeps at most three cards per domain, or four for an authoritative official-documentation domain;
 - enforces the tier result cap;
 - emits a trace with total/kept/dropped counts and reasons such as `weak`, `lookalike`, `duplicate`, `domain_diversity`, `blocklist`, and `limit`.
 
-If everything is dropped, the result is `no_relevant_evidence` with the queries tried, or a single best surviving card labelled `all_dropped_fallback`. The main agent never receives a silent empty list.
+If the strong result set is empty, the default-on weak fallback returns at most three cards labelled `weak`; with the fallback off or no eligible weak cards, the result is `no_relevant_evidence` with queries tried, filter trace, and provider summary. The main agent never receives a silent empty list.
 
 The bounded semantic judge is not a per-search call. It exists only inside the search worker's assessor, which sees candidate titles, URLs, snippets, and metadata plus focused extracts, and returns coverage, selected source IDs, gaps, and next queries. The main agent's `web_search` path uses deterministic filtering only.
 
@@ -89,7 +89,7 @@ Resolver inputs are parsed and validated server-side; the model cannot supply an
 
 ### Fetch policy
 
-`web_fetch` accepts one to five URLs per call. Each URL is matched against this run's filtered search evidence or a validated resolver locator; everything else is rejected with the exact-match policy. Each URL counts separately against the fetch budget. A multi-URL call uses one `batch_fetch`; partial failures return a per-URL error while successful URLs still produce excerpts. The combined tool payload is capped at 12,000 characters, shared across the requested URLs with a 2,000-character floor and an explicit truncation marker, so later sources are not silently dropped. A single-URL fetch that exceeds the research deadline returns an error for that URL; it does not fail the run.
+`web_fetch` accepts one to five URLs per call. Listed URLs must match this run's filtered search evidence or a validated resolver locator. With the default-on `web_search_allow_unlisted_fetch` setting, up to two additional public HTTP(S) URLs per run are accepted after the same scheme, host, and private-address checks; Eggsearch still validates redirects and destinations. These are labelled `fetch (unlisted)` in activity. Turning the setting off restores exact-match-only behavior. Each accepted URL counts against the existing fetch budget. A multi-URL call uses one `batch_fetch`; partial failures return a per-URL error while successful URLs still produce excerpts. The combined tool payload is capped at 12,000 characters, shared across the requested URLs with a 2,000-character floor and an explicit truncation marker, so later sources are not silently dropped. A single-URL fetch that exceeds the research deadline returns an error for that URL; it does not fail the run.
 
 ### Finalization and gaps
 

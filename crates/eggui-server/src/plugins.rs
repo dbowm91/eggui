@@ -1505,7 +1505,13 @@ impl PluginHost {
             .read()
             .expect("preview lock poisoned")
             .clone();
-        let listener = crate::sandbox::start(bind, self.inner.sessions.clone(), previews).await?;
+        let listener = crate::sandbox::start(
+            bind,
+            self.inner.sessions.clone(),
+            previews,
+            self.inner.app_origin.clone(),
+        )
+        .await?;
         *self.inner.sandbox.write().expect("sandbox lock poisoned") =
             Some(SandboxRuntime { listener });
         Ok(())

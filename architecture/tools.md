@@ -4,8 +4,8 @@ Every function the model can be offered is one catalog entry with one owner
 switch. The catalog is code-defined in
 `crates/eggui-server/src/tools/catalog.rs`; it is not user-editable and it is not
 stored in SQLite. The per-tool on/off choice is a row in the existing
-`app_settings` key-value table under `tool.<id>.enabled`. There is no migration
-and no schema change (`SCHEMA_VERSION` stays 36).
+`app_settings` key-value table under `tool.<id>.enabled`. The catalog owns no
+migration and no schema of its own.
 
 Authority: [ADR-0024](../plans/adrs/ADR-0024-owner-tool-catalog.md), with
 [ADR-0017](../plans/adrs/ADR-0017-local-coding-workspaces-and-codegg-delegation.md)
@@ -220,6 +220,28 @@ the optimistic toggle with rollback and the reset, and is tested without a
 browser. `routes.ts` parses `#/settings/tools` to
 `{name: 'settings', section: 'tools'}`; an unknown section renders the ordinary
 Settings page. `#/settings` is unchanged.
+
+## The agent surface
+
+A run that belongs to a lead or subagent resolves the `agent` surface instead of
+`chat`/`bot`; the root agent keeps the bot surface. Seven entries are structural
+to it, all write capability and all requiring agent identity:
+
+| Id | Requirements |
+|---|---|
+| `delegate_agent` | a free slot and `delegation_allowed` |
+| `ask_parent` | agent identity |
+| `answer_agent` | agent identity |
+| `report_parent` | agent identity |
+| `request_capability` | agent identity |
+| `request_budget` | agent identity |
+| `request_slots` | agent identity |
+
+A child's tool set is attenuated subtractively from its parent's allowlist, so it
+never holds a tool the parent does not hold. `ask_question` stays on the chat and
+bot surfaces; a child asks its parent instead, and the owner never receives a
+child's question directly. Delegation and the question bridge are described in
+[agents.md](agents.md).
 
 ## MCP relationship
 

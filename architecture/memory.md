@@ -495,3 +495,41 @@ The 33-scenario M002 numbers recorded in
 vocabulary in its queries and cannot measure ranking quality in either
 direction. Live provider extraction quality, latency and cost remain unmeasured
 without a live smoke.
+
+## Agent memory (A005)
+
+Migration 0043 adds host-side memory_episodes, memory_summary_nodes and the
+optional derived memory_embeddings table without rebuilding memories, its
+entities or the FTS index. A persistent agent's folder is its only memory
+scope: the root uses its bot folder, a lead or persistent subagent uses its own
+folder, and a group never owns memory. Agent folders start in project_only
+mode. Ephemeral agents have no folder, memory block or extraction path. Moving
+an agent changes its parent, not its folder; archived, retired or superseded
+agents retain rows for read-only inspection and are excluded from new writes.
+
+Task verification, a completed wake and a completed chat run over 96 KiB of
+text write deterministic, source-labelled episodes for the responsible live
+persistent agent, in the state transition's transaction. The episode key makes
+replays idempotent; summaries are byte-capped at 4 KiB. No provider call is
+added. Drift-guard-accepted compaction installs a versioned level-1 node, and a
+project summary installs a level-2 node, in the same transaction as the
+installed summary. Nodes are capped at 4 KiB and remain additional retrieval
+material; the installed summaries still own context.
+
+GET /api/v1/agents/{id}/memory?viewer_agent_id=... is read-only. The subject
+may inspect itself and the root may inspect descendants; siblings and
+superiors are refused. The agent context builder includes only the persistent
+agent's own folder, in an 8 KiB reference-only block. Descendant memory is not
+added to the root prompt. Notes and blackboard entries remain outside memories
+and retrieval.
+
+**Dense retrieval is deliberately not enabled.** MEMORY_RETRIEVAL_VERSION
+remains 4, memory_hybrid_enabled defaults to 0, and the lexical ranking path
+is unchanged. The existing M004 gate remains unauthorized: Large-corpus
+paraphrase_recall@5 = 0.864 is above 0.80, and paraphrase_miss_rate = 0.091
+is below 0.15; the long-range clause is still unmeasured. No embedding
+provider is configured here, so this change adds no provider adapter, background
+embedding job or retrieval-time model call. memory_embedding_model defaults
+to empty; memory_second_pass_enabled defaults to 1. A configured provider
+and a passing, unchanged gate are prerequisites for dense candidates or a
+version-5 default.

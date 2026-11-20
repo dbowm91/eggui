@@ -290,7 +290,26 @@ The full ADR-0020 milestone is not complete: bot registration, settings/plugin
 mutation, skill authoring and external-send capabilities are not implemented.
 See the [M005 implementation plan](../plans/implementation/bots/005-mcp-invocation-grants.md).
 
-## 8. Process hygiene
+## 8. Agent access (A006)
+
+Agent runs use the general `mcp__<server>__<tool>` client, but unlike bot runs
+they execute a granted call without a per-call owner approval. The owner still
+configures the server and approves the tool's current metadata hash. The root
+can designate a server or exact tool for its tree; descendants can delegate
+only a subset of their effective grants. Discovery and dispatch recheck the
+ancestor grant chain, approved hash, server enabled state and both the global
+and per-root kill switches. A removed grant, disabled server or changed hash
+blocks the next call.
+
+The MCP server owns account authentication and policy. EggUI's audit records
+the agent, group, server, tool and outcome, never the argument values. The
+existing per-run MCP call budget also applies. Local backups remove agent grants
+and restore every root's agent-MCP switch as paused; the owner must designate
+access again. These rules are specific to agent runs; bot calls still use the
+single-use owner-approval flow above, and ordinary chat still uses conversation
+consent.
+
+## 9. Process hygiene
 
 - A stdio server is spawned in its own process group with the scrubbed
   environment above.
@@ -315,7 +334,7 @@ The residual risk is recorded in ADR-0023: a process group kill can fail, and a
 harness crash (SIGKILL of EggUI itself) has no parent-death signal on macOS. The
 closure record contains the real `pgrep` check after a run end.
 
-## 9. Settings
+## 10. Settings
 
 `McpServersSection.svelte` is mounted by the Tools M001 page when
 `GET /api/v1/tools` reports `mcp.available`. That flag means the MCP host is

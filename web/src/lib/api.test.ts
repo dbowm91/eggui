@@ -212,6 +212,26 @@ describe('app settings API', () => {
     });
   });
 
+  it('patches search recovery settings independently', async () => {
+    const updated: AppSettings = {
+      ...settings,
+      web_search_degraded_fallback: false,
+      web_search_allow_unlisted_fetch: false
+    };
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(updated)));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(updateAppSettings({
+      web_search_degraded_fallback: false,
+      web_search_allow_unlisted_fetch: false
+    })).resolves.toEqual(updated);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/settings');
+    expect(fetchMock.mock.calls[0][1].method).toBe('PATCH');
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({
+      web_search_degraded_fallback: false,
+      web_search_allow_unlisted_fetch: false
+    });
+  });
+
   it('patches search subagent settings', async () => {
     const updated: AppSettings = {
       ...settings,

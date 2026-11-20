@@ -126,6 +126,8 @@ pub struct McpRunState {
     pub known: HashMap<String, ToolState>,
     pub calls: u32,
     pub started_ms: Option<i64>,
+    /// Agent identity selects the attenuated, no-prompt dispatch path.
+    pub agent_id: Option<String>,
 }
 
 impl McpRunState {
@@ -525,6 +527,85 @@ impl McpHost {
     /// contacted and no tool is advertised.
     pub async fn run_tools_for_bot(&self, bot_id: &str) -> McpRunState {
         self.run_tools_for(Some(bot_id)).await
+    }
+
+    /// Agent discovery is limited to servers intersecting the effective grant
+    /// chain. Each tool is checked again against its currently approved hash.
+    pub async fn run_tools_for_agent(&self, agent_id: &str, now: i64) -> McpRunState {
+        let mut state = McpRunState {
+            agent_id: Some(agent_id.to_owned()),
+            ..Default::default()
+        };
+        let _execution_guard = self.inner.execution_gate.read().await;
+        if !self.kill_switch() {
+            return state;
+        }
+        let Some(store) = self.inner.store.as_ref() else {
+            return state;
+        };
+        let Some(root_id) = store
+            .agent_root_id(agent_id.to_owned())
+            .await
+            .ok()
+            .flatten()
+        else {
+            return state;
+        };
+        if !store.agent_mcp_enabled(root_id).await.unwrap_or(false) {
+            return state;
+        }
+        let servers = store
+            .agent_mcp_server_ids(agent_id.to_owned(), now)
+            .await
+            .unwrap_or_default();
+        for id in servers {
+            if !self.kill_switch() {
+                break;
+            }
+            let Some(entry) = self.entry(&id) else {
+                continue;
+            };
+            if !entry.enabled {
+                continue;
+            }
+            let discovered = tokio::time::timeout(RUN_DISCOVERY_TIMEOUT, self.discover(&id));
+            let Ok(Ok(discovered)) = discovered.await else {
+                continue;
+            };
+            for tool in discovered.tools {
+                let namespaced = namespaced_tool(&entry.id, &tool.name);
+                state.known.insert(namespaced.clone(), tool.state);
+                if !tool.state.allowed() {
+                    continue;
+                }
+                let scope = serde_json::json!({"metadata_hash":tool.metadata_hash});
+                if !store
+                    .agent_has_capability(
+                        agent_id.to_owned(),
+                        format!("mcp_tool:{}:{}", entry.id, tool.name),
+                        scope,
+                        now,
+                    )
+                    .await
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let mut description = advertise_description(&entry.name, &tool.description);
+                description.push_str(" Agent call: no per-call owner approval; the harness audits access and the MCP server owns authentication and policy.");
+                description.truncate(2048);
+                state.advertised.push(McpRunTool {
+                    namespaced,
+                    server_id: entry.id.clone(),
+                    server_name: entry.name.clone(),
+                    tool_name: tool.name,
+                    metadata_hash: tool.metadata_hash,
+                    description,
+                    input_schema: tool.input_schema,
+                });
+            }
+        }
+        state
     }
 
     async fn run_tools_for(&self, bot_id: Option<&str>) -> McpRunState {
