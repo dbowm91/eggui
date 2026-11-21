@@ -17,6 +17,29 @@ export function statusBadgeLabel(node: AgentTreeNode): string {
   return node.superseded_by ? 'superseded' : node.state;
 }
 
+/**
+ * The agents the owner can bring back.
+ *
+ * A retired bot and an archived agent keep their memory, notes and history;
+ * only their state says they are gone. The list shows the top of every
+ * retired subtree, because restoring the top brings back the agents that
+ * were archived with it.
+ */
+export function restorableAgents(tree: AgentTreeNode[]): AgentTreeNode[] {
+  const all = flattenAgentTree(tree);
+  const byId = new Map(all.map(node => [node.id, node]));
+  const retired = all.filter(node => node.state === 'retired' || node.state === 'archived');
+  const retiredIds = new Set(retired.map(node => node.id));
+  return retired.filter(node => {
+    let parentId = node.parent_agent_id;
+    while (parentId) {
+      if (retiredIds.has(parentId)) return false;
+      parentId = byId.get(parentId)?.parent_agent_id ?? null;
+    }
+    return true;
+  });
+}
+
 export function agentBudgetSummary(node: AgentTreeNode): { allocated: number; spent: number; childrenAllocated: number } {
   return {
     allocated: node.daily_token_budget,

@@ -46,6 +46,14 @@ describe('OwnerQueue', () => {
     expect(question).not.toHaveBeenCalled();
   });
 
+  it('has no agents link above the queue', async () => {
+    // The queue is a tab of its own; a link back to the agents tab at the top
+    // of it had no reason to be there.
+    render(OwnerQueue);
+    expect(await screen.findByRole('heading', { name: 'Owner queue' })).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'Agents' })).toBeNull();
+  });
+
   it('keeps the answer button disabled until the owner writes something', async () => {
     render(OwnerQueue);
     expect(await screen.findByText('Choose the next step.')).toBeTruthy();

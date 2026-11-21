@@ -7,7 +7,7 @@
   import type { AgentTreeNode } from '../../api';
   import type { RootQueueRow } from '../../agents-state.svelte';
   import { formatAbsoluteTimestamp } from '../../format';
-  import { flattenAgentTree, queueDecisionRows } from '../../agents-console-utils';
+  import { flattenAgentTree, queueDecisionRows, restorableAgents } from '../../agents-console-utils';
 
   let { agentId = null }: { agentId?: string | null } = $props();
   $effect(() => {
@@ -19,6 +19,7 @@
   const detail = $derived(agentsState.detail);
   const memoryViewerId = $derived(detail ? rootFor(detail.agent.id) ?? detail.agent.id : '');
   const queueRows = $derived(queueDecisionRows(agentsState.ownerQueueRows));
+  const restorable = $derived(restorableAgents(agentsState.tree));
 
   onMount(() => {
     const refresh = () => { if (document.visibilityState === 'visible') void agentsState.load(agentId ?? null); };
@@ -53,7 +54,7 @@
   <header class="agents-header">
     {#if agentId}<a class="agents-back" href="#/agents">All agents</a>{/if}
     <h1 id="agents-heading">{agentId ? detail?.agent.name ?? 'Agent' : 'Agents'}</h1>
-    <p>Read-only hierarchy, slot allocation, budgets, and active work.</p>
+    <p>The agent hierarchy, slot allocation, budgets, active work, and the agents you can bring back.</p>
   </header>
 
   {#if agentsState.error}
@@ -85,6 +86,28 @@
       <AgentMemoryPanel agentId={detail.agent.id} viewerAgentId={memoryViewerId} />
     {/if}
     <AgentTree {roots} {agentId} heading={agentId ? 'Children' : 'Agent hierarchy'} />
+  {/if}
+
+  {#if restorable.length}
+    <section class="retired-agents" aria-labelledby="retired-agents-heading">
+      <div class="owner-queue-title"><h2 id="retired-agents-heading">Retired agents</h2></div>
+      <p class="agents-muted">A retired bot or an archived agent keeps its memory, notes and history. Restoring one brings it back into the hierarchy.</p>
+      <ul class="retired-agent-list">
+        {#each restorable as node (node.id)}
+          <li class="retired-agent-row">
+            <div class="retired-agent-copy">
+              <div class="owner-queue-heading">
+                <strong>{node.name}</strong>
+                <span class="agent-kind">{node.kind === 'main' ? 'retired bot' : node.kind}</span>
+                <span class="agent-state" data-state={node.state}>{node.state}</span>
+              </div>
+              <small>Root: {rootName(rootFor(node.id) ?? node.id)}</small>
+            </div>
+            <button class="btn btn--secondary" type="button" disabled={agentsState.actionPending} aria-label={'Restore ' + node.name} onclick={() => void agentsState.restoreAgent(node.id)}>Restore</button>
+          </li>
+        {/each}
+      </ul>
+    </section>
   {/if}
 
   {#if agentsState.tree.length > 0}
@@ -132,6 +155,14 @@
   .agent-task-items li { display: flex; justify-content: space-between; align-items: center; gap: .75rem; padding: .35rem 0; }
   .verification-badge, .queue-kind { display: inline-block; padding: .15rem .5rem; border: 1px solid currentColor; border-radius: 999px; font-size: .8rem; text-transform: capitalize; }
   .owner-queue { margin: 1rem 0; padding: 1rem; border: 1px solid var(--border, #d5d5d5); border-radius: .75rem; }
+  .retired-agents { margin: 1rem 0; padding: 1rem; border: 1px solid var(--border, #d5d5d5); border-radius: .75rem; }
+  .retired-agents .agents-muted { margin: 0 0 .75rem; }
+  .retired-agent-list { margin: 0; padding: 0; list-style: none; }
+  .retired-agent-row { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .85rem 0; border-top: 1px solid var(--border, #d5d5d5); }
+  .retired-agent-copy { min-width: 0; }
+  .retired-agent-copy small { display: inline-block; margin-top: .35rem; color: var(--muted); }
+  .agent-state { display: inline-block; padding: .15rem .5rem; border: 1px solid currentColor; border-radius: 999px; font-size: .8rem; text-transform: capitalize; }
+  .agent-state[data-state='archived'], .agent-state[data-state='retired'] { color: var(--muted); }
   .owner-queue-title { display: flex; justify-content: space-between; align-items: center; gap: .75rem; }
   .owner-queue-title h2 { margin: 0 0 .75rem; }
   .owner-queue-list { margin: 0; padding: 0; list-style: none; }
@@ -141,5 +172,5 @@
   .owner-queue-row p { margin: .35rem 0; overflow-wrap: anywhere; }
   .owner-queue-reason { color: var(--muted); }
   .owner-queue-row small, .owner-queue-row time { display: inline-block; margin: .35rem .75rem 0 0; color: var(--muted); }
-  @media (max-width: 40rem) { .agents-error { align-items: flex-start; flex-direction: column; } .owner-queue-row { align-items: flex-start; flex-direction: column; } }
+  @media (max-width: 40rem) { .agents-error { align-items: flex-start; flex-direction: column; } .owner-queue-row { align-items: flex-start; flex-direction: column; } .retired-agent-row { align-items: flex-start; flex-direction: column; } }
 </style>

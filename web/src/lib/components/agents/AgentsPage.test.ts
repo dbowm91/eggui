@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen, waitFor } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 
 vi.mock('../../api', async importOriginal => {
   const actual = await importOriginal<typeof import('../../api')>();
-  return { ...actual, agentTree: vi.fn(), getAgent: vi.fn(), getAgentMemory: vi.fn(), getTaskGroup: vi.fn(), ownerQueue: vi.fn() };
+  return { ...actual, agentTree: vi.fn(), getAgent: vi.fn(), getAgentMemory: vi.fn(), getTaskGroup: vi.fn(), ownerQueue: vi.fn(), manageAgentLifecycle: vi.fn() };
 });
 
 import * as api from '../../api';
@@ -39,6 +39,7 @@ beforeEach(() => {
     items: [], events: [], rollup: { total_items: 0, done_items: 0, blocked_items: 0, active_items: 0, spent_tokens: 0, budget_tokens: 0 }
   }));
   vi.mocked(api.ownerQueue).mockReset().mockResolvedValue([]);
+  vi.mocked(api.manageAgentLifecycle).mockReset().mockResolvedValue({});
 });
 afterEach(() => { cleanup(); agentsState.reset(); });
 
@@ -70,6 +71,20 @@ describe('AgentsPage', () => {
     expect(screen.getByText('First task')).toBeTruthy();
     expect(screen.getByText('Conversation summary')).toBeTruthy();
     expect(api.getAgentMemory).toHaveBeenCalledWith('lead', 'lead');
+  });
+
+  it('lists a retired bot once and restores it from the agents tab', async () => {
+    // The archived agent under the retired root is not listed on its own:
+    // restoring the root brings it back with it.
+    const archived = { ...node('archived', 'Archived lead', 1), state: 'archived' as const, parent_agent_id: 'retired-root' };
+    const retired = { ...node('retired-root', 'Retired bot', 0), state: 'retired' as const, children: [archived] };
+    vi.mocked(api.agentTree).mockResolvedValue([retired]);
+    render(AgentsPage, { props: { agentId: null } });
+    expect(await screen.findByRole('heading', { name: 'Retired agents' })).toBeTruthy();
+    expect(screen.getAllByRole('button', { name: /Restore/ })).toHaveLength(1);
+    expect(screen.queryByRole('button', { name: 'Restore Archived lead' })).toBeNull();
+    await fireEvent.click(screen.getByRole('button', { name: 'Restore Retired bot' }));
+    expect(api.manageAgentLifecycle).toHaveBeenCalledWith('retired-root', expect.objectContaining({ action: 'restore' }));
   });
 
   it('shows explicit empty and retryable error states', async () => {

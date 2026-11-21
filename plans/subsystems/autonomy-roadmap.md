@@ -315,6 +315,7 @@ sees itself and the blackboard of its group.
 | A005 Memory for persistent agents | agent-scoped memory, episodes, retrieval | 43 | A002, A004 |
 | A006 Permissive access and MCP trust | grants, server auth, audit, kill switch | 44 | A004 |
 | A007 Agent tree and owner console | web `#/agents`, messages, notes, board | none | A004 |
+| Agents 001 Un-retire a retired bot or agent, scrollable tab pages | store `restore_agent`, owner lifecycle `restore`, web retired section | 45 | A007 |
 | A008 Portable export format 8 | agents, groups, messages, memory | none (formats 8–10) | A006 |
 
 ## 8. Dependency graph
@@ -402,6 +403,14 @@ server process: register, approve, grant, call, audit, no per-call owner prompt.
 schema). [Closure](closure/autonomy/007-status.md). The tree, slots,
 paused specialists, messages, notes, blackboard, budgets, lifecycle controls,
 group board and owner queue.
+
+**Agents 001 — Un-retire and scrollable tabs** (implemented; UI and
+capability; schema 45). [Closure](closure/agents/001-status.md). A retired bot
+or an archived agent can be brought back from the agents tab: the store
+restores the agent and the agents archived with it, and a retired bot is
+re-enlisted through the bot path. The tab pages (agents, owner queue, library,
+scheduled, group board) own their scrolling instead of running past the
+bottom of the window.
 
 **A008 — Portable export format 8** (implemented; portability; no SQL
 schema). [Closure](closure/autonomy/008-status.md). Agents at any

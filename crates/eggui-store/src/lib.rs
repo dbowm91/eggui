@@ -30,10 +30,10 @@ pub use agent_grants::{
 pub use agent_memory::{AgentMemoryBundle, AgentMemoryEpisode, AgentMemorySummaryNode};
 pub use agents::{
     AGENT_BUDGET_RAISE_REFUSED, AGENT_CYCLE, AGENT_INVALID, AGENT_LIMIT_REACHED,
-    AGENT_TOKEN_BUDGET_EXCEEDED, AGENT_UNKNOWN, ActiveGroupSummary, AgentMessageRecord,
-    AgentNoteRecord, AgentPatch, AgentRecord, AgentTreeNode, AgentUsageRollup, AgentWakeRecord,
-    BlackboardEntryRecord, DelegateAgent, DelegationResult, GROUP_INVALID, GROUP_UNKNOWN,
-    ITEM_INVALID, ITEM_UNKNOWN, NewAgent, NewTaskGroup, NewTaskItem, OwnerQueueItem,
+    AGENT_RESTORE_REFUSED, AGENT_TOKEN_BUDGET_EXCEEDED, AGENT_UNKNOWN, ActiveGroupSummary,
+    AgentMessageRecord, AgentNoteRecord, AgentPatch, AgentRecord, AgentTreeNode, AgentUsageRollup,
+    AgentWakeRecord, BlackboardEntryRecord, DelegateAgent, DelegationResult, GROUP_INVALID,
+    GROUP_UNKNOWN, ITEM_INVALID, ITEM_UNKNOWN, NewAgent, NewTaskGroup, NewTaskItem, OwnerQueueItem,
     SLOT_BUDGET_EXCEEDED, STATE_INVALID, TaskEvent, TaskGroupDetail, TaskGroupPatch,
     TaskGroupRecord, TaskGroupRollup, TaskItemPatch, TaskItemRecord,
 };
@@ -48,7 +48,7 @@ pub use portable::{
     PortableTaskGroupCost, PortableTaskItem, TaskGroupArchive,
 };
 
-pub const SCHEMA_VERSION: i64 = 44;
+pub const SCHEMA_VERSION: i64 = 45;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -13031,6 +13031,11 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
                 "../migrations/0044_agent_grants_and_quarantine.sql"
             ))?;
             migrated = 44;
+        }
+        if migrated == 44 {
+            transaction
+                .execute_batch(include_str!("../migrations/0045_agent_restore_event.sql"))?;
+            migrated = 45;
         }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(

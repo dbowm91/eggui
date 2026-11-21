@@ -21,6 +21,9 @@ fn agent_error(error: StoreError) -> Response {
             (StatusCode::CONFLICT, "agent_budget_exceeded")
         }
         eggui_store::STATE_INVALID => (StatusCode::CONFLICT, "state_invalid"),
+        eggui_store::AGENT_RESTORE_REFUSED => (StatusCode::CONFLICT, "agent_restore_refused"),
+        eggui_store::BOT_LIMIT_REACHED => (StatusCode::CONFLICT, "bot_limit_reached"),
+        eggui_store::BOT_NOT_RETIRED => (StatusCode::CONFLICT, "bot_not_retired"),
         eggui_store::AGENT_GRANT_INVALID => (StatusCode::BAD_REQUEST, "invalid_capability"),
         eggui_store::AGENT_GRANT_DENIED => (StatusCode::FORBIDDEN, "capability_denied"),
         eggui_store::MEMORY_EVIDENCE_INVALID => (StatusCode::CONFLICT, "memory_evidence_invalid"),
@@ -3353,6 +3356,12 @@ async fn apply_agent_lifecycle(
             cancel_agent_runs(state, run_ids).await;
             Ok(serde_json::json!({"agent":agent,"action":action}))
         }
+        "restore" => {
+            let Some(agent) = state.store.restore_agent(agent_id.to_owned()).await? else {
+                return Err(StoreError(eggui_store::AGENT_UNKNOWN.into()));
+            };
+            Ok(serde_json::json!({"agent":agent,"action":action}))
+        }
         "delete" => {
             let run_ids = state
                 .store
@@ -3763,6 +3772,7 @@ pub(crate) async fn owner_lifecycle(
             | "resume"
             | "activate"
             | "archive"
+            | "restore"
             | "delete"
             | "repurpose"
             | "supersede"
@@ -4777,6 +4787,129 @@ mod tests {
                 .daily_token_budget,
             50_000
         );
+    }
+
+    #[tokio::test]
+    async fn the_owner_can_restore_a_retired_agent_and_a_retired_bot_through_the_lifecycle_route() {
+        let (_directory, store, router) = harness().await;
+        let bot = store
+            .create_bot(Some("Restore route root".into()))
+            .await
+            .unwrap();
+        let root = root_for_bot(&store, &bot.id).await;
+        store
+            .update_agent(
+                root.id.clone(),
+                eggui_store::AgentPatch {
+                    slot_budget: Some(5),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let lead = store
+            .create_agent(eggui_store::NewAgent {
+                kind: "lead".into(),
+                parent_agent_id: root.id.clone(),
+                lifetime: "persistent".into(),
+                name: "Restore lead".into(),
+                instructions: None,
+                slot_budget: 2,
+                daily_token_budget: 2_000,
+                model_connection_id: None,
+                model_id: None,
+            })
+            .await
+            .unwrap();
+
+        let archived = router
+            .clone()
+            .oneshot(http(
+                axum::http::Method::POST,
+                &format!("/api/v1/agents/{}/lifecycle", lead.id),
+                Some(serde_json::json!({"action":"archive","reason":"Owner archived the lead."})),
+                "127.0.0.1:1",
+                Some("http://127.0.0.1:1"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(archived.status(), StatusCode::OK);
+        assert_eq!(
+            store
+                .get_agent(lead.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "archived"
+        );
+
+        let restored = router
+            .clone()
+            .oneshot(http(
+                axum::http::Method::POST,
+                &format!("/api/v1/agents/{}/lifecycle", lead.id),
+                Some(serde_json::json!({"action":"restore","reason":"Owner restored the lead."})),
+                "127.0.0.1:1",
+                Some("http://127.0.0.1:1"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(restored.status(), StatusCode::OK);
+        assert_eq!(
+            store
+                .get_agent(lead.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "active"
+        );
+
+        // A retired bot is re-enlisted through the same route, so the agents
+        // tab can bring a retired bot back without the bots settings screen.
+        store.retire_bot(bot.id.clone()).await.unwrap();
+        assert_eq!(root_for_bot(&store, &bot.id).await.state, "retired");
+        let restored_root = router
+            .clone()
+            .oneshot(http(
+                axum::http::Method::POST,
+                &format!("/api/v1/agents/{}/lifecycle", root.id),
+                Some(serde_json::json!({"action":"restore","reason":"Owner restored the bot."})),
+                "127.0.0.1:1",
+                Some("http://127.0.0.1:1"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(restored_root.status(), StatusCode::OK);
+        assert_eq!(root_for_bot(&store, &bot.id).await.state, "active");
+        let bots = store.list_bots().await.unwrap();
+        assert_eq!(
+            bots.iter().find(|entry| entry.id == bot.id).unwrap().state,
+            "active"
+        );
+
+        // A restore under a parent that is not live again is refused, and the
+        // refusal says what to do instead of failing generically.
+        store
+            .archive_agent_with_runs(root.id.clone())
+            .await
+            .unwrap();
+        let refused = router
+            .clone()
+            .oneshot(http(
+                axum::http::Method::POST,
+                &format!("/api/v1/agents/{}/lifecycle", lead.id),
+                Some(serde_json::json!({"action":"restore","reason":"Owner restored the lead."})),
+                "127.0.0.1:1",
+                Some("http://127.0.0.1:1"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        let body = json(refused).await;
+        assert_eq!(body["code"], "agent_restore_refused");
+        assert!(body["message"].as_str().unwrap().contains("active parent"));
     }
 
     #[tokio::test]

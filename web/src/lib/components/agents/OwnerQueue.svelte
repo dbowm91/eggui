@@ -143,7 +143,7 @@
 </script>
 
 <main class="owner-queue-page" aria-labelledby="owner-queue-page-heading">
-  <header><a href="#/agents">Agents</a><h1 id="owner-queue-page-heading">Owner queue</h1><p>One card per owner decision. Child questions remain internal to their parent.</p></header>
+  <header><h1 id="owner-queue-page-heading">Owner queue</h1><p>One card per owner decision. Child questions remain internal to their parent.</p></header>
   {#if ownerQueueState.error}<p role={ownerQueueState.unavailable ? 'status' : 'alert'}>{ownerQueueState.error}</p>{/if}
   {#if ownerQueueState.loading && !ownerQueueState.rows.length}<p role="status">Loading owner queue…</p>
   {:else if ownerQueueState.unavailable}<section class="queue-empty"><h2>Queue not available yet</h2><p>The owner queue endpoint is not available in this server build.</p></section>

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { AgentTreeNode, OwnerQueueItem } from './api';
-import { agentBudgetSummary, canMoveAgent, orderAgentTree, ownerAttentionCount, queueDecisionRows, statusBadgeLabel } from './agents-console-utils';
+import { agentBudgetSummary, canMoveAgent, orderAgentTree, ownerAttentionCount, queueDecisionRows, restorableAgents, statusBadgeLabel } from './agents-console-utils';
 
 function node(id: string, name: string, parent: string | null = null, children: AgentTreeNode[] = [], slots = 2, state: AgentTreeNode['state'] = 'active'): AgentTreeNode {
   return {
@@ -47,6 +47,16 @@ describe('agent console helpers', () => {
     // sidebar badge disagree with the page it links to.
     const rows = [row('q', 'root_question'), row('b', 'work_blocked'), row('r', 'work_review'), row('req', 'agent_request')];
     expect(ownerAttentionCount(rows)).toBe(4);
+  });
+
+  it('lists the top of a retired subtree once, not every archived agent inside it', () => {
+    // Restoring the top brings the agents that were archived with it back, so
+    // listing them separately would offer the owner the same restore twice.
+    const archived = node('archived', 'Archived lead', 'root', [], 2, 'archived');
+    const retiredRoot = node('root', 'Retired bot', null, [archived], 2, 'retired');
+    expect(restorableAgents([retiredRoot]).map(entry => entry.id)).toEqual(['root']);
+    expect(restorableAgents([node('solo', 'Solo', null, [], 2, 'archived')]).map(entry => entry.id)).toEqual(['solo']);
+    expect(restorableAgents([node('live', 'Live', null, [], 2, 'active')])).toEqual([]);
   });
 
   it('leaves quarantined memory to its dedicated section', () => {

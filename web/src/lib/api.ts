@@ -734,7 +734,7 @@ export type AgentNoteRecord = { id: string; author_agent_id: string; subject_age
 export type BlackboardEntryRecord = { id: string; group_id: string; author_agent_id: string; kind: 'finding' | 'claim' | 'decision' | 'question' | 'artifact' | 'status'; title: string; body: string; tags: string; status: 'open' | 'resolved' | 'superseded'; created_at_ms: number; updated_at_ms: number };
 export type OwnerQueueItem = { id: string; kind: string; group_id: string | null; group_title: string | null; item_id: string | null; agent_id: string | null; reason: string; created_at_ms: number; question_id?: string; approval_id?: string; bot_id?: string; server_id?: string; capability?: string; scope?: string | null; expires_at_ms?: number | null; expected_updated_at_ms?: number; title?: string; content?: string };
 /** `budget` and `slots` change one allocation without a lifecycle side effect. */
-export type OwnerLifecycleAction = 'pause' | 'resume' | 'activate' | 'archive' | 'delete' | 'repurpose' | 'supersede' | 'move' | 'budget' | 'slots';
+export type OwnerLifecycleAction = 'pause' | 'resume' | 'activate' | 'archive' | 'restore' | 'delete' | 'repurpose' | 'supersede' | 'move' | 'budget' | 'slots';
 export type OwnerLifecycleRequest = { action: OwnerLifecycleAction; reason: string; new_goal?: string; budget?: number; slot_budget?: number; new_parent_agent_id?: string; new_group_id?: string };
 export type AgentMessageRecord = { id: string; from_agent_id: string; to_agent_id: string; group_id: string | null; item_id: string | null; kind: string; body: string; status: string; created_at_ms: number; read_at_ms: number | null; answered_at_ms: number | null };
 export type CutRequest = { root_agent_id: string; reason: string };

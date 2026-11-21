@@ -5149,6 +5149,20 @@ textarea.widget-input {
   min-height: 0;
 }
 
+/* The tab pages own their scrolling. .app-content is a flex column, so a page
+   that fills the remaining height and scrolls inside it never runs past the
+   bottom of the window the way an unsized block did. */
+.agents-page,
+.owner-queue-page,
+.library-page,
+.scheduled-page,
+.group-board {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
 .chat-workspace {
   flex: 1;
   min-height: 0;

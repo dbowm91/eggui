@@ -135,6 +135,19 @@ class AgentsState {
     }, action);
   }
 
+  /**
+   * Bring a retired or archived agent back. The server is the authority for
+   * what a restore means: a retired bot is re-enlisted, an archived agent and
+   * the agents archived with it come back active.
+   */
+  async restoreAgent(id: string): Promise<void> {
+    await this.runAction(
+      id,
+      () => manageAgentLifecycle(id, { action: 'restore', reason: 'Owner restored the agent from the console.' }),
+      'restore'
+    );
+  }
+
   async manageLifecycle(id: string, input: OwnerLifecycleRequest): Promise<void> {
     await this.runAction(id, () => manageAgentLifecycle(id, input), input.action, input);
   }
@@ -175,7 +188,7 @@ class AgentsState {
       const successor = input?.new_parent_agent_id ?? null;
       this.tree = updateTree(this.tree, id, node => ({ ...node, state: 'paused', superseded_by: successor }));
     } else {
-      const state = action === 'pause' ? 'paused' : action === 'activate' || action === 'resume' ? 'active' : action === 'archive' ? 'archived' : null;
+      const state = action === 'pause' ? 'paused' : action === 'activate' || action === 'resume' || action === 'restore' ? 'active' : action === 'archive' ? 'archived' : null;
       if (state) this.tree = updateTree(this.tree, id, node => ({ ...node, state }));
     }
     if (this.detail) {

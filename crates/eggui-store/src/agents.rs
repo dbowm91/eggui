@@ -22,6 +22,12 @@ pub const AGENT_TOKEN_BUDGET_EXCEEDED: &str =
 /// the problem when the rule was that PATCH may not raise at all.
 pub const AGENT_BUDGET_RAISE_REFUSED: &str =
     "Only an agent's parent or the owner may raise its token budget.";
+/// Restoring an agent whose parent is not live is refused with its own
+/// message. The generic STATE_INVALID text says nothing about what the owner
+/// has to do next, and the fix here is always the same: bring the parent back
+/// first, then restore the child.
+pub const AGENT_RESTORE_REFUSED: &str =
+    "A restored agent needs an active parent. Restore the parent agent first.";
 const MAX_AGENTS_PER_ROOT: i64 = 500;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2045,6 +2051,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_retired_or_archived_agent_is_restorable_and_a_retired_bot_is_re_enlisted() {
+        let (_dir, store) = setup().await;
+        let bot = store.create_bot(Some("Restore root".into())).await.unwrap();
+        let root = root_for(&store, &bot.id).await;
+        store
+            .update_agent(
+                root.id.clone(),
+                AgentPatch {
+                    slot_budget: Some(10),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let lead = store
+            .create_agent(child(&root.id, "lead", "persistent", "Restore lead", 2))
+            .await
+            .unwrap();
+        let producer = store
+            .create_agent(child(
+                &lead.id,
+                "subagent",
+                "ephemeral",
+                "Restore producer",
+                0,
+            ))
+            .await
+            .unwrap();
+
+        // Archiving a lead archives the subtree with it.
+        store
+            .archive_agent_with_runs(lead.id.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_agent(lead.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "archived"
+        );
+        assert_eq!(
+            store
+                .get_agent(producer.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "archived"
+        );
+
+        // A restore brings the agent, and the agents archived with it, back.
+        let restored = store.restore_agent(lead.id.clone()).await.unwrap().unwrap();
+        assert_eq!(restored.state, "active");
+        assert_eq!(
+            store
+                .get_agent(producer.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "active"
+        );
+        let lead_id = lead.id.clone();
+        let events: Vec<String> = store
+            .call(move |connection| {
+                let mut statement = connection.prepare(
+                    "SELECT action FROM agent_lifecycle_events WHERE agent_id=?1 ORDER BY created_at_ms",
+                )?;
+                let rows = statement
+                    .query_map([&lead_id], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<String>, _>>()?;
+                Ok(rows)
+            })
+            .await
+            .unwrap();
+        assert!(events.iter().any(|action| action == "restored"));
+
+        // A retired bot is restored through the bot path.
+        store.retire_bot(bot.id.clone()).await.unwrap();
+        assert_eq!(root_for(&store, &bot.id).await.state, "retired");
+        let restored_root = store.restore_agent(root.id.clone()).await.unwrap().unwrap();
+        assert_eq!(restored_root.state, "active");
+        let bots = store.list_bots().await.unwrap();
+        assert_eq!(
+            bots.iter().find(|entry| entry.id == bot.id).unwrap().state,
+            "active"
+        );
+
+        // A restore under a parent that is not live again is refused, and the
+        // refusal says what the owner has to do.
+        store
+            .archive_agent_with_runs(root.id.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.restore_agent(lead.id.clone()).await.unwrap_err().0,
+            AGENT_RESTORE_REFUSED
+        );
+        // Restoring the root brings the archived agents back with it.
+        let restored_root = store.restore_agent(root.id.clone()).await.unwrap().unwrap();
+        assert_eq!(restored_root.state, "active");
+        assert_eq!(
+            store
+                .get_agent(lead.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "active"
+        );
+        assert_eq!(
+            store
+                .get_agent(producer.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "active"
+        );
+    }
+
+    #[tokio::test]
     async fn root_delete_cascades_descendants_and_their_hidden_resources() {
         let (_dir, store) = setup().await;
         let bot = store.create_bot(Some("Cascade root".into())).await.unwrap();
@@ -2960,7 +3091,12 @@ mod tests {
             .run;
         assert!(
             store
-                .start_agent_wake(wake.id.clone(), claimed_wake.lease_token, run.id.clone(), now_ms())
+                .start_agent_wake(
+                    wake.id.clone(),
+                    claimed_wake.lease_token,
+                    run.id.clone(),
+                    now_ms()
+                )
                 .await
                 .unwrap(),
             "the wake is running while the agent answers"
@@ -2980,7 +3116,9 @@ mod tests {
         assert_eq!(requeued.state, "queued", "the wake is runnable again");
         assert!(requeued.run_id.is_none());
         assert!(
-            requeued.reason.contains("Internal report from agent child-1"),
+            requeued
+                .reason
+                .contains("Internal report from agent child-1"),
             "the report is carried: {}",
             requeued.reason
         );
@@ -3016,7 +3154,11 @@ mod tests {
             .iter()
             .find(|record| record.id == wake.id)
             .expect("the requeued wake runs once the previous run is gone");
-        assert!(reclaimed.reason.contains("Internal report from agent child-1"));
+        assert!(
+            reclaimed
+                .reason
+                .contains("Internal report from agent child-1")
+        );
     }
 
     #[tokio::test]
@@ -3433,6 +3575,84 @@ impl Store {
             insert_lifecycle_event(&tx,&id,old.parent_agent_id.as_deref(),"archived",Some(&old.state),Some(&updated.state),None,now)?;
             tx.commit()?;
             Ok(Some((updated,run_ids)))
+        }).await
+    }
+
+    /// Bring a retired or archived agent back.
+    ///
+    /// Un-retiring has to reverse more than one state column. An archived
+    /// subtree was cancelled with its work items, and a retired root belongs to
+    /// a retired bot: the root therefore goes through the bot re-enlist path,
+    /// so the bot cap and the name and folder uniqueness rules stay the ones
+    /// the bots settings screen enforces.
+    ///
+    /// The agent and the descendants that were archived with it come back
+    /// active. Their work items stay cancelled and their task groups stay
+    /// archived: restoring an agent brings the agent back, it does not invent
+    /// the work that was archived with it.
+    pub async fn restore_agent(&self, id: String) -> Result<Option<AgentRecord>, StoreError> {
+        let Some(old) = self.get_agent(id.clone()).await? else {
+            return Ok(None);
+        };
+        if old.state == "deleted" {
+            return Err(StoreError(STATE_INVALID.into()));
+        }
+        if matches!(old.state.as_str(), "active" | "provisioning" | "blocked") {
+            return Ok(Some(old));
+        }
+        if !matches!(old.state.as_str(), "archived" | "retired") {
+            return Err(StoreError(STATE_INVALID.into()));
+        }
+        // A retired bot is restored through the bot path; the trigger projects
+        // the new bot state onto the root agent row, so that row is already
+        // active by the time the subtree is restored. The state the owner
+        // acted on is kept for the audit trail: the trigger would otherwise
+        // make a restored root look like it was restored from "active".
+        let original_state = old.state.clone();
+        let mut reactivated_by_bot = false;
+        if old.kind == "main" {
+            let Some(bot_id) = old.bot_id.clone() else {
+                return Err(StoreError(AGENT_UNKNOWN.into()));
+            };
+            let query_id = bot_id.clone();
+            let bot_state = self
+                .call(move |connection| {
+                    Ok(connection
+                        .query_row("SELECT state FROM bots WHERE id=?1", [&query_id], |row| {
+                            row.get::<_, String>(0)
+                        })
+                        .optional()?)
+                })
+                .await?;
+            if bot_state.as_deref() == Some("retired") {
+                self.reenlist_bot(bot_id).await?;
+                reactivated_by_bot = true;
+            }
+        }
+        self.call(move |connection|{
+            let tx=connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current=tx.query_row(&format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1"),[&id],row_agent).optional()?;
+            let Some(current)=current else{return Ok(None)};
+            let restorable=matches!(current.state.as_str(),"archived"|"retired")||(reactivated_by_bot&&current.state=="active");
+            if !restorable {return Err(StoreError(STATE_INVALID.into()));}
+            // Every ancestor has to be live again, the same rule activation
+            // follows: a restored agent under a retired parent could not be
+            // woken by anybody.
+            let mut ancestor=current.parent_agent_id.clone();
+            while let Some(parent_id)=ancestor {
+                let value:Option<(String,Option<String>)>=tx.query_row("SELECT state,parent_agent_id FROM agents WHERE id=?1",[&parent_id],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
+                let Some((state,next))=value else{return Err(StoreError(AGENT_UNKNOWN.into()))};
+                if state!="active" {return Err(StoreError(AGENT_RESTORE_REFUSED.into()));}
+                ancestor=next;
+            }
+            let now=now_ms();
+            tx.execute("WITH RECURSIVE tree(id) AS (SELECT id FROM agents WHERE id=?1 UNION ALL SELECT a.id FROM agents a JOIN tree t ON a.parent_agent_id=t.id) UPDATE agents SET state='active',archived_at_ms=NULL,retired_at_ms=NULL,updated_at_ms=?2 WHERE id IN (SELECT id FROM tree) AND (state IN ('archived','retired') OR id=?1)",params![id,now])?;
+            validate_slot_tree(&tx)?;
+            validate_token_tree(&tx)?;
+            let updated=tx.query_row(&format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1"),[&id],row_agent)?;
+            insert_lifecycle_event(&tx,&id,current.parent_agent_id.as_deref(),"restored",Some(&original_state),Some(&updated.state),None,now)?;
+            tx.commit()?;
+            Ok(Some(updated))
         }).await
     }
 
