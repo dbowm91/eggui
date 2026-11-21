@@ -2357,12 +2357,12 @@ mod tests {
         assert_eq!(response.status(), StatusCode::CREATED);
         let bot = json_body(response).await;
         let id = bot["id"].as_str().unwrap().to_owned();
-        assert_eq!(bot["daily_token_budget"], 500_000_000);
+        assert_eq!(bot["daily_token_budget"], 1_000_000_000);
         assert_eq!(bot["temp_budget_extra"], 0);
         assert_eq!(bot["temp_budget_until_ms"], serde_json::Value::Null);
         assert_eq!(bot["usage_today"], 0);
-        assert_eq!(bot["allowance_today"], 500_000_000);
-        assert_eq!(bot["remaining_today"], 500_000_000);
+        assert_eq!(bot["allowance_today"], 1_000_000_000);
+        assert_eq!(bot["remaining_today"], 1_000_000_000);
         assert_eq!(bot["budget_paused"], false);
 
         let before = now_ms();

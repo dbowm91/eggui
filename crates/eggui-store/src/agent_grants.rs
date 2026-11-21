@@ -9,6 +9,8 @@ use uuid::Uuid;
 
 pub const AGENT_GRANT_INVALID: &str = "The capability grant is invalid.";
 pub const AGENT_GRANT_DENIED: &str = "The capability is outside the grantor's effective set.";
+/// The owner has withdrawn that capability from this bot.
+pub const AGENT_CAPABILITY_DENIED: &str = "The owner has withdrawn that capability from this bot.";
 pub const MEMORY_EVIDENCE_INVALID: &str = "The quote does not resolve to stored task evidence.";
 const AUTONOMOUS_MEMORY_MAX_BYTES: usize = 4096;
 const QUARANTINE_SEGMENT_MAX_BYTES: usize = 2 * 1024;
@@ -26,6 +28,13 @@ pub struct AgentGrant {
     pub granted_at_ms: i64,
     pub expires_at_ms: Option<i64>,
     pub revoked_at_ms: Option<i64>,
+}
+
+/// A capability the owner took away from one bot.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BotCapabilityDenial {
+    pub capability: String,
+    pub created_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -152,6 +161,64 @@ fn chain_to_root(connection: &Connection, agent_id: &str) -> Result<Vec<String>,
     Ok(chain)
 }
 
+/// A withdrawn server takes its tools with it: the owner denied the
+/// server, not one tool of it.
+fn denial_covers(denied: &str, capability: &str) -> bool {
+    if denied == capability {
+        return true;
+    }
+    let Some(server) = denied.strip_prefix("mcp_server:") else {
+        return false;
+    };
+    capability
+        .strip_prefix("mcp_tool:")
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(tool_server, _)| tool_server == server)
+}
+
+/// The bot that owns an agent is the bot of its root: a lead under a main
+/// agent belongs to that main agent's bot.
+fn agent_bot_id(
+    connection: &Connection,
+    root_agent_id: &str,
+) -> Result<Option<String>, StoreError> {
+    Ok(connection
+        .query_row(
+            "SELECT bot_id FROM agents WHERE id=?1",
+            [root_agent_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+fn bot_denied_capabilities(
+    connection: &Connection,
+    bot_id: Option<&str>,
+) -> Result<HashSet<String>, StoreError> {
+    let Some(bot_id) = bot_id else {
+        return Ok(HashSet::new());
+    };
+    let mut statement =
+        connection.prepare("SELECT capability FROM bot_capability_denials WHERE bot_id=?1")?;
+    let rows = statement.query_map([bot_id], |r| r.get::<_, String>(0))?;
+    let mut denied = HashSet::new();
+    for row in rows {
+        denied.insert(row?);
+    }
+    Ok(denied)
+}
+
+fn bot_denies_capability(
+    connection: &Connection,
+    bot_id: Option<&str>,
+    capability: &str,
+) -> Result<bool, StoreError> {
+    Ok(bot_denied_capabilities(connection, bot_id)?
+        .iter()
+        .any(|denied| denial_covers(denied, capability)))
+}
+
 fn capability_covers(granted: &str, requested: &str) -> bool {
     if granted == requested {
         return true;
@@ -217,6 +284,13 @@ fn has_effective_capability(
 ) -> Result<bool, StoreError> {
     let chain = chain_to_root(connection, agent_id)?;
     if chain.is_empty() {
+        return Ok(false);
+    }
+    // A capability the owner withdrew from the bot is gone for the whole
+    // tree, whoever holds the grant.
+    let root = chain.last().map(String::as_str).unwrap_or_default();
+    let bot_id = agent_bot_id(connection, root)?;
+    if bot_denies_capability(connection, bot_id.as_deref(), capability)? {
         return Ok(false);
     }
     for id in chain {
@@ -432,6 +506,11 @@ impl Store {
     ) -> Result<Vec<String>, StoreError> {
         self.call(move |connection| {
             let chain=chain_to_root(connection,&agent_id)?;
+            // A server the owner withdrew is not offered to the tree, whoever
+            // holds the grant for it.
+            let root_id=chain.last().cloned().unwrap_or_default();
+            let bot_id=agent_bot_id(connection,&root_id)?;
+            let denied=bot_denied_capabilities(connection,bot_id.as_deref())?;
             let mut effective:Option<HashSet<String>>=None;
             for id in chain {
                 let mut statement=connection.prepare("SELECT id,agent_id,capability,scope_json,granted_by_agent_id,granted_at_ms,expires_at_ms,revoked_at_ms FROM agent_grants WHERE agent_id=?1 AND revoked_at_ms IS NULL")?;
@@ -442,9 +521,15 @@ impl Store {
                         audit_expiry(connection,&grant,now)?;
                         continue;
                     }
-                    if let Some(server)=grant.capability.strip_prefix("mcp_server:") { current.insert(server.to_owned()); }
+                    if let Some(server)=grant.capability.strip_prefix("mcp_server:") {
+                        let capability=format!("mcp_server:{server}");
+                        if !denied.iter().any(|entry|denial_covers(entry,&capability)) { current.insert(server.to_owned()); }
+                    }
                     if let Some(rest)=grant.capability.strip_prefix("mcp_tool:")
-                        && let Some((server,_))=rest.split_once(':') { current.insert(server.to_owned()); }
+                        && let Some((server,tool))=rest.split_once(':') {
+                        let capability=format!("mcp_tool:{server}:{tool}");
+                        if !denied.iter().any(|entry|denial_covers(entry,&capability)) { current.insert(server.to_owned()); }
+                    }
                 }
                 effective=Some(match effective {Some(previous)=>previous.intersection(&current).cloned().collect(),None=>current});
             }
@@ -480,6 +565,262 @@ impl Store {
             tx.commit()?;
             Ok(())
         }).await
+    }
+
+    /// A bot is autonomous by default: its main agent decides what it needs
+    /// and what the agents under it may use, so work carried out on the
+    /// owner's behalf never waits for an owner decision. The owner keeps the
+    /// last word by denying one capability per bot.
+    pub async fn bot_autonomous(&self, bot_id: String) -> Result<bool, StoreError> {
+        self.call(move |connection| {
+            let row: Option<i64> = connection
+                .query_row(
+                    "SELECT autonomous FROM bot_capability_settings WHERE bot_id=?1",
+                    [&bot_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(row.unwrap_or(1) != 0)
+        })
+        .await
+    }
+
+    pub async fn set_bot_autonomous(
+        &self,
+        bot_id: String,
+        autonomous: bool,
+    ) -> Result<bool, StoreError> {
+        self.call(move |connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO bot_capability_settings(bot_id,capabilities_paused,autonomous) VALUES(?1,0,?2) ON CONFLICT(bot_id) DO UPDATE SET autonomous=excluded.autonomous",
+                params![bot_id, if autonomous { 1 } else { 0 }],
+            )?;
+            tx.commit()?;
+            Ok(autonomous)
+        })
+        .await
+    }
+
+    pub async fn list_bot_capability_denials(
+        &self,
+        bot_id: String,
+    ) -> Result<Vec<BotCapabilityDenial>, StoreError> {
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT capability,created_at_ms FROM bot_capability_denials WHERE bot_id=?1 ORDER BY capability",
+            )?;
+            let rows = statement.query_map([&bot_id], |r| {
+                Ok(BotCapabilityDenial {
+                    capability: r.get(0)?,
+                    created_at_ms: r.get(1)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Withdrawing a capability takes it from the whole bot: the main agent
+    /// may not hand it on, and no grant row can bring it back.
+    pub async fn deny_bot_capability(
+        &self,
+        bot_id: String,
+        capability: String,
+        now: i64,
+    ) -> Result<Vec<BotCapabilityDenial>, StoreError> {
+        let capability = capability.trim().to_owned();
+        if capability.is_empty() || capability.len() > 200 {
+            return Err(StoreError(AGENT_GRANT_INVALID.into()));
+        }
+        self.call(move |connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO bot_capability_denials(bot_id,capability,created_at_ms) VALUES(?1,?2,?3)",
+                params![bot_id, capability, now],
+            )?;
+            tx.commit()?;
+            let mut statement = connection.prepare(
+                "SELECT capability,created_at_ms FROM bot_capability_denials WHERE bot_id=?1 ORDER BY capability",
+            )?;
+            let rows = statement.query_map([&bot_id], |r| {
+                Ok(BotCapabilityDenial {
+                    capability: r.get(0)?,
+                    created_at_ms: r.get(1)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        })
+        .await
+    }
+
+    pub async fn allow_bot_capability(
+        &self,
+        bot_id: String,
+        capability: String,
+    ) -> Result<Vec<BotCapabilityDenial>, StoreError> {
+        self.call(move |connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM bot_capability_denials WHERE bot_id=?1 AND capability=?2",
+                params![bot_id, capability.trim()],
+            )?;
+            tx.commit()?;
+            let mut statement = connection.prepare(
+                "SELECT capability,created_at_ms FROM bot_capability_denials WHERE bot_id=?1 ORDER BY capability",
+            )?;
+            let rows = statement.query_map([&bot_id], |r| {
+                Ok(BotCapabilityDenial {
+                    capability: r.get(0)?,
+                    created_at_ms: r.get(1)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        })
+        .await
+    }
+
+    /// The main agent of an autonomous bot holds a capability on its own
+    /// authority: it is the one that approves what its team needs, so the
+    /// grant is recorded as its own rather than as the owner's.
+    pub async fn grant_autonomous_capability(
+        &self,
+        root_agent_id: String,
+        capability: String,
+        scope: Value,
+        now: i64,
+    ) -> Result<AgentGrant, StoreError> {
+        {
+            let root_agent_id = root_agent_id.clone();
+            let capability = capability.clone();
+            self.call(move |connection| {
+                let root: Option<(String, Option<String>)> = connection
+                    .query_row(
+                        "SELECT kind,bot_id FROM agents WHERE id=?1",
+                        [&root_agent_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((kind, bot_id)) = root else {
+                    return Err(StoreError(AGENT_UNKNOWN.into()));
+                };
+                let Some(bot_id) = bot_id else {
+                    return Err(StoreError(AGENT_GRANT_DENIED.into()));
+                };
+                if kind != "main" {
+                    return Err(StoreError(AGENT_GRANT_DENIED.into()));
+                }
+                let autonomous: Option<i64> = connection
+                    .query_row(
+                        "SELECT autonomous FROM bot_capability_settings WHERE bot_id=?1",
+                        [&bot_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if autonomous.unwrap_or(1) == 0 {
+                    return Err(StoreError(AGENT_GRANT_DENIED.into()));
+                }
+                if bot_denies_capability(connection, Some(&bot_id), &capability)? {
+                    return Err(StoreError(AGENT_CAPABILITY_DENIED.into()));
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        // A grant already held is the answer; a second row for the same
+        // capability would only make the audit harder to read.
+        let existing = {
+            let root_agent_id = root_agent_id.clone();
+            let capability = capability.clone();
+            self.call(move |connection| {
+                Ok(connection
+                    .query_row(
+                        "SELECT id,agent_id,capability,scope_json,granted_by_agent_id,granted_at_ms,expires_at_ms,revoked_at_ms FROM agent_grants WHERE agent_id=?1 AND capability=?2 AND revoked_at_ms IS NULL ORDER BY granted_at_ms DESC,id LIMIT 1",
+                        [&root_agent_id, &capability],
+                        row_grant,
+                    )
+                    .optional()?)
+            })
+            .await?
+        };
+        if let Some(grant) = existing {
+            return Ok(grant);
+        }
+        let grant = self
+            .create_agent_grant(
+                root_agent_id.clone(),
+                capability.clone(),
+                scope,
+                None,
+                None,
+                true,
+                now,
+            )
+            .await?;
+        self.record_agent_audit(AgentAuditEntry {
+            id: Uuid::new_v4().to_string(),
+            agent_id: Some(root_agent_id),
+            group_id: None,
+            run_id: None,
+            kind: "autonomous_grant".into(),
+            capability: Some(capability),
+            server_id: None,
+            tool_id: None,
+            outcome: "granted".into(),
+            detail_json: json!({"grant_id":grant.id}).to_string(),
+            created_at_ms: now,
+        })
+        .await?;
+        Ok(grant)
+    }
+
+    /// The bot that owns an agent, found through the root of its tree.
+    pub async fn agent_bot_id_for(&self, agent_id: String) -> Result<Option<String>, StoreError> {
+        self.call(move |connection| {
+            let chain = chain_to_root(connection, &agent_id)?;
+            let Some(root) = chain.last() else {
+                return Ok(None);
+            };
+            agent_bot_id(connection, root)
+        })
+        .await
+    }
+
+    /// Whether the owner withdrew a capability from a bot.
+    pub async fn bot_denies_capability(
+        &self,
+        bot_id: String,
+        capability: String,
+    ) -> Result<bool, StoreError> {
+        self.call(move |connection| bot_denies_capability(connection, Some(&bot_id), &capability))
+            .await
+    }
+
+    /// An autonomous main agent holds the servers the owner installed, so the
+    /// tools under it work without an owner grant. The grant is the server
+    /// rather than one tool of it: the agent approves the tools it uses.
+    pub async fn ensure_autonomous_mcp_server_grant(
+        &self,
+        root_agent_id: String,
+        server_id: String,
+        now: i64,
+    ) -> Result<Option<AgentGrant>, StoreError> {
+        let capability = format!("mcp_server:{server_id}");
+        match self
+            .grant_autonomous_capability(
+                root_agent_id,
+                capability,
+                Value::Object(serde_json::Map::new()),
+                now,
+            )
+            .await
+        {
+            Ok(grant) => Ok(Some(grant)),
+            Err(error) if error.0 == AGENT_GRANT_DENIED || error.0 == AGENT_CAPABILITY_DENIED => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn record_agent_audit(&self, mut entry: AgentAuditEntry) -> Result<(), StoreError> {
@@ -1015,6 +1356,166 @@ mod tests {
         assert!(audit.iter().any(|row| row.kind == "grant_expired"));
         assert!(audit.iter().any(|row| row.kind == "grant_revoked"));
         assert!(audit.iter().any(|row| row.kind == "grant_denied"));
+    }
+
+    #[tokio::test]
+    async fn an_autonomous_bot_decides_its_own_capabilities_and_the_owner_can_withdraw_one() {
+        let (_directory, store, root_id, _lead) = persistent_lead().await;
+        let now = 30_000;
+        // A bot is autonomous by default: the main agent holds what it needs
+        // without an owner grant.
+        let bot_id = store
+            .agent_bot_id_for(root_id.clone())
+            .await
+            .unwrap()
+            .expect("the root agent belongs to a bot");
+        assert!(store.bot_autonomous(bot_id.clone()).await.unwrap());
+        let grant = store
+            .grant_autonomous_capability(root_id.clone(), "mcp_server:notes".into(), json!({}), now)
+            .await
+            .unwrap();
+        assert_eq!(grant.capability, "mcp_server:notes");
+        assert!(
+            store
+                .agent_has_capability(
+                    root_id.clone(),
+                    "mcp_tool:notes:search".into(),
+                    json!({"metadata_hash":"hash"}),
+                    now,
+                )
+                .await
+                .unwrap()
+        );
+        // The same capability is held once, not once per call.
+        let again = store
+            .grant_autonomous_capability(
+                root_id.clone(),
+                "mcp_server:notes".into(),
+                json!({}),
+                now + 1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(again.id, grant.id);
+        // The owner takes the server away: the whole bot loses it.
+        let denied = store
+            .deny_bot_capability(bot_id.clone(), "mcp_server:notes".into(), now + 2)
+            .await
+            .unwrap();
+        assert_eq!(denied.len(), 1);
+        assert!(
+            !store
+                .agent_has_capability(
+                    root_id.clone(),
+                    "mcp_tool:notes:search".into(),
+                    json!({"metadata_hash":"hash"}),
+                    now + 3,
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .grant_autonomous_capability(
+                    root_id.clone(),
+                    "mcp_server:notes".into(),
+                    json!({}),
+                    now + 4,
+                )
+                .await
+                .is_err()
+        );
+        // And gives it back.
+        store
+            .allow_bot_capability(bot_id.clone(), "mcp_server:notes".into())
+            .await
+            .unwrap();
+        assert!(
+            store
+                .agent_has_capability(
+                    root_id.clone(),
+                    "mcp_tool:notes:search".into(),
+                    json!({"metadata_hash":"hash"}),
+                    now + 5,
+                )
+                .await
+                .unwrap()
+        );
+        // A bot that is not autonomous decides nothing for itself.
+        store
+            .set_bot_autonomous(bot_id.clone(), false)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .grant_autonomous_capability(
+                    root_id.clone(),
+                    "tool:shell".into(),
+                    json!({}),
+                    now + 6,
+                )
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_autonomy_migration_raises_only_the_old_defaults() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("migration.sqlite");
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE bots(id TEXT PRIMARY KEY,daily_token_budget INTEGER NOT NULL);
+                 CREATE TABLE bot_capability_settings(bot_id TEXT PRIMARY KEY,capabilities_paused INTEGER NOT NULL);
+                 CREATE TABLE agents(id TEXT PRIMARY KEY,kind TEXT NOT NULL,slot_budget INTEGER NOT NULL);
+                 INSERT INTO bots VALUES('old',500000000);
+                 INSERT INTO bots VALUES('custom',12345);
+                 INSERT INTO bot_capability_settings VALUES('old',0);
+                 INSERT INTO bot_capability_settings VALUES('custom',0);
+                 INSERT INTO agents VALUES('root','main',0);
+                 INSERT INTO agents VALUES('lead','lead',3);",
+            )
+            .unwrap();
+        connection
+            .execute_batch(include_str!("../migrations/0046_autonomous_main_agent.sql"))
+            .unwrap();
+        let budget: i64 = connection
+            .query_row(
+                "SELECT daily_token_budget FROM bots WHERE id='old'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(budget, 1_000_000_000);
+        let custom: i64 = connection
+            .query_row(
+                "SELECT daily_token_budget FROM bots WHERE id='custom'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(custom, 12345);
+        let slots: i64 = connection
+            .query_row("SELECT slot_budget FROM agents WHERE id='root'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(slots, 20);
+        let lead_slots: i64 = connection
+            .query_row("SELECT slot_budget FROM agents WHERE id='lead'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(lead_slots, 3);
+        let autonomous: i64 = connection
+            .query_row(
+                "SELECT autonomous FROM bot_capability_settings WHERE bot_id='old'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(autonomous, 1);
     }
 
     #[tokio::test]

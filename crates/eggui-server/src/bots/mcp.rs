@@ -35,6 +35,133 @@ fn store_failure() -> Response {
     )
 }
 
+#[derive(Deserialize)]
+pub(crate) struct CapabilityInput {
+    capability: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AutonomyInput {
+    autonomous: bool,
+}
+
+/// GET /api/v1/bots/{id}/capabilities: what the bot may use, what the owner
+/// took away, and whether its main agent decides for itself.
+pub(crate) async fn list_capabilities(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(response) = bot_exists(&state, &id).await {
+        return response;
+    }
+    let autonomous = state.store.bot_autonomous(id.clone()).await.unwrap_or(true);
+    let denied = state
+        .store
+        .list_bot_capability_denials(id.clone())
+        .await
+        .unwrap_or_default();
+    let servers: Vec<serde_json::Value> = state
+        .mcp
+        .summaries()
+        .await
+        .iter()
+        .map(|server| json!({"id": server.id, "name": server.name, "enabled": server.enabled}))
+        .collect();
+    let granted: Vec<serde_json::Value> = match state.store.bot_root_agent(id.clone()).await {
+        Ok(Some(root)) => state
+            .store
+            .list_agent_grants(root)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|grant| {
+                json!({"capability": grant.capability, "granted_at_ms": grant.granted_at_ms})
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    Json(json!({
+        "bot_id": id,
+        "autonomous": autonomous,
+        "servers": servers,
+        "denied": denied,
+        "granted": granted,
+    }))
+    .into_response()
+}
+
+/// POST /api/v1/bots/{id}/capabilities/deny: the owner takes one tool or
+/// plugin away from this bot.
+pub(crate) async fn deny_capability(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(input): Json<CapabilityInput>,
+) -> Response {
+    if let Err(response) = bot_exists(&state, &id).await {
+        return response;
+    }
+    match state
+        .store
+        .deny_bot_capability(id.clone(), input.capability, mcp::now_ms())
+        .await
+    {
+        Ok(denied) => {
+            changed(&state);
+            Json(json!({"denied": denied})).into_response()
+        }
+        Err(_) => api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_capability",
+            eggui_store::AGENT_GRANT_INVALID,
+        ),
+    }
+}
+
+/// POST /api/v1/bots/{id}/capabilities/allow: the owner gives a tool back.
+pub(crate) async fn allow_capability(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(input): Json<CapabilityInput>,
+) -> Response {
+    if let Err(response) = bot_exists(&state, &id).await {
+        return response;
+    }
+    match state
+        .store
+        .allow_bot_capability(id.clone(), input.capability)
+        .await
+    {
+        Ok(denied) => {
+            changed(&state);
+            Json(json!({"denied": denied})).into_response()
+        }
+        Err(_) => store_failure(),
+    }
+}
+
+/// POST /api/v1/bots/{id}/autonomy: whether the main agent of this bot
+/// decides for itself.
+pub(crate) async fn set_autonomy(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(input): Json<AutonomyInput>,
+) -> Response {
+    if let Err(response) = bot_exists(&state, &id).await {
+        return response;
+    }
+    match state
+        .store
+        .set_bot_autonomous(id.clone(), input.autonomous)
+        .await
+    {
+        Ok(autonomous) => {
+            changed(&state);
+            Json(json!({"autonomous": autonomous})).into_response()
+        }
+        Err(_) => store_failure(),
+    }
+}
+
 async fn bot_exists(state: &AppState, id: &str) -> Result<eggui_store::BotRecord, Response> {
     match state.store.get_bot(id.to_owned()).await {
         Ok(Some(bot)) => Ok(bot),

@@ -316,6 +316,7 @@ sees itself and the blackboard of its group.
 | A006 Permissive access and MCP trust | grants, server auth, audit, kill switch | 44 | A004 |
 | A007 Agent tree and owner console | web `#/agents`, messages, notes, board | none | A004 |
 | Agents 001 Un-retire a retired bot or agent, scrollable tab pages | store `restore_agent`, owner lifecycle `restore`, web retired section | 45 | A007 |
+| Agents 002 A main agent that decides for itself | store autonomy and capability denials, server self-resolution, web tabbed console | 46 | A007 |
 | A008 Portable export format 8 | agents, groups, messages, memory | none (formats 8–10) | A006 |
 
 ## 8. Dependency graph
@@ -411,6 +412,16 @@ restores the agent and the agents archived with it, and a retired bot is
 re-enlisted through the bot path. The tab pages (agents, owner queue, library,
 scheduled, group board) own their scrolling instead of running past the
 bottom of the window.
+
+**Agents 002 — A main agent that decides for itself** (implemented; capability
+and UI; schema 46). [Closure](closure/agents/002-status.md). A bot is autonomous
+by default: its main agent answers its own capability requests and its own
+escalations instead of putting them in the owner queue, holds the MCP servers
+the owner installed, and decides what the agents under it may use. A new main
+bot gets twenty slots for agents and a billion tokens a day. The owner keeps
+the last word by withdrawing one tool or plugin per bot. The agents tab is
+tabbed into Teams, Agents, Memory and Activity, and a group leader hangs under
+the main bot it works for.
 
 **A008 — Portable export format 8** (implemented; portability; no SQL
 schema). [Closure](closure/autonomy/008-status.md). Agents at any

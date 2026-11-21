@@ -105,12 +105,14 @@ test('A007 owner console routes, privacy, safeguards, queue action and axe', asy
 
   await page.goto('/#/agents');
   await expect(page.getByRole('heading', { name: 'Agents', exact: true })).toBeVisible();
-  await expect(page.getByRole('link', { name: 'A007 mover', exact: true })).toBeVisible();
+  // The hierarchy lives under the Agents tab of the console.
+  await page.getByRole('tab', { name: 'Agents' }).click();
+  await expect(page.locator('#agents-panel-agents').getByRole('link', { name: 'A007 mover', exact: true })).toBeVisible();
   await expect(page.getByText('3 used of 3 · 0 available')).toBeVisible();
   await expectNoAxe(page, '.agents-page');
   await page.screenshot({ path: resolve(evidence, 'agents-tree.png'), fullPage: true });
 
-  const leadLink = page.getByRole('link', { name: 'A007 lead', exact: true });
+  const leadLink = page.locator('#agents-panel-agents').getByRole('link', { name: 'A007 lead', exact: true });
   await leadLink.focus();
   await expect(leadLink).toBeFocused();
   await page.keyboard.press('Enter');

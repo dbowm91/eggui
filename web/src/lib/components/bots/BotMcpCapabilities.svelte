@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import {
-    approveBotMcpApproval, botMcpCapabilities, denyBotMcpApproval,
-    grantBotMcpTool, revokeBotMcpGrant, setBotMcpCapabilitiesPaused,
-    type BotMcpAvailableTool, type BotMcpCapabilities, type BotMcpExecution, type BotMcpToolGrant, type BotRecord
+    allowBotCapability, approveBotMcpApproval, botMcpCapabilities, denyBotCapability, denyBotMcpApproval,
+    getBotCapabilities, grantBotMcpTool, revokeBotMcpGrant, setBotAutonomy, setBotMcpCapabilitiesPaused,
+    type BotCapabilitySummary, type BotMcpAvailableTool, type BotMcpCapabilities, type BotMcpExecution, type BotMcpToolGrant, type BotRecord
   } from '../../api';
   import Button from '../ui/Button.svelte';
 
@@ -16,6 +16,12 @@
   let selected = '';
   let latestExecution: BotMcpExecution | null = null;
   let grantOptions: BotMcpAvailableTool[] = [];
+  let policy: BotCapabilitySummary | null = null;
+  let policyLoading = false;
+  let policyBusy = '';
+  let policyError = '';
+  let policyNotice = '';
+  let capabilityDraft = '';
 
   $: grantOptions = (state?.available_tools ?? []).filter(tool =>
     !(state?.grants ?? []).some(grant => grant.server_id === tool.server_id
@@ -28,6 +34,35 @@
     try { state = await botMcpCapabilities(bot.id); }
     catch (cause) { error = cause instanceof Error ? cause.message : 'Could not load bot MCP capabilities.'; }
     finally { loading = false; }
+  }
+
+  async function refreshPolicy() {
+    policyLoading = true;
+    policyError = '';
+    try { policy = await getBotCapabilities(bot.id); }
+    catch (cause) { policyError = cause instanceof Error ? cause.message : 'Could not load bot tool and plugin access.'; }
+    finally { policyLoading = false; }
+  }
+
+  async function performPolicy(key: string, action: () => Promise<unknown>, message: string) {
+    policyBusy = key; policyError = ''; policyNotice = '';
+    try { await action(); policyNotice = message; await refreshPolicy(); }
+    catch (cause) { policyError = cause instanceof Error ? cause.message : 'The bot access change failed.'; }
+    finally { policyBusy = ''; }
+  }
+
+  async function denyCurrentCapability() {
+    const capability = capabilityDraft.trim();
+    if (!capability) return;
+    await performPolicy('deny', () => denyBotCapability(bot.id, capability), 'Capability denied.');
+    if (!policyError) capabilityDraft = '';
+  }
+  async function allowCapability(capability: string) {
+    await performPolicy('allow:' + capability, () => allowBotCapability(bot.id, capability), 'Capability allowed.');
+  }
+  async function toggleAutonomy() {
+    if (!policy) return;
+    await performPolicy('autonomy', () => setBotAutonomy(bot.id, !policy!.autonomous), 'Bot autonomy updated.');
   }
 
   async function perform(key: string, action: () => Promise<unknown>, message: string) {
@@ -68,14 +103,14 @@
   }
   function time(ms: number): string { return new Date(ms).toLocaleString(); }
 
-  onMount(() => { void refresh(); });
+  onMount(() => { void refresh(); void refreshPolicy(); });
 </script>
 
 <section class="bot-mcp-panel" aria-label="MCP capabilities for {bot.name}">
   <div class="panel-head">
     <div>
       <h4>MCP capabilities</h4>
-      <p>Grants are per approved tool. Every bot call waits for your one-time approval; unattended wakes never execute MCP calls.</p>
+      <p>The policy below allows tools and plugins by default; add a specific capability to the denial list to block it. Existing MCP grants and one-time approvals remain available here.</p>
     </div>
     <Button variant={state?.capabilities_paused ? 'primary' : 'secondary'} size="sm" disabled={!state || busy === 'pause'} onclick={() => void togglePaused()}>
       {state?.capabilities_paused ? 'Resume MCP' : 'Pause MCP'}
@@ -89,6 +124,30 @@
       {#if state.global_mcp_enabled} {state.actions_today} of {state.actions_per_local_day} owner-approved calls used today.{/if}
     </p>
   {/if}
+  <section class="policy-panel" aria-label="Tool and plugin access for {bot.name}">
+    <div class="policy-heading"><div><h5>Tool and plugin access</h5><p class="hint">Capabilities are allowed by default; only entries in the denial list are blocked.</p></div>
+      {#if policy}<Button variant={policy.autonomous ? 'primary' : 'secondary'} size="sm" label={policy.autonomous ? 'Disable autonomy for ' + bot.name : 'Enable autonomy for ' + bot.name} disabled={policyBusy === 'autonomy'} onclick={() => void toggleAutonomy()}>{policy.autonomous ? 'Disable autonomy' : 'Enable autonomy'}</Button>{/if}
+    </div>
+    {#if policyLoading && !policy}<p class="hint" role="status">Loading tool access…</p>{/if}
+    {#if policyError}<p class="error-text" role="alert">{policyError}</p>{/if}
+    {#if policyNotice}<p class="hint" role="status">{policyNotice}</p>{/if}
+    {#if policy}
+      <p class="status-line">Autonomy is {policy.autonomous ? 'on' : 'off'} for this bot.</p>
+      <div class="policy-subsection"><h5>MCP servers</h5>
+        {#if policy.servers.length}<ul class="policy-list">{#each policy.servers as server (server.id)}<li><span><strong>{server.name}</strong><small>{server.id}</small></span><span class="server-state" data-enabled={server.enabled}>{server.enabled ? 'Enabled' : 'Disabled'}</span></li>{/each}</ul>
+        {:else}<p class="hint">No MCP servers are configured.</p>{/if}
+      </div>
+      <div class="policy-subsection"><h5>Deny a tool or plugin capability</h5>
+        <label for="deny-capability-{bot.id}">Capability name</label>
+        <div class="policy-input-row"><input id="deny-capability-{bot.id}" type="text" value={capabilityDraft} placeholder="e.g. server.tool or plugin.action" oninput={event => (capabilityDraft = event.currentTarget.value)} /><Button variant="secondary" size="sm" disabled={!capabilityDraft.trim() || !!policyBusy} onclick={() => void denyCurrentCapability()}>Deny</Button></div>
+      </div>
+      <div class="policy-subsection"><h5>Denied capabilities</h5>
+        {#if policy.denied.length}
+          <ul class="policy-list">{#each policy.denied as denied (denied.capability)}<li><span><strong>{denied.capability}</strong><small>Denied {time(denied.created_at_ms)}</small></span><Button variant="ghost" size="sm" label={'Allow ' + denied.capability} disabled={policyBusy === 'allow:' + denied.capability} onclick={() => void allowCapability(denied.capability)}>Allow</Button></li>{/each}</ul>
+        {:else}<p class="hint">No denied capabilities. All tools and plugins are allowed by default.</p>{/if}
+      </div>
+    {/if}
+  </section>
   {#if loading && !state}<p class="hint">Loading MCP controls…</p>{/if}
   {#if error}<p class="error-text" role="alert">{error}</p>{/if}
   {#if notice}<p class="hint" role="status">{notice}</p>{/if}
@@ -178,7 +237,19 @@
   h4 { font-size: 14px; }
   h5 { font-size: 12px; }
   .panel-head p, .hint, .status-line, small, .approval-title span { color: var(--muted); font-size: 12px; }
-  .grant-form, .subsection { display: grid; gap: 6px; }
+  .grant-form, .subsection, .policy-subsection { display: grid; gap: 6px; }
+  .policy-panel { display: grid; gap: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px; }
+  .policy-heading, .policy-list li, .policy-input-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .policy-heading > div, .policy-list li > span:first-child { min-width: 0; }
+  .policy-heading { align-items: flex-start; }
+  .policy-panel label { font-size: 12px; font-weight: 600; }
+  .policy-input-row input { min-width: 0; flex: 1; }
+  .policy-subsection { padding-top: 8px; border-top: 1px solid var(--border); }
+  .policy-list li { padding: 4px 0; }
+  .policy-list li > span:first-child { display: grid; gap: 2px; overflow-wrap: anywhere; }
+  .server-state { color: var(--muted); font-size: 12px; }
+  .server-state[data-enabled='true'] { color: var(--success, #26734d); }
+  .server-state[data-enabled='false'] { color: var(--muted); }
   .grant-form label { font-size: 12px; font-weight: 600; }
   .grant-controls select { min-width: 0; flex: 1; }
   ul { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; }

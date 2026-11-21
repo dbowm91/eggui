@@ -76,8 +76,10 @@ test('three-level agent tree is keyboard accessible, releases paused slots, and 
 
   await page.goto('/#/agents');
   await expect(page.getByRole('heading', { name: 'Agents', exact: true })).toBeVisible();
+  // The hierarchy lives under the Agents tab of the console.
+  await page.getByRole('tab', { name: 'Agents' }).click();
   await expect(page.locator('.agent-card')).toHaveCount(3);
-  await expect(page.getByRole('link', { name: 'Sub-lead', exact: true })).toBeVisible();
+  await expect(page.locator('#agents-panel-agents').getByRole('link', { name: 'Sub-lead', exact: true })).toBeVisible();
   await expect(page.locator('#sidebar-recents-list [data-conversation-id="' + ordinary.id + '"]')).toBeVisible();
   await expect(page.locator('#sidebar-recents-list [data-conversation-id="' + lead.conversation_id + '"]')).toHaveCount(0);
   await expect(page.locator('.agent-card').first()).toContainText('3 used of 4 · 1 available');
@@ -88,7 +90,7 @@ test('three-level agent tree is keyboard accessible, releases paused slots, and 
   await page.screenshot({ path: resolve(evidence, 'agents-three-level-tree.png'), fullPage: true });
 
   // Agent links work with keyboard activation, not only pointer clicks.
-  const leadLink = page.getByRole('link', { name: 'Route lead', exact: true });
+  const leadLink = page.locator('#agents-panel-agents').getByRole('link', { name: 'Route lead', exact: true });
   await leadLink.focus();
   await expect(leadLink).toBeFocused();
   await page.keyboard.press('Enter');

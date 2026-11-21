@@ -174,6 +174,12 @@ test('A007 owner resolves capability requests, promotes and rejects quarantined 
     expect(botResponse.status()).toBe(201);
     const bot = await botResponse.json() as BotRecord;
     botId = bot.id;
+    // This case covers the owner queue, so the main agent of this bot does
+    // not answer its own capability requests.
+    const autonomy = await request.post('/api/v1/bots/' + bot.id + '/autonomy', {
+      headers, data: { autonomous: false }
+    });
+    expect(autonomy.ok(), await autonomy.text()).toBe(true);
     const roots = await (await request.get('/api/v1/agents')).json() as AgentNode[];
     const root = roots.find(agent => agent.bot_id === bot.id);
     expect(root).toBeDefined();

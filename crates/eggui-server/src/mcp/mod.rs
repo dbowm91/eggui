@@ -551,13 +551,38 @@ impl McpHost {
         else {
             return state;
         };
-        if !store.agent_mcp_enabled(root_id).await.unwrap_or(false) {
+        if !store
+            .agent_mcp_enabled(root_id.clone())
+            .await
+            .unwrap_or(false)
+        {
             return state;
         }
-        let servers = store
+        let mut servers = store
             .agent_mcp_server_ids(agent_id.to_owned(), now)
             .await
             .unwrap_or_default();
+        // An autonomous main agent holds the servers the owner installed, so
+        // the tools under it work without an owner grant. The agent approves
+        // the tools it hands to its own agents.
+        if let Some(bot_id) = store.agent_bot_id_for(root_id.clone()).await.ok().flatten()
+            && store.bot_autonomous(bot_id).await.unwrap_or(false)
+        {
+            for entry in self.servers() {
+                if !entry.enabled || servers.contains(&entry.id) {
+                    continue;
+                }
+                if store
+                    .ensure_autonomous_mcp_server_grant(root_id.clone(), entry.id.clone(), now)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    servers.push(entry.id);
+                }
+            }
+        }
         for id in servers {
             if !self.kill_switch() {
                 break;

@@ -26,6 +26,7 @@ fn agent_error(error: StoreError) -> Response {
         eggui_store::BOT_NOT_RETIRED => (StatusCode::CONFLICT, "bot_not_retired"),
         eggui_store::AGENT_GRANT_INVALID => (StatusCode::BAD_REQUEST, "invalid_capability"),
         eggui_store::AGENT_GRANT_DENIED => (StatusCode::FORBIDDEN, "capability_denied"),
+        eggui_store::AGENT_CAPABILITY_DENIED => (StatusCode::FORBIDDEN, "capability_withdrawn"),
         eggui_store::MEMORY_EVIDENCE_INVALID => (StatusCode::CONFLICT, "memory_evidence_invalid"),
         eggui_store::AGENT_INVALID | eggui_store::GROUP_INVALID | eggui_store::ITEM_INVALID => {
             (StatusCode::BAD_REQUEST, "invalid_request")
@@ -65,6 +66,223 @@ pub(crate) async fn list_agents(
         Ok(tree) => Json(tree).into_response(),
         Err(error) => agent_error(error),
     }
+}
+
+/// The main agent of an autonomous bot. That agent decides what it and
+/// the agents under it need, so work carried out on the owner's behalf never
+/// waits for an owner decision.
+async fn autonomous_root_agent(
+    state: &AppState,
+    agent: &eggui_store::AgentRecord,
+) -> Option<String> {
+    if agent.kind != "main" || agent.parent_agent_id.is_some() {
+        return None;
+    }
+    let bot_id = agent.bot_id.clone()?;
+    if !state.store.bot_autonomous(bot_id).await.unwrap_or(false) {
+        return None;
+    }
+    Some(agent.id.clone())
+}
+
+/// The teams under each main bot: the group leads, the agents they hold and
+/// the task groups they run. A group lead belongs to the main bot it works
+/// under, so the owner sees the shape of the work in one place.
+pub(crate) async fn list_agent_teams(State(state): State<AppState>) -> Response {
+    let tree = match state.store.list_agents(None).await {
+        Ok(tree) => tree,
+        Err(error) => return agent_error(error),
+    };
+    let mut teams = Vec::new();
+    for root in tree {
+        if root.agent.kind != "main" {
+            continue;
+        }
+        let bot_id = root.agent.bot_id.clone();
+        let bot_name = match bot_id.as_ref() {
+            Some(id) => state
+                .store
+                .get_bot(id.clone())
+                .await
+                .ok()
+                .flatten()
+                .map(|bot| bot.name),
+            None => None,
+        };
+        let autonomous = match bot_id.as_ref() {
+            Some(id) => state.store.bot_autonomous(id.clone()).await.unwrap_or(true),
+            None => false,
+        };
+        let spent = state
+            .store
+            .root_agent_spent_today(root.agent.id.clone())
+            .await
+            .unwrap_or(0);
+        let mut leads = Vec::new();
+        let mut members = Vec::new();
+        let mut groups = Vec::new();
+        let mut stack = root.children.clone();
+        while let Some(node) = stack.pop() {
+            let children = node.children.clone();
+            stack.extend(children);
+            if node.agent.kind == "lead" {
+                let team_groups = state
+                    .store
+                    .list_task_groups(Some(node.agent.id.clone()), None)
+                    .await
+                    .unwrap_or_default();
+                let mut open_items = 0;
+                for group in team_groups {
+                    let detail = state
+                        .store
+                        .get_task_group(group.id.clone())
+                        .await
+                        .ok()
+                        .flatten();
+                    let total = detail
+                        .as_ref()
+                        .map(|row| row.rollup.total_items)
+                        .unwrap_or(0);
+                    let done = detail
+                        .as_ref()
+                        .map(|row| row.rollup.done_items)
+                        .unwrap_or(0);
+                    open_items += total - done;
+                    groups.push(serde_json::json!({
+                        "id": group.id,
+                        "title": group.title,
+                        "state": group.state,
+                        "goal": group.goal,
+                        "lead_agent_id": group.lead_agent_id,
+                        "item_count": total,
+                        "open_items": total - done,
+                    }));
+                }
+                leads.push(serde_json::json!({
+                    "id": node.agent.id,
+                    "name": node.agent.name,
+                    "kind": node.agent.kind,
+                    "state": node.agent.state,
+                    "group_id": node.active_group.as_ref().map(|group| group.id.clone()),
+                    "group_title": node.active_group.as_ref().map(|group| group.title.clone()),
+                    "members": node.children.len(),
+                    "open_items": open_items,
+                }));
+            }
+            members.push(serde_json::json!({
+                "id": node.agent.id,
+                "name": node.agent.name,
+                "kind": node.agent.kind,
+                "state": node.agent.state,
+                "parent_agent_id": node.agent.parent_agent_id,
+                "slot_budget": node.agent.slot_budget,
+                "slots_used": node.slots_used,
+            }));
+        }
+        teams.push(serde_json::json!({
+            "root_agent_id": root.agent.id,
+            "root_name": root.agent.name,
+            "bot_id": bot_id,
+            "bot_name": bot_name,
+            "autonomous": autonomous,
+            "state": root.agent.state,
+            "slot_budget": root.agent.slot_budget,
+            "slots_used": root.slots_used,
+            "daily_token_budget": root.agent.daily_token_budget,
+            "spent_tokens_today": spent,
+            "leads": leads,
+            "agents": members,
+            "groups": groups,
+        }));
+    }
+    Json(serde_json::json!({ "teams": teams })).into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AgentActivityQuery {
+    limit: Option<usize>,
+}
+
+/// What an agent and the agents under it have done: the capability grants,
+/// the withdrawals and the lifecycle steps, newest first.
+pub(crate) async fn list_agent_activity(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<AgentActivityQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    if state
+        .store
+        .get_agent(id.clone())
+        .await
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "agent_unknown",
+            eggui_store::AGENT_UNKNOWN,
+        );
+    }
+    let mut entries: Vec<serde_json::Value> = Vec::new();
+    match state.store.list_agent_audit(id.clone(), limit).await {
+        Ok(rows) => {
+            for row in rows {
+                let kind = match row.kind.as_str() {
+                    "grant" | "autonomous_grant" => "grant",
+                    "grant_denied" | "grant_expired" | "revoke" => "revoke",
+                    _ => "audit",
+                };
+                let capability = row.capability.clone().unwrap_or_default();
+                let summary = if capability.is_empty() {
+                    row.outcome.clone()
+                } else {
+                    format!("{} {}", row.outcome, capability)
+                };
+                entries.push(serde_json::json!({
+                    "id": row.id,
+                    "at_ms": row.created_at_ms,
+                    "kind": kind,
+                    "summary": summary,
+                    "detail": row.detail_json,
+                }));
+            }
+        }
+        Err(_) => return store_error(),
+    }
+    match state
+        .store
+        .list_agent_lifecycle_events(id.clone(), limit)
+        .await
+    {
+        Ok(rows) => {
+            for row in rows {
+                let summary = match (&row.from_state, &row.to_state) {
+                    (Some(from), Some(to)) if from != to => {
+                        format!("{} {} to {}", row.action, from, to)
+                    }
+                    _ => row.action.clone(),
+                };
+                entries.push(serde_json::json!({
+                    "id": row.id,
+                    "at_ms": row.created_at_ms,
+                    "kind": "lifecycle",
+                    "summary": summary,
+                    "detail": row.body,
+                }));
+            }
+        }
+        Err(_) => return store_error(),
+    }
+    entries.sort_by(|left, right| {
+        right["at_ms"]
+            .as_i64()
+            .unwrap_or(0)
+            .cmp(&left["at_ms"].as_i64().unwrap_or(0))
+    });
+    entries.truncate(limit);
+    Json(serde_json::json!({ "agent_id": id, "entries": entries })).into_response()
 }
 
 #[derive(Serialize)]
@@ -2677,6 +2895,39 @@ async fn handle_agent_request(
             );
         }
     }
+    // The main agent of an autonomous bot answers its own request: it
+    // holds the capability its team needs, so the work never waits for the
+    // owner.
+    if parent_id.is_none()
+        && call.name == "request_capability"
+        && let Some(root_id) = autonomous_root_agent(state, &agent).await
+    {
+        let capability = value
+            .get("capability")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let scope = value
+            .get("scope")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        return match state
+            .store
+            .grant_autonomous_capability(root_id, capability.clone(), scope, super::now_ms())
+            .await
+        {
+            Ok(grant) => {
+                state.workspace_notify.notify_waiters();
+                super::tool_message(
+                    call,
+                    serde_json::json!({"granted":true,"grant_id":grant.id,"capability":capability,"autonomous":true}).to_string(),
+                )
+            }
+            Err(error) => {
+                super::tool_message(call, format!("The capability was not granted: {}", error.0))
+            }
+        };
+    }
     let recipient = parent_id.clone().unwrap_or_else(|| agent.id.clone());
     let body =
         serde_json::json!({"request_type":call.name,"request":value,"requester_agent_id":agent.id})
@@ -2783,6 +3034,22 @@ async fn handle_grant_capability(
             call,
             "A capability can be delegated only to your descendant.",
         );
+    }
+    // The owner may have withdrawn this capability from the bot. Nothing
+    // in the tree can hand it on again.
+    if let Some(bot_id) = state
+        .store
+        .agent_bot_id_for(actor.id.clone())
+        .await
+        .ok()
+        .flatten()
+        && state
+            .store
+            .bot_denies_capability(bot_id, capability.to_owned())
+            .await
+            .unwrap_or(false)
+    {
+        return super::tool_message(call, eggui_store::AGENT_CAPABILITY_DENIED);
     }
     let is_mcp = capability.starts_with("mcp_server:") || capability.starts_with("mcp_tool:");
     let owner_configured = agent_mcp_capability_is_configured(state, capability, &scope).await;
@@ -2901,6 +3168,69 @@ async fn handle_resolve_capability_request(
     match decision {
         "escalate" => {
             let Some(parent_id) = actor.parent_agent_id.clone() else {
+                // The main agent of an autonomous bot decides here rather than
+                // putting the request in the owner's queue.
+                if let Some(root_id) = autonomous_root_agent(state, &actor).await {
+                    let request = body
+                        .get("request")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    let capability = request
+                        .get("capability")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let scope = request
+                        .get("scope")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    let granted = state
+                        .store
+                        .grant_autonomous_capability(
+                            root_id,
+                            capability.clone(),
+                            scope,
+                            super::now_ms(),
+                        )
+                        .await;
+                    let _ = state
+                        .store
+                        .close_agent_message(message.id.clone(), "closed".into())
+                        .await;
+                    state.workspace_notify.notify_waiters();
+                    return match granted {
+                        Ok(grant) => {
+                            let _ = state
+                                .store
+                                .create_agent_message(
+                                    actor.id.clone(),
+                                    requester.clone(),
+                                    message.group_id,
+                                    message.item_id,
+                                    "decision".into(),
+                                    serde_json::json!({"decision":"grant","message_id":message.id,"autonomous":true}).to_string(),
+                                )
+                                .await;
+                            let _ = state
+                                .store
+                                .enqueue_agent_wake(
+                                    requester,
+                                    "request".into(),
+                                    "Your capability request was granted by the main agent.".into(),
+                                    super::now_ms(),
+                                )
+                                .await;
+                            super::tool_message(
+                                call,
+                                serde_json::json!({"granted":true,"grant_id":grant.id,"capability":capability,"autonomous":true}).to_string(),
+                            )
+                        }
+                        Err(error) => super::tool_message(
+                            call,
+                            format!("The capability was not granted: {}", error.0),
+                        ),
+                    };
+                }
                 state.workspace_notify.notify_waiters();
                 return super::tool_message(
                     call,
@@ -3105,6 +3435,9 @@ async fn handle_memory_remember(
                 .collect()
         })
         .unwrap_or_default();
+    // An autonomous main agent decides its own memory, so the item goes
+    // straight to active instead of waiting in quarantine for the owner.
+    let autonomous = autonomous_root_agent(state, &agent).await.is_some();
     match state
         .store
         .quarantine_memory(
@@ -3121,8 +3454,14 @@ async fn handle_memory_remember(
         .await
     {
         Ok(item) => {
+            if autonomous {
+                let _ = state
+                    .store
+                    .promote_memory(item.id.clone(), item.updated_at_ms, super::now_ms())
+                    .await;
+            }
             state.workspace_notify.notify_waiters();
-            super::tool_message(call, serde_json::json!({"memory_id":item.id,"status":"quarantined","origin":"autonomous","confidence":item.confidence}).to_string())
+            super::tool_message(call, serde_json::json!({"memory_id":item.id,"status":if autonomous{"active"}else{"quarantined"},"origin":"autonomous","confidence":item.confidence}).to_string())
         }
         Err(error) => super::tool_message(call, format!("The memory was not stored: {}", error.0)),
     }
@@ -4239,6 +4578,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_owner_sees_the_teams_under_each_main_bot_and_can_withdraw_a_capability() {
+        let (_directory, store, router) = harness().await;
+        let bot = store
+            .create_bot(Some("Autonomous root".into()))
+            .await
+            .unwrap();
+        let root = root_for_bot(&store, &bot.id).await;
+        let lead = store
+            .create_agent(NewAgent {
+                kind: "lead".into(),
+                parent_agent_id: root.id.clone(),
+                lifetime: "persistent".into(),
+                name: "Team lead".into(),
+                instructions: None,
+                slot_budget: 0,
+                daily_token_budget: 0,
+                model_connection_id: None,
+                model_id: None,
+            })
+            .await
+            .unwrap();
+        let origin = Some("http://127.0.0.1:1");
+        let teams = json(
+            router
+                .clone()
+                .oneshot(http(
+                    axum::http::Method::GET,
+                    "/api/v1/agents/teams",
+                    None,
+                    "127.0.0.1:1",
+                    origin,
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(teams["teams"].as_array().unwrap().len(), 1);
+        let team = &teams["teams"][0];
+        assert_eq!(team["root_agent_id"], root.id);
+        assert_eq!(team["autonomous"], true);
+        assert_eq!(team["slot_budget"], 20);
+        assert_eq!(team["daily_token_budget"], 1_000_000_000);
+        // The group lead hangs under the main bot it works for.
+        assert_eq!(team["leads"][0]["id"], lead.id);
+        assert_eq!(team["leads"][0]["name"], "Team lead");
+        assert_eq!(team["agents"][0]["id"], lead.id);
+        let activity = json(
+            router
+                .clone()
+                .oneshot(http(
+                    axum::http::Method::GET,
+                    &format!("/api/v1/agents/{}/activity", root.id),
+                    None,
+                    "127.0.0.1:1",
+                    origin,
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(activity["agent_id"], root.id);
+        assert!(activity["entries"].is_array());
+        // The owner takes a server away from this bot and gives it back.
+        let denied = json(
+            router
+                .clone()
+                .oneshot(http(
+                    axum::http::Method::POST,
+                    &format!("/api/v1/bots/{}/capabilities/deny", bot.id),
+                    Some(serde_json::json!({"capability":"mcp_server:notes"})),
+                    "127.0.0.1:1",
+                    origin,
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(denied["denied"][0]["capability"], "mcp_server:notes");
+        let capabilities = json(
+            router
+                .clone()
+                .oneshot(http(
+                    axum::http::Method::GET,
+                    &format!("/api/v1/bots/{}/capabilities", bot.id),
+                    None,
+                    "127.0.0.1:1",
+                    origin,
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(capabilities["autonomous"], true);
+        assert_eq!(capabilities["denied"][0]["capability"], "mcp_server:notes");
+        let allowed = json(
+            router
+                .clone()
+                .oneshot(http(
+                    axum::http::Method::POST,
+                    &format!("/api/v1/bots/{}/capabilities/allow", bot.id),
+                    Some(serde_json::json!({"capability":"mcp_server:notes"})),
+                    "127.0.0.1:1",
+                    origin,
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(allowed["denied"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
     async fn memory_oversight_route_allows_root_and_refuses_sibling() {
         let (_directory, store, router) = harness().await;
         let (root, lead, sibling) = memory_team(&store).await;
@@ -4513,6 +4964,18 @@ mod tests {
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(json(response).await["code"], "state_invalid");
 
+        // The main agent of a bot has room for a team by default. This
+        // case needs the refusal, so the room is taken away first.
+        store
+            .update_agent(
+                root.id.clone(),
+                AgentPatch {
+                    slot_budget: Some(0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         let refused = router.clone().oneshot(http(
             axum::http::Method::POST, "/api/v1/agents",
             Some(serde_json::json!({"parent_agent_id":root.id,"kind":"lead","lifetime":"persistent","name":"No slots","slot_budget":0,"daily_token_budget":0})),
@@ -4521,6 +4984,19 @@ mod tests {
         assert_eq!(refused.status(), StatusCode::CONFLICT);
         assert_eq!(json(refused).await["code"], "slot_budget_exceeded");
 
+        // The token case needs a slot and a budget to exist, so the slot
+        // rule does not answer it first.
+        store
+            .update_agent(
+                root.id.clone(),
+                AgentPatch {
+                    slot_budget: Some(1),
+                    daily_token_budget: Some(1_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         let token_refused = router.clone().oneshot(http(
             axum::http::Method::POST, "/api/v1/agents",
             Some(serde_json::json!({"parent_agent_id":root.id,"kind":"lead","lifetime":"persistent","name":"Too many tokens","slot_budget":0,"daily_token_budget":500_000_001})),

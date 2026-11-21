@@ -9,7 +9,7 @@
   import AgentMessages from './AgentMessages.svelte';
   import AgentNotes from './AgentNotes.svelte';
 
-  let { detail, tree, viewerAgentId }: { detail: AgentDetailRecord; tree: AgentTreeNode[]; viewerAgentId: string } = $props();
+  let { detail, tree, viewerAgentId, autonomous }: { detail: AgentDetailRecord; tree: AgentTreeNode[]; viewerAgentId: string; autonomous?: boolean } = $props();
   const agent = $derived(detail.agent);
 
   function act(input: OwnerLifecycleRequest): Promise<void> {
@@ -25,6 +25,7 @@
   <div class="agent-detail-heading">
     <h2 id="agent-detail-heading">Agent overview</h2>
     <span class="agent-state" data-state={agent.superseded_by ? 'superseded' : agent.state}>{agent.superseded_by ? 'superseded' : agent.state}</span>
+    {#if autonomous !== undefined}<span class="autonomy-badge" data-autonomous={autonomous}>{autonomous ? 'Autonomous' : 'Owner-directed'}</span>{/if}
   </div>
   <dl class="agent-metrics">
     <div><dt>Identity</dt><dd>{agent.name} · {agent.kind} · {agent.lifetime}</dd></div>
@@ -48,7 +49,9 @@
   .agent-detail { margin: 1rem 0; padding: 1rem; border: 1px solid var(--border, #d5d5d5); border-radius: .75rem; }
   .agent-detail-heading { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem; }
   .agent-detail-heading h2 { margin: 0 0 .75rem; }
-  .agent-state { display: inline-block; padding: .15rem .5rem; border: 1px solid currentColor; border-radius: 999px; font-size: .8rem; text-transform: capitalize; }
+  .agent-state, .autonomy-badge { display: inline-block; padding: .15rem .5rem; border: 1px solid currentColor; border-radius: 999px; font-size: .8rem; }
+  .autonomy-badge[data-autonomous='true'] { color: var(--success, #26734d); }
+  .autonomy-badge[data-autonomous='false'] { color: var(--muted); }
   .agent-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: .65rem 1rem; margin: .85rem 0 0; }
   .agent-metrics div { min-width: 0; }
   .agent-metrics dt { color: var(--muted); font-size: .8rem; }

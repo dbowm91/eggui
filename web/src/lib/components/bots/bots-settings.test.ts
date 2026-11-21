@@ -10,7 +10,8 @@ vi.mock('../../api', async importOriginal => {
     botWakes: vi.fn(),
     patchBot: vi.fn(),
     tempIncreaseBot: vi.fn(),
-    wakeBot: vi.fn()
+    wakeBot: vi.fn(),
+    getBotCapabilities: vi.fn()
   };
 });
 
@@ -76,6 +77,7 @@ beforeEach(() => {
   vi.mocked(api.patchBot).mockResolvedValue(bot());
   vi.mocked(api.tempIncreaseBot).mockResolvedValue(bot());
   vi.mocked(api.wakeBot).mockResolvedValue(wake());
+  vi.mocked(api.getBotCapabilities).mockResolvedValue({ bot_id: 'b1', autonomous: false, servers: [], denied: [], granted: [] });
   botsState.bots = [];
   botsState.loading = false;
   botsState.error = '';

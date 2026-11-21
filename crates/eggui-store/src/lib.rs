@@ -24,18 +24,19 @@ mod agents;
 mod bot_mcp;
 mod portable;
 pub use agent_grants::{
-    AGENT_GRANT_DENIED, AGENT_GRANT_INVALID, AgentAuditEntry, AgentGrant, MEMORY_EVIDENCE_INVALID,
-    QuarantinedMemory,
+    AGENT_CAPABILITY_DENIED, AGENT_GRANT_DENIED, AGENT_GRANT_INVALID, AgentAuditEntry, AgentGrant,
+    BotCapabilityDenial, MEMORY_EVIDENCE_INVALID, QuarantinedMemory,
 };
 pub use agent_memory::{AgentMemoryBundle, AgentMemoryEpisode, AgentMemorySummaryNode};
 pub use agents::{
     AGENT_BUDGET_RAISE_REFUSED, AGENT_CYCLE, AGENT_INVALID, AGENT_LIMIT_REACHED,
     AGENT_RESTORE_REFUSED, AGENT_TOKEN_BUDGET_EXCEEDED, AGENT_UNKNOWN, ActiveGroupSummary,
-    AgentMessageRecord, AgentNoteRecord, AgentPatch, AgentRecord, AgentTreeNode, AgentUsageRollup,
-    AgentWakeRecord, BlackboardEntryRecord, DelegateAgent, DelegationResult, GROUP_INVALID,
-    GROUP_UNKNOWN, ITEM_INVALID, ITEM_UNKNOWN, NewAgent, NewTaskGroup, NewTaskItem, OwnerQueueItem,
-    SLOT_BUDGET_EXCEEDED, STATE_INVALID, TaskEvent, TaskGroupDetail, TaskGroupPatch,
-    TaskGroupRecord, TaskGroupRollup, TaskItemPatch, TaskItemRecord,
+    AgentLifecycleEvent, AgentMessageRecord, AgentNoteRecord, AgentPatch, AgentRecord,
+    AgentTreeNode, AgentUsageRollup, AgentWakeRecord, BlackboardEntryRecord, DelegateAgent,
+    DelegationResult, GROUP_INVALID, GROUP_UNKNOWN, ITEM_INVALID, ITEM_UNKNOWN, NewAgent,
+    NewTaskGroup, NewTaskItem, OwnerQueueItem, SLOT_BUDGET_EXCEEDED, STATE_INVALID, TaskEvent,
+    TaskGroupDetail, TaskGroupPatch, TaskGroupRecord, TaskGroupRollup, TaskItemPatch,
+    TaskItemRecord,
 };
 pub use bot_mcp::{
     BOT_MCP_ACTION_BUDGET, BOT_MCP_ACTIONS_PER_LOCAL_DAY, BOT_MCP_APPROVAL_INVALID,
@@ -48,7 +49,7 @@ pub use portable::{
     PortableTaskGroupCost, PortableTaskItem, TaskGroupArchive,
 };
 
-pub const SCHEMA_VERSION: i64 = 45;
+pub const SCHEMA_VERSION: i64 = 46;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -1616,7 +1617,11 @@ pub const BOT_BUDGET_INVALID: &str =
     "Bot token budget must be a whole number between 0 and 10,000,000,000.";
 pub const BOT_BUDGET_EXHAUSTED: &str =
     "This bot has used its daily token budget. Raise it or add a temporary increase to continue.";
-pub const DEFAULT_BOT_DAILY_TOKEN_BUDGET: i64 = 500_000_000;
+pub const DEFAULT_BOT_DAILY_TOKEN_BUDGET: i64 = 1_000_000_000;
+
+/// The main agent of a bot gets room to run a team: twenty slots means
+/// twenty agents under it at once, each of which may hold its own slots.
+pub const DEFAULT_MAIN_AGENT_SLOT_BUDGET: i64 = 20;
 pub const MAX_BOT_TOKEN_BUDGET: i64 = 10_000_000_000;
 /// ADR-0019: at most three non-retired bots, so a runaway configuration cannot
 /// multiply the token budget.
@@ -4505,7 +4510,7 @@ impl Store {
             // The column default in migration 0028 stays 48 for the upgrade
             // path; a new bot gets the tokens-first ceiling here.
             transaction.execute(
-                "INSERT INTO bots(id,name,icon,color,conversation_id,instructions,onboarding,state,pause_reason,created_at_ms,updated_at_ms,retired_at_ms,wake_cap_per_day) VALUES(?1,?2,?3,?4,?5,NULL,'pending','active',NULL,?6,?6,NULL,?7)",
+                "INSERT INTO bots(id,name,icon,color,conversation_id,instructions,onboarding,state,pause_reason,created_at_ms,updated_at_ms,retired_at_ms,wake_cap_per_day,daily_token_budget) VALUES(?1,?2,?3,?4,?5,NULL,'pending','active',NULL,?6,?6,NULL,?7,?8)",
                 params![
                     bot_id,
                     name,
@@ -4513,7 +4518,8 @@ impl Store {
                     DEFAULT_BOT_COLOR,
                     conversation_id,
                     now,
-                    DEFAULT_BOT_WAKE_CAP_PER_DAY
+                    DEFAULT_BOT_WAKE_CAP_PER_DAY,
+                    DEFAULT_BOT_DAILY_TOKEN_BUDGET
                 ],
             )?;
             transaction.execute(
@@ -4532,7 +4538,7 @@ impl Store {
                 params![conversation_id, folder_id],
             )?;
             transaction.execute(
-                "INSERT INTO agents(id,bot_id,kind,parent_agent_id,depth,lifetime,state,name,instructions,conversation_id,folder_id,workspace_id,model_connection_id,model_id,slot_budget,daily_token_budget,created_at_ms,updated_at_ms) SELECT ?1,b.id,'main',NULL,0,'persistent',b.state,b.name,b.instructions,NULL,NULL,(SELECT cw.id FROM coding_workspaces cw WHERE cw.conversation_id=b.conversation_id AND cw.deleted_at_ms IS NULL ORDER BY cw.created_at_ms DESC LIMIT 1),b.model_connection_id,b.model_id,0,b.daily_token_budget,?2,?2 FROM bots b WHERE b.id=?3",
+                &format!("INSERT INTO agents(id,bot_id,kind,parent_agent_id,depth,lifetime,state,name,instructions,conversation_id,folder_id,workspace_id,model_connection_id,model_id,slot_budget,daily_token_budget,created_at_ms,updated_at_ms) SELECT ?1,b.id,'main',NULL,0,'persistent',b.state,b.name,b.instructions,NULL,NULL,(SELECT cw.id FROM coding_workspaces cw WHERE cw.conversation_id=b.conversation_id AND cw.deleted_at_ms IS NULL ORDER BY cw.created_at_ms DESC LIMIT 1),b.model_connection_id,b.model_id,{DEFAULT_MAIN_AGENT_SLOT_BUDGET},b.daily_token_budget,?2,?2 FROM bots b WHERE b.id=?3"),
                 params![Uuid::new_v4().to_string(), now, bot_id],
             )?;
             let seed =
@@ -13036,6 +13042,11 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
             transaction
                 .execute_batch(include_str!("../migrations/0045_agent_restore_event.sql"))?;
             migrated = 45;
+        }
+        if migrated == 45 {
+            transaction
+                .execute_batch(include_str!("../migrations/0046_autonomous_main_agent.sql"))?;
+            migrated = 46;
         }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(

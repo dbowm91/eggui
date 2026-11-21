@@ -1117,6 +1117,11 @@ fn app(state: AppState) -> Router {
             patch(patch_folder).delete(delete_folder),
         )
         .route("/api/v1/owner-queue", get(agents::owner_queue))
+        .route("/api/v1/agents/teams", get(agents::list_agent_teams))
+        .route(
+            "/api/v1/agents/{id}/activity",
+            get(agents::list_agent_activity),
+        )
         .route(
             "/api/v1/agents",
             get(agents::list_agents).post(agents::create_agent),
@@ -1254,6 +1259,19 @@ fn app(state: AppState) -> Router {
             "/api/v1/bots/{id}/mcp-capabilities",
             get(bots::mcp::get_capabilities).patch(bots::mcp::set_capabilities_paused),
         )
+        .route(
+            "/api/v1/bots/{id}/capabilities",
+            get(bots::mcp::list_capabilities),
+        )
+        .route(
+            "/api/v1/bots/{id}/capabilities/deny",
+            post(bots::mcp::deny_capability),
+        )
+        .route(
+            "/api/v1/bots/{id}/capabilities/allow",
+            post(bots::mcp::allow_capability),
+        )
+        .route("/api/v1/bots/{id}/autonomy", post(bots::mcp::set_autonomy))
         .route("/api/v1/bots/{id}/mcp-grants", post(bots::mcp::grant_tool))
         .route(
             "/api/v1/bots/{id}/mcp-grants/{grant_id}",
@@ -34167,6 +34185,13 @@ mod tests {
             .find(|node| node.agent.bot_id.as_deref() == Some(bot.id.as_str()))
             .expect("the bot has a root agent")
             .agent;
+        // A bot whose main agent is not autonomous waits for the owner, which
+        // is the path this case covers.
+        state
+            .store
+            .set_bot_autonomous(bot.id.clone(), false)
+            .await
+            .unwrap();
         let run = state
             .store
             .begin_run(BeginRun {
@@ -34239,6 +34264,75 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|item| item.id == message_id)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_autonomous_main_bot_answers_its_own_capability_request() {
+        let (_directory, state) = test_state().await;
+        let bot = state
+            .store
+            .create_bot(Some("Autonomous request root".into()))
+            .await
+            .unwrap();
+        let root = state
+            .store
+            .list_agents(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|node| node.agent.bot_id.as_deref() == Some(bot.id.as_str()))
+            .expect("the bot has a root agent")
+            .agent;
+        let run = state
+            .store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: bot.conversation_id.clone(),
+                user_content: "[agent-wake] request a capability".into(),
+                tool: None,
+                attachments: Vec::new(),
+                evidence_ids: Vec::new(),
+                model_connection_id: "fixture-connection".into(),
+                model_id: "fixture-model".into(),
+            })
+            .await
+            .unwrap()
+            .run;
+        let tools = plugin_tool_state();
+        let request = tool_call(
+            "request_capability",
+            serde_json::json!({"capability":"workspace","rationale":"Need bounded project access."}),
+        );
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let message = agents::handle_agent_tool(&state, &run, &request, &tools, &cancel_rx)
+            .await
+            .unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(message.content.as_str().unwrap()).unwrap();
+        assert_eq!(payload["granted"], true);
+        assert_eq!(payload["autonomous"], true);
+        assert!(
+            state
+                .store
+                .agent_has_capability(
+                    root.id.clone(),
+                    "workspace".into(),
+                    serde_json::json!({}),
+                    mcp::now_ms(),
+                )
+                .await
+                .unwrap()
+        );
+        // Nothing waits for the owner.
+        assert!(
+            state
+                .store
+                .owner_queue(root.id)
+                .await
+                .unwrap()
+                .iter()
+                .all(|item| item.kind != "agent_request")
         );
     }
 

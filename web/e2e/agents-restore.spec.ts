@@ -61,6 +61,7 @@ test('the agents tab lists a retired bot and an archived agent and restores both
   expect(retire.ok()).toBe(true);
 
   await page.goto('/#/agents');
+  await page.getByRole('tab', { name: 'Agents' }).click();
   await expect(page.getByRole('heading', { name: 'Retired agents' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Restore Archived lead' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Restore Retired bot' })).toBeVisible();

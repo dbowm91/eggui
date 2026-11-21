@@ -319,7 +319,7 @@ describe('bot lifecycle actions', () => {
 
 describe('bot token budget', () => {
   it('formats tokens as integers with thousands separators, never currency', () => {
-    expect(botDailyBudgetDefault).toBe(500_000_000);
+    expect(botDailyBudgetDefault).toBe(1_000_000_000);
     expect(formatTokenCount(1_234_567)).toBe('1,234,567');
     expect(formatTokenCount(500_000_000)).toBe('500,000,000');
     expect(formatTokenCount(undefined)).toBe('0');

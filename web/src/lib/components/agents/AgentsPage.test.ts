@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/sv
 
 vi.mock('../../api', async importOriginal => {
   const actual = await importOriginal<typeof import('../../api')>();
-  return { ...actual, agentTree: vi.fn(), getAgent: vi.fn(), getAgentMemory: vi.fn(), getTaskGroup: vi.fn(), ownerQueue: vi.fn(), manageAgentLifecycle: vi.fn() };
+  return { ...actual, agentTree: vi.fn(), listAgentTeams: vi.fn(), getAgentActivity: vi.fn(), getAgent: vi.fn(), getAgentMemory: vi.fn(), getTaskGroup: vi.fn(), ownerQueue: vi.fn(), manageAgentLifecycle: vi.fn() };
 });
 
 import * as api from '../../api';
@@ -27,6 +27,8 @@ function node(id: string, name: string, depth: number, children: AgentTreeNode[]
 beforeEach(() => {
   agentsState.reset();
   vi.mocked(api.agentTree).mockReset().mockResolvedValue([]);
+  vi.mocked(api.listAgentTeams).mockReset().mockResolvedValue({ teams: [] });
+  vi.mocked(api.getAgentActivity).mockReset().mockResolvedValue({ agent_id: '', entries: [] });
   vi.mocked(api.getAgent).mockReset();
   vi.mocked(api.getAgentMemory).mockReset().mockResolvedValue({
     agent_id: 'lead', folder_id: 'folder-1', lifetime: 'persistent', state: 'active', read_only: false,
@@ -49,11 +51,66 @@ describe('AgentsPage', () => {
     const lead = node('lead', 'Lead', 1, [subLead]);
     vi.mocked(api.agentTree).mockResolvedValue([node('root', 'Root agent', 0, [lead])]);
     render(AgentsPage, { props: { agentId: null } });
+    await screen.findByRole('tab', { name: 'Agents' });
+    await fireEvent.click(screen.getByRole('tab', { name: 'Agents' }));
     expect(await screen.findByRole('link', { name: 'Sub-lead' })).toBeTruthy();
     expect(screen.getByText('2 used of 3 · 1 available')).toBeTruthy();
     expect(screen.getAllByText('1,200').length).toBeGreaterThan(0);
     expect(screen.getAllByText('Prepare release').length).toBeGreaterThan(0);
     expect(screen.getByRole('link', { name: 'Lead' }).getAttribute('href')).toBe('#/agents/lead');
+  });
+
+  it('defaults to Teams and keeps leads and groups nested under each main bot', async () => {
+    const lead = node('lead', 'Release lead', 1);
+    vi.mocked(api.agentTree).mockResolvedValue([node('root', 'Main root', 0, [lead])]);
+    vi.mocked(api.listAgentTeams).mockResolvedValue({ teams: [{
+      root_agent_id: 'root', root_name: 'Main root', bot_id: 'bot-root', bot_name: 'Mira', autonomous: true, state: 'active',
+      slot_budget: 4, slots_used: 1, daily_token_budget: 1200, spent_tokens_today: 180,
+      leads: [{ id: 'lead', name: 'Release lead', kind: 'lead', state: 'active', group_id: 'group-1', group_title: 'Release plan', members: 2, open_items: 1 }],
+      agents: [
+        { id: 'root', name: 'Main root', kind: 'main', state: 'active', parent_agent_id: null, slot_budget: 4, slots_used: 1 },
+        { id: 'lead', name: 'Release lead', kind: 'lead', state: 'active', parent_agent_id: 'root', slot_budget: 2, slots_used: 1 }
+      ],
+      groups: [{ id: 'group-1', title: 'Release plan', state: 'active', goal: 'Prepare release', lead_agent_id: 'lead', item_count: 4, open_items: 1 }]
+    }] });
+    render(AgentsPage, { props: { agentId: null } });
+
+    await screen.findByRole('tab', { name: 'Teams' });
+    expect(screen.getByRole('tab', { name: 'Teams' }).getAttribute('aria-selected')).toBe('true');
+    const team = (await screen.findByRole('heading', { name: 'Mira' })).closest('article');
+    expect(team?.textContent).toContain('Autonomous');
+    expect(team?.textContent).toContain('1 used of 4 · 3 available');
+    expect(team?.textContent).toContain('180 spent of 1,200');
+    expect(team?.textContent).toContain('Release plan');
+    expect(team?.querySelectorAll('a[href="#/agents/lead"]').length).toBeGreaterThanOrEqual(2);
+    expect(team?.closest('ul[aria-label="Main bot teams"]')).toBeTruthy();
+  });
+
+  it('lets the owner select an agent for memory and activity', async () => {
+    const lead = node('lead', 'Lead', 1);
+    vi.mocked(api.agentTree).mockResolvedValue([node('root', 'Root agent', 0, [lead])]);
+    vi.mocked(api.getAgentActivity).mockResolvedValue({ agent_id: 'root', entries: [
+      { id: 'old', at_ms: 100, kind: 'work', summary: 'Older event', detail: null },
+      { id: 'new', at_ms: 200, kind: 'audit', summary: 'Newest event', detail: 'Action detail' }
+    ] });
+    render(AgentsPage, { props: { agentId: null } });
+
+    await screen.findByRole('tab', { name: 'Memory' });
+    await fireEvent.click(screen.getByRole('tab', { name: 'Memory' }));
+    expect(await screen.findByText('Build preference')).toBeTruthy();
+    expect(api.getAgentMemory).toHaveBeenCalledWith('root', 'root');
+    await fireEvent.change(screen.getByRole('combobox', { name: 'Agent memory' }), { target: { value: 'lead' } });
+    await waitFor(() => expect(api.getAgentMemory).toHaveBeenCalledWith('lead', 'root'));
+
+    await screen.findByRole('tab', { name: 'Activity' });
+    await fireEvent.click(screen.getByRole('tab', { name: 'Activity' }));
+    expect(await screen.findByText('Newest event')).toBeTruthy();
+    expect(api.getAgentActivity).toHaveBeenCalledWith('root');
+    const list = screen.getByText('Newest event').closest('ol');
+    expect(list?.querySelector('li')?.textContent).toContain('Newest event');
+    expect(screen.getByText('audit')).toBeTruthy();
+    await fireEvent.change(screen.getByLabelText('Agent activity'), { target: { value: 'lead' } });
+    await waitFor(() => expect(api.getAgentActivity).toHaveBeenCalledWith('lead'));
   });
 
   it('shows one agent and its groups on a detail route', async () => {
@@ -80,6 +137,8 @@ describe('AgentsPage', () => {
     const retired = { ...node('retired-root', 'Retired bot', 0), state: 'retired' as const, children: [archived] };
     vi.mocked(api.agentTree).mockResolvedValue([retired]);
     render(AgentsPage, { props: { agentId: null } });
+    await screen.findByRole('tab', { name: 'Agents' });
+    await fireEvent.click(screen.getByRole('tab', { name: 'Agents' }));
     expect(await screen.findByRole('heading', { name: 'Retired agents' })).toBeTruthy();
     expect(screen.getAllByRole('button', { name: /Restore/ })).toHaveLength(1);
     expect(screen.queryByRole('button', { name: 'Restore Archived lead' })).toBeNull();

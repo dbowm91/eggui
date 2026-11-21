@@ -2,6 +2,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiRequestError,
   addPlugin,
+  allowBotCapability,
+  denyBotCapability,
+  getAgentActivity,
+  getBotCapabilities,
+  listAgentTeams,
+  setBotAutonomy,
   botContextPreview,
   callPluginTool,
   clearMemories,
@@ -44,6 +50,49 @@ import {
 } from './api';
 
 afterEach(() => vi.unstubAllGlobals());
+
+describe('agent teams and activity API', () => {
+  it('loads team summaries and encodes the activity agent and limit', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ teams: [] })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ agent_id: 'agent/1', entries: [] })));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(listAgentTeams()).resolves.toEqual({ teams: [] });
+    await expect(getAgentActivity('agent/1', 25)).resolves.toEqual({ agent_id: 'agent/1', entries: [] });
+
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/agents/teams');
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/agents/agent%2F1/activity?limit=25');
+  });
+});
+
+describe('bot capability policy API', () => {
+  it('uses the per-bot capability and autonomy routes with typed payloads', async () => {
+    const summary = { bot_id: 'bot/1', autonomous: false, servers: [], denied: [], granted: [] };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify(summary)))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ denied: [{ capability: 'server.tool', created_at_ms: 1 }] })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ denied: [] })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ autonomous: true })));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(getBotCapabilities('bot/1')).resolves.toEqual(summary);
+    await denyBotCapability('bot/1', 'server.tool');
+    await allowBotCapability('bot/1', 'server.tool');
+    await expect(setBotAutonomy('bot/1', true)).resolves.toEqual({ autonomous: true });
+
+    expect(fetchMock.mock.calls.map(call => call[0])).toEqual([
+      '/api/v1/bots/bot%2F1/capabilities',
+      '/api/v1/bots/bot%2F1/capabilities/deny',
+      '/api/v1/bots/bot%2F1/capabilities/allow',
+      '/api/v1/bots/bot%2F1/autonomy'
+    ]);
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body as string)).toEqual({ capability: 'server.tool' });
+    expect(JSON.parse(fetchMock.mock.calls[2][1].body as string)).toEqual({ capability: 'server.tool' });
+    expect(JSON.parse(fetchMock.mock.calls[3][1].body as string)).toEqual({ autonomous: true });
+  });
+});
+
 
 describe('health API', () => {
   it('returns the versioned local health response', async () => {

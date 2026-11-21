@@ -139,6 +139,8 @@ test('the agents, owner queue, library and scheduled tabs scroll inside their ow
 
   await page.goto('/#/agents');
   await expect(page.getByRole('heading', { name: 'Agents', exact: true })).toBeVisible();
+  // The hierarchy lives under the Agents tab of the console.
+  await page.getByRole('tab', { name: 'Agents' }).click();
   // The tree arrives after the page does; measuring before it lands would
   // measure the empty state instead of the page.
   await expect(page.getByRole('link', { name: 'Scroll lead one' })).toBeVisible();

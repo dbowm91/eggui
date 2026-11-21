@@ -716,6 +716,24 @@ export type AgentMemoryBundle = { agent_id: string; folder_id: string | null; li
 export type ActiveAgentGroup = { id: string; title: string; state: string };
 export type AgentTreeNode = AgentRecord & { slots_used: number; slots_available: number; active_group: ActiveAgentGroup | null; last_activity_at_ms: number; children: AgentTreeNode[] };
 export type AgentDetail = { agent: AgentTreeNode; groups: TaskGroupRecord[] };
+export type AgentTeamLead = { id: string; name: string; kind: string; state: string; group_id: string | null; group_title: string | null; members: number; open_items: number };
+export type AgentTeamAgent = { id: string; name: string; kind: string; state: string; parent_agent_id: string | null; slot_budget: number; slots_used: number };
+export type AgentTeamGroup = { id: string; title: string; state: string; goal: string; lead_agent_id: string | null; item_count: number; open_items: number };
+export type AgentTeam = {
+  root_agent_id: string; root_name: string;
+  bot_id: string | null; bot_name: string | null;
+  autonomous: boolean; state: string;
+  slot_budget: number; slots_used: number;
+  daily_token_budget: number; spent_tokens_today: number;
+  leads: AgentTeamLead[]; agents: AgentTeamAgent[]; groups: AgentTeamGroup[];
+};
+export type AgentActivityEntry = { id: string; at_ms: number; kind: 'grant' | 'revoke' | 'lifecycle' | 'audit' | 'work' | 'message'; summary: string; detail: string | null };
+export type BotCapabilitySummary = {
+  bot_id: string; autonomous: boolean;
+  servers: { id: string; name: string; enabled: boolean }[];
+  denied: { capability: string; created_at_ms: number }[];
+  granted: { capability: string; granted_at_ms: number }[];
+};
 export type NewAgent = { parent_agent_id: string; name: string; kind?: 'lead' | 'subagent'; lifetime?: AgentLifetime; instructions?: string | null; slot_budget?: number; daily_token_budget?: number; model_connection_id?: string | null; model_id?: string | null };
 export type AgentPatch = { name?: string; instructions?: string | null; slot_budget?: number; daily_token_budget?: number; model_connection_id?: string | null; model_id?: string | null };
 export type TaskGroupState = 'proposed' | 'active' | 'paused' | 'blocked' | 'review' | 'done' | 'archived' | 'cancelled' | 'failed';
@@ -1445,6 +1463,12 @@ export async function editMemoryQuarantine(id: string, input: { title: string; c
 export async function agentTree(root?: string): Promise<AgentTreeNode[]> {
   return request('/api/v1/agents' + (root ? '?root=' + encodeURIComponent(root) : ''));
 }
+export async function listAgentTeams(): Promise<{ teams: AgentTeam[] }> {
+  return request('/api/v1/agents/teams');
+}
+export async function getAgentActivity(id: string, limit = 50): Promise<{ agent_id: string; entries: AgentActivityEntry[] }> {
+  return request('/api/v1/agents/' + encodeURIComponent(id) + '/activity?limit=' + encodeURIComponent(String(limit)));
+}
 export async function getAgent(id: string): Promise<AgentDetail> { return request('/api/v1/agents/' + encodeURIComponent(id)); }
 export async function getAgentMemory(id: string, viewerAgentId: string): Promise<AgentMemoryBundle> {
   return request('/api/v1/agents/' + encodeURIComponent(id) + '/memory?viewer_agent_id=' + encodeURIComponent(viewerAgentId));
@@ -1544,6 +1568,24 @@ export async function patchBot(id: string, patch: BotPatch): Promise<BotRecord> 
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(patch)
+  });
+}
+export async function getBotCapabilities(id: string): Promise<BotCapabilitySummary> {
+  return request('/api/v1/bots/' + encodeURIComponent(id) + '/capabilities');
+}
+export async function denyBotCapability(id: string, capability: string): Promise<{ denied: BotCapabilitySummary['denied'] }> {
+  return request('/api/v1/bots/' + encodeURIComponent(id) + '/capabilities/deny', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ capability })
+  });
+}
+export async function allowBotCapability(id: string, capability: string): Promise<{ denied: BotCapabilitySummary['denied'] }> {
+  return request('/api/v1/bots/' + encodeURIComponent(id) + '/capabilities/allow', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ capability })
+  });
+}
+export async function setBotAutonomy(id: string, autonomous: boolean): Promise<{ autonomous: boolean }> {
+  return request('/api/v1/bots/' + encodeURIComponent(id) + '/autonomy', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ autonomous })
   });
 }
 /** Bots M002: the extra lasts until the next local midnight, computed by the server. */

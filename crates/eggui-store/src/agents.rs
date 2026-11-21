@@ -598,7 +598,15 @@ impl Store {
             let starts:Vec<String>=if let Some(id)=root.as_deref(){
                 if !by_id.contains_key(id){return Ok(Vec::new());}
                 vec![id.to_owned()]
-            } else { by_id.values().filter(|a|a.parent_agent_id.is_none()).map(|a|a.id.clone()).collect() };
+            } else {
+                // An agent whose parent is gone would otherwise vanish from the
+                // console. It stays visible as a root of its own, so the owner
+                // can still see the team that is left.
+                by_id.values()
+                    .filter(|a|a.parent_agent_id.as_ref().is_none_or(|parent|!by_id.contains_key(parent)))
+                    .map(|a|a.id.clone())
+                    .collect()
+            };
             let mut scoped=HashSet::new();
             let mut queue=starts.clone();
             while let Some(id)=queue.pop(){if !scoped.insert(id.clone()){continue;} for child in by_id.values().filter(|a|a.parent_agent_id.as_deref()==Some(id.as_str())){queue.push(child.id.clone());}}
@@ -1794,7 +1802,7 @@ mod tests {
             .unwrap();
         store.retire_bot(retired.id.clone()).await.unwrap();
         store.call(|connection| {
-            connection.execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE IF EXISTS memory_proposal_notices; DROP TRIGGER IF EXISTS memory_proposals_expiry_default; ALTER TABLE memory_proposals DROP COLUMN stale_reason; ALTER TABLE memory_proposals DROP COLUMN target_hash; ALTER TABLE memory_proposals DROP COLUMN expires_at_ms; ALTER TABLE mcp_tool_metadata DROP COLUMN read_only; DROP TABLE IF EXISTS agent_audit_log; DROP TABLE IF EXISTS agent_grants; DROP TRIGGER IF EXISTS agent_usage_attribution_required; DROP TABLE IF EXISTS blackboard_entries; DROP TABLE IF EXISTS agent_notes; DROP TRIGGER IF EXISTS memory_episodes_embeddings_delete; DROP TRIGGER IF EXISTS memory_summary_embeddings_delete; DROP TRIGGER IF EXISTS memories_embeddings_delete; DROP TABLE IF EXISTS memory_embeddings; DROP TABLE IF EXISTS memory_episodes; DROP TABLE IF EXISTS memory_summary_nodes; DROP TABLE IF EXISTS agent_lifecycle_events; DROP TABLE agent_usage_calls; DROP TABLE agent_messages; DROP TABLE agent_wakes; DROP INDEX runs_agent; DROP INDEX runs_task_item; DROP INDEX agents_delegation_key; ALTER TABLE runs DROP COLUMN agent_id; ALTER TABLE runs DROP COLUMN task_item_id; ALTER TABLE agents DROP COLUMN delegation_key; ALTER TABLE agents DROP COLUMN tools_json; ALTER TABLE agents DROP COLUMN delegation_item_id; DROP TRIGGER agents_sync_bot_update; DROP TRIGGER agents_inherit_root_workspace; DROP TRIGGER agents_cleanup_owned_resources; DROP TABLE task_events; DROP TABLE task_items; DROP TABLE task_groups; DROP TABLE agents; PRAGMA foreign_keys=ON;")?;
+            connection.execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE IF EXISTS memory_proposal_notices; DROP TRIGGER IF EXISTS memory_proposals_expiry_default; ALTER TABLE memory_proposals DROP COLUMN stale_reason; ALTER TABLE memory_proposals DROP COLUMN target_hash; ALTER TABLE memory_proposals DROP COLUMN expires_at_ms; ALTER TABLE mcp_tool_metadata DROP COLUMN read_only; DROP TABLE IF EXISTS agent_audit_log; DROP TABLE IF EXISTS agent_grants; DROP TRIGGER IF EXISTS agent_usage_attribution_required; DROP TABLE IF EXISTS blackboard_entries; DROP TABLE IF EXISTS agent_notes; DROP TRIGGER IF EXISTS memory_episodes_embeddings_delete; DROP TRIGGER IF EXISTS memory_summary_embeddings_delete; DROP TRIGGER IF EXISTS memories_embeddings_delete; DROP TABLE IF EXISTS memory_embeddings; DROP TABLE IF EXISTS memory_episodes; DROP TABLE IF EXISTS memory_summary_nodes; DROP TABLE IF EXISTS agent_lifecycle_events; DROP TABLE agent_usage_calls; DROP TABLE agent_messages; DROP TABLE agent_wakes; DROP INDEX runs_agent; DROP INDEX runs_task_item; DROP INDEX agents_delegation_key; ALTER TABLE runs DROP COLUMN agent_id; ALTER TABLE runs DROP COLUMN task_item_id; ALTER TABLE agents DROP COLUMN delegation_key; ALTER TABLE agents DROP COLUMN tools_json; ALTER TABLE agents DROP COLUMN delegation_item_id; DROP TRIGGER agents_sync_bot_update; DROP TRIGGER agents_inherit_root_workspace; DROP TRIGGER agents_cleanup_owned_resources; DROP TABLE task_events; DROP TABLE task_items; DROP TABLE task_groups; DROP TABLE agents; DROP TABLE IF EXISTS bot_capability_denials; ALTER TABLE bot_capability_settings DROP COLUMN autonomous; PRAGMA foreign_keys=ON;")?;
             connection.pragma_update(None, "user_version", 39)?;
             Ok(())
         }).await.unwrap();
@@ -3277,6 +3285,20 @@ pub struct AgentUsageRollup {
     pub calls: i64,
 }
 
+/// One lifecycle step of an agent: what was paused, restored, moved or
+/// re-budgeted, and who asked for it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentLifecycleEvent {
+    pub id: String,
+    pub agent_id: String,
+    pub actor_agent_id: Option<String>,
+    pub action: String,
+    pub from_state: Option<String>,
+    pub to_state: Option<String>,
+    pub body: Option<String>,
+    pub created_at_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentNoteRecord {
     pub id: String,
@@ -3526,6 +3548,60 @@ impl Store {
             )?;
             statement.query_map([root_agent_id],|row|Ok(AgentUsageRollup{root_agent_id:row.get(0)?,day:row.get(1)?,input_tokens:row.get(2)?,output_tokens:row.get(3)?,cached_tokens:row.get(4)?,calls:row.get(5)?}))?.collect::<Result<Vec<_>,_>>().map_err(Into::into)
         }).await
+    }
+
+    /// The lifecycle of one agent, newest first.
+    pub async fn list_agent_lifecycle_events(
+        &self,
+        agent_id: String,
+        limit: usize,
+    ) -> Result<Vec<AgentLifecycleEvent>, StoreError> {
+        let limit = limit.clamp(1, 500) as i64;
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT id,agent_id,actor_agent_id,action,from_state,to_state,body,created_at_ms FROM agent_lifecycle_events WHERE agent_id=?1 ORDER BY created_at_ms DESC,id DESC LIMIT ?2",
+            )?;
+            let rows = statement.query_map(params![agent_id, limit], |row| {
+                Ok(AgentLifecycleEvent {
+                    id: row.get(0)?,
+                    agent_id: row.get(1)?,
+                    actor_agent_id: row.get(2)?,
+                    action: row.get(3)?,
+                    from_state: row.get(4)?,
+                    to_state: row.get(5)?,
+                    body: row.get(6)?,
+                    created_at_ms: row.get(7)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        })
+        .await
+    }
+
+    /// What the tree under one root agent has spent today.
+    pub async fn root_agent_spent_today(&self, root_agent_id: String) -> Result<i64, StoreError> {
+        self.call(move |connection| {
+            Ok(connection.query_row(
+                "SELECT COALESCE(SUM(input_tokens+output_tokens),0) FROM agent_usage_calls WHERE root_agent_id=?1 AND day=strftime('%Y-%m-%d','now','localtime')",
+                [&root_agent_id],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+    }
+
+    /// The main agent of a bot, which is the root of that bot's tree.
+    pub async fn bot_root_agent(&self, bot_id: String) -> Result<Option<String>, StoreError> {
+        self.call(move |connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT id FROM agents WHERE bot_id=?1 AND kind='main' AND state<>'deleted' ORDER BY created_at_ms,id LIMIT 1",
+                    [&bot_id],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+        .await
     }
 
     pub async fn activate_agent(&self, id: String) -> Result<Option<AgentRecord>, StoreError> {

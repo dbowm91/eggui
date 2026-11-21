@@ -41,7 +41,7 @@ import { toasts } from './toasts.svelte';
 export const botLimit = 3;
 
 /** Bots M002: a new bot starts with 500,000,000 tokens per local day. */
-export const botDailyBudgetDefault = 500_000_000;
+export const botDailyBudgetDefault = 1_000_000_000;
 /** Bots M002: the PATCH route accepts 0..10,000,000,000. */
 export const botBudgetMax = 10_000_000_000;
 export const BOT_OUT_OF_BUDGET_EXPLANATION =
