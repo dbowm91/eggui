@@ -48,6 +48,9 @@
   let folderInputOpen = $state(false);
   let folderName = $state('');
   let newProjectName = $state('');
+  // Which chat's action menu is open, if any. The menu lists the projects a
+  // chat can move to, so it is closed once a project has been made from it.
+  let conversationMenuId = $state<string | null>(null);
   let folderInputEl = $state<HTMLInputElement | null>(null);
   let renameEl = $state<HTMLInputElement | null>(null);
   let recentsExpanded = $state(false);
@@ -101,7 +104,16 @@
     event.preventDefault();
     const name = newProjectName.trim();
     if (!name) return;
-    if (await app.createProjectForConversation(conversationId, name)) newProjectName = '';
+    // The menu closes as soon as the project is asked for, and the name is
+    // cleared with it. The menu lists the projects the chat can move to, so
+    // a menu left open over the chat would carry the new project's name
+    // inside the row the chat sits in.
+    conversationMenuId = null;
+    newProjectName = '';
+    if (!(await app.createProjectForConversation(conversationId, name))) {
+      // The project was not made, so the owner gets their name back.
+      newProjectName = name;
+    }
   }
 
   async function toggleFolderForm() {
@@ -150,7 +162,10 @@
       >
         <Pin class="icon-sm" aria-hidden="true" />
       </button>
-      <DropdownMenu.Root>
+      <DropdownMenu.Root
+        open={conversationMenuId === item.id}
+        onOpenChange={(open) => { conversationMenuId = open ? item.id : null; }}
+      >
         <DropdownMenu.Trigger
           class="btn btn--ghost btn--icon btn--sm conversation-menu"
           aria-label="Actions for {item.title}"

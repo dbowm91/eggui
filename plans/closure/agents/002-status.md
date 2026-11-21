@@ -85,7 +85,24 @@ Roadmap: [Autonomy](../../subsystems/autonomy-roadmap.md).
 | `npm run check` | **Pass:** 0 errors and 0 warnings. |
 | `npm run build` | **Pass** (the existing chunk-size warning is unchanged). |
 | `npx playwright test e2e/agents-autonomy.spec.ts e2e/agents-restore.spec.ts e2e/tab-scroll.spec.ts` | **Pass:** 3 passed. |
-| Full browser suite | See the note below. |
+| Full browser suite (`npx playwright test`, 158 tests) | **Pass:** 158 passed, 0 failed. |
+
+## One fix outside this line
+
+The browser gate caught a fault in the sidebar that this line did not touch and
+that only shows up under load. A chat's action menu lists the projects the
+chat can move to, and it is rendered inside the row of the chat it belongs to.
+Creating a project from that menu therefore put the new project's name inside
+the row of the project the chat had been in, and the browser matched the row
+twice where it looked for the new project.
+
+`web/src/lib/components/layout/SidebarContent.svelte` now closes the menu as
+soon as the project is asked for and clears the name with it, so the menu is
+gone before the project list it holds changes. The menu is tracked by the
+conversation it belongs to, so only one chat menu is open at a time. The
+failure was pre-existing and only surfaced once the console grew, because the
+window between the toast and the end of the request got long enough to be
+missed.
 
 ## Known gaps
 
