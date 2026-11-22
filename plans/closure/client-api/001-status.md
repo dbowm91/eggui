@@ -1,6 +1,6 @@
 # Client API M001 Closure — Shared contract and schema
 
-Status: **closed with known limits**.
+Status: **closed**.
 
 ## Implementation revision
 
@@ -29,12 +29,15 @@ M002's generated-client integration exposed a serialization/nullability mismatch
 - cargo clippy --offline -p eggui-core --all-targets --no-deps -- -D warnings — passed.
 - Focused server golden test — passed using fresh target data/config directories.
 
-## Known limits
+## Verification follow-up after M002
 
-- cargo fmt --all -- --check still reports one pre-existing blank-line difference in untouched crates/eggui-integrations/src/openai.rs:1322. The M001 core files were formatted without touching that integration file.
-- The prescribed combined strict Clippy gate is not green on the existing workspace. The --no-deps run reports existing findings in server modules agents.rs, bots/context.rs, questions.rs, web_search.rs and pre-existing functions in main.rs; the dependency-inclusive run also reports findings in untouched integrations/store code. Those findings were not changed here.
-- No Playwright run was needed for M001; the web UI was intentionally unchanged.
+- `cargo fmt --all --check` — passed after the pre-existing extra blank line in `crates/eggui-integrations/src/openai.rs:1322` was removed.
+- `cargo clippy --offline -p eggui-core -p eggui-server --all-targets -- -D warnings` — passed after resolving the existing findings across integrations, store, and server code. No lint suppressions or threshold reductions were added.
+- `cargo test --offline -p eggui-integrations -- --test-threads=1 --quiet` — 31 passed.
+- `cargo test --offline -p eggui-store -- --test-threads=1 --quiet` — 252 passed.
+- Full server suite with fresh `EGGUI_DATA_DIR` and `EGGUI_CONFIG_DIR` under `target/` — 887 passed, 4 ignored, 0 failed.
+- M001 itself did not require a Playwright run; M002's full browser suite passed as recorded in its closure.
 
 ## Recommendation and handoff
 
-**Closed with known limits.** The schema is frozen at schema/client-api.schema.json, the production route table is schema/client-api-routes.json, and the reference profile is architecture/client-api.md. M002 may consume this schema. The documented formatting and Clippy baselines remain open and are not a reason to alter unrelated code.
+**Closed.** The accepted schema is frozen at `schema/client-api.schema.json`, the production route table is `schema/client-api-routes.json`, and the reference profile is `architecture/client-api.md`. M002 consumes the final Rust-generated schema snapshot documented above; formatting and strict Clippy gates now pass.

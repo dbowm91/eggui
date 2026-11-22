@@ -555,7 +555,7 @@ async fn build_team_section(store: &Store, bot: &BotRecord) -> Option<TeamSummar
                         "{}: {}",
                         item.kind,
                         crate::bots::brief::truncate_chars(
-                            &item.reason.replace('\n', " ").replace('\r', " "),
+                            &item.reason.replace(['\n', '\r'], " "),
                             120
                         )
                     )

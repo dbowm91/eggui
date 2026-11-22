@@ -46,21 +46,20 @@ pub(crate) async fn list_agents(
     State(state): State<AppState>,
     Query(query): Query<AgentsQuery>,
 ) -> Response {
-    if let Some(root) = query.root.as_deref() {
-        if state
+    if let Some(root) = query.root.as_deref()
+        && state
             .store
             .get_agent(root.to_owned())
             .await
             .ok()
             .flatten()
             .is_none()
-        {
-            return api_error(
-                StatusCode::NOT_FOUND,
-                "agent_unknown",
-                eggui_store::AGENT_UNKNOWN,
-            );
-        }
+    {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "agent_unknown",
+            eggui_store::AGENT_UNKNOWN,
+        );
     }
     match state.store.list_agents(query.root).await {
         Ok(tree) => Json(tree).into_response(),
@@ -560,15 +559,15 @@ pub(crate) async fn owner_grant_agent_capability(
     }
     match state
         .store
-        .create_agent_grant(
+        .create_agent_grant(eggui_store::AgentGrantRequest {
             agent_id,
-            input.capability,
+            capability: input.capability,
             scope,
-            None,
-            input.expires_at_ms,
+            grantor_agent_id: None,
+            expires_at_ms: input.expires_at_ms,
             owner_configured,
-            super::now_ms(),
-        )
+            now: super::now_ms(),
+        })
         .await
     {
         Ok(grant) => {
@@ -735,15 +734,15 @@ pub(crate) async fn owner_resolve_capability_request(
             .and_then(serde_json::Value::as_i64);
         if let Err(error) = state
             .store
-            .create_agent_grant(
-                root_id.clone(),
-                capability.to_owned(),
+            .create_agent_grant(eggui_store::AgentGrantRequest {
+                agent_id: root_id.clone(),
+                capability: capability.to_owned(),
                 scope,
-                None,
+                grantor_agent_id: None,
                 expires_at_ms,
                 owner_configured,
-                super::now_ms(),
-            )
+                now: super::now_ms(),
+            })
             .await
         {
             return agent_error(error);
@@ -969,10 +968,10 @@ pub(crate) async fn archive_agent(
     };
     for run_id in run_ids {
         let _ = state.store.cancel_run(run_id.clone()).await;
-        if let Ok(cancellations) = state.cancellations.lock() {
-            if let Some(sender) = cancellations.get(&run_id) {
-                let _ = sender.send(true);
-            }
+        if let Ok(cancellations) = state.cancellations.lock()
+            && let Some(sender) = cancellations.get(&run_id)
+        {
+            let _ = sender.send(true);
         }
     }
     state.workspace_notify.notify_waiters();
@@ -1185,10 +1184,10 @@ pub(crate) async fn cancel_task_group(
         Ok(Some((group, run_ids))) => {
             for run_id in run_ids {
                 let _ = state.store.cancel_run(run_id.clone()).await;
-                if let Ok(cancellations) = state.cancellations.lock() {
-                    if let Some(sender) = cancellations.get(&run_id) {
-                        let _ = sender.send(true);
-                    }
+                if let Ok(cancellations) = state.cancellations.lock()
+                    && let Some(sender) = cancellations.get(&run_id)
+                {
+                    let _ = sender.send(true);
                 }
                 state.questions.cancel_run(&run_id);
             }
@@ -1328,30 +1327,30 @@ async fn start_due_inner(state: &AppState) {
         else {
             let _ = state
                 .store
-                .finish_agent_wake(
-                    wake.id,
-                    wake.lease_token,
-                    "failed".into(),
-                    None,
-                    Some("agent_missing".into()),
-                    Some("The agent was removed before its wake started.".into()),
+                .finish_agent_wake(eggui_store::FinishAgentWakeRequest {
+                    id: wake.id,
+                    token: wake.lease_token,
+                    state: "failed".into(),
+                    run_id: None,
+                    error_code: Some("agent_missing".into()),
+                    error_message: Some("The agent was removed before its wake started.".into()),
                     now,
-                )
+                })
                 .await;
             continue;
         };
         let Some(conversation_id) = agent.conversation_id.clone() else {
             let _ = state
                 .store
-                .finish_agent_wake(
-                    wake.id,
-                    wake.lease_token,
-                    "failed".into(),
-                    None,
-                    Some("conversation_missing".into()),
-                    Some("The agent has no conversation.".into()),
+                .finish_agent_wake(eggui_store::FinishAgentWakeRequest {
+                    id: wake.id,
+                    token: wake.lease_token,
+                    state: "failed".into(),
+                    run_id: None,
+                    error_code: Some("conversation_missing".into()),
+                    error_message: Some("The agent has no conversation.".into()),
                     now,
-                )
+                })
                 .await;
             continue;
         };
@@ -1360,15 +1359,15 @@ async fn start_due_inner(state: &AppState) {
         else {
             let _ = state
                 .store
-                .finish_agent_wake(
-                    wake.id,
-                    wake.lease_token,
-                    "failed".into(),
-                    None,
-                    Some("no_model".into()),
-                    Some("The agent has no model binding.".into()),
+                .finish_agent_wake(eggui_store::FinishAgentWakeRequest {
+                    id: wake.id,
+                    token: wake.lease_token,
+                    state: "failed".into(),
+                    run_id: None,
+                    error_code: Some("no_model".into()),
+                    error_message: Some("The agent has no model binding.".into()),
                     now,
-                )
+                })
                 .await;
             continue;
         };
@@ -1378,45 +1377,44 @@ async fn start_due_inner(state: &AppState) {
             .await
             .ok()
             .flatten()
+            && item.deadline_ms.is_some_and(|deadline| deadline <= now)
         {
-            if item.deadline_ms.is_some_and(|deadline| deadline <= now) {
-                if let Ok(Some(report)) = state
-                    .store
-                    .fail_agent_item(
-                        agent.id.clone(),
-                        item.id,
-                        None,
-                        "deadline_exceeded".into(),
-                        "The delegated work deadline elapsed before the run started.".into(),
-                    )
-                    .await
-                {
-                    let _ = wake_parent(
-                        state,
-                        &report.to_agent_id,
-                        "report",
-                        wake_reason("failed task", &report),
-                    )
-                    .await;
-                    let _ = state
-                        .store
-                        .close_agent_message(report.id, "closed".into())
-                        .await;
-                }
+            if let Ok(Some(report)) = state
+                .store
+                .fail_agent_item(
+                    agent.id.clone(),
+                    item.id,
+                    None,
+                    "deadline_exceeded".into(),
+                    "The delegated work deadline elapsed before the run started.".into(),
+                )
+                .await
+            {
+                let _ = wake_parent(
+                    state,
+                    &report.to_agent_id,
+                    "report",
+                    wake_reason("failed task", &report),
+                )
+                .await;
                 let _ = state
                     .store
-                    .finish_agent_wake(
-                        wake.id,
-                        wake.lease_token,
-                        "failed".into(),
-                        None,
-                        Some("deadline_exceeded".into()),
-                        Some("The delegated work deadline elapsed.".into()),
-                        now,
-                    )
+                    .close_agent_message(report.id, "closed".into())
                     .await;
-                continue;
             }
+            let _ = state
+                .store
+                .finish_agent_wake(eggui_store::FinishAgentWakeRequest {
+                    id: wake.id,
+                    token: wake.lease_token,
+                    state: "failed".into(),
+                    run_id: None,
+                    error_code: Some("deadline_exceeded".into()),
+                    error_message: Some("The delegated work deadline elapsed.".into()),
+                    now,
+                })
+                .await;
+            continue;
         }
         let started = state
             .store
@@ -1437,15 +1435,15 @@ async fn start_due_inner(state: &AppState) {
         let Ok(started) = started else {
             let _ = state
                 .store
-                .finish_agent_wake(
-                    wake.id,
-                    wake.lease_token,
-                    "failed".into(),
-                    None,
-                    Some("run_start_failed".into()),
-                    Some("The agent run could not be started.".into()),
+                .finish_agent_wake(eggui_store::FinishAgentWakeRequest {
+                    id: wake.id,
+                    token: wake.lease_token,
+                    state: "failed".into(),
+                    run_id: None,
+                    error_code: Some("run_start_failed".into()),
+                    error_message: Some("The agent run could not be started.".into()),
                     now,
-                )
+                })
                 .await;
             continue;
         };
@@ -1510,38 +1508,34 @@ async fn reconcile_inner(state: &AppState) {
             .await
             .unwrap_or(false)
             && !requeue
-        {
-            if let Some(item) = state
+            && let Some(item) = state
                 .store
                 .task_item_for_agent(wake.agent_id.clone())
                 .await
                 .ok()
                 .flatten()
-            {
-                if let Ok(Some(report)) = state
-                    .store
-                    .fail_agent_item(
-                        wake.agent_id.clone(),
-                        item.id,
-                        None,
-                        "lost_run".into(),
-                        "The agent wake was lost twice before it could start.".into(),
-                    )
-                    .await
-                {
-                    let _ = wake_parent(
-                        state,
-                        &report.to_agent_id,
-                        "report",
-                        wake_reason("failed task", &report),
-                    )
-                    .await;
-                    let _ = state
-                        .store
-                        .close_agent_message(report.id, "closed".into())
-                        .await;
-                }
-            }
+            && let Ok(Some(report)) = state
+                .store
+                .fail_agent_item(
+                    wake.agent_id.clone(),
+                    item.id,
+                    None,
+                    "lost_run".into(),
+                    "The agent wake was lost twice before it could start.".into(),
+                )
+                .await
+        {
+            let _ = wake_parent(
+                state,
+                &report.to_agent_id,
+                "report",
+                wake_reason("failed task", &report),
+            )
+            .await;
+            let _ = state
+                .store
+                .close_agent_message(report.id, "closed".into())
+                .await;
         }
     }
     let Ok(running) = state.store.agent_wakes_in_state("running".into()).await else {
@@ -1551,15 +1545,15 @@ async fn reconcile_inner(state: &AppState) {
         let Some(run_id) = wake.run_id.clone() else {
             let _ = state
                 .store
-                .finish_agent_wake(
-                    wake.id,
-                    wake.lease_token,
-                    "failed".into(),
-                    None,
-                    Some("run_missing".into()),
-                    Some("The agent wake has no linked run.".into()),
+                .finish_agent_wake(eggui_store::FinishAgentWakeRequest {
+                    id: wake.id,
+                    token: wake.lease_token,
+                    state: "failed".into(),
+                    run_id: None,
+                    error_code: Some("run_missing".into()),
+                    error_message: Some("The agent wake has no linked run.".into()),
                     now,
-                )
+                })
                 .await;
             continue;
         };
@@ -1586,10 +1580,10 @@ async fn reconcile_inner(state: &AppState) {
                 continue;
             }
             let _ = state.store.cancel_run(run_id.clone()).await;
-            if let Ok(cancellations) = state.cancellations.lock() {
-                if let Some(sender) = cancellations.get(&run_id) {
-                    let _ = sender.send(true);
-                }
+            if let Ok(cancellations) = state.cancellations.lock()
+                && let Some(sender) = cancellations.get(&run_id)
+            {
+                let _ = sender.send(true);
             }
             let (code, message) = if deadline_exceeded {
                 ("deadline_exceeded", "The delegated work deadline elapsed.")
@@ -1599,8 +1593,8 @@ async fn reconcile_inner(state: &AppState) {
                     "The agent run stopped heartbeating or exceeded its maximum runtime.",
                 )
             };
-            if let Some(item) = item {
-                if let Ok(Some(report)) = state
+            if let Some(item) = item
+                && let Ok(Some(report)) = state
                     .store
                     .fail_agent_item(
                         wake.agent_id.clone(),
@@ -1610,46 +1604,45 @@ async fn reconcile_inner(state: &AppState) {
                         message.into(),
                     )
                     .await
-                {
-                    let _ = wake_parent(
-                        state,
-                        &report.to_agent_id,
-                        "report",
-                        wake_reason("failed task", &report),
-                    )
+            {
+                let _ = wake_parent(
+                    state,
+                    &report.to_agent_id,
+                    "report",
+                    wake_reason("failed task", &report),
+                )
+                .await;
+                let _ = state
+                    .store
+                    .close_agent_message(report.id, "closed".into())
                     .await;
-                    let _ = state
-                        .store
-                        .close_agent_message(report.id, "closed".into())
-                        .await;
-                }
             }
             let _ = state
                 .store
-                .finish_agent_wake(
-                    wake.id,
-                    wake.lease_token,
-                    "failed".into(),
-                    Some(run_id),
-                    Some(code.into()),
-                    Some(message.into()),
+                .finish_agent_wake(eggui_store::FinishAgentWakeRequest {
+                    id: wake.id,
+                    token: wake.lease_token,
+                    state: "failed".into(),
+                    run_id: Some(run_id),
+                    error_code: Some(code.into()),
+                    error_message: Some(message.into()),
                     now,
-                )
+                })
                 .await;
             continue;
         }
         let Some(run) = run else {
             let _ = state
                 .store
-                .finish_agent_wake(
-                    wake.id,
-                    wake.lease_token,
-                    "failed".into(),
-                    Some(run_id),
-                    Some("run_missing".into()),
-                    Some("The agent run is missing.".into()),
+                .finish_agent_wake(eggui_store::FinishAgentWakeRequest {
+                    id: wake.id,
+                    token: wake.lease_token,
+                    state: "failed".into(),
+                    run_id: Some(run_id),
+                    error_code: Some("run_missing".into()),
+                    error_message: Some("The agent run is missing.".into()),
                     now,
-                )
+                })
                 .await;
             continue;
         };
@@ -1698,15 +1691,17 @@ async fn reconcile_inner(state: &AppState) {
             if pending_answer || item.as_ref().is_some_and(|item| item.state == "queued") {
                 let _ = state
                     .store
-                    .finish_agent_wake(
-                        wake.id,
-                        wake.lease_token,
-                        "failed".into(),
-                        Some(run_id),
-                        Some("interrupted".into()),
-                        Some("The agent run stopped and queued work will resume.".into()),
+                    .finish_agent_wake(eggui_store::FinishAgentWakeRequest {
+                        id: wake.id,
+                        token: wake.lease_token,
+                        state: "failed".into(),
+                        run_id: Some(run_id),
+                        error_code: Some("interrupted".into()),
+                        error_message: Some(
+                            "The agent run stopped and queued work will resume.".into(),
+                        ),
                         now,
-                    )
+                    })
                     .await;
                 continue;
             }
@@ -1720,15 +1715,17 @@ async fn reconcile_inner(state: &AppState) {
                 .await;
                 let _ = state
                     .store
-                    .finish_agent_wake(
-                        wake.id,
-                        wake.lease_token,
-                        "failed".into(),
-                        Some(run_id),
-                        Some("interrupted_waiting_for_parent".into()),
-                        Some("The child run stopped while waiting for its parent.".into()),
+                    .finish_agent_wake(eggui_store::FinishAgentWakeRequest {
+                        id: wake.id,
+                        token: wake.lease_token,
+                        state: "failed".into(),
+                        run_id: Some(run_id),
+                        error_code: Some("interrupted_waiting_for_parent".into()),
+                        error_message: Some(
+                            "The child run stopped while waiting for its parent.".into(),
+                        ),
                         now,
-                    )
+                    })
                     .await;
                 continue;
             }
@@ -1748,15 +1745,14 @@ async fn reconcile_inner(state: &AppState) {
                 .await
                 .ok()
                 .flatten();
-            if let Some(event) = terminal.map(|event| event.event) {
-                if let eggui_core::GenerationEventKind::Failed {
+            if let Some(event) = terminal.map(|event| event.event)
+                && let eggui_core::GenerationEventKind::Failed {
                     code: error_code,
                     message: error_message,
                 } = event
-                {
-                    code = Some(error_code.clone());
-                    message = Some(error_message.clone());
-                }
+            {
+                code = Some(error_code.clone());
+                message = Some(error_message.clone());
             }
             if code.is_none() {
                 code = Some(if run.status == eggui_core::RunStatus::Cancelled {
@@ -1802,71 +1798,68 @@ async fn reconcile_inner(state: &AppState) {
             code = Some("missing_report".into());
             message = Some("The agent run ended without a structured report.".into());
         }
-        if outcome != "completed" {
-            if let Some(item) = state
+        if outcome != "completed"
+            && let Some(item) = state
                 .store
                 .task_item_for_agent(wake.agent_id.clone())
                 .await
                 .ok()
                 .flatten()
-            {
-                if let Ok(Some(report)) = state
-                    .store
-                    .fail_agent_item(
-                        wake.agent_id.clone(),
-                        item.id,
-                        Some(run_id.clone()),
-                        code.clone().unwrap_or_else(|| "run_failed".into()),
-                        message.clone().unwrap_or_default(),
-                    )
-                    .await
-                {
-                    let _ = wake_parent(
-                        state,
-                        &report.to_agent_id,
-                        "report",
-                        wake_reason("failed task", &report),
-                    )
-                    .await;
-                    let _ = state
-                        .store
-                        .close_agent_message(report.id, "closed".into())
-                        .await;
-                }
-            }
+            && let Ok(Some(report)) = state
+                .store
+                .fail_agent_item(
+                    wake.agent_id.clone(),
+                    item.id,
+                    Some(run_id.clone()),
+                    code.clone().unwrap_or_else(|| "run_failed".into()),
+                    message.clone().unwrap_or_default(),
+                )
+                .await
+        {
+            let _ = wake_parent(
+                state,
+                &report.to_agent_id,
+                "report",
+                wake_reason("failed task", &report),
+            )
+            .await;
+            let _ = state
+                .store
+                .close_agent_message(report.id, "closed".into())
+                .await;
         }
         let finished = state
             .store
-            .finish_agent_wake(
-                wake.id,
-                wake.lease_token,
-                outcome.into(),
-                Some(run_id),
-                code,
-                message,
+            .finish_agent_wake(eggui_store::FinishAgentWakeRequest {
+                id: wake.id,
+                token: wake.lease_token,
+                state: outcome.into(),
+                run_id: Some(run_id),
+                error_code: code,
+                error_message: message,
                 now,
-            )
+            })
             .await
             .unwrap_or(false);
-        if finished && outcome == "completed" {
-            if let Ok(messages) = state
+        if finished
+            && outcome == "completed"
+            && let Ok(messages) = state
                 .store
                 .list_agent_messages(wake.agent_id.clone(), false)
                 .await
+        {
+            for answer in messages
+                .into_iter()
+                .filter(|message| message.kind == "answer" && message.read_at_ms.is_none())
             {
-                for answer in messages
-                    .into_iter()
-                    .filter(|message| message.kind == "answer" && message.read_at_ms.is_none())
-                {
-                    let _ = state.store.mark_agent_message_read(answer.id, now).await;
-                }
+                let _ = state.store.mark_agent_message_read(answer.id, now).await;
             }
         }
     }
     // Recovery for a crash after the durable message/result commit but before
     // the parent wake was enqueued. One-open-wake coalescing makes retries safe.
     if let Ok(roots) = state.store.list_agents(None).await {
-        fn collect<'a>(nodes: &'a [eggui_store::AgentTreeNode], out: &mut Vec<String>) {
+        fn collect(nodes: &[eggui_store::AgentTreeNode], out: &mut Vec<String>) {
             for node in nodes {
                 out.push(node.agent.id.clone());
                 collect(&node.children, out);
@@ -1892,8 +1885,7 @@ async fn reconcile_inner(state: &AppState) {
                                 .await
                                 .ok()
                                 .flatten()
-                            {
-                                if let Ok(Some(report)) = state
+                                && let Ok(Some(report)) = state
                                     .store
                                     .fail_agent_item(
                                         message.from_agent_id.clone(),
@@ -1903,19 +1895,18 @@ async fn reconcile_inner(state: &AppState) {
                                         "The parent did not answer within 30 minutes.".into(),
                                     )
                                     .await
-                                {
-                                    let _ = wake_parent(
-                                        state,
-                                        &report.to_agent_id,
-                                        "report",
-                                        wake_reason("failed task", &report),
-                                    )
+                            {
+                                let _ = wake_parent(
+                                    state,
+                                    &report.to_agent_id,
+                                    "report",
+                                    wake_reason("failed task", &report),
+                                )
+                                .await;
+                                let _ = state
+                                    .store
+                                    .close_agent_message(report.id, "closed".into())
                                     .await;
-                                    let _ = state
-                                        .store
-                                        .close_agent_message(report.id, "closed".into())
-                                        .await;
-                                }
                             }
                             if let Ok(Some(run_id)) = state
                                 .store
@@ -1923,10 +1914,10 @@ async fn reconcile_inner(state: &AppState) {
                                 .await
                             {
                                 let _ = state.store.cancel_run(run_id.clone()).await;
-                                if let Ok(cancellations) = state.cancellations.lock() {
-                                    if let Some(sender) = cancellations.get(&run_id) {
-                                        let _ = sender.send(true);
-                                    }
+                                if let Ok(cancellations) = state.cancellations.lock()
+                                    && let Some(sender) = cancellations.get(&run_id)
+                                {
+                                    let _ = sender.send(true);
                                 }
                             }
                         }
@@ -2091,14 +2082,14 @@ pub(crate) async fn build_agent_context(
         "Agent: {} ({}; depth {}).",
         agent.name, agent.kind, agent.depth
     ));
-    if let Some(parent_id) = agent.parent_agent_id.as_deref() {
-        if let Ok(Some(parent)) = state.store.get_agent(parent_id.to_owned()).await {
-            sections.push(format!(
-                "Parent: {}. {}",
-                parent.name,
-                parent.instructions.unwrap_or_default()
-            ));
-        }
+    if let Some(parent_id) = agent.parent_agent_id.as_deref()
+        && let Ok(Some(parent)) = state.store.get_agent(parent_id.to_owned()).await
+    {
+        sections.push(format!(
+            "Parent: {}. {}",
+            parent.name,
+            parent.instructions.unwrap_or_default()
+        ));
     }
     if let Ok(Some(item)) = state.store.task_item_for_agent(agent.id.clone()).await {
         sections.push(format!(
@@ -2682,8 +2673,8 @@ async fn handle_ask_parent(
                 .store
                 .close_agent_message(message.id, "closed".into())
                 .await;
-            if let Some(item) = item {
-                if let Ok(Some(report)) = state
+            if let Some(item) = item
+                && let Ok(Some(report)) = state
                     .store
                     .fail_agent_item(
                         child.id.clone(),
@@ -2693,24 +2684,23 @@ async fn handle_ask_parent(
                         "The parent did not answer within 30 minutes.".into(),
                     )
                     .await
-                {
-                    let _ = wake_parent(
-                        state,
-                        &parent_id,
-                        "report",
-                        wake_reason("failed task", &report),
-                    )
+            {
+                let _ = wake_parent(
+                    state,
+                    &parent_id,
+                    "report",
+                    wake_reason("failed task", &report),
+                )
+                .await;
+                let _ = state
+                    .store
+                    .close_agent_message(report.id, "closed".into())
                     .await;
-                    let _ = state
-                        .store
-                        .close_agent_message(report.id, "closed".into())
-                        .await;
-                }
             }
-            if let Ok(cancel_sender) = state.cancellations.lock() {
-                if let Some(sender) = cancel_sender.get(&run.id) {
-                    let _ = sender.send(true);
-                }
+            if let Ok(cancel_sender) = state.cancellations.lock()
+                && let Some(sender) = cancel_sender.get(&run.id)
+            {
+                let _ = sender.send(true);
             }
             let _ = state.store.cancel_run(run.id.clone()).await;
             super::tool_message(
@@ -2826,10 +2816,10 @@ async fn handle_report_parent(
         || !["artifacts", "evidence", "claims", "open_questions"]
             .iter()
             .all(|key| valid_array(key, 64))
-        || !value
+        || value
             .get("cost")
             .and_then(serde_json::Value::as_u64)
-            .is_some()
+            .is_none()
     {
         return super::tool_message(
             call,
@@ -3064,15 +3054,15 @@ async fn handle_grant_capability(
         .and_then(serde_json::Value::as_i64);
     match state
         .store
-        .create_agent_grant(
-            target.to_owned(),
-            capability.to_owned(),
+        .create_agent_grant(eggui_store::AgentGrantRequest {
+            agent_id: target.to_owned(),
+            capability: capability.to_owned(),
             scope,
-            Some(actor.id),
+            grantor_agent_id: Some(actor.id),
             expires_at_ms,
             owner_configured,
-            super::now_ms(),
-        )
+            now: super::now_ms(),
+        })
         .await
     {
         Ok(grant) => {
@@ -3339,15 +3329,15 @@ async fn handle_resolve_capability_request(
                 .and_then(serde_json::Value::as_i64);
             match state
                 .store
-                .create_agent_grant(
-                    requester.clone(),
-                    capability.to_owned(),
+                .create_agent_grant(eggui_store::AgentGrantRequest {
+                    agent_id: requester.clone(),
+                    capability: capability.to_owned(),
                     scope,
-                    Some(actor.id.clone()),
+                    grantor_agent_id: Some(actor.id.clone()),
                     expires_at_ms,
                     owner_configured,
-                    super::now_ms(),
-                )
+                    now: super::now_ms(),
+                })
                 .await
             {
                 Ok(grant) => {
@@ -3440,8 +3430,8 @@ async fn handle_memory_remember(
     let autonomous = autonomous_root_agent(state, &agent).await.is_some();
     match state
         .store
-        .quarantine_memory(
-            agent.id,
+        .quarantine_memory(eggui_store::QuarantineMemoryRequest {
+            agent_id: agent.id,
             item_id,
             title,
             content,
@@ -3449,8 +3439,8 @@ async fn handle_memory_remember(
             quote,
             rationale,
             entities,
-            super::now_ms(),
-        )
+            now: super::now_ms(),
+        })
         .await
     {
         Ok(item) => {
@@ -3497,11 +3487,13 @@ async fn handle_manage_agent(
         &input.agent_id,
         &input.action,
         &input.reason,
-        input.new_goal,
-        input.budget,
-        input.slot_budget,
-        input.new_parent_agent_id,
-        input.new_group_id,
+        AgentLifecycleChanges {
+            new_goal: input.new_goal,
+            budget: input.budget,
+            slot_budget: input.slot_budget,
+            new_parent_agent_id: input.new_parent_agent_id,
+            new_group_id: input.new_group_id,
+        },
     )
     .await
     {
@@ -3548,11 +3540,13 @@ async fn handle_manage_subagent(
         &input.agent_id,
         &input.action,
         &input.reason,
-        None,
-        None,
-        input.slot_budget,
-        input.new_parent_agent_id,
-        input.new_group_id,
+        AgentLifecycleChanges {
+            new_goal: None,
+            budget: None,
+            slot_budget: input.slot_budget,
+            new_parent_agent_id: input.new_parent_agent_id,
+            new_group_id: input.new_group_id,
+        },
     )
     .await
     {
@@ -3633,17 +3627,28 @@ async fn cancel_agent_runs(state: &AppState, run_ids: Vec<String>) {
     }
 }
 
-async fn apply_agent_lifecycle(
-    state: &AppState,
-    agent_id: &str,
-    action: &str,
-    reason: &str,
+struct AgentLifecycleChanges {
     new_goal: Option<String>,
     budget: Option<i64>,
     slot_budget: Option<i64>,
     new_parent_agent_id: Option<String>,
     new_group_id: Option<String>,
+}
+
+async fn apply_agent_lifecycle(
+    state: &AppState,
+    agent_id: &str,
+    action: &str,
+    reason: &str,
+    changes: AgentLifecycleChanges,
 ) -> Result<serde_json::Value, StoreError> {
+    let AgentLifecycleChanges {
+        new_goal,
+        budget,
+        slot_budget,
+        new_parent_agent_id,
+        new_group_id,
+    } = changes;
     if reason.trim().is_empty() || reason.len() > 2000 {
         return Err(StoreError(eggui_store::AGENT_INVALID.into()));
     }
@@ -3837,20 +3842,20 @@ pub(crate) async fn owner_queue(
             let rows: Vec<eggui_store::OwnerQueueItem> = rows
                 .into_iter()
                 .map(|mut row| {
-                    if row.kind == "agent_request" {
-                        if let Ok(body) = serde_json::from_str::<serde_json::Value>(&row.reason) {
-                            let request = body.get("request").cloned().unwrap_or_default();
-                            if let Some(capability) = request
-                                .get("capability")
-                                .and_then(serde_json::Value::as_str)
-                            {
-                                row.capability = Some(capability.to_owned());
-                            }
-                            if let Some(rationale) =
-                                request.get("rationale").and_then(serde_json::Value::as_str)
-                            {
-                                row.reason = rationale.to_owned();
-                            }
+                    if row.kind == "agent_request"
+                        && let Ok(body) = serde_json::from_str::<serde_json::Value>(&row.reason)
+                    {
+                        let request = body.get("request").cloned().unwrap_or_default();
+                        if let Some(capability) = request
+                            .get("capability")
+                            .and_then(serde_json::Value::as_str)
+                        {
+                            row.capability = Some(capability.to_owned());
+                        }
+                        if let Some(rationale) =
+                            request.get("rationale").and_then(serde_json::Value::as_str)
+                        {
+                            row.reason = rationale.to_owned();
                         }
                     }
                     row
@@ -4039,15 +4044,15 @@ pub(crate) async fn update_blackboard(
 ) -> Response {
     match state
         .store
-        .update_blackboard_entry(
-            input.actor_agent_id,
+        .update_blackboard_entry(eggui_store::UpdateBlackboardEntryInput {
+            actor_agent_id: input.actor_agent_id,
             entry_id,
-            input.kind,
-            input.title,
-            input.body,
-            input.tags,
-            input.status,
-        )
+            kind: input.kind,
+            title: input.title,
+            body: input.body,
+            tags: input.tags,
+            status: input.status,
+        })
         .await
     {
         Ok(Some(entry)) => Json(entry).into_response(),
@@ -4130,11 +4135,13 @@ pub(crate) async fn owner_lifecycle(
         &agent_id,
         &input.action,
         &input.reason,
-        input.new_goal,
-        input.budget,
-        input.slot_budget,
-        input.new_parent_agent_id,
-        input.new_group_id,
+        AgentLifecycleChanges {
+            new_goal: input.new_goal,
+            budget: input.budget,
+            slot_budget: input.slot_budget,
+            new_parent_agent_id: input.new_parent_agent_id,
+            new_group_id: input.new_group_id,
+        },
     )
     .await
     {
@@ -4867,17 +4874,17 @@ mod tests {
             .unwrap();
         drop(connection);
         store
-            .quarantine_memory(
-                lead.id.clone(),
-                "a006-quarantine-item".into(),
-                "Unverified deployment note".into(),
-                "The deployment is planned for Monday.".into(),
-                "fact".into(),
-                task_evidence,
-                "Keep this evidence unverified.".into(),
-                Vec::new(),
+            .quarantine_memory(eggui_store::QuarantineMemoryRequest {
+                agent_id: lead.id.clone(),
+                item_id: "a006-quarantine-item".into(),
+                title: "Unverified deployment note".into(),
+                content: "The deployment is planned for Monday.".into(),
+                kind: "fact".into(),
+                quote: task_evidence,
+                rationale: "Keep this evidence unverified.".into(),
+                entities: Vec::new(),
                 now,
-            )
+            })
             .await
             .unwrap();
         let context_with_quarantine = build_agent_context(&state, &lead).await;

@@ -66,6 +66,30 @@ pub struct QuarantinedMemory {
     pub updated_at_ms: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct AgentGrantRequest {
+    pub agent_id: String,
+    pub capability: String,
+    pub scope: Value,
+    pub grantor_agent_id: Option<String>,
+    pub expires_at_ms: Option<i64>,
+    pub owner_configured: bool,
+    pub now: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct QuarantineMemoryRequest {
+    pub agent_id: String,
+    pub item_id: String,
+    pub title: String,
+    pub content: String,
+    pub kind: String,
+    pub quote: String,
+    pub rationale: String,
+    pub entities: Vec<String>,
+    pub now: i64,
+}
+
 fn row_grant(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentGrant> {
     let scope: String = row.get(3)?;
     Ok(AgentGrant {
@@ -328,14 +352,17 @@ impl Store {
     /// approval of today's schema into trust in a future, changed schema.
     pub async fn create_agent_grant(
         &self,
-        agent_id: String,
-        capability: String,
-        scope: Value,
-        grantor_agent_id: Option<String>,
-        expires_at_ms: Option<i64>,
-        owner_configured: bool,
-        now: i64,
+        request: AgentGrantRequest,
     ) -> Result<AgentGrant, StoreError> {
+        let AgentGrantRequest {
+            agent_id,
+            capability,
+            scope,
+            grantor_agent_id,
+            expires_at_ms,
+            owner_configured,
+            now,
+        } = request;
         if !valid_capability(&capability)
             || serde_json::to_vec(&scope).map_or(true, |value| value.len() > 4_000)
             || expires_at_ms.is_some_and(|expiry| expiry <= now)
@@ -747,15 +774,15 @@ impl Store {
             return Ok(grant);
         }
         let grant = self
-            .create_agent_grant(
-                root_agent_id.clone(),
-                capability.clone(),
+            .create_agent_grant(AgentGrantRequest {
+                agent_id: root_agent_id.clone(),
+                capability: capability.clone(),
                 scope,
-                None,
-                None,
-                true,
+                grantor_agent_id: None,
+                expires_at_ms: None,
+                owner_configured: true,
                 now,
-            )
+            })
             .await?;
         self.record_agent_audit(AgentAuditEntry {
             id: Uuid::new_v4().to_string(),
@@ -857,16 +884,19 @@ impl Store {
     /// assigned task's stored evidence field, not merely in its own response.
     pub async fn quarantine_memory(
         &self,
-        agent_id: String,
-        item_id: String,
-        title: String,
-        content: String,
-        kind: String,
-        quote: String,
-        rationale: String,
-        entities: Vec<String>,
-        now: i64,
+        request: QuarantineMemoryRequest,
     ) -> Result<QuarantinedMemory, StoreError> {
+        let QuarantineMemoryRequest {
+            agent_id,
+            item_id,
+            title,
+            content,
+            kind,
+            quote,
+            rationale,
+            entities,
+            now,
+        } = request;
         let title = title.trim().to_owned();
         let content = content.trim().to_owned();
         let normalized_quote = normalize_quote(&quote);
@@ -1250,15 +1280,15 @@ mod tests {
         let (_directory, store, root_id, lead) = persistent_lead().await;
         let now = 10_000;
         store
-            .create_agent_grant(
-                root_id.clone(),
-                "mcp_server:notes".into(),
-                json!({}),
-                None,
-                None,
-                true,
+            .create_agent_grant(AgentGrantRequest {
+                agent_id: root_id.clone(),
+                capability: "mcp_server:notes".into(),
+                scope: json!({}),
+                grantor_agent_id: None,
+                expires_at_ms: None,
+                owner_configured: true,
                 now,
-            )
+            })
             .await
             .unwrap();
         let child = store
@@ -1276,15 +1306,15 @@ mod tests {
             .await
             .unwrap();
         let child_grant = store
-            .create_agent_grant(
-                lead.id.clone(),
-                "mcp_tool:notes:search".into(),
-                json!({"metadata_hash":"hash-v1"}),
-                Some(root_id.clone()),
-                Some(now + 100),
-                true,
+            .create_agent_grant(AgentGrantRequest {
+                agent_id: lead.id.clone(),
+                capability: "mcp_tool:notes:search".into(),
+                scope: json!({"metadata_hash":"hash-v1"}),
+                grantor_agent_id: Some(root_id.clone()),
+                expires_at_ms: Some(now + 100),
+                owner_configured: true,
                 now,
-            )
+            })
             .await
             .unwrap();
         assert!(
@@ -1311,15 +1341,15 @@ mod tests {
         );
         assert!(
             store
-                .create_agent_grant(
-                    child.id.clone(),
-                    "mcp_server:notes".into(),
-                    json!({}),
-                    Some(lead.id.clone()),
-                    None,
-                    true,
+                .create_agent_grant(AgentGrantRequest {
+                    agent_id: child.id.clone(),
+                    capability: "mcp_server:notes".into(),
+                    scope: json!({}),
+                    grantor_agent_id: Some(lead.id.clone()),
+                    expires_at_ms: None,
+                    owner_configured: true,
                     now,
-                )
+                })
                 .await
                 .is_err()
         );
@@ -1534,31 +1564,31 @@ mod tests {
             }
         }).await.unwrap();
         let rejected = store
-            .quarantine_memory(
-                lead.id.clone(),
-                "a006-item".into(),
-                "Invented claim".into(),
-                "This prose is unsupported.".into(),
-                "fact".into(),
-                "agent generated this".into(),
-                "Unsupported".into(),
-                Vec::new(),
+            .quarantine_memory(QuarantineMemoryRequest {
+                agent_id: lead.id.clone(),
+                item_id: "a006-item".into(),
+                title: "Invented claim".into(),
+                content: "This prose is unsupported.".into(),
+                kind: "fact".into(),
+                quote: "agent generated this".into(),
+                rationale: "Unsupported".into(),
+                entities: Vec::new(),
                 now,
-            )
+            })
             .await;
         assert_eq!(rejected.unwrap_err().0, MEMORY_EVIDENCE_INVALID);
         let item = store
-            .quarantine_memory(
-                lead.id.clone(),
-                "a006-item".into(),
-                "Deployment window".into(),
-                "The deployment is scheduled Friday.".into(),
-                "fact".into(),
-                "The deployment window is Friday at 09:00 UTC.".into(),
-                "Useful task note".into(),
-                vec!["Deployment".into()],
+            .quarantine_memory(QuarantineMemoryRequest {
+                agent_id: lead.id.clone(),
+                item_id: "a006-item".into(),
+                title: "Deployment window".into(),
+                content: "The deployment is scheduled Friday.".into(),
+                kind: "fact".into(),
+                quote: "The deployment window is Friday at 09:00 UTC.".into(),
+                rationale: "Useful task note".into(),
+                entities: vec!["Deployment".into()],
                 now,
-            )
+            })
             .await
             .unwrap();
         assert_eq!(item.status, "quarantined");
@@ -1568,31 +1598,31 @@ mod tests {
             .unwrap();
         assert!(segment.starts_with("[unverified]"));
         let second = store
-            .quarantine_memory(
-                lead.id.clone(),
-                "a006-item".into(),
-                "Second bounded note".into(),
-                "x".repeat(800),
-                "fact".into(),
-                "The deployment window is Friday at 09:00 UTC.".into(),
-                "Check retrieval limits".into(),
-                Vec::new(),
-                now + 1,
-            )
+            .quarantine_memory(QuarantineMemoryRequest {
+                agent_id: lead.id.clone(),
+                item_id: "a006-item".into(),
+                title: "Second bounded note".into(),
+                content: "x".repeat(800),
+                kind: "fact".into(),
+                quote: "The deployment window is Friday at 09:00 UTC.".into(),
+                rationale: "Check retrieval limits".into(),
+                entities: Vec::new(),
+                now: now + 1,
+            })
             .await
             .unwrap();
         let third = store
-            .quarantine_memory(
-                lead.id.clone(),
-                "a006-item".into(),
-                "Third bounded note".into(),
-                "y".repeat(800),
-                "fact".into(),
-                "The deployment window is Friday at 09:00 UTC.".into(),
-                "Check retrieval limits".into(),
-                Vec::new(),
-                now + 2,
-            )
+            .quarantine_memory(QuarantineMemoryRequest {
+                agent_id: lead.id.clone(),
+                item_id: "a006-item".into(),
+                title: "Third bounded note".into(),
+                content: "y".repeat(800),
+                kind: "fact".into(),
+                quote: "The deployment window is Friday at 09:00 UTC.".into(),
+                rationale: "Check retrieval limits".into(),
+                entities: Vec::new(),
+                now: now + 2,
+            })
             .await
             .unwrap();
         let bounded_segment = store

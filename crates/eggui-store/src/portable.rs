@@ -685,16 +685,26 @@ fn mapped(map: &HashMap<String, String>, id: Option<&String>) -> Option<String> 
     id.and_then(|value| map.get(value)).cloned()
 }
 
+pub(super) struct ImportIdMaps<'a> {
+    pub(super) folder_map: &'a HashMap<String, String>,
+    pub(super) conversation_map: &'a HashMap<String, String>,
+    pub(super) message_map: &'a HashMap<String, String>,
+    pub(super) run_map: &'a HashMap<String, String>,
+}
+
 pub(super) fn import_sections(
     tx: &Transaction<'_>,
     data: &ExportData,
     format_version: u32,
-    folder_map: &HashMap<String, String>,
-    conversation_map: &HashMap<String, String>,
-    message_map: &HashMap<String, String>,
-    run_map: &HashMap<String, String>,
+    maps: ImportIdMaps<'_>,
     preview: &mut ImportPreview,
 ) -> Result<(), StoreError> {
+    let ImportIdMaps {
+        folder_map,
+        conversation_map,
+        message_map,
+        run_map,
+    } = maps;
     if format_version < 8 {
         return Ok(());
     }
@@ -715,9 +725,7 @@ pub(super) fn import_sections(
             .optional()?;
         let may_run = current.as_deref().is_some_and(|s| s != "retired") || live_roots < 3;
         let state = if may_run { "paused" } else { "retired" };
-        if current.is_none() && state != "retired"
-            || current.as_deref() == Some("retired") && state != "retired"
-        {
+        if current.as_deref().is_none_or(|state| state == "retired") && may_run {
             live_roots += 1;
         }
         let retired_at = if state == "retired" { Some(now) } else { None };

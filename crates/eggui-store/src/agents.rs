@@ -30,6 +30,36 @@ pub const AGENT_RESTORE_REFUSED: &str =
     "A restored agent needs an active parent. Restore the parent agent first.";
 const MAX_AGENTS_PER_ROOT: i64 = 500;
 
+struct AgentMessageAnswerTarget {
+    from_agent_id: String,
+    to_agent_id: String,
+    group_id: Option<String>,
+    item_id: Option<String>,
+    kind: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FinishAgentWakeRequest {
+    pub id: String,
+    pub token: i64,
+    pub state: String,
+    pub run_id: Option<String>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub now: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateBlackboardEntryInput {
+    pub actor_agent_id: String,
+    pub entry_id: String,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub tags: String,
+    pub status: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentRecord {
     pub id: String,
@@ -1187,8 +1217,9 @@ impl Store {
         }
         self.call(move |connection| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let original: Option<(String,String,Option<String>,Option<String>,String)> = tx.query_row("SELECT from_agent_id,to_agent_id,group_id,item_id,kind FROM agent_messages WHERE id=?1 AND status='open'", [&message_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))).optional()?;
-            let Some((child_id, recipient, group_id, item_id, kind)) = original else { return Err(StoreError(STATE_INVALID.into())); };
+            let original: Option<AgentMessageAnswerTarget> = tx.query_row("SELECT from_agent_id,to_agent_id,group_id,item_id,kind FROM agent_messages WHERE id=?1 AND status='open'", [&message_id], |row| Ok(AgentMessageAnswerTarget { from_agent_id: row.get(0)?, to_agent_id: row.get(1)?, group_id: row.get(2)?, item_id: row.get(3)?, kind: row.get(4)? })).optional()?;
+            let Some(original) = original else { return Err(StoreError(STATE_INVALID.into())); };
+            let AgentMessageAnswerTarget { from_agent_id: child_id, to_agent_id: recipient, group_id, item_id, kind } = original;
             if recipient != parent_id || kind != "question" { return Err(StoreError(STATE_INVALID.into())); }
             let now = now_ms();
             tx.execute("UPDATE agent_messages SET status='answered',answered_at_ms=?2 WHERE id=?1 AND status='open'", params![message_id,now])?;
@@ -1301,14 +1332,17 @@ impl Store {
 
     pub async fn finish_agent_wake(
         &self,
-        id: String,
-        token: i64,
-        state: String,
-        run_id: Option<String>,
-        error_code: Option<String>,
-        error_message: Option<String>,
-        now: i64,
+        request: FinishAgentWakeRequest,
     ) -> Result<bool, StoreError> {
+        let FinishAgentWakeRequest {
+            id,
+            token,
+            state,
+            run_id,
+            error_code,
+            error_message,
+            now,
+        } = request;
         if !matches!(
             state.as_str(),
             "completed" | "failed" | "cancelled" | "skipped"
@@ -1387,9 +1421,9 @@ impl Store {
             if let Some(slot)=patch.slot_budget {
                 if let Some(parent)=old.parent_agent_id.as_deref(){check_slot_room(&tx,parent,Some(&id),slot+1)?;}
                 tx.execute("UPDATE agents SET slot_budget=?2,updated_at_ms=?3 WHERE id=?1",params![id,slot,now])?;
-                insert_lifecycle_event(&tx,&id,old.parent_agent_id.as_deref(),"slot_changed",Some(&old.state),Some(&old.state),Some("Agent slot allocation changed."),now)?;
+                insert_lifecycle_event(&tx, LifecycleEventInput { agent_id: &id, actor_agent_id: old.parent_agent_id.as_deref(), action: "slot_changed", from_state: Some(&old.state), to_state: Some(&old.state), body: Some("Agent slot allocation changed."), now })?;
             }
-            if patch.daily_token_budget.is_some_and(|budget|budget!=old.daily_token_budget){insert_lifecycle_event(&tx,&id,old.parent_agent_id.as_deref(),"budget_changed",Some(&old.state),Some(&old.state),Some("Agent token budget changed."),now)?;}
+            if patch.daily_token_budget.is_some_and(|budget|budget!=old.daily_token_budget){insert_lifecycle_event(&tx, LifecycleEventInput { agent_id: &id, actor_agent_id: old.parent_agent_id.as_deref(), action: "budget_changed", from_state: Some(&old.state), to_state: Some(&old.state), body: Some("Agent token budget changed."), now })?;}
             validate_slot_tree(&tx)?;
             validate_token_tree(&tx)?;
             let agent=tx.query_row(&format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1"),[&id],row_agent)?;
@@ -1407,7 +1441,7 @@ impl Store {
             if agent.kind=="main" {tx.execute("UPDATE bots SET state='paused',updated_at_ms=?2 WHERE id=?1 AND state='active'",params![agent.bot_id,now])?;}
             else {tx.execute("WITH RECURSIVE tree(id) AS (SELECT id FROM agents WHERE id=?1 UNION ALL SELECT a.id FROM agents a JOIN tree t ON a.parent_agent_id=t.id) UPDATE agents SET state='paused',updated_at_ms=?2 WHERE id IN (SELECT id FROM tree) AND state IN ('active','blocked','provisioning')",params![id,now])?;}
             let updated=tx.query_row(&format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1"),[&id],row_agent)?;
-            insert_lifecycle_event(&tx,&id,agent.parent_agent_id.as_deref(),"paused",Some(&agent.state),Some("paused"),None,now)?;
+            insert_lifecycle_event(&tx, LifecycleEventInput { agent_id: &id, actor_agent_id: agent.parent_agent_id.as_deref(), action: "paused", from_state: Some(&agent.state), to_state: Some("paused"), body: None, now })?;
             tx.commit()?;Ok(Some(updated))
         }).await
     }
@@ -1436,7 +1470,7 @@ impl Store {
             tx.execute("WITH RECURSIVE tree(id) AS (SELECT id FROM agents WHERE id=?1 UNION ALL SELECT a.id FROM agents a JOIN tree t ON a.parent_agent_id=t.id) UPDATE agent_wakes SET state='cancelled',finished_at_ms=?2,error_code='deleted',error_message='The agent was deleted.' WHERE agent_id IN (SELECT id FROM tree) AND state IN ('queued','claimed','running')",params![id,now])?;
             tx.execute("WITH RECURSIVE tree(id) AS (SELECT id FROM agents WHERE id=?1 UNION ALL SELECT a.id FROM agents a JOIN tree t ON a.parent_agent_id=t.id) UPDATE runs SET status='cancelled',updated_at_ms=?2 WHERE agent_id IN (SELECT id FROM tree) AND status IN ('queued','streaming')",params![id,now])?;
             tx.execute("WITH RECURSIVE tree(id) AS (SELECT id FROM agents WHERE id=?1 UNION ALL SELECT a.id FROM agents a JOIN tree t ON a.parent_agent_id=t.id) UPDATE agent_messages SET status='closed' WHERE status='open' AND (from_agent_id IN (SELECT id FROM tree) OR to_agent_id IN (SELECT id FROM tree))",[&id])?;
-            insert_lifecycle_event(&tx,&id,parent_id.as_deref(),"deleted",Some(&state),Some("deleted"),None,now)?;
+            insert_lifecycle_event(&tx, LifecycleEventInput { agent_id: &id, actor_agent_id: parent_id.as_deref(), action: "deleted", from_state: Some(&state), to_state: Some("deleted"), body: None, now })?;
             tx.execute("WITH RECURSIVE tree(id) AS (SELECT id FROM agents WHERE id=?1 UNION ALL SELECT a.id FROM agents a JOIN tree t ON a.parent_agent_id=t.id) DELETE FROM agent_notes WHERE author_agent_id IN (SELECT id FROM tree) OR subject_agent_id IN (SELECT id FROM tree)",[&id])?;
             for (_,conversation_id,folder_id) in resources {
                 if let Some(conversation_id)=conversation_id {tx.execute("DELETE FROM conversations WHERE id=?1",[conversation_id])?;}
@@ -3013,29 +3047,29 @@ mod tests {
         );
         assert!(
             store
-                .finish_agent_wake(
-                    wake.id.clone(),
-                    claimed_wake.lease_token,
-                    "completed".into(),
-                    None,
-                    None,
-                    None,
-                    now_ms()
-                )
+                .finish_agent_wake(FinishAgentWakeRequest {
+                    id: wake.id.clone(),
+                    token: claimed_wake.lease_token,
+                    state: "completed".into(),
+                    run_id: None,
+                    error_code: None,
+                    error_message: None,
+                    now: now_ms(),
+                })
                 .await
                 .unwrap()
         );
         assert!(
             !store
-                .finish_agent_wake(
-                    wake.id.clone(),
-                    claimed_wake.lease_token - 1,
-                    "failed".into(),
-                    None,
-                    None,
-                    None,
-                    now_ms()
-                )
+                .finish_agent_wake(FinishAgentWakeRequest {
+                    id: wake.id.clone(),
+                    token: claimed_wake.lease_token - 1,
+                    state: "failed".into(),
+                    run_id: None,
+                    error_code: None,
+                    error_message: None,
+                    now: now_ms(),
+                })
                 .await
                 .unwrap()
         );
@@ -3134,15 +3168,15 @@ mod tests {
         // The live run finishing must not consume the requeued work.
         assert!(
             !store
-                .finish_agent_wake(
-                    wake.id.clone(),
-                    claimed_wake.lease_token,
-                    "completed".into(),
-                    Some(run.id.clone()),
-                    None,
-                    None,
-                    now_ms(),
-                )
+                .finish_agent_wake(FinishAgentWakeRequest {
+                    id: wake.id.clone(),
+                    token: claimed_wake.lease_token,
+                    state: "completed".into(),
+                    run_id: Some(run.id.clone()),
+                    error_code: None,
+                    error_message: None,
+                    now: now_ms(),
+                })
                 .await
                 .unwrap(),
             "a queued wake is not settled by the run it used to own"
@@ -3207,15 +3241,15 @@ mod tests {
             .expect("the queued wake was claimed");
         assert!(
             store
-                .finish_agent_wake(
-                    wake.id.clone(),
-                    claimed_wake.lease_token,
-                    "completed".into(),
-                    None,
-                    None,
-                    None,
-                    now_ms(),
-                )
+                .finish_agent_wake(FinishAgentWakeRequest {
+                    id: wake.id.clone(),
+                    token: claimed_wake.lease_token,
+                    state: "completed".into(),
+                    run_id: None,
+                    error_code: None,
+                    error_message: None,
+                    now: now_ms(),
+                })
                 .await
                 .unwrap()
         );
@@ -3434,16 +3468,29 @@ fn remaining_agent_allowance(
         .max(0))
 }
 
+struct LifecycleEventInput<'a> {
+    agent_id: &'a str,
+    actor_agent_id: Option<&'a str>,
+    action: &'a str,
+    from_state: Option<&'a str>,
+    to_state: Option<&'a str>,
+    body: Option<&'a str>,
+    now: i64,
+}
+
 fn insert_lifecycle_event(
     tx: &Transaction<'_>,
-    agent_id: &str,
-    actor_agent_id: Option<&str>,
-    action: &str,
-    from_state: Option<&str>,
-    to_state: Option<&str>,
-    body: Option<&str>,
-    now: i64,
+    event: LifecycleEventInput<'_>,
 ) -> Result<(), StoreError> {
+    let LifecycleEventInput {
+        agent_id,
+        actor_agent_id,
+        action,
+        from_state,
+        to_state,
+        body,
+        now,
+    } = event;
     if body.is_some_and(|value| chars(value) > 2000) {
         return Err(StoreError(AGENT_INVALID.into()));
     }
@@ -3505,7 +3552,7 @@ impl Store {
             let changed=tx.execute("UPDATE agents SET slot_budget=?2,updated_at_ms=?3 WHERE id=?1 AND parent_agent_id=?4",params![child_agent_id,slot_budget,now,parent_agent_id])?;
             if changed!=1 { return Err(StoreError(SLOT_BUDGET_EXCEEDED.into())); }
             validate_slot_tree(&tx)?;
-            insert_lifecycle_event(&tx,&child_agent_id,Some(&parent_agent_id),"slot_changed",Some(&old.state),Some(&old.state),Some("Parent changed the child slot allocation."),now)?;
+            insert_lifecycle_event(&tx, LifecycleEventInput { agent_id: &child_agent_id, actor_agent_id: Some(&parent_agent_id), action: "slot_changed", from_state: Some(&old.state), to_state: Some(&old.state), body: Some("Parent changed the child slot allocation."), now })?;
             let updated=tx.query_row(&format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1"),[&child_agent_id],row_agent)?;
             tx.commit()?;
             Ok(Some(updated))
@@ -3531,7 +3578,7 @@ impl Store {
             let now=now_ms();
             tx.execute("UPDATE agents SET daily_token_budget=?2,updated_at_ms=?3 WHERE id=?1 AND parent_agent_id=?4",params![child_agent_id,daily_token_budget,now,parent_agent_id])?;
             validate_token_tree(&tx)?;
-            insert_lifecycle_event(&tx,&child_agent_id,Some(&parent_agent_id),"budget_changed",Some(&old.state),Some(&old.state),Some("Parent raised the child token budget."),now)?;
+            insert_lifecycle_event(&tx, LifecycleEventInput { agent_id: &child_agent_id, actor_agent_id: Some(&parent_agent_id), action: "budget_changed", from_state: Some(&old.state), to_state: Some(&old.state), body: Some("Parent raised the child token budget."), now })?;
             let updated=tx.query_row(&format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1"),[&child_agent_id],row_agent)?;
             tx.commit()?;
             Ok(Some(updated))
@@ -3623,7 +3670,7 @@ impl Store {
             validate_slot_tree(&tx)?;
             validate_token_tree(&tx)?;
             let updated=tx.query_row(&format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1"),[&id],row_agent)?;
-            insert_lifecycle_event(&tx,&id,old.parent_agent_id.as_deref(),"activated",Some(&old.state),Some("active"),None,now)?;
+            insert_lifecycle_event(&tx, LifecycleEventInput { agent_id: &id, actor_agent_id: old.parent_agent_id.as_deref(), action: "activated", from_state: Some(&old.state), to_state: Some("active"), body: None, now })?;
             tx.commit()?;
             Ok(Some(updated))
         }).await
@@ -3648,7 +3695,7 @@ impl Store {
             tx.execute("WITH RECURSIVE tree(id) AS (SELECT id FROM agents WHERE id=?1 UNION ALL SELECT a.id FROM agents a JOIN tree t ON a.parent_agent_id=t.id) UPDATE task_groups SET state='archived',updated_at_ms=?2 WHERE lead_agent_id IN (SELECT id FROM tree) AND state NOT IN ('done','archived','cancelled','failed')",params![id,now])?;
             tx.execute("WITH RECURSIVE tree(id) AS (SELECT id FROM agents WHERE id=?1 UNION ALL SELECT a.id FROM agents a JOIN tree t ON a.parent_agent_id=t.id) UPDATE agents SET state='archived',archived_at_ms=?2,updated_at_ms=?2 WHERE id IN (SELECT id FROM tree) AND state NOT IN ('retired','deleted')",params![id,now])?;
             let updated=tx.query_row(&format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1"),[&id],row_agent)?;
-            insert_lifecycle_event(&tx,&id,old.parent_agent_id.as_deref(),"archived",Some(&old.state),Some(&updated.state),None,now)?;
+            insert_lifecycle_event(&tx, LifecycleEventInput { agent_id: &id, actor_agent_id: old.parent_agent_id.as_deref(), action: "archived", from_state: Some(&old.state), to_state: Some(&updated.state), body: None, now })?;
             tx.commit()?;
             Ok(Some((updated,run_ids)))
         }).await
@@ -3726,7 +3773,7 @@ impl Store {
             validate_slot_tree(&tx)?;
             validate_token_tree(&tx)?;
             let updated=tx.query_row(&format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1"),[&id],row_agent)?;
-            insert_lifecycle_event(&tx,&id,current.parent_agent_id.as_deref(),"restored",Some(&original_state),Some(&updated.state),None,now)?;
+            insert_lifecycle_event(&tx, LifecycleEventInput { agent_id: &id, actor_agent_id: current.parent_agent_id.as_deref(), action: "restored", from_state: Some(&original_state), to_state: Some(&updated.state), body: None, now })?;
             tx.commit()?;
             Ok(Some(updated))
         }).await
@@ -3758,7 +3805,7 @@ impl Store {
             }
             tx.execute("INSERT INTO task_groups(id,lead_agent_id,parent_group_id,title,goal,state,priority,budget_tokens,spent_tokens,deadline_ms,repurposed_from_group_id,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,'active',3,?6,0,NULL,?7,?8,?8)",params![new_id,agent_id,old_group.as_ref().and_then(|group|group.parent_group_id.as_deref()),title.trim(),goal.trim(),budget_tokens,old_group.as_ref().map(|group|group.id.as_str()),now])?;
             insert_event(&tx,&new_id,None,Some(&agent_id),"created","Repurposed task group created.",now)?;
-            insert_lifecycle_event(&tx,&agent_id,lead.parent_agent_id.as_deref(),"repurposed",Some(&lead.state),Some(&lead.state),old_group.as_ref().map(|group|group.id.as_str()),now)?;
+            insert_lifecycle_event(&tx, LifecycleEventInput { agent_id: &agent_id, actor_agent_id: lead.parent_agent_id.as_deref(), action: "repurposed", from_state: Some(&lead.state), to_state: Some(&lead.state), body: old_group.as_ref().map(|group|group.id.as_str()), now })?;
             let group=tx.query_row(&format!("SELECT {GROUP_COLUMNS} FROM task_groups WHERE id=?1"),[&new_id],row_group)?;
             tx.commit()?;
             Ok(group)
@@ -3784,7 +3831,7 @@ impl Store {
             let now=now_ms();
             tx.execute("UPDATE task_groups SET lead_agent_id=?2,updated_at_ms=?3 WHERE id=?1",params![group.id,successor_agent_id,now])?;
             tx.execute("WITH RECURSIVE tree(id) AS (SELECT id FROM agents WHERE id=?1 UNION ALL SELECT a.id FROM agents a JOIN tree t ON a.parent_agent_id=t.id) UPDATE agents SET state='paused',superseded_by=CASE WHEN id=?1 THEN ?2 ELSE superseded_by END,updated_at_ms=?3 WHERE id IN (SELECT id FROM tree) AND state IN ('active','blocked','provisioning')",params![agent_id,successor_agent_id,now])?;
-            insert_lifecycle_event(&tx,&agent_id,old.parent_agent_id.as_deref(),"superseded",Some(&old.state),Some("paused"),Some(&successor_agent_id),now)?;
+            insert_lifecycle_event(&tx, LifecycleEventInput { agent_id: &agent_id, actor_agent_id: old.parent_agent_id.as_deref(), action: "superseded", from_state: Some(&old.state), to_state: Some("paused"), body: Some(&successor_agent_id), now })?;
             let updated=tx.query_row(&format!("SELECT {GROUP_COLUMNS} FROM task_groups WHERE id=?1"),[&group.id],row_group)?;
             tx.commit()?;
             Ok(Some(updated))
@@ -3820,7 +3867,7 @@ impl Store {
             if count>MAX_AGENTS_PER_ROOT {return Err(StoreError(AGENT_LIMIT_REACHED.into()));}
             validate_slot_tree(&tx)?;
             validate_token_tree(&tx)?;
-            insert_lifecycle_event(&tx,&agent_id,old.parent_agent_id.as_deref(),"moved",Some(&old.state),Some(&old.state),Some(&new_parent_agent_id),now)?;
+            insert_lifecycle_event(&tx, LifecycleEventInput { agent_id: &agent_id, actor_agent_id: old.parent_agent_id.as_deref(), action: "moved", from_state: Some(&old.state), to_state: Some(&old.state), body: Some(&new_parent_agent_id), now })?;
             let updated=tx.query_row(&format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1"),[&agent_id],row_agent)?;
             tx.commit()?;
             Ok(Some(updated))
@@ -3981,14 +4028,17 @@ impl Store {
 
     pub async fn update_blackboard_entry(
         &self,
-        actor_agent_id: String,
-        entry_id: String,
-        kind: String,
-        title: String,
-        body: String,
-        tags: String,
-        status: String,
+        input: UpdateBlackboardEntryInput,
     ) -> Result<Option<BlackboardEntryRecord>, StoreError> {
+        let UpdateBlackboardEntryInput {
+            actor_agent_id,
+            entry_id,
+            kind,
+            title,
+            body,
+            tags,
+            status,
+        } = input;
         if !matches!(
             kind.as_str(),
             "finding" | "claim" | "decision" | "question" | "artifact" | "status"
@@ -4631,15 +4681,15 @@ mod a004_tests {
         assert!(view[0].body.len() < 8_000);
         assert!(
             store
-                .update_blackboard_entry(
-                    lead.id.clone(),
-                    entry.id.clone(),
-                    "finding".into(),
-                    "Resolved".into(),
-                    "Bounded result".into(),
-                    "".into(),
-                    "resolved".into()
-                )
+                .update_blackboard_entry(UpdateBlackboardEntryInput {
+                    actor_agent_id: lead.id.clone(),
+                    entry_id: entry.id.clone(),
+                    kind: "finding".into(),
+                    title: "Resolved".into(),
+                    body: "Bounded result".into(),
+                    tags: "".into(),
+                    status: "resolved".into(),
+                })
                 .await
                 .unwrap()
                 .is_some()

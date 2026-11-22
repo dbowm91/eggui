@@ -54,6 +54,43 @@ pub struct BotMcpAuditRecord {
     pub created_at_ms: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct BotMcpApprovalRequest {
+    pub bot_id: String,
+    pub server_id: String,
+    pub tool_name: String,
+    pub metadata_hash: String,
+    pub arguments_json: String,
+    pub arguments_hash: String,
+    pub run_id: String,
+    pub now_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct BotMcpAuditRequest {
+    pub bot_id: String,
+    pub server_id: Option<String>,
+    pub tool_name: String,
+    pub arguments_hash: Option<String>,
+    pub run_id: Option<String>,
+    pub decision: String,
+    pub reason: String,
+    pub now_ms: i64,
+}
+
+struct AuditInsert<'a> {
+    bot_id: &'a str,
+    server_id: Option<&'a str>,
+    tool_name: &'a str,
+    arguments_hash: Option<&'a str>,
+    run_id: Option<&'a str>,
+    approval_id: Option<&'a str>,
+    decision: &'a str,
+    reason: &'a str,
+    now_ms: i64,
+}
+
 impl Store {
     pub async fn bot_capabilities_paused(&self, bot_id: String) -> Result<bool, StoreError> {
         self.call(move |connection| {
@@ -83,9 +120,12 @@ impl Store {
             if paused {
                 revoke_pending_tx(&tx, Some(&bot_id), None, None, now_ms, "capabilities_paused")?;
             }
-            insert_audit(&tx, &bot_id, None, "*", None, None, None,
-                if paused { "revoked" } else { "allowed" },
-                if paused { "capabilities_paused" } else { "capabilities_resumed" }, now_ms)?;
+            insert_audit(&tx, AuditInsert {
+                bot_id: &bot_id, server_id: None, tool_name: "*", arguments_hash: None,
+                run_id: None, approval_id: None,
+                decision: if paused { "revoked" } else { "allowed" },
+                reason: if paused { "capabilities_paused" } else { "capabilities_resumed" }, now_ms,
+            })?;
             tx.commit()?;
             Ok(())
         }).await
@@ -137,7 +177,7 @@ impl Store {
             let id = Uuid::new_v4().to_string();
             tx.execute("INSERT INTO bot_mcp_tool_grants(id,bot_id,server_id,tool_name,metadata_hash,granted_at_ms,revoked_at_ms) VALUES(?1,?2,?3,?4,?5,?6,NULL) ON CONFLICT(bot_id,server_id,tool_name,metadata_hash) DO UPDATE SET granted_at_ms=excluded.granted_at_ms,revoked_at_ms=NULL", params![id,bot_id,server_id,tool_name,metadata_hash,now_ms])?;
             let grant = tx.query_row("SELECT id,bot_id,server_id,tool_name,metadata_hash,granted_at_ms,revoked_at_ms FROM bot_mcp_tool_grants WHERE bot_id=?1 AND server_id=?2 AND tool_name=?3 AND metadata_hash=?4", params![bot_id,server_id,tool_name,metadata_hash], row_grant)?;
-            insert_audit(&tx,&bot_id,Some(&server_id),&tool_name,None,None,None,"allowed","owner_granted",now_ms)?;
+            insert_audit(&tx, AuditInsert { bot_id: &bot_id, server_id: Some(&server_id), tool_name: &tool_name, arguments_hash: None, run_id: None, approval_id: None, decision: "allowed", reason: "owner_granted", now_ms })?;
             tx.commit()?;
             Ok(grant)
         }).await
@@ -156,7 +196,7 @@ impl Store {
             if grant.revoked_at_ms.is_some() { return Ok(false); }
             tx.execute("UPDATE bot_mcp_tool_grants SET revoked_at_ms=?3 WHERE bot_id=?1 AND id=?2 AND revoked_at_ms IS NULL", params![bot_id,grant_id,now_ms])?;
             revoke_pending_tx(&tx,Some(&bot_id),Some(&grant.server_id),Some(&grant.tool_name),now_ms,"grant_revoked")?;
-            insert_audit(&tx,&bot_id,Some(&grant.server_id),&grant.tool_name,None,None,None,"revoked","grant_revoked",now_ms)?;
+            insert_audit(&tx, AuditInsert { bot_id: &bot_id, server_id: Some(&grant.server_id), tool_name: &grant.tool_name, arguments_hash: None, run_id: None, approval_id: None, decision: "revoked", reason: "grant_revoked", now_ms })?;
             tx.commit()?;
             Ok(true)
         }).await
@@ -164,16 +204,19 @@ impl Store {
 
     pub async fn request_bot_mcp_approval(
         &self,
-        bot_id: String,
-        server_id: String,
-        tool_name: String,
-        metadata_hash: String,
-        arguments_json: String,
-        arguments_hash: String,
-        run_id: String,
-        now_ms: i64,
-        expires_at_ms: i64,
+        request: BotMcpApprovalRequest,
     ) -> Result<BotMcpApproval, StoreError> {
+        let BotMcpApprovalRequest {
+            bot_id,
+            server_id,
+            tool_name,
+            metadata_hash,
+            arguments_json,
+            arguments_hash,
+            run_id,
+            now_ms,
+            expires_at_ms,
+        } = request;
         validate_mcp_server_id(&server_id)?;
         validate_mcp_tool_name(&tool_name)?;
         validate_hash(&metadata_hash)?;
@@ -202,7 +245,7 @@ impl Store {
             if pending >= BOT_MCP_APPROVAL_LIMIT { return Err(StoreError("This bot already has too many pending MCP approvals.".into())); }
             let id=Uuid::new_v4().to_string();
             tx.execute("INSERT INTO bot_mcp_approvals(id,bot_id,server_id,tool_name,metadata_hash,arguments_json,arguments_hash,requesting_run_id,status,created_at_ms,expires_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'pending',?9,?10)", params![id,bot_id,server_id,tool_name,metadata_hash,arguments_json,arguments_hash,run_id,now_ms,expires_at_ms])?;
-            insert_audit(&tx,&bot_id,Some(&server_id),&tool_name,Some(&arguments_hash),Some(&run_id),Some(&id),"denied","approval_required",now_ms)?;
+            insert_audit(&tx, AuditInsert { bot_id: &bot_id, server_id: Some(&server_id), tool_name: &tool_name, arguments_hash: Some(&arguments_hash), run_id: Some(&run_id), approval_id: Some(&id), decision: "denied", reason: "approval_required", now_ms })?;
             let approval=tx.query_row("SELECT id,bot_id,server_id,tool_name,metadata_hash,arguments_json,arguments_hash,requesting_run_id,status,created_at_ms,expires_at_ms FROM bot_mcp_approvals WHERE id=?1", [&id], row_approval)?;
             tx.commit()?;
             Ok(approval)
@@ -260,7 +303,7 @@ impl Store {
             let decision=if expires<=now_ms {"expired"} else {"denied"};
             let reason=if expires<=now_ms {"approval_expired"} else {"owner_denied"};
             tx.execute("UPDATE bot_mcp_approvals SET status=?3,arguments_json=NULL,resolved_at_ms=?4 WHERE bot_id=?1 AND id=?2 AND status='pending'",params![bot_id,approval_id,decision,now_ms])?;
-            insert_audit(&tx,&bot_id,Some(&server),&tool,Some(&hash),Some(&run),Some(&approval_id),decision,reason,now_ms)?;
+            insert_audit(&tx, AuditInsert { bot_id: &bot_id, server_id: Some(&server), tool_name: &tool, arguments_hash: Some(&hash), run_id: Some(&run), approval_id: Some(&approval_id), decision, reason, now_ms })?;
             tx.commit()?;
             Ok(true)
         }).await
@@ -283,7 +326,7 @@ impl Store {
             let Some(raw)=raw else { return Err(StoreError(BOT_MCP_APPROVAL_INVALID.into())); };
             if raw.expires_at_ms<=now_ms {
                 tx.execute("UPDATE bot_mcp_approvals SET status='expired',arguments_json=NULL,resolved_at_ms=?3 WHERE bot_id=?1 AND id=?2 AND status='pending'",params![bot_id,approval_id,now_ms])?;
-                insert_audit(&tx,&bot_id,Some(&raw.server_id),&raw.tool_name,Some(&raw.arguments_hash),Some(&raw.requesting_run_id),Some(&approval_id),"expired","approval_expired",now_ms)?;
+                insert_audit(&tx, AuditInsert { bot_id: &bot_id, server_id: Some(&raw.server_id), tool_name: &raw.tool_name, arguments_hash: Some(&raw.arguments_hash), run_id: Some(&raw.requesting_run_id), approval_id: Some(&approval_id), decision: "expired", reason: "approval_expired", now_ms })?;
                 tx.commit()?;
                 return Err(StoreError(BOT_MCP_APPROVAL_INVALID.into()));
             }
@@ -291,7 +334,7 @@ impl Store {
             let live: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM bots b JOIN bot_capability_settings s ON s.bot_id=b.id JOIN bot_mcp_tool_grants g ON g.bot_id=b.id JOIN mcp_tool_metadata m ON m.server_id=g.server_id AND m.tool_name=g.tool_name WHERE b.id=?1 AND b.state<>'retired' AND s.capabilities_paused=0 AND g.server_id=?2 AND g.tool_name=?3 AND g.metadata_hash=?4 AND g.revoked_at_ms IS NULL AND m.metadata_hash=?4 AND m.approved_at_ms IS NOT NULL AND m.disabled_at_ms IS NULL)",params![bot_id,raw.server_id,raw.tool_name,raw.metadata_hash],|r|r.get(0))?;
             if !live || raw.arguments_hash!=expected_hash || actual_hash!=expected_hash {
                 tx.execute("UPDATE bot_mcp_approvals SET status='revoked',arguments_json=NULL,resolved_at_ms=?3 WHERE bot_id=?1 AND id=?2 AND status='pending'",params![bot_id,approval_id,now_ms])?;
-                insert_audit(&tx,&bot_id,Some(&raw.server_id),&raw.tool_name,Some(&raw.arguments_hash),Some(&raw.requesting_run_id),Some(&approval_id),"revoked","grant_or_arguments_changed",now_ms)?;
+                insert_audit(&tx, AuditInsert { bot_id: &bot_id, server_id: Some(&raw.server_id), tool_name: &raw.tool_name, arguments_hash: Some(&raw.arguments_hash), run_id: Some(&raw.requesting_run_id), approval_id: Some(&approval_id), decision: "revoked", reason: "grant_or_arguments_changed", now_ms })?;
                 tx.commit()?;
                 return Err(StoreError(BOT_MCP_APPROVAL_INVALID.into()));
             }
@@ -300,7 +343,7 @@ impl Store {
             let args:serde_json::Value=serde_json::from_str(&raw.arguments_json).map_err(|error|StoreError(format!("Invalid pending bot MCP arguments: {error}")))?;
             let updated=tx.execute("UPDATE bot_mcp_approvals SET status='consumed',arguments_json=NULL,resolved_at_ms=?3,consumed_at_ms=?3 WHERE bot_id=?1 AND id=?2 AND status='pending' AND expires_at_ms>?3 AND arguments_hash=?4",params![bot_id,approval_id,now_ms,expected_hash])?;
             if updated!=1 { return Err(StoreError(BOT_MCP_APPROVAL_INVALID.into())); }
-            insert_audit(&tx,&bot_id,Some(&raw.server_id),&raw.tool_name,Some(&raw.arguments_hash),Some(&raw.requesting_run_id),Some(&approval_id),"allowed","owner_approved",now_ms)?;
+            insert_audit(&tx, AuditInsert { bot_id: &bot_id, server_id: Some(&raw.server_id), tool_name: &raw.tool_name, arguments_hash: Some(&raw.arguments_hash), run_id: Some(&raw.requesting_run_id), approval_id: Some(&approval_id), decision: "allowed", reason: "owner_approved", now_ms })?;
             tx.commit()?;
             Ok(BotMcpApproval{id:raw.id,bot_id:raw.bot_id,server_id:raw.server_id,tool_name:raw.tool_name,metadata_hash:raw.metadata_hash,arguments:args,arguments_hash:raw.arguments_hash,requesting_run_id:raw.requesting_run_id,status:"consumed".into(),created_at_ms:raw.created_at_ms,expires_at_ms:raw.expires_at_ms})
         }).await
@@ -495,30 +538,35 @@ impl Store {
 
     pub async fn record_bot_mcp_audit(
         &self,
-        bot_id: String,
-        server_id: Option<String>,
-        tool_name: String,
-        arguments_hash: Option<String>,
-        run_id: Option<String>,
-        decision: String,
-        reason: String,
-        now_ms: i64,
+        request: BotMcpAuditRequest,
     ) -> Result<(), StoreError> {
+        let BotMcpAuditRequest {
+            bot_id,
+            server_id,
+            tool_name,
+            arguments_hash,
+            run_id,
+            decision,
+            reason,
+            now_ms,
+        } = request;
         if !["allowed", "denied", "expired", "revoked"].contains(&decision.as_str()) {
             return Err(StoreError("Invalid bot MCP audit decision.".into()));
         }
         self.call(move |connection| {
             insert_audit(
                 connection,
-                &bot_id,
-                server_id.as_deref(),
-                &tool_name,
-                arguments_hash.as_deref(),
-                run_id.as_deref(),
-                None,
-                &decision,
-                &reason,
-                now_ms,
+                AuditInsert {
+                    bot_id: &bot_id,
+                    server_id: server_id.as_deref(),
+                    tool_name: &tool_name,
+                    arguments_hash: arguments_hash.as_deref(),
+                    run_id: run_id.as_deref(),
+                    approval_id: None,
+                    decision: &decision,
+                    reason: &reason,
+                    now_ms,
+                },
             )?;
             Ok(())
         })
@@ -541,19 +589,8 @@ fn active_grant(
 ) -> rusqlite::Result<bool> {
     connection.query_row("SELECT EXISTS(SELECT 1 FROM bot_mcp_tool_grants g JOIN mcp_tool_metadata m ON m.server_id=g.server_id AND m.tool_name=g.tool_name JOIN bot_capability_settings s ON s.bot_id=g.bot_id WHERE g.bot_id=?1 AND g.server_id=?2 AND g.tool_name=?3 AND g.metadata_hash=?4 AND g.revoked_at_ms IS NULL AND s.capabilities_paused=0 AND m.metadata_hash=?4 AND m.approved_at_ms IS NOT NULL AND m.disabled_at_ms IS NULL)",params![bot_id,server_id,tool_name,metadata_hash],|r|r.get(0))
 }
-fn insert_audit(
-    connection: &Connection,
-    bot_id: &str,
-    server_id: Option<&str>,
-    tool_name: &str,
-    arguments_hash: Option<&str>,
-    run_id: Option<&str>,
-    approval_id: Option<&str>,
-    decision: &str,
-    reason: &str,
-    now_ms: i64,
-) -> rusqlite::Result<()> {
-    connection.execute("INSERT INTO bot_mcp_audit(bot_id,capability,server_id,tool_name,arguments_hash,run_id,approval_id,decision,reason,created_at_ms) VALUES(?1,'mcp.invoke',?2,?3,?4,?5,?6,?7,?8,?9)",params![bot_id,server_id,tool_name,arguments_hash,run_id,approval_id,decision,reason,now_ms])?;
+fn insert_audit(connection: &Connection, audit: AuditInsert<'_>) -> rusqlite::Result<()> {
+    connection.execute("INSERT INTO bot_mcp_audit(bot_id,capability,server_id,tool_name,arguments_hash,run_id,approval_id,decision,reason,created_at_ms) VALUES(?1,'mcp.invoke',?2,?3,?4,?5,?6,?7,?8,?9)",params![audit.bot_id,audit.server_id,audit.tool_name,audit.arguments_hash,audit.run_id,audit.approval_id,audit.decision,audit.reason,audit.now_ms])?;
     Ok(())
 }
 fn revoke_pending_tx(
@@ -704,34 +741,34 @@ mod tests {
         for index in 0..BOT_MCP_APPROVAL_LIMIT {
             let now = 1_000 + index;
             store
-                .request_bot_mcp_approval(
-                    bot_id.clone(),
-                    "server".into(),
-                    "write".into(),
-                    metadata_hash.clone(),
-                    arguments_json.clone(),
-                    arguments_hash.clone(),
-                    format!("run-{index}"),
-                    now,
-                    2_000,
-                )
+                .request_bot_mcp_approval(BotMcpApprovalRequest {
+                    bot_id: bot_id.clone(),
+                    server_id: "server".into(),
+                    tool_name: "write".into(),
+                    metadata_hash: metadata_hash.clone(),
+                    arguments_json: arguments_json.clone(),
+                    arguments_hash: arguments_hash.clone(),
+                    run_id: format!("run-{index}"),
+                    now_ms: now,
+                    expires_at_ms: 2_000,
+                })
                 .await
                 .unwrap();
         }
 
         let now = 2_001;
         store
-            .request_bot_mcp_approval(
-                bot_id.clone(),
-                "server".into(),
-                "write".into(),
+            .request_bot_mcp_approval(BotMcpApprovalRequest {
+                bot_id: bot_id.clone(),
+                server_id: "server".into(),
+                tool_name: "write".into(),
                 metadata_hash,
                 arguments_json,
                 arguments_hash,
-                "new-run".into(),
-                now,
-                now + BOT_MCP_APPROVAL_TTL_MS,
-            )
+                run_id: "new-run".into(),
+                now_ms: now,
+                expires_at_ms: now + BOT_MCP_APPROVAL_TTL_MS,
+            })
             .await
             .unwrap();
         let approvals = store
@@ -793,17 +830,17 @@ mod tests {
                 .await
                 .unwrap();
             store
-                .request_bot_mcp_approval(
-                    bot_id.clone(),
-                    "server".into(),
-                    "write".into(),
-                    metadata_hash.clone(),
-                    arguments_json.clone(),
-                    arguments_hash.clone(),
-                    format!("run-{bot_id}"),
-                    4,
-                    4 + BOT_MCP_APPROVAL_TTL_MS,
-                )
+                .request_bot_mcp_approval(BotMcpApprovalRequest {
+                    bot_id: bot_id.clone(),
+                    server_id: "server".into(),
+                    tool_name: "write".into(),
+                    metadata_hash: metadata_hash.clone(),
+                    arguments_json: arguments_json.clone(),
+                    arguments_hash: arguments_hash.clone(),
+                    run_id: format!("run-{bot_id}"),
+                    now_ms: 4,
+                    expires_at_ms: 4 + BOT_MCP_APPROVAL_TTL_MS,
+                })
                 .await
                 .unwrap();
         }

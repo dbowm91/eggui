@@ -139,19 +139,34 @@ fn bounded_text(value: &str, limit: usize) -> String {
     value[..end].to_owned()
 }
 
-/// Writes deterministic events only for live persistent agents with their own folder.
-pub(super) fn insert_agent_episode(
-    transaction: &Transaction<'_>,
-    agent_id: &str,
-    source: &str,
-    source_id: &str,
-    group_id: Option<&str>,
-    title: &str,
-    summary: &str,
+struct AgentEpisodeInput<'a> {
+    agent_id: &'a str,
+    source: &'a str,
+    source_id: &'a str,
+    group_id: Option<&'a str>,
+    title: &'a str,
+    summary: &'a str,
     started_at_ms: i64,
     ended_at_ms: i64,
-    through_message_id: Option<&str>,
+    through_message_id: Option<&'a str>,
+}
+
+/// Writes deterministic events only for live persistent agents with their own folder.
+fn insert_agent_episode(
+    transaction: &Transaction<'_>,
+    input: AgentEpisodeInput<'_>,
 ) -> rusqlite::Result<bool> {
+    let AgentEpisodeInput {
+        agent_id,
+        source,
+        source_id,
+        group_id,
+        title,
+        summary,
+        started_at_ms,
+        ended_at_ms,
+        through_message_id,
+    } = input;
     let ownership = transaction.query_row(
         "SELECT a.lifetime,a.state,a.superseded_by,COALESCE(a.folder_id,bf.id),COALESCE(a.conversation_id,b.conversation_id)
          FROM agents a LEFT JOIN bots b ON b.id=a.bot_id LEFT JOIN folders bf ON bf.bot_id=b.id WHERE a.id=?1",
@@ -210,15 +225,17 @@ pub(super) fn insert_task_episode(
     };
     insert_agent_episode(
         transaction,
-        &agent_id,
-        "task",
-        item_id,
-        Some(&group_id),
-        &title,
-        &body,
-        started_at_ms,
-        now,
-        None,
+        AgentEpisodeInput {
+            agent_id: &agent_id,
+            source: "task",
+            source_id: item_id,
+            group_id: Some(&group_id),
+            title: &title,
+            summary: &body,
+            started_at_ms,
+            ended_at_ms: now,
+            through_message_id: None,
+        },
     )
 }
 
@@ -252,15 +269,17 @@ pub(super) fn insert_wake_episode(
     let summary = format!("Wake completed. Trigger: {}", reason.trim());
     insert_agent_episode(
         transaction,
-        &agent_id,
-        "wake",
-        wake_id,
-        None,
-        &title,
-        &summary,
-        started_at_ms.unwrap_or(created_at_ms),
-        now,
-        None,
+        AgentEpisodeInput {
+            agent_id: &agent_id,
+            source: "wake",
+            source_id: wake_id,
+            group_id: None,
+            title: &title,
+            summary: &summary,
+            started_at_ms: started_at_ms.unwrap_or(created_at_ms),
+            ended_at_ms: now,
+            through_message_id: None,
+        },
     )
 }
 
@@ -284,15 +303,17 @@ pub(super) fn upsert_conversation_node(
     let id = format!("summary:conversation:{agent_id}:{conversation_id}:{branch_id}");
     upsert_summary_node(
         transaction,
-        &id,
-        &agent_id,
-        &folder_id,
-        None,
-        1,
-        title,
-        summary,
-        through_message_id,
-        now,
+        SummaryNodeInput {
+            id: &id,
+            agent_id: &agent_id,
+            folder_id: &folder_id,
+            parent_id: None,
+            level: 1,
+            title,
+            summary,
+            through_message_id,
+            now,
+        },
     )
 }
 
@@ -317,30 +338,47 @@ pub(super) fn upsert_project_node(
     let id = format!("summary:project:{agent_id}:{folder_id}");
     upsert_summary_node(
         transaction,
-        &id,
-        &agent_id,
-        folder_id,
-        parent_id.as_deref(),
-        2,
-        "Project summary",
-        summary,
-        None,
-        now,
+        SummaryNodeInput {
+            id: &id,
+            agent_id: &agent_id,
+            folder_id,
+            parent_id: parent_id.as_deref(),
+            level: 2,
+            title: "Project summary",
+            summary,
+            through_message_id: None,
+            now,
+        },
     )
+}
+
+struct SummaryNodeInput<'a> {
+    id: &'a str,
+    agent_id: &'a str,
+    folder_id: &'a str,
+    parent_id: Option<&'a str>,
+    level: i64,
+    title: &'a str,
+    summary: &'a str,
+    through_message_id: Option<&'a str>,
+    now: i64,
 }
 
 fn upsert_summary_node(
     transaction: &Transaction<'_>,
-    id: &str,
-    agent_id: &str,
-    folder_id: &str,
-    parent_id: Option<&str>,
-    level: i64,
-    title: &str,
-    summary: &str,
-    through_message_id: Option<&str>,
-    now: i64,
+    input: SummaryNodeInput<'_>,
 ) -> rusqlite::Result<()> {
+    let SummaryNodeInput {
+        id,
+        agent_id,
+        folder_id,
+        parent_id,
+        level,
+        title,
+        summary,
+        through_message_id,
+        now,
+    } = input;
     let title = bounded_text(title.trim(), 200);
     let summary = bounded_text(summary.trim(), 4096);
     if title.is_empty() || summary.is_empty() {
@@ -441,15 +479,17 @@ pub(super) fn insert_chat_episode(
     let title = format!("Large chat run: {conversation_title}");
     insert_agent_episode(
         transaction,
-        &agent_id,
-        "chat",
-        run_id,
-        None,
-        &title,
-        &summary,
-        started_at_ms,
-        now,
-        through_message_id.as_deref(),
+        AgentEpisodeInput {
+            agent_id: &agent_id,
+            source: "chat",
+            source_id: run_id,
+            group_id: None,
+            title: &title,
+            summary: &summary,
+            started_at_ms,
+            ended_at_ms: now,
+            through_message_id: through_message_id.as_deref(),
+        },
     )
 }
 
@@ -579,8 +619,8 @@ mod tests {
             let id=lead.id.clone();
             move |connection| {
                 let tx=connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let first=insert_agent_episode(&tx,&id,"task","item-1",None,"Finished task",&"x".repeat(5000),10,20,None)?;
-                let second=insert_agent_episode(&tx,&id,"task","item-1",None,"Finished task","retry",10,20,None)?;
+                let first=insert_agent_episode(&tx,AgentEpisodeInput{agent_id:&id,source:"task",source_id:"item-1",group_id:None,title:"Finished task",summary:&"x".repeat(5000),started_at_ms:10,ended_at_ms:20,through_message_id:None})?;
+                let second=insert_agent_episode(&tx,AgentEpisodeInput{agent_id:&id,source:"task",source_id:"item-1",group_id:None,title:"Finished task",summary:"retry",started_at_ms:10,ended_at_ms:20,through_message_id:None})?;
                 tx.execute("INSERT INTO memory_embeddings(kind,ref_id,model,dim,vector,created_at_ms) VALUES('episode',?1,'test-model',8,?2,20)",params![format!("episode:{id}:task:item-1"),vec![0_u8;32]])?;
                 tx.commit()?;
                 Ok((first,second))

@@ -1,6 +1,6 @@
 # Client API M001 — Shared contract and schema
 
-Status: **closed with known limits**; see [closure record](../../closure/client-api/001-status.md). [ADR-0029](../../adrs/ADR-0029-local-frontend-client-contract.md) accepted 2026-11-21. No web UI or admission change.
+Status: **closed**; see [closure record](../../closure/client-api/001-status.md). [ADR-0029](../../adrs/ADR-0029-local-frontend-client-contract.md) accepted 2026-11-21. No web UI or admission change.
 
 Repository baseline: `4abd0c9ac33e9f5d2b68ab4d592b5b14bf1a6334`. The production route table and the hand-written client are the contract to freeze. Do not reformat unrelated files. `crates/eggui-integrations/src/openai.rs` has pre-existing formatting drift; leave it.
 

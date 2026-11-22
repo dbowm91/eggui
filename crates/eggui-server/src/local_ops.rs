@@ -1306,17 +1306,17 @@ mod tests {
         let args = serde_json::json!({"text":"backup-only argument"});
         let (args_json, args_hash) = crate::mcp::canonical_arguments(&args);
         store
-            .request_bot_mcp_approval(
-                bot_id.clone(),
-                "bot-server".into(),
-                "write".into(),
+            .request_bot_mcp_approval(eggui_store::BotMcpApprovalRequest {
+                bot_id: bot_id.clone(),
+                server_id: "bot-server".into(),
+                tool_name: "write".into(),
                 metadata_hash,
-                args_json,
-                args_hash,
-                "backup-run".into(),
-                6,
-                6 + eggui_store::BOT_MCP_APPROVAL_TTL_MS,
-            )
+                arguments_json: args_json,
+                arguments_hash: args_hash,
+                run_id: "backup-run".into(),
+                now_ms: 6,
+                expires_at_ms: 6 + eggui_store::BOT_MCP_APPROVAL_TTL_MS,
+            })
             .await
             .unwrap();
         assert_eq!(
@@ -1345,15 +1345,15 @@ mod tests {
             .agent
             .id;
         store
-            .create_agent_grant(
-                root_agent_id.clone(),
-                "mcp_server:agent-server".into(),
-                serde_json::json!({}),
-                None,
-                None,
-                true,
-                7,
-            )
+            .create_agent_grant(eggui_store::AgentGrantRequest {
+                agent_id: root_agent_id.clone(),
+                capability: "mcp_server:agent-server".into(),
+                scope: serde_json::json!({}),
+                grantor_agent_id: None,
+                expires_at_ms: None,
+                owner_configured: true,
+                now: 7,
+            })
             .await
             .unwrap();
         store

@@ -553,16 +553,16 @@ pub(crate) async fn approve_invocation(
     if !still_granted {
         let _ = state
             .store
-            .record_bot_mcp_audit(
-                id,
-                Some(approval.server_id),
-                approval.tool_name,
-                Some(approval.arguments_hash),
-                Some(approval.requesting_run_id),
-                "revoked".into(),
-                "switch_or_grant_changed_after_approval".into(),
-                mcp::now_ms(),
-            )
+            .record_bot_mcp_audit(eggui_store::BotMcpAuditRequest {
+                bot_id: id,
+                server_id: Some(approval.server_id),
+                tool_name: approval.tool_name,
+                arguments_hash: Some(approval.arguments_hash),
+                run_id: Some(approval.requesting_run_id),
+                decision: "revoked".into(),
+                reason: "switch_or_grant_changed_after_approval".into(),
+                now_ms: mcp::now_ms(),
+            })
             .await;
         return api_error(
             StatusCode::CONFLICT,
@@ -625,16 +625,16 @@ pub(crate) async fn request_invocation_approval(
     let now = mcp::now_ms();
     state
         .store
-        .request_bot_mcp_approval(
-            bot_id.to_owned(),
-            tool.server_id.clone(),
-            tool.tool_name.clone(),
-            tool.metadata_hash.clone(),
+        .request_bot_mcp_approval(eggui_store::BotMcpApprovalRequest {
+            bot_id: bot_id.to_owned(),
+            server_id: tool.server_id.clone(),
+            tool_name: tool.tool_name.clone(),
+            metadata_hash: tool.metadata_hash.clone(),
             arguments_json,
             arguments_hash,
-            run_id.to_owned(),
-            now,
-            now + eggui_store::BOT_MCP_APPROVAL_TTL_MS,
-        )
+            run_id: run_id.to_owned(),
+            now_ms: now,
+            expires_at_ms: now + eggui_store::BOT_MCP_APPROVAL_TTL_MS,
+        })
         .await
 }

@@ -6672,18 +6672,17 @@ async fn append_run_event(state: &AppState, event: GenerationEvent) -> Result<()
         .await
         .map(|_| state.event_notify.notify_waiters())
         .map_err(|_| ())?;
-    if let Some((run_id, call_index, input_tokens, output_tokens)) = agent_usage {
-        if let Err(error) = state
+    if let Some((run_id, call_index, input_tokens, output_tokens)) = agent_usage
+        && let Err(error) = state
             .store
             .charge_agent_usage(run_id, call_index, input_tokens, output_tokens)
             .await
-        {
-            tracing::warn!(%error, "Agent usage could not be charged; reconciliation will retry.");
-        }
+    {
+        tracing::warn!(%error, "Agent usage could not be charged; reconciliation will retry.");
     }
     if let Some((run_id, kind)) = terminal_wake {
         bots::wakes::finish_for_run(state, &run_id, &kind).await;
-        agents::reconcile(&state).await;
+        agents::reconcile(state).await;
     }
     if let Some(run_id) = completed_run {
         // The cards are committed with the message above. This flush is the
@@ -11280,16 +11279,16 @@ async fn handle_mcp_tool(
         if let Some(bot_id) = tools.bot_id.as_deref() {
             let _ = state
                 .store
-                .record_bot_mcp_audit(
-                    bot_id.to_owned(),
-                    None,
-                    call.name.clone(),
-                    None,
-                    Some(run.id.clone()),
-                    "denied".into(),
-                    "global_kill_switch".into(),
-                    mcp::now_ms(),
-                )
+                .record_bot_mcp_audit(eggui_store::BotMcpAuditRequest {
+                    bot_id: bot_id.to_owned(),
+                    server_id: None,
+                    tool_name: call.name.clone(),
+                    arguments_hash: None,
+                    run_id: Some(run.id.clone()),
+                    decision: "denied".into(),
+                    reason: "global_kill_switch".into(),
+                    now_ms: mcp::now_ms(),
+                })
                 .await;
         }
         return Some(file_tool_error(
@@ -11330,16 +11329,16 @@ async fn handle_mcp_tool(
         if let Some(bot_id) = tools.bot_id.as_deref() {
             let _ = state
                 .store
-                .record_bot_mcp_audit(
-                    bot_id.to_owned(),
-                    None,
-                    call.name.clone(),
-                    None,
-                    Some(run.id.clone()),
-                    "denied".into(),
-                    "tool_not_granted_or_advertised".into(),
-                    mcp::now_ms(),
-                )
+                .record_bot_mcp_audit(eggui_store::BotMcpAuditRequest {
+                    bot_id: bot_id.to_owned(),
+                    server_id: None,
+                    tool_name: call.name.clone(),
+                    arguments_hash: None,
+                    run_id: Some(run.id.clone()),
+                    decision: "denied".into(),
+                    reason: "tool_not_granted_or_advertised".into(),
+                    now_ms: mcp::now_ms(),
+                })
                 .await;
         }
         let _ = append_activity(state, &run.id, "error", &tool_label(message)).await;
@@ -11387,16 +11386,16 @@ async fn handle_mcp_tool(
         if let Some(bot_id) = tools.bot_id.as_deref() {
             let _ = state
                 .store
-                .record_bot_mcp_audit(
-                    bot_id.to_owned(),
-                    None,
-                    call.name.clone(),
-                    None,
-                    Some(run.id.clone()),
-                    "denied".into(),
-                    "invalid_arguments".into(),
-                    mcp::now_ms(),
-                )
+                .record_bot_mcp_audit(eggui_store::BotMcpAuditRequest {
+                    bot_id: bot_id.to_owned(),
+                    server_id: None,
+                    tool_name: call.name.clone(),
+                    arguments_hash: None,
+                    run_id: Some(run.id.clone()),
+                    decision: "denied".into(),
+                    reason: "invalid_arguments".into(),
+                    now_ms: mcp::now_ms(),
+                })
                 .await;
         }
         let _ = append_activity(state, &run.id, "error", &tool_label(message)).await;
@@ -11458,21 +11457,21 @@ async fn handle_mcp_tool(
         if paused || !granted {
             let _ = state
                 .store
-                .record_bot_mcp_audit(
-                    bot_id.clone(),
-                    Some(tool.server_id.clone()),
-                    tool.tool_name.clone(),
-                    Some(arguments_hash),
-                    Some(run.id.clone()),
-                    "denied".into(),
-                    if paused {
+                .record_bot_mcp_audit(eggui_store::BotMcpAuditRequest {
+                    bot_id: bot_id.clone(),
+                    server_id: Some(tool.server_id.clone()),
+                    tool_name: tool.tool_name.clone(),
+                    arguments_hash: Some(arguments_hash),
+                    run_id: Some(run.id.clone()),
+                    decision: "denied".into(),
+                    reason: if paused {
                         "capabilities_paused"
                     } else {
                         "grant_revoked"
                     }
                     .into(),
-                    mcp::now_ms(),
-                )
+                    now_ms: mcp::now_ms(),
+                })
                 .await;
             return Some(file_tool_error(
                 call,
@@ -11511,16 +11510,16 @@ async fn handle_mcp_tool(
             Err(error) => {
                 let _ = state
                     .store
-                    .record_bot_mcp_audit(
+                    .record_bot_mcp_audit(eggui_store::BotMcpAuditRequest {
                         bot_id,
-                        Some(tool.server_id.clone()),
-                        tool.tool_name.clone(),
-                        Some(arguments_hash),
-                        Some(run.id.clone()),
-                        "denied".into(),
-                        "approval_request_rejected".into(),
-                        mcp::now_ms(),
-                    )
+                        server_id: Some(tool.server_id.clone()),
+                        tool_name: tool.tool_name.clone(),
+                        arguments_hash: Some(arguments_hash),
+                        run_id: Some(run.id.clone()),
+                        decision: "denied".into(),
+                        reason: "approval_request_rejected".into(),
+                        now_ms: mcp::now_ms(),
+                    })
                     .await;
                 let (code, message) = if error.0 == eggui_store::BOT_MCP_GRANT_INVALID {
                     (
@@ -14880,32 +14879,31 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
         if let Some(agent) = agent
             .as_ref()
             .filter(|agent| agent.parent_agent_id.is_some())
+            && let Ok(Some(item)) = state.store.task_item_for_agent(agent.id.clone()).await
         {
-            if let Ok(Some(item)) = state.store.task_item_for_agent(agent.id.clone()).await {
-                let now = now_ms();
-                let failure = if item.deadline_ms.is_some_and(|deadline| deadline <= now) {
-                    Some((
-                        "agent_deadline_exceeded",
-                        "The delegated work deadline elapsed.",
-                    ))
-                } else if item.spent_tokens >= item.budget_tokens
-                    || item.spent_tokens >= agent.daily_token_budget
-                {
-                    Some((
-                        "budget_exhausted",
-                        "The delegated work token budget is exhausted.",
-                    ))
-                } else {
-                    None
-                };
-                if let Some((code, message)) = failure {
-                    if code == "budget_exhausted" {
-                        agents::notify_budget_exhausted(&state, agent).await;
-                    }
-                    append_run_failed(&state, &run.id, code, message).await?;
-                    drop(removal);
-                    return Ok(());
+            let now = now_ms();
+            let failure = if item.deadline_ms.is_some_and(|deadline| deadline <= now) {
+                Some((
+                    "agent_deadline_exceeded",
+                    "The delegated work deadline elapsed.",
+                ))
+            } else if item.spent_tokens >= item.budget_tokens
+                || item.spent_tokens >= agent.daily_token_budget
+            {
+                Some((
+                    "budget_exhausted",
+                    "The delegated work token budget is exhausted.",
+                ))
+            } else {
+                None
+            };
+            if let Some((code, message)) = failure {
+                if code == "budget_exhausted" {
+                    agents::notify_budget_exhausted(&state, agent).await;
                 }
+                append_run_failed(&state, &run.id, code, message).await?;
+                drop(removal);
+                return Ok(());
             }
         }
         // Bots M002: the allowance is checked immediately before every provider
@@ -34866,17 +34864,17 @@ mod tests {
             mcp::canonical_arguments(&serde_json::json!({"query": "stale"}));
         let now = now_ms();
         let pending = store
-            .request_bot_mcp_approval(
-                stale_bot.clone(),
-                "notes".into(),
-                "search".into(),
-                old_hash,
+            .request_bot_mcp_approval(eggui_store::BotMcpApprovalRequest {
+                bot_id: stale_bot.clone(),
+                server_id: "notes".into(),
+                tool_name: "search".into(),
+                metadata_hash: old_hash,
                 arguments_json,
                 arguments_hash,
-                run.id,
-                now,
-                now + eggui_store::BOT_MCP_APPROVAL_TTL_MS,
-            )
+                run_id: run.id,
+                now_ms: now,
+                expires_at_ms: now + eggui_store::BOT_MCP_APPROVAL_TTL_MS,
+            })
             .await
             .unwrap();
 
@@ -35224,15 +35222,15 @@ mod tests {
             .run;
         let now = mcp::now_ms();
         let grant = store
-            .create_agent_grant(
-                root.id.clone(),
-                "mcp_server:notes".into(),
-                serde_json::json!({}),
-                None,
-                None,
-                true,
+            .create_agent_grant(eggui_store::AgentGrantRequest {
+                agent_id: root.id.clone(),
+                capability: "mcp_server:notes".into(),
+                scope: serde_json::json!({}),
+                grantor_agent_id: None,
+                expires_at_ms: None,
+                owner_configured: true,
                 now,
-            )
+            })
             .await
             .unwrap();
         store

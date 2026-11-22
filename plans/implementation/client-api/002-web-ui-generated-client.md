@@ -1,6 +1,6 @@
 # Client API M002 — Web UI generated client
 
-Status: **closed with known limits**; see [closure record](../../closure/client-api/002-status.md). M001 is closed with known limits. [ADR-0029](../../adrs/ADR-0029-local-frontend-client-contract.md) accepted 2026-11-21. No SQL schema change. This proof of concept keeps the canonical web UI on the frozen contract and demonstrates one offline non-browser client on the same local surface.
+Status: **closed**; see [closure record](../../closure/client-api/002-status.md). M001 is closed. [ADR-0029](../../adrs/ADR-0029-local-frontend-client-contract.md) accepted 2026-11-21. No SQL schema change. This proof of concept keeps the canonical web UI on the frozen contract and demonstrates one offline non-browser client on the same local surface.
 
 Repository baseline: implementation changes are uncommitted on `4abd0c9ac33e9f5d2b68ab4d592b5b14bf1a6334`; no implementation commit or push was requested. The final Rust-generated schema input is SHA-256 `848ddaecb5889147b4d15c7537cded0160720a925b2d4a9a2cb4b4971df3532a`, with route manifest SHA-256 `02c5eef116af9cff5df66261b7f0fac24cfbf85ae8d7c5c6ca9d2d736e88bfcb`. Do not regenerate the client types from any other contract source or reformat unrelated files.
 
@@ -153,6 +153,6 @@ Stop if the generator cannot represent the M001 schema and the fix would be a ha
 
 ## 14. Closure and handoff
 
-Closure requires the commands in §10, the smoke transcript in the closure record, and confirmation that tracked screenshots were not rewritten. These gates passed; see [the M002 closure record](../../closure/client-api/002-status.md). The documented workspace formatting and combined strict-Clippy baselines remain exceptions in untouched code, not M002 regressions. A Playwright failure that predates this milestone stays a failure; do not lower the gate.
+Closure requires the commands in §10, the smoke transcript in the closure record, and confirmation that tracked screenshots were not rewritten. These gates passed; see [the M002 closure record](../../closure/client-api/002-status.md). The workspace formatting and combined strict-Clippy checks now pass after the verification follow-up. A Playwright failure that predates this milestone stays a failure; do not lower the gate.
 
 Handoff: the contract is proven for the canonical UI and for one offline local client. A later frontend still needs its own plan. Remote access still needs a security ADR. Neither is implied by this closure.

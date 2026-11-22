@@ -227,30 +227,29 @@ pub fn validate_answers(
             });
             continue;
         };
-        if let Some(option_id) = answer.option_id.as_ref() {
-            if !question
+        if let Some(option_id) = answer.option_id.as_ref()
+            && !question
                 .options
                 .iter()
                 .any(|option| &option.id == option_id)
-            {
-                return Err(format!(
-                    "option {option_id} is not one of the options of question {}",
-                    question.id
-                ));
-            }
+        {
+            return Err(format!(
+                "option {option_id} is not one of the options of question {}",
+                question.id
+            ));
         }
         let text = answer
             .text
             .as_ref()
             .map(|value| value.trim())
             .filter(|value| !value.is_empty());
-        if let Some(text) = text {
-            if text.chars().count() > MAX_ANSWER_CHARS {
-                return Err(format!(
-                    "the answer to question {} is longer than {MAX_ANSWER_CHARS} characters",
-                    question.id
-                ));
-            }
+        if let Some(text) = text
+            && text.chars().count() > MAX_ANSWER_CHARS
+        {
+            return Err(format!(
+                "the answer to question {} is longer than {MAX_ANSWER_CHARS} characters",
+                question.id
+            ));
         }
         let skipped = answer.skipped || (answer.option_id.is_none() && text.is_none());
         settled.push(QuestionAnswer {

@@ -1809,7 +1809,7 @@ mod tests {
         assert_eq!(outcome.trace.total, 8);
         assert_eq!(outcome.trace.kept, 0);
         assert_eq!(outcome.trace.dropped, 8);
-        assert!(outcome.degraded.iter().all(|ev| is_weak(ev)));
+        assert!(outcome.degraded.iter().all(is_weak));
     }
 
     #[test]

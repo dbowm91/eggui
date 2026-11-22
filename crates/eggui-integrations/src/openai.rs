@@ -494,7 +494,7 @@ async fn stream_chat_task(
                 endpoint.as_str(),
                 &payload,
                 secret_value.as_deref(),
-                session.as_deref(),
+                session,
                 connection.timeout_seconds,
             ) => result,
         };
@@ -1321,7 +1321,6 @@ mod tests {
             .body(Body::from_stream(chunks))
             .unwrap()
     }
-
 
     /// Questions M001: a bot wake retries a rate-limited provider, because
     /// nobody is watching it. An ordinary chat does not: its owner sees the

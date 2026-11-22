@@ -25,7 +25,8 @@ mod bot_mcp;
 mod portable;
 pub use agent_grants::{
     AGENT_CAPABILITY_DENIED, AGENT_GRANT_DENIED, AGENT_GRANT_INVALID, AgentAuditEntry, AgentGrant,
-    BotCapabilityDenial, MEMORY_EVIDENCE_INVALID, QuarantinedMemory,
+    AgentGrantRequest, BotCapabilityDenial, MEMORY_EVIDENCE_INVALID, QuarantineMemoryRequest,
+    QuarantinedMemory,
 };
 pub use agent_memory::{AgentMemoryBundle, AgentMemoryEpisode, AgentMemorySummaryNode};
 pub use agents::{
@@ -33,15 +34,16 @@ pub use agents::{
     AGENT_RESTORE_REFUSED, AGENT_TOKEN_BUDGET_EXCEEDED, AGENT_UNKNOWN, ActiveGroupSummary,
     AgentLifecycleEvent, AgentMessageRecord, AgentNoteRecord, AgentPatch, AgentRecord,
     AgentTreeNode, AgentUsageRollup, AgentWakeRecord, BlackboardEntryRecord, DelegateAgent,
-    DelegationResult, GROUP_INVALID, GROUP_UNKNOWN, ITEM_INVALID, ITEM_UNKNOWN, NewAgent,
-    NewTaskGroup, NewTaskItem, OwnerQueueItem, SLOT_BUDGET_EXCEEDED, STATE_INVALID, TaskEvent,
-    TaskGroupDetail, TaskGroupPatch, TaskGroupRecord, TaskGroupRollup, TaskItemPatch,
-    TaskItemRecord,
+    DelegationResult, FinishAgentWakeRequest, GROUP_INVALID, GROUP_UNKNOWN, ITEM_INVALID,
+    ITEM_UNKNOWN, NewAgent, NewTaskGroup, NewTaskItem, OwnerQueueItem, SLOT_BUDGET_EXCEEDED,
+    STATE_INVALID, TaskEvent, TaskGroupDetail, TaskGroupPatch, TaskGroupRecord, TaskGroupRollup,
+    TaskItemPatch, TaskItemRecord, UpdateBlackboardEntryInput,
 };
 pub use bot_mcp::{
     BOT_MCP_ACTION_BUDGET, BOT_MCP_ACTIONS_PER_LOCAL_DAY, BOT_MCP_APPROVAL_INVALID,
     BOT_MCP_APPROVAL_LIMIT, BOT_MCP_APPROVAL_TTL_MS, BOT_MCP_GLOBAL_DISABLED,
-    BOT_MCP_GRANT_INVALID, BotMcpApproval, BotMcpAuditRecord, BotMcpToolGrant,
+    BOT_MCP_GRANT_INVALID, BotMcpApproval, BotMcpApprovalRequest, BotMcpAuditRecord,
+    BotMcpAuditRequest, BotMcpToolGrant,
 };
 pub use portable::{
     PortableAgent, PortableAgentMessage, PortableAgentNote, PortableBlackboardEntry, PortableBot,
@@ -9475,8 +9477,12 @@ impl Store {
             }
             if format_version >= 8 {
                 portable::import_sections(
-                    &transaction, &data, format_version, &folder_map, &conversation_map,
-                    &message_map, &run_map, &mut preview,
+                    &transaction, &data, format_version,
+                    portable::ImportIdMaps {
+                        folder_map: &folder_map, conversation_map: &conversation_map,
+                        message_map: &message_map, run_map: &run_map,
+                    },
+                    &mut preview,
                 )?;
             }
             for snapshot in &data.widget_snapshots {
@@ -13359,13 +13365,15 @@ fn append_event_tx(
             GenerationEventKind::Completed { .. } => {
                 commit_assistant_message(
                     &transaction,
-                    &event.run_id,
-                    committed_text,
-                    research_paper,
-                    &checkpoint_reasoning,
-                    gaps,
-                    None,
-                    extra_parts,
+                    AssistantMessageCommit {
+                        run_id: &event.run_id,
+                        content: committed_text,
+                        research_paper,
+                        reasoning: &checkpoint_reasoning,
+                        gaps,
+                        incomplete: None,
+                        extra_parts,
+                    },
                 )?;
             }
             GenerationEventKind::Failed { code, message }
@@ -13375,13 +13383,15 @@ fn append_event_tx(
             {
                 commit_assistant_message(
                     &transaction,
-                    &event.run_id,
-                    committed_text,
-                    None,
-                    &checkpoint_reasoning,
-                    &[],
-                    Some((code, message)),
-                    &[],
+                    AssistantMessageCommit {
+                        run_id: &event.run_id,
+                        content: committed_text,
+                        research_paper: None,
+                        reasoning: &checkpoint_reasoning,
+                        gaps: &[],
+                        incomplete: Some((code, message)),
+                        extra_parts: &[],
+                    },
                 )?;
             }
             _ => {}
@@ -13627,16 +13637,29 @@ fn push_unique_part(parts: &mut Vec<serde_json::Value>, part: serde_json::Value)
     true
 }
 
+struct AssistantMessageCommit<'a> {
+    run_id: &'a str,
+    content: &'a str,
+    research_paper: Option<&'a ResearchPaperArtifact>,
+    reasoning: &'a str,
+    gaps: &'a [String],
+    incomplete: Option<(&'a str, &'a str)>,
+    extra_parts: &'a [serde_json::Value],
+}
+
 fn commit_assistant_message(
     transaction: &rusqlite::Transaction<'_>,
-    run_id: &str,
-    content: &str,
-    research_paper: Option<&ResearchPaperArtifact>,
-    reasoning: &str,
-    gaps: &[String],
-    incomplete: Option<(&str, &str)>,
-    extra_parts: &[serde_json::Value],
+    input: AssistantMessageCommit<'_>,
 ) -> Result<(), StoreError> {
+    let AssistantMessageCommit {
+        run_id,
+        content,
+        research_paper,
+        reasoning,
+        gaps,
+        incomplete,
+        extra_parts,
+    } = input;
     let (conversation_id, branch_id, parent_id, memory_snapshot, run_started_at): (
         String,
         String,

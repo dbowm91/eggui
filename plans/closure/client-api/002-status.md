@@ -1,6 +1,6 @@
 # Client API M002 Closure — Web UI generated client
 
-Status: **closed with known limits**.
+Status: **closed**.
 
 ## Implementation revision
 
@@ -32,12 +32,16 @@ During generated-client integration, M002 exposed a serialization/nullability mi
 - `npx --yes --package=node@22 -c 'npm run build'` — production build passed.
 - Full Playwright suite, one worker and isolated `target/client-api-e2e-full-data` / `target/client-api-e2e-full-config` — 158/158 passed. Tracked screenshots were restored; no screenshot churn is included in this closure.
 - `cargo clippy --offline -p eggui-core --all-targets --no-deps -- -D warnings` — passed.
+- `cargo clippy --offline -p eggui-core -p eggui-server --all-targets -- -D warnings` — passed with no lint suppressions or threshold reductions.
+- `cargo fmt --all --check` — passed.
+- `cargo test --offline -p eggui-integrations -- --test-threads=1 --quiet` — 31 passed; `cargo test --offline -p eggui-store -- --test-threads=1 --quiet` — 252 passed.
+- Full server suite with fresh `EGGUI_DATA_DIR` and `EGGUI_CONFIG_DIR` under `target/` — 887 passed, 4 ignored, 0 failed.
+- `git diff --check` — passed.
 
-## Known limits
+## Scope boundaries
 
-- `cargo fmt --all -- --check` still reports only the pre-existing blank-line difference in untouched `crates/eggui-integrations/src/openai.rs:1322`; no unrelated formatting was changed.
-- The combined strict Clippy gate remains red on existing findings in untouched integrations, store, and server code. No unrelated lint edits were made.
+Remote access remains unauthorized: Host/Origin admission and loopback binding are unchanged. A future frontend requires its own implementation plan; remote access requires a separate security ADR. These are product scope boundaries, not unresolved M001/M002 verification failures.
 
 ## Recommendation and handoff
 
-**Closed with known limits.** M001 and M002 prove that the canonical web UI consumes the final Rust-generated local contract and that one offline non-browser client can use its HTTP/SSE surface without weakening loopback Host/Origin admission. Any future frontend or remote access requires separate planning; remote access is not authorized by this milestone.
+**Closed.** M001 and M002 prove that the canonical web UI consumes the final Rust-generated local contract and that one offline non-browser client can use its HTTP/SSE surface without weakening loopback Host/Origin admission.
