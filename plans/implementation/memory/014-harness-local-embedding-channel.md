@@ -1,10 +1,11 @@
 # Memory M014 — Harness-local embedding channel
 
 Status: **blocked**. Do not implement. Repository baseline `fd9f245`, schema 46.
-Blockers:
+Blocker:
 
-- [ADR-0030](../../adrs/ADR-0030-harness-local-embedding-runtime.md) is proposed, not accepted.
-- The M004 gate has not been met. Large-corpus paraphrase recall@5 is `0.864` (floor `0.80`) and the miss rate is `0.091` (ceiling `0.15`). The long-range clause is unmeasured.
+- The M004 gate has not been met. Large-corpus paraphrase recall@5 is `0.864` (floor `0.80`) and the miss rate is `0.091` (ceiling `0.15`). The long-range clause is unmeasured and, as written, not computable by the current harness.
+
+Cleared 2026-11-22: [ADR-0030](../../adrs/ADR-0030-harness-local-embedding-runtime.md) is **accepted**, including the query-embedding cost. That settles which runtime and model to use. It does not authorize implementation, and this plan stays blocked until the gate is recorded as missed.
 
 Source roadmap: [memory-roadmap](../../subsystems/memory-roadmap.md).
 Research: [2026-11-22 harness-local embeddings](../../research/2026-11-22-harness-local-embeddings.md).
@@ -19,10 +20,10 @@ This document is the handoff for that future pass. It is not permission to start
 
 ## 2. Readiness and dependencies
 
-HARD, all unmet:
+HARD, one unmet:
 
-- ADR-0030 accepted by the owner.
-- A recorded M004 miss on the unchanged thresholds, including the long-range clause if a dataset is supplied. An unmeasured clause still cannot authorize the change. A miss on the synthetic paraphrase slice is necessary but not sufficient if the owner has not also accepted the ADR.
+- ~~ADR-0030 accepted by the owner.~~ **Met 2026-11-22.** Accepted with decision 6, which accepts the measured query-embed cost on prompt assembly.
+- A recorded M004 miss on the unchanged thresholds. An unmeasured long-range clause still cannot authorize the change. A miss on the synthetic paraphrase slice is necessary but not sufficient without that clause, and the clause needs harness work before it can be measured at all — see [blocker 2 analysis](../../research/2026-11-22-harness-local-embeddings.md#why-blocker-2-is-harder-than-it-looks).
 
 INTERFACE, already present and frozen:
 
@@ -39,14 +40,16 @@ OPERATIONAL, only after acceptance: a local model directory the owner placed or 
 - No `candle`, `ort`, `fastembed`, or `onnx` dependency exists in any `Cargo.toml`.
 - Schema 43 already has the vector table and the cleanup triggers. Schema is 46. A second vector table would be a mistake.
 - A005 closed the lexical half and left the dense channel unwired because no provider was configured and the gate had not been remeasured.
-- External research on 2026-11-22, recorded in the research note and ADR-0030: candle can host a BERT embedder in-process; fastembed's default path is ONNX Runtime; BGE-small is MIT and ungated; MiniLM-L6 is Apache-2.0 and ungated; EmbeddingGemma is gated under the Gemma license. None of those crates were compiled here. File sizes were not measured.
+- External research on 2026-11-22, recorded in the research note and ADR-0030: candle can host a BERT embedder in-process; fastembed's default path is ONNX Runtime; BGE-small is MIT and ungated; MiniLM-L6 is Apache-2.0 and ungated; EmbeddingGemma is gated under the Gemma license.
+- A second 2026-11-22 pass, still research only, compiled `candle-core`/`candle-nn`/`candle-transformers` `0.11.0` with `tokenizers` `0.22.2` **offline** from the local registry cache in a throwaway `/tmp` crate, and loaded `BAAI/bge-small-en-v1.5` on CPU: 19.2 s dev build, 406 ms load, 384 dimensions, CLS pooling, 127.3 MiB of safetensors, 250 MB peak RSS. Batched document embedding runs at about 3 ms per item; a single query embed costs 20 ms at 16 tokens and 84 ms at 161 tokens. Brute-force cosine over 5,000 vectors is 0.8 ms. No workspace dependency was added and no weight was committed.
+- **Unresolved by the documents:** hybrid scoring needs a query vector on every retrieval, and the query cannot be precomputed. The measured 20–200 ms query embed is 5–20× the current retrieval p95 of 4.3 ms, so the §4 invariant "no network call on the retrieval path" and the §5 sentence "it does not run on the request path" describe the document job only. The ADR must either accept the query cost, specify a query-vector cache, or state a different retrieval shape before this plan can be implemented.
 
 ## 4. Invariants and non-goals
 
 Invariants, binding on the future implementer:
 
 - The channel ships off. A missing model, a failed load, or a missing vector is lexical retrieval with a recorded reason. Chat does not wait on the embedder.
-- No provider call and no network call on the retrieval path. No network call at all unless the owner explicitly requested a one-time download.
+- No provider call and no network call on the retrieval path. No network call at all unless the owner explicitly requested a one-time download. The query embed is local, bounded by the constants below, and recorded in the run snapshot with its duration.
 - Vectors are derived. They are not exported. Import leaves them absent until the job rebuilds them.
 - Scope isolation is unchanged. A vector is retrieved only with its source row, and the source row's folder policy still applies.
 - The model file is never mounted in the workspace VM and never written into the portable bundle.
@@ -69,7 +72,7 @@ Crate and runtime:
 - Add pinned `candle-core`, `candle-nn`, `candle-transformers`, and `tokenizers`. Prove the pin against the real crate API with a tiny in-tree test that embeds two fixed strings and checks the dimension. Do not trust a blog snippet.
 - Load `BAAI/bge-small-en-v1.5` from an owner-supplied directory of safetensors plus tokenizer. Apply the model's query prefix on queries and the passage prefix on documents. If that prefix cannot be implemented correctly, stop and use MiniLM-L6 rather than shipping an unprefixed BGE.
 - Device is CPU by default. Metal is allowed only if the same vectors, within a recorded tolerance, match the CPU vectors on a fixture. A GPU mismatch falls back to CPU.
-- One model in memory for the process. The job is serialised. It does not run on the request path.
+- One model in memory for the process. The job is serialised and never runs on the request path. The query embed does run during prompt assembly, once per retrieval, at the cost accepted in ADR-0030 decision 6: roughly `20 ms` at 16 tokens and `84 ms` at 161 on CPU. It is measured, recorded in the snapshot, and skipped entirely when the setting is off.
 
 Job:
 
@@ -142,7 +145,7 @@ None of these can be met while the plan is blocked.
 
 ## 13. Stop conditions
 
-Stop immediately if implementation starts while ADR-0030 is proposed or the gate still passes. Stop if candle cannot load the chosen model without a runtime network fetch or a C++ inference library. Stop rather than switching to `ort` inside this plan; that is a new ADR. Stop rather than lowering a threshold.
+Stop immediately if implementation starts while the M004 gate has not been recorded as missed. Stop if candle cannot load the chosen model without a runtime network fetch or a C++ inference library. Stop rather than switching to `ort` inside this plan; that is a new ADR. Stop rather than lowering a threshold, and stop rather than redefining the long-range clause after seeing its number.
 
 ## 14. Closure and handoff
 
