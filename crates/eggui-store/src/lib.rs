@@ -1895,6 +1895,18 @@ pub struct MemoryQuery {
     pub offset: Option<usize>,
 }
 
+/// A half-open validity window resolved from a query phrase. Both bounds are
+/// local-clock milliseconds; a candidate is in range when its validity
+/// interval overlaps `[start_ms, end_ms)` or its own text names the period.
+/// The label is the discrete token ("2023", "march") a rolling phrase such as
+/// "last week" does not have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryTimeWindow {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub label: Option<String>,
+}
+
 /// Fixed weights for the Memory M005 retrieval score. Every component is
 /// normalized to `[0, 1]` before weighting, so the weights alone decide how
 /// much each signal can move the total. `evidence_role` was reserved in M005
@@ -2121,6 +2133,15 @@ pub struct ConsolidationOutcome {
     pub groups: usize,
     pub superseded: Vec<String>,
     pub elapsed_ms: u128,
+}
+
+/// One bounded retrieval-key backfill over one scope. It only updates
+/// `retrieval_keys`; title, content and evidence are never rewritten.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemoryKeyBackfill {
+    pub scanned: usize,
+    pub updated: usize,
+    pub skipped: usize,
 }
 
 /// A memory row plus the internal archive reason, for the manager response.
@@ -3727,6 +3748,10 @@ impl Store {
             return Err(StoreError("Unsupported memory evidence role.".into()));
         }
         let content_hash = memory_content_hash(&title, &content);
+        let now = now_ms();
+        let grounded = source_excerpt.as_deref().unwrap_or(&content);
+        let (retrieval_keys, _skipped) =
+            expand_memory_keys(&retrieval_keys, &entities, grounded, now);
         self.call(move |connection| {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if scope == "project" {
@@ -3740,7 +3765,6 @@ impl Store {
                 }
             }
             let id = Uuid::new_v4().to_string();
-            let now = now_ms();
             transaction.execute("INSERT INTO memories(id,scope,folder_id,kind,title,content,retrieval_keys,confidence,importance,sensitivity,pinned,origin,status,valid_from_ms,valid_to_ms,superseded_by,source_conversation_id,source_message_id,source_run_id,source_label,source_excerpt,created_at_ms,updated_at_ms,last_used_at_ms,use_count,user_edited,content_hash,evidence_role) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'active',?13,NULL,NULL,?14,?15,?16,?17,?18,?13,?13,NULL,0,0,?19,?20)", params![id, scope, folder_id, kind, title, content, retrieval_keys, confidence, importance, sensitivity, i64::from(pinned), origin, now, source_conversation_id, source_message_id, source_run_id, source_label, source_excerpt, content_hash, evidence_role])?;
             insert_memory_entities(&transaction, &id, &entities)?;
             let item = load_memory_tx(&transaction, &id)?
@@ -3938,13 +3962,16 @@ impl Store {
         let temporal =
             is_temporal_query(&prompt) || recent_turns.iter().any(|turn| is_temporal_query(turn));
         let folder_id = folder_id.filter(|value| !value.trim().is_empty());
+        let now = now_ms();
+        let window = memory_time_window(&prompt, &recent_turns, now);
         self.retrieve_memories_with_policy_at(
             folder_id,
             inherit_global,
             fts,
             temporal,
+            window,
             limit,
-            now_ms(),
+            now,
         )
         .await
     }
@@ -3952,12 +3979,14 @@ impl Store {
     /// Fixed-clock retrieval used by determinism tests and by the public
     /// wrappers above. Identical store state, query and clock always produce
     /// identical ids, scores and ordering.
+    #[allow(clippy::too_many_arguments)]
     async fn retrieve_memories_with_policy_at(
         &self,
         folder_id: Option<String>,
         inherit_global: bool,
         fts: Option<String>,
         temporal: bool,
+        window: Option<MemoryTimeWindow>,
         limit: usize,
         now: i64,
     ) -> Result<Vec<MemoryScore>, StoreError> {
@@ -3970,6 +3999,7 @@ impl Store {
                     fts.as_deref(),
                     now,
                     temporal,
+                    window.as_ref(),
                     true,
                 )?);
                 if inherit_global {
@@ -3979,6 +4009,7 @@ impl Store {
                         fts.as_deref(),
                         now,
                         temporal,
+                        window.as_ref(),
                         false,
                     )?);
                 }
@@ -3989,6 +4020,7 @@ impl Store {
                     fts.as_deref(),
                     now,
                     temporal,
+                    window.as_ref(),
                     false,
                 )?);
             }
@@ -4036,8 +4068,15 @@ impl Store {
                     window.push(item);
                 }
             };
-            let candidates =
-                collect_memory_candidates(connection, folder, fts.as_deref(), now, temporal, false)?;
+            let candidates = collect_memory_candidates(
+                connection,
+                folder,
+                fts.as_deref(),
+                now,
+                temporal,
+                None,
+                false,
+            )?;
             let mut scored = score_memory_candidates(candidates, now);
             scored.retain(|score| score.item.status == "active");
             scored.truncate(12);
@@ -5909,6 +5948,13 @@ impl Store {
             }
             let new_id = Uuid::new_v4().to_string();
             let content_hash = memory_content_hash(&proposal.title, &proposal.content);
+            let retrieval_keys = expand_memory_keys(
+                &proposal.retrieval_keys,
+                &proposal.entities,
+                &proposal.evidence_quote,
+                now,
+            )
+            .0;
             transaction.execute(
                 "INSERT INTO memories(id,scope,folder_id,kind,title,content,retrieval_keys,confidence,importance,sensitivity,pinned,origin,status,valid_from_ms,valid_to_ms,superseded_by,source_conversation_id,source_message_id,source_run_id,source_label,source_excerpt,created_at_ms,updated_at_ms,last_used_at_ms,use_count,user_edited,content_hash,evidence_role) VALUES(?1,'project',?2,?3,?4,?5,?6,?7,?8,'normal',0,'inferred','active',?9,NULL,NULL,NULL,?10,NULL,?11,?12,?9,?9,NULL,0,0,?13,?14)",
                 params![
@@ -5917,7 +5963,7 @@ impl Store {
                     proposal.kind,
                     proposal.title,
                     proposal.content,
-                    proposal.retrieval_keys,
+                    retrieval_keys,
                     proposal.confidence,
                     proposal.importance,
                     now,
@@ -8629,6 +8675,13 @@ impl Store {
                     continue;
                 }
                 let entities = normalize_memory_entities(&input.entities)?;
+                let retrieval_keys = expand_memory_keys(
+                    input.retrieval_keys.as_deref().unwrap_or_default(),
+                    &entities,
+                    input.source_excerpt.as_deref().unwrap_or(&content),
+                    now,
+                )
+                .0;
                 // Near-duplicate resolution runs inside the same transaction, so
                 // it also sees rows this batch already inserted.
                 let resolution = resolve_memory_duplicate(
@@ -8645,7 +8698,7 @@ impl Store {
                     continue;
                 }
                 let id = Uuid::new_v4().to_string();
-                transaction.execute("INSERT INTO memories(id,scope,folder_id,kind,title,content,retrieval_keys,confidence,importance,sensitivity,pinned,origin,status,valid_from_ms,valid_to_ms,superseded_by,source_conversation_id,source_message_id,source_run_id,source_label,source_excerpt,created_at_ms,updated_at_ms,last_used_at_ms,use_count,user_edited,content_hash,evidence_role) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'active',?13,NULL,NULL,?14,?15,?16,?17,?18,?13,?13,NULL,0,0,?19,?20)", params![id, scope, folder_id, input.kind, title, content, input.retrieval_keys.unwrap_or_default().trim().to_owned(), input.confidence.unwrap_or(0.8).clamp(0.0,1.0), input.importance.unwrap_or(3).clamp(1,5), input.sensitivity.unwrap_or_else(|| "normal".into()), i64::from(input.pinned.unwrap_or(false)), origin, now, input.source_conversation_id, input.source_message_id, input.source_run_id, input.source_label, input.source_excerpt, content_hash, evidence_role])?;
+                transaction.execute("INSERT INTO memories(id,scope,folder_id,kind,title,content,retrieval_keys,confidence,importance,sensitivity,pinned,origin,status,valid_from_ms,valid_to_ms,superseded_by,source_conversation_id,source_message_id,source_run_id,source_label,source_excerpt,created_at_ms,updated_at_ms,last_used_at_ms,use_count,user_edited,content_hash,evidence_role) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'active',?13,NULL,NULL,?14,?15,?16,?17,?18,?13,?13,NULL,0,0,?19,?20)", params![id, scope, folder_id, input.kind, title, content, retrieval_keys, input.confidence.unwrap_or(0.8).clamp(0.0,1.0), input.importance.unwrap_or(3).clamp(1,5), input.sensitivity.unwrap_or_else(|| "normal".into()), i64::from(input.pinned.unwrap_or(false)), origin, now, input.source_conversation_id, input.source_message_id, input.source_run_id, input.source_label, input.source_excerpt, content_hash, evidence_role])?;
                 insert_memory_entities(&transaction, &id, &entities)?;
                 // The measured near-duplicate match wins over the model-named id
                 // so one contradiction can only end one prior row.
@@ -9042,6 +9095,68 @@ impl Store {
                 }
             }
             outcome.elapsed_ms = started.elapsed().as_millis();
+            Ok(outcome)
+        })
+        .await
+    }
+
+    /// Recomputes retrieval keys for one scope from rows already stored. It is
+    /// idempotent, commits per row, refuses to run while memory is paused, and
+    /// never rewrites title, content or evidence. A read path does not depend
+    /// on it: new writes already carry expanded keys.
+    pub async fn backfill_memory_keys(
+        &self,
+        scope: String,
+        folder_id: Option<String>,
+        limit: usize,
+    ) -> Result<MemoryKeyBackfill, StoreError> {
+        match scope.as_str() {
+            "global" if folder_id.is_some() => {
+                return Err(StoreError("Invalid memory key backfill scope.".into()));
+            }
+            "project" if folder_id.as_deref().is_none_or(str::is_empty) => {
+                return Err(StoreError("Invalid memory key backfill scope.".into()));
+            }
+            "global" | "project" => {}
+            _ => return Err(StoreError("Invalid memory key backfill scope.".into())),
+        }
+        if !self.memory_enabled().await? {
+            return Err(StoreError(MEMORY_PAUSED.into()));
+        }
+        let limit = limit.clamp(1, MEMORY_MAINTENANCE_MAX_SCAN);
+        self.call(move |connection| {
+            let ids = {
+                let mut statement = connection.prepare(
+                    "SELECT id FROM memories WHERE scope=?1 AND ((?2 IS NULL AND folder_id IS NULL) OR (?2 IS NOT NULL AND folder_id=?2)) ORDER BY id LIMIT ?3",
+                )?;
+                statement
+                    .query_map(params![scope, folder_id, limit as i64], |row| {
+                        row.get::<_, String>(0)
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let mut outcome = MemoryKeyBackfill::default();
+            for id in ids {
+                outcome.scanned += 1;
+                let Some(item) = load_memory(connection, &id)? else {
+                    continue;
+                };
+                let grounded = item.source_excerpt.as_deref().unwrap_or(&item.content);
+                let (keys, skipped) = expand_memory_keys(
+                    &item.retrieval_keys,
+                    &item.entities,
+                    grounded,
+                    item.valid_from_ms,
+                );
+                outcome.skipped += skipped;
+                if keys != item.retrieval_keys {
+                    connection.execute(
+                        "UPDATE memories SET retrieval_keys=?2 WHERE id=?1",
+                        params![id, keys],
+                    )?;
+                    outcome.updated += 1;
+                }
+            }
             Ok(outcome)
         })
         .await
@@ -14129,6 +14244,125 @@ fn temporal_before_with_past_marker(tokens: &[&str]) -> bool {
     before && past
 }
 
+const MEMORY_WINDOW_DAY_MS: i64 = 86_400_000;
+const MONTH_NAMES: [&str; 12] = [
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+];
+
+/// Resolves the first time phrase in the prompt, then in the recent turns.
+/// An unresolvable phrase yields `None` and the unfiltered lexical query runs.
+fn memory_time_window(prompt: &str, recent_turns: &[String], now: i64) -> Option<MemoryTimeWindow> {
+    std::iter::once(prompt)
+        .chain(recent_turns.iter().map(String::as_str))
+        .find_map(|query| resolve_memory_time_window(query, now))
+}
+
+fn resolve_memory_time_window(query: &str, now: i64) -> Option<MemoryTimeWindow> {
+    let lower = query.to_lowercase();
+    let (start, end, label) = if lower.contains("last week") {
+        (now - 7 * MEMORY_WINDOW_DAY_MS, now, None)
+    } else if lower.contains("last month") {
+        (now - 30 * MEMORY_WINDOW_DAY_MS, now, None)
+    } else if lower.contains("last year") {
+        (now - 365 * MEMORY_WINDOW_DAY_MS, now, None)
+    } else if let Some((start, end, label)) = last_month_name_window(&lower, now) {
+        (start, end, Some(label))
+    } else if let Some((start, end, label)) = four_digit_year_window(&lower) {
+        (start, end, Some(label))
+    } else {
+        return None;
+    };
+    // Never widen past the run clock: ordinary retrieval does not surface a
+    // row whose validity starts in the future.
+    let end = end.min(now);
+    (start < end).then_some(MemoryTimeWindow {
+        start_ms: start,
+        end_ms: end,
+        label,
+    })
+}
+
+/// "last march" resolves to the most recent completed March. A month equal to
+/// the current one means the previous year, because "last" is past tense.
+fn last_month_name_window(lower: &str, now: i64) -> Option<(i64, i64, String)> {
+    let tokens = lower
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .collect::<Vec<_>>();
+    let position = tokens
+        .windows(2)
+        .position(|pair| pair[0] == "last" && MONTH_NAMES.contains(&pair[1]))?;
+    let month = MONTH_NAMES
+        .iter()
+        .position(|name| *name == tokens[position + 1])? as i64;
+    let (year, current_month, _) = civil_from_ms(now);
+    let year = if month < current_month {
+        year
+    } else {
+        year - 1
+    };
+    let start = days_from_civil(year, month + 1, 1) * MEMORY_WINDOW_DAY_MS;
+    let end = if month == 11 {
+        days_from_civil(year + 1, 1, 1) * MEMORY_WINDOW_DAY_MS
+    } else {
+        days_from_civil(year, month + 2, 1) * MEMORY_WINDOW_DAY_MS
+    };
+    Some((start, end, MONTH_NAMES[month as usize].to_owned()))
+}
+
+fn four_digit_year_window(lower: &str) -> Option<(i64, i64, String)> {
+    let year = lower
+        .split(|character: char| !character.is_alphanumeric())
+        .find(|token| token.len() == 4 && token.chars().all(|c| c.is_ascii_digit()))
+        .and_then(|token| token.parse::<i64>().ok())
+        .filter(|year| (1900..=2100).contains(year))?;
+    Some((
+        days_from_civil(year, 1, 1) * MEMORY_WINDOW_DAY_MS,
+        days_from_civil(year + 1, 1, 1) * MEMORY_WINDOW_DAY_MS,
+        year.to_string(),
+    ))
+}
+
+/// Gregorian date from a millisecond timestamp: (year, month 0-11, day).
+fn civil_from_ms(ms: i64) -> (i64, i64, i64) {
+    civil_from_days(ms.div_euclid(MEMORY_WINDOW_DAY_MS))
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if month <= 2 { y + 1 } else { y }, month - 1, day)
+}
+
+/// Days since 1970-01-01 from a Gregorian date with a one-based month.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
 fn bounded_optional(value: Option<String>, limit: usize) -> Result<Option<String>, StoreError> {
     match value {
         Some(value) if value.is_empty() => Ok(None),
@@ -14163,6 +14397,62 @@ fn normalize_memory_entities(entities: &[String]) -> Result<Vec<String>, StoreEr
         }
     }
     Ok(normalized)
+}
+
+fn memory_keys_contain(keys: &str, candidate: &str) -> bool {
+    keys.split(',')
+        .any(|key| key.trim().eq_ignore_ascii_case(candidate))
+}
+
+fn memory_key_month_token(valid_from_ms: i64) -> String {
+    let (year, month, _) = civil_from_ms(valid_from_ms);
+    format!("{year:04}-{:02}", month + 1)
+}
+
+/// Adds grounded entity names and a `YYYY-MM` token to an item's retrieval
+/// keys. Keys are additional index terms: title, content and evidence are never
+/// rewritten. A token that would exceed the key budget is skipped and the row
+/// is still stored.
+fn expand_memory_keys(
+    existing: &str,
+    entities: &[String],
+    grounded: &str,
+    valid_from_ms: i64,
+) -> (String, usize) {
+    let mut keys = existing.trim().to_owned();
+    let mut skipped = 0;
+    let lower = grounded.to_lowercase();
+    if lower.is_empty() {
+        return (keys, skipped);
+    }
+    let mut candidates = Vec::new();
+    for entity in entities {
+        let display = entity.trim();
+        if !display.is_empty() && lower.contains(&display.to_lowercase()) {
+            candidates.push(display.to_owned());
+        }
+    }
+    let token = memory_key_month_token(valid_from_ms);
+    let (year, month, _) = civil_from_ms(valid_from_ms);
+    let month_name = MONTH_NAMES[month as usize];
+    if lower.contains(&token)
+        || (lower.contains(month_name) && lower.contains(&format!("{year:04}")))
+    {
+        candidates.push(token);
+    }
+    for candidate in candidates {
+        if memory_keys_contain(&keys, &candidate) {
+            continue;
+        }
+        let separator = if keys.is_empty() { "" } else { ", " };
+        let addition = format!("{separator}{candidate}");
+        if keys.len() + addition.len() > MAX_MEMORY_KEYS_BYTES {
+            skipped += 1;
+            continue;
+        }
+        keys.push_str(&addition);
+    }
+    (keys, skipped)
 }
 
 fn validate_memory_fields(
@@ -14918,8 +15208,14 @@ fn collect_memory_candidates(
     fts: Option<&str>,
     now: i64,
     temporal: bool,
+    window: Option<&MemoryTimeWindow>,
     scope_boost: bool,
 ) -> Result<Vec<MemoryRetrievalCandidate>, StoreError> {
+    let window_start = window.map(|window| window.start_ms);
+    let window_end = window.map(|window| window.end_ms);
+    let window_label = window
+        .and_then(|window| window.label.as_deref())
+        .map(|label| format!("%{}%", label.to_lowercase()));
     let scope = if folder_id.is_some() {
         "project"
     } else {
@@ -14929,11 +15225,21 @@ fn collect_memory_candidates(
     let mut hits: Vec<(String, Option<f64>)> = Vec::new();
     if let Some(fts) = fts {
         let mut statement = connection.prepare(&format!(
-            "SELECT m.id, bm25(memory_fts, {MEMORY_BM25_COLUMNS}) FROM memory_fts f JOIN memories m ON m.id=f.memory_id WHERE memory_fts MATCH ?1 AND m.scope=?2 AND ((?3 IS NULL AND m.folder_id IS NULL) OR (?3 IS NOT NULL AND m.folder_id=?3)) AND ((?5 AND ((m.status='active' AND m.valid_from_ms<=?4 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?4)) OR (m.status='superseded' AND m.valid_from_ms<=?4))) OR (NOT ?5 AND m.status='active' AND m.valid_from_ms<=?4 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?4))) ORDER BY bm25(memory_fts, {MEMORY_BM25_COLUMNS}), m.importance DESC, m.updated_at_ms DESC LIMIT {MEMORY_FTS_CANDIDATES}"
+            "SELECT m.id, bm25(memory_fts, {MEMORY_BM25_COLUMNS}) FROM memory_fts f JOIN memories m ON m.id=f.memory_id WHERE memory_fts MATCH ?1 AND m.scope=?2 AND ((?3 IS NULL AND m.folder_id IS NULL) OR (?3 IS NOT NULL AND m.folder_id=?3)) AND ((?5 AND ((m.status='active' AND m.valid_from_ms<=?4 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?4)) OR (m.status='superseded' AND m.valid_from_ms<=?4))) OR (NOT ?5 AND m.status='active' AND m.valid_from_ms<=?4 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?4))) AND (?6 IS NULL OR (m.valid_from_ms < ?7 AND (m.valid_to_ms IS NULL OR m.valid_to_ms > ?6)) OR (?8 IS NOT NULL AND (m.title LIKE ?8 OR m.content LIKE ?8 OR m.retrieval_keys LIKE ?8))) ORDER BY bm25(memory_fts, {MEMORY_BM25_COLUMNS}), m.importance DESC, m.updated_at_ms DESC LIMIT {MEMORY_FTS_CANDIDATES}"
         ))?;
-        let rows = statement.query_map(params![fts, scope, folder, now, temporal], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<f64>>(1)?))
-        })?;
+        let rows = statement.query_map(
+            params![
+                fts,
+                scope,
+                folder,
+                now,
+                temporal,
+                window_start,
+                window_end,
+                window_label
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<f64>>(1)?)),
+        )?;
         for row in rows {
             let (id, bm25) = row?;
             if !hits.iter().any(|(existing, _)| existing == &id) {
@@ -14942,11 +15248,20 @@ fn collect_memory_candidates(
         }
     }
     let mut statement = connection.prepare(&format!(
-        "SELECT m.id FROM memories m WHERE m.scope=?1 AND ((?2 IS NULL AND m.folder_id IS NULL) OR (?2 IS NOT NULL AND m.folder_id=?2)) AND ((?4 AND ((m.status='active' AND m.valid_from_ms<=?3 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?3)) OR (m.status='superseded' AND m.valid_from_ms<=?3))) OR (NOT ?4 AND m.status='active' AND m.valid_from_ms<=?3 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?3))) AND (m.pinned=1 OR m.kind='profile') ORDER BY m.pinned DESC, (m.kind='profile') DESC, m.importance DESC, m.updated_at_ms DESC LIMIT {MEMORY_PINNED_CANDIDATES}"
+        "SELECT m.id FROM memories m WHERE m.scope=?1 AND ((?2 IS NULL AND m.folder_id IS NULL) OR (?2 IS NOT NULL AND m.folder_id=?2)) AND ((?4 AND ((m.status='active' AND m.valid_from_ms<=?3 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?3)) OR (m.status='superseded' AND m.valid_from_ms<=?3))) OR (NOT ?4 AND m.status='active' AND m.valid_from_ms<=?3 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?3))) AND (m.pinned=1 OR m.kind='profile') AND (?5 IS NULL OR (m.valid_from_ms < ?6 AND (m.valid_to_ms IS NULL OR m.valid_to_ms > ?5)) OR (?7 IS NOT NULL AND (m.title LIKE ?7 OR m.content LIKE ?7 OR m.retrieval_keys LIKE ?7))) ORDER BY m.pinned DESC, (m.kind='profile') DESC, m.importance DESC, m.updated_at_ms DESC LIMIT {MEMORY_PINNED_CANDIDATES}"
     ))?;
-    let rows = statement.query_map(params![scope, folder, now, temporal], |row| {
-        row.get::<_, String>(0)
-    })?;
+    let rows = statement.query_map(
+        params![
+            scope,
+            folder,
+            now,
+            temporal,
+            window_start,
+            window_end,
+            window_label
+        ],
+        |row| row.get::<_, String>(0),
+    )?;
     let mut pinned_ids = Vec::new();
     for row in rows {
         let id = row?;
@@ -24221,7 +24536,7 @@ mod tests {
         let mut baseline: Option<Vec<(String, u64)>> = None;
         for _ in 0..100 {
             let results = store
-                .retrieve_memories_with_policy_at(None, false, fts.clone(), false, 16, now)
+                .retrieve_memories_with_policy_at(None, false, fts.clone(), false, None, 16, now)
                 .await
                 .unwrap();
             let signature = results
@@ -32591,5 +32906,257 @@ mod mcp_metadata_tests {
         );
         assert!(!encoded.contains("exported-server"));
         assert!(!encoded.contains("exported-tool"));
+    }
+}
+
+#[cfg(test)]
+mod memory_window_tests {
+    use super::*;
+
+    async fn new_store() -> (tempfile::TempDir, Store) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("memory-window.sqlite3"))
+            .await
+            .unwrap();
+        (directory, store)
+    }
+
+    fn expanded_memory(scope: &str, title: &str, content: &str) -> NewMemory {
+        NewMemory {
+            scope: scope.into(),
+            folder_id: None,
+            kind: "fact".into(),
+            title: title.into(),
+            content: content.into(),
+            retrieval_keys: None,
+            confidence: Some(0.9),
+            importance: Some(3),
+            sensitivity: None,
+            pinned: Some(false),
+            origin: Some("manual".into()),
+            entities: Vec::new(),
+            source_conversation_id: None,
+            source_message_id: None,
+            source_run_id: None,
+            source_label: None,
+            source_excerpt: None,
+            evidence_role: None,
+        }
+    }
+
+    #[test]
+    fn time_phrases_resolve_against_the_run_clock() {
+        let now = days_from_civil(2026, 11, 22) * MEMORY_WINDOW_DAY_MS + 4 * 3_600_000;
+        assert_eq!(civil_from_ms(now), (2026, 10, 22));
+        let week = resolve_memory_time_window("what changed last week", now).unwrap();
+        assert_eq!(week.start_ms, now - 7 * MEMORY_WINDOW_DAY_MS);
+        assert_eq!(week.end_ms, now);
+        let year = resolve_memory_time_window("the 2024 roadmap", now).unwrap();
+        assert_eq!(
+            year.start_ms,
+            days_from_civil(2024, 1, 1) * MEMORY_WINDOW_DAY_MS
+        );
+        assert_eq!(
+            year.end_ms,
+            days_from_civil(2025, 1, 1) * MEMORY_WINDOW_DAY_MS
+        );
+        let march = resolve_memory_time_window("last march", now).unwrap();
+        assert_eq!(
+            march.start_ms,
+            days_from_civil(2026, 3, 1) * MEMORY_WINDOW_DAY_MS
+        );
+        assert_eq!(
+            march.end_ms,
+            days_from_civil(2026, 4, 1) * MEMORY_WINDOW_DAY_MS
+        );
+        assert!(resolve_memory_time_window("no date here", now).is_none());
+    }
+
+    #[tokio::test]
+    async fn last_march_excludes_a_later_row_with_the_same_noun() {
+        let (_directory, store) = new_store().await;
+        let now = now_ms();
+        let (year, month, _) = civil_from_ms(now);
+        let march_year = if 2 < month { year } else { year - 1 };
+        let march_start = days_from_civil(march_year, 3, 1) * MEMORY_WINDOW_DAY_MS;
+        let march_end = days_from_civil(march_year, 4, 1) * MEMORY_WINDOW_DAY_MS;
+        // A month after March of the same year and before the run clock.
+        let (other_year, other_month) = if month > 2 {
+            (year, month)
+        } else {
+            (year - 1, 11)
+        };
+        let other_start = days_from_civil(other_year, other_month + 1, 1) * MEMORY_WINDOW_DAY_MS;
+        let march = store
+            .create_memory(expanded_memory(
+                "global",
+                "Office lease",
+                "The office lease renews in March.",
+            ))
+            .await
+            .unwrap();
+        let later = store
+            .create_memory(expanded_memory(
+                "global",
+                "Office lease",
+                "The office lease renews later in the year.",
+            ))
+            .await
+            .unwrap();
+        store
+            .call({
+                let march = march.id.clone();
+                let later = later.id.clone();
+                move |connection| {
+                    connection.execute(
+                        "UPDATE memories SET valid_from_ms=?2 WHERE id=?1",
+                        params![march, march_start],
+                    )?;
+                    connection.execute(
+                        "UPDATE memories SET valid_from_ms=?2 WHERE id=?1",
+                        params![later, other_start],
+                    )?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        let window = resolve_memory_time_window("last march office lease", now).unwrap();
+        assert_eq!(window.start_ms, march_start);
+        assert_eq!(window.end_ms, march_end);
+        let all = store
+            .retrieve_memories_with_policy(None, false, "office lease".into(), 8)
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 2);
+        let filtered = store
+            .retrieve_memories_with_policy(None, false, "last march office lease".into(), 8)
+            .await
+            .unwrap();
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|score| score.item.id.clone())
+                .collect::<Vec<_>>(),
+            vec![march.id.clone()]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unresolvable_phrase_keeps_the_unfiltered_query() {
+        let (_directory, store) = new_store().await;
+        store
+            .create_memory(expanded_memory(
+                "global",
+                "Office lease",
+                "The office lease renews soon.",
+            ))
+            .await
+            .unwrap();
+        store
+            .create_memory(expanded_memory(
+                "global",
+                "Archive lease",
+                "An archived office lease note.",
+            ))
+            .await
+            .unwrap();
+        assert!(resolve_memory_time_window("office lease around whenever", now_ms()).is_none());
+        let unfiltered = store
+            .retrieve_memories_with_policy(None, false, "office lease".into(), 8)
+            .await
+            .unwrap();
+        let phrase = store
+            .retrieve_memories_with_policy(None, false, "office lease around whenever".into(), 8)
+            .await
+            .unwrap();
+        assert_eq!(unfiltered.len(), 2);
+        assert_eq!(phrase.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn write_keys_gain_grounded_entities_and_the_validity_month() {
+        let (_directory, store) = new_store().await;
+        let now = now_ms();
+        let token = memory_key_month_token(now);
+        let item = store
+            .create_memory(NewMemory {
+                retrieval_keys: Some("existing".into()),
+                entities: vec!["Aurora".into(), "Unrelated".into()],
+                source_excerpt: Some(format!("On {token}-20 the owner said Aurora would move.")),
+                ..expanded_memory("global", "Quarterly review", "We discussed the migration.")
+            })
+            .await
+            .unwrap();
+        assert!(item.retrieval_keys.starts_with("existing"));
+        assert!(item.retrieval_keys.contains("Aurora"));
+        assert!(item.retrieval_keys.contains(&token));
+        assert!(!item.retrieval_keys.contains("Unrelated"));
+        assert_eq!(item.content, "We discussed the migration.");
+        // A token that never appears in grounded text is never copied, so a
+        // wake brief or prompt term cannot become a retrieval key.
+        let (keys, _) = expand_memory_keys("", &["ZQX-BRIEF-TOKEN".into()], "ordinary note", now);
+        assert!(keys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn key_expansion_never_bypasses_the_credential_refusal() {
+        let (_directory, store) = new_store().await;
+        let refused = store
+            .create_memory(NewMemory {
+                content: "The key is sk-live-abcdefghijklmnop".into(),
+                ..expanded_memory("global", "Secret", "placeholder")
+            })
+            .await;
+        assert!(refused.is_err());
+    }
+
+    #[tokio::test]
+    async fn key_backfill_is_idempotent_and_refuses_a_paused_store() {
+        let (_directory, store) = new_store().await;
+        let now = now_ms();
+        let token = memory_key_month_token(now);
+        let first = store
+            .create_memory(NewMemory {
+                entities: vec!["Aurora".into()],
+                source_excerpt: Some(format!("{token} Aurora migration notes")),
+                ..expanded_memory("global", "Aurora one", "Aurora migration notes")
+            })
+            .await
+            .unwrap();
+        store
+            .create_memory(NewMemory {
+                entities: vec!["Borealis".into()],
+                source_excerpt: Some(format!("{token} Borealis migration notes")),
+                ..expanded_memory("global", "Borealis two", "Borealis migration notes")
+            })
+            .await
+            .unwrap();
+        // Simulate rows written before key expansion existed.
+        store
+            .call(move |connection| {
+                connection.execute("UPDATE memories SET retrieval_keys=''", [])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let outcome = store
+            .backfill_memory_keys("global".into(), None, 100)
+            .await
+            .unwrap();
+        assert_eq!(outcome.scanned, 2);
+        assert_eq!(outcome.updated, 2);
+        let again = store
+            .backfill_memory_keys("global".into(), None, 100)
+            .await
+            .unwrap();
+        assert_eq!(again.updated, 0);
+        let items = store.list_memories(MemoryQuery::default()).await.unwrap();
+        let refreshed = items.iter().find(|item| item.id == first.id).unwrap();
+        assert!(refreshed.retrieval_keys.contains("Aurora"));
+        assert!(refreshed.retrieval_keys.contains(&token));
+        store.set_memory_enabled(false).await.unwrap();
+        let refused = store.backfill_memory_keys("global".into(), None, 100).await;
+        assert!(refused.unwrap_err().0.contains("paused"));
     }
 }

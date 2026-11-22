@@ -191,8 +191,8 @@ async fn process_maintenance_job(store: &Store, job: &MemoryMaintenanceJob) {
     }
     match store
         .consolidate_memories(
-            scope,
-            folder_id,
+            scope.clone(),
+            folder_id.clone(),
             MEMORY_MAINTENANCE_MAX_SCAN,
             MEMORY_MAINTENANCE_MAX_SUPERSESSIONS,
             MEMORY_MAINTENANCE_TIMEOUT,
@@ -200,11 +200,17 @@ async fn process_maintenance_job(store: &Store, job: &MemoryMaintenanceJob) {
         .await
     {
         Ok(outcome) => {
+            // Retrieval keys are rebuilt after consolidation so a scope that
+            // was already swept once converges without a second job kind.
+            let keys = store
+                .backfill_memory_keys(scope, folder_id, MEMORY_MAINTENANCE_MAX_SCAN)
+                .await
+                .unwrap_or_default();
             let _ = store
                 .finish_memory_maintenance_job(
                     job.id.clone(),
                     "done".into(),
-                    Some(maintenance_diagnostics(&outcome)),
+                    Some(maintenance_diagnostics(&outcome, &keys)),
                 )
                 .await;
         }
@@ -225,13 +231,19 @@ async fn process_maintenance_job(store: &Store, job: &MemoryMaintenanceJob) {
     }
 }
 
-fn maintenance_diagnostics(outcome: &ConsolidationOutcome) -> String {
+fn maintenance_diagnostics(
+    outcome: &ConsolidationOutcome,
+    keys: &eggui_store::MemoryKeyBackfill,
+) -> String {
     format!(
-        "m008-v1 scanned={} groups={} superseded={} elapsed_ms={}",
+        "m008-v1 scanned={} groups={} superseded={} elapsed_ms={} keys_scanned={} keys_updated={} keys_skipped={}",
         outcome.scanned,
         outcome.groups,
         outcome.superseded.len(),
-        outcome.elapsed_ms
+        outcome.elapsed_ms,
+        keys.scanned,
+        keys.updated,
+        keys.skipped
     )
 }
 

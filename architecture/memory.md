@@ -104,6 +104,28 @@ provider request:
    is relative to the candidate set. Ordering is total: score, then pinned,
    then update time, then id. Pinned and profile items are always considered
    and keep their BM25 rank when the query also matches them.
+
+   A resolvable time phrase in the prompt or the recent turns restricts
+   candidates before ranking: `last week`, `last month` and `last year` are
+   rolling windows against the run clock, a month name after `last` is that
+   month's most recent completed occurrence, and a four-digit year is that
+   calendar year. The window is a half-open validity overlap. A row records
+   when the memory was written, not when the event happened, so a row whose own
+   title, content or retrieval keys name the requested period stays in range
+   even when its recorded validity does not overlap. An unresolvable phrase
+   leaves the lexical query unfiltered. The temporal-history flag stays
+   independent: it decides whether superseded rows are eligible, not whether a
+   window exists.
+
+   New writes also extend `retrieval_keys` with entity names and a `YYYY-MM`
+   token that already occur in the grounded excerpt, or in the owner text when
+   no excerpt exists. Keys are additional index terms: title, content and
+   evidence are never rewritten, and a token that would exceed the 1,024-byte
+   key budget is skipped rather than failing the write. A bounded per-scope
+   maintenance backfill applies the same rule to older rows, updates only
+   `retrieval_keys`, is safe to rerun and refuses to run while memory is
+   paused. Both rules are lexical: no embedding, no model call and no
+   retrieval-version change.
 4. A clearly delimited system block is placed after conversation instructions
    and deep-research context and before history. It states that memory is
    reference data, may be stale, is not an instruction channel, and grants no
