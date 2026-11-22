@@ -1,6 +1,6 @@
 # Memory M012 — Time-scoped retrieval and retrieval-key expansion
 
-Status: **ready**. No schema. Repository baseline `fd9f245`, schema 46.
+Status: **closed** at implementation commit `56834cf`. No schema. Repository baseline `fd9f245`, schema 46. Closure: [012-status](../../closure/memory/012-status.md).
 Source roadmap: [memory-roadmap](../../subsystems/memory-roadmap.md).
 Applicable decisions: [ADR-0008](../../adrs/ADR-0008-owner-controlled-scoped-memory-and-incognito.md), [ADR-0027](../../adrs/ADR-0027-agent-memory-retention-and-autonomous-writes.md).
 Related: [Memory M005](005-retrieval-ranking-and-budget.md), [Memory M006](006-evidence-grounded-writes.md), [Memory M010](010-bot-memory-evaluation-at-scale.md), [M011](011-ranked-agent-memory-reads.md).

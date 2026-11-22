@@ -1,6 +1,6 @@
 # Memory M011 — Ranked reads for persistent agents
 
-Status: **ready**. No schema. Repository baseline `fd9f245`, schema 46.
+Status: **closed** at implementation commit `0c823fb`. No schema. Repository baseline `fd9f245`, schema 46. Closure: [011-status](../../closure/memory/011-status.md).
 Source roadmap: [memory-roadmap](../../subsystems/memory-roadmap.md).
 Applicable decisions: [ADR-0008](../../adrs/ADR-0008-owner-controlled-scoped-memory-and-incognito.md), [ADR-0027](../../adrs/ADR-0027-agent-memory-retention-and-autonomous-writes.md).
 Related closed work: [A005](../autonomy/005-memory-hierarchy-and-hybrid-retrieval.md), [Memory M005](005-retrieval-ranking-and-budget.md), [Memory M010](010-bot-memory-evaluation-at-scale.md).

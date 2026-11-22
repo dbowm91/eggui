@@ -1,6 +1,6 @@
 # Memory M013 — Active-set eligibility without deletion
 
-Status: **blocked** on [M011](011-ranked-agent-memory-reads.md) and [M012](012-time-scoped-retrieval-and-key-expansion.md). No schema is proposed. Repository baseline `fd9f245`, schema 46.
+Status: **closed** at implementation commit `2345bcc`. No schema. Repository baseline `fd9f245`, schema 46. Closure: [013-status](../../closure/memory/013-status.md).
 Source roadmap: [memory-roadmap](../../subsystems/memory-roadmap.md).
 Applicable decisions: [ADR-0008](../../adrs/ADR-0008-owner-controlled-scoped-memory-and-incognito.md). M008 closed consolidation as archive-by-supersession and left automated pruning unplanned. This plan is not that pruning.
 Primary class: quality.
