@@ -986,18 +986,20 @@ mod tests {
             ))
             .await
             .unwrap();
+        let now = now_ms();
+        let older = now - 2 * 86_400_000;
         store
             .call({
                 let matching = matching.id.clone();
                 let distractor = distractor.id.clone();
                 move |connection| {
                     connection.execute(
-                        "UPDATE memories SET created_at_ms=1000,updated_at_ms=1000 WHERE id=?1",
-                        [&matching],
+                        "UPDATE memories SET created_at_ms=?2,updated_at_ms=?2 WHERE id=?1",
+                        params![matching, older],
                     )?;
                     connection.execute(
-                        "UPDATE memories SET created_at_ms=9000,updated_at_ms=9000 WHERE id=?1",
-                        [&distractor],
+                        "UPDATE memories SET created_at_ms=?2,updated_at_ms=?2 WHERE id=?1",
+                        params![distractor, now],
                     )?;
                     Ok(())
                 }

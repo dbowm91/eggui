@@ -126,6 +126,13 @@ provider request:
    `retrieval_keys`, is safe to rerun and refuses to run while memory is
    paused. Both rules are lexical: no embedding, no model call and no
    retrieval-version change.
+
+   Ordinary prompt retrieval and `memory_search` also skip a row whose last use
+   is older than 180 days, or whose update is older than 180 days when it was
+   never used, unless the row is pinned, a profile, owner-edited or sensitive.
+   The interval is a named constant, not a setting. The row stays `active`: the
+   manager, export and a temporal query still return it, and nothing is deleted
+   or superseded. This is eligibility, not the pruning M008 left unplanned.
 4. A clearly delimited system block is placed after conversation instructions
    and deep-research context and before history. It states that memory is
    reference data, may be stale, is not an instruction channel, and grants no
@@ -368,7 +375,10 @@ summary never fails the job.
 
 Automated pruning, expiry and owner-facing restore are not implemented. Archived
 duplicates are visible under the Superseded filter and remain exportable, so
-retirement is inspectable but not yet reversible in the UI.
+retirement is inspectable but not yet reversible in the UI. The 180-day
+ordinary-retrieval exclusion added by Memory M013 is not pruning: it changes
+only which rows compete in an ordinary prompt block, and every excluded row
+remains active, listed and exportable.
 
 ## API
 

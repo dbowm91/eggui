@@ -1765,6 +1765,13 @@ pub const MEMORY_MAINTENANCE_TIMEOUT: Duration = Duration::from_secs(60);
 /// queued: maintenance must never write while memory is off.
 pub const MEMORY_PAUSED: &str = "Memory is paused. Resume memory before consolidating.";
 
+/// Ordinary prompt retrieval and `memory_search` skip a row that has gone
+/// unused for this long, unless it is pinned, a profile, owner-edited or
+/// sensitive. The row stays `active`; the manager, export and a temporal query
+/// still return it. This is eligibility, not pruning.
+pub const MEMORY_UNUSED_RETENTION_DAYS: i64 = 180;
+const MEMORY_UNUSED_RETENTION_MS: i64 = MEMORY_UNUSED_RETENTION_DAYS * 86_400_000;
+
 pub const MEMORY_ORIGINS: [&str; 5] = ["manual", "explicit", "import", "inferred", "autonomous"];
 /// How far a memory item's stored evidence can be attributed. `owner` means the
 /// quoted text was stated by the owner, `assistant` means it only appears in
@@ -4001,6 +4008,7 @@ impl Store {
                     temporal,
                     window.as_ref(),
                     true,
+                    true,
                 )?);
                 if inherit_global {
                     candidates.extend(collect_memory_candidates(
@@ -4010,6 +4018,7 @@ impl Store {
                         now,
                         temporal,
                         window.as_ref(),
+                        true,
                         false,
                     )?);
                 }
@@ -4021,6 +4030,7 @@ impl Store {
                     now,
                     temporal,
                     window.as_ref(),
+                    true,
                     false,
                 )?);
             }
@@ -4075,6 +4085,7 @@ impl Store {
                 now,
                 temporal,
                 None,
+                false,
                 false,
             )?;
             let mut scored = score_memory_candidates(candidates, now);
@@ -15202,6 +15213,7 @@ const MEMORY_PINNED_CANDIDATES: usize = 8;
 /// weight; the unindexed id column is zero.
 const MEMORY_BM25_COLUMNS: &str = "0.0, 3.0, 1.0, 2.0, 1.5";
 
+#[allow(clippy::too_many_arguments)]
 fn collect_memory_candidates(
     connection: &Connection,
     folder_id: Option<&str>,
@@ -15209,8 +15221,13 @@ fn collect_memory_candidates(
     now: i64,
     temporal: bool,
     window: Option<&MemoryTimeWindow>,
+    exclude_unused: bool,
     scope_boost: bool,
 ) -> Result<Vec<MemoryRetrievalCandidate>, StoreError> {
+    // A history query is already the time filter; the unused exclusion is for
+    // ordinary prompt retrieval and memory_search only.
+    let exclude_unused = exclude_unused && !temporal;
+    let unused_before = now - MEMORY_UNUSED_RETENTION_MS;
     let window_start = window.map(|window| window.start_ms);
     let window_end = window.map(|window| window.end_ms);
     let window_label = window
@@ -15225,7 +15242,7 @@ fn collect_memory_candidates(
     let mut hits: Vec<(String, Option<f64>)> = Vec::new();
     if let Some(fts) = fts {
         let mut statement = connection.prepare(&format!(
-            "SELECT m.id, bm25(memory_fts, {MEMORY_BM25_COLUMNS}) FROM memory_fts f JOIN memories m ON m.id=f.memory_id WHERE memory_fts MATCH ?1 AND m.scope=?2 AND ((?3 IS NULL AND m.folder_id IS NULL) OR (?3 IS NOT NULL AND m.folder_id=?3)) AND ((?5 AND ((m.status='active' AND m.valid_from_ms<=?4 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?4)) OR (m.status='superseded' AND m.valid_from_ms<=?4))) OR (NOT ?5 AND m.status='active' AND m.valid_from_ms<=?4 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?4))) AND (?6 IS NULL OR (m.valid_from_ms < ?7 AND (m.valid_to_ms IS NULL OR m.valid_to_ms > ?6)) OR (?8 IS NOT NULL AND (m.title LIKE ?8 OR m.content LIKE ?8 OR m.retrieval_keys LIKE ?8))) ORDER BY bm25(memory_fts, {MEMORY_BM25_COLUMNS}), m.importance DESC, m.updated_at_ms DESC LIMIT {MEMORY_FTS_CANDIDATES}"
+            "SELECT m.id, bm25(memory_fts, {MEMORY_BM25_COLUMNS}) FROM memory_fts f JOIN memories m ON m.id=f.memory_id WHERE memory_fts MATCH ?1 AND m.scope=?2 AND ((?3 IS NULL AND m.folder_id IS NULL) OR (?3 IS NOT NULL AND m.folder_id=?3)) AND ((?5 AND ((m.status='active' AND m.valid_from_ms<=?4 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?4)) OR (m.status='superseded' AND m.valid_from_ms<=?4))) OR (NOT ?5 AND m.status='active' AND m.valid_from_ms<=?4 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?4))) AND (?6 IS NULL OR (m.valid_from_ms < ?7 AND (m.valid_to_ms IS NULL OR m.valid_to_ms > ?6)) OR (?8 IS NOT NULL AND (m.title LIKE ?8 OR m.content LIKE ?8 OR m.retrieval_keys LIKE ?8))) AND (NOT ?9 OR m.pinned=1 OR m.kind='profile' OR m.user_edited=1 OR m.sensitivity='sensitive' OR coalesce(m.last_used_at_ms, m.updated_at_ms) >= ?10) ORDER BY bm25(memory_fts, {MEMORY_BM25_COLUMNS}), m.importance DESC, m.updated_at_ms DESC LIMIT {MEMORY_FTS_CANDIDATES}"
         ))?;
         let rows = statement.query_map(
             params![
@@ -15236,7 +15253,9 @@ fn collect_memory_candidates(
                 temporal,
                 window_start,
                 window_end,
-                window_label
+                window_label,
+                exclude_unused,
+                unused_before
             ],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<f64>>(1)?)),
         )?;
@@ -15248,7 +15267,7 @@ fn collect_memory_candidates(
         }
     }
     let mut statement = connection.prepare(&format!(
-        "SELECT m.id FROM memories m WHERE m.scope=?1 AND ((?2 IS NULL AND m.folder_id IS NULL) OR (?2 IS NOT NULL AND m.folder_id=?2)) AND ((?4 AND ((m.status='active' AND m.valid_from_ms<=?3 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?3)) OR (m.status='superseded' AND m.valid_from_ms<=?3))) OR (NOT ?4 AND m.status='active' AND m.valid_from_ms<=?3 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?3))) AND (m.pinned=1 OR m.kind='profile') AND (?5 IS NULL OR (m.valid_from_ms < ?6 AND (m.valid_to_ms IS NULL OR m.valid_to_ms > ?5)) OR (?7 IS NOT NULL AND (m.title LIKE ?7 OR m.content LIKE ?7 OR m.retrieval_keys LIKE ?7))) ORDER BY m.pinned DESC, (m.kind='profile') DESC, m.importance DESC, m.updated_at_ms DESC LIMIT {MEMORY_PINNED_CANDIDATES}"
+        "SELECT m.id FROM memories m WHERE m.scope=?1 AND ((?2 IS NULL AND m.folder_id IS NULL) OR (?2 IS NOT NULL AND m.folder_id=?2)) AND ((?4 AND ((m.status='active' AND m.valid_from_ms<=?3 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?3)) OR (m.status='superseded' AND m.valid_from_ms<=?3))) OR (NOT ?4 AND m.status='active' AND m.valid_from_ms<=?3 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?3))) AND (m.pinned=1 OR m.kind='profile') AND (?5 IS NULL OR (m.valid_from_ms < ?6 AND (m.valid_to_ms IS NULL OR m.valid_to_ms > ?5)) OR (?7 IS NOT NULL AND (m.title LIKE ?7 OR m.content LIKE ?7 OR m.retrieval_keys LIKE ?7))) AND (NOT ?8 OR m.pinned=1 OR m.kind='profile' OR m.user_edited=1 OR m.sensitivity='sensitive' OR coalesce(m.last_used_at_ms, m.updated_at_ms) >= ?9) ORDER BY m.pinned DESC, (m.kind='profile') DESC, m.importance DESC, m.updated_at_ms DESC LIMIT {MEMORY_PINNED_CANDIDATES}"
     ))?;
     let rows = statement.query_map(
         params![
@@ -15258,7 +15277,9 @@ fn collect_memory_candidates(
             temporal,
             window_start,
             window_end,
-            window_label
+            window_label,
+            exclude_unused,
+            unused_before
         ],
         |row| row.get::<_, String>(0),
     )?;
@@ -26680,6 +26701,11 @@ mod tests {
         input.sensitivity = Some(sensitivity.into());
         input.entities = entities.to_vec();
         let item = store.create_memory(input).await.unwrap();
+        // Callers pass a small ordering offset, not an epoch timestamp: anchor
+        // it one minute before the run clock so the row stays inside the
+        // ordinary-retrieval retention window while a larger offset still means
+        // newer.
+        let updated_at_ms = now_ms().saturating_sub(60_000) + updated_at_ms;
         store
             .call({
                 let id = item.id.clone();
@@ -33158,5 +33184,174 @@ mod memory_window_tests {
         store.set_memory_enabled(false).await.unwrap();
         let refused = store.backfill_memory_keys("global".into(), None, 100).await;
         assert!(refused.unwrap_err().0.contains("paused"));
+    }
+}
+
+#[cfg(test)]
+mod memory_eligibility_tests {
+    use super::*;
+
+    async fn new_store() -> (tempfile::TempDir, Store) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("memory-eligibility.sqlite3"))
+            .await
+            .unwrap();
+        (directory, store)
+    }
+
+    fn fact(title: &str, content: &str) -> NewMemory {
+        NewMemory {
+            scope: "global".into(),
+            folder_id: None,
+            kind: "fact".into(),
+            title: title.into(),
+            content: content.into(),
+            retrieval_keys: None,
+            confidence: Some(0.9),
+            importance: Some(3),
+            sensitivity: None,
+            pinned: Some(false),
+            origin: Some("manual".into()),
+            entities: Vec::new(),
+            source_conversation_id: None,
+            source_message_id: None,
+            source_run_id: None,
+            source_label: None,
+            source_excerpt: None,
+            evidence_role: None,
+        }
+    }
+
+    async fn age(store: &Store, ids: &[String], last_used: Option<i64>, updated: i64) {
+        let ids = ids.to_vec();
+        store
+            .call(move |connection| {
+                for id in &ids {
+                    connection.execute(
+                        "UPDATE memories SET last_used_at_ms=?2, updated_at_ms=?3 WHERE id=?1",
+                        params![id, last_used, updated],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unused_row_leaves_ordinary_retrieval_but_stays_active_and_listed() {
+        let (_directory, store) = new_store().await;
+        let now = now_ms();
+        let old = now - (MEMORY_UNUSED_RETENTION_DAYS + 20) * 86_400_000;
+        let unused = store
+            .create_memory(fact("Old ledger", "The old ledger lists Quartz renewals."))
+            .await
+            .unwrap();
+        let fresh = store
+            .create_memory(fact("New ledger", "The new ledger lists Quartz renewals."))
+            .await
+            .unwrap();
+        age(&store, std::slice::from_ref(&unused.id), Some(old), old).await;
+        age(
+            &store,
+            std::slice::from_ref(&fresh.id),
+            Some(now - 86_400_000),
+            now,
+        )
+        .await;
+        let ordinary = store
+            .retrieve_memories_with_policy(None, false, "quartz ledger".into(), 8)
+            .await
+            .unwrap();
+        assert_eq!(
+            ordinary
+                .iter()
+                .map(|score| score.item.id.clone())
+                .collect::<Vec<_>>(),
+            vec![fresh.id.clone()]
+        );
+        let manager = store.list_memories(MemoryQuery::default()).await.unwrap();
+        assert_eq!(manager.len(), 2, "the manager is not filtered");
+        let listed = manager
+            .iter()
+            .find(|item| item.id == unused.id)
+            .expect("the manager still lists the unused row");
+        assert_eq!(listed.status, "active");
+        assert_eq!(listed.content, "The old ledger lists Quartz renewals.");
+        let history = store
+            .retrieve_memories_with_policy(None, false, "history of the quartz ledger".into(), 8)
+            .await
+            .unwrap();
+        assert!(
+            history.iter().any(|score| score.item.id == unused.id),
+            "a history query does not apply the unused exclusion"
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_profile_owner_edited_and_sensitive_rows_stay_eligible() {
+        let (_directory, store) = new_store().await;
+        let now = now_ms();
+        let old = now - 400 * 86_400_000;
+        let pinned = store
+            .create_memory(NewMemory {
+                pinned: Some(true),
+                ..fact("Pinned Quartz", "Pinned Quartz note.")
+            })
+            .await
+            .unwrap();
+        let profile = store
+            .create_memory(NewMemory {
+                kind: "profile".into(),
+                ..fact("Profile Quartz", "Profile Quartz note.")
+            })
+            .await
+            .unwrap();
+        let edited = store
+            .create_memory(fact("Edited Quartz", "Owner-edited Quartz note."))
+            .await
+            .unwrap();
+        store
+            .call({
+                let id = edited.id.clone();
+                move |connection| {
+                    connection.execute("UPDATE memories SET user_edited=1 WHERE id=?1", [id])?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        let sensitive = store
+            .create_memory(NewMemory {
+                sensitivity: Some("sensitive".into()),
+                ..fact("Sensitive Quartz", "Sensitive Quartz note.")
+            })
+            .await
+            .unwrap();
+        let protected = [
+            pinned.id.clone(),
+            profile.id.clone(),
+            edited.id.clone(),
+            sensitive.id.clone(),
+        ];
+        age(&store, &protected, Some(old), old).await;
+        let ordinary = store
+            .retrieve_memories_with_policy(None, false, "quartz".into(), 8)
+            .await
+            .unwrap();
+        let ids = ordinary
+            .iter()
+            .map(|score| score.item.id.clone())
+            .collect::<Vec<_>>();
+        for expected in [&pinned, &profile, &edited, &sensitive] {
+            assert!(
+                ids.contains(&expected.id),
+                "protected row {} was hidden",
+                expected.id
+            );
+        }
+        let manager = store.list_memories(MemoryQuery::default()).await.unwrap();
+        assert!(manager.iter().all(|item| item.status == "active"));
+        assert_eq!(manager.len(), 4, "nothing was deleted or superseded");
     }
 }
