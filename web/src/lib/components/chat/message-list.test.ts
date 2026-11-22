@@ -5,7 +5,6 @@ import MessageList from './MessageList.svelte';
 import { app } from '../../app-state.svelte';
 import { clearWidgetHtmlCache } from '../../widget-html-cache';
 import type {
-  Conversation,
   ConversationDetail,
   Message,
   PluginSummary,
@@ -47,7 +46,7 @@ vi.mock('../../plugin-bridge', async importOriginal => {
   };
 });
 
-const conversation: Conversation = {
+const conversation: ConversationDetail['conversation'] = {
   id: 'c1',
   title: 'Plugin chat',
   created_at_ms: 1,
@@ -57,7 +56,11 @@ const conversation: Conversation = {
   pinned: false,
   folder_id: null,
   folder_name: null,
-  model_plugins: true
+  instructions: null,
+  memory_enabled: true,
+  model_plugins: true,
+  model_ui: true,
+  model_web_search: true
 };
 
 const widget: WidgetPart = {

@@ -267,6 +267,7 @@ describe('coding workspace state', () => {
           last_error: null,
           os_version: '26.6.2'
         },
+        coding_image: { reference: null, digest: null, size_bytes: 0, pinned: false },
         coding_workspace_ttl_days: 90,
         coding_idle_stop_minutes: 5
       }

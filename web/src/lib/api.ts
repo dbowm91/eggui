@@ -1,1130 +1,241 @@
 import { RECENT_LOAD_LIMIT } from './sidebar-preferences';
+import type {
+  ApiError,
+  Health,
+  Connection,
+  ConnectionInput,
+  ImageCapability,
+  ThinkingCapability,
+  Model,
+  Conversation,
+  Message,
+  Branch,
+  ConversationDetail,
+  SearchResult,
+  MemoryMode,
+  Folder,
+  FolderPatch,
+  Draft,
+  WidgetSnapshotRow,
+  WidgetSnapshot,
+  WidgetSnapshotInput,
+  AttachmentKind,
+  AttachmentExtractionState,
+  AttachmentExtraction,
+  AttachmentSource,
+  Attachment,
+  AttachmentMeta,
+  AttachmentStorage,
+  AttachmentCapabilityValue,
+  PluginSummary,
+  PluginCsp,
+  PluginToolUi,
+  PluginToolAnnotations,
+  PluginTool,
+  PluginTools,
+  PluginUiSession,
+  PluginCallContent,
+  PluginCallResult,
+  PluginAddInput,
+  PluginPatchInput,
+  WidgetPart,
+  WebEvidence,
+  EggsearchProviderStatus,
+  EggsearchStatus,
+  WebSearchTier,
+  CodingRuntimeState,
+  CodingRuntimeIssue,
+  CodingRuntimeStatus,
+  CodingWorkspaceState,
+  CodingWorkspace,
+  CodingWorkspaceList,
+  CodingWorkspaceFileKind,
+  CodingWorkspaceFileEntry,
+  CodingWorkspaceFiles,
+  CodingWorkspaceFilesDeleteFailure,
+  CodingWorkspaceFilesDeleteResult,
+  CodingWorkspaceStorage,
+  CodingWorkspaceProbeResult,
+  CodingWorkspaceProbe,
+  CodingWorkspaceSettings,
+  CodingNetworkMode,
+  CodingDelegationSettings,
+  CodingImageStatus,
+  CodingResultPart,
+  CodingArtifactKind,
+  CodingArtifactPart,
+  DocumentFormat,
+  DocumentPart,
+  CodingPreviewGrant,
+  ToolCategoryName,
+  ToolCapabilityName,
+  ToolSurfaceName,
+  ToolRow,
+  McpToolState,
+  McpServerTool,
+  McpServerSummary,
+  McpPayload,
+  McpReviewTool,
+  McpReview,
+  McpServerInput,
+  McpServerPatch,
+  ToolList,
+  AppSettings,
+  ScheduledTaskKind,
+  ScheduledTaskState,
+  ScheduledTaskTrigger,
+  ScheduledTaskRunStatus,
+  ScheduledTaskNotificationMode,
+  ScheduledTask,
+  ScheduledTaskRun,
+  ScheduledTaskInput,
+  ScheduledTaskPatch,
+  NotificationRecord,
+  BotState,
+  BotOnboarding,
+  BotWakeTrigger,
+  BotWakeState,
+  BotWakeRecord,
+  BotCheckCondition,
+  BotCheckState,
+  BotCheckOutcome,
+  BotCheckRun,
+  BotCheck,
+  BotCheckPatch,
+  AgentKind,
+  AgentLifetime,
+  AgentState,
+  AgentRecord,
+  AgentGrantRecord,
+  AgentAuditEntry,
+  MemoryQuarantineItem,
+  AgentMemoryEpisode,
+  AgentMemorySummaryNode,
+  AgentMemoryBundle,
+  ActiveAgentGroup,
+  AgentTreeNode,
+  AgentDetail,
+  AgentTeamLead,
+  AgentTeamAgent,
+  AgentTeamGroup,
+  AgentTeam,
+  AgentActivityEntry,
+  BotCapabilitySummary,
+  NewAgent,
+  AgentPatch,
+  TaskGroupState,
+  TaskItemState,
+  TaskGroupRecord,
+  NewTaskGroup,
+  TaskGroupPatch,
+  TaskItemRecord,
+  NewTaskItem,
+  TaskItemPatch,
+  AgentTaskEvent,
+  TaskGroupRollup,
+  TaskGroupDetail,
+  AgentUsageRollup,
+  AgentNoteRecord,
+  BlackboardEntryRecord,
+  OwnerQueueItem,
+  OwnerLifecycleAction,
+  OwnerLifecycleRequest,
+  AgentMessageRecord,
+  CutRequest,
+  CutPlanRequest,
+  CutDecisionRequest,
+  AgentLifecycleResult,
+  CreateAgentNote,
+  UpdateAgentNote,
+  CreateBlackboardEntry,
+  UpdateBlackboardEntry,
+  BotRecord,
+  BotContinuity,
+  BotContextSectionName,
+  BotContextSection,
+  BotContextPreview,
+  BotPatch,
+  BotMcpAvailableTool,
+  BotMcpToolGrant,
+  BotMcpApproval,
+  BotMcpAudit,
+  BotMcpCapabilities,
+  BotMcpExecution,
+  BotUsageDay,
+  ResearchAudit,
+  ResearchPaperExport,
+  ResearchPaper,
+  BundleClaim,
+  BundleSource,
+  BundleCoverage,
+  ResearchBundlePart,
+  WorkEvent,
+  WorkTrace,
+  MemoryScope,
+  MemoryKind,
+  MemorySensitivity,
+  MemoryOrigin,
+  MemoryStatus,
+  MemorySupersededReason,
+  MemoryEvidenceRole,
+  MemoryJobState,
+  MemoryJobCounts,
+  MemoryMaintenanceCounts,
+  MemoryStatusOverview,
+  MemoryItem,
+  MemoryListEntry,
+  MemorySummaryRecord,
+  MemorySummariesOverview,
+  MemoryConsolidateResult,
+  MemorySourceKind,
+  MemorySourceScope,
+  MemorySourceRef,
+  MemoryInput,
+  MemoryPatch,
+  MemoryListQuery,
+  MemoryClearResult,
+  MemoryRebuildResult,
+  PortableBundle,
+  Run,
+  GenerationEvent,
+  ImportPreviewCounts,
+  PatchConversation,
+  QuestionOption,
+  PendingQuestion,
+  QuestionAnswer,
+  QuestionSet,
+  LatestMessage,
+  ConversationMessage,
+  MemoryProposal,
+  MemoryProposalList,
+  LibraryKind,
+  LibraryOrigin,
+  LibraryAsset,
+  LibraryStorage,
+  LibraryQuery,
+  LibraryPurgeResult,
+  LibraryTrashResult,
+  PetRecord,
+} from './client-api.generated';
+export type * from './client-api.generated';
 
-export type ApiError = {
-  version: number;
-  code: string;
-  message: string;
-  retry_after_ms?: number;
-};
-export type Health = { version: number; status: string };
-export type Connection = {
-  id: string;
-  name: string;
-  base_url: string;
-  models_url: string | null;
-  authentication_configured: boolean;
-  send_opencode_session: boolean;
-};
-export type ConnectionInput = { name: string; base_url: string; models_url?: string; clear_models_url?: boolean; api_key_env?: string; api_key?: string; clear_credentials?: boolean; send_opencode_session?: boolean };
-export type ImageCapability = 'allowed' | 'blocked' | 'unknown';
-export type ThinkingCapability = {
-  levels: string[];
-  default: string | null;
-  source: string;
-};
-export type Model = {
-  id: string;
-  owned_by: string | null;
-  input_modalities?: string[];
-  image_capability?: ImageCapability;
-  capability_source?: 'owner' | 'env' | 'provider' | 'unknown';
-  thinking?: ThinkingCapability;
-};
-export type Conversation = { id: string; title: string; created_at_ms: number; updated_at_ms: number; selected_branch_id: string; archived: boolean; pinned: boolean; folder_id: string | null; folder_name: string | null; instructions?: string | null; model_web_search?: boolean; model_ui?: boolean; model_plugins?: boolean; memory_enabled?: boolean; generating?: boolean };
-export type Message = { id: string; conversation_id: string; branch_id: string; parent_id: string | null; role: string; content_json: string; created_at_ms: number };
-export type Branch = { id: string; conversation_id: string; name: string; tip_message_id: string | null; created_at_ms: number };
-export type ConversationDetail = { conversation: Conversation; messages: Message[]; branches: Branch[] };
-export type SearchResult = { message_id: string; conversation_id: string; conversation_title: string; branch_id: string; branch_name: string; role: string; snippet: string; created_at_ms: number };
-export type MemoryMode = 'project_only' | 'inherit_global' | 'off';
-export type Folder = {
-  id: string;
-  name: string;
-  created_at_ms: number;
-  memory_mode: MemoryMode;
-  pinned: boolean;
-  icon: string;
-  color: string;
-  instructions: string | null;
-};
-export type FolderPatch = {
-  name?: string;
-  pinned?: boolean;
-  icon?: string;
-  color?: string;
-  instructions?: string | null;
-  memory_mode?: MemoryMode;
-};
-export type Draft = { conversation_id: string; content: string; updated_at_ms: number };
-export type WidgetSnapshotRow = Record<string, string | number | boolean | null>;
-export type WidgetSnapshot = {
-  message_id: string;
-  widget_id: string;
-  spec_sha256: string;
-  columns: string[];
-  rows: WidgetSnapshotRow[];
-  row_count: number;
-  truncated: boolean;
-  computed_at_ms: number;
-};
-export type WidgetSnapshotInput = {
-  widget_id: string;
-  spec_sha256: string;
-  columns: string[];
-  rows: WidgetSnapshotRow[];
-  row_count: number;
-  truncated: boolean;
-};
-export type AttachmentKind = 'image_png' | 'image_jpeg' | 'image_gif' | 'image_webp' | 'pdf' | 'text' | 'docx' | 'xlsx' | 'pptx' | 'opaque';
-export type AttachmentExtractionState = 'ready' | 'text_unavailable' | 'failed' | 'unsupported';
-export type AttachmentExtraction = {
-  state: AttachmentExtractionState;
-  page_count: number;
-  char_count: number;
-  chunk_count: number;
-  truncated: boolean;
-  page_anchors: boolean;
-  error_code: string | null;
-};
-export type AttachmentSource = 'upload' | 'library';
-export type Attachment = {
-  id: string;
-  name: string;
-  media_type: string;
-  bytes: number;
-  sha256: string;
-  kind?: AttachmentKind;
-  extraction?: AttachmentExtraction | null;
-  /** Library M001: a chip reusing a saved file is never deleted with the chip. */
-  source?: AttachmentSource;
-};
-export type AttachmentMeta = Attachment & { extraction: AttachmentExtraction | null };
-export type AttachmentStorage = {
-  objects: number;
-  bytes: number;
-  oldest_ms: number | null;
-  limit_objects: number;
-  limit_bytes: number;
-};
-export type AttachmentCapabilityValue = 'images_allowed' | 'images_blocked';
 
-/** M004: a loopback MCP Apps plugin summary from the server registry. */
-export type PluginSummary = {
-  id: string;
-  name: string;
-  url: string;
-  enabled: boolean;
-  connected: boolean;
-  tool_count: number;
-  last_error_class: string | null;
-};
-export type PluginCsp = {
-  connect_domains?: string[];
-  resource_domains?: string[];
-  frame_domains?: string[];
-  connectDomains?: string[];
-  resourceDomains?: string[];
-  frameDomains?: string[];
-};
-export type PluginToolUi = {
-  resource_id: string;
-  resource_uri: string;
-  csp?: PluginCsp;
-  permissions?: string[];
-  prefers_border?: boolean;
-  domain?: string | null;
-};
-/** MCP tool safety hints; every field is optional and advisory. */
-export type PluginToolAnnotations = {
-  readOnlyHint?: boolean;
-  destructiveHint?: boolean;
-  idempotentHint?: boolean;
-  openWorldHint?: boolean;
-};
-export type PluginTool = {
-  name: string;
-  namespaced_name: string;
-  description: string;
-  input_schema: unknown;
-  visibility: string[];
-  ui?: PluginToolUi;
-  annotations?: PluginToolAnnotations;
-};
-export type PluginTools = { plugin: PluginSummary; tools: PluginTool[] };
-export type PluginUiSession = {
-  token: string;
-  proxy_url: string;
-  csp: PluginCsp;
-  permissions: string[];
-  resource_uri: string;
-  resource_id: string;
-  expires_at_ms: number;
-};
-export type PluginCallContent = { type: string; text?: string };
-export type PluginCallResult = {
-  content: PluginCallContent[];
-  structuredContent?: { [key: string]: unknown } | null;
-  _meta?: { [key: string]: unknown } | null;
-  isError?: boolean;
-};
-export type PluginAddInput = { id: string; name: string; url: string; enabled: boolean };
-export type PluginPatchInput = { name?: string; enabled?: boolean };
 
-/** M004: the persisted `{type:"widget"}` message part (HTML is never stored). */
-export type WidgetPart = {
-  type: 'widget';
-  widget_id: string;
-  plugin_id: string;
-  resource_uri: string;
-  tool_call_id: string;
-  tool_name: string;
-  input: Record<string, unknown>;
-  content_text: string;
-  structured_content: unknown;
-  meta: Record<string, unknown>;
-  ui_meta: { prefers_border?: boolean; domain?: string; csp?: PluginCsp };
-};
 
-export type WebEvidence = { id: string; conversation_id: string; title: string; url: string; snippet: string; trust: string; content_snapshot: string | null; snapshot_sha256: string | null; created_at_ms: number; fetched_at_ms: number | null };
-export type EggsearchProviderStatus = { id: string; status: string; consecutive_failures: number; recent_failure_class: string | null; recent_failure_message: string | null };
-export type EggsearchStatus = {
-  enabled: boolean; configured: boolean; message: string; configuration_error: string | null;
-  endpoint: string | null; server_name: string | null; server_version: string | null; protocol: string | null; tools: string[];
-  readiness?: 'ready' | 'cached' | 'degraded' | 'unavailable'; cache_age_ms?: number | null;
-  last_probe_ms?: number | null; last_ok_at_ms?: number | null; last_error?: string | null;
-  providers?: EggsearchProviderStatus[]; provider_status_error?: string | null;
-};
-export type WebSearchTier = 'standard' | 'thorough';
-export type CodingRuntimeState = 'unsupported' | 'not_installed' | 'verifying' | 'ready' | 'updating' | 'error';
-export type CodingRuntimeIssue = { code: string; message: string };
-export type CodingRuntimeStatus = {
-  supported: boolean;
-  setup_state: CodingRuntimeState;
-  helper_version: string | null;
-  containerization_commit: string | null;
-  kernel_version: string | null;
-  initfs_version: string | null;
-  image_store_ok: boolean;
-  active_helpers: number;
-  bytes: number;
-  current: string | null;
-  versions: string[];
-  issues: CodingRuntimeIssue[];
-  last_error: string | null;
-  os_version: string;
-  /** Coding M003: the pinned coding image, reported only once it is installed. */
-  image_reference?: string | null;
-  image_digest?: string | null;
-  /**
-   * Coding M004: the loopback sandbox origin that serves preview grants, for
-   * example `http://127.0.0.1:4175`. The preview route returns a URL relative
-   * to this origin. Absent or null when the server cannot preview.
-   */
-  preview_origin?: string | null;
-};
 
-/** Coding M002: one opaque local workspace. The API never returns a host path. */
-export type CodingWorkspaceState = 'creating' | 'stopped' | 'running' | 'error' | 'deleting' | 'deleted';
-export type CodingWorkspace = {
-  id: string;
-  title: string;
-  state: CodingWorkspaceState;
-  conversation_id: string | null;
-  runtime_version: string | null;
-  bytes: number;
-  bytes_measured_at_ms: number | null;
-  created_at_ms: number;
-  last_used_at_ms: number;
-  deleted_at_ms: number | null;
-  last_error: string | null;
-  /** True while a start, stop, probe, measure or file operation holds the workspace. */
-  active: boolean;
-};
-export type CodingWorkspaceList = { workspaces: CodingWorkspace[] };
-export type CodingWorkspaceFileKind = 'file' | 'dir' | 'symlink';
-export type CodingWorkspaceFileEntry = {
-  name: string;
-  kind: CodingWorkspaceFileKind;
-  bytes: number;
-  modified_at_ms: number | null;
-};
-export type CodingWorkspaceFiles = {
-  /** The relative directory that was listed; `''` is the workspace root. */
-  path: string;
-  entries: CodingWorkspaceFileEntry[];
-  truncated: boolean;
-};
-export type CodingWorkspaceFilesDeleteFailure = { path: string; code: string };
-export type CodingWorkspaceFilesDeleteResult = {
-  deleted: string[];
-  failed: CodingWorkspaceFilesDeleteFailure[];
-};
-export type CodingWorkspaceStorage = { live: number; running: number; deleted: number; bytes: number };
-/**
- * `POST /api/v1/coding/workspaces/{id}/probe` starts `/bin/sh` in the VM, writes and reads
- * `/workspace/.eggui-probe`, and returns the refreshed workspace row plus the probe result.
- */
-export type CodingWorkspaceProbeResult = {
-  ok: boolean;
-  verified: boolean;
-  bytes: number;
-  duration_ms: number;
-};
-export type CodingWorkspaceProbe = CodingWorkspace & { probe: CodingWorkspaceProbeResult };
 
-/** The workspace limits inside the `coding` settings block. */
-export type CodingWorkspaceSettings = {
-  coding_workspace_ttl_days?: number;
-  coding_max_workspaces?: number;
-  coding_max_running_workspaces?: number;
-  coding_idle_stop_minutes?: number;
-  coding_workspace_cpus?: number;
-  coding_workspace_memory_mb?: number;
-  coding_workspace_home_mb?: number;
-};
 
-/** Coding M003: how the chat agent delegates a build to CodeGG inside the VM. */
-export type CodingNetworkMode = 'allow' | 'proxy' | 'offline';
-export type CodingDelegationSettings = {
-  /** Empty means the conversation's model; otherwise `<connection_id>::<model_id>`. */
-  coding_model?: string;
-  coding_agent?: string;
-  coding_network_mode?: CodingNetworkMode;
-  coding_proxy_url?: string;
-  coding_turn_timeout_seconds?: number;
-  coding_max_calls_per_run?: number;
-};
 
-/** The pinned coding image as reported inside the `coding` settings block. */
-export type CodingImageStatus = {
-  reference: string | null;
-  digest: string | null;
-  size_bytes: number;
-  pinned: boolean;
-};
 
-/**
- * Coding M003: the bounded result of one `build_software` call, stored as a
- * message part. Every field is untrusted text and is bounded again in the UI.
- */
-export type CodingResultPart = {
-  type: 'coding_result';
-  workspace_id: string;
-  workspace_title: string;
-  summary: string;
-  summary_truncated: boolean;
-  changed_files: string[];
-  changed_files_total: number | null;
-  changed_files_truncated: boolean;
-  artifacts: string[];
-  artifacts_truncated: boolean;
-  elapsed_seconds: number | null;
-  warnings: string[];
-  warnings_truncated: boolean;
-};
 
-/** Coding M004: one persisted deliverable shown as an artifact card. */
-export type CodingArtifactKind = 'html' | 'image' | 'pdf' | 'file' | 'archive';
-export type CodingArtifactPart = {
-  type: 'coding_artifact';
-  artifact_id: string;
-  attachment_id: string;
-  /** Null once the Library asset was purged; the card shows the removed state. */
-  library_asset_id: string | null;
-  /** Null once the workspace was deleted; preview is unavailable, download is not. */
-  workspace_id: string | null;
-  workspace_title: string;
-  title: string;
-  kind: CodingArtifactKind;
-  bytes: number;
-  entrypoint: boolean;
-  previewable: boolean;
-};
 
-/** Attachments M005: the four formats `write_document` can produce. */
-export type DocumentFormat = 'docx' | 'xlsx' | 'pptx' | 'md';
 
-/**
- * Attachments M005: one generated document, stored as a message part. Every
- * field is untrusted text and is bounded again in the UI. `library_asset_id`
- * is null once the Library asset was purged; download still works while the
- * attachment exists.
- */
-export type DocumentPart = {
-  type: 'document';
-  attachment_id: string;
-  library_asset_id: string | null;
-  name: string;
-  media_type: string;
-  bytes: number;
-  format: DocumentFormat;
-  title: string;
-  warnings: string[];
-};
 
-/** Coding M004: a one-hour preview grant on the sandbox origin. */
-export type CodingPreviewGrant = {
-  /** Relative to `origin`, for example `/preview/<token>/`. */
-  url: string;
-  /**
-   * The loopback sandbox origin advertised with the grant. Empty when a server
-   * does not state it; the runtime status fallback is used then.
-   */
-  origin: string;
-  expires_at_ms: number;
-};
 
-export type ToolCategoryName =
-  | 'search'
-  | 'attachments'
-  | 'memory'
-  | 'scheduling'
-  | 'bots'
-  | 'coding'
-  | 'documents'
-  | 'workspace'
-  | 'browser'
-  | 'mcp'
-  | 'plugins'
-  | 'questions';
-export type ToolCapabilityName = 'read' | 'write' | 'execute' | 'network' | 'egress';
-export type ToolSurfaceName = 'chat' | 'scheduled' | 'bot' | 'deep_research' | 'agent';
-export type ToolRow = {
-  id: string;
-  name: string;
-  description: string;
-  category: ToolCategoryName;
-  capability: ToolCapabilityName;
-  surfaces: ToolSurfaceName[];
-  default_enabled: boolean;
-  enabled: boolean;
-  available: boolean;
-  effective: boolean;
-  unavailable_reason: string | null;
-  managed_by: string | null;
-};
-export type McpToolState = 'approved' | 'quarantined' | 'changed';
-export type McpServerTool = {
-  name: string;
-  state: McpToolState;
-  changed: boolean;
-  approved_at_ms: number | null;
-};
-export type McpServerSummary = {
-  id: string;
-  name: string;
-  transport: 'stdio' | 'http';
-  enabled: boolean;
-  command: string | null;
-  args: string[];
-  url: string | null;
-  /** Never the value; the values are write-only. */
-  has_env: boolean;
-  has_headers: boolean;
-  status: 'disconnected' | 'connecting' | 'ready' | 'failed';
-  last_error: string | null;
-  tool_count: number;
-  approved_count: number;
-  tools: McpServerTool[];
-};
-export type McpPayload = { available: boolean; enabled: boolean; servers: McpServerSummary[] };
-export type McpReviewTool = {
-  name: string;
-  description: string;
-  input_schema: unknown;
-  metadata_hash: string;
-  state: McpToolState;
-  approved_at_ms: number | null;
-  changed: boolean;
-};
-export type McpReview = { server_id: string; tools: McpReviewTool[] };
-export type McpServerInput = {
-  id: string;
-  name: string;
-  transport: 'stdio' | 'http';
-  command?: string;
-  args?: string[];
-  env?: Record<string, string>;
-  url?: string;
-  headers?: Record<string, string>;
-  enabled?: boolean;
-};
-export type McpServerPatch = {
-  name?: string;
-  command?: string;
-  args?: string[];
-  url?: string;
-  env?: Record<string, string>;
-  headers?: Record<string, string>;
-  enabled?: boolean;
-};
-export type ToolList = {
-  tools: ToolRow[];
-  effective: number;
-  overrides: number;
-  mcp: McpPayload;
-};
 
-export type AppSettings = {
-  web_search_enabled: boolean;
-  /** A001: allow up to three labelled weak cards when no strong evidence remains. */
-  web_search_degraded_fallback?: boolean;
-  /** A001: allow at most two public, policy-checked fetches outside run search results. */
-  web_search_allow_unlisted_fetch?: boolean;
-  memory_enabled: boolean;
-  memory_auto_capture: boolean;
-  memory_sensitive_auto_capture: boolean;
-  web_search_max_tier: WebSearchTier;
-  web_search_standard_deadline_seconds: number;
-  web_search_thorough_deadline_seconds: number;
-  deep_research_deadline_seconds: number;
-  web_search_resolver_domains?: string;
-  web_search_subagent_enabled: boolean;
-  web_search_subagent_model: string;
-  web_search_subagent_max_global: number;
-  web_search_subagent_max_per_run: number;
-  attachment_capabilities?: Record<string, AttachmentCapabilityValue>;
-  attachment_tools_enabled?: boolean;
-  /** Integration M014: the browser master switch, default off. */
-  browser_enabled?: boolean;
-  browser_headed?: boolean;
-  browser_attach_live?: boolean;
-  browser_allowed_hosts?: string[];
-  browser_installed?: string | null;
-  browser_busy?: boolean;
-  scheduled_tasks_enabled?: boolean;
-  scheduled_task_model_creation?: boolean;
-  task_notifications_enabled?: boolean;
-  timezone?: string | null;
-  coding?: { enabled: boolean; runtime: CodingRuntimeStatus } & CodingWorkspaceSettings & CodingDelegationSettings & {
-    coding_image?: CodingImageStatus;
-  };
-  coding_enabled?: boolean;
-  /** Coding M002 workspace limits; the server also mirrors them inside `coding`. */
-  coding_workspace_ttl_days?: number;
-  coding_max_workspaces?: number;
-  coding_max_running_workspaces?: number;
-  coding_idle_stop_minutes?: number;
-  coding_workspace_cpus?: number;
-  coding_workspace_memory_mb?: number;
-  coding_workspace_home_mb?: number;
-  /** Coding M003 delegation settings; the server also mirrors them inside `coding`. */
-  coding_model?: string;
-  coding_agent?: string;
-  coding_network_mode?: CodingNetworkMode;
-  coding_proxy_url?: string;
-  coding_turn_timeout_seconds?: number;
-  coding_max_calls_per_run?: number;
-};
 
-export type ScheduledTaskKind = 'once' | 'hourly' | 'daily' | 'weekdays' | 'weekly' | 'monthly';
-export type ScheduledTaskState = 'active' | 'paused' | 'needs_attention' | 'completed';
-export type ScheduledTaskTrigger = 'schedule' | 'manual' | 'catch_up';
-export type ScheduledTaskRunStatus = 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted' | 'skipped';
-export type ScheduledTaskNotificationMode = 'model_decides' | 'always';
-export type ScheduledTask = {
-  id: string;
-  title: string;
-  instructions: string;
-  conversation_id: string | null;
-  schedule_kind: ScheduledTaskKind;
-  timezone: string;
-  minute_of_hour: number | null;
-  time_of_day_minutes: number | null;
-  weekday_mask: number | null;
-  day_of_month: number | null;
-  once_at_ms: number | null;
-  end_at_ms: number | null;
-  next_run_at_ms: number | null;
-  state: ScheduledTaskState;
-  pause_reason: string | null;
-  model_connection_id: string;
-  model_id: string;
-  web_search: boolean;
-  notification_mode: ScheduledTaskNotificationMode;
-  consecutive_failures: number;
-  run_count: number;
-  last_run_at_ms: number | null;
-  last_success_at_ms: number | null;
-  created_at_ms: number;
-  updated_at_ms: number;
-  schedule_summary: string;
-};
-export type ScheduledTaskRun = {
-  id: string;
-  task_id: string;
-  scheduled_for_ms: number;
-  trigger: ScheduledTaskTrigger;
-  status: ScheduledTaskRunStatus;
-  conversation_id: string | null;
-  run_id: string | null;
-  started_at_ms: number;
-  finished_at_ms: number | null;
-  timezone: string;
-  instructions_snapshot: string;
-  findings: string | null;
-  error_code: string | null;
-  error_message: string | null;
-  missed_count: number;
-  created_at_ms: number;
-};
-export type ScheduledTaskInput = {
-  title: string;
-  instructions: string;
-  conversation_id?: string | null;
-  schedule_kind: ScheduledTaskKind;
-  timezone?: string | null;
-  time?: string | null;
-  weekdays?: number[] | null;
-  day_of_month?: number | null;
-  in_minutes?: number | null;
-  start_date?: string | null;
-  end_date?: string | null;
-  model_connection_id: string;
-  model_id: string;
-  web_search?: boolean;
-  notification_mode?: ScheduledTaskNotificationMode;
-};
-export type ScheduledTaskPatch = Partial<ScheduledTaskInput> & { state?: 'active' | 'paused' };
-export type NotificationRecord = {
-  seq: number;
-  id: string;
-  kind: 'task' | 'failure' | 'system';
-  task_id: string | null;
-  task_run_id: string | null;
-  conversation_id: string | null;
-  run_id: string | null;
-  title: string;
-  body: string;
-  source_url: string | null;
-  dedupe_key: string | null;
-  created_at_ms: number;
-  read_at_ms: number | null;
-  task_title: string | null;
-};
-export type BotState = 'active' | 'paused' | 'retired';
-export type BotOnboarding = 'pending' | 'complete';
-/** Bots M003: why a wake exists. `owner` is recorded on the owner's own run. */
-export type BotWakeTrigger =
-  | 'timer'
-  | 'standing'
-  | 'task'
-  | 'notification'
-  | 'owner'
-  | 'manual'
-  | 'dream';
-/** Bots M003: a wake has exactly one terminal outcome. */
-export type BotWakeState =
-  | 'queued'
-  | 'claimed'
-  | 'running'
-  | 'completed'
-  | 'failed'
-  | 'cancelled'
-  | 'skipped';
-export type BotWakeRecord = {
-  id: string;
-  bot_id: string;
-  trigger: BotWakeTrigger;
-  reason: string;
-  state: BotWakeState;
-  scheduled_for_ms: number;
-  claimed_at_ms: number | null;
-  started_at_ms: number | null;
-  /**
-   * Bots M009: the dispatch refreshes this every 60 s while the wake runs, so
-   * it is the newest evidence that the run is alive. A pre-M009 server omits
-   * the field; readers fall back to `started_at_ms`.
-   */
-  heartbeat_at_ms?: number | null;
-  finished_at_ms: number | null;
-  run_id: string | null;
-  error_code: string | null;
-  error_message: string | null;
-  created_at_ms: number;
-};
-/** Bots M011: what makes a check wake the bot. */
-export type BotCheckCondition = 'nonzero' | 'changed' | 'always';
-export type BotCheckState = 'active' | 'paused';
-/** Bots M011: a run has exactly one outcome; only `matched` enqueues a wake. */
-export type BotCheckOutcome = 'matched' | 'quiet' | 'failed' | 'skipped';
-/**
- * Bots M011: one deterministic script run. The excerpt is bounded by the
- * server; the digest identifies the output without carrying it in the brief.
- */
-export type BotCheckRun = {
-  id: string;
-  check_id: string;
-  started_at_ms: number;
-  finished_at_ms: number | null;
-  exit_code: number | null;
-  output_digest: string | null;
-  output_excerpt: string | null;
-  outcome: BotCheckOutcome;
-  wake_id: string | null;
-  error_code: string | null;
-  error_message: string | null;
-};
-/**
- * Bots M011: a script the bot owns and EggUI runs in its offline check VM.
- * The script text is read-only in the owner UI; the bot edits it through its
- * `bot_check` tool. `last_run` is the newest run row, or null before any run.
- */
-export type BotCheck = {
-  id: string;
-  bot_id: string;
-  name: string;
-  script_path: string;
-  interval_seconds: number;
-  condition: BotCheckCondition;
-  state: BotCheckState;
-  next_run_at_ms: number | null;
-  last_run_at_ms: number | null;
-  last_exit_code: number | null;
-  last_output_digest: string | null;
-  consecutive_failures: number;
-  created_at_ms: number;
-  updated_at_ms: number;
-  script: string | null;
-  last_run: BotCheckRun | null;
-};
-export type BotCheckPatch = {
-  name?: string;
-  script?: string;
-  interval_seconds?: number;
-  condition?: BotCheckCondition;
-  state?: BotCheckState;
-};
-/** A002: an agent is a bot-root, lead or subagent in a local hierarchy. */
-export type AgentKind = 'main' | 'lead' | 'subagent';
-export type AgentLifetime = 'persistent' | 'ephemeral';
-export type AgentState = 'provisioning' | 'active' | 'paused' | 'blocked' | 'retired' | 'archived' | 'deleted';
-export type AgentRecord = {
-  id: string; bot_id: string | null; kind: AgentKind; parent_agent_id: string | null; depth: number;
-  lifetime: AgentLifetime; state: AgentState; name: string; instructions: string | null;
-  conversation_id: string | null; folder_id: string | null; workspace_id: string | null;
-  model_connection_id: string | null; model_id: string | null; slot_budget: number;
-  daily_token_budget: number; created_at_ms: number; updated_at_ms: number;
-  retired_at_ms: number | null; archived_at_ms: number | null; superseded_by: string | null;
-  unread_count?: number; spent_tokens_today?: number; blockers?: string[];
-};
-export type AgentGrantRecord = { id: string; agent_id: string; capability: string; scope: Record<string, unknown> | null; granted_by_agent_id: string | null; granted_at_ms: number; expires_at_ms: number | null; revoked_at_ms: number | null };
-export type AgentAuditEntry = { id: string; agent_id: string; group_id: string | null; run_id: string | null; kind: string; capability: string | null; server_id: string | null; tool_id: string | null; outcome: string; detail_json: string | null; created_at_ms: number };
-export type MemoryQuarantineItem = { id: string; title: string; content: string; kind: string; origin: string; status: string; confidence: number; evidence_role: string; created_at_ms: number; updated_at_ms: number };
-export type AgentMemoryEpisode = { id: string; agent_id: string; scope: MemoryScope; folder_id: string | null; conversation_id: string | null; group_id: string | null; title: string; summary: string; source: 'task' | 'wake' | 'chat' | 'import'; started_at_ms: number; ended_at_ms: number; through_message_id: string | null; created_at_ms: number };
-export type AgentMemorySummaryNode = { id: string; agent_id: string; scope: MemoryScope; folder_id: string | null; parent_id: string | null; level: number; title: string; summary: string; through_message_id: string | null; version: number; updated_at_ms: number };
-export type AgentMemoryBundle = { agent_id: string; folder_id: string | null; lifetime: AgentLifetime; state: AgentState; read_only: boolean; memories: MemoryItem[]; episodes: AgentMemoryEpisode[]; nodes: AgentMemorySummaryNode[] };
-export type ActiveAgentGroup = { id: string; title: string; state: string };
-export type AgentTreeNode = AgentRecord & { slots_used: number; slots_available: number; active_group: ActiveAgentGroup | null; last_activity_at_ms: number; children: AgentTreeNode[] };
-export type AgentDetail = { agent: AgentTreeNode; groups: TaskGroupRecord[] };
-export type AgentTeamLead = { id: string; name: string; kind: string; state: string; group_id: string | null; group_title: string | null; members: number; open_items: number };
-export type AgentTeamAgent = { id: string; name: string; kind: string; state: string; parent_agent_id: string | null; slot_budget: number; slots_used: number };
-export type AgentTeamGroup = { id: string; title: string; state: string; goal: string; lead_agent_id: string | null; item_count: number; open_items: number };
-export type AgentTeam = {
-  root_agent_id: string; root_name: string;
-  bot_id: string | null; bot_name: string | null;
-  autonomous: boolean; state: string;
-  slot_budget: number; slots_used: number;
-  daily_token_budget: number; spent_tokens_today: number;
-  leads: AgentTeamLead[]; agents: AgentTeamAgent[]; groups: AgentTeamGroup[];
-};
-export type AgentActivityEntry = { id: string; at_ms: number; kind: 'grant' | 'revoke' | 'lifecycle' | 'audit' | 'work' | 'message'; summary: string; detail: string | null };
-export type BotCapabilitySummary = {
-  bot_id: string; autonomous: boolean;
-  servers: { id: string; name: string; enabled: boolean }[];
-  denied: { capability: string; created_at_ms: number }[];
-  granted: { capability: string; granted_at_ms: number }[];
-};
-export type NewAgent = { parent_agent_id: string; name: string; kind?: 'lead' | 'subagent'; lifetime?: AgentLifetime; instructions?: string | null; slot_budget?: number; daily_token_budget?: number; model_connection_id?: string | null; model_id?: string | null };
-export type AgentPatch = { name?: string; instructions?: string | null; slot_budget?: number; daily_token_budget?: number; model_connection_id?: string | null; model_id?: string | null };
-export type TaskGroupState = 'proposed' | 'active' | 'paused' | 'blocked' | 'review' | 'done' | 'archived' | 'cancelled' | 'failed';
-export type TaskItemState = 'proposed' | 'queued' | 'running' | 'blocked' | 'review' | 'done' | 'cancelled' | 'failed';
-export type TaskGroupRecord = { id: string; lead_agent_id: string; parent_group_id: string | null; title: string; goal: string; state: TaskGroupState; priority: number; budget_tokens: number; spent_tokens: number; deadline_ms: number | null; repurposed_from_group_id: string | null; created_at_ms: number; updated_at_ms: number };
-export type NewTaskGroup = { id?: string; lead_agent_id: string; parent_group_id?: string | null; title: string; goal: string; priority?: number; budget_tokens?: number; deadline_ms?: number | null };
-export type TaskGroupPatch = { title?: string; goal?: string; priority?: number; budget_tokens?: number; deadline_ms?: number | null };
-export type TaskItemRecord = { id: string; group_id: string; parent_item_id: string | null; title: string; goal: string; acceptance: string; state: TaskItemState; assignee_agent_id: string | null; budget_tokens: number; spent_tokens: number; deadline_ms: number | null; result_json: string | null; verification: 'unverified' | 'verified' | 'rejected'; verified_by_agent_id: string | null; blocked_reason: string | null; attempts: number; created_at_ms: number; updated_at_ms: number; verified_at_ms: number | null; waived_by_owner: boolean };
-export type NewTaskItem = { id?: string; parent_item_id?: string | null; title: string; goal: string; acceptance: string; assignee_agent_id?: string | null; budget_tokens?: number; deadline_ms?: number | null };
-export type TaskItemPatch = { title?: string; goal?: string; acceptance?: string; state?: TaskItemState; assignee_agent_id?: string | null; budget_tokens?: number; deadline_ms?: number | null; blocked_reason?: string | null; result_json?: string | null };
-export type AgentTaskEvent = { id: string; group_id: string; item_id: string | null; agent_id: string | null; kind: string; body: string; run_id: string | null; created_at_ms: number };
-export type TaskGroupRollup = { total_items: number; done_items: number; blocked_items: number; active_items: number; spent_tokens: number; budget_tokens: number };
-export type TaskGroupDetail = { group: TaskGroupRecord; items: TaskItemRecord[]; events: AgentTaskEvent[]; rollup: TaskGroupRollup };
-export type AgentUsageRollup = { root_agent_id: string; day: string; input_tokens: number; output_tokens: number; cached_tokens: number; calls: number };
-export type AgentNoteRecord = { id: string; author_agent_id: string; subject_agent_id: string; body: string; tags: string; created_at_ms: number; updated_at_ms: number };
-export type BlackboardEntryRecord = { id: string; group_id: string; author_agent_id: string; kind: 'finding' | 'claim' | 'decision' | 'question' | 'artifact' | 'status'; title: string; body: string; tags: string; status: 'open' | 'resolved' | 'superseded'; created_at_ms: number; updated_at_ms: number };
-export type OwnerQueueItem = { id: string; kind: string; group_id: string | null; group_title: string | null; item_id: string | null; agent_id: string | null; reason: string; created_at_ms: number; question_id?: string; approval_id?: string; bot_id?: string; server_id?: string; capability?: string; scope?: string | null; expires_at_ms?: number | null; expected_updated_at_ms?: number; title?: string; content?: string };
-/** `budget` and `slots` change one allocation without a lifecycle side effect. */
-export type OwnerLifecycleAction = 'pause' | 'resume' | 'activate' | 'archive' | 'restore' | 'delete' | 'repurpose' | 'supersede' | 'move' | 'budget' | 'slots';
-export type OwnerLifecycleRequest = { action: OwnerLifecycleAction; reason: string; new_goal?: string; budget?: number; slot_budget?: number; new_parent_agent_id?: string; new_group_id?: string };
-export type AgentMessageRecord = { id: string; from_agent_id: string; to_agent_id: string; group_id: string | null; item_id: string | null; kind: string; body: string; status: string; created_at_ms: number; read_at_ms: number | null; answered_at_ms: number | null };
-export type CutRequest = { root_agent_id: string; reason: string };
-export type CutPlanRequest = { request_message_id: string; plan: string };
-export type CutDecisionRequest = { root_agent_id: string; request_message_id: string; decision: 'approve' | 'force'; selected_agent_ids?: string[] };
-export type AgentLifecycleResult = { agent?: AgentRecord; group?: TaskGroupRecord; item?: TaskItemRecord; agent_id?: string; deleted?: boolean };
-export type CreateAgentNote = { author_agent_id: string; body: string; tags?: string };
-export type UpdateAgentNote = { actor_agent_id: string; body: string; tags?: string };
-export type CreateBlackboardEntry = { author_agent_id: string; kind: BlackboardEntryRecord['kind']; title: string; body: string; tags?: string };
-export type UpdateBlackboardEntry = { actor_agent_id: string; kind: BlackboardEntryRecord['kind']; title: string; body: string; tags?: string; status: BlackboardEntryRecord['status'] };
 
-export type BotRecord = {
-  id: string;
-  name: string;
-  icon: string;
-  color: string;
-  conversation_id: string;
-  folder_id: string;
-  instructions: string | null;
-  onboarding: BotOnboarding;
-  state: BotState;
-  pause_reason: string | null;
-  created_at_ms: number;
-  updated_at_ms: number;
-  retired_at_ms: number | null;
-  unread_count: number;
-  last_activity_at_ms: number | null;
-  /**
-   * Bots M002: the per-local-day token allowance. These fields are optional so
-   * a web build still renders against a pre-M002 server.
-   */
-  daily_token_budget?: number;
-  /** Extra allowance while `temp_budget_until_ms > now`; never cumulative across days. */
-  temp_budget_extra?: number;
-  /** The next local midnight when a temporary increase is active. */
-  temp_budget_until_ms?: number | null;
-  /** Charged tokens today: input + output. Cached tokens are recorded, not charged. */
-  usage_today?: number;
-  /** `daily_token_budget` plus an active temporary increase. */
-  allowance_today?: number;
-  /** `max(0, allowance_today - usage_today)`. */
-  remaining_today?: number;
-  /** A system pause because today's allowance is spent. */
-  budget_paused?: boolean;
-  /**
-   * Bots M003: the wake schedule and its daily cap. Every field is optional so
-   * a web build still renders against a pre-M003 server.
-   */
-  /** The next scheduled wake; null or absent when none is scheduled. */
-  next_wake_at_ms?: number | null;
-  /** The per-local-day cap on wakes (1..288); a new bot starts at 288. */
-  wake_cap_per_day?: number;
-  /** Wakes started today, in the bot's local day. */
-  wakes_today?: number;
-  /** A wake is claimed or running right now. */
-  wake_running?: boolean;
-  /**
-   * Wake pacing: consecutive wakes that did no work. Zero (or absent, on a
-   * server before the field) means no backoff is applied to the next check.
-   */
-  idle_wake_streak?: number;
-  budget?: Record<string, unknown> | null;
-  /**
-   * Bots M004: continuity and dreaming. Every field is optional so a web build
-   * still renders against a pre-M004 server; a missing value means the server
-   * does not model it yet and the panel falls back to the defaults.
-   */
-  /** The installed continuity note's version; 0 when there is none. */
-  continuity_version?: number;
-  /** The local hour (0..23) of the daily dream wake; the server default is 3. */
-  dream_hour?: number;
-  /** When a dream last completed; null or absent when none has run. */
-  last_dream_at_ms?: number | null;
-  /** The installed rolling summary's version; 0 when there is none. */
-  summary_version?: number;
-  summary_updated_at_ms?: number | null;
-  /** The newest message the summary covers. */
-  summary_through_message_id?: string | null;
-  /**
-   * Bots M007: calls today whose provider reported no usage. They are recorded
-   * in the ledger with zero tokens and cannot be charged. Optional so a web
-   * build still renders against a pre-M007 server.
-   */
-  unmetered_today?: number;
-  /**
-   * Memory M009: extraction tokens charged to this bot today, and how many
-   * extraction calls they came from. They are already included in
-   * `usage_today`; these fields only break the memory share out. Optional so a
-   * web build still renders against a pre-M009 server.
-   */
-  memory_work_tokens_today?: number;
-  memory_work_calls_today?: number;
-  /**
-   * Bots M010: the explicit provider binding a wake uses. The pair is either
-   * both set or both null; a connection id and a model id are not secrets.
-   * Optional so a web build still renders against a pre-M010 server.
-   */
-  model_connection_id?: string | null;
-  model_id?: string | null;
-  /**
-   * The bot's newest wake failed on its provider connection. The sidebar shows
-   * a warning symbol for it. Optional so a web build still renders against a
-   * server that does not model it yet.
-   */
-  connection_problem?: boolean;
-  /** The provider error code behind that failure. */
-  connection_error?: string | null;
-  /** The bot has work in flight: a wake, or a scheduled task run in its chat. */
-  running_work?: boolean;
-  /** The bot asked the owner a question and is waiting for the answer. */
-  pending_question?: boolean;
-};
-/**
- * Bots M004: the continuity payload behind the Settings memory panel. It is
- * internal context, never an entry in the bot's conversation.
- */
-export type BotContinuity = {
-  bot_id: string;
-  continuity: string | null;
-  continuity_version: number;
-  /**
-   * Bots M012: the note the current one replaced, with the instant it was
-   * written, and how many rewrites the shrink guard refused. Optional so a web
-   * build still renders against a pre-M012 server.
-   */
-  previous_continuity?: string | null;
-  previous_continuity_at_ms?: number | null;
-  continuity_refusals?: number;
-  last_dream_at_ms: number | null;
-  dream_hour: number;
-  summary_version: number;
-  summary_updated_at_ms: number | null;
-  summary_through_message_id: string | null;
-};
-/** Bots M008: the bounded section the composed context uses. */
-export type BotContextSectionName =
-  | 'summary'
-  | 'continuity'
-  | 'outcomes'
-  | 'tail'
-  | 'memory';
-/** One section's measured size against its cap; `truncated` marks an explicit cut. */
-export type BotContextSection = {
-  section: BotContextSectionName;
-  bytes: number;
-  cap_bytes: number;
-  truncated: boolean;
-  detail: string;
-};
-/**
- * Bots M008: a read-only preview of the composed context the bot's next turn
- * receives. It is assembled for inspection and never stored as a message.
- */
-export type BotContextPreview = {
-  bot_id: string;
-  /** Bots M012: the wake profile carries the outcomes section. */
-  context_profile: 'chat' | 'wake';
-  total_bytes: number;
-  budget_bytes: number;
-  sections: BotContextSection[];
-  summary_version: number | null;
-  continuity_version: number;
-  memory_items: { id: string; title: string; kind: string }[];
-  tail_messages: number;
-};
-export type BotPatch = Partial<
-  Pick<
-    BotRecord,
-    | 'name'
-    | 'icon'
-    | 'color'
-    | 'instructions'
-    | 'daily_token_budget'
-    | 'temp_budget_extra'
-    | 'wake_cap_per_day'
-    | 'dream_hour'
-    | 'model_connection_id'
-    | 'model_id'
-  >
->;
-export type BotMcpAvailableTool = { server_id: string; server_name: string; tool_name: string; metadata_hash: string };
-export type BotMcpToolGrant = {
-  id: string; bot_id: string; server_id: string; tool_name: string; metadata_hash: string;
-  granted_at_ms: number; revoked_at_ms: number | null;
-};
-export type BotMcpApproval = {
-  id: string; bot_id: string; server_id: string; tool_name: string; metadata_hash: string;
-  arguments: Record<string, unknown>; arguments_hash: string; requesting_run_id: string;
-  status: string; created_at_ms: number; expires_at_ms: number;
-};
-export type BotMcpAudit = {
-  id: number; bot_id: string; capability: string; server_id: string | null; tool_name: string;
-  arguments_hash: string | null; run_id: string | null; approval_id: string | null;
-  decision: 'allowed' | 'denied' | 'expired' | 'revoked'; reason: string; created_at_ms: number;
-};
-export type BotMcpCapabilities = {
-  capabilities_paused: boolean; global_mcp_enabled: boolean; actions_today: number;
-  actions_per_local_day: number; available_tools: BotMcpAvailableTool[];
-  grants: BotMcpToolGrant[]; pending_approvals: BotMcpApproval[]; audit: BotMcpAudit[];
-};
-export type BotMcpExecution = {
-  status: 'executed'; server_id: string; tool_name: string; requesting_run_id: string;
-  content_text: string; structured: unknown; truncated: boolean; is_error: boolean;
-};
 
-export type BotUsageDay = {
-  day: string;
-  input_tokens: number;
-  output_tokens: number;
-  cached_tokens: number;
-  model_calls: number;
-  /** Bots M007: calls this day whose provider reported no usage. */
-  unmetered_calls: number;
-};
-export type ResearchAudit = { claims_checked: number; claims_flagged: number; unknown_citations: number; uncited_paragraphs: number; numeric_mismatches: number; passed: boolean; issues?: string[] };
-export type ResearchPaperExport = { format: string; attachment_id: string; name: string; media_type?: string; bytes: number };
-export type ResearchPaper = { attachment_id: string; name: string; media_type?: string; bytes: number; title: string; cited_sources: number; source_count: number; verification?: 'verified' | 'draft'; audit?: ResearchAudit | null; exports?: ResearchPaperExport[] };
-export type BundleClaim = { text: string; source_ids: string[]; confidence: string; conflicts?: string[] };
-export type BundleSource = { id: string; title: string; url: string; role: string; authority: string; confidence: string; relevance?: string; excerpt?: string };
-export type BundleCoverage = { aspect: string; status: 'covered' | 'partial' | 'missing' | string; note?: string };
-export type ResearchBundlePart = {
-  type: 'research_bundle';
-  bundle_id: string;
-  question: string;
-  aspect?: string | null;
-  tier: 'standard' | 'thorough' | string;
-  summary: string;
-  claims: BundleClaim[];
-  sources: BundleSource[];
-  coverage: BundleCoverage[];
-  gaps: string[];
-  source_count: number;
-  elapsed_ms: number;
-};
-/** M011 forward compatibility: per-aspect work-trace grouping. */
-export type WorkEvent = { phase: string; label: string; at_ms: number; aspect_id?: string | null };
-export type WorkTrace = { duration_ms: number; reasoning: string; reasoning_truncated?: boolean; events: WorkEvent[]; events_truncated?: boolean };
-export type MemoryScope = 'global' | 'project';
-export type MemoryKind = 'profile' | 'preference' | 'fact' | 'relationship' | 'goal' | 'decision' | 'constraint' | 'other';
-export type MemorySensitivity = 'normal' | 'sensitive';
-export type MemoryOrigin = 'manual' | 'explicit' | 'import' | 'inferred';
-export type MemoryStatus = 'active' | 'superseded';
-export type MemorySupersededReason = 'contradicted' | 'duplicate';
-export type MemoryEvidenceRole = 'owner' | 'assistant' | 'mixed' | 'unknown';
-export type MemoryJobState = 'queued' | 'running' | 'failed' | 'done' | 'cancelled';
-export type MemoryJobCounts = Partial<Record<MemoryJobState, number>>;
-export type MemoryMaintenanceCounts = {
-  scope: MemoryScope;
-  folder_id: string | null;
-  queued: number;
-  running: number;
-  done: number;
-  failed: number;
-  last_completed_at_ms: number | null;
-};
-export type MemoryStatusOverview = {
-  memory_enabled: boolean;
-  auto_capture: boolean;
-  sensitive_auto_capture: boolean;
-  global_items: number;
-  project_items: number;
-  jobs: MemoryJobCounts;
-  maintenance: MemoryMaintenanceCounts[];
-};
-export type MemoryItem = {
-  id: string;
-  scope: MemoryScope;
-  folder_id: string | null;
-  kind: MemoryKind;
-  title: string;
-  content: string;
-  retrieval_keys: string;
-  confidence: number;
-  importance: number;
-  sensitivity: MemorySensitivity;
-  pinned: boolean;
-  origin: MemoryOrigin;
-  status: MemoryStatus;
-  valid_from_ms: number;
-  valid_to_ms: number | null;
-  superseded_by: string | null;
-  source_conversation_id: string | null;
-  source_message_id: string | null;
-  source_run_id: string | null;
-  source_label: string | null;
-  source_excerpt: string | null;
-  evidence_role: MemoryEvidenceRole;
-  entities: string[];
-  created_at_ms: number;
-  updated_at_ms: number;
-  last_used_at_ms: number | null;
-  use_count: number;
-  user_edited: boolean;
-};
-/** Manager response: the item plus its internal archive reason. */
-export type MemoryListEntry = MemoryItem & {
-  superseded_reason?: MemorySupersededReason | null;
-};
-export type MemorySummaryRecord = {
-  summary: string;
-  updated_at_ms: number;
-  previous_summary: string | null;
-  previous_updated_at_ms: number | null;
-  rejected_updates: number;
-  through_message_id?: string | null;
-  version?: number;
-  source_version?: number;
-  conversation_id?: string;
-  branch_id?: string;
-  folder_id?: string;
-};
-export type MemorySummariesOverview = {
-  scope: MemoryScope;
-  folder_id: string | null;
-  project_summary: MemorySummaryRecord | null;
-  conversation_summaries: MemorySummaryRecord[];
-};
-export type MemoryConsolidateResult = {
-  job_id: string;
-  state: MemoryJobState;
-  scope: MemoryScope;
-  folder_id: string | null;
-};
-export type MemorySourceKind = MemoryKind | 'summary';
-export type MemorySourceScope = MemoryScope | 'conversation';
-export type MemorySourceRef =
-  | { id: string; title: string; kind: MemoryKind; scope: MemoryScope }
-  | { id: string; title: string; kind: 'summary'; scope: 'conversation' | 'project' };
-export type MemoryInput = {
-  scope: MemoryScope;
-  folder_id?: string | null;
-  kind: MemoryKind;
-  title: string;
-  content: string;
-  retrieval_keys?: string;
-  confidence?: number;
-  importance?: number;
-  sensitivity?: MemorySensitivity;
-  pinned?: boolean;
-  origin?: MemoryOrigin;
-  entities?: string[];
-  source_conversation_id?: string | null;
-  source_message_id?: string | null;
-  source_run_id?: string | null;
-  source_label?: string | null;
-  source_excerpt?: string | null;
-};
-export type MemoryPatch = {
-  kind?: MemoryKind;
-  title?: string;
-  content?: string;
-  retrieval_keys?: string;
-  confidence?: number;
-  importance?: number;
-  sensitivity?: MemorySensitivity;
-  pinned?: boolean;
-  entities?: string[];
-};
-export type MemoryListQuery = {
-  q?: string;
-  scope?: MemoryScope;
-  folder_id?: string;
-  status?: MemoryStatus;
-  pinned?: boolean;
-  limit?: number;
-  offset?: number;
-};
-export type MemoryClearResult = { cleared: number };
-export type MemoryRebuildResult = { rebuilt: boolean };
-export type PortableBundle = { format_version: number; sha256: string; data: Record<string, unknown> };
-export type Run = { id: string; conversation_id: string; branch_id: string; parent_message_id: string | null; model_connection_id: string; model_id: string; status: 'queued' | 'streaming' | 'completed' | 'cancelled' | 'failed' | 'interrupted'; last_sequence: number; partial_text: string; partial_reasoning: string; instructions_snapshot?: string | null; project_instructions_snapshot?: string | null; thinking_level?: string | null; created_at_ms: number; updated_at_ms: number };
-export type GenerationEvent = { version: number; run_id: string; sequence: number; event: { type: 'text_delta'; text: string } | { type: 'reasoning_delta'; text: string } | { type: 'usage'; input_tokens: number | null; output_tokens: number | null } | { type: 'tool_calls_ready'; calls: { id: string; name: string; arguments: string }[] } | { type: 'tool_activity'; phase: string; label: string; evidence_id?: string | null; aspect_id?: string | null } | { type: 'question_ready'; question_id: string; conversation_id: string; questions: PendingQuestion[] } | { type: 'attachment_grounding'; items: { alias: string; attachment_id: string; name: string; page_start?: number; page_end?: number }[] } | { type: 'widget_ready'; widget_id: string; plugin_id: string; resource_uri: string; tool_call_id: string; tool_name: string; input: Record<string, unknown>; content_text: string; structured_content: unknown; meta: Record<string, unknown>; ui_meta: { prefers_border?: boolean; domain?: string; csp?: unknown } } | { type: 'completed'; finish_reason: string | null; final_text?: string; research_paper?: ResearchPaper; gaps?: string[] } | { type: 'cancelled' } | { type: 'failed'; code: string; message: string } | { type: 'interrupted' } };
 
 export class ApiRequestError extends Error {
   readonly status: number;
@@ -1142,8 +253,8 @@ export class ApiRequestError extends Error {
 }
 
 
-export async function health(): Promise<Health> {
-  const response = await fetch('/api/v1/healthz', { headers: { Accept: 'application/json' } });
+export async function health(baseUrl = ''): Promise<Health> {
+  const response = await fetch(withApiBase(baseUrl, '/api/v1/healthz'), { headers: { Accept: 'application/json' } });
   if (!response.ok) throw new Error(`Server health request failed (${response.status})`);
   return response.json() as Promise<Health>;
 }
@@ -1193,12 +304,6 @@ export async function getDraft(id: string): Promise<Draft | null> { return reque
 export async function saveDraft(id: string, content: string): Promise<void> { await request(`/api/v1/conversations/${encodeURIComponent(id)}/draft`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content }) }); }
 export async function clearDraft(id: string): Promise<void> { await request(`/api/v1/conversations/${encodeURIComponent(id)}/draft`, { method: 'DELETE' }); }
 export async function exportBundle(): Promise<PortableBundle> { return request('/api/v1/export'); }
-export type ImportPreviewCounts = {
-  conversations: number; branches: number; messages: number; runs: number; existing_id_conflicts: number;
-  bots?: number; agents?: number; leads?: number; subagents?: number; agent_messages?: number;
-  agent_notes?: number; blackboard_entries?: number; task_groups?: number; task_items?: number;
-  unowned_agents?: number; archived_ephemeral?: number;
-};
 export async function importBundle(bundle: PortableBundle, mode: 'merge' | 'replace', dry_run: boolean): Promise<{ preview: ImportPreviewCounts; imported: boolean }> {
   return request('/api/v1/import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ bundle, mode, dry_run }) });
 }
@@ -1274,8 +379,7 @@ export async function editMessage(conversationId: string, messageId: string, con
 export async function generateFromMessage(messageId: string, model_connection_id: string, model_id: string, thinking_level?: string | null): Promise<Run> { return request(`/api/v1/messages/${encodeURIComponent(messageId)}/generate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model_connection_id, model_id, thinking_level: thinking_level ?? null }) }); }
 export async function branchMessage(messageId: string): Promise<Conversation> { return request(`/api/v1/messages/${encodeURIComponent(messageId)}/branch`, { method: 'POST' }); }
 export async function regenerateMessage(messageId: string, model_connection_id: string, model_id: string, thinking_level?: string | null): Promise<Run> { return request(`/api/v1/messages/${encodeURIComponent(messageId)}/regenerate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model_connection_id, model_id, thinking_level: thinking_level ?? null }) }); }
-export type PatchConversation = { title?: string; instructions?: string; model_web_search?: boolean; model_ui?: boolean; model_plugins?: boolean; memory_enabled?: boolean };
-export async function patchConversation(id: string, body: PatchConversation): Promise<Conversation | undefined> {
+export async function patchConversation(id: string, body: PatchConversation): Promise<ConversationDetail['conversation'] | undefined> {
   return request(`/api/v1/conversations/${encodeURIComponent(id)}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 }
 export async function renameConversation(id: string, title: string): Promise<void> { await patchConversation(id, { title }); }
@@ -1283,38 +387,7 @@ export async function deleteConversation(id: string, deleteDerivedMemories = fal
   const query = `?delete_derived_memories=${deleteDerivedMemories ? 'true' : 'false'}`;
   return request(`/api/v1/conversations/${encodeURIComponent(id)}${query}`, { method: 'DELETE' });
 }
-/** Questions M001: one structured question the agent asked. */
-export type QuestionOption = { id: string; label: string };
-export type PendingQuestion = {
-  id: string;
-  prompt: string;
-  options: QuestionOption[];
-  allow_freeform: boolean;
-  allow_skip: boolean;
-};
-/** The owner's answer to one question. */
-export type QuestionAnswer = {
-  question_id: string;
-  option_id?: string | null;
-  text?: string | null;
-  skipped: boolean;
-};
-/** One pending question set a run is waiting on. */
-export type QuestionSet = {
-  id: string;
-  run_id: string;
-  conversation_id: string;
-  questions: PendingQuestion[];
-  created_at_ms: number;
-};
 
-/** Pets M001: the newest thing the assistant said in a conversation. */
-export type LatestMessage = {
-  id: string;
-  role: string;
-  text: string;
-  created_at_ms: number;
-};
 
 /**
  * The newest assistant message of a conversation.
@@ -1329,13 +402,6 @@ export async function latestConversationMessage(conversationId: string): Promise
   return response.message ?? null;
 }
 
-/** Pets M001: one turn of a conversation, for the pet's chat window. */
-export type ConversationMessage = {
-  id: string;
-  role: string;
-  text: string;
-  created_at_ms: number;
-};
 
 /**
  * The newest turns of a conversation.
@@ -1697,41 +763,6 @@ export async function botContextPreview(
   const suffix = query.length ? `?${query.join('&')}` : '';
   return request(`/api/v1/bots/${encodeURIComponent(id)}/context-preview${suffix}`);
 }
-/**
- * Bots M013: one memory change a bot proposed for the owner to review. The
- * model never writes memory; only the owner applies or rejects.
- */
-export type MemoryProposal = {
-  id: string;
-  bot_id: string;
-  folder_id: string;
-  action: 'supersede' | 'merge' | 'promote';
-  target_memory_id: string | null;
-  title: string;
-  content: string;
-  kind: string;
-  retrieval_keys: string;
-  entities: string[];
-  importance: number;
-  confidence: number;
-  evidence_quote: string;
-  evidence_message_id: string | null;
-  evidence_role: string;
-  rationale: string;
-  requires_owner: boolean;
-  status: 'pending' | 'applied' | 'rejected' | 'expired';
-  created_at_ms: number;
-  resolved_at_ms: number | null;
-  resolution_note: string | null;
-  /** Filled by the list route when the target still exists. */
-  target_title?: string;
-  target_content?: string;
-  target_status?: string;
-};
-export type MemoryProposalList = {
-  pending: number;
-  proposals: MemoryProposal[];
-};
 
 /**
  * Bots M013: the owner's review queue. `expire` runs server-side first, so a
@@ -1904,47 +935,6 @@ export async function extractAttachment(id: string): Promise<{ extraction: Attac
   });
 }
 
-/** Library M001: saved files. Bytes stay in the attachment store. */
-export type LibraryKind = 'image' | 'pdf' | 'document' | 'spreadsheet' | 'presentation' | 'text' | 'other';
-export type LibraryOrigin = 'uploaded' | 'generated';
-export type LibraryAsset = {
-  id: string;
-  attachment_id: string;
-  origin: LibraryOrigin;
-  kind: LibraryKind;
-  title: string;
-  source_conversation_id: string | null;
-  source_conversation_title: string | null;
-  source_message_id: string | null;
-  source_run_id: string | null;
-  favorite: boolean;
-  saved_at_ms: number;
-  deleted_at_ms: number | null;
-  name: string;
-  media_type: string;
-  bytes: number;
-  sha256: string;
-};
-export type LibraryStorage = {
-  library_bytes: number;
-  trash_bytes: number;
-  library_objects: number;
-  store_bytes: number;
-  store_objects: number;
-  limit_bytes: number;
-  limit_objects: number;
-};
-export type LibraryQuery = {
-  query?: string;
-  kind?: LibraryKind;
-  origin?: LibraryOrigin;
-  favorite?: boolean;
-  trashed?: boolean;
-  limit?: number;
-  offset?: number;
-};
-export type LibraryPurgeResult = { purged: boolean; freed_bytes: number };
-export type LibraryTrashResult = { purged: number; freed_bytes: number };
 
 export async function libraryAssets(query: LibraryQuery = {}): Promise<LibraryAsset[]> {  const params = new URLSearchParams();
   if (query.query) params.set('query', query.query);
@@ -2157,8 +1147,13 @@ async function streamGenerationEvents(url: string, signal: AbortSignal, onEvent:
   return count;
 }
 
-async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, { ...init, headers: { Accept: 'application/json', ...init?.headers } });
+function withApiBase(baseUrl: string, path: string): string {
+  const base = baseUrl.replace(/\/+$/, '');
+  return base ? base + '/' + path.replace(/^\/+/, '') : path;
+}
+
+async function request<T>(url: string, init?: RequestInit, baseUrl = ''): Promise<T> {
+  const response = await fetch(withApiBase(baseUrl, url), { ...init, headers: { Accept: 'application/json', ...init?.headers } });
   if (response.status === 204) return undefined as T;
   if (!response.ok) throw await apiErrorFromResponse(response, `Local server request failed (${response.status}).`);
   return response.json() as Promise<T>;
@@ -2187,21 +1182,6 @@ async function apiErrorFromResponse(response: Response, fallback: string): Promi
   return new ApiRequestError(response.status, code, message, retryAfterMs);
 }
 
-/** Pets M002: the pet sheets the owner brought with them. */
-export type PetRecord = {
-  id: string;
-  name: string;
-  description: string;
-  sprite_version_number: number;
-  atlas: {
-    columns: number;
-    rows: number;
-    cell_width: number;
-    cell_height: number;
-    width: number;
-    height: number;
-  };
-};
 
 /** The pets the owner brought, as the server holds them. */
 export async function listPets(): Promise<PetRecord[]> {

@@ -220,7 +220,7 @@ function parseWidgetPart(value: unknown): WidgetPart | null {
     if (typeof uiMetaRecord.prefers_border === 'boolean') uiMeta.prefers_border = uiMetaRecord.prefers_border;
     const domain = boundedText(uiMetaRecord.domain, 256);
     if (domain) uiMeta.domain = domain;
-    if (uiMetaRecord.csp && typeof uiMetaRecord.csp === 'object') uiMeta.csp = uiMetaRecord.csp;
+    if (uiMetaRecord.csp && typeof uiMetaRecord.csp === 'object') uiMeta.csp = uiMetaRecord.csp as WidgetPart['ui_meta']['csp'];
   }
   return {
     type: 'widget',

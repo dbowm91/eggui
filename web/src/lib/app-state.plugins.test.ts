@@ -40,7 +40,7 @@ const summary = (overrides: Partial<PluginSummary> = {}): PluginSummary => ({
   ...overrides
 });
 
-const conversation: Conversation = {
+const conversation: ConversationDetail['conversation'] = {
   id: 'c1',
   title: 'Plugin chat',
   created_at_ms: 1,
@@ -50,7 +50,11 @@ const conversation: Conversation = {
   pinned: false,
   folder_id: null,
   folder_name: null,
-  model_plugins: true
+  instructions: null,
+  memory_enabled: true,
+  model_plugins: true,
+  model_ui: true,
+  model_web_search: true
 };
 
 const detail: ConversationDetail = { conversation, messages: [], branches: [] };

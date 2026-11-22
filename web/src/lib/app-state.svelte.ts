@@ -1028,7 +1028,7 @@ class AppState {
     return this.online && Boolean(this.selectedConnectionId) && Boolean(this.selectedModelId);
   }
 
-  get currentConversation(): Conversation | null {
+  get currentConversation(): ConversationDetail['conversation'] | null {
     return this.conversationDetail?.conversation ?? null;
   }
 
@@ -3884,7 +3884,7 @@ class AppState {
                 id: item.event.question_id,
                 run_id: run.id,
                 conversation_id: item.event.conversation_id,
-                questions: item.event.questions,
+                questions: item.event.questions.map(question => ({ ...question, options: question.options ?? [] })),
                 created_at_ms: Date.now()
               }
             };

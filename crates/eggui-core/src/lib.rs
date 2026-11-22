@@ -1,15 +1,22 @@
 //! Transport-independent EggUI types.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+pub mod client_api;
+pub mod client_api_dtos;
+pub mod client_api_inline_dtos;
 
 pub const API_VERSION: u32 = 1;
 pub const GENERATION_EVENT_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 pub struct ApiError {
     pub version: u32,
     pub code: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
 }
 
 impl ApiError {
@@ -18,11 +25,12 @@ impl ApiError {
             version: API_VERSION,
             code: code.into(),
             message: message.into(),
+            retry_after_ms: None,
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 pub struct HealthResponse {
     pub version: u32,
     pub status: &'static str,
@@ -33,7 +41,7 @@ pub struct HealthResponse {
 ///
 /// `Eq` is intentionally absent: the Tier 3 `widget_ready` payload carries
 /// arbitrary JSON (`serde_json::Value`), which is only `PartialEq`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema)]
 pub struct GenerationEvent {
     pub version: u32,
     pub run_id: String,
@@ -41,7 +49,7 @@ pub struct GenerationEvent {
     pub event: GenerationEventKind,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GenerationEventKind {
     TextDelta {
@@ -142,7 +150,7 @@ pub enum GenerationEventKind {
 /// One attachment that contributed an excerpt to a run. Aliases are stable
 /// for the run (`A1..An`) and page spans are omitted when the extractor has no
 /// real page anchors.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 pub struct AttachmentGroundingItem {
     pub alias: String,
     pub attachment_id: String,
@@ -153,7 +161,7 @@ pub struct AttachmentGroundingItem {
     pub page_end: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 pub struct ToolCallReady {
     pub id: String,
     pub name: String,
@@ -165,7 +173,7 @@ pub struct ToolCallReady {
 /// The prompt is the question the agent asked. The options are the choices
 /// the agent offered; the owner may pick one, type their own answer, or skip
 /// the question. An empty options list means the question is free-form only.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 pub struct PendingQuestion {
     pub id: String,
     pub prompt: String,
@@ -180,7 +188,7 @@ pub struct PendingQuestion {
 }
 
 /// One choice the agent offered for a question.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 pub struct QuestionOption {
     pub id: String,
     pub label: String,
@@ -191,7 +199,7 @@ pub struct QuestionOption {
 /// The plugin HTML, raw `_meta`, and unvalidated CSP strings are never copied
 /// here; `WidgetCspDomains` only holds origins that already passed the server's
 /// CSP-domain validator.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 pub struct WidgetUiMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefers_border: Option<bool>,
@@ -201,7 +209,7 @@ pub struct WidgetUiMeta {
     pub csp: Option<WidgetCspDomains>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 pub struct WidgetCspDomains {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connect_domains: Vec<String>,
@@ -227,7 +235,7 @@ impl WidgetUiMeta {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 pub struct ResearchPaperExport {
     pub format: String,
     pub attachment_id: String,
@@ -236,7 +244,7 @@ pub struct ResearchPaperExport {
     pub bytes: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 pub struct ResearchPaperArtifact {
     pub attachment_id: String,
     pub name: String,
@@ -259,7 +267,7 @@ pub struct ResearchPaperArtifact {
 
 /// Bounded citation-audit counters and short issue strings. Report text is
 /// never stored here.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 pub struct ResearchAudit {
     #[serde(default)]
     pub claims_checked: u32,
@@ -287,7 +295,7 @@ impl ResearchAudit {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ResearchPaperVerification {
     Verified,
@@ -295,7 +303,7 @@ pub enum ResearchPaperVerification {
     Draft,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
     Queued,
@@ -652,7 +660,103 @@ fn reconcile_part_claim_sources(part: &mut serde_json::Value) {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Message-part types currently written by the server or interpreted by the web UI.
+///
+/// This remains an open wire format: ContentPartType::Unknown retains a future
+/// discriminator, and ContentPart::fields retains fields this client does not
+/// model. The stored content_json column remains a string.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum KnownContentPartType {
+    Text,
+    Attachment,
+    Document,
+    Widget,
+    ResearchBundle,
+    ResearchPaper,
+    CodingArtifact,
+    CodingResult,
+    Gaps,
+    GenerationIncomplete,
+    Tool,
+    AttachmentUsage,
+    Work,
+    MemorySources,
+}
+
+impl KnownContentPartType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Attachment => "attachment",
+            Self::Document => "document",
+            Self::Widget => "widget",
+            Self::ResearchBundle => "research_bundle",
+            Self::ResearchPaper => "research_paper",
+            Self::CodingArtifact => "coding_artifact",
+            Self::CodingResult => "coding_result",
+            Self::Gaps => "gaps",
+            Self::GenerationIncomplete => "generation_incomplete",
+            Self::Tool => "tool",
+            Self::AttachmentUsage => "attachment_usage",
+            Self::Work => "work",
+            Self::MemorySources => "memory_sources",
+        }
+    }
+}
+
+pub const KNOWN_CONTENT_PART_TYPES: [&str; 14] = [
+    KnownContentPartType::Text.as_str(),
+    KnownContentPartType::Attachment.as_str(),
+    KnownContentPartType::Document.as_str(),
+    KnownContentPartType::Widget.as_str(),
+    KnownContentPartType::ResearchBundle.as_str(),
+    KnownContentPartType::ResearchPaper.as_str(),
+    KnownContentPartType::CodingArtifact.as_str(),
+    KnownContentPartType::CodingResult.as_str(),
+    KnownContentPartType::Gaps.as_str(),
+    KnownContentPartType::GenerationIncomplete.as_str(),
+    KnownContentPartType::Tool.as_str(),
+    KnownContentPartType::AttachmentUsage.as_str(),
+    KnownContentPartType::Work.as_str(),
+    KnownContentPartType::MemorySources.as_str(),
+];
+
+/// Known discriminators decode to a typed enum; any later discriminator remains
+/// available as its original string and does not make the whole message unreadable.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(untagged)]
+pub enum ContentPartType {
+    Known(KnownContentPartType),
+    Unknown(String),
+}
+
+/// One ordered entry in a stored message content array. Unmodeled fields are
+/// flattened into fields so decoding and re-encoding does not discard data.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema)]
+pub struct ContentPart {
+    #[serde(rename = "type")]
+    pub part_type: ContentPartType,
+    #[serde(flatten)]
+    pub fields: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Parse only a valid JSON array of content parts. A non-array or malformed
+/// content_json returns None, leaving the caller's raw string untouched.
+pub fn parse_content_parts(content_json: &str) -> Option<Vec<ContentPart>> {
+    let value: serde_json::Value = serde_json::from_str(content_json).ok()?;
+    if !value.is_array() {
+        return None;
+    }
+    serde_json::from_value(value).ok()
+}
+
+/// Encode a successfully parsed content-part array without inventing a row version.
+pub fn encode_content_parts(parts: &[ContentPart]) -> Result<String, serde_json::Error> {
+    serde_json::to_string(parts)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 pub struct ConversationSummary {
     pub id: String,
     pub title: String,
@@ -677,11 +781,19 @@ pub struct ConversationSummary {
     pub model_plugins: bool,
 }
 
+/// Conversation list response view; the live-generation marker is API-only.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+pub struct ConversationListEntry {
+    #[serde(flatten)]
+    pub conversation: ConversationSummary,
+    pub generating: bool,
+}
+
 fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 pub struct MessageRecord {
     pub id: String,
     pub conversation_id: String,
@@ -692,7 +804,50 @@ pub struct MessageRecord {
     pub created_at_ms: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// A conversation branch as returned by the client API.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+pub struct BranchRecord {
+    pub id: String,
+    pub conversation_id: String,
+    pub name: String,
+    pub tip_message_id: Option<String>,
+    pub created_at_ms: i64,
+}
+
+/// Conversation detail response view; deliberately separate from store-only rows.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+pub struct ConversationDetail {
+    pub conversation: ConversationSummary,
+    pub messages: Vec<MessageRecord>,
+    pub branches: Vec<BranchRecord>,
+}
+
+/// Run response view used by the client. Store-only snapshots are not published.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+pub struct RunResponse {
+    pub id: String,
+    pub conversation_id: String,
+    pub branch_id: String,
+    pub parent_message_id: Option<String>,
+    pub model_connection_id: String,
+    pub model_id: String,
+    pub status: RunStatus,
+    pub last_sequence: u64,
+    pub partial_text: String,
+    pub partial_reasoning: String,
+    #[serde(default)]
+    pub instructions_snapshot: Option<String>,
+    #[serde(default)]
+    pub project_instructions_snapshot: Option<String>,
+    #[serde(default)]
+    pub memory_snapshot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 pub struct RunRecord {
     pub id: String,
     pub conversation_id: String,
@@ -716,6 +871,29 @@ pub struct RunRecord {
     pub thinking_level: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+}
+
+impl From<RunRecord> for RunResponse {
+    fn from(run: RunRecord) -> Self {
+        Self {
+            id: run.id,
+            conversation_id: run.conversation_id,
+            branch_id: run.branch_id,
+            parent_message_id: run.parent_message_id,
+            model_connection_id: run.model_connection_id,
+            model_id: run.model_id,
+            status: run.status,
+            last_sequence: run.last_sequence,
+            partial_text: run.partial_text,
+            partial_reasoning: run.partial_reasoning,
+            instructions_snapshot: run.instructions_snapshot,
+            project_instructions_snapshot: run.project_instructions_snapshot,
+            memory_snapshot: run.memory_snapshot,
+            thinking_level: run.thinking_level,
+            created_at_ms: run.created_at_ms,
+            updated_at_ms: run.updated_at_ms,
+        }
+    }
 }
 
 #[cfg(test)]

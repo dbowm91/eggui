@@ -33,7 +33,14 @@ const conversation = (overrides: Partial<Conversation> = {}): Conversation => ({
 });
 
 const detail = (id: string): ConversationDetail => ({
-  conversation: conversation({ id }),
+  conversation: {
+    ...conversation({ id }),
+    instructions: null,
+    memory_enabled: true,
+    model_plugins: true,
+    model_ui: true,
+    model_web_search: true
+  },
   messages: [],
   branches: []
 });

@@ -271,7 +271,7 @@
       toolHints: async tool => {
         const tools = await loadPluginTools();
         const found = tools.find(candidate => candidate.name === tool);
-        return found ? { description: found.description, annotations: found.annotations } : undefined;
+        return found ? { description: found.description, annotations: found.annotations ?? undefined } : undefined;
       },
       confirmCall: async info => {
         const tools = await loadPluginTools();

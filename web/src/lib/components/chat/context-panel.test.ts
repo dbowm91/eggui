@@ -92,7 +92,12 @@ function detail(): ConversationDetail {
       archived: false,
       pinned: false,
       folder_id: 'folder-b1',
-      folder_name: 'Ada'
+      folder_name: 'Ada',
+      instructions: null,
+      memory_enabled: true,
+      model_plugins: true,
+      model_ui: true,
+      model_web_search: true
     },
     messages: [],
     branches: [

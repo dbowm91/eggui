@@ -98,7 +98,18 @@ describe('setPinnedFor', () => {
     const row = conversation({ id: 'c1', pinned: true });
     app.conversations = [row];
     app.selectedConversationId = 'c1';
-    app.conversationDetail = { conversation: { ...row }, messages: [], branches: [] };
+    app.conversationDetail = {
+      conversation: {
+        ...row,
+        instructions: null,
+        memory_enabled: true,
+        model_plugins: true,
+        model_ui: true,
+        model_web_search: true
+      },
+      messages: [],
+      branches: []
+    };
     vi.mocked(api.conversations).mockResolvedValue([conversation({ id: 'c1' })]);
 
     await app.setPinnedFor('c1', false);

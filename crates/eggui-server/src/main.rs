@@ -18,9 +18,9 @@ use axum::{
 use base64::Engine;
 use eggserve_server::{RequestBodyPolicy, Server, config::RuntimeConfig, tower::TowerToEggserve};
 use eggui_core::{
-    API_VERSION, ApiError, ConversationSummary, GenerationEvent, GenerationEventKind,
+    API_VERSION, ApiError, ConversationListEntry, GenerationEvent, GenerationEventKind,
     HealthResponse, ResearchBundle, ResearchPaperArtifact, ResearchPaperExport,
-    ResearchPaperVerification, ToolCallReady,
+    ResearchPaperVerification, RunResponse, ToolCallReady,
 };
 use eggui_integrations::eggsearch::{
     DEFAULT_ENDPOINT, EggsearchClient, EggsearchProviderStatus, Evidence, EvidenceMetadata,
@@ -52,6 +52,8 @@ mod agents;
 mod bots;
 mod bounded_generation;
 mod browser;
+#[cfg(test)]
+mod client_api_contract;
 mod coding;
 mod deep_research;
 #[cfg(feature = "documents")]
@@ -5088,13 +5090,6 @@ async fn clear_draft(State(state): State<AppState>, AxumPath(id): AxumPath<Strin
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => store_error(),
     }
-}
-
-#[derive(Serialize)]
-struct ConversationListEntry {
-    #[serde(flatten)]
-    conversation: ConversationSummary,
-    generating: bool,
 }
 
 async fn list_conversations(
@@ -16320,7 +16315,7 @@ fn vision_model_is_qualified_from(
 
 async fn get_run(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.get_run(id).await {
-        Ok(Some(run)) => Json(run).into_response(),
+        Ok(Some(run)) => Json(RunResponse::from(run)).into_response(),
         Ok(None) => api_error(
             StatusCode::NOT_FOUND,
             "run_not_found",
@@ -16332,8 +16327,8 @@ async fn get_run(State(state): State<AppState>, AxumPath(id): AxumPath<String>) 
 
 async fn latest_run(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.latest_run_for_conversation(id).await {
-        Ok(Some(run)) => Json(Some(run)).into_response(),
-        Ok(None) => Json(Option::<eggui_core::RunRecord>::None).into_response(),
+        Ok(Some(run)) => Json(Some(RunResponse::from(run))).into_response(),
+        Ok(None) => Json(Option::<RunResponse>::None).into_response(),
         Err(_) => store_error(),
     }
 }
@@ -17105,6 +17100,296 @@ mod tests {
             .unwrap();
         let state = AppState::new("127.0.0.1:1", providers, store);
         (directory, state)
+    }
+
+    async fn client_api_get_json(state: &AppState, path: &str) -> serde_json::Value {
+        let response = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::GET)
+                    .uri(path)
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .header(header::ACCEPT, "application/json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "GET {path}");
+        let body = axum::body::to_bytes(response.into_body(), 256 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn client_api_group_wire_goldens_match_current_handler_json() {
+        let (_directory, state) = test_state().await;
+
+        let conversation = state.store.create_conversation().await.unwrap();
+        assert_eq!(
+            client_api_get_json(&state, "/api/v1/conversations").await,
+            serde_json::json!([{
+                "id": conversation.id,
+                "title": "New conversation",
+                "created_at_ms": conversation.created_at_ms,
+                "updated_at_ms": conversation.updated_at_ms,
+                "selected_branch_id": conversation.selected_branch_id,
+                "archived": false,
+                "pinned": false,
+                "folder_id": null,
+                "folder_name": null,
+                "instructions": null,
+                "model_web_search": true,
+                "memory_enabled": true,
+                "model_ui": true,
+                "model_plugins": true,
+                "generating": false
+            }]),
+            "conversation list JSON"
+        );
+
+        let bot = state
+            .store
+            .create_bot(Some("Client API fixture".into()))
+            .await
+            .unwrap();
+        let mut expected_bot = serde_json::json!({
+            "id": bot.id,
+            "name": "Client API fixture",
+            "icon": "egg",
+            "color": "slate",
+            "conversation_id": bot.conversation_id,
+            "folder_id": bot.folder_id,
+            "instructions": null,
+            "onboarding": "pending",
+            "state": "active",
+            "pause_reason": null,
+            "created_at_ms": bot.created_at_ms,
+            "updated_at_ms": bot.updated_at_ms,
+            "retired_at_ms": null,
+            "unread_count": bot.unread_count,
+            "last_activity_at_ms": bot.last_activity_at_ms
+        });
+        expected_bot.as_object_mut().unwrap().extend(
+            serde_json::json!({
+                "daily_token_budget": 1000000000_i64,
+                "temp_budget_extra": 0,
+                "temp_budget_until_ms": null,
+                "budget_paused": false,
+                "usage_today": 0,
+                "allowance_today": 1000000000_i64,
+                "remaining_today": 1000000000_i64,
+                "unmetered_today": 0,
+                "memory_work_tokens_today": 0,
+                "memory_work_calls_today": 0,
+                "next_wake_at_ms": null,
+                "wake_cap_per_day": 288,
+                "idle_wake_streak": 0,
+                "wakes_today": 0
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        expected_bot.as_object_mut().unwrap().extend(
+            serde_json::json!({
+                "wake_running": false,
+                "continuity_version": 0,
+                "dream_hour": 3,
+                "last_dream_at_ms": null,
+                "summary_version": 0,
+                "summary_updated_at_ms": null,
+                "summary_through_message_id": null,
+                "model_connection_id": null,
+                "model_id": null,
+                "connection_problem": false,
+                "connection_error": null,
+                "running_work": false,
+                "pending_question": false
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        assert_eq!(
+            client_api_get_json(&state, "/api/v1/bots").await,
+            serde_json::json!([expected_bot]),
+            "bot list JSON"
+        );
+
+        let agents = state.store.list_agents(None).await.unwrap();
+        assert_eq!(agents.len(), 1, "the fixture bot creates its main agent");
+        let agent = &agents[0];
+        assert_eq!(
+            client_api_get_json(&state, "/api/v1/agents").await,
+            serde_json::json!([{
+                "id": agent.agent.id,
+                "bot_id": bot.id,
+                "kind": "main",
+                "parent_agent_id": null,
+                "depth": 0,
+                "lifetime": "persistent",
+                "state": "active",
+                "name": "Client API fixture",
+                "instructions": null,
+                "conversation_id": null,
+                "folder_id": null,
+                "workspace_id": null,
+                "model_connection_id": null,
+                "model_id": null,
+                "slot_budget": 20,
+                "daily_token_budget": 1000000000_i64,
+                "created_at_ms": agent.agent.created_at_ms,
+                "updated_at_ms": agent.agent.updated_at_ms,
+                "retired_at_ms": null,
+                "archived_at_ms": null,
+                "superseded_by": null,
+                "slots_used": 0,
+                "slots_available": 20,
+                "active_group": null,
+                "last_activity_at_ms": agent.last_activity_at_ms,
+                "children": []
+            }]),
+            "agent tree JSON"
+        );
+
+        let run_conversation = state.store.create_conversation().await.unwrap();
+        let run = state
+            .store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: run_conversation.id.clone(),
+                user_content: "offline golden fixture".into(),
+                tool: None,
+                attachments: Vec::new(),
+                evidence_ids: Vec::new(),
+                model_connection_id: "fixture-connection".into(),
+                model_id: "fixture-model".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            client_api_get_json(&state, &format!("/api/v1/runs/{}", run.run.id)).await,
+            serde_json::json!({
+                "id": run.run.id,
+                "conversation_id": run_conversation.id,
+                "branch_id": run.run.branch_id,
+                "parent_message_id": run.user_message.id,
+                "model_connection_id": "fixture-connection",
+                "model_id": "fixture-model",
+                "status": "queued",
+                "last_sequence": 0,
+                "partial_text": "",
+                "partial_reasoning": "",
+                "instructions_snapshot": null,
+                "project_instructions_snapshot": null,
+                "memory_snapshot": null,
+                "created_at_ms": run.run.created_at_ms,
+                "updated_at_ms": run.run.updated_at_ms
+            }),
+            "run detail JSON"
+        );
+
+        let memory = state
+            .store
+            .create_memory(NewMemory {
+                scope: "global".into(),
+                folder_id: None,
+                kind: "preference".into(),
+                title: "Fixture preference".into(),
+                content: "Concise status updates are preferred.".into(),
+                retrieval_keys: Some("status concise".into()),
+                confidence: Some(0.95),
+                importance: Some(4),
+                sensitivity: Some("normal".into()),
+                pinned: Some(true),
+                origin: Some("manual".into()),
+                entities: Vec::new(),
+                source_conversation_id: None,
+                source_message_id: None,
+                source_run_id: None,
+                source_label: None,
+                source_excerpt: None,
+                evidence_role: Some("owner".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            client_api_get_json(&state, "/api/v1/memories").await,
+            serde_json::json!([{
+                "id": memory.id,
+                "scope": "global",
+                "folder_id": null,
+                "kind": "preference",
+                "title": "Fixture preference",
+                "content": "Concise status updates are preferred.",
+                "retrieval_keys": "status concise",
+                "confidence": 0.95,
+                "importance": 4,
+                "sensitivity": "normal",
+                "pinned": true,
+                "origin": "manual",
+                "status": "active",
+                "valid_from_ms": memory.valid_from_ms,
+                "valid_to_ms": null,
+                "superseded_by": null,
+                "source_conversation_id": null,
+                "source_message_id": null,
+                "source_run_id": null,
+                "source_label": null,
+                "source_excerpt": null,
+                "evidence_role": "owner",
+                "entities": [],
+                "created_at_ms": memory.created_at_ms,
+                "updated_at_ms": memory.updated_at_ms,
+                "last_used_at_ms": null,
+                "use_count": 0,
+                "user_edited": false,
+                "content_hash": memory.content_hash
+            }]),
+            "memory list JSON"
+        );
+
+        let attachment =
+            put_test_attachment(&state, "Client API fixture.csv", b"month,value\nApril,42\n").await;
+        let (asset, created) = state
+            .store
+            .register_library_asset(eggui_store::NewLibraryAsset {
+                attachment_id: attachment.id.clone(),
+                origin: "uploaded".into(),
+                kind: None,
+                title: None,
+                source_conversation_id: None,
+                source_message_id: None,
+                source_run_id: None,
+            })
+            .await
+            .unwrap();
+        assert!(created);
+        assert_eq!(
+            client_api_get_json(&state, "/api/v1/library/assets").await,
+            serde_json::json!([{
+                "id": asset.id,
+                "attachment_id": attachment.id,
+                "origin": "uploaded",
+                "kind": "spreadsheet",
+                "title": "Client API fixture.csv",
+                "source_conversation_id": null,
+                "source_conversation_title": null,
+                "source_message_id": null,
+                "source_run_id": null,
+                "favorite": false,
+                "saved_at_ms": asset.saved_at_ms,
+                "deleted_at_ms": null,
+                "name": "Client API fixture.csv",
+                "media_type": "text/plain",
+                "bytes": attachment.bytes,
+                "sha256": attachment.sha256
+            }]),
+            "library list JSON"
+        );
     }
 
     #[tokio::test]
@@ -21203,6 +21488,124 @@ mod tests {
         );
         assert_eq!(value[0]["thinking"]["source"], "provider");
         assert!(value[1].get("thinking").is_none());
+    }
+
+    #[tokio::test]
+    async fn client_api_reference_smoke_uses_local_admission_and_offline_replay() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        std::fs::create_dir_all(&target).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("client-api-m002-")
+            .tempdir_in(&target)
+            .unwrap();
+        let data_dir = directory.path().join("data");
+        let config_dir = directory.path().join("config");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+
+        let providers = ProviderManager::open(config_dir.join("providers.toml"))
+            .await
+            .unwrap();
+        let store = Store::open(data_dir.join("eggui.sqlite3")).await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let allowed_host = address.to_string();
+        let state = AppState::new(allowed_host.clone(), providers, store.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app(state)).await });
+        let client = reqwest::Client::new();
+        let base = format!("http://{allowed_host}");
+
+        let health = client
+            .get(format!("{base}/api/v1/healthz"))
+            .header("Host", &allowed_host)
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        let health: serde_json::Value = health.json().await.unwrap();
+        assert_eq!(health["version"], API_VERSION);
+        assert_eq!(health["status"], "ok");
+
+        let created = client
+            .post(format!("{base}/api/v1/conversations"))
+            .header("Host", &allowed_host)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let conversation: serde_json::Value = created.json().await.unwrap();
+        let conversation_id = conversation["id"].as_str().unwrap().to_owned();
+
+        let rejected = client
+            .post(format!("{base}/api/v1/conversations"))
+            .header("Host", &allowed_host)
+            .header("Content-Type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+        let rejected: serde_json::Value = rejected.json().await.unwrap();
+        assert_eq!(rejected["code"], "invalid_origin");
+
+        let started = store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id,
+                user_content: "offline SSE fixture".into(),
+                tool: None,
+                attachments: Vec::new(),
+                evidence_ids: Vec::new(),
+                model_connection_id: "offline-fixture".into(),
+                model_id: "offline-fixture".into(),
+            })
+            .await
+            .unwrap();
+        store
+            .append_event(GenerationEvent {
+                version: eggui_core::GENERATION_EVENT_VERSION,
+                run_id: started.run.id.clone(),
+                sequence: 1,
+                event: GenerationEventKind::Completed {
+                    finish_reason: Some("stop".into()),
+                    final_text: Some("offline fixture".into()),
+                    research_paper: None,
+                    gaps: Vec::new(),
+                },
+            })
+            .await
+            .unwrap();
+
+        let replay = client
+            .get(format!(
+                "{base}/api/v1/runs/{}/events?after=0",
+                started.run.id
+            ))
+            .header("Host", &allowed_host)
+            .header("Accept", "text/event-stream")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::OK);
+        assert_eq!(replay.headers()[header::CONTENT_TYPE], "text/event-stream");
+        let body = replay.text().await.unwrap();
+        assert_eq!(body.matches("data: ").count(), 1, "one SSE frame: {body}");
+        let data = body
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .expect("SSE data line");
+        let event: GenerationEvent = serde_json::from_str(data).unwrap();
+        assert_eq!(event.version, eggui_core::GENERATION_EVENT_VERSION);
+        assert_eq!(event.run_id, started.run.id);
+        assert_eq!(event.sequence, 1);
+        assert!(matches!(event.event, GenerationEventKind::Completed { .. }));
+
+        server.abort();
+        let _ = server.await;
     }
 
     #[tokio::test]

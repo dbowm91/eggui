@@ -108,7 +108,8 @@ describe('coding preview origin', () => {
     app.applyAppSettings(settings({
       coding: {
         enabled: true,
-        runtime: runtime({ preview_origin: 'http://127.0.0.1:4175' })
+        runtime: runtime({ preview_origin: 'http://127.0.0.1:4175' }),
+        coding_image: { reference: null, digest: null, size_bytes: 0, pinned: false }
       }
     }));
     expect(app.codingPreviewOrigin).toBe('http://127.0.0.1:4175');
@@ -116,7 +117,7 @@ describe('coding preview origin', () => {
 
   it('never guesses an origin when the server does not advertise one', () => {
     app.applyAppSettings(settings({
-      coding: { enabled: true, runtime: runtime({ preview_origin: null }) }
+      coding: { enabled: true, runtime: runtime({ preview_origin: null }), coding_image: { reference: null, digest: null, size_bytes: 0, pinned: false } }
     }));
     expect(app.codingPreviewOrigin).toBe('');
     app.codingRuntime = runtime({ preview_origin: 'https://example.test' });

@@ -58,7 +58,18 @@ function conversation(overrides: Partial<Conversation> = {}): Conversation {
   };
 }
 
-const emptyDetail = (item: Conversation): ConversationDetail => ({ conversation: item, messages: [], branches: [] });
+const emptyDetail = (item: Conversation): ConversationDetail => ({
+  conversation: {
+    ...item,
+    instructions: item.instructions ?? null,
+    memory_enabled: item.memory_enabled ?? true,
+    model_plugins: item.model_plugins ?? true,
+    model_ui: item.model_ui ?? true,
+    model_web_search: item.model_web_search ?? true
+  },
+  messages: [],
+  branches: []
+});
 
 const completedRun = (conversationId: string): Run => ({
   id: 'run-1',

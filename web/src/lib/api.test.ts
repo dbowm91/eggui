@@ -42,6 +42,7 @@ import {
   releasePluginUiSession,
   saveConnection,
   startCodingWorkspace,
+  streamRunEvents,
   stopCodingWorkspace,
   testPlugin,
   updateAppSettings,
@@ -105,6 +106,19 @@ describe('health API', () => {
     await expect(health()).rejects.toThrow('503');
   });
 
+  it('uses a relative base by default and prefixes an explicit origin once', async () => {
+    const fetchMock = vi.fn().mockImplementation(() => new Response(JSON.stringify({ version: 1, status: 'ok' })));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await health();
+    await health('http://127.0.0.1:4173/');
+
+    expect(fetchMock.mock.calls.map(call => call[0])).toEqual([
+      '/api/v1/healthz',
+      'http://127.0.0.1:4173/api/v1/healthz'
+    ]);
+  });
+
   it('sends a backend secret reference rather than a provider key', async () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ id: 'c1', name: 'Local', base_url: 'http://127.0.0.1:1/v1', authentication_configured: true }), { status: 201 }));
     vi.stubGlobal('fetch', fetchMock);
@@ -112,6 +126,25 @@ describe('health API', () => {
     const body = JSON.parse(fetchMock.mock.calls[0][1].body as string);
     expect(body.api_key_env).toBe('LOCAL_KEY');
     expect(body.api_key).toBeUndefined();
+  });
+});
+
+describe('generation event stream', () => {
+  it('delivers an event with an unknown kind without rejecting it', async () => {
+    const event = {
+      version: 1,
+      run_id: 'run-1',
+      sequence: 1,
+      event: { type: 'future_event', detail: 'fixture' }
+    };
+    const fetchMock = vi.fn().mockResolvedValue(new Response('data: ' + JSON.stringify(event) + '\n\n'));
+    const onEvent = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(streamRunEvents('run-1', 0, new AbortController().signal, onEvent)).resolves.toBe(1);
+
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/runs/run-1/events?after=0');
+    expect(onEvent).toHaveBeenCalledWith(event);
   });
 });
 
