@@ -4,7 +4,7 @@ Status: **closed**.
 
 ## Implementation revision
 
-Implementation changes remain in the authorized checkout and are uncommitted; no commit or push was made.
+The M001/M002 implementation was committed as `ba39a43` and pushed to `origin/main`. The formatting/strict-Clippy follow-up was committed as `2763147` and pushed to `origin/main`.
 
 ## Final schema snapshot and M002 lineage
 

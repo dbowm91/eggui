@@ -4,7 +4,7 @@ Status: **closed**.
 
 ## Implementation revision
 
-Implementation changes remain uncommitted in the authorized checkout, based on `4abd0c9ac33e9f5d2b68ab4d592b5b14bf1a6334`. No commit or push was made.
+The M001/M002 implementation was committed as `ba39a43` and pushed to `origin/main`; the formatting/strict-Clippy follow-up was committed as `2763147` and pushed to `origin/main`. The original base was `4abd0c9ac33e9f5d2b68ab4d592b5b14bf1a6334`.
 
 ## Contract snapshot and lineage
 

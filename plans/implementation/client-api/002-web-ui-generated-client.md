@@ -2,7 +2,7 @@
 
 Status: **closed**; see [closure record](../../closure/client-api/002-status.md). M001 is closed. [ADR-0029](../../adrs/ADR-0029-local-frontend-client-contract.md) accepted 2026-11-21. No SQL schema change. This proof of concept keeps the canonical web UI on the frozen contract and demonstrates one offline non-browser client on the same local surface.
 
-Repository baseline: implementation changes are uncommitted on `4abd0c9ac33e9f5d2b68ab4d592b5b14bf1a6334`; no implementation commit or push was requested. The final Rust-generated schema input is SHA-256 `848ddaecb5889147b4d15c7537cded0160720a925b2d4a9a2cb4b4971df3532a`, with route manifest SHA-256 `02c5eef116af9cff5df66261b7f0fac24cfbf85ae8d7c5c6ca9d2d736e88bfcb`. Do not regenerate the client types from any other contract source or reformat unrelated files.
+Repository baseline: original base `4abd0c9ac33e9f5d2b68ab4d592b5b14bf1a6334`; M001/M002 implementation is committed as `ba39a43` and the verification follow-up as `2763147`, both pushed to `origin/main`. The final Rust-generated schema input is SHA-256 `848ddaecb5889147b4d15c7537cded0160720a925b2d4a9a2cb4b4971df3532a`, with route manifest SHA-256 `02c5eef116af9cff5df66261b7f0fac24cfbf85ae8d7c5c6ca9d2d736e88bfcb`. Do not regenerate the client types from any other contract source or reformat unrelated files.
 
 Source roadmap: [client-api roadmap](../../subsystems/client-api-roadmap.md). Applicable ADRs: [ADR-0029](../../adrs/ADR-0029-local-frontend-client-contract.md), [ADR-0001](../../adrs/ADR-0001-local-first-rust-server-and-compiled-web-ui.md). Process: [planning process](../../003-planning-process.md) §2.
 
