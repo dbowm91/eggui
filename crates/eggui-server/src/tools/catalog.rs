@@ -99,8 +99,10 @@ pub enum Requirement {
     SearchReady,
     /// The bounded `research` worker is enabled.
     ResearchSubagent,
-    /// The run's memory policy allows `memory_search`.
+    /// The run's memory policy allows memory operations.
     MemoryPolicy,
+    /// This is a direct owner chat, not a bot, agent, scheduled, or deep run.
+    OwnerChat,
     /// An ordinary or bot chat may create a scheduled task.
     ScheduleCreation,
     /// A scheduled or bot run with notifications on.
@@ -138,6 +140,7 @@ impl Requirement {
             Self::SearchReady => "search_unavailable",
             Self::ResearchSubagent => "research_unavailable",
             Self::MemoryPolicy => "memory_unavailable",
+            Self::OwnerChat => "owner_chat_unavailable",
             Self::ScheduleCreation => "schedule_unavailable",
             Self::Notifications => "notify_unavailable",
             Self::AttachmentsListable | Self::AttachmentsReadable => "file_tools_unavailable",
@@ -157,7 +160,8 @@ impl Requirement {
         match self {
             Self::SearchReady => "Web search is not available for this run.",
             Self::ResearchSubagent => "The research worker is not enabled for this run.",
-            Self::MemoryPolicy => "Memory search is not available for this chat.",
+            Self::MemoryPolicy => "Memory is not available for this chat.",
+            Self::OwnerChat => "Memory changes are available only in direct owner chats.",
             Self::ScheduleCreation => "This run cannot create a scheduled task.",
             Self::Notifications => "This run cannot notify you.",
             Self::AttachmentsListable => "This conversation branch has no readable attachment.",
@@ -183,6 +187,12 @@ impl Requirement {
             Self::SearchReady => facts.eggsearch_ready,
             Self::ResearchSubagent => facts.subagent_enabled,
             Self::MemoryPolicy => facts.memory_allowed,
+            Self::OwnerChat => {
+                !facts.bot_identity
+                    && !facts.agent_identity
+                    && !facts.scheduled
+                    && !facts.deep_requested
+            }
             Self::ScheduleCreation => facts.schedule_task_allowed,
             Self::Notifications => facts.notify_owner_allowed,
             Self::AttachmentsListable => facts.attachments_listable,
@@ -398,6 +408,18 @@ pub const CATALOG: &[ToolSpec] = &[
         default_enabled: true,
         requirements: &[Requirement::MemoryPolicy],
         managed_by: Some("memory_enabled"),
+        family_prefix: None,
+    },
+    ToolSpec {
+        id: "memory_manage",
+        name: "Manage memory",
+        description: "Add, update or delete owner memory using exact evidence from this chat.",
+        category: ToolCategory::Memory,
+        capability: CapabilityClass::Write,
+        surfaces: SurfaceMask::CHAT,
+        default_enabled: true,
+        requirements: &[Requirement::MemoryPolicy, Requirement::OwnerChat],
+        managed_by: None,
         family_prefix: None,
     },
     ToolSpec {
@@ -1044,6 +1066,52 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(deep_bot.surfaces().names(), vec!["bot", "deep_research"]);
+    }
+
+    #[test]
+    fn memory_management_is_limited_to_direct_owner_chats() {
+        let spec = entry("memory_manage").unwrap();
+        let owner = ToolAvailability {
+            memory_allowed: true,
+            ..Default::default()
+        };
+        assert_eq!(spec.hard_refusal(&owner), None);
+        for (facts, expected_refusal) in [
+            (
+                ToolAvailability {
+                    bot_identity: true,
+                    memory_allowed: true,
+                    ..Default::default()
+                },
+                "owner_chat_unavailable",
+            ),
+            (
+                ToolAvailability {
+                    agent_identity: true,
+                    memory_allowed: true,
+                    ..Default::default()
+                },
+                "surface_unavailable",
+            ),
+            (
+                ToolAvailability {
+                    scheduled: true,
+                    memory_allowed: true,
+                    ..Default::default()
+                },
+                "surface_unavailable",
+            ),
+            (
+                ToolAvailability {
+                    deep_requested: true,
+                    memory_allowed: true,
+                    ..Default::default()
+                },
+                "surface_unavailable",
+            ),
+        ] {
+            assert_eq!(spec.hard_refusal(&facts), Some(expected_refusal));
+        }
     }
 
     #[test]

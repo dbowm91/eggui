@@ -170,9 +170,15 @@ Selected web evidence is inserted after the memory system message and before
 history. Deep-research runs receive no memory block and no memory-search tool.
 Normal chat additionally exposes the local read-only `memory_search` tool (four
 calls per run, 8 KiB per call) when memory is eligible. It searches only allowed
-scopes, returns title/content/validity/scope/source, cannot write, and is absent
-when memory is paused, the conversation is in incognito (memory off), the project
-mode is `off`, or the run is deep research.
+scopes and returns title/content/validity/scope/source. Direct owner chats also
+expose `memory_manage`: each add, update, or delete needs an exact excerpt from a
+user-authored message in the current branch; update/delete additionally require
+an ID returned by `memory_search` in that run and are restricted to the active
+write scope. It is unavailable to bots, agents, scheduled runs, and deep research,
+and caps attempts at four per run. Credentials are rejected, and a deterministic
+sensitivity check requires the owner's sensitive-memory opt-in. Memory tools are
+absent when memory is paused, the conversation is in incognito (memory off), or
+the project mode is `off`.
 
 ## Transparency
 

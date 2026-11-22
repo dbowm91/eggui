@@ -1882,6 +1882,17 @@ pub struct MemoryPatch {
     pub pinned: Option<bool>,
     #[serde(default)]
     pub entities: Option<Vec<String>>,
+    // Agent-authored provenance; HTTP clients cannot set these through MemoryPatch.
+    #[serde(skip_deserializing)]
+    pub source_conversation_id: Option<String>,
+    #[serde(skip_deserializing)]
+    pub source_message_id: Option<String>,
+    #[serde(skip_deserializing)]
+    pub source_run_id: Option<String>,
+    #[serde(skip_deserializing)]
+    pub source_label: Option<String>,
+    #[serde(skip_deserializing)]
+    pub source_excerpt: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -3815,8 +3826,18 @@ impl Store {
             ));
         }
         if let Some(entities) = patch.entities.as_deref() {
-            let _ = normalize_memory_entities(entities)?;
+            let normalized = normalize_memory_entities(entities)?;
+            if normalized.iter().any(|entity| credential_like(entity)) {
+                return Err(StoreError(
+                    "Credential-like content cannot be stored as memory.".into(),
+                ));
+            }
         }
+        let source_conversation_id = bounded_optional(patch.source_conversation_id, 128)?;
+        let source_message_id = bounded_optional(patch.source_message_id, 128)?;
+        let source_run_id = bounded_optional(patch.source_run_id, 128)?;
+        let source_label = bounded_optional(patch.source_label, 300)?;
+        let source_excerpt = bounded_optional(patch.source_excerpt, 512)?;
         self.call(move |connection| {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let Some(existing) = load_memory_tx(&transaction, &id)? else {
@@ -3858,9 +3879,14 @@ impl Store {
                 ));
             }
             let content_hash = memory_content_hash(&title, &content);
-            transaction.execute("UPDATE memories SET kind=?2,title=?3,content=?4,retrieval_keys=?5,confidence=?6,importance=?7,sensitivity=?8,pinned=?9,updated_at_ms=?10,user_edited=1,content_hash=?11 WHERE id=?1", params![id, kind, title, content, retrieval_keys, confidence, importance, sensitivity, i64::from(pinned), now_ms(), content_hash])?;
+            transaction.execute("UPDATE memories SET kind=?2,title=?3,content=?4,retrieval_keys=?5,confidence=?6,importance=?7,sensitivity=?8,pinned=?9,updated_at_ms=?10,user_edited=1,content_hash=?11,source_conversation_id=COALESCE(?12,source_conversation_id),source_message_id=COALESCE(?13,source_message_id),source_run_id=COALESCE(?14,source_run_id),source_label=COALESCE(?15,source_label),source_excerpt=COALESCE(?16,source_excerpt) WHERE id=?1", params![id, kind, title, content, retrieval_keys, confidence, importance, sensitivity, i64::from(pinned), now_ms(), content_hash, source_conversation_id, source_message_id, source_run_id, source_label, source_excerpt])?;
             if let Some(entities) = patch.entities {
                 let entities = normalize_memory_entities(&entities)?;
+                if entities.iter().any(|entity| credential_like(entity)) {
+                    return Err(StoreError(
+                        "Credential-like content cannot be stored as memory.".into(),
+                    ));
+                }
                 transaction.execute("DELETE FROM memory_entities WHERE memory_id=?1", [&id])?;
                 insert_memory_entities(&transaction, &id, &entities)?;
             }
@@ -14770,7 +14796,7 @@ fn validate_new_memory(input: &NewMemory) -> Result<(), StoreError> {
     {
         return Err(StoreError("Unsupported memory evidence role.".into()));
     }
-    let _ = normalize_memory_entities(&input.entities)?;
+    let entities = normalize_memory_entities(&input.entities)?;
     for value in [
         input.source_label.as_deref(),
         input.source_excerpt.as_deref(),
@@ -14784,7 +14810,11 @@ fn validate_new_memory(input: &NewMemory) -> Result<(), StoreError> {
             ));
         }
     }
-    if credential_like(title) || credential_like(content) || credential_like(keys) {
+    if credential_like(title)
+        || credential_like(content)
+        || credential_like(keys)
+        || entities.iter().any(|entity| credential_like(entity))
+    {
         return Err(StoreError(
             "Credential-like content cannot be stored as memory.".into(),
         ));
@@ -14815,10 +14845,9 @@ fn validate_memory_record(memory: &MemoryItem) -> Result<(), StoreError> {
         .is_some_and(|end| end <= memory.valid_from_ms)
         || (memory.status == "superseded" && memory.valid_to_ms.is_none())
         || memory.entities.len() > MAX_MEMORY_ENTITIES
-        || memory
-            .entities
-            .iter()
-            .any(|entity| entity.is_empty() || entity.len() > MAX_MEMORY_ENTITY_BYTES)
+        || memory.entities.iter().any(|entity| {
+            entity.is_empty() || entity.len() > MAX_MEMORY_ENTITY_BYTES || credential_like(entity)
+        })
         || memory
             .source_label
             .as_ref()
@@ -14909,6 +14938,129 @@ fn credential_like(text: &str) -> bool {
 /// accepted. The canonical store still refuses credential-like content.
 pub fn memory_content_looks_secret(text: &str) -> bool {
     credential_like(text)
+}
+
+/// Conservative detector for personal categories that require owner opt-in.
+/// It is independent of any model-supplied sensitivity label.
+pub fn memory_content_looks_sensitive(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let phrases = [
+        "diagnos",
+        "medical condition",
+        "health condition",
+        "medical history",
+        "mental health",
+        "medication",
+        "prescription",
+        "bank account",
+        "account number",
+        "routing number",
+        "credit card",
+        "debit card",
+        "card number",
+        "social security",
+        "taxpayer id",
+        "tax id",
+        "passport number",
+        "driver license",
+        "home address",
+        "residential address",
+        "sexual orientation",
+        "gender identity",
+        "religious affiliation",
+        "political affiliation",
+        "voted for",
+        "pregnant",
+        "disability",
+        "multiple sclerosis",
+    ];
+    if phrases.iter().any(|marker| lower.contains(marker)) {
+        return true;
+    }
+    let sensitive_terms = [
+        "diabetes",
+        "cancer",
+        "hiv",
+        "bipolar",
+        "ptsd",
+        "schizophrenia",
+        "epilepsy",
+        "depression",
+        "anxiety",
+        "muslim",
+        "christian",
+        "jewish",
+        "hindu",
+        "buddhist",
+        "atheist",
+        "agnostic",
+        "gay",
+        "lesbian",
+        "bisexual",
+        "transgender",
+        "nonbinary",
+    ];
+    lower
+        .split(|character: char| !character.is_alphanumeric())
+        .any(|word| sensitive_terms.contains(&word))
+}
+
+#[cfg(test)]
+mod memory_security_tests {
+    use super::*;
+
+    fn new_memory(entities: Vec<String>) -> NewMemory {
+        NewMemory {
+            scope: "global".into(),
+            folder_id: None,
+            kind: "fact".into(),
+            title: "Integration note".into(),
+            content: "The owner uses a local integration.".into(),
+            retrieval_keys: None,
+            confidence: None,
+            importance: None,
+            sensitivity: None,
+            pinned: None,
+            origin: None,
+            entities,
+            source_conversation_id: None,
+            source_message_id: None,
+            source_run_id: None,
+            source_label: None,
+            source_excerpt: None,
+            evidence_role: None,
+        }
+    }
+
+    #[test]
+    fn model_independent_sensitive_detector_and_entity_secret_validation() {
+        assert!(memory_content_looks_sensitive(
+            "The owner was diagnosed with diabetes."
+        ));
+        assert!(memory_content_looks_sensitive(
+            "The user's bank account number changed."
+        ));
+        assert!(!memory_content_looks_sensitive(
+            "The project archive contains diagrams."
+        ));
+        assert!(
+            validate_new_memory(&new_memory(vec![
+                "api_key = sk-abcdefghijklmnopqrstuvwxyz".into(),
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn memory_patch_provenance_is_not_deserializable_from_http() {
+        let patch: MemoryPatch = serde_json::from_value(serde_json::json!({
+            "source_message_id": "forged-message",
+            "source_excerpt": "forged quote"
+        }))
+        .unwrap();
+        assert!(patch.source_message_id.is_none());
+        assert!(patch.source_excerpt.is_none());
+    }
 }
 
 const MEMORY_COLUMNS: &str = "id,scope,folder_id,kind,title,content,retrieval_keys,confidence,importance,sensitivity,pinned,origin,status,valid_from_ms,valid_to_ms,superseded_by,source_conversation_id,source_message_id,source_run_id,source_label,source_excerpt,created_at_ms,updated_at_ms,last_used_at_ms,use_count,user_edited,content_hash,evidence_role";

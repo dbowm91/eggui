@@ -763,11 +763,30 @@ async fn run_job(
             || eggui_store::memory_content_looks_secret(
                 extracted.retrieval_keys.as_deref().unwrap_or_default(),
             )
+            || extracted
+                .entities
+                .iter()
+                .any(|entity| eggui_store::memory_content_looks_secret(entity))
         {
             diagnostics.credential += 1;
             continue;
         }
-        let sensitivity = extracted.sensitivity.as_deref().unwrap_or("normal");
+        let sensitive_content = [
+            title,
+            content,
+            extracted.retrieval_keys.as_deref().unwrap_or_default(),
+        ]
+        .iter()
+        .any(|value| eggui_store::memory_content_looks_sensitive(value))
+            || extracted
+                .entities
+                .iter()
+                .any(|entity| eggui_store::memory_content_looks_sensitive(entity));
+        let sensitivity = if sensitive_content {
+            "sensitive"
+        } else {
+            extracted.sensitivity.as_deref().unwrap_or("normal")
+        };
         if sensitivity == "sensitive" && !sensitive_allowed {
             diagnostics.sensitive += 1;
             continue;

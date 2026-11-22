@@ -28,6 +28,7 @@ the prefix that dynamically discovered tools share.
 | `web_fetch` | Search | Network | all | on | search ready | `web_search_enabled` |
 | `research` | Search | Network | chat, scheduled, bot | on | search ready, subagent | `web_search_enabled` |
 | `memory_search` | Memory | Read | chat, scheduled, bot | on | memory policy | `memory_enabled` |
+| `memory_manage` | Memory | Write | chat | on | memory policy, direct owner chat | — |
 | `schedule_task` | Scheduling | Write | chat, bot, deep research | on | task creation allowed | — |
 | `ask_question` | Questions | Execute | chat, bot | on | — | — |
 | `notify_owner` | Scheduling | Write | scheduled, bot | on | notifications on | — |
