@@ -1173,6 +1173,26 @@ impl Store {
         self.call(move |connection| connection.query_row("SELECT id,agent_id,trigger,reason,state,scheduled_for_ms,claimed_at_ms,started_at_ms,finished_at_ms,attempts,run_id,error_code,error_message,heartbeat_at_ms,lease_token,productive,created_at_ms FROM agent_wakes WHERE run_id=?1",[run_id],row_agent_wake).optional().map_err(Into::into)).await
     }
 
+    /// The reason of the wake that is currently driving this agent, if any.
+    /// Used only to rank the agent's own memory for the prompt; it is not a
+    /// second copy of the wake record.
+    pub async fn active_agent_wake_reason(
+        &self,
+        agent_id: String,
+    ) -> Result<Option<String>, StoreError> {
+        self.call(move |connection| {
+            connection
+                .query_row(
+                    "SELECT reason FROM agent_wakes WHERE agent_id=?1 AND state IN ('claimed','running') ORDER BY created_at_ms DESC,id DESC LIMIT 1",
+                    [agent_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(Into::into)
+        })
+        .await
+    }
+
     pub async fn mark_agent_wake_productive(&self, run_id: String) -> Result<bool, StoreError> {
         self.call(move |connection|Ok(connection.execute("UPDATE agent_wakes SET productive=1 WHERE run_id=?1 AND state IN ('claimed','running')",[run_id])?==1)).await
     }

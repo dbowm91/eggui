@@ -129,6 +129,95 @@ impl Store {
             Ok(Some(AgentMemoryBundle { agent_id:id, folder_id, lifetime, state, read_only, memories, episodes, nodes }))
         }).await
     }
+
+    /// The prompt-facing read for a persistent agent. It ranks the agent's own
+    /// folder against the current work instead of taking the most recently
+    /// updated rows, and keeps at most one relevant episode and the highest
+    /// installed summary node so the deterministic tail cannot crowd out the
+    /// ranked memories. Store::agent_memory_bundle stays the owner's
+    /// unfiltered oversight view.
+    pub async fn agent_memory_prompt_read(
+        &self,
+        agent_id: String,
+        prompt: String,
+        recent_turns: Vec<String>,
+        limit: usize,
+    ) -> Result<Option<AgentMemoryBundle>, StoreError> {
+        let Some(mut bundle) = self.agent_memory_bundle(agent_id.clone()).await? else {
+            return Ok(None);
+        };
+        let Some(folder_id) = bundle.folder_id.clone() else {
+            return Ok(Some(bundle));
+        };
+        if bundle.lifetime != "persistent" || bundle.read_only {
+            return Ok(Some(bundle));
+        }
+        let mode = self
+            .folder_memory_mode(folder_id.clone())
+            .await?
+            .unwrap_or_else(|| "project_only".into());
+        if mode == "off" {
+            bundle.memories.clear();
+            bundle.episodes.clear();
+            bundle.nodes.clear();
+            return Ok(Some(bundle));
+        }
+        let inherit_global = mode == "inherit_global";
+        let ranked = self
+            .retrieve_memories_with_policy_parts(
+                Some(folder_id.clone()),
+                inherit_global,
+                prompt.clone(),
+                recent_turns.clone(),
+                limit,
+            )
+            .await?;
+        bundle.memories = ranked
+            .into_iter()
+            .map(|score| score.item)
+            .filter(|item| item.status == "active" && item.origin != "autonomous")
+            .collect();
+        let terms = memory_terms_parts(&prompt, &recent_turns);
+        let (episode, node) = self
+            .call(move |connection| {
+                let mut statement = connection.prepare(
+                    "SELECT id,agent_id,scope,folder_id,conversation_id,group_id,title,summary,source,started_at_ms,ended_at_ms,through_message_id,created_at_ms FROM memory_episodes WHERE agent_id=?1 AND folder_id=?2 ORDER BY ended_at_ms DESC,id DESC LIMIT 16",
+                )?;
+                let episodes = statement
+                    .query_map(params![agent_id, folder_id], row_episode)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let episode = episodes
+                    .iter()
+                    .find(|episode| episode_matches_terms(&terms, episode))
+                    .cloned()
+                    .or_else(|| episodes.into_iter().next());
+                let node = connection
+                    .query_row(
+                        "SELECT id,agent_id,scope,folder_id,parent_id,level,title,summary,through_message_id,version,updated_at_ms FROM memory_summary_nodes WHERE agent_id=?1 AND folder_id=?2 ORDER BY level DESC,updated_at_ms DESC,id LIMIT 1",
+                        params![agent_id, folder_id],
+                        row_summary_node,
+                    )
+                    .optional()?;
+                Ok((episode, node))
+            })
+            .await?;
+        bundle.episodes = episode.into_iter().collect();
+        bundle.nodes = node.into_iter().collect();
+        Ok(Some(bundle))
+    }
+}
+
+/// True when an episode's own text shares a retrieval term with the prompt.
+/// The newest matching episode is preferred; an unrelated prompt falls back to
+/// the newest episode rather than dropping the tail entirely.
+fn episode_matches_terms(terms: &[String], episode: &AgentMemoryEpisode) -> bool {
+    if terms.is_empty() {
+        return false;
+    }
+    let haystack = format!("{} {}", episode.title, episode.summary).to_lowercase();
+    terms
+        .iter()
+        .any(|term| !term.is_empty() && haystack.contains(&term.to_lowercase()))
 }
 
 fn bounded_text(value: &str, limit: usize) -> String {
@@ -201,28 +290,70 @@ pub(super) fn insert_task_episode(
     now: i64,
 ) -> rusqlite::Result<bool> {
     let item = transaction.query_row(
-        "SELECT assignee_agent_id,group_id,title,result_json,created_at_ms FROM task_items WHERE id=?1",
-        [item_id], |row| Ok((row.get::<_,Option<String>>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,Option<String>>(3)?,row.get::<_,i64>(4)?)),
+        "SELECT assignee_agent_id,group_id,title,result_json,created_at_ms,state,verification,blocked_reason FROM task_items WHERE id=?1",
+        [item_id], |row| Ok((
+            row.get::<_,Option<String>>(0)?,
+            row.get::<_,String>(1)?,
+            row.get::<_,String>(2)?,
+            row.get::<_,Option<String>>(3)?,
+            row.get::<_,i64>(4)?,
+            row.get::<_,String>(5)?,
+            row.get::<_,String>(6)?,
+            row.get::<_,Option<String>>(7)?,
+        )),
     ).optional()?;
-    let Some((Some(agent_id), group_id, title, result_json, started_at_ms)) = item else {
+    let Some((
+        Some(agent_id),
+        group_id,
+        title,
+        result_json,
+        started_at_ms,
+        state,
+        verification,
+        blocked_reason,
+    )) = item
+    else {
         return Ok(false);
     };
-    let result = result_json
+    // Only stored fields are copied into the episode. A missing field is
+    // omitted, never invented, and nothing here calls a provider.
+    let stored = result_json
         .as_deref()
-        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
-        .and_then(|value| {
-            value
-                .get("summary")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        })
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| result_note.trim().to_owned());
-    let body = if result.is_empty() {
-        format!("Task verified: {title}")
-    } else {
-        format!("Task verified: {title}\nResult: {result}")
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok());
+    let stored_text = |key: &str| {
+        stored
+            .as_ref()
+            .and_then(|value| value.get(key))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
     };
+    let result = stored_text("summary").unwrap_or_else(|| result_note.trim().to_owned());
+    let error_code = stored_text("error_code").or_else(|| stored_text("error"));
+    let evidence = stored_text("evidence_excerpt").or_else(|| stored_text("excerpt"));
+    let outcome = if state == "done" && verification == "verified" {
+        "verified"
+    } else {
+        state.as_str()
+    };
+    let mut body = format!("Task {outcome}: {title}");
+    if let Some(reason) = blocked_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        body.push_str(&format!("\nReason: {reason}"));
+    }
+    if !result.is_empty() {
+        body.push_str(&format!("\nResult: {result}"));
+    }
+    if let Some(code) = error_code {
+        body.push_str(&format!("\nError: {code}"));
+    }
+    if let Some(excerpt) = evidence {
+        body.push_str(&format!("\nEvidence: {excerpt}"));
+    }
     insert_agent_episode(
         transaction,
         AgentEpisodeInput {
@@ -810,5 +941,262 @@ mod tests {
         assert!(!store.memory_hybrid_enabled().await.unwrap());
         assert_eq!(store.memory_embedding_model().await.unwrap(), "local-model");
         assert!(!store.memory_second_pass_enabled().await.unwrap());
+    }
+
+    fn project_memory(folder_id: &str, title: &str, content: &str) -> NewMemory {
+        NewMemory {
+            scope: "project".into(),
+            folder_id: Some(folder_id.into()),
+            kind: "fact".into(),
+            title: title.into(),
+            content: content.into(),
+            retrieval_keys: None,
+            confidence: Some(0.9),
+            importance: Some(3),
+            sensitivity: None,
+            pinned: Some(false),
+            origin: Some("manual".into()),
+            entities: Vec::new(),
+            source_conversation_id: None,
+            source_message_id: None,
+            source_run_id: None,
+            source_label: None,
+            source_excerpt: None,
+            evidence_role: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn prompt_read_ranks_an_older_match_over_a_newer_distractor() {
+        let (_directory, store, _root, lead, _ephemeral) = agents().await;
+        let folder = lead.folder_id.clone().unwrap();
+        let matching = store
+            .create_memory(project_memory(
+                &folder,
+                "Postgres migration",
+                "The service moved to PostgreSQL 16 for the reporting queue.",
+            ))
+            .await
+            .unwrap();
+        let distractor = store
+            .create_memory(project_memory(
+                &folder,
+                "Office lease",
+                "The office lease renews in March.",
+            ))
+            .await
+            .unwrap();
+        store
+            .call({
+                let matching = matching.id.clone();
+                let distractor = distractor.id.clone();
+                move |connection| {
+                    connection.execute(
+                        "UPDATE memories SET created_at_ms=1000,updated_at_ms=1000 WHERE id=?1",
+                        [&matching],
+                    )?;
+                    connection.execute(
+                        "UPDATE memories SET created_at_ms=9000,updated_at_ms=9000 WHERE id=?1",
+                        [&distractor],
+                    )?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        let recent = store
+            .agent_memory_bundle(lead.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            recent.memories.first().map(|item| item.id.as_str()),
+            Some(distractor.id.as_str()),
+            "the oversight bundle stays recency-ordered"
+        );
+        let ranked = store
+            .agent_memory_prompt_read(
+                lead.id.clone(),
+                "postgres migration reporting".into(),
+                Vec::new(),
+                8,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ranked.memories.first().map(|item| item.id.as_str()),
+            Some(matching.id.as_str())
+        );
+        assert!(
+            !ranked.memories.iter().any(|item| item.id == distractor.id),
+            "an unrelated newer row must not ride along"
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_read_keeps_siblings_global_and_ephemeral_out() {
+        let (_directory, store, root, lead, ephemeral) = agents().await;
+        let sibling = store
+            .create_agent(NewAgent {
+                kind: "lead".into(),
+                parent_agent_id: root.id.clone(),
+                lifetime: "persistent".into(),
+                name: "Sibling lead".into(),
+                instructions: None,
+                slot_budget: 1,
+                daily_token_budget: 0,
+                model_connection_id: None,
+                model_id: None,
+            })
+            .await
+            .unwrap();
+        let own_folder = lead.folder_id.clone().unwrap();
+        let own = store
+            .create_memory(project_memory(
+                &own_folder,
+                "Quartz reporting",
+                "Quartz reporting runs nightly.",
+            ))
+            .await
+            .unwrap();
+        let sibling_item = store
+            .create_memory(project_memory(
+                sibling.folder_id.as_deref().unwrap(),
+                "Quartz reporting sibling",
+                "Quartz reporting sibling notes.",
+            ))
+            .await
+            .unwrap();
+        let global = store
+            .create_memory(NewMemory {
+                scope: "global".into(),
+                folder_id: None,
+                kind: "fact".into(),
+                title: "Quartz reporting global".into(),
+                content: "Quartz reporting global notes.".into(),
+                retrieval_keys: None,
+                confidence: Some(0.9),
+                importance: Some(3),
+                sensitivity: None,
+                pinned: Some(false),
+                origin: Some("manual".into()),
+                entities: Vec::new(),
+                source_conversation_id: None,
+                source_message_id: None,
+                source_run_id: None,
+                source_label: None,
+                source_excerpt: None,
+                evidence_role: None,
+            })
+            .await
+            .unwrap();
+        let ranked = store
+            .agent_memory_prompt_read(lead.id.clone(), "quartz reporting".into(), Vec::new(), 8)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ranked
+                .memories
+                .iter()
+                .map(|item| item.id.clone())
+                .collect::<Vec<_>>(),
+            vec![own.id.clone()]
+        );
+        assert!(
+            !ranked
+                .memories
+                .iter()
+                .any(|item| item.id == sibling_item.id || item.id == global.id)
+        );
+        let empty = store
+            .agent_memory_prompt_read(
+                ephemeral.id.clone(),
+                "quartz reporting".into(),
+                Vec::new(),
+                8,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(empty.memories.is_empty() && empty.episodes.is_empty() && empty.nodes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn prompt_read_keeps_one_relevant_episode_and_the_highest_node() {
+        let (_directory, store, _root, lead, _ephemeral) = agents().await;
+        let folder = lead.folder_id.clone().unwrap();
+        store
+            .call({
+                let agent = lead.id.clone();
+                let folder = folder.clone();
+                move |connection| {
+                    let transaction =
+                        connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    for (source_id, title, summary, ended_at_ms) in [
+                        (
+                            "old",
+                            "Quarterly report",
+                            "Postgres migration notes for the reporting queue",
+                            10,
+                        ),
+                        ("new", "Office move", "The office lease renews in March", 20),
+                        (
+                            "mid",
+                            "Deploy checklist",
+                            "Deploy checklist for the staging cluster",
+                            15,
+                        ),
+                    ] {
+                        insert_agent_episode(
+                            &transaction,
+                            AgentEpisodeInput {
+                                agent_id: &agent,
+                                source: "task",
+                                source_id,
+                                group_id: None,
+                                title,
+                                summary,
+                                started_at_ms: 1,
+                                ended_at_ms,
+                                through_message_id: None,
+                            },
+                        )?;
+                    }
+                    for (id, level, title) in [
+                        ("node-one", 1, "Conversation summary"),
+                        ("node-two", 2, "Project summary"),
+                    ] {
+                        upsert_summary_node(
+                            &transaction,
+                            SummaryNodeInput {
+                                id,
+                                agent_id: &agent,
+                                folder_id: &folder,
+                                parent_id: None,
+                                level,
+                                title,
+                                summary: "A durable project summary.",
+                                through_message_id: None,
+                                now: level,
+                            },
+                        )?;
+                    }
+                    transaction.commit()?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        let bundle = store
+            .agent_memory_prompt_read(lead.id.clone(), "postgres reporting".into(), Vec::new(), 8)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bundle.episodes.len(), 1);
+        assert_eq!(bundle.episodes[0].title, "Quarterly report");
+        assert_eq!(bundle.nodes.len(), 1);
+        assert_eq!(bundle.nodes[0].level, 2);
     }
 }

@@ -166,6 +166,10 @@ stop receiving new episodes.
 
 Memory stays on the host and outside the shared workspace VM. An agent context
 may include only its own persistent folder, in the bounded 8 KiB reference
-block. The owner oversight route is read-only and permits the subject or the
-root to inspect descendants; it does not inject descendant memory into the
-root's own prompt.
+block, ranked against the current work item, the wake reason and the agent name
+rather than read from the most recently updated rows. The block reserves room
+for one relevant episode and the highest installed summary node, so a long
+specialist store cannot crowd the deterministic tail out. The owner oversight
+route is read-only and permits the subject or the root to inspect descendants;
+its recency list is not the prompt, and it does not inject descendant memory
+into the root's own prompt.

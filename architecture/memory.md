@@ -518,10 +518,24 @@ material; the installed summaries still own context.
 
 GET /api/v1/agents/{id}/memory?viewer_agent_id=... is read-only. The subject
 may inspect itself and the root may inspect descendants; siblings and
-superiors are refused. The agent context builder includes only the persistent
-agent's own folder, in an 8 KiB reference-only block. Descendant memory is not
-added to the root prompt. Notes and blackboard entries remain outside memories
-and retrieval.
+superiors are refused. Its list is the owner oversight view: the most recently
+updated rows, not the prompt.
+
+The agent context builder includes only the persistent agent's own folder, in
+an 8 KiB reference-only block, and reads it the way a bot does: memory M011
+ranks the folder against the current work item, the wake reason and the agent
+name, so a newer unrelated row cannot displace an older match. Episodes and
+summary nodes are not in the FTS index, so the builder reserves at most 1,536
+bytes for the newest relevant episode and the highest installed node after the
+ranked memories. A folder in project_only mode reads only its own rows; a
+folder already in inherit_global mode also reads global memory; a folder in off
+mode injects nothing. Descendant memory is not added to the root prompt. Notes
+and blackboard entries remain outside memories and retrieval.
+
+A settled task episode records the terminal state and, only when the row
+already stores them, the blocked reason, the result summary, the error code and
+the evidence excerpt. A missing field is omitted; the write stays deterministic
+and never calls a provider.
 
 **Dense retrieval is deliberately not enabled.** MEMORY_RETRIEVAL_VERSION
 remains 4, memory_hybrid_enabled defaults to 0, and the lexical ranking path
