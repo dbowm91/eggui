@@ -2,6 +2,8 @@
 
 Status: accepted as initial planning architecture (2026-11-03). This is a reversible implementation choice, **not** a claim that the owner explicitly approved every dependency or framework version. Record any material change with a superseding ADR.
 
+Superseded in part by [ADR-0029](ADR-0029-local-frontend-client-contract.md) (2026-11-21): the local `/api/v1` JSON and SSE surface is the stable client contract for frontends on this machine. The sentence below that an externally compatible API is not promised no longer applies to that local surface. Remote and non-loopback exposure remain unpromised and closed.
+
 Related: `plans/000-long-term-specification.md`, `plans/002-long-term-roadmap.md`, subsystem roadmaps.
 
 ## Context / decision drivers

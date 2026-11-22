@@ -25,4 +25,4 @@ Document module map and CLI config; server tests must cover Host/Origin, loopbac
 
 ## Risks and deferred work
 
-WebSocket handling needs independent qualification; do not build it for M001. If Eggserve integration fails, record exact failures and adopt evidence-backed Axum alternative. Release packaging belongs to local-ops.
+The local `/api/v1` client contract is a Client API milestone under ADR-0029, not a Foundation M002. Foundation keeps the transport; it does not own the wire DTOs. WebSocket handling needs independent qualification; do not build it for M001. If Eggserve integration fails, record exact failures and adopt evidence-backed Axum alternative. Release packaging belongs to local-ops.
