@@ -294,7 +294,12 @@ export type GenerationEventKind =
       aspect_id?: string | null;
       evidence_id?: string | null;
       label: string;
+      /**
+       * Memory mutation provenance. Additive; older events deserialize with `None`.
+       */
+      memory_id?: string | null;
       phase: string;
+      source_message_id?: string | null;
       type: "tool_activity";
       [k: string]: unknown;
     }

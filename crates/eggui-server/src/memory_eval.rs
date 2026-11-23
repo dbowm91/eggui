@@ -5136,6 +5136,8 @@ async fn the_wake_replay_bounds_outcomes_and_proves_the_hint_changes_recall() {
                     label: (*label).into(),
                     evidence_id: None,
                     aspect_id: None,
+                    memory_id: None,
+                    source_message_id: None,
                 },
             })
             .await

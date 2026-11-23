@@ -3224,6 +3224,8 @@ mod tests {
                 GenerationEventKind::ToolActivity {
                     phase,
                     aspect_id: Some(aspect),
+                    memory_id: None,
+                    source_message_id: None,
                     ..
                 } => Some((phase.as_str(), aspect.as_str())),
                 _ => None,

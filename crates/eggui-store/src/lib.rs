@@ -3912,6 +3912,27 @@ impl Store {
         .await
     }
 
+    /// Delete one memory only if its provenance event commits in the same transaction.
+    pub async fn delete_memory_with_provenance(
+        &self,
+        id: String,
+        event: GenerationEvent,
+    ) -> Result<bool, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let deleted = transaction.execute("DELETE FROM memories WHERE id=?1", [&id])? == 1;
+            if !deleted {
+                transaction.commit()?;
+                return Ok(false);
+            }
+            append_memory_deletion_event_tx(&transaction, &id, &event)?;
+            transaction.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
     pub async fn clear_memories(
         &self,
         scope: String,
@@ -13574,6 +13595,81 @@ fn append_event_tx(
     })
 }
 
+fn append_memory_deletion_event_tx(
+    transaction: &rusqlite::Transaction<'_>,
+    memory_id: &str,
+    event: &GenerationEvent,
+) -> Result<(), StoreError> {
+    if event.version != GENERATION_EVENT_VERSION
+        || event.sequence == 0
+        || event.sequence > i64::MAX as u64
+    {
+        return Err(StoreError(
+            "Unsupported or invalid generation event.".into(),
+        ));
+    }
+    if event.run_id.is_empty() || event.run_id.len() > 128 {
+        return Err(StoreError("Invalid run identifier.".into()));
+    }
+    if !matches!(
+        &event.event,
+        GenerationEventKind::ToolActivity {
+            phase,
+            label,
+            memory_id: Some(event_memory_id),
+            source_message_id: Some(source_id),
+            ..
+        } if phase == "memory"
+            && label == "Memory deleted"
+            && event_memory_id == memory_id
+            && !source_id.trim().is_empty()
+    ) {
+        return Err(StoreError(
+            "Invalid memory deletion provenance event.".into(),
+        ));
+    }
+    let state: Option<(String, i64)> = transaction
+        .query_row(
+            "SELECT status,last_sequence FROM runs WHERE id=?1",
+            [&event.run_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((status, last_sequence)) = state else {
+        return Err(StoreError("Generation run was not found.".into()));
+    };
+    if last_sequence < 0 || event.sequence != (last_sequence as u64).saturating_add(1) {
+        return Err(StoreError(
+            "Generation event sequence is not contiguous.".into(),
+        ));
+    }
+    if matches!(
+        status.as_str(),
+        "completed" | "cancelled" | "failed" | "interrupted"
+    ) {
+        return Err(StoreError("Generation run is already terminal.".into()));
+    }
+    insert_event(transaction, event, false)?;
+    let (text, reasoning) = content_since_checkpoint(transaction, &event.run_id)?;
+    let checkpoint = should_checkpoint(
+        transaction,
+        event,
+        text.len().saturating_add(reasoning.len()),
+    )?;
+    if checkpoint {
+        transaction.execute(
+            "UPDATE runs SET status='streaming',last_sequence=?2,partial_text=?3,partial_reasoning=?4,checkpoint_sequence=?2,updated_at_ms=?5 WHERE id=?1",
+            params![event.run_id, event.sequence as i64, text, reasoning, now_ms()],
+        )?;
+    } else {
+        transaction.execute(
+            "UPDATE runs SET status='streaming',last_sequence=?2,updated_at_ms=?3 WHERE id=?1",
+            params![event.run_id, event.sequence as i64, now_ms()],
+        )?;
+    }
+    Ok(())
+}
+
 fn is_terminal_event(event: &GenerationEventKind) -> bool {
     matches!(
         event,
@@ -21580,6 +21676,8 @@ mod tests {
                     label: "Searched the fixture index".into(),
                     evidence_id: None,
                     aspect_id: Some("architecture".into()),
+                    memory_id: None,
+                    source_message_id: None,
                 },
             ))
             .await
@@ -22899,6 +22997,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn memory_delete_and_provenance_commit_or_rollback_together() {
+        let (_directory, store) = new_store().await;
+        let memory = store
+            .create_memory(memory_input(
+                "global",
+                None,
+                "fact",
+                "Atomic deletion target",
+                "This memory remains if its audit event cannot be committed.",
+                false,
+            ))
+            .await
+            .unwrap();
+        let conversation = store.create_conversation().await.unwrap();
+        let started = begin(&store, &conversation.id).await;
+        let source_message_id = "verified-user-message".to_owned();
+        let provenance = |sequence| GenerationEvent {
+            version: GENERATION_EVENT_VERSION,
+            run_id: started.run.id.clone(),
+            sequence,
+            event: GenerationEventKind::ToolActivity {
+                phase: "memory".into(),
+                label: "Memory deleted".into(),
+                evidence_id: None,
+                aspect_id: None,
+                memory_id: Some(memory.id.clone()),
+                source_message_id: Some(source_message_id.clone()),
+            },
+        };
+
+        assert!(
+            store
+                .delete_memory_with_provenance(memory.id.clone(), provenance(2))
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .memory_item(memory.id.clone())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .events_after(started.run.id.clone(), 0, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        assert!(
+            store
+                .delete_memory_with_provenance(memory.id.clone(), provenance(1))
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .memory_item(memory.id.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let events = store.events_after(started.run.id, 0, 10).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].sequence, 1);
+        assert!(matches!(
+            &events[0].event,
+            GenerationEventKind::ToolActivity {
+                label,
+                memory_id: Some(event_memory_id),
+                source_message_id: Some(event_source_id),
+                ..
+            } if label == "Memory deleted"
+                && event_memory_id == &memory.id
+                && event_source_id == &source_message_id
+        ));
+    }
+
+    #[tokio::test]
     async fn memory_pause_flag_and_conversation_scope_stay_honest() {
         let (_directory, store) = new_store().await;
         assert!(store.memory_enabled().await.unwrap());
@@ -23174,6 +23353,8 @@ mod tests {
                         label: label.into(),
                         evidence_id: None,
                         aspect_id: None,
+                        memory_id: None,
+                        source_message_id: None,
                     },
                 ))
                 .await

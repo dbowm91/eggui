@@ -1190,6 +1190,8 @@ mod tests {
                             label: "web search".into(),
                             evidence_id: None,
                             aspect_id: None,
+                            memory_id: None,
+                            source_message_id: None,
                         },
                     })
                     .await

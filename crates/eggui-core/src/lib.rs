@@ -99,6 +99,11 @@ pub enum GenerationEventKind {
         /// parse with `None`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         aspect_id: Option<String>,
+        /// Memory mutation provenance. Additive; older events deserialize with `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_message_id: Option<String>,
     },
     /// Non-terminal: one validated coding deliverable captured after a
     /// completed `build_software` call (Coding M004). Additive over event
@@ -1012,7 +1017,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_activity_aspect_id_is_additive_and_round_trips() {
+    fn tool_activity_optional_metadata_is_additive_and_round_trips() {
         let legacy: GenerationEvent = serde_json::from_value(serde_json::json!({
             "version": 1,
             "run_id": "run-1",
@@ -1030,6 +1035,8 @@ mod tests {
             label,
             evidence_id,
             aspect_id,
+            memory_id,
+            source_message_id,
         } = legacy.event
         else {
             panic!("expected a tool activity event");
@@ -1038,6 +1045,8 @@ mod tests {
         assert_eq!(label, "Searching");
         assert_eq!(evidence_id.as_deref(), Some("ev-1"));
         assert_eq!(aspect_id, None);
+        assert_eq!(memory_id, None);
+        assert_eq!(source_message_id, None);
 
         let encoded = serde_json::to_value(GenerationEvent {
             version: GENERATION_EVENT_VERSION,
@@ -1048,10 +1057,14 @@ mod tests {
                 label: "Reading".into(),
                 evidence_id: None,
                 aspect_id: Some("architecture".into()),
+                memory_id: Some("memory-1".into()),
+                source_message_id: Some("message-1".into()),
             },
         })
         .unwrap();
         assert_eq!(encoded["event"]["aspect_id"], "architecture");
+        assert_eq!(encoded["event"]["memory_id"], "memory-1");
+        assert_eq!(encoded["event"]["source_message_id"], "message-1");
         assert!(encoded["event"].get("evidence_id").is_none());
 
         let decoded: GenerationEvent = serde_json::from_value(encoded).unwrap();
@@ -1059,8 +1072,10 @@ mod tests {
             decoded.event,
             GenerationEventKind::ToolActivity {
                 aspect_id: Some(ref aspect),
+                memory_id: Some(ref memory_id),
+                source_message_id: Some(ref source_message_id),
                 ..
-            } if aspect == "architecture"
+            } if aspect == "architecture" && memory_id == "memory-1" && source_message_id == "message-1"
         ));
     }
 

@@ -6801,15 +6801,39 @@ async fn execute_memory_manage(
                 Ok(Some(item)) if memory_item_in_write_scope(&item, tools.memory_folder.as_deref()) => item,
                 _ => return "Memory change rejected: memory ID was not found in the active write scope.".into(),
             };
-            match state.store.delete_memory(id.to_owned()).await {
-                Ok(true) => {
-                    let _ = append_activity(state, &run.id, "memory", "Owner memory deleted").await;
-                    format!(
-                        "Deleted active-scope memory [mem:{}] {}.",
-                        existing.id, existing.title
-                    )
+            let sequence = match next_event_sequence(state, &run.id).await {
+                Ok(sequence) => sequence,
+                Err(_) => {
+                    return "Memory change rejected: the provenance event could not be prepared."
+                        .into();
                 }
-                _ => "Memory change rejected: the item could not be deleted.".into(),
+            };
+            let event = GenerationEvent {
+                version: eggui_core::GENERATION_EVENT_VERSION,
+                run_id: run.id.clone(),
+                sequence,
+                event: GenerationEventKind::ToolActivity {
+                    phase: "memory".into(),
+                    label: "Memory deleted".into(),
+                    evidence_id: None,
+                    aspect_id: None,
+                    memory_id: Some(existing.id.clone()),
+                    source_message_id: Some(source_message_id.clone()),
+                },
+            };
+            match state
+                .store
+                .delete_memory_with_provenance(existing.id.clone(), event)
+                .await
+            {
+                Ok(true) => format!(
+                    "Deleted active-scope memory [mem:{}] {}.",
+                    existing.id, existing.title
+                ),
+                _ => {
+                    "Memory change rejected: the item and provenance event could not be committed."
+                        .into()
+                }
             }
         }
         _ => "Memory change rejected: unsupported action.".into(),
@@ -7912,6 +7936,8 @@ async fn append_aspect_activity(
                 label: label.into(),
                 evidence_id: None,
                 aspect_id: aspect_id.map(str::to_owned),
+                memory_id: None,
+                source_message_id: None,
             },
         },
     )
@@ -12425,6 +12451,66 @@ fn parse_tool_arguments(call: &ToolCallReady, max_bytes: usize) -> Option<serde_
         .filter(|value| !contains_prototype_keys(value, 0))
 }
 
+async fn refresh_memory_tool_policy(
+    state: &AppState,
+    run: &eggui_core::RunRecord,
+    tools: &mut ToolRunState,
+) -> bool {
+    let detail = match state
+        .store
+        .get_conversation(run.conversation_id.clone())
+        .await
+    {
+        Ok(Some(detail)) => detail,
+        _ => {
+            tools.memory_allowed = false;
+            tools.memory_folder = None;
+            tools.memory_inherit_global = false;
+            return false;
+        }
+    };
+    if !detail.conversation.memory_enabled {
+        tools.memory_allowed = false;
+        tools.memory_folder = None;
+        tools.memory_inherit_global = false;
+        return false;
+    }
+    let folder_id = detail.conversation.folder_id;
+    let mode = match folder_id.as_deref() {
+        Some(folder_id) => match state.store.folder_memory_mode(folder_id.to_owned()).await {
+            Ok(Some(mode)) => mode,
+            Ok(None) => "project_only".to_owned(),
+            Err(_) => {
+                tools.memory_allowed = false;
+                tools.memory_folder = None;
+                tools.memory_inherit_global = false;
+                return false;
+            }
+        },
+        None => "global".to_owned(),
+    };
+    if mode == "off" {
+        tools.memory_allowed = false;
+        tools.memory_folder = None;
+        tools.memory_inherit_global = false;
+        return false;
+    }
+    let global_enabled = if mode == "global" || mode == "inherit_global" {
+        state.store.memory_enabled().await.unwrap_or(false)
+    } else {
+        false
+    };
+    let allowed = mode != "global" || global_enabled;
+    tools.memory_allowed = allowed;
+    tools.memory_folder = if allowed && mode != "global" {
+        folder_id
+    } else {
+        None
+    };
+    tools.memory_inherit_global = allowed && mode == "inherit_global" && global_enabled;
+    allowed
+}
+
 async fn execute_tool_calls(
     state: &AppState,
     run: &eggui_core::RunRecord,
@@ -12777,7 +12863,7 @@ async fn execute_tool_calls(
                 });
                 continue;
             };
-            if !tools.memory_allowed {
+            if !refresh_memory_tool_policy(state, run, tools).await {
                 out.push(ChatMessage {
                     role: "tool".into(),
                     tool_call_id: Some(call.id.clone()),
@@ -12802,6 +12888,8 @@ async fn execute_tool_calls(
                             label: tool_label(msg),
                             evidence_id: None,
                             aspect_id: None,
+                            memory_id: None,
+                            source_message_id: None,
                         },
                     },
                 )
@@ -12827,6 +12915,8 @@ async fn execute_tool_calls(
                         label: tool_label(&query),
                         evidence_id: None,
                         aspect_id: None,
+                        memory_id: None,
+                        source_message_id: None,
                     },
                 },
             )
@@ -12880,7 +12970,7 @@ async fn execute_tool_calls(
         }
 
         if name == "memory_manage" {
-            let response = if !tools.memory_allowed {
+            let response = if !refresh_memory_tool_policy(state, run, tools).await {
                 "Memory management is unavailable for this chat.".to_owned()
             } else if tools.memory_mutations >= 4 {
                 "Memory mutation budget exhausted for this run (maximum four).".to_owned()
@@ -12927,6 +13017,8 @@ async fn execute_tool_calls(
                             label: tool_label(msg),
                             evidence_id: None,
                             aspect_id: None,
+                            memory_id: None,
+                            source_message_id: None,
                         },
                     },
                 )
@@ -12953,6 +13045,8 @@ async fn execute_tool_calls(
                         label: tool_label(&query),
                         evidence_id: None,
                         aspect_id: None,
+                        memory_id: None,
+                        source_message_id: None,
                     },
                 },
             )
@@ -13333,6 +13427,8 @@ async fn execute_tool_calls(
                             label: tool_label(&label),
                             evidence_id: Some(hit.id.clone()),
                             aspect_id: None,
+                            memory_id: None,
+                            source_message_id: None,
                         },
                     },
                 )
@@ -13585,6 +13681,8 @@ async fn execute_tool_calls(
                             label: tool_label(msg),
                             evidence_id: None,
                             aspect_id: None,
+                            memory_id: None,
+                            source_message_id: None,
                         },
                     },
                 )
@@ -13812,6 +13910,8 @@ async fn execute_tool_calls(
                     label: tool_label(&msg),
                     evidence_id: None,
                     aspect_id: None,
+                    memory_id: None,
+                    source_message_id: None,
                 },
             },
         )
@@ -24873,6 +24973,10 @@ mod tests {
             .await
             .unwrap();
         let folder = store.create_folder("Project".into()).await.unwrap();
+        store
+            .set_folder_memory_mode(folder.id.clone(), "project_only".into())
+            .await
+            .unwrap();
         let project = store
             .create_memory(eggui_store::NewMemory {
                 scope: "project".into(),
@@ -24919,7 +25023,10 @@ mod tests {
             })
             .await
             .unwrap();
-        let conversation = store.create_conversation().await.unwrap();
+        let conversation = store
+            .create_conversation_in_folder(Some(folder.id.clone()))
+            .await
+            .unwrap();
         let started = store
             .begin_run(BeginRun {
                 scheduled_task_run_id: None,
@@ -25094,6 +25201,145 @@ mod tests {
         .unwrap();
         assert_eq!(messages.len(), 1);
         tool_content(&messages[0]).to_owned()
+    }
+
+    #[tokio::test]
+    async fn memory_tools_revalidate_live_optouts_and_project_scope() {
+        let directory = tempfile::tempdir().unwrap();
+        let providers = ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .unwrap();
+        let store = Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let folder = store
+            .create_folder("Live memory policy".into())
+            .await
+            .unwrap();
+        store
+            .set_folder_memory_mode(folder.id.clone(), "inherit_global".into())
+            .await
+            .unwrap();
+        let global = store
+            .create_memory(tool_test_memory(
+                "global",
+                None,
+                "Global policy marker",
+                "The global policy marker is searchable.",
+            ))
+            .await
+            .unwrap();
+        let project = store
+            .create_memory(tool_test_memory(
+                "project",
+                Some(folder.id.clone()),
+                "Project policy marker",
+                "The project policy marker stays searchable when global memory is paused.",
+            ))
+            .await
+            .unwrap();
+        let conversation = store
+            .create_conversation_in_folder(Some(folder.id.clone()))
+            .await
+            .unwrap();
+        let user_quote = "Search the active memory scope.";
+        let started = store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: conversation.id.clone(),
+                user_content: user_quote.into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: "connection".into(),
+                model_id: "model".into(),
+            })
+            .await
+            .unwrap();
+        let state = AppState::new("127.0.0.1:1", providers, store.clone());
+        let mut tools =
+            worker_tool_state(ResearchBudget::standard(Duration::from_secs(180)), false);
+        tools.memory_allowed = true;
+        tools.memory_folder = Some(folder.id.clone());
+        tools.memory_inherit_global = true;
+        let (_cancel_sender, cancel) = tokio::sync::watch::channel(false);
+
+        let query = serde_json::json!({"query":"policy marker"});
+        let initial = call_memory_test_tool(
+            &state,
+            &started.run,
+            &mut tools,
+            &cancel,
+            "memory_search",
+            query.clone(),
+        )
+        .await;
+        assert!(initial.contains(&global.id));
+        assert!(initial.contains(&project.id));
+
+        store.set_memory_enabled(false).await.unwrap();
+        let global_paused = call_memory_test_tool(
+            &state,
+            &started.run,
+            &mut tools,
+            &cancel,
+            "memory_search",
+            query.clone(),
+        )
+        .await;
+        assert!(global_paused.contains(&project.id));
+        assert!(!global_paused.contains(&global.id));
+        assert!(!tools.memory_inherit_global);
+
+        store
+            .set_folder_memory_mode(folder.id.clone(), "off".into())
+            .await
+            .unwrap();
+        let project_off = call_memory_test_tool(
+            &state,
+            &started.run,
+            &mut tools,
+            &cancel,
+            "memory_search",
+            query.clone(),
+        )
+        .await;
+        assert!(project_off.contains("unavailable"));
+
+        store
+            .set_folder_memory_mode(folder.id.clone(), "inherit_global".into())
+            .await
+            .unwrap();
+        store
+            .patch_conversation(conversation.id, None, None, None, Some(false), None, None)
+            .await
+            .unwrap();
+        let conversation_off = call_memory_test_tool(
+            &state,
+            &started.run,
+            &mut tools,
+            &cancel,
+            "memory_search",
+            query,
+        )
+        .await;
+        assert!(conversation_off.contains("unavailable"));
+
+        let blocked_manage = call_memory_test_tool(
+            &state,
+            &started.run,
+            &mut tools,
+            &cancel,
+            "memory_manage",
+            serde_json::json!({
+                "action":"delete",
+                "id":project.id.clone(),
+                "source_excerpt":user_quote
+            }),
+        )
+        .await;
+        assert!(blocked_manage.contains("unavailable"));
+        assert!(store.memory_item(project.id).await.unwrap().is_some());
     }
 
     #[tokio::test]

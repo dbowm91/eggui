@@ -3158,6 +3158,8 @@ async fn activity(state: &AppState, run: &RunRecord, phase: &str, label: &str) -
                 label: tool_label(label),
                 evidence_id: None,
                 aspect_id: None,
+                memory_id: None,
+                source_message_id: None,
             },
         },
     )

@@ -6695,8 +6695,21 @@
             "label": {
               "type": "string"
             },
+            "memory_id": {
+              "description": "Memory mutation provenance. Additive; older events deserialize with `None`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "phase": {
               "type": "string"
+            },
+            "source_message_id": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "type": {
               "const": "tool_activity",
