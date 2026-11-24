@@ -3,7 +3,7 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{Store, StoreError};
+use crate::{MemoryHarnessConfig, Store, StoreError};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MemoryHarnessProfile {
@@ -126,7 +126,8 @@ impl Store {
     ) -> Result<MemoryHarnessProfile, StoreError> {
         let id = Uuid::new_v4().to_string();
         self.call(move |connection| {
-            if name.trim().is_empty() || name.chars().count() > 80 || config_json.len() > 8192 {
+            if name.trim().is_empty() || name.chars().count() > 80
+                || MemoryHarnessConfig::parse_json(&config_json).is_err() {
                 return Err(StoreError("Invalid memory harness profile.".into()));
             }
             let transaction =

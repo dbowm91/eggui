@@ -24,6 +24,7 @@ mod agents;
 mod bot_mcp;
 mod bot_memory_maintenance;
 mod memory_harness;
+pub mod memory_harness_config;
 mod memory_harness_development;
 mod memory_playbooks;
 mod portable;
@@ -54,6 +55,7 @@ pub use bot_memory_maintenance::{
 };
 pub use memory_harness::{BotMemoryHarness, MemoryHarnessProfile, MemoryHarnessRun};
 pub use memory_harness_development::{MemoryHarnessCandidate, MemoryHarnessEdit};
+pub use memory_harness_config::{ConfigError, MemoryHarnessConfig};
 pub use memory_playbooks::{
     AgentPlaybook, NewAgentPlaybook, PLAYBOOK_FORBIDDEN, PLAYBOOK_INVALID, PLAYBOOK_REPLAY_REFUSED,
     PlaybookAdmission, PlaybookEvidenceRef, PlaybookPromotionProposal, PlaybookRun,
@@ -1157,6 +1159,16 @@ pub struct BotMemoryPolicyRecord {
 }
 
 impl BotMemoryPolicyRecord {
+    pub fn validate(&self) -> bool {
+        (1..=1_000_000).contains(&self.quota_items)
+            && (1..=10_000_000).contains(&self.quota_episodes)
+            && (1..=1_000_000).contains(&self.quota_nodes)
+            && (1..=1_073_741_824).contains(&self.quota_bytes)
+            && (1..=3_650).contains(&self.warm_episode_days)
+            && self.cold_episode_days >= self.warm_episode_days
+            && self.cold_episode_days <= 3_650
+    }
+
     pub fn defaults(bot_id: String) -> Self {
         Self {
             bot_id,
@@ -4691,6 +4703,9 @@ impl Store {
         &self,
         policy: BotMemoryPolicyRecord,
     ) -> Result<BotMemoryPolicyRecord, StoreError> {
+        if !policy.validate() {
+            return Err(StoreError("Invalid bot memory policy.".into()));
+        }
         self.call(move |connection| {
             let now = now_ms();
             connection.execute(

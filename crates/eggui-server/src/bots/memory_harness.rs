@@ -11,235 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{AppState, api_error, now_ms, store_error};
 
-const MAX_CONFIG_BYTES: usize = 8_192;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct MemoryHarnessConfig {
-    pub relevance_weight: f64,
-    pub importance_weight: f64,
-    pub recency_weight: f64,
-    pub confidence_weight: f64,
-    pub use_weight: f64,
-    pub pinned_weight: f64,
-    pub profile_weight: f64,
-    pub owner_evidence_weight: f64,
-    pub project_scope_weight: f64,
-    pub candidate_limit: usize,
-    pub block_bytes: usize,
-    pub owner_context_bytes: usize,
-    pub owner_context_items: usize,
-    pub unused_retention_days: i64,
-    pub consolidation_jaccard: f64,
-    pub episode_rollup_threshold: i64,
-    pub warm_episode_days: i64,
-    pub extraction_debounce_seconds: i64,
-    pub query_expansion_enabled: bool,
-    pub second_pass_enabled: bool,
-}
-
-impl Default for MemoryHarnessConfig {
-    fn default() -> Self {
-        Self {
-            relevance_weight: 3.0,
-            importance_weight: 2.0,
-            recency_weight: 0.5,
-            confidence_weight: 1.0,
-            use_weight: 0.5,
-            pinned_weight: 2.0,
-            profile_weight: 1.0,
-            owner_evidence_weight: 0.75,
-            project_scope_weight: 5.0,
-            candidate_limit: 32,
-            block_bytes: 12_288,
-            owner_context_bytes: 2_048,
-            owner_context_items: 6,
-            unused_retention_days: 180,
-            consolidation_jaccard: 0.85,
-            episode_rollup_threshold: 24,
-            warm_episode_days: 90,
-            extraction_debounce_seconds: 90,
-            query_expansion_enabled: true,
-            second_pass_enabled: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ConfigError {
-    TooLarge,
-    InvalidJson,
-    InvalidType,
-    UnknownKey(String),
-    OutOfRange(String),
-    Unsupported(String),
-}
-
-impl ConfigError {
-    pub(crate) fn message(&self) -> String {
-        match self {
-            Self::TooLarge => "Harness configuration exceeds 8192 bytes.".into(),
-            Self::InvalidJson => "Harness configuration must be a JSON object.".into(),
-            Self::InvalidType => "Harness configuration contains a value of the wrong type.".into(),
-            Self::UnknownKey(key) => format!("Unknown harness configuration key: {key}."),
-            Self::OutOfRange(key) => format!("Harness configuration value is out of range: {key}."),
-            Self::Unsupported(key) => {
-                format!("Harness configuration is not currently supported: {key}.")
-            }
-        }
-    }
-}
-
-impl MemoryHarnessConfig {
-    pub(crate) fn parse_json(text: &str) -> Result<Self, ConfigError> {
-        if text.len() > MAX_CONFIG_BYTES {
-            return Err(ConfigError::TooLarge);
-        }
-        let value: Value = serde_json::from_str(text).map_err(|_| ConfigError::InvalidJson)?;
-        let Some(object) = value.as_object() else {
-            return Err(ConfigError::InvalidJson);
-        };
-        const KEYS: &[&str] = &[
-            "relevance_weight",
-            "importance_weight",
-            "recency_weight",
-            "confidence_weight",
-            "use_weight",
-            "pinned_weight",
-            "profile_weight",
-            "owner_evidence_weight",
-            "project_scope_weight",
-            "candidate_limit",
-            "block_bytes",
-            "owner_context_bytes",
-            "owner_context_items",
-            "unused_retention_days",
-            "consolidation_jaccard",
-            "episode_rollup_threshold",
-            "warm_episode_days",
-            "extraction_debounce_seconds",
-            "query_expansion_enabled",
-            "second_pass_enabled",
-        ];
-        if let Some(key) = object.keys().find(|key| !KEYS.contains(&key.as_str())) {
-            return Err(ConfigError::UnknownKey(key.clone()));
-        }
-        let config: Self = serde_json::from_value(value).map_err(|_| ConfigError::InvalidType)?;
-        config.validate()?;
-        Ok(config)
-    }
-
-    pub(crate) fn validate(&self) -> Result<(), ConfigError> {
-        let floats = [
-            ("relevance_weight", self.relevance_weight, 0.0, 5.0),
-            ("importance_weight", self.importance_weight, 0.0, 5.0),
-            ("recency_weight", self.recency_weight, 0.0, 2.0),
-            ("confidence_weight", self.confidence_weight, 0.0, 2.0),
-            ("use_weight", self.use_weight, 0.0, 2.0),
-            ("pinned_weight", self.pinned_weight, 0.0, 5.0),
-            ("profile_weight", self.profile_weight, 0.0, 5.0),
-            (
-                "owner_evidence_weight",
-                self.owner_evidence_weight,
-                0.0,
-                2.0,
-            ),
-            ("project_scope_weight", self.project_scope_weight, 0.0, 10.0),
-            (
-                "consolidation_jaccard",
-                self.consolidation_jaccard,
-                0.70,
-                0.99,
-            ),
-        ];
-        for (key, value, min, max) in floats {
-            if !value.is_finite() || !(min..=max).contains(&value) {
-                return Err(ConfigError::OutOfRange(key.into()));
-            }
-        }
-        let bounds = [
-            ("candidate_limit", (8..=64).contains(&self.candidate_limit)),
-            ("block_bytes", (4_096..=16_384).contains(&self.block_bytes)),
-            (
-                "owner_context_bytes",
-                (0..=4_096).contains(&self.owner_context_bytes),
-            ),
-            (
-                "owner_context_items",
-                (0..=12).contains(&self.owner_context_items),
-            ),
-            (
-                "unused_retention_days",
-                (30..=730).contains(&self.unused_retention_days),
-            ),
-            (
-                "episode_rollup_threshold",
-                (1..=96).contains(&self.episode_rollup_threshold),
-            ),
-            (
-                "warm_episode_days",
-                (7..=365).contains(&self.warm_episode_days),
-            ),
-            (
-                "extraction_debounce_seconds",
-                (30..=600).contains(&self.extraction_debounce_seconds),
-            ),
-        ];
-        for (key, valid) in bounds {
-            if !valid {
-                return Err(ConfigError::OutOfRange(key.into()));
-            }
-        }
-        // These fields remain in the versioned default for audit/parity, but
-        // M018 does not change write-path or maintenance policy.
-        let defaults = Self::default();
-        for (key, unchanged) in [
-            (
-                "consolidation_jaccard",
-                self.consolidation_jaccard == defaults.consolidation_jaccard,
-            ),
-            (
-                "episode_rollup_threshold",
-                self.episode_rollup_threshold == defaults.episode_rollup_threshold,
-            ),
-            (
-                "warm_episode_days",
-                self.warm_episode_days == defaults.warm_episode_days,
-            ),
-            (
-                "extraction_debounce_seconds",
-                self.extraction_debounce_seconds == defaults.extraction_debounce_seconds,
-            ),
-        ] {
-            if !unchanged {
-                return Err(ConfigError::Unsupported(key.into()));
-            }
-        }
-        if self.second_pass_enabled {
-            return Err(ConfigError::Unsupported("second_pass_enabled".into()));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn to_json(&self) -> String {
-        serde_json::to_string(self).expect("memory harness config serializes")
-    }
-
-    fn weights(&self) -> MemoryWeights {
-        MemoryWeights {
-            relevance: self.relevance_weight,
-            importance: self.importance_weight,
-            recency: self.recency_weight,
-            confidence: self.confidence_weight,
-            use_count: self.use_weight,
-            pinned: self.pinned_weight,
-            profile: self.profile_weight,
-            evidence_role: self.owner_evidence_weight,
-            scope_boost: self.project_scope_weight,
-            superseded: 0.0,
-        }
-    }
-}
+pub(crate) use eggui_store::{ConfigError, MemoryHarnessConfig};
 
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -963,11 +735,12 @@ mod tests {
             MemoryHarnessConfig::parse_json(r#"{"unknown":1}"#),
             Err(ConfigError::UnknownKey(_))
         ));
+        let oversized = eggui_store::memory_harness_config::test_fixtures::config_cases()
+            .into_iter()
+            .find(|case| case.name == "oversized-json")
+            .unwrap();
         assert!(matches!(
-            MemoryHarnessConfig::parse_json(&format!(
-                r#"{{"note":"{}"}}"#,
-                "x".repeat(MAX_CONFIG_BYTES)
-            )),
+            MemoryHarnessConfig::parse_json(&oversized.json),
             Err(ConfigError::TooLarge)
         ));
         assert!(matches!(
@@ -991,6 +764,49 @@ mod tests {
         assert_eq!(result["provider_free"], true);
         assert_eq!(result["cases"], HELDOUT_CASES.len());
         assert!(result["mean_reciprocal_rank"].as_f64().unwrap() > 0.5);
+    }
+
+    #[test]
+    fn server_parser_matches_shared_store_config_fixtures() {
+        for case in eggui_store::memory_harness_config::test_fixtures::config_cases() {
+            assert_eq!(
+                MemoryHarnessConfig::parse_json(&case.json).is_ok(),
+                case.accepted,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_policy_route_preserves_invalid_response() {
+        let directory = tempfile::tempdir().unwrap();
+        let providers = crate::ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .unwrap();
+        let store = Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let bot = store.create_bot(Some("policy route".into())).await.unwrap();
+        let state = AppState::new("127.0.0.1:1", providers, store);
+        let response = super::super::patch_bot_memory_policy_route(
+            axum::extract::State(state),
+            axum::extract::Path(bot.id),
+            axum::Json(super::super::PatchBotMemoryPolicyRequest {
+                quota_items: Some(0),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 4_096)
+            .await
+            .unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains("invalid_memory_policy"));
+        assert!(body.contains(
+            "Quotas must be positive, retention days must be 1..3650, and cold must be at least warm."
+        ));
     }
 
     #[tokio::test]
@@ -1121,11 +937,19 @@ mod tests {
                 "invalid-overlay".into(),
                 key.into(),
                 Some("default".into()),
-                "{".into(),
+                MemoryHarnessConfig::default().to_json(),
                 4,
             )
             .await
             .unwrap();
+        let connection = rusqlite::Connection::open(store.path()).unwrap();
+        connection
+            .execute(
+                "UPDATE memory_harness_profiles SET config_json='{' WHERE id=?1",
+                [&invalid.id],
+            )
+            .unwrap();
+        drop(connection);
         store
             .assign_bot_memory_harness_profile(
                 bot.id.clone(),

@@ -1066,19 +1066,7 @@ pub(crate) async fn patch_bot_memory_policy_route(
     if let Some(value) = input.cold_episode_days {
         policy.cold_episode_days = value;
     }
-    let valid = policy.quota_items > 0
-        && policy.quota_items <= 1_000_000
-        && policy.quota_episodes > 0
-        && policy.quota_episodes <= 10_000_000
-        && policy.quota_nodes > 0
-        && policy.quota_nodes <= 1_000_000
-        && policy.quota_bytes > 0
-        && policy.quota_bytes <= 1_073_741_824
-        && policy.warm_episode_days > 0
-        && policy.warm_episode_days <= 3_650
-        && policy.cold_episode_days >= policy.warm_episode_days
-        && policy.cold_episode_days <= 3_650;
-    if !valid {
+    if !policy.validate() {
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_memory_policy",

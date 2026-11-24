@@ -3,7 +3,7 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{Store, StoreError, now_ms};
+use crate::{MemoryHarnessConfig, Store, StoreError, now_ms};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MemoryHarnessCandidate {
@@ -116,7 +116,8 @@ impl Store {
         let id = Uuid::new_v4().to_string();
         let edit_id = Uuid::new_v4().to_string();
         self.call(move |c| {
-            if config_json.len()>8192 || model_key.is_empty() || model_key.len()>240
+            if MemoryHarnessConfig::parse_json(&config_json).is_err()
+                || model_key.is_empty() || model_key.len()>240
                 || problem_key.is_empty() || problem_key.len()>200 || rationale.is_empty()
                 || rationale.len()>2000 || predicted.is_empty() || predicted.len()>2000
                 || expires_at_ms<=now_ms { return Err(StoreError("Invalid memory harness candidate.".into())); }
@@ -208,7 +209,7 @@ impl Store {
     ) -> Result<crate::MemoryHarnessProfile, StoreError> {
         let id = Uuid::new_v4().to_string();
         self.call(move |c| {
-            if name.trim().is_empty()||name.len()>80||model_key.is_empty()||model_key.len()>240||config_json.len()>8192{return Err(StoreError("Invalid automated memory harness profile.".into()));}
+            if name.trim().is_empty()||name.len()>80||model_key.is_empty()||model_key.len()>240||MemoryHarnessConfig::parse_json(&config_json).is_err(){return Err(StoreError("Invalid automated memory harness profile.".into()));}
             let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let version:i64=tx.query_row("SELECT COALESCE(MAX(version),0)+1 FROM memory_harness_profiles WHERE name=?1 AND model_key=?2",params![name,model_key],|r|r.get(0))?;
             tx.execute("INSERT INTO memory_harness_profiles(id,name,version,status,model_key,parent_profile_id,config_json,created_by,created_at_ms) VALUES(?1,?2,?3,'draft',?4,?5,?6,'system',?7)",params![id,name.trim(),version,model_key,parent_profile_id,config_json,now_ms])?;
@@ -332,6 +333,209 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn harness_config_writes_validate_shared_cases_and_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("config-validation.sqlite3"))
+            .await
+            .unwrap();
+        let bot = store.create_bot(Some("config validation".into())).await.unwrap();
+        let default = store
+            .memory_harness_profile("default".into())
+            .await
+            .unwrap()
+            .unwrap();
+        let cases = crate::memory_harness_config::test_fixtures::config_cases();
+        let valid_case = cases.iter().find(|case| case.accepted).unwrap();
+        let config_json = valid_case.json.clone();
+        let expected_config = MemoryHarnessConfig::parse_json(&config_json).unwrap();
+        let profile = store
+            .create_memory_harness_profile(
+                "fixture-profile".into(),
+                "connection:model".into(),
+                Some(default.id.clone()),
+                config_json.clone(),
+                100,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            MemoryHarnessConfig::parse_json(&profile.config_json).unwrap(),
+            expected_config
+        );
+        let automated = store
+            .create_automated_memory_harness_profile(
+                "fixture-automated".into(),
+                "connection:model".into(),
+                default.id.clone(),
+                config_json.clone(),
+                101,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            MemoryHarnessConfig::parse_json(&automated.config_json).unwrap(),
+            expected_config
+        );
+        let candidate = store
+            .create_memory_harness_candidate(
+                bot.id.clone(),
+                default.id,
+                config_json.clone(),
+                "connection:model".into(),
+                None,
+                "fixture".into(),
+                "A valid shared fixture.".into(),
+                "Retain the valid configuration.".into(),
+                102,
+                200,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            MemoryHarnessConfig::parse_json(&candidate.candidate_config_json).unwrap(),
+            expected_config
+        );
+
+        let profiles_before = store.list_memory_harness_profiles().await.unwrap();
+        let connection = rusqlite::Connection::open(store.path()).unwrap();
+        let candidate_before = connection
+            .query_row(
+                "SELECT candidate_config_json,status,problem_key FROM memory_harness_candidates WHERE id=?1",
+                [&candidate.id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
+            )
+            .unwrap();
+        let candidate_count_before: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM memory_harness_candidates WHERE bot_id=?1",
+                [&bot.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(connection);
+
+        for case in cases.iter().filter(|case| !case.accepted) {
+            let error = store
+                .create_memory_harness_profile(
+                    "rejected-profile".into(),
+                    "connection:model".into(),
+                    Some("default".into()),
+                    case.json.clone(),
+                    103,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.0, "Invalid memory harness profile.", "{}", case.name);
+
+            let error = store
+                .create_automated_memory_harness_profile(
+                    "rejected-automated".into(),
+                    "connection:model".into(),
+                    "default".into(),
+                    case.json.clone(),
+                    103,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.0,
+                "Invalid automated memory harness profile.",
+                "{}",
+                case.name
+            );
+
+            let error = store
+                .create_memory_harness_candidate(
+                    bot.id.clone(),
+                    "default".into(),
+                    case.json.clone(),
+                    "connection:model".into(),
+                    None,
+                    "rejected-fixture".into(),
+                    "Invalid fixture must not persist.".into(),
+                    "No candidate should be created.".into(),
+                    104,
+                    200,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.0, "Invalid memory harness candidate.", "{}", case.name);
+        }
+
+        assert_eq!(store.list_memory_harness_profiles().await.unwrap(), profiles_before);
+        let connection = rusqlite::Connection::open(store.path()).unwrap();
+        let candidate_after = connection
+            .query_row(
+                "SELECT candidate_config_json,status,problem_key FROM memory_harness_candidates WHERE id=?1",
+                [&candidate.id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
+            )
+            .unwrap();
+        let candidate_count_after: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM memory_harness_candidates WHERE bot_id=?1",
+                [&bot.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(candidate_after, candidate_before);
+        assert_eq!(candidate_count_after, candidate_count_before);
+    }
+
+    #[tokio::test]
+    async fn bot_memory_policy_store_validation_preserves_previous_row() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("policy-validation.sqlite3"))
+            .await
+            .unwrap();
+        let bot = store.create_bot(Some("policy validation".into())).await.unwrap();
+        let saved = store
+            .set_bot_memory_policy(crate::BotMemoryPolicyRecord::defaults(bot.id.clone()))
+            .await
+            .unwrap();
+
+        let mut invalid = Vec::new();
+        let mut policy = saved.clone();
+        policy.quota_items = 0;
+        invalid.push(policy);
+        let mut policy = saved.clone();
+        policy.quota_episodes = -1;
+        invalid.push(policy);
+        let mut policy = saved.clone();
+        policy.quota_items = 1_000_001;
+        invalid.push(policy);
+        let mut policy = saved.clone();
+        policy.quota_episodes = 10_000_001;
+        invalid.push(policy);
+        let mut policy = saved.clone();
+        policy.quota_nodes = 1_000_001;
+        invalid.push(policy);
+        let mut policy = saved.clone();
+        policy.quota_bytes = 1_073_741_825;
+        invalid.push(policy);
+        let mut policy = saved.clone();
+        policy.warm_episode_days = 0;
+        invalid.push(policy);
+        let mut policy = saved.clone();
+        policy.warm_episode_days = 100;
+        policy.cold_episode_days = 99;
+        invalid.push(policy);
+        let mut policy = saved.clone();
+        policy.cold_episode_days = 3_651;
+        invalid.push(policy);
+
+        for policy in invalid {
+            let error = store.set_bot_memory_policy(policy).await.unwrap_err();
+            assert_eq!(error.0, "Invalid bot memory policy.");
+            assert_eq!(
+                store.bot_memory_policy(bot.id.clone()).await.unwrap(),
+                saved
+            );
+        }
+    }
+
 
     async fn evaluated_canary_fixture() -> (
         tempfile::TempDir,
