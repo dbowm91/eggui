@@ -10,8 +10,165 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{AppState, api_error, now_ms, store_error};
+use eggui_core::client_api_dtos as client_dto;
 
 pub(crate) use eggui_store::{ConfigError, MemoryHarnessConfig};
+
+fn profile_source(source: &str) -> client_dto::BotMemoryProfileSource {
+    match source {
+        "bot" => client_dto::BotMemoryProfileSource::Bot,
+        // Memory M022: an expired, unsettled canary resolves to the previous
+        // profile, which is neither the bot overlay nor the default.
+        "canary_unsettled" => client_dto::BotMemoryProfileSource::CanaryUnsettled,
+        _ => client_dto::BotMemoryProfileSource::Default,
+    }
+}
+
+fn profile_status(status: &str) -> client_dto::MemoryHarnessProfileStatus {
+    use client_dto::MemoryHarnessProfileStatus as Status;
+    match status {
+        "draft" => Status::Draft,
+        "candidate" => Status::Candidate,
+        "active" => Status::Active,
+        "previous" => Status::Previous,
+        "reverted" => Status::Reverted,
+        "retired" => Status::Retired,
+        _ => Status::Default,
+    }
+}
+
+fn profile_created_by(created_by: &str) -> client_dto::MemoryHarnessProfileCreatedBy {
+    match created_by {
+        "owner" => client_dto::MemoryHarnessProfileCreatedBy::Owner,
+        _ => client_dto::MemoryHarnessProfileCreatedBy::System,
+    }
+}
+
+fn run_kind(kind: &str) -> client_dto::MemoryHarnessRunKind {
+    match kind {
+        "canary" => client_dto::MemoryHarnessRunKind::Canary,
+        _ => client_dto::MemoryHarnessRunKind::Shadow,
+    }
+}
+
+fn run_status(status: &str) -> client_dto::MemoryHarnessRunStatus {
+    use client_dto::MemoryHarnessRunStatus as Status;
+    match status {
+        "running" => Status::Running,
+        "completed" => Status::Completed,
+        "failed" => Status::Failed,
+        "reverted" => Status::Reverted,
+        _ => Status::Queued,
+    }
+}
+
+fn edit_decision(decision: &str) -> client_dto::MemoryHarnessEditDecision {
+    use client_dto::MemoryHarnessEditDecision as Decision;
+    match decision {
+        "rejected" => Decision::Rejected,
+        "applied" => Decision::Applied,
+        "reverted" => Decision::Reverted,
+        "kept" => Decision::Kept,
+        _ => Decision::Proposed,
+    }
+}
+
+fn edit_canary_result(result: &str) -> Option<client_dto::MemoryHarnessEditCanaryResult> {
+    use client_dto::MemoryHarnessEditCanaryResult as Result;
+    match result {
+        "pending" => Some(Result::Pending),
+        "passed" => Some(Result::Passed),
+        "regressed" => Some(Result::Regressed),
+        "unmeasured" => Some(Result::Unmeasured),
+        _ => None,
+    }
+}
+
+fn harness_profile_dto(
+    profile: eggui_store::MemoryHarnessProfile,
+) -> client_dto::MemoryHarnessProfile {
+    client_dto::MemoryHarnessProfile {
+        id: profile.id,
+        name: profile.name,
+        version: profile.version as f64,
+        status: profile_status(&profile.status),
+        model_key: profile.model_key,
+        parent_profile_id: profile.parent_profile_id,
+        config_json: profile.config_json,
+        created_by: profile_created_by(&profile.created_by),
+        created_at_ms: profile.created_at_ms as f64,
+        applied_at_ms: profile.applied_at_ms.map(|value| value as f64),
+        canary_until_ms: profile.canary_until_ms.map(|value| value as f64),
+        retired_at_ms: profile.retired_at_ms.map(|value| value as f64),
+    }
+}
+
+fn harness_run_dto(run: eggui_store::MemoryHarnessRun) -> client_dto::MemoryHarnessRun {
+    client_dto::MemoryHarnessRun {
+        id: run.id,
+        profile_id: run.profile_id,
+        bot_id: run.bot_id,
+        model_key: run.model_key,
+        kind: run_kind(&run.kind),
+        window_start_ms: run.window_start_ms as f64,
+        window_end_ms: run.window_end_ms as f64,
+        metrics_json: run.metrics_json,
+        cost_tokens: run.cost_tokens as f64,
+        status: run_status(&run.status),
+        created_at_ms: run.created_at_ms as f64,
+    }
+}
+
+pub(super) fn memory_harness_edit_dto(
+    edit: eggui_store::MemoryHarnessEdit,
+) -> client_dto::MemoryHarnessEdit {
+    client_dto::MemoryHarnessEdit {
+        id: edit.id,
+        candidate_id: edit.candidate_id,
+        bot_id: edit.bot_id,
+        profile_id: edit.profile_id,
+        previous_profile_id: edit.previous_profile_id,
+        model_key: edit.model_key,
+        group_id: edit.group_id,
+        item_id: edit.item_id,
+        problem_key: edit.problem_key,
+        rationale: edit.rationale,
+        predicted_outcome: edit.predicted_outcome,
+        observed_outcome: edit.observed_outcome,
+        evaluation_context_json: edit.evaluation_context_json,
+        evidence_json: edit.evidence_json,
+        decision: edit_decision(&edit.decision),
+        canary_result: edit.canary_result.as_deref().and_then(edit_canary_result),
+        created_at_ms: edit.created_at_ms as f64,
+        applied_at_ms: edit.applied_at_ms.map(|value| value as f64),
+        settled_at_ms: edit.settled_at_ms.map(|value| value as f64),
+    }
+}
+
+fn harness_config_dto(config: MemoryHarnessConfig) -> client_dto::MemoryHarnessConfig {
+    client_dto::MemoryHarnessConfig {
+        relevance_weight: config.relevance_weight,
+        importance_weight: config.importance_weight,
+        recency_weight: config.recency_weight,
+        confidence_weight: config.confidence_weight,
+        use_weight: config.use_weight,
+        pinned_weight: config.pinned_weight,
+        profile_weight: config.profile_weight,
+        owner_evidence_weight: config.owner_evidence_weight,
+        project_scope_weight: config.project_scope_weight,
+        candidate_limit: config.candidate_limit,
+        block_bytes: config.block_bytes,
+        owner_context_bytes: config.owner_context_bytes,
+        owner_context_items: config.owner_context_items,
+        unused_retention_days: config.unused_retention_days,
+        consolidation_jaccard: config.consolidation_jaccard,
+        episode_rollup_threshold: config.episode_rollup_threshold,
+        warm_episode_days: config.warm_episode_days,
+        extraction_debounce_seconds: config.extraction_debounce_seconds,
+        query_expansion_enabled: config.query_expansion_enabled,
+        second_pass_enabled: config.second_pass_enabled,
+    }
+}
 
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -250,27 +407,34 @@ async fn memory_harness_state(state: &AppState, bot: BotRecord) -> Response {
         Ok(runs) => runs,
         Err(_) => return store_error(),
     };
-    Json(json!({
-        "bot_id": bot.id,
-        "enabled": enabled,
-        "paused": paused,
-        "active_profile_id": active_profile_id.unwrap_or_else(|| "default".into()),
-        "previous_profile_id": previous_profile_id,
-        "model_key": resolved.model_key,
-        "profile_id": resolved.profile_id,
-        "profile_version": resolved.profile_version,
-        "config_hash": resolved.config_hash,
-        "source": resolved.source,
-        "fallback_reason": resolved.reason_text(),
-        "last_evaluation": runs.first(),
-    }))
+    let fallback_reason = resolved.reason_text().map(str::to_owned);
+    Json(client_dto::BotMemoryHarnessState {
+        bot_id: bot.id,
+        enabled,
+        paused,
+        active_profile_id: active_profile_id.unwrap_or_else(|| "default".into()),
+        previous_profile_id,
+        model_key: resolved.model_key,
+        profile_id: resolved.profile_id,
+        profile_version: resolved.profile_version as f64,
+        config_hash: resolved.config_hash,
+        source: profile_source(resolved.source),
+        fallback_reason,
+        last_evaluation: runs.into_iter().next().map(harness_run_dto),
+    })
     .into_response()
 }
 
 /// GET /api/v1/memory/harness/profiles.
 pub(crate) async fn list_profiles(State(state): State<AppState>) -> Response {
     match state.store.list_memory_harness_profiles().await {
-        Ok(profiles) => Json(profiles).into_response(),
+        Ok(profiles) => Json(
+            profiles
+                .into_iter()
+                .map(harness_profile_dto)
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
         Err(_) => store_error(),
     }
 }
@@ -389,20 +553,19 @@ pub(crate) async fn get_bot_profile(
         Err(response) => return response,
     };
     let resolved = resolve_memory_harness(&state.store, &bot).await;
-    let config: Value =
-        serde_json::from_str(&resolved.config.to_json()).unwrap_or_else(|_| json!({}));
-    Json(json!({
-        "bot_id": bot.id,
-        "profile_id": resolved.profile_id,
-        "profile_version": resolved.profile_version,
-        "config_hash": resolved.config_hash,
-        "model_key": resolved.model_key,
-        "enabled": resolved.enabled,
-        "paused": resolved.paused,
-        "source": resolved.source,
-        "fallback_reason": resolved.reason_text(),
-        "config": config,
-    }))
+    let fallback_reason = resolved.reason_text().map(str::to_owned);
+    Json(client_dto::ResolvedBotMemoryProfile {
+        bot_id: bot.id,
+        profile_id: resolved.profile_id,
+        profile_version: resolved.profile_version as f64,
+        config_hash: resolved.config_hash,
+        model_key: resolved.model_key,
+        enabled: resolved.enabled,
+        paused: resolved.paused,
+        source: profile_source(resolved.source),
+        fallback_reason,
+        config: harness_config_dto(resolved.config),
+    })
     .into_response()
 }
 
@@ -559,7 +722,7 @@ pub(crate) async fn create_profile(
         )
         .await
     {
-        Ok(profile) => (StatusCode::CREATED, Json(profile)).into_response(),
+        Ok(profile) => (StatusCode::CREATED, Json(harness_profile_dto(profile))).into_response(),
         Err(_) => store_error(),
     }
 }
@@ -741,7 +904,7 @@ pub(crate) async fn create_run(
     }
     run.metrics_json = metrics_json;
     run.status = "completed".into();
-    (StatusCode::CREATED, Json(run)).into_response()
+    (StatusCode::CREATED, Json(harness_run_dto(run))).into_response()
 }
 
 /// GET /api/v1/memory/harness/runs/{id}.
@@ -750,7 +913,7 @@ pub(crate) async fn get_run(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match state.store.memory_harness_run(id).await {
-        Ok(Some(run)) => Json(run).into_response(),
+        Ok(Some(run)) => Json(harness_run_dto(run)).into_response(),
         Ok(None) => api_error(
             StatusCode::NOT_FOUND,
             "memory_harness_run_not_found",
@@ -763,6 +926,376 @@ pub(crate) async fn get_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn test_state() -> (tempfile::TempDir, AppState) {
+        let directory = tempfile::tempdir().unwrap();
+        let providers = crate::ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .unwrap();
+        let store = Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        (directory, AppState::new("127.0.0.1:1", providers, store))
+    }
+
+    async fn response_json(response: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn profile_fixture(status: &str, created_by: &str) -> eggui_store::MemoryHarnessProfile {
+        eggui_store::MemoryHarnessProfile {
+            id: "profile-1".into(),
+            name: "Overlay".into(),
+            version: 2,
+            status: status.into(),
+            model_key: "connection:model".into(),
+            parent_profile_id: Some("default".into()),
+            config_json: "{\"relevance_weight\":4.0}".into(),
+            created_by: created_by.into(),
+            created_at_ms: 10,
+            applied_at_ms: Some(11),
+            canary_until_ms: None,
+            retired_at_ms: None,
+        }
+    }
+
+    fn run_fixture(kind: &str, status: &str) -> eggui_store::MemoryHarnessRun {
+        eggui_store::MemoryHarnessRun {
+            id: "run-1".into(),
+            profile_id: "profile-1".into(),
+            bot_id: Some("bot-1".into()),
+            model_key: "connection:model".into(),
+            kind: kind.into(),
+            window_start_ms: 10,
+            window_end_ms: 20,
+            metrics_json: "{}".into(),
+            cost_tokens: 3,
+            status: status.into(),
+            created_at_ms: 30,
+        }
+    }
+
+    fn edit_fixture(decision: &str, canary_result: Option<&str>) -> eggui_store::MemoryHarnessEdit {
+        eggui_store::MemoryHarnessEdit {
+            id: "edit-1".into(),
+            candidate_id: Some("candidate-1".into()),
+            bot_id: "bot-1".into(),
+            profile_id: Some("profile-1".into()),
+            previous_profile_id: Some("default".into()),
+            model_key: "connection:model".into(),
+            group_id: Some("group-1".into()),
+            item_id: Some("item-1".into()),
+            problem_key: "ranking".into(),
+            rationale: "because".into(),
+            predicted_outcome: "better".into(),
+            observed_outcome: Some("improved".into()),
+            evaluation_context_json: "{}".into(),
+            evidence_json: "[]".into(),
+            decision: decision.into(),
+            canary_result: canary_result.map(str::to_owned),
+            created_at_ms: 40,
+            applied_at_ms: Some(41),
+            settled_at_ms: Some(42),
+        }
+    }
+
+    fn default_config_golden() -> serde_json::Value {
+        serde_json::json!({
+            "relevance_weight": 3.0,
+            "importance_weight": 2.0,
+            "recency_weight": 0.5,
+            "confidence_weight": 1.0,
+            "use_weight": 0.5,
+            "pinned_weight": 2.0,
+            "profile_weight": 1.0,
+            "owner_evidence_weight": 0.75,
+            "project_scope_weight": 5.0,
+            "candidate_limit": 32,
+            "block_bytes": 12288,
+            "owner_context_bytes": 2048,
+            "owner_context_items": 6,
+            "unused_retention_days": 180,
+            "consolidation_jaccard": 0.85,
+            "episode_rollup_threshold": 24,
+            "warm_episode_days": 90,
+            "extraction_debounce_seconds": 90,
+            "query_expansion_enabled": true,
+            "second_pass_enabled": false,
+        })
+    }
+
+    #[tokio::test]
+    async fn harness_state_and_profile_routes_return_dto_shapes() {
+        let (_directory, state) = test_state().await;
+        let created = state
+            .store
+            .create_bot(Some("Harness routes".into()))
+            .await
+            .unwrap();
+        state
+            .store
+            .set_bot_model_binding(created.id.clone(), "connection".into(), "model".into())
+            .await
+            .unwrap();
+        let bot = state
+            .store
+            .get_bot(created.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let get = get_bot_harness(State(state.clone()), AxumPath(bot.id.clone())).await;
+        assert_eq!(get.status(), StatusCode::OK);
+        let default = response_json(get).await;
+        assert_eq!(default["source"], "default");
+        assert_eq!(default["profile_id"], "default");
+        assert_eq!(default["fallback_reason"], serde_json::Value::Null);
+        assert_eq!(default["last_evaluation"], serde_json::Value::Null);
+
+        let patch = patch_bot_harness(
+            State(state.clone()),
+            AxumPath(bot.id.clone()),
+            Json(PatchBotHarnessRequest {
+                enabled: None,
+                paused: Some(true),
+            }),
+        )
+        .await;
+        assert_eq!(patch.status(), StatusCode::OK);
+        let patched = response_json(patch).await;
+        assert_eq!(
+            patched.as_object().unwrap().keys().collect::<Vec<_>>(),
+            default.as_object().unwrap().keys().collect::<Vec<_>>()
+        );
+        assert_eq!(patched["last_evaluation"], serde_json::Value::Null);
+
+        let profile = state
+            .store
+            .create_memory_harness_profile(
+                "route-overlay".into(),
+                "connection:model".into(),
+                Some("default".into()),
+                MemoryHarnessConfig {
+                    relevance_weight: 4.0,
+                    ..MemoryHarnessConfig::default()
+                }
+                .to_json(),
+                1,
+            )
+            .await
+            .unwrap();
+        state
+            .store
+            .assign_bot_memory_harness_profile(
+                bot.id.clone(),
+                Some(profile.id.clone()),
+                "connection:model".into(),
+                2,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let active = get_bot_harness(State(state.clone()), AxumPath(bot.id.clone())).await;
+        assert_eq!(active.status(), StatusCode::OK);
+        let active = response_json(active).await;
+        assert_eq!(active["source"], "bot");
+        assert_eq!(active["active_profile_id"], profile.id);
+        assert_eq!(active["profile_id"], profile.id);
+        assert_eq!(active["last_evaluation"], serde_json::Value::Null);
+
+        let resolved = get_bot_profile(State(state.clone()), AxumPath(bot.id.clone())).await;
+        assert_eq!(resolved.status(), StatusCode::OK);
+        let resolved = response_json(resolved).await;
+        assert_eq!(resolved["source"], "bot");
+        assert_eq!(resolved["config"]["relevance_weight"], 4.0);
+
+        state
+            .store
+            .retire_memory_harness_profile(profile.id, 3)
+            .await
+            .unwrap();
+        let fallback = get_bot_harness(State(state), AxumPath(bot.id)).await;
+        assert_eq!(fallback.status(), StatusCode::OK);
+        let fallback = response_json(fallback).await;
+        assert_eq!(fallback["source"], "default");
+        assert_eq!(fallback["fallback_reason"], "retired_profile");
+        assert_eq!(fallback["last_evaluation"], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn profile_and_run_routes_return_named_dtos() {
+        let (_directory, state) = test_state().await;
+        let created = create_profile(
+            State(state.clone()),
+            Json(CreateProfileRequest {
+                name: "Route profile".into(),
+                model_key: "connection:model".into(),
+                parent_profile_id: None,
+                config: serde_json::to_value(MemoryHarnessConfig::default()).unwrap(),
+            }),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let profile = response_json(created).await;
+        assert_eq!(profile["status"], "draft");
+        assert_eq!(profile["created_by"], "owner");
+        let listed = list_profiles(State(state.clone())).await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        assert!(
+            response_json(listed)
+                .await
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["id"] == profile["id"])
+        );
+
+        let run = create_run(
+            State(state.clone()),
+            Json(CreateRunRequest {
+                profile_id: profile["id"].as_str().unwrap().to_owned(),
+                bot_id: None,
+                kind: Some("canary".into()),
+            }),
+        )
+        .await;
+        assert_eq!(run.status(), StatusCode::CREATED);
+        let run = response_json(run).await;
+        assert_eq!(run["kind"], "canary");
+        assert_eq!(run["status"], "completed");
+        let fetched = get_run(
+            State(state.clone()),
+            AxumPath(run["id"].as_str().unwrap().to_owned()),
+        )
+        .await;
+        assert_eq!(fetched.status(), StatusCode::OK);
+        assert_eq!(response_json(fetched).await, run);
+
+        let retired = retire_profile(
+            State(state),
+            AxumPath(profile["id"].as_str().unwrap().to_owned()),
+        )
+        .await;
+        assert_eq!(retired.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(retired).await,
+            serde_json::json!({"retired": true})
+        );
+    }
+
+    #[test]
+    fn harness_dto_serde_goldens_cover_every_mapped_shape() {
+        assert_eq!(
+            serde_json::to_value(harness_profile_dto(profile_fixture("candidate", "owner")))
+                .unwrap(),
+            serde_json::json!({
+                "id": "profile-1", "name": "Overlay", "version": 2.0,
+                "status": "candidate", "model_key": "connection:model",
+                "parent_profile_id": "default", "config_json": "{\"relevance_weight\":4.0}",
+                "created_by": "owner", "created_at_ms": 10.0, "applied_at_ms": 11.0,
+                "canary_until_ms": null, "retired_at_ms": null,
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(harness_run_dto(run_fixture("canary", "completed"))).unwrap(),
+            serde_json::json!({
+                "id": "run-1", "profile_id": "profile-1", "bot_id": "bot-1",
+                "model_key": "connection:model", "kind": "canary", "window_start_ms": 10.0,
+                "window_end_ms": 20.0, "metrics_json": "{}", "cost_tokens": 3.0,
+                "status": "completed", "created_at_ms": 30.0,
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(memory_harness_edit_dto(edit_fixture(
+                "applied",
+                Some("unmeasured")
+            )))
+            .unwrap(),
+            serde_json::json!({
+                "id": "edit-1", "candidate_id": "candidate-1", "bot_id": "bot-1",
+                "profile_id": "profile-1", "previous_profile_id": "default",
+                "model_key": "connection:model", "group_id": "group-1", "item_id": "item-1",
+                "problem_key": "ranking", "rationale": "because", "predicted_outcome": "better",
+                "observed_outcome": "improved", "evaluation_context_json": "{}", "evidence_json": "[]",
+                "decision": "applied", "canary_result": "unmeasured", "created_at_ms": 40.0,
+                "applied_at_ms": 41.0, "settled_at_ms": 42.0,
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(client_dto::BotMemoryHarnessState {
+                bot_id: "bot-1".into(),
+                enabled: true,
+                paused: false,
+                active_profile_id: "default".into(),
+                previous_profile_id: None,
+                model_key: "connection:model".into(),
+                profile_id: "default".into(),
+                profile_version: 1.0,
+                config_hash: "hash".into(),
+                source: client_dto::BotMemoryProfileSource::Default,
+                fallback_reason: None,
+                last_evaluation: None,
+            })
+            .unwrap(),
+            serde_json::json!({
+                "bot_id": "bot-1", "enabled": true, "paused": false,
+                "active_profile_id": "default", "previous_profile_id": null,
+                "model_key": "connection:model", "profile_id": "default",
+                "profile_version": 1.0, "config_hash": "hash", "source": "default",
+                "fallback_reason": null, "last_evaluation": null,
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(client_dto::ResolvedBotMemoryProfile {
+                bot_id: "bot-1".into(),
+                profile_id: "default".into(),
+                profile_version: 1.0,
+                config_hash: "hash".into(),
+                model_key: "connection:model".into(),
+                enabled: true,
+                paused: false,
+                source: client_dto::BotMemoryProfileSource::Bot,
+                fallback_reason: None,
+                config: harness_config_dto(MemoryHarnessConfig::default()),
+            })
+            .unwrap(),
+            serde_json::json!({
+                "bot_id": "bot-1", "profile_id": "default", "profile_version": 1.0,
+                "config_hash": "hash", "model_key": "connection:model", "enabled": true,
+                "paused": false, "source": "bot", "fallback_reason": null,
+                "config": default_config_golden(),
+            })
+        );
+    }
+
+    #[test]
+    fn unknown_harness_literals_map_to_safe_defaults() {
+        let profile = harness_profile_dto(profile_fixture("future-status", "future-creator"));
+        assert_eq!(
+            profile.status,
+            client_dto::MemoryHarnessProfileStatus::Default
+        );
+        assert_eq!(
+            profile.created_by,
+            client_dto::MemoryHarnessProfileCreatedBy::System
+        );
+        let run = harness_run_dto(run_fixture("future-kind", "future-status"));
+        assert_eq!(run.kind, client_dto::MemoryHarnessRunKind::Shadow);
+        assert_eq!(run.status, client_dto::MemoryHarnessRunStatus::Queued);
+        let edit = memory_harness_edit_dto(edit_fixture("future-decision", Some("future-canary")));
+        assert_eq!(
+            edit.decision,
+            client_dto::MemoryHarnessEditDecision::Proposed
+        );
+        assert_eq!(edit.canary_result, None);
+        assert_eq!(
+            profile_source("future-source"),
+            client_dto::BotMemoryProfileSource::Default
+        );
+    }
 
     #[test]
     fn default_weights_match_the_legacy_ranker() {

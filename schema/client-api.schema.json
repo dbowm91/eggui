@@ -4385,11 +4385,20 @@
       "type": "object"
     },
     "BotMemoryProfileSource": {
-      "enum": [
-        "bot",
-        "default"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "bot",
+            "default"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "canary_unsettled",
+          "description": "Memory M022: the active overlay's canary deadline passed while its\ncandidate was still applied, so the resolver fell back to the previous\nprofile rather than to the default.",
+          "type": "string"
+        }
+      ]
     },
     "BotOnboarding": {
       "enum": [

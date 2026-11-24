@@ -13,6 +13,8 @@ use axum::{
 };
 use eggui_store::{BotBudgetPatch, BotModelBinding, BotRecord};
 use serde::{Deserialize, Deserializer};
+
+use eggui_core::client_api_dtos as client_dto;
 use std::collections::HashMap;
 
 use crate::coding::WorkspaceError;
@@ -963,6 +965,24 @@ pub(crate) struct MemoryEpisodesQuery {
     pub limit: Option<usize>,
 }
 
+fn memory_episodes_limit(limit: Option<usize>) -> usize {
+    limit.unwrap_or(50).clamp(1, 200)
+}
+
+fn memory_episode_dto(
+    episode: eggui_store::BotMemoryEpisodeRecord,
+) -> client_dto::BotMemoryEpisode {
+    client_dto::BotMemoryEpisode {
+        id: episode.id,
+        title: episode.title,
+        summary: episode.summary,
+        source: episode.source,
+        retention_class: episode.retention_class,
+        started_at_ms: episode.started_at_ms as f64,
+        ended_at_ms: episode.ended_at_ms as f64,
+    }
+}
+
 /// `GET /api/v1/bots/{id}/memory-episodes?retention=all|hot|warm|cold|archive`
 pub(crate) async fn bot_memory_episodes_route(
     State(state): State<AppState>,
@@ -980,7 +1000,7 @@ pub(crate) async fn bot_memory_episodes_route(
             );
         }
     };
-    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let limit = memory_episodes_limit(query.limit);
     match state.store.get_bot(id.clone()).await {
         Ok(Some(_)) => {}
         Ok(None) => return bot_not_found(),
@@ -998,11 +1018,17 @@ pub(crate) async fn bot_memory_episodes_route(
         Ok(counts) => counts,
         Err(_) => return store_error(),
     };
-    Json(serde_json::json!({
-        "episodes": episodes,
-        "counts": counts,
-        "node_counts": node_counts,
-    }))
+    Json(client_dto::BotMemoryEpisodesResponse {
+        episodes: episodes.into_iter().map(memory_episode_dto).collect(),
+        counts: counts
+            .into_iter()
+            .map(|(class, count)| (class, count as f64))
+            .collect(),
+        node_counts: node_counts
+            .into_iter()
+            .map(|(class, count)| (class, count as f64))
+            .collect(),
+    })
     .into_response()
 }
 
@@ -3851,6 +3877,172 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(response_json(response).await["code"], "empty_bot_patch");
+    }
+
+    #[tokio::test]
+    async fn memory_policy_get_and_patch_share_last_maintenance_dto_shape() {
+        let (_directory, state) = test_state().await;
+        let bot = state
+            .store
+            .create_bot(Some("Memory policy".into()))
+            .await
+            .unwrap();
+
+        let before = bot_memory_policy_route(State(state.clone()), AxumPath(bot.id.clone())).await;
+        assert_eq!(before.status(), StatusCode::OK);
+        let before = response_json(before).await;
+        assert_eq!(before["last_maintenance"], serde_json::Value::Null);
+
+        state
+            .store
+            .run_bot_memory_maintenance(bot.id.clone(), 1_000)
+            .await
+            .unwrap();
+        let after = bot_memory_policy_route(State(state.clone()), AxumPath(bot.id.clone())).await;
+        assert_eq!(after.status(), StatusCode::OK);
+        let after = response_json(after).await;
+        assert_eq!(
+            after["last_maintenance"]["ran_at_ms"].as_f64(),
+            Some(1_000.0)
+        );
+
+        let patched = patch_bot_memory_policy_route(
+            State(state),
+            AxumPath(bot.id),
+            Json(PatchBotMemoryPolicyRequest {
+                quota_items: Some(1_000),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(patched.status(), StatusCode::OK);
+        let patched = response_json(patched).await;
+        assert_eq!(patched["last_maintenance"], after["last_maintenance"]);
+        let fields = |value: &serde_json::Value| {
+            value
+                .as_object()
+                .expect("policy DTO is an object")
+                .keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(fields(&before), fields(&after));
+        assert_eq!(fields(&after), fields(&patched));
+    }
+
+    #[tokio::test]
+    async fn memory_episodes_route_returns_empty_dto_and_clamps_limit() {
+        let (_directory, state) = test_state().await;
+        let bot = state
+            .store
+            .create_bot(Some("Memory episodes".into()))
+            .await
+            .unwrap();
+        let response = bot_memory_episodes_route(
+            State(state),
+            AxumPath(bot.id),
+            Query(MemoryEpisodesQuery {
+                retention: None,
+                limit: Some(0),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(response).await,
+            serde_json::json!({
+                "episodes": [],
+                "counts": {},
+                "node_counts": {},
+            })
+        );
+        assert_eq!(memory_episodes_limit(None), 50);
+        assert_eq!(memory_episodes_limit(Some(0)), 1);
+        assert_eq!(memory_episodes_limit(Some(201)), 200);
+    }
+
+    #[test]
+    fn memory_episode_and_policy_dto_serde_goldens() {
+        let episode = memory_episode_dto(eggui_store::BotMemoryEpisodeRecord {
+            id: "episode-1".into(),
+            title: "Release".into(),
+            summary: "Verified release".into(),
+            source: "task".into(),
+            retention_class: "hot".into(),
+            started_at_ms: 10,
+            ended_at_ms: 20,
+        });
+        let episodes = client_dto::BotMemoryEpisodesResponse {
+            episodes: vec![episode],
+            counts: [("hot".into(), 1.0)].into(),
+            node_counts: [("warm".into(), 2.0)].into(),
+        };
+        assert_eq!(
+            serde_json::to_value(episodes).unwrap(),
+            serde_json::json!({
+                "episodes": [{
+                    "id": "episode-1",
+                    "title": "Release",
+                    "summary": "Verified release",
+                    "source": "task",
+                    "retention_class": "hot",
+                    "started_at_ms": 10.0,
+                    "ended_at_ms": 20.0,
+                }],
+                "counts": {"hot": 1.0},
+                "node_counts": {"warm": 2.0},
+            })
+        );
+
+        let policy = client_dto::BotMemoryPolicy {
+            bot_id: "bot-1".into(),
+            quota_items: 1.0,
+            quota_episodes: 2.0,
+            quota_nodes: 3.0,
+            quota_bytes: 4.0,
+            warm_episode_days: 5.0,
+            cold_episode_days: 6.0,
+            updated_at_ms: 7.0,
+            last_maintenance: Some(client_dto::BotMemoryMaintenance {
+                bot_id: "bot-1".into(),
+                ran_at_ms: 8.0,
+                items: 9.0,
+                episodes: 10.0,
+                nodes: 11.0,
+                bytes: 12.0,
+                rollups: 13.0,
+                demoted_episodes: 14.0,
+                demoted_nodes: 15.0,
+                quota_exceeded: true,
+                updated_at_ms: 8.0,
+            }),
+        };
+        assert_eq!(
+            serde_json::to_value(policy).unwrap(),
+            serde_json::json!({
+                "bot_id": "bot-1",
+                "quota_items": 1.0,
+                "quota_episodes": 2.0,
+                "quota_nodes": 3.0,
+                "quota_bytes": 4.0,
+                "warm_episode_days": 5.0,
+                "cold_episode_days": 6.0,
+                "updated_at_ms": 7.0,
+                "last_maintenance": {
+                    "bot_id": "bot-1",
+                    "ran_at_ms": 8.0,
+                    "items": 9.0,
+                    "episodes": 10.0,
+                    "nodes": 11.0,
+                    "bytes": 12.0,
+                    "rollups": 13.0,
+                    "demoted_episodes": 14.0,
+                    "demoted_nodes": 15.0,
+                    "quota_exceeded": true,
+                    "updated_at_ms": 8.0,
+                },
+            })
+        );
     }
 
     #[tokio::test]

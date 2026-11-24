@@ -23003,7 +23003,9 @@ mod tests {
         assert_eq!(evaluated.status(), StatusCode::CREATED);
         let run = response_json(evaluated).await;
         assert_eq!(run["status"], "completed");
-        assert_eq!(run["cost_tokens"], 0);
+        // The generated contract types every number as f64, so the run's
+        // cost_tokens is a JSON float. Compare it numerically.
+        assert_eq!(run["cost_tokens"].as_f64(), Some(0.0));
         let metrics: serde_json::Value =
             serde_json::from_str(run["metrics_json"].as_str().unwrap()).unwrap();
         assert_eq!(metrics["provider_free"], true);

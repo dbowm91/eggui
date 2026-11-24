@@ -173,7 +173,7 @@ export type MemoryHarnessRunStatus = "queued" | "running" | "completed" | "faile
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "BotMemoryProfileSource".
  */
-export type BotMemoryProfileSource = "bot" | "default";
+export type BotMemoryProfileSource = ("bot" | "default") | "canary_unsettled";
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "BotOnboarding".

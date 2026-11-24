@@ -8,6 +8,8 @@ use axum::{
 };
 use eggui_store::{BotMemoryCanarySample, BotRecord, NewAgent, NewTaskGroup, NewTaskItem};
 use serde::Serialize;
+
+use eggui_core::client_api_dtos as client_dto;
 use serde_json::{Value, json};
 
 use super::{
@@ -990,19 +992,24 @@ pub(crate) async fn owner_log(
         Ok(rows) => {
             let mut decisions = Vec::new();
             for row in rows {
-                let value = serde_json::to_value(row).unwrap_or(Value::Null);
-                let mut trial = decisions.clone();
-                trial.push(value.clone());
+                let edit = memory_harness::memory_harness_edit_dto(row);
+                let mut trial: Vec<&client_dto::MemoryHarnessEdit> = decisions.iter().collect();
+                trial.push(&edit);
                 if serde_json::to_vec(&trial)
-                    .map(|v| v.len())
+                    .map(|value| value.len())
                     .unwrap_or(usize::MAX)
                     > 8192
                 {
                     break;
                 }
-                decisions.push(value);
+                decisions.push(edit);
             }
-            Json(json!({"decisions":decisions,"limit":20,"max_bytes":8192})).into_response()
+            Json(client_dto::MemoryHarnessLog {
+                decisions,
+                limit: 20.0,
+                max_bytes: 8192.0,
+            })
+            .into_response()
         }
         Err(_) => store_error(),
     }
@@ -1011,6 +1018,40 @@ pub(crate) async fn owner_log(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn owner_log_returns_the_named_dto_shape() {
+        let directory = tempfile::tempdir().unwrap();
+        let providers = crate::ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .unwrap();
+        let store = eggui_store::Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let bot = store.create_bot(Some("Harness log".into())).await.unwrap();
+        let state = AppState::new("127.0.0.1:1", providers, store);
+        let response = owner_log(State(state), AxumPath(bot.id)).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 16_384)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let expected = serde_json::json!({
+            "decisions": [],
+            "limit": 20.0,
+            "max_bytes": 8192.0,
+        });
+        assert_eq!(body, expected);
+        assert_eq!(
+            serde_json::to_value(client_dto::MemoryHarnessLog {
+                decisions: Vec::new(),
+                limit: 20.0,
+                max_bytes: 8192.0,
+            })
+            .unwrap(),
+            expected
+        );
+    }
 
     #[test]
     fn memory_harness_hard_gate_accepts_a_better_ranking_and_rejects_a_non_improvement() {

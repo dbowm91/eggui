@@ -2126,6 +2126,11 @@ pub enum BotMemoryProfileSource {
     Bot,
     #[serde(rename = "default")]
     Default,
+    /// Memory M022: the active overlay's canary deadline passed while its
+    /// candidate was still applied, so the resolver fell back to the previous
+    /// profile rather than to the default.
+    #[serde(rename = "canary_unsettled")]
+    CanaryUnsettled,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
