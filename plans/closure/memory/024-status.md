@@ -20,7 +20,7 @@ Plan: [Memory M024](../../implementation/memory/024-client-contract-coverage-for
 | 3. Schema and TypeScript outputs are generated artifacts | `schema/client-api.schema.json` and `web/src/lib/client-api.generated.ts` contain the DTOs; a clean regeneration was not rerun or captured in the supplied verification results |
 | 4. Route behavior and response shapes remain compatible | `harness_state_and_profile_routes_return_dto_shapes`, `profile_and_run_routes_return_named_dtos`, and `memory_episodes_route_returns_empty_dto_and_clamps_limit` (server route tests) |
 | 5. No SQL schema, new route or provider call | DTO mapping and existing endpoints are in `crates/eggui-server/src/bots/mod.rs` and `bots/memory_harness.rs`; commits `e57ce97` and `91b3778` add contract files, not a migration |
-| 6. Contract/server, Clippy and web gates pass | Server bin: 927 passed, 0 failed, 5 ignored; Clippy clean; web check 0 errors/0 warnings, build passes, web tests 1,046 passed across 103 files |
+| 6. Contract/server, Clippy and web gates pass | Server bin: 928 passed, 0 failed, 5 ignored; core: 23 passed; store: 295 passed, 0 failed; Clippy clean; cargo fmt clean; web check 0 errors/0 warnings, build passes, web tests 1,047 passed across 103 files |
 
 ## Acceptance and limits
 

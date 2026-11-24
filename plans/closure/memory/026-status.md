@@ -19,7 +19,7 @@ Plan: [Memory M026](../../implementation/memory/026-store-boundary-validation-fo
 | 3. One source defines limits and parser behavior | `config_cases` and `MemoryHarnessConfig` in `crates/eggui-store/src/memory_harness_config.rs`; `server_parser_matches_shared_store_config_fixtures` (`crates/eggui-server/src/bots/memory_harness.rs`) |
 | 4. Rejected writes preserve prior state | `harness_config_writes_validate_shared_cases_and_round_trip` checks unchanged profiles/candidate; `bot_memory_policy_store_validation_preserves_previous_row` compares every rejected policy with the saved row |
 | 5. No schema change and valid defaults remain compatible | `default_weights_match_the_legacy_ranker` (`crates/eggui-server/src/bots/memory_harness.rs`); commit `d66786f` adds no migration |
-| 6. Store/server and Clippy gates pass | Store: 293 passed, 0 failed; server bin: 927 passed, 0 failed, 5 ignored; `cargo clippy --offline -p eggui-store -p eggui-server --all-targets -- -D warnings` clean |
+| 6. Store/server and Clippy gates pass | Store: 295 passed, 0 failed; server bin: 928 passed, 0 failed, 5 ignored; core: 23 passed; `cargo clippy --offline -p eggui-core -p eggui-store -p eggui-server --all-targets -- -D warnings` clean; `cargo fmt --all -- --check` clean |
 
 ## Acceptance and limits
 

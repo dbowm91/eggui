@@ -170,6 +170,7 @@ read-only.
 ## 10. Broad tests and verification commands
 
 ```sh
+cargo test --offline -p eggui-core -- --test-threads=1
 cargo test --offline -p eggui-server --bin eggui client_api_contract -- --test-threads=1
 cargo test --offline -p eggui-server --bin eggui memory_harness -- --test-threads=1
 cargo run --offline -q -p eggui-core --bin client-api-schema -- schema/client-api.schema.json

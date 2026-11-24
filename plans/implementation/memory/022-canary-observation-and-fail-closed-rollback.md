@@ -180,7 +180,15 @@ during the window keeps the existing immediate revert path.
 
 ## 8. Migration and compatibility
 
-No product schema and no migration. Existing candidates, edits, runs and
+Correction (recorded 2026-11-24 at closure): this milestone did add one
+migration, `0053_canary_unmeasured_outcome.sql`, because the pre-existing
+`memory_harness_edits.canary_result` constraint from `0050` allowed only
+`pending`, `passed` and `regressed`. The `unmeasured` outcome this plan
+requires in section 5 was therefore unsatisfiable against the M019 schema. The
+migration rebuilds the table with the same columns and constraints plus
+`unmeasured`, and every existing row keeps its value.
+
+No other product schema and no other migration. Existing candidates, edits, runs and
 profiles remain readable. A candidate applied before this plan has no production
 sample; its canary is evaluated on the independent fixture only and recorded as
 such. A rollback remains available. An older client ignores the new canary
@@ -202,6 +210,7 @@ fields.
 ## 10. Broad tests and verification commands
 
 ```sh
+cargo test --offline -p eggui-core -- --test-threads=1
 cargo test --offline -p eggui-store -- --test-threads=1
 cargo test --offline -p eggui-server --bin eggui memory_harness -- --test-threads=1
 cargo test --offline -p eggui-server --bin eggui bots::memory -- --test-threads=1

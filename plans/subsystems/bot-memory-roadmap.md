@@ -1,10 +1,12 @@
 # Long-Running Bot Memory Roadmap
 
-Status: **implemented**, 2026-11-24, schema 51.
+Status: **closed**, 2026-11-24, schema 54.
 [ADR-0031](../adrs/ADR-0031-long-running-bot-memory-and-bounded-harness-self-improvement.md)
-authorizes the M015–M021 line. All seven milestones are implemented; closure
-records and the browser gates remain pending. A 2026-11-24 gap review added six
-corrective plans, M022–M027, which are implemented.
+authorizes the M015–M021 line. All seven milestones are implemented and carry
+closure records; M015 closes outright and M016–M021 close with the exceptions
+their records name. A 2026-11-24 gap review added six corrective plans,
+M022–M027, which are implemented and closed with their own records and the
+browser gates for the reachable UI.
 Research:
 [2026-11-23 long-running bot memory](../research/2026-11-23-long-running-bot-memory-and-self-improving-harness.md).
 
@@ -63,13 +65,13 @@ service, a shared team memory, a retrieval-version change or a new model.
 
 | Milestone | Class | Status | Schema | Hard dependencies |
 |---|---|---|---|---|
-| **M015 — Owner context channel and bot memory primacy** | capability / quality | implemented | 47 (additive) | ADR-0031 |
-| **M016 — Bot-wake episodes, quotas and retention** | capability / quality | implemented | 48 (additive) | ADR-0031; interface M015 |
-| **M017 — Long-horizon bot memory evaluation** | quality | implemented | none | ADR-0031; interface M015, M016 |
-| **M018 — Memory harness profiles and evaluation harness** | capability | implemented | 49 (additive) | M017 |
-| **M019 — Autonomous memory harness development** | capability | implemented | 50 (additive) | M018 |
-| **M020 — Procedural memory and replay admission** | capability | implemented | 51 (additive) | M016, M017 |
-| **M021 — Memory write-path unification (corrective)** | correctness | implemented | none | ADR-0031; soft M015 |
+| **M015 — Owner context channel and bot memory primacy** | capability / quality | closed | 47 (additive) | ADR-0031 |
+| **M016 — Bot-wake episodes, quotas and retention** | capability / quality | closed with exceptions | 48 (additive) | ADR-0031; interface M015 |
+| **M017 — Long-horizon bot memory evaluation** | quality | closed with exceptions | none | ADR-0031; interface M015, M016 |
+| **M018 — Memory harness profiles and evaluation harness** | capability | closed with exceptions | 49 (additive) | M017 |
+| **M019 — Autonomous memory harness development** | capability | closed with exceptions | 50 (additive) | M018 |
+| **M020 — Procedural memory and replay admission** | capability | closed with exceptions | 51 (additive) | M016, M017 |
+| **M021 — Memory write-path unification (corrective)** | correctness | closed with exceptions | none | ADR-0031; soft M015 |
 
 The schema numbers are planning placeholders. The implementation order in the
 global migration ladder is fixed when the first plan is promoted; later plans
@@ -83,18 +85,26 @@ provider call or authorizes M014. Evidence: [gap review](../research/2026-11-24-
 
 | Plan | Gap | Class | Status | Schema | Depends on |
 |---|---|---|---|---|---|
-| [M022](../implementation/memory/022-canary-observation-and-fail-closed-rollback.md) | Independent canary and fail-closed rollback | correctness | implemented | none | M019, M018 |
-| [M023](../implementation/memory/023-memory-write-path-under-agent-grants.md) | Mode and final tool set agree | correctness | implemented | none | M021 |
-| [M024](../implementation/memory/024-client-contract-coverage-for-bot-memory.md) | Typed policy, episode and harness DTOs | contract | implemented | none | M016, M018, ADR-0029 |
-| [M025](../implementation/memory/025-episode-fidelity-and-maintenance-visibility.md) | Tool labels and maintenance outcome | quality | implemented | 52 (additive) | M016 |
-| [M026](../implementation/memory/026-store-boundary-validation-for-harness-and-policy.md) | Shared config/policy validation | hardening | implemented | none | M016, M018 |
-| [M027](../implementation/memory/027-playbook-replay-admission-v2.md) | Per-step evidence and outcome comparison | correctness | implemented | none | M020 |
+| [M022](../implementation/memory/022-canary-observation-and-fail-closed-rollback.md) | Independent canary and fail-closed rollback | correctness | closed | 53 (additive) | M019, M018 |
+| [M023](../implementation/memory/023-memory-write-path-under-agent-grants.md) | Mode and final tool set agree | correctness | closed | none | M021 |
+| [M024](../implementation/memory/024-client-contract-coverage-for-bot-memory.md) | Typed policy, episode and harness DTOs | contract | closed | none | M016, M018, ADR-0029 |
+| [M025](../implementation/memory/025-episode-fidelity-and-maintenance-visibility.md) | Tool labels and maintenance outcome | quality | closed | 52 (additive) | M016 |
+| [M026](../implementation/memory/026-store-boundary-validation-for-harness-and-policy.md) | Shared config/policy validation | hardening | closed | none | M016, M018 |
+| [M027](../implementation/memory/027-playbook-replay-admission-v2.md) | Per-step evidence and outcome comparison | correctness | closed | 54 (additive) | M020 |
 
 All six landed before the M015–M021 closure records, because they change the
 canary and maintenance evidence those records must cite. M024 and M025 share
 the policy DTO: M024 defines it and M025 adds `last_maintenance`. M022 also
 adds the truncation flag to the persisted run snapshot, so a canary can read
 the truncation signal from existing runs instead of treating it as unknown.
+
+Two closure corrections carry schema changes of their own. `0053` (53) lets a
+canary window record the `unmeasured` outcome the M022 plan requires; the
+M019 constraint allowed only `pending`, `passed` and `regressed`, so the
+plan's own requirement was unsatisfiable as committed. `0054` (54) cascades a
+playbook's runs and proposals with the playbook: the `0051` foreign keys were
+`ON DELETE RESTRICT`, which made a bot with an admitted playbook impossible to
+delete. Both are recorded in the M020, M022 and M027 closure records.
 
 ## Milestones
 

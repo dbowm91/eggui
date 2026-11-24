@@ -123,6 +123,7 @@ accepted values are unchanged.
 ## 10. Broad tests and verification commands
 
 ```sh
+cargo test --offline -p eggui-core -- --test-threads=1
 cargo test --offline -p eggui-store -- --test-threads=1
 cargo test --offline -p eggui-server --bin eggui memory_harness -- --test-threads=1
 cargo test --offline -p eggui-server --bin eggui memory -- --test-threads=1

@@ -18,7 +18,7 @@ Plan: [Memory M023](../../implementation/memory/023-memory-write-path-under-agen
 | 2. Harness engineer has no write tool or write claim | `agent_memory_write_tools_follow_the_final_grants` seeds the persistent child with only `memory_harness_log`, then asserts mode `None`, no write tool/description, and no write claim in context (`crates/eggui-server/src/main.rs`) |
 | 3. Brief, description and result agree with present tools | `brief_write_rule_matches_the_effective_mode` (`crates/eggui-server/src/bots/brief.rs`); `agent_memory_write_tools_follow_the_final_grants` also checks an absent-tool call returns `memory_scope_forbidden` (`crates/eggui-server/src/main.rs`) |
 | 4. No scope widening or added tool | `resolve_agent_memory_write_tools` and `apply_memory_write_filter` only attenuate the set (`crates/eggui-server/src/main.rs`); the grant-matrix and Harness engineer tests verify the absent-tool case |
-| 5. Focused and broad gates pass | Server bin: 927 passed, 0 failed, 5 ignored; store: 293 passed, 0 failed; Clippy clean; web check 0 errors/0 warnings, build passes, web tests 1,046 passed across 103 files |
+| 5. Focused and broad gates pass | Server bin: 928 passed, 0 failed, 5 ignored; store: 295 passed, 0 failed; core: 23 passed; Clippy clean; cargo fmt clean; web check 0 errors/0 warnings, build passes, web tests 1,047 passed across 103 files |
 
 ## Acceptance and limits
 

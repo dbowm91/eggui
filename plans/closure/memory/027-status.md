@@ -1,6 +1,6 @@
 # Memory M027 — closure record
 
-Status: **closed.** Implementation commit: `d2dc68e` (per-step stored-evidence admission v2). Browser evidence recorded by `663ed5e`; it covers draft states, not successful admission. No SQL schema change.
+Status: **closed.** Implementation commit: `d2dc68e` (per-step stored-evidence admission v2). Browser evidence recorded by `663ed5e` and extended in this closure, which covers a successful admission, not only draft states. The closure adds migration `0054` (schema 54) for the playbook owner cascade described under M020; the admission path itself changes no schema.
 
 Plan: [Memory M027](../../implementation/memory/027-playbook-replay-admission-v2.md).
 
@@ -20,16 +20,32 @@ Plan: [Memory M027](../../implementation/memory/027-playbook-replay-admission-v2
 | 3. Missing, foreign, mismatched and failing evidence stays draft | `missing_and_foreign_step_evidence_are_unresolved`, `mismatched_expected_value_keeps_draft`, and `stored_failing_baseline_keeps_draft` (`crates/eggui-store/src/memory_playbooks.rs`) |
 | 4. Admission is deterministic, provider-free and non-executing | `per_step_matching_stored_outcomes_admit_and_are_idempotent` asserts `provider_called=false`, `executed=false`, structured outcomes and one idempotent run (`crates/eggui-store/src/memory_playbooks.rs`) |
 | 5. Existing active rows remain active; new versions supersede without rewriting | `previously_active_legacy_playbook_stays_active_and_retrievable` and `drafts_require_stored_evidence_and_only_verified_task_replay_admits` (`crates/eggui-store/src/memory_playbooks.rs`) |
-| 6. No schema or permission/tool change | Evidence shape is additive JSON in `crates/eggui-store/src/memory_playbooks.rs` and `crates/eggui-core/src/client_api_dtos.rs`; commit `d2dc68e` adds no migration or tool |
-| 7. Store/server, Clippy and web gates pass | Store: 293 passed, 0 failed; server bin: 927 passed, 0 failed, 5 ignored; Clippy clean; web check 0 errors/0 warnings, build passes, web tests 1,046 passed across 103 files |
+| 6. No schema or permission/tool change | Evidence shape is additive JSON in `crates/eggui-store/src/memory_playbooks.rs` and `crates/eggui-core/src/client_api_dtos.rs`; commit `d2dc68e` adds no migration or tool. The closure adds migration `0054` for the playbook owner cascade (see the M020 record); it changes no evidence shape, permission or tool |
+| 7. Store/server, Clippy and web gates pass | Store: 295 passed, 0 failed; server bin: 928 passed, 0 failed, 5 ignored; core: 23 passed; Clippy clean; cargo fmt clean; web check 0 errors/0 warnings, build passes, web tests 1,047 passed across 103 files |
 
 ## Browser evidence
 
-`npx playwright test e2e/bot-memory-line.spec.ts` → 3 passed. Screenshot: [01-playbook-draft-step-evidence.png](027/screenshots/01-playbook-draft-step-evidence.png). The browser verifies partial and legacy drafts remain unpromoted.
+`npx playwright test e2e/bot-memory-line.spec.ts` → 5 passed. Screenshots:
+[01-playbook-draft-step-evidence.png](027/screenshots/01-playbook-draft-step-evidence.png)
+and [02-playbook-admitted.png](027/screenshots/02-playbook-admitted.png).
+
+The gate covers three states in the browser: partial and legacy drafts stay
+unpromoted, and a draft is admitted on per-step evidence and a distinct
+baseline. The admission is built from public APIs only — a lead agent, a task
+group, two task items whose results are stored and waived, a playbook, and the
+admission route — so no fixture route and no fabricated decision is involved.
+The panel then shows the playbook as active with its step coverage and
+success count.
 
 ## Acceptance and limits
 
-Successful admission is covered by the store suite, not the browser: the browser gate cannot create a stored, verified task result in an agent's own folder. The browser evidence therefore does not claim successful admission; it demonstrates only mapped/missing step display and legacy-draft handling.
+Successful admission is now covered by the browser as well as the store suite.
+An earlier version of this record said the browser could not create a stored,
+verified task result; that was wrong: `POST /api/v1/task-items/{id}/waive`
+marks an item done and verified, which is exactly the stored outcome the
+admission resolves. The admission stays deterministic and non-executing: it
+matches stored outcomes, reports `provider_called=false` and `executed=false`,
+and never runs a playbook step.
 
 ## Handoff
 
