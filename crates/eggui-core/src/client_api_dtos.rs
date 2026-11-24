@@ -1973,6 +1973,307 @@ pub struct PlaybookPromotionProposal {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BotMemoryPolicy {
+    pub bot_id: String,
+    pub quota_items: f64,
+    pub quota_episodes: f64,
+    pub quota_nodes: f64,
+    pub quota_bytes: f64,
+    pub warm_episode_days: f64,
+    pub cold_episode_days: f64,
+    pub updated_at_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BotMemoryEpisode {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    pub source: String,
+    pub retention_class: String,
+    pub started_at_ms: f64,
+    pub ended_at_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BotMemoryEpisodesResponse {
+    pub episodes: Vec<BotMemoryEpisode>,
+    pub counts: std::collections::BTreeMap<String, f64>,
+    pub node_counts: std::collections::BTreeMap<String, f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MemoryHarnessConfig {
+    pub relevance_weight: f64,
+    pub importance_weight: f64,
+    pub recency_weight: f64,
+    pub confidence_weight: f64,
+    pub use_weight: f64,
+    pub pinned_weight: f64,
+    pub profile_weight: f64,
+    pub owner_evidence_weight: f64,
+    pub project_scope_weight: f64,
+    pub candidate_limit: usize,
+    pub block_bytes: usize,
+    pub owner_context_bytes: usize,
+    pub owner_context_items: usize,
+    pub unused_retention_days: i64,
+    pub consolidation_jaccard: f64,
+    pub episode_rollup_threshold: i64,
+    pub warm_episode_days: i64,
+    pub extraction_debounce_seconds: i64,
+    pub query_expansion_enabled: bool,
+    pub second_pass_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+pub enum MemoryHarnessProfileStatus {
+    #[serde(rename = "default")]
+    Default,
+    #[serde(rename = "draft")]
+    Draft,
+    #[serde(rename = "candidate")]
+    Candidate,
+    #[serde(rename = "active")]
+    Active,
+    #[serde(rename = "previous")]
+    Previous,
+    #[serde(rename = "reverted")]
+    Reverted,
+    #[serde(rename = "retired")]
+    Retired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+pub enum MemoryHarnessProfileCreatedBy {
+    #[serde(rename = "system")]
+    System,
+    #[serde(rename = "owner")]
+    Owner,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+pub enum MemoryHarnessRunKind {
+    #[serde(rename = "shadow")]
+    Shadow,
+    #[serde(rename = "canary")]
+    Canary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+pub enum MemoryHarnessRunStatus {
+    #[serde(rename = "queued")]
+    Queued,
+    #[serde(rename = "running")]
+    Running,
+    #[serde(rename = "completed")]
+    Completed,
+    #[serde(rename = "failed")]
+    Failed,
+    #[serde(rename = "reverted")]
+    Reverted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+pub enum MemoryHarnessEditDecision {
+    #[serde(rename = "proposed")]
+    Proposed,
+    #[serde(rename = "rejected")]
+    Rejected,
+    #[serde(rename = "applied")]
+    Applied,
+    #[serde(rename = "reverted")]
+    Reverted,
+    #[serde(rename = "kept")]
+    Kept,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+pub enum MemoryHarnessEditCanaryResult {
+    #[serde(rename = "pending")]
+    Pending,
+    #[serde(rename = "passed")]
+    Passed,
+    #[serde(rename = "regressed")]
+    Regressed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+pub enum BotMemoryProfileSource {
+    #[serde(rename = "bot")]
+    Bot,
+    #[serde(rename = "default")]
+    Default,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MemoryHarnessProfile {
+    pub id: String,
+    pub name: String,
+    pub version: f64,
+    pub status: MemoryHarnessProfileStatus,
+    pub model_key: String,
+    #[serde(default)]
+    #[schemars(required)]
+    pub parent_profile_id: Option<String>,
+    pub config_json: String,
+    pub created_by: MemoryHarnessProfileCreatedBy,
+    pub created_at_ms: f64,
+    #[serde(default)]
+    #[schemars(required)]
+    pub applied_at_ms: Option<f64>,
+    #[serde(default)]
+    #[schemars(required)]
+    pub canary_until_ms: Option<f64>,
+    #[serde(default)]
+    #[schemars(required)]
+    pub retired_at_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MemoryHarnessRun {
+    pub id: String,
+    pub profile_id: String,
+    #[serde(default)]
+    #[schemars(required)]
+    pub bot_id: Option<String>,
+    pub model_key: String,
+    pub kind: MemoryHarnessRunKind,
+    pub window_start_ms: f64,
+    pub window_end_ms: f64,
+    pub metrics_json: String,
+    pub cost_tokens: f64,
+    pub status: MemoryHarnessRunStatus,
+    pub created_at_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MemoryHarnessEdit {
+    pub id: String,
+    #[serde(default)]
+    #[schemars(required)]
+    pub candidate_id: Option<String>,
+    pub bot_id: String,
+    #[serde(default)]
+    #[schemars(required)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    #[schemars(required)]
+    pub previous_profile_id: Option<String>,
+    pub model_key: String,
+    #[serde(default)]
+    #[schemars(required)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    #[schemars(required)]
+    pub item_id: Option<String>,
+    pub problem_key: String,
+    pub rationale: String,
+    pub predicted_outcome: String,
+    #[serde(default)]
+    #[schemars(required)]
+    pub observed_outcome: Option<String>,
+    pub evaluation_context_json: String,
+    pub evidence_json: String,
+    pub decision: MemoryHarnessEditDecision,
+    #[serde(default)]
+    #[schemars(required)]
+    pub canary_result: Option<MemoryHarnessEditCanaryResult>,
+    pub created_at_ms: f64,
+    #[serde(default)]
+    #[schemars(required)]
+    pub applied_at_ms: Option<f64>,
+    #[serde(default)]
+    #[schemars(required)]
+    pub settled_at_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BotMemoryHarnessState {
+    pub bot_id: String,
+    pub enabled: bool,
+    pub paused: bool,
+    pub active_profile_id: String,
+    #[serde(default)]
+    #[schemars(required)]
+    pub previous_profile_id: Option<String>,
+    pub model_key: String,
+    pub profile_id: String,
+    pub profile_version: f64,
+    pub config_hash: String,
+    pub source: BotMemoryProfileSource,
+    #[serde(default)]
+    #[schemars(required)]
+    pub fallback_reason: Option<String>,
+    #[serde(default)]
+    #[schemars(required)]
+    pub last_evaluation: Option<MemoryHarnessRun>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MemoryHarnessLog {
+    pub decisions: Vec<MemoryHarnessEdit>,
+    pub limit: f64,
+    pub max_bytes: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ResolvedBotMemoryProfile {
+    pub bot_id: String,
+    pub profile_id: String,
+    pub profile_version: f64,
+    pub config_hash: String,
+    pub model_key: String,
+    pub enabled: bool,
+    pub paused: bool,
+    pub source: BotMemoryProfileSource,
+    #[serde(default)]
+    #[schemars(required)]
+    pub fallback_reason: Option<String>,
+    pub config: MemoryHarnessConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewMemoryHarnessProfile {
+    pub name: String,
+    pub model_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_profile_id: Option<String>,
+    pub config: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewMemoryHarnessRun {
+    pub profile_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PatchBotMemoryHarness {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AssignBotMemoryProfile {
+    pub profile_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RetireMemoryHarnessProfileResult {
+    pub retired: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ActiveAgentGroup {
     pub id: String,
     pub title: String,

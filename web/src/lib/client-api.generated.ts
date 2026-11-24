@@ -161,6 +161,21 @@ export type BotContextSectionName =
 export type BotMcpAuditDecision = "allowed" | "denied" | "expired" | "revoked";
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "MemoryHarnessRunKind".
+ */
+export type MemoryHarnessRunKind = "shadow" | "canary";
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "MemoryHarnessRunStatus".
+ */
+export type MemoryHarnessRunStatus = "queued" | "running" | "completed" | "failed" | "reverted";
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "BotMemoryProfileSource".
+ */
+export type BotMemoryProfileSource = "bot" | "default";
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "BotOnboarding".
  */
 export type BotOnboarding = "pending" | "complete";
@@ -421,6 +436,27 @@ export type McpServerInputTransport = "stdio" | "http";
 export type MemoryJobState = "queued" | "running" | "failed" | "done" | "cancelled";
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "MemoryHarnessEditDecision".
+ */
+export type MemoryHarnessEditDecision = "proposed" | "rejected" | "applied" | "reverted" | "kept";
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "MemoryHarnessEditCanaryResult".
+ */
+export type MemoryHarnessEditCanaryResult = "pending" | "passed" | "regressed";
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "MemoryHarnessProfileCreatedBy".
+ */
+export type MemoryHarnessProfileCreatedBy = "system" | "owner";
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "MemoryHarnessProfileStatus".
+ */
+export type MemoryHarnessProfileStatus =
+  "default" | "draft" | "candidate" | "active" | "previous" | "reverted" | "retired";
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "MemoryListEntrySupersededReason".
  */
 export type MemoryListEntrySupersededReason = "contradicted" | "duplicate";
@@ -590,6 +626,7 @@ export interface EggUIClientAPISharedWireTypes {
   agent_usage_rollup: AgentUsageRollup;
   api_error: ApiError;
   app_settings: AppSettings;
+  assign_bot_memory_profile: AssignBotMemoryProfile;
   attachment: Attachment;
   attachment_capability_value: AttachmentCapabilityValue;
   attachment_extraction: AttachmentExtraction;
@@ -616,6 +653,11 @@ export interface EggUIClientAPISharedWireTypes {
   bot_mcp_capabilities: BotMcpCapabilities;
   bot_mcp_execution: BotMcpExecution;
   bot_mcp_tool_grant: BotMcpToolGrant;
+  bot_memory_episode: BotMemoryEpisode;
+  bot_memory_episodes_response: BotMemoryEpisodesResponse;
+  bot_memory_harness_state: BotMemoryHarnessState;
+  bot_memory_policy: BotMemoryPolicy;
+  bot_memory_profile_source: BotMemoryProfileSource;
   bot_onboarding: BotOnboarding;
   bot_patch: BotPatch;
   bot_record: BotRecord;
@@ -697,6 +739,17 @@ export interface EggUIClientAPISharedWireTypes {
   memory_clear_result: MemoryClearResult;
   memory_consolidate_result: MemoryConsolidateResult;
   memory_evidence_role: MemoryEvidenceRole;
+  memory_harness_config: MemoryHarnessConfig;
+  memory_harness_edit: MemoryHarnessEdit;
+  memory_harness_edit_canary_result: MemoryHarnessEditCanaryResult;
+  memory_harness_edit_decision: MemoryHarnessEditDecision;
+  memory_harness_log: MemoryHarnessLog;
+  memory_harness_profile: MemoryHarnessProfile;
+  memory_harness_profile_created_by: MemoryHarnessProfileCreatedBy;
+  memory_harness_profile_status: MemoryHarnessProfileStatus;
+  memory_harness_run: MemoryHarnessRun;
+  memory_harness_run_kind: MemoryHarnessRunKind;
+  memory_harness_run_status: MemoryHarnessRunStatus;
   memory_input: MemoryInput;
   memory_item: MemoryItem;
   memory_job_counts: MemoryJobCounts;
@@ -727,12 +780,15 @@ export interface EggUIClientAPISharedWireTypes {
   model: Model;
   new_agent: NewAgent;
   new_agent_playbook: NewAgentPlaybook;
+  new_memory_harness_profile: NewMemoryHarnessProfile;
+  new_memory_harness_run: NewMemoryHarnessRun;
   new_task_group: NewTaskGroup;
   new_task_item: NewTaskItem;
   notification_record: NotificationRecord;
   owner_lifecycle_action: OwnerLifecycleAction;
   owner_lifecycle_request: OwnerLifecycleRequest;
   owner_queue_item: OwnerQueueItem;
+  patch_bot_memory_harness: PatchBotMemoryHarness;
   patch_conversation: PatchConversation;
   pending_question: PendingQuestion;
   pet_record: PetRecord;
@@ -759,6 +815,8 @@ export interface EggUIClientAPISharedWireTypes {
   research_bundle_part: ResearchBundlePart;
   research_paper: ResearchPaper;
   research_paper_export: ResearchPaperExport;
+  resolved_bot_memory_profile: ResolvedBotMemoryProfile;
+  retire_memory_harness_profile_result: RetireMemoryHarnessProfileResult;
   run: Run;
   run_response: RunResponse;
   scheduled_task: ScheduledTask;
@@ -1371,6 +1429,13 @@ export interface CodingRuntimeIssue {
 }
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "AssignBotMemoryProfile".
+ */
+export interface AssignBotMemoryProfile {
+  profile_id: string;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "Attachment".
  */
 export interface Attachment {
@@ -1705,6 +1770,81 @@ export interface BotMcpExecution {
   structured: unknown;
   tool_name: string;
   truncated: boolean;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "BotMemoryEpisode".
+ */
+export interface BotMemoryEpisode {
+  ended_at_ms: number;
+  id: string;
+  retention_class: string;
+  source: string;
+  started_at_ms: number;
+  summary: string;
+  title: string;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "BotMemoryEpisodesResponse".
+ */
+export interface BotMemoryEpisodesResponse {
+  counts: {
+    [k: string]: number;
+  };
+  episodes: BotMemoryEpisode[];
+  node_counts: {
+    [k: string]: number;
+  };
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "BotMemoryHarnessState".
+ */
+export interface BotMemoryHarnessState {
+  active_profile_id: string;
+  bot_id: string;
+  config_hash: string;
+  enabled: boolean;
+  fallback_reason: string | null;
+  last_evaluation: {
+    bot_id: string | null;
+    cost_tokens: number;
+    created_at_ms: number;
+    id: string;
+    kind: MemoryHarnessRunKind;
+    metrics_json: string;
+    model_key: string;
+    profile_id: string;
+    status: MemoryHarnessRunStatus;
+    window_end_ms: number;
+    window_start_ms: number;
+    [k: string]: unknown;
+  } | null;
+  model_key: string;
+  paused: boolean;
+  previous_profile_id: string | null;
+  profile_id: string;
+  profile_version: number;
+  source: BotMemoryProfileSource;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "BotMemoryPolicy".
+ */
+export interface BotMemoryPolicy {
+  bot_id: string;
+  cold_episode_days: number;
+  quota_bytes: number;
+  quota_episodes: number;
+  quota_items: number;
+  quota_nodes: number;
+  updated_at_ms: number;
+  warm_episode_days: number;
   [k: string]: unknown;
 }
 /**
@@ -3486,6 +3626,106 @@ export interface MemoryConsolidateResult {
 }
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "MemoryHarnessConfig".
+ */
+export interface MemoryHarnessConfig {
+  block_bytes: number;
+  candidate_limit: number;
+  confidence_weight: number;
+  consolidation_jaccard: number;
+  episode_rollup_threshold: number;
+  extraction_debounce_seconds: number;
+  importance_weight: number;
+  owner_context_bytes: number;
+  owner_context_items: number;
+  owner_evidence_weight: number;
+  pinned_weight: number;
+  profile_weight: number;
+  project_scope_weight: number;
+  query_expansion_enabled: boolean;
+  recency_weight: number;
+  relevance_weight: number;
+  second_pass_enabled: boolean;
+  unused_retention_days: number;
+  use_weight: number;
+  warm_episode_days: number;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "MemoryHarnessEdit".
+ */
+export interface MemoryHarnessEdit {
+  applied_at_ms: number | null;
+  bot_id: string;
+  canary_result: ("pending" | "passed" | "regressed") | null;
+  candidate_id: string | null;
+  created_at_ms: number;
+  decision: MemoryHarnessEditDecision;
+  evaluation_context_json: string;
+  evidence_json: string;
+  group_id: string | null;
+  id: string;
+  item_id: string | null;
+  model_key: string;
+  observed_outcome: string | null;
+  predicted_outcome: string;
+  previous_profile_id: string | null;
+  problem_key: string;
+  profile_id: string | null;
+  rationale: string;
+  settled_at_ms: number | null;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "MemoryHarnessLog".
+ */
+export interface MemoryHarnessLog {
+  decisions: MemoryHarnessEdit[];
+  limit: number;
+  max_bytes: number;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "MemoryHarnessProfile".
+ */
+export interface MemoryHarnessProfile {
+  applied_at_ms: number | null;
+  canary_until_ms: number | null;
+  config_json: string;
+  created_at_ms: number;
+  created_by: MemoryHarnessProfileCreatedBy;
+  id: string;
+  model_key: string;
+  name: string;
+  parent_profile_id: string | null;
+  retired_at_ms: number | null;
+  status: MemoryHarnessProfileStatus;
+  version: number;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "MemoryHarnessRun".
+ */
+export interface MemoryHarnessRun {
+  bot_id: string | null;
+  cost_tokens: number;
+  created_at_ms: number;
+  id: string;
+  kind: MemoryHarnessRunKind;
+  metrics_json: string;
+  model_key: string;
+  profile_id: string;
+  status: MemoryHarnessRunStatus;
+  window_end_ms: number;
+  window_start_ms: number;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "MemoryInput".
  */
 export interface MemoryInput {
@@ -3783,6 +4023,25 @@ export interface NewAgentPlaybook {
 }
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "NewMemoryHarnessProfile".
+ */
+export interface NewMemoryHarnessProfile {
+  config: unknown;
+  model_key: string;
+  name: string;
+  parent_profile_id?: string | null;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "NewMemoryHarnessRun".
+ */
+export interface NewMemoryHarnessRun {
+  bot_id?: string | null;
+  kind?: string | null;
+  profile_id: string;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "NewTaskGroup".
  */
 export interface NewTaskGroup {
@@ -3870,6 +4129,14 @@ export interface OwnerQueueItem {
   server_id?: string | null;
   title?: string | null;
   [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "PatchBotMemoryHarness".
+ */
+export interface PatchBotMemoryHarness {
+  enabled?: boolean | null;
+  paused?: boolean | null;
 }
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
@@ -4145,6 +4412,31 @@ export interface ResearchPaperExport {
   format: string;
   media_type?: string | null;
   name: string;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "ResolvedBotMemoryProfile".
+ */
+export interface ResolvedBotMemoryProfile {
+  bot_id: string;
+  config: MemoryHarnessConfig;
+  config_hash: string;
+  enabled: boolean;
+  fallback_reason: string | null;
+  model_key: string;
+  paused: boolean;
+  profile_id: string;
+  profile_version: number;
+  source: BotMemoryProfileSource;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "RetireMemoryHarnessProfileResult".
+ */
+export interface RetireMemoryHarnessProfileResult {
+  retired: boolean;
   [k: string]: unknown;
 }
 /**

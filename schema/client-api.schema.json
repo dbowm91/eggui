@@ -2718,6 +2718,18 @@
       ],
       "type": "object"
     },
+    "AssignBotMemoryProfile": {
+      "additionalProperties": false,
+      "properties": {
+        "profile_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "profile_id"
+      ],
+      "type": "object"
+    },
     "Attachment": {
       "properties": {
         "bytes": {
@@ -4009,6 +4021,250 @@
         "revoked_at_ms"
       ],
       "type": "object"
+    },
+    "BotMemoryEpisode": {
+      "properties": {
+        "ended_at_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "id": {
+          "type": "string"
+        },
+        "retention_class": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "started_at_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "summary",
+        "source",
+        "retention_class",
+        "started_at_ms",
+        "ended_at_ms"
+      ],
+      "type": "object"
+    },
+    "BotMemoryEpisodesResponse": {
+      "properties": {
+        "counts": {
+          "additionalProperties": {
+            "format": "double",
+            "type": "number"
+          },
+          "type": "object"
+        },
+        "episodes": {
+          "items": {
+            "$ref": "#/$defs/BotMemoryEpisode"
+          },
+          "type": "array"
+        },
+        "node_counts": {
+          "additionalProperties": {
+            "format": "double",
+            "type": "number"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "episodes",
+        "counts",
+        "node_counts"
+      ],
+      "type": "object"
+    },
+    "BotMemoryHarnessState": {
+      "properties": {
+        "active_profile_id": {
+          "type": "string"
+        },
+        "bot_id": {
+          "type": "string"
+        },
+        "config_hash": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "fallback_reason": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_evaluation": {
+          "default": null,
+          "properties": {
+            "bot_id": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "cost_tokens": {
+              "format": "double",
+              "type": "number"
+            },
+            "created_at_ms": {
+              "format": "double",
+              "type": "number"
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/MemoryHarnessRunKind"
+            },
+            "metrics_json": {
+              "type": "string"
+            },
+            "model_key": {
+              "type": "string"
+            },
+            "profile_id": {
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/$defs/MemoryHarnessRunStatus"
+            },
+            "window_end_ms": {
+              "format": "double",
+              "type": "number"
+            },
+            "window_start_ms": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "id",
+            "profile_id",
+            "bot_id",
+            "model_key",
+            "kind",
+            "window_start_ms",
+            "window_end_ms",
+            "metrics_json",
+            "cost_tokens",
+            "status",
+            "created_at_ms"
+          ],
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "model_key": {
+          "type": "string"
+        },
+        "paused": {
+          "type": "boolean"
+        },
+        "previous_profile_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile_id": {
+          "type": "string"
+        },
+        "profile_version": {
+          "format": "double",
+          "type": "number"
+        },
+        "source": {
+          "$ref": "#/$defs/BotMemoryProfileSource"
+        }
+      },
+      "required": [
+        "bot_id",
+        "enabled",
+        "paused",
+        "active_profile_id",
+        "previous_profile_id",
+        "model_key",
+        "profile_id",
+        "profile_version",
+        "config_hash",
+        "source",
+        "fallback_reason",
+        "last_evaluation"
+      ],
+      "type": "object"
+    },
+    "BotMemoryPolicy": {
+      "properties": {
+        "bot_id": {
+          "type": "string"
+        },
+        "cold_episode_days": {
+          "format": "double",
+          "type": "number"
+        },
+        "quota_bytes": {
+          "format": "double",
+          "type": "number"
+        },
+        "quota_episodes": {
+          "format": "double",
+          "type": "number"
+        },
+        "quota_items": {
+          "format": "double",
+          "type": "number"
+        },
+        "quota_nodes": {
+          "format": "double",
+          "type": "number"
+        },
+        "updated_at_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "warm_episode_days": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "bot_id",
+        "quota_items",
+        "quota_episodes",
+        "quota_nodes",
+        "quota_bytes",
+        "warm_episode_days",
+        "cold_episode_days",
+        "updated_at_ms"
+      ],
+      "type": "object"
+    },
+    "BotMemoryProfileSource": {
+      "enum": [
+        "bot",
+        "default"
+      ],
+      "type": "string"
     },
     "BotOnboarding": {
       "enum": [
@@ -7834,6 +8090,455 @@
       ],
       "type": "string"
     },
+    "MemoryHarnessConfig": {
+      "properties": {
+        "block_bytes": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "candidate_limit": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "confidence_weight": {
+          "format": "double",
+          "type": "number"
+        },
+        "consolidation_jaccard": {
+          "format": "double",
+          "type": "number"
+        },
+        "episode_rollup_threshold": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "extraction_debounce_seconds": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "importance_weight": {
+          "format": "double",
+          "type": "number"
+        },
+        "owner_context_bytes": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "owner_context_items": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "owner_evidence_weight": {
+          "format": "double",
+          "type": "number"
+        },
+        "pinned_weight": {
+          "format": "double",
+          "type": "number"
+        },
+        "profile_weight": {
+          "format": "double",
+          "type": "number"
+        },
+        "project_scope_weight": {
+          "format": "double",
+          "type": "number"
+        },
+        "query_expansion_enabled": {
+          "type": "boolean"
+        },
+        "recency_weight": {
+          "format": "double",
+          "type": "number"
+        },
+        "relevance_weight": {
+          "format": "double",
+          "type": "number"
+        },
+        "second_pass_enabled": {
+          "type": "boolean"
+        },
+        "unused_retention_days": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "use_weight": {
+          "format": "double",
+          "type": "number"
+        },
+        "warm_episode_days": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "relevance_weight",
+        "importance_weight",
+        "recency_weight",
+        "confidence_weight",
+        "use_weight",
+        "pinned_weight",
+        "profile_weight",
+        "owner_evidence_weight",
+        "project_scope_weight",
+        "candidate_limit",
+        "block_bytes",
+        "owner_context_bytes",
+        "owner_context_items",
+        "unused_retention_days",
+        "consolidation_jaccard",
+        "episode_rollup_threshold",
+        "warm_episode_days",
+        "extraction_debounce_seconds",
+        "query_expansion_enabled",
+        "second_pass_enabled"
+      ],
+      "type": "object"
+    },
+    "MemoryHarnessEdit": {
+      "properties": {
+        "applied_at_ms": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "bot_id": {
+          "type": "string"
+        },
+        "canary_result": {
+          "default": null,
+          "enum": [
+            "pending",
+            "passed",
+            "regressed"
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "candidate_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "created_at_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "decision": {
+          "$ref": "#/$defs/MemoryHarnessEditDecision"
+        },
+        "evaluation_context_json": {
+          "type": "string"
+        },
+        "evidence_json": {
+          "type": "string"
+        },
+        "group_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "item_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model_key": {
+          "type": "string"
+        },
+        "observed_outcome": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "predicted_outcome": {
+          "type": "string"
+        },
+        "previous_profile_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "problem_key": {
+          "type": "string"
+        },
+        "profile_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rationale": {
+          "type": "string"
+        },
+        "settled_at_ms": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "candidate_id",
+        "bot_id",
+        "profile_id",
+        "previous_profile_id",
+        "model_key",
+        "group_id",
+        "item_id",
+        "problem_key",
+        "rationale",
+        "predicted_outcome",
+        "observed_outcome",
+        "evaluation_context_json",
+        "evidence_json",
+        "decision",
+        "canary_result",
+        "created_at_ms",
+        "applied_at_ms",
+        "settled_at_ms"
+      ],
+      "type": "object"
+    },
+    "MemoryHarnessEditCanaryResult": {
+      "enum": [
+        "pending",
+        "passed",
+        "regressed"
+      ],
+      "type": "string"
+    },
+    "MemoryHarnessEditDecision": {
+      "enum": [
+        "proposed",
+        "rejected",
+        "applied",
+        "reverted",
+        "kept"
+      ],
+      "type": "string"
+    },
+    "MemoryHarnessLog": {
+      "properties": {
+        "decisions": {
+          "items": {
+            "$ref": "#/$defs/MemoryHarnessEdit"
+          },
+          "type": "array"
+        },
+        "limit": {
+          "format": "double",
+          "type": "number"
+        },
+        "max_bytes": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "decisions",
+        "limit",
+        "max_bytes"
+      ],
+      "type": "object"
+    },
+    "MemoryHarnessProfile": {
+      "properties": {
+        "applied_at_ms": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "canary_until_ms": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "config_json": {
+          "type": "string"
+        },
+        "created_at_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "created_by": {
+          "$ref": "#/$defs/MemoryHarnessProfileCreatedBy"
+        },
+        "id": {
+          "type": "string"
+        },
+        "model_key": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "parent_profile_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "retired_at_ms": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/MemoryHarnessProfileStatus"
+        },
+        "version": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "version",
+        "status",
+        "model_key",
+        "parent_profile_id",
+        "config_json",
+        "created_by",
+        "created_at_ms",
+        "applied_at_ms",
+        "canary_until_ms",
+        "retired_at_ms"
+      ],
+      "type": "object"
+    },
+    "MemoryHarnessProfileCreatedBy": {
+      "enum": [
+        "system",
+        "owner"
+      ],
+      "type": "string"
+    },
+    "MemoryHarnessProfileStatus": {
+      "enum": [
+        "default",
+        "draft",
+        "candidate",
+        "active",
+        "previous",
+        "reverted",
+        "retired"
+      ],
+      "type": "string"
+    },
+    "MemoryHarnessRun": {
+      "properties": {
+        "bot_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cost_tokens": {
+          "format": "double",
+          "type": "number"
+        },
+        "created_at_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/MemoryHarnessRunKind"
+        },
+        "metrics_json": {
+          "type": "string"
+        },
+        "model_key": {
+          "type": "string"
+        },
+        "profile_id": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/MemoryHarnessRunStatus"
+        },
+        "window_end_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "window_start_ms": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "profile_id",
+        "bot_id",
+        "model_key",
+        "kind",
+        "window_start_ms",
+        "window_end_ms",
+        "metrics_json",
+        "cost_tokens",
+        "status",
+        "created_at_ms"
+      ],
+      "type": "object"
+    },
+    "MemoryHarnessRunKind": {
+      "enum": [
+        "shadow",
+        "canary"
+      ],
+      "type": "string"
+    },
+    "MemoryHarnessRunStatus": {
+      "enum": [
+        "queued",
+        "running",
+        "completed",
+        "failed",
+        "reverted"
+      ],
+      "type": "string"
+    },
     "MemoryInput": {
       "properties": {
         "confidence": {
@@ -9335,6 +10040,54 @@
       ],
       "type": "object"
     },
+    "NewMemoryHarnessProfile": {
+      "additionalProperties": false,
+      "properties": {
+        "config": true,
+        "model_key": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "parent_profile_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "model_key",
+        "config"
+      ],
+      "type": "object"
+    },
+    "NewMemoryHarnessRun": {
+      "additionalProperties": false,
+      "properties": {
+        "bot_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "profile_id"
+      ],
+      "type": "object"
+    },
     "NewTaskGroup": {
       "properties": {
         "budget_tokens": {
@@ -9723,6 +10476,24 @@
         "reason",
         "created_at_ms"
       ],
+      "type": "object"
+    },
+    "PatchBotMemoryHarness": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "paused": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "PatchConversation": {
@@ -10914,6 +11685,69 @@
         "draft"
       ],
       "type": "string"
+    },
+    "ResolvedBotMemoryProfile": {
+      "properties": {
+        "bot_id": {
+          "type": "string"
+        },
+        "config": {
+          "$ref": "#/$defs/MemoryHarnessConfig"
+        },
+        "config_hash": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "fallback_reason": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model_key": {
+          "type": "string"
+        },
+        "paused": {
+          "type": "boolean"
+        },
+        "profile_id": {
+          "type": "string"
+        },
+        "profile_version": {
+          "format": "double",
+          "type": "number"
+        },
+        "source": {
+          "$ref": "#/$defs/BotMemoryProfileSource"
+        }
+      },
+      "required": [
+        "bot_id",
+        "profile_id",
+        "profile_version",
+        "config_hash",
+        "model_key",
+        "enabled",
+        "paused",
+        "source",
+        "fallback_reason",
+        "config"
+      ],
+      "type": "object"
+    },
+    "RetireMemoryHarnessProfileResult": {
+      "properties": {
+        "retired": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "retired"
+      ],
+      "type": "object"
     },
     "Run": {
       "properties": {
@@ -12751,6 +13585,9 @@
     "app_settings": {
       "$ref": "#/$defs/AppSettings"
     },
+    "assign_bot_memory_profile": {
+      "$ref": "#/$defs/AssignBotMemoryProfile"
+    },
     "attachment": {
       "$ref": "#/$defs/Attachment"
     },
@@ -12828,6 +13665,21 @@
     },
     "bot_mcp_tool_grant": {
       "$ref": "#/$defs/BotMcpToolGrant"
+    },
+    "bot_memory_episode": {
+      "$ref": "#/$defs/BotMemoryEpisode"
+    },
+    "bot_memory_episodes_response": {
+      "$ref": "#/$defs/BotMemoryEpisodesResponse"
+    },
+    "bot_memory_harness_state": {
+      "$ref": "#/$defs/BotMemoryHarnessState"
+    },
+    "bot_memory_policy": {
+      "$ref": "#/$defs/BotMemoryPolicy"
+    },
+    "bot_memory_profile_source": {
+      "$ref": "#/$defs/BotMemoryProfileSource"
     },
     "bot_onboarding": {
       "$ref": "#/$defs/BotOnboarding"
@@ -13072,6 +13924,39 @@
     "memory_evidence_role": {
       "$ref": "#/$defs/MemoryEvidenceRole"
     },
+    "memory_harness_config": {
+      "$ref": "#/$defs/MemoryHarnessConfig"
+    },
+    "memory_harness_edit": {
+      "$ref": "#/$defs/MemoryHarnessEdit"
+    },
+    "memory_harness_edit_canary_result": {
+      "$ref": "#/$defs/MemoryHarnessEditCanaryResult"
+    },
+    "memory_harness_edit_decision": {
+      "$ref": "#/$defs/MemoryHarnessEditDecision"
+    },
+    "memory_harness_log": {
+      "$ref": "#/$defs/MemoryHarnessLog"
+    },
+    "memory_harness_profile": {
+      "$ref": "#/$defs/MemoryHarnessProfile"
+    },
+    "memory_harness_profile_created_by": {
+      "$ref": "#/$defs/MemoryHarnessProfileCreatedBy"
+    },
+    "memory_harness_profile_status": {
+      "$ref": "#/$defs/MemoryHarnessProfileStatus"
+    },
+    "memory_harness_run": {
+      "$ref": "#/$defs/MemoryHarnessRun"
+    },
+    "memory_harness_run_kind": {
+      "$ref": "#/$defs/MemoryHarnessRunKind"
+    },
+    "memory_harness_run_status": {
+      "$ref": "#/$defs/MemoryHarnessRunStatus"
+    },
     "memory_input": {
       "$ref": "#/$defs/MemoryInput"
     },
@@ -13162,6 +14047,12 @@
     "new_agent_playbook": {
       "$ref": "#/$defs/NewAgentPlaybook"
     },
+    "new_memory_harness_profile": {
+      "$ref": "#/$defs/NewMemoryHarnessProfile"
+    },
+    "new_memory_harness_run": {
+      "$ref": "#/$defs/NewMemoryHarnessRun"
+    },
     "new_task_group": {
       "$ref": "#/$defs/NewTaskGroup"
     },
@@ -13179,6 +14070,9 @@
     },
     "owner_queue_item": {
       "$ref": "#/$defs/OwnerQueueItem"
+    },
+    "patch_bot_memory_harness": {
+      "$ref": "#/$defs/PatchBotMemoryHarness"
     },
     "patch_conversation": {
       "$ref": "#/$defs/PatchConversation"
@@ -13257,6 +14151,12 @@
     },
     "research_paper_export": {
       "$ref": "#/$defs/ResearchPaperExport"
+    },
+    "resolved_bot_memory_profile": {
+      "$ref": "#/$defs/ResolvedBotMemoryProfile"
+    },
+    "retire_memory_harness_profile_result": {
+      "$ref": "#/$defs/RetireMemoryHarnessProfileResult"
     },
     "run": {
       "$ref": "#/$defs/Run"
@@ -13487,6 +14387,28 @@
     "playbook_admission",
     "playbook_run",
     "playbook_promotion_proposal",
+    "bot_memory_policy",
+    "bot_memory_episode",
+    "bot_memory_episodes_response",
+    "memory_harness_config",
+    "memory_harness_profile_status",
+    "memory_harness_profile_created_by",
+    "memory_harness_run_kind",
+    "memory_harness_run_status",
+    "memory_harness_edit_decision",
+    "memory_harness_edit_canary_result",
+    "bot_memory_profile_source",
+    "memory_harness_profile",
+    "memory_harness_run",
+    "memory_harness_edit",
+    "bot_memory_harness_state",
+    "memory_harness_log",
+    "resolved_bot_memory_profile",
+    "new_memory_harness_profile",
+    "new_memory_harness_run",
+    "patch_bot_memory_harness",
+    "assign_bot_memory_profile",
+    "retire_memory_harness_profile_result",
     "active_agent_group",
     "agent_tree_node",
     "agent_detail",

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 
 vi.mock('../../api', async importOriginal => {
@@ -58,6 +59,32 @@ afterEach(() => {
 });
 
 describe('bot Memory Harness controls', () => {
+  it('uses generated client contract types for bot-memory wire shapes', () => {
+    const apiSource = readFileSync(`${process.cwd()}/src/lib/api.ts`, 'utf8');
+    const generatedSource = readFileSync(`${process.cwd()}/src/lib/client-api.generated.ts`, 'utf8');
+    const generatedImports = apiSource.match(/import type \{([\s\S]*?)\} from '\.\/client-api\.generated';/)?.[1] ?? '';
+    const wireTypes = [
+      'BotMemoryPolicy', 'BotMemoryEpisode', 'BotMemoryEpisodesResponse',
+      'MemoryHarnessConfig', 'MemoryHarnessProfile', 'MemoryHarnessRun', 'MemoryHarnessEdit',
+      'BotMemoryHarnessState', 'MemoryHarnessLog', 'ResolvedBotMemoryProfile',
+      'NewMemoryHarnessProfile', 'NewMemoryHarnessRun', 'PatchBotMemoryHarness',
+      'AssignBotMemoryProfile', 'RetireMemoryHarnessProfileResult'
+    ];
+    const importedTypes = [
+      'BotMemoryPolicy', 'BotMemoryEpisodesResponse', 'BotMemoryHarnessState', 'MemoryHarnessConfig',
+      'MemoryHarnessProfile', 'MemoryHarnessRun', 'MemoryHarnessLog', 'ResolvedBotMemoryProfile',
+      'NewMemoryHarnessProfile', 'NewMemoryHarnessRun', 'PatchBotMemoryHarness',
+      'AssignBotMemoryProfile', 'RetireMemoryHarnessProfileResult'
+    ];
+    for (const name of wireTypes) {
+      expect(generatedSource).toMatch(new RegExp('export\\s+(?:interface|type)\\s+' + name + '\\b'));
+    }
+    for (const name of importedTypes) expect(generatedImports).toContain(name);
+    expect(apiSource).not.toMatch(/^export\s+(?:interface|type)\s+(?:BotMemory[A-Z]\w*|MemoryHarness[A-Z]\w*|ResolvedBotMemoryProfile|NewMemoryHarness[A-Z]\w*)\b/m);
+    expect(apiSource).not.toMatch(/patch:\s*\{\s*enabled\?: boolean;\s*paused\?: boolean\s*\}/);
+    expect(apiSource).not.toMatch(/Promise<\{\s*retired:\s*boolean\s*\}>/);
+  });
+
   it('loads profile state and evaluates the selected profile without provider usage', async () => {
     render(BotMemoryHarness, { props: { bot } });
     expect(await screen.findByText('Default profile in use.')).toBeTruthy();

@@ -156,6 +156,19 @@ import type {
   CreateBlackboardEntry,
   UpdateBlackboardEntry,
   BotRecord,
+  BotMemoryPolicy,
+  BotMemoryEpisodesResponse,
+  BotMemoryHarnessState,
+  MemoryHarnessConfig,
+  MemoryHarnessProfile,
+  MemoryHarnessRun,
+  MemoryHarnessLog,
+  ResolvedBotMemoryProfile,
+  NewMemoryHarnessProfile,
+  NewMemoryHarnessRun,
+  PatchBotMemoryHarness,
+  AssignBotMemoryProfile,
+  RetireMemoryHarnessProfileResult,
   BotContinuity,
   BotContextSectionName,
   BotContextSection,
@@ -744,44 +757,6 @@ export async function botCheckRuns(
     `/api/v1/bots/${encodeURIComponent(id)}/checks/${encodeURIComponent(checkId)}/runs${query}`
   );
 }
-export type MemoryHarnessProfileStatus = 'default' | 'draft' | 'candidate' | 'active' | 'previous' | 'reverted' | 'retired';
-export interface MemoryHarnessConfig {
-  relevance_weight: number; importance_weight: number; recency_weight: number; confidence_weight: number;
-  use_weight: number; pinned_weight: number; profile_weight: number; owner_evidence_weight: number;
-  project_scope_weight: number; candidate_limit: number; block_bytes: number;
-  owner_context_bytes: number; owner_context_items: number; unused_retention_days: number;
-  consolidation_jaccard: number; episode_rollup_threshold: number; warm_episode_days: number;
-  extraction_debounce_seconds: number; query_expansion_enabled: boolean; second_pass_enabled: boolean;
-}
-export interface MemoryHarnessProfile {
-  id: string; name: string; version: number; status: MemoryHarnessProfileStatus; model_key: string;
-  parent_profile_id: string | null; config_json: string; created_by: 'system' | 'owner';
-  created_at_ms: number; applied_at_ms: number | null; canary_until_ms: number | null; retired_at_ms: number | null;
-}
-export interface MemoryHarnessRun {
-  id: string; profile_id: string; bot_id: string | null; model_key: string; kind: 'shadow' | 'canary';
-  window_start_ms: number; window_end_ms: number; metrics_json: string; cost_tokens: number;
-  status: 'queued' | 'running' | 'completed' | 'failed' | 'reverted'; created_at_ms: number;
-}
-export interface MemoryHarnessEdit {
-  id: string; candidate_id: string | null; bot_id: string; profile_id: string | null;
-  previous_profile_id: string | null; model_key: string; group_id: string | null; item_id: string | null;
-  problem_key: string; rationale: string; predicted_outcome: string; observed_outcome: string | null;
-  evaluation_context_json: string; evidence_json: string; decision: string;
-  canary_result: string | null; created_at_ms: number; applied_at_ms: number | null; settled_at_ms: number | null;
-}
-export interface BotMemoryHarnessState {
-  bot_id: string; enabled: boolean; paused: boolean; active_profile_id: string;
-  previous_profile_id: string | null; model_key: string; profile_id: string; profile_version: number;
-  config_hash: string; source: 'bot' | 'default'; fallback_reason: string | null;
-  last_evaluation: MemoryHarnessRun | null;
-}
-export interface ResolvedBotMemoryProfile {
-  bot_id: string; profile_id: string; profile_version: number; config_hash: string; model_key: string;
-  enabled: boolean; paused: boolean; source: 'bot' | 'default'; fallback_reason: string | null;
-  config: MemoryHarnessConfig;
-}
-
 export async function memoryHarnessProfiles(): Promise<MemoryHarnessProfile[]> {
   return request('/api/v1/memory/harness/profiles');
 }
@@ -790,7 +765,7 @@ export async function botMemoryHarness(id: string): Promise<BotMemoryHarnessStat
 }
 export async function patchBotMemoryHarness(
   id: string,
-  patch: { enabled?: boolean; paused?: boolean }
+  patch: PatchBotMemoryHarness
 ): Promise<BotMemoryHarnessState> {
   return request('/api/v1/bots/' + encodeURIComponent(id) + '/memory-harness', {
     method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch)
@@ -800,26 +775,25 @@ export async function botMemoryProfile(id: string): Promise<ResolvedBotMemoryPro
   return request('/api/v1/bots/' + encodeURIComponent(id) + '/memory-profile');
 }
 export async function assignBotMemoryProfile(id: string, profileId: string): Promise<BotMemoryHarnessState> {
+  const input: AssignBotMemoryProfile = { profile_id: profileId };
   return request('/api/v1/bots/' + encodeURIComponent(id) + '/memory-profile', {
-    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ profile_id: profileId })
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input)
   });
 }
 export async function rollbackBotMemoryProfile(id: string): Promise<BotMemoryHarnessState> {
   return request('/api/v1/bots/' + encodeURIComponent(id) + '/memory-harness/rollback', { method: 'POST' });
 }
-export async function createMemoryHarnessProfile(input: {
-  name: string; model_key: string; parent_profile_id?: string; config: MemoryHarnessConfig;
-}): Promise<MemoryHarnessProfile> {
+export async function createMemoryHarnessProfile(
+  input: NewMemoryHarnessProfile & { config: MemoryHarnessConfig }
+): Promise<MemoryHarnessProfile> {
   return request('/api/v1/memory/harness/profiles', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input)
   });
 }
-export async function retireMemoryHarnessProfile(id: string): Promise<{ retired: boolean }> {
+export async function retireMemoryHarnessProfile(id: string): Promise<RetireMemoryHarnessProfileResult> {
   return request('/api/v1/memory/harness/profiles/' + encodeURIComponent(id) + '/retire', { method: 'POST' });
 }
-export async function createMemoryHarnessRun(input: {
-  profile_id: string; bot_id: string; kind?: 'shadow' | 'canary';
-}): Promise<MemoryHarnessRun> {
+export async function createMemoryHarnessRun(input: NewMemoryHarnessRun): Promise<MemoryHarnessRun> {
   return request('/api/v1/memory/harness/runs', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input)
   });
@@ -827,22 +801,8 @@ export async function createMemoryHarnessRun(input: {
 export async function memoryHarnessRun(id: string): Promise<MemoryHarnessRun> {
   return request('/api/v1/memory/harness/runs/' + encodeURIComponent(id));
 }
-export async function botMemoryHarnessLog(id: string): Promise<{ decisions: MemoryHarnessEdit[]; limit: number; max_bytes: number }> {
+export async function botMemoryHarnessLog(id: string): Promise<MemoryHarnessLog> {
   return request('/api/v1/bots/' + encodeURIComponent(id) + '/memory-harness/log');
-}
-export interface BotMemoryEpisode {
-  id: string; title: string; summary: string; source: string;
-  retention_class: 'hot' | 'warm' | 'cold' | 'archive';
-  started_at_ms: number; ended_at_ms: number;
-}
-export interface BotMemoryPolicy {
-  bot_id: string; quota_items: number; quota_episodes: number; quota_nodes: number; quota_bytes: number;
-  warm_episode_days: number; cold_episode_days: number; updated_at_ms: number;
-}
-export interface BotMemoryEpisodesResponse {
-  episodes: BotMemoryEpisode[];
-  counts: Record<string, number>;
-  node_counts: Record<string, number>;
 }
 export async function botMemoryEpisodes(id: string, retention = 'all'): Promise<BotMemoryEpisodesResponse> {
   return request('/api/v1/bots/' + encodeURIComponent(id) + '/memory-episodes?retention=' + encodeURIComponent(retention));
