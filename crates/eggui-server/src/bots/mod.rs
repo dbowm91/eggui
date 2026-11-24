@@ -910,18 +910,44 @@ pub(crate) async fn context_preview(
         },
     )
     .await;
-    Json(serde_json::json!({
-        "bot_id": bot.id,
-        "context_profile": if wake { "wake" } else { "chat" },
-        "total_bytes": composed.rendered.len(),
-        "budget_bytes": composed.budget_bytes,
-        "sections": composed.sections,
-        "summary_version": composed.summary_version,
-        "continuity_version": composed.continuity_version,
-        "memory_items": composed.memory_items,
-        "tail_messages": composed.tail_messages,
-    }))
-    .into_response()
+    // Memory M024: the preview is served through the client-contract DTO, so
+    // a section the composition can render is always a section the contract
+    // names. The route cannot emit a name the client cannot type.
+    let preview = client_dto::BotContextPreview {
+        bot_id: bot.id,
+        context_profile: if wake {
+            client_dto::BotContextPreviewContextProfile::Wake
+        } else {
+            client_dto::BotContextPreviewContextProfile::Chat
+        },
+        total_bytes: composed.rendered.len() as f64,
+        budget_bytes: composed.budget_bytes as f64,
+        sections: composed
+            .sections
+            .iter()
+            .map(|section| client_dto::BotContextSection {
+                section: section.section,
+                bytes: section.bytes as f64,
+                cap_bytes: section.cap_bytes as f64,
+                truncated: section.truncated,
+                detail: section.detail.clone(),
+            })
+            .collect(),
+        summary_version: composed.summary_version.map(|version| version as f64),
+        continuity_version: composed.continuity_version as f64,
+        memory_items: composed
+            .memory_items
+            .iter()
+            .map(|item| client_dto::BotContextPreviewMemoryItemsItem {
+                id: item.id.clone(),
+                title: item.title.clone(),
+                kind: item.kind.clone(),
+                channel: item.channel,
+            })
+            .collect(),
+        tail_messages: composed.tail_messages as f64,
+    };
+    Json(preview).into_response()
 }
 
 /// `GET /api/v1/bots/{id}/continuity` — the installed note, the dream schedule

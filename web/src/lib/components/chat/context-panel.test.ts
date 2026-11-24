@@ -365,6 +365,40 @@ describe('Bot context panel', () => {
     expect(binding.textContent).toContain('Read-only here.');
   });
 
+  it('names every contract section, so a section never renders an empty heading', async () => {
+    // Memory M024: the label map is a total Record over the contract section
+    // names. A section the server can render but the contract does not name
+    // used to render an empty heading in this panel.
+    vi.mocked(api.botContextPreview).mockResolvedValue(
+      preview({
+        sections: [
+          { section: 'team', bytes: 10, cap_bytes: 100, truncated: false, detail: '1 agent rows' },
+          { section: 'episodes', bytes: 10, cap_bytes: 100, truncated: false, detail: '2 hot/warm episodes' },
+          {
+            section: 'harness_development',
+            bytes: 10,
+            cap_bytes: 100,
+            truncated: false,
+            detail: '3 recent decisions; reference data only'
+          }
+        ]
+      })
+    );
+    openBotConversation();
+    render(ContextPanel);
+
+    const panel = screen.getByRole('tabpanel', { name: 'Bot context' });
+    await vi.waitFor(() =>
+      expect(panel.querySelector('[data-context-section="team"]')).toBeTruthy()
+    );
+    const headings = Array.from(panel.querySelectorAll('[data-context-section] h3')).map(node =>
+      (node.textContent ?? '').trim()
+    );
+    expect(headings.length).toBe(3);
+    expect(headings.every(heading => heading.length > 0)).toBe(true);
+    expect(headings).toEqual(['Team', 'Recent episodes', 'Harness development']);
+  });
+
   it('states the empty binding in Details without exposing a credential', () => {
     botsState.bots = [bot()];
     app.selectedConversationId = 'conv-b1';

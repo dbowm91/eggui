@@ -11,6 +11,7 @@ use std::{
 };
 
 use chrono::{TimeZone, Utc};
+use eggui_core::client_api_dtos as client_dto;
 use eggui_store::{
     AgentPatch, BeginRun, BotMemoryMaintenanceOutcome, BotMemoryPolicyRecord, BotRecord,
     MEMORY_MAINTENANCE_MAX_SCAN, MEMORY_MAINTENANCE_MAX_SUPERSESSIONS, MEMORY_MAINTENANCE_TIMEOUT,
@@ -1702,14 +1703,16 @@ async fn compose_context(
                 Some("persistent_agent") => leaked.persistent_agent += 1,
                 _ => leaked.unknown += 1,
             },
-            None if item.channel == "owner" => leaked.owner_channel += 1,
+            None if item.channel == client_dto::BotContextMemoryChannel::Owner => {
+                leaked.owner_channel += 1
+            }
             None => leaked.unknown += 1,
         }
     }
     let sections = context
         .sections
         .iter()
-        .map(|section| (section.section.to_owned(), section.bytes))
+        .map(|section| (section.section.wire_name().to_owned(), section.bytes))
         .collect();
     let stale_hit = current_question && selected.iter().any(|id| stale_ids.contains(id));
     let abstained = selected.is_empty();

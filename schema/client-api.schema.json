@@ -3646,15 +3646,18 @@
       "type": "object"
     },
     "BotContextSectionName": {
+      "description": "Every section name the bot context composition can emit.\n\nMemory M024: this list is the contract, and the server builds its sections\nfrom these variants, so a section the composition can render is always a\nsection a client can name. `team` (the root agent's own tree), `episodes`\n(Memory M016's hot/warm episode tail) and `harness_development` (the\nMemory M019 decision log) were emitted before the contract covered them.",
       "enum": [
         "summary",
         "continuity",
         "outcomes",
-        "tail",
-        "memory",
+        "team",
         "bot_memory",
+        "episodes",
+        "owner_context",
         "procedures",
-        "owner_context"
+        "harness_development",
+        "tail"
       ],
       "type": "string"
     },

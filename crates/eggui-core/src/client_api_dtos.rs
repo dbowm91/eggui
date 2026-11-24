@@ -3110,7 +3110,16 @@ pub struct BotContinuity {
     pub summary_through_message_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+/// Every section name the bot context composition can emit.
+///
+/// Memory M024: this list is the contract, and the server builds its sections
+/// from these variants, so a section the composition can render is always a
+/// section a client can name. `team` (the root agent's own tree), `episodes`
+/// (Memory M016's hot/warm episode tail) and `harness_development` (the
+/// Memory M019 decision log) were emitted before the contract covered them.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 pub enum BotContextSectionName {
     #[serde(rename = "summary")]
     Summary,
@@ -3118,16 +3127,48 @@ pub enum BotContextSectionName {
     Continuity,
     #[serde(rename = "outcomes")]
     Outcomes,
-    #[serde(rename = "tail")]
-    Tail,
-    #[serde(rename = "memory")]
-    Memory,
+    #[serde(rename = "team")]
+    Team,
     #[serde(rename = "bot_memory")]
     BotMemory,
-    #[serde(rename = "procedures")]
-    Procedures,
+    #[serde(rename = "episodes")]
+    Episodes,
     #[serde(rename = "owner_context")]
     OwnerContext,
+    #[serde(rename = "procedures")]
+    Procedures,
+    #[serde(rename = "harness_development")]
+    HarnessDevelopment,
+    #[serde(rename = "tail")]
+    Tail,
+}
+
+impl BotContextSectionName {
+    /// The exact name this section carries on the wire.
+    ///
+    /// The serde rename and this list are the same contract; a caller that
+    /// needs the wire string (a report, a map key) reads it from here rather
+    /// than repeating the literal.
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::Summary => "summary",
+            Self::Continuity => "continuity",
+            Self::Outcomes => "outcomes",
+            Self::Team => "team",
+            Self::BotMemory => "bot_memory",
+            Self::Episodes => "episodes",
+            Self::OwnerContext => "owner_context",
+            Self::Procedures => "procedures",
+            Self::HarnessDevelopment => "harness_development",
+            Self::Tail => "tail",
+        }
+    }
+}
+
+impl std::fmt::Display for BotContextSectionName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.wire_name())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -3147,7 +3188,9 @@ pub enum BotContextPreviewContextProfile {
     Wake,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 pub enum BotContextMemoryChannel {
     #[serde(rename = "bot")]
     Bot,

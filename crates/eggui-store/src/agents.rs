@@ -1870,7 +1870,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(schema_version, 52);
+        assert_eq!(schema_version, crate::SCHEMA_VERSION);
         let roots = store.list_agents(None).await.unwrap();
         assert_eq!(roots.len(), 3);
         let active_root = roots

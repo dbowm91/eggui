@@ -56,6 +56,7 @@ use eggui_store::{
 };
 
 use crate::memory;
+use eggui_core::client_api_dtos as client_dto;
 
 #[cfg(test)]
 mod long_horizon;
@@ -5038,19 +5039,19 @@ async fn the_wake_replay_bounds_outcomes_and_proves_the_hint_changes_recall() {
             .map(|section| section.section)
             .collect::<Vec<_>>(),
         vec![
-            "summary",
-            "continuity",
-            "outcomes",
-            "team",
-            "bot_memory",
-            "harness_development",
-            "tail"
+            client_dto::BotContextSectionName::Summary,
+            client_dto::BotContextSectionName::Continuity,
+            client_dto::BotContextSectionName::Outcomes,
+            client_dto::BotContextSectionName::Team,
+            client_dto::BotContextSectionName::BotMemory,
+            client_dto::BotContextSectionName::HarnessDevelopment,
+            client_dto::BotContextSectionName::Tail
         ]
     );
     let outcomes_section = with_hint
         .sections
         .iter()
-        .find(|section| section.section == "outcomes")
+        .find(|section| section.section == client_dto::BotContextSectionName::Outcomes)
         .unwrap();
     assert!(outcomes_section.bytes <= OUTCOMES_MAX_BYTES);
     assert_eq!(outcomes_section.cap_bytes, OUTCOMES_MAX_BYTES);

@@ -5,6 +5,7 @@
 //! inspector; assembly is read-only and stays within the bot's project scope.
 
 use eggui_core::MessageRecord;
+use eggui_core::client_api_dtos as client_dto;
 use eggui_integrations::openai::ChatMessage;
 use eggui_store::{
     BotRecord, MEMORY_RETRIEVAL_VERSION, MemoryScore, MemoryScoreComponent, MemorySnapshot,
@@ -155,7 +156,10 @@ impl ContextProfile {
 /// overall `total_bytes` instead.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct BotContextSection {
-    pub section: &'static str,
+    /// The contract section name. Memory M024: the composition builds its
+    /// sections from the client-contract variants, so the wire names and the
+    /// contract cannot drift apart.
+    pub section: client_dto::BotContextSectionName,
     pub bytes: usize,
     pub cap_bytes: usize,
     pub truncated: bool,
@@ -169,7 +173,7 @@ pub(crate) struct BotContextMemoryItem {
     pub title: String,
     pub kind: String,
     /// "bot" or "owner": which channel rendered the item.
-    pub channel: &'static str,
+    pub channel: client_dto::BotContextMemoryChannel,
 }
 
 /// The one composition result. The run sends `rendered`; the inspector maps the
@@ -414,7 +418,7 @@ async fn build_bot_context_with(
         &mut remaining,
     );
     sections.push(BotContextSection {
-        section: "summary",
+        section: client_dto::BotContextSectionName::Summary,
         bytes: summary_push.bytes,
         cap_bytes: SUMMARY_MAX_BYTES,
         truncated: summary_push.truncated,
@@ -431,7 +435,7 @@ async fn build_bot_context_with(
         &mut remaining,
     );
     sections.push(BotContextSection {
-        section: "continuity",
+        section: client_dto::BotContextSectionName::Continuity,
         bytes: continuity_push.bytes,
         cap_bytes: CONTINUITY_MAX_BYTES,
         truncated: continuity_push.truncated,
@@ -447,7 +451,7 @@ async fn build_bot_context_with(
             &mut remaining,
         );
         sections.push(BotContextSection {
-            section: "outcomes",
+            section: client_dto::BotContextSectionName::Outcomes,
             bytes: outcomes_push.bytes,
             cap_bytes: OUTCOMES_MAX_BYTES,
             truncated: outcomes_push.truncated,
@@ -463,7 +467,7 @@ async fn build_bot_context_with(
             &mut remaining,
         );
         sections.push(BotContextSection {
-            section: "team",
+            section: client_dto::BotContextSectionName::Team,
             bytes: team_push.bytes,
             cap_bytes: 4 * 1024,
             truncated: team_push.truncated || team.truncated,
@@ -485,7 +489,7 @@ async fn build_bot_context_with(
         &mut remaining,
     );
     sections.push(BotContextSection {
-        section: "bot_memory",
+        section: client_dto::BotContextSectionName::BotMemory,
         bytes: bot_memory_push.bytes,
         cap_bytes: bot_memory_cap,
         truncated: bot_memory_push.truncated || memory.truncated,
@@ -517,7 +521,7 @@ async fn build_bot_context_with(
             &mut remaining,
         );
         sections.push(BotContextSection {
-            section: "episodes",
+            section: client_dto::BotContextSectionName::Episodes,
             bytes: episodes_push.bytes,
             cap_bytes: EPISODES_MAX_BYTES,
             truncated: episodes_push.truncated,
@@ -533,7 +537,7 @@ async fn build_bot_context_with(
             &mut remaining,
         );
         sections.push(BotContextSection {
-            section: "owner_context",
+            section: client_dto::BotContextSectionName::OwnerContext,
             bytes: owner_push.bytes,
             cap_bytes: owner_context_cap,
             truncated: owner_push.truncated,
@@ -572,7 +576,7 @@ async fn build_bot_context_with(
                     &mut remaining,
                 );
                 sections.push(BotContextSection {
-                    section: "procedures",
+                    section: client_dto::BotContextSectionName::Procedures,
                     bytes: procedures_push.bytes,
                     cap_bytes: procedure_cap,
                     truncated: procedures_push.truncated,
@@ -594,7 +598,7 @@ async fn build_bot_context_with(
             &mut remaining,
         );
         sections.push(BotContextSection {
-            section: "harness_development",
+            section: client_dto::BotContextSectionName::HarnessDevelopment,
             bytes: harness_push.bytes,
             cap_bytes: harness_cap,
             truncated: harness_push.truncated,
@@ -612,7 +616,7 @@ async fn build_bot_context_with(
         &mut remaining,
     );
     sections.push(BotContextSection {
-        section: "tail",
+        section: client_dto::BotContextSectionName::Tail,
         bytes: tail_push.bytes,
         cap_bytes: profile.tail_max_bytes(),
         truncated: tail_push.truncated || tail_cut,
@@ -1148,18 +1152,35 @@ async fn memory_block(
         rendered: combined,
         conversation_summary_version: summary_version,
         project_summary_version: None,
-        owner_context: owner_rendered
-            .as_ref()
-            .map(|rendered| OwnerContextSnapshot {
+        // Bots M015: the snapshot describes both channels. The owner channel
+        // is reported whenever it is enabled, so an owner retrieval that
+        // failed reads as `unavailable` instead of as an absent channel, and
+        // a channel that rendered nothing still reads as `ok`.
+        owner_context: if policy.owner_enabled {
+            Some(OwnerContextSnapshot {
                 status: owner_status.to_owned(),
-                item_ids: rendered
-                    .sources
-                    .iter()
-                    .map(|source| source.id.clone())
-                    .collect(),
-                bytes: rendered.block.len(),
-                rendered: rendered.block.clone(),
-            }),
+                item_ids: owner_rendered
+                    .as_ref()
+                    .map(|rendered| {
+                        rendered
+                            .sources
+                            .iter()
+                            .map(|source| source.id.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                bytes: owner_rendered
+                    .as_ref()
+                    .map(|rendered| rendered.block.len())
+                    .unwrap_or(0),
+                rendered: owner_rendered
+                    .as_ref()
+                    .map(|rendered| rendered.block.clone())
+                    .unwrap_or_default(),
+            })
+        } else {
+            None
+        },
         own_memory_bytes: own_rendered
             .as_ref()
             .map(|rendered| rendered.block.len())
@@ -1180,7 +1201,7 @@ async fn memory_block(
             id: source.id.clone(),
             title: source.title.clone(),
             kind: source.kind.clone(),
-            channel: "bot",
+            channel: client_dto::BotContextMemoryChannel::Bot,
         });
     }
     for source in &owner_sources {
@@ -1188,7 +1209,7 @@ async fn memory_block(
             id: source.id.clone(),
             title: source.title.clone(),
             kind: source.kind.clone(),
-            channel: "owner",
+            channel: client_dto::BotContextMemoryChannel::Owner,
         });
     }
 
@@ -1544,12 +1565,12 @@ mod tests {
                 .map(|section| section.section)
                 .collect::<Vec<_>>(),
             vec![
-                "summary",
-                "continuity",
-                "team",
-                "bot_memory",
-                "harness_development",
-                "tail"
+                client_dto::BotContextSectionName::Summary,
+                client_dto::BotContextSectionName::Continuity,
+                client_dto::BotContextSectionName::Team,
+                client_dto::BotContextSectionName::BotMemory,
+                client_dto::BotContextSectionName::HarnessDevelopment,
+                client_dto::BotContextSectionName::Tail
             ]
         );
         assert_eq!(composed.sections[0].cap_bytes, SUMMARY_MAX_BYTES);
@@ -1618,7 +1639,7 @@ mod tests {
         let team = wake
             .sections
             .iter()
-            .find(|section| section.section == "team")
+            .find(|section| section.section == client_dto::BotContextSectionName::Team)
             .unwrap();
         assert!(team.bytes <= 4 * 1024);
         assert!(wake.rendered.contains("## Team"));
@@ -1761,7 +1782,7 @@ mod tests {
         assert_eq!(
             chat.sections
                 .iter()
-                .find(|section| section.section == "tail")
+                .find(|section| section.section == client_dto::BotContextSectionName::Tail)
                 .unwrap()
                 .cap_bytes,
             CHAT_TAIL_MAX_BYTES
@@ -1769,7 +1790,7 @@ mod tests {
         assert_eq!(
             wake.sections
                 .iter()
-                .find(|section| section.section == "tail")
+                .find(|section| section.section == client_dto::BotContextSectionName::Tail)
                 .unwrap()
                 .cap_bytes,
             WAKE_TAIL_MAX_BYTES
@@ -2043,13 +2064,13 @@ mod tests {
             composed
                 .memory_items
                 .iter()
-                .any(|item| item.channel == "owner")
+                .any(|item| item.channel == client_dto::BotContextMemoryChannel::Owner)
         );
         assert!(
             composed
                 .memory_items
                 .iter()
-                .any(|item| item.channel == "bot")
+                .any(|item| item.channel == client_dto::BotContextMemoryChannel::Bot)
         );
 
         // The per-bot toggle removes only the owner channel; the bot's own
@@ -2127,12 +2148,9 @@ mod tests {
         let harness_at = composed.rendered.find("## Harness development").unwrap();
         let tail_at = composed.rendered.find("## Recent conversation").unwrap();
         assert!(memory_at < harness_at && harness_at < tail_at);
-        assert!(
-            composed
-                .sections
-                .iter()
-                .any(|section| section.section == "harness_development")
-        );
+        assert!(composed.sections.iter().any(
+            |section| section.section == client_dto::BotContextSectionName::HarnessDevelopment
+        ));
     }
 
     #[tokio::test]
@@ -2272,7 +2290,7 @@ mod tests {
         assert!(
             off.sections
                 .iter()
-                .find(|section| section.section == "bot_memory")
+                .find(|section| section.section == client_dto::BotContextSectionName::BotMemory)
                 .is_some_and(|section| section.detail.contains("off"))
         );
         assert_eq!(off.memory_snapshot.status, "off");
@@ -2305,7 +2323,7 @@ mod tests {
             incognito
                 .sections
                 .iter()
-                .find(|section| section.section == "bot_memory")
+                .find(|section| section.section == client_dto::BotContextSectionName::BotMemory)
                 .is_some_and(|section| section.detail.contains("incognito"))
         );
         assert_eq!(incognito.memory_snapshot.status, "disabled");
@@ -2334,7 +2352,7 @@ mod tests {
             paused
                 .sections
                 .iter()
-                .find(|section| section.section == "bot_memory")
+                .find(|section| section.section == client_dto::BotContextSectionName::BotMemory)
                 .is_some_and(|section| section.detail.contains("paused"))
         );
         assert_eq!(paused.memory_snapshot.status, "paused");
@@ -2375,13 +2393,13 @@ mod tests {
                 .map(|section| section.section)
                 .collect::<Vec<_>>(),
             vec![
-                "summary",
-                "continuity",
-                "outcomes",
-                "team",
-                "bot_memory",
-                "harness_development",
-                "tail"
+                client_dto::BotContextSectionName::Summary,
+                client_dto::BotContextSectionName::Continuity,
+                client_dto::BotContextSectionName::Outcomes,
+                client_dto::BotContextSectionName::Team,
+                client_dto::BotContextSectionName::BotMemory,
+                client_dto::BotContextSectionName::HarnessDevelopment,
+                client_dto::BotContextSectionName::Tail
             ]
         );
         let outcomes_at = composed.rendered.find("## Recent outcomes").unwrap();
@@ -2393,7 +2411,7 @@ mod tests {
         let section = composed
             .sections
             .iter()
-            .find(|section| section.section == "outcomes")
+            .find(|section| section.section == client_dto::BotContextSectionName::Outcomes)
             .unwrap();
         assert_eq!(section.cap_bytes, OUTCOMES_MAX_BYTES);
         assert!(section.detail.contains("2 terminal wakes"));

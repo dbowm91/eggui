@@ -386,11 +386,21 @@ test('the bot chat shows the context it is given and offers no reset', async ({ 
   await expect(panel.getByText('Summary version')).toBeVisible();
   await expect(panel.getByText('Continuity version')).toBeVisible();
   await expect(panel.getByText('Tail messages')).toBeVisible();
-  for (const section of ['summary', 'tail', 'continuity', 'memory']) {
+  // Memory M015: the bot's own memory is its own section and the owner
+  // channel is a separate one, so the panel names the bot's section.
+  for (const section of ['summary', 'continuity', 'bot_memory', 'tail']) {
     const item = panel.locator(`[data-context-section="${section}"]`);
     await expect(item).toBeVisible();
     await expect(item.locator('.hint')).not.toBeEmpty();
   }
+  // Memory M024: every rendered section carries its own heading. A section the
+  // contract does not cover would render an empty heading here.
+  const emptyHeadings = await panel
+    .locator('[data-context-section] h3')
+    .evaluateAll(nodes =>
+      nodes.map(node => (node.textContent ?? '').trim()).filter(text => text === '')
+    );
+  expect(emptyHeadings).toEqual([]);
   await expect(panel.locator('[data-context-section="tail"]')).toContainText(/message/i);
   await page.screenshot({ path: resolve(evidence, '11-bot-context-panel.png'), fullPage: false });
 
@@ -577,7 +587,9 @@ test('a bot discloses the memory its prompt carried and charges its memory work'
   await expect(assistant).toContainText('Noted.', { timeout: 30_000 });
   const disclosure = assistant.locator('.memory-disclosure');
   await expect(disclosure).toBeVisible();
-  await expect(disclosure).toContainText('Used 1 memory');
+  // Memory M015: the disclosure separates the bot's own channel from the
+  // owner channel, so the label names the channel rather than a bare count.
+  await expect(disclosure).toContainText('Used 1 bot');
   await disclosure.locator('summary').click();
   await expect(disclosure.locator('.memory-disclosure-title')).toHaveText(['DISCLOSURE-MEMORY']);
   await expect(disclosure).not.toContainText('bot-wake-brief');
@@ -586,7 +598,7 @@ test('a bot discloses the memory its prompt carried and charges its memory work'
   await page.getByRole('button', { name: 'Bot context', exact: true }).click();
   const panel = page.getByRole('tabpanel', { name: 'Bot context' });
   await expect(panel).toBeVisible();
-  await expect(panel.locator('[data-context-section="memory"]')).toContainText('1 memory item');
+  await expect(panel.locator('[data-context-section="bot_memory"]')).toContainText('1 bot item');
   const items = panel.getByRole('group', { name: 'Memory items' });
   await expect(items.locator('.bot-context-memory-title')).toHaveCount(1);
   await expect(items).toContainText('DISCLOSURE-MEMORY');
@@ -693,8 +705,18 @@ test('a continuity rewrite keeps the previous note and refuses a collapse', asyn
     .locator('[data-context-section]')
     .evaluateAll(nodes => nodes.map(node => node.getAttribute('data-context-section')));
   // The team section is part of the wake context since A004: the root sees who
-  // needs it.
-  expect(order).toEqual(['summary', 'continuity', 'outcomes', 'team', 'tail', 'memory']);
+  // needs it. Memory M015/M016/M019 put the bot's own memory, its episode tail
+  // and the harness log between the team section and the recent tail.
+  expect(order).toEqual([
+    'summary',
+    'continuity',
+    'outcomes',
+    'team',
+    'bot_memory',
+    'episodes',
+    'harness_development',
+    'tail'
+  ]);
   await page.screenshot({ path: resolve(evidence, '18-bot-wake-outcomes.png'), fullPage: false });
 });
 
@@ -706,6 +728,15 @@ test('a dream proposes a memory change that the owner applies or rejects', async
   expect((await request.post(`${mockOrigin}/__test/reset-dreams`)).status()).toBe(204);
   const connection = await createConnection(request);
   const bot = await createBot(request, 'Proposal bot');
+  // Memory M021: a run has exactly one memory-write path. A bot that decides
+  // for itself writes its own memory active through memory_remember, so the
+  // owner-review path this gate covers is the non-autonomous one, where the
+  // main agent proposes through memory_propose.
+  const autonomy = await request.post(`/api/v1/bots/${bot.id}/autonomy`, {
+    headers,
+    data: { autonomous: false }
+  });
+  expect(autonomy.status()).toBe(200);
   await bindModel(page, connection.name, bot.conversation_id);
 
   // The memory the dream will propose replacing.

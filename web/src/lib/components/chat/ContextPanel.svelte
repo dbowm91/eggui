@@ -25,15 +25,19 @@
     botBinding ? botConnectionLabel(botBinding.connectionId, app.connections) : ''
   );
 
+  // Memory M024: one label per contract section name. The map is a total
+  // Record, so a section the contract can name cannot render an empty heading.
   const sectionLabels: Record<BotContextSectionName, string> = {
     summary: 'Summary',
     continuity: 'Continuity note',
     outcomes: 'Recent outcomes',
-    tail: 'Recent tail',
-    memory: 'Memory',
+    team: 'Team',
     bot_memory: 'Bot memory',
+    episodes: 'Recent episodes',
+    owner_context: 'Owner context',
     procedures: 'Procedures',
-    owner_context: 'Owner context'
+    harness_development: 'Harness development',
+    tail: 'Recent tail'
   };
 
   // Bots M012: a wake composes a different shape than an owner turn — it

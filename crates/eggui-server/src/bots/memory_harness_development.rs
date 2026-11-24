@@ -40,6 +40,8 @@ const TRUNCATED_RATE_RISE_THRESHOLD: f64 = 0.05;
 const MEAN_RENDERED_BYTES_DROP_THRESHOLD: f64 = 0.25;
 const PROFILE_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const GROUP_TITLE: &str = "Memory harness";
+const OWNER_LOG_LIMIT: usize = 20;
+const OWNER_LOG_MAX_BYTES: usize = 8192;
 
 #[derive(Clone)]
 struct Rng(u64);
@@ -981,6 +983,10 @@ pub(crate) async fn update_group_state(state: &AppState, bot: &BotRecord, active
     }
 }
 
+/// The owner decision log is byte-bounded. The bound protects the
+/// response, not the decision: a row that does not fit is rendered in a
+/// compacted form rather than dropped, so a canary outcome is never
+/// invisible to the owner.
 pub(crate) async fn owner_log(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -988,31 +994,362 @@ pub(crate) async fn owner_log(
     if !matches!(state.store.get_bot(id.clone()).await, Ok(Some(_))) {
         return super::bot_not_found();
     }
-    match state.store.list_memory_harness_edits(id, 20).await {
+    match state
+        .store
+        .list_memory_harness_edits(id, OWNER_LOG_LIMIT)
+        .await
+    {
         Ok(rows) => {
-            let mut decisions = Vec::new();
+            let mut decisions: Vec<client_dto::MemoryHarnessEdit> = Vec::new();
             for row in rows {
                 let edit = memory_harness::memory_harness_edit_dto(row);
-                let mut trial: Vec<&client_dto::MemoryHarnessEdit> = decisions.iter().collect();
-                trial.push(&edit);
-                if serde_json::to_vec(&trial)
-                    .map(|value| value.len())
-                    .unwrap_or(usize::MAX)
-                    > 8192
-                {
-                    break;
+                let mut candidate = edit.clone();
+                if !owner_log_fits(&decisions, &candidate) {
+                    // A stored canary decision carries the per-sample windows
+                    // in both payloads, which exceeds the bound on its own.
+                    // The compacted copy keeps the decision, the window
+                    // summaries, the sample size and the reason.
+                    candidate.evidence_json = compact_canary_evidence(&edit.evidence_json);
+                    candidate.evaluation_context_json =
+                        compact_canary_evidence(&edit.evaluation_context_json);
                 }
-                decisions.push(edit);
+                if !owner_log_fits(&decisions, &candidate) {
+                    // The decision itself is what the owner needs, so the
+                    // bulky payloads go before the row does.
+                    candidate.evidence_json = "{}".into();
+                    candidate.evaluation_context_json = "{}".into();
+                }
+                if !owner_log_fits(&decisions, &candidate) {
+                    continue;
+                }
+                decisions.push(candidate);
             }
             Json(client_dto::MemoryHarnessLog {
                 decisions,
-                limit: 20.0,
-                max_bytes: 8192.0,
+                limit: OWNER_LOG_LIMIT as f64,
+                max_bytes: OWNER_LOG_MAX_BYTES as f64,
             })
             .into_response()
         }
         Err(_) => store_error(),
     }
+}
+
+/// Whether the response still fits the bounded owner log.
+fn owner_log_fits(
+    decisions: &[client_dto::MemoryHarnessEdit],
+    candidate: &client_dto::MemoryHarnessEdit,
+) -> bool {
+    let mut trial: Vec<client_dto::MemoryHarnessEdit> = decisions.to_vec();
+    trial.push(candidate.clone());
+    serde_json::to_vec(&client_dto::MemoryHarnessLog {
+        decisions: trial,
+        limit: OWNER_LOG_LIMIT as f64,
+        max_bytes: OWNER_LOG_MAX_BYTES as f64,
+    })
+    .map(|value| value.len() <= OWNER_LOG_MAX_BYTES)
+    .unwrap_or(false)
+}
+
+/// Drop the per-sample arrays from a stored canary payload.
+///
+/// The stored row keeps every sample: the run's metrics and the row's
+/// evidence are the durable record. The bounded log only renders the window
+/// summaries, the sample size and the reason, which is what the Harness
+/// panel shows.
+fn compact_canary_evidence(raw: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<Value>(raw) else {
+        return raw.to_owned();
+    };
+    if let Some(object) = value.as_object_mut() {
+        for window in ["observed_window", "baseline_window"] {
+            if let Some(window) = object.get_mut(window).and_then(Value::as_object_mut) {
+                window.remove("sample");
+            }
+        }
+    }
+    serde_json::to_string(&value).unwrap_or_else(|_| raw.to_owned())
+}
+
+/// A test-only fixture that drives the real canary path for a bot.
+///
+/// Memory M022: the browser gate has to show a passed, a reverted and an
+/// `unmeasured` canary row. The production window is 24 hours, so a test
+/// cannot wait for it and no public route can shorten it. This fixture
+/// applies a candidate over a short window, seeds the bounded production
+/// health sample the outcome depends on, and then runs the real canary
+/// processing with a controlled clock.
+///
+/// It changes no product behaviour: it is compiled only under the
+/// `test-fixtures` feature, it uses the same evaluation and settlement code
+/// the maintenance pass uses, and it writes no memory row and no prompt.
+#[cfg(feature = "test-fixtures")]
+pub(crate) async fn seed_canary_scenario(
+    state: &AppState,
+    bot_id: String,
+    outcome: String,
+) -> Result<Value, String> {
+    let outcome = outcome.trim().to_ascii_lowercase();
+    if !matches!(outcome.as_str(), "passed" | "regressed" | "unmeasured") {
+        return Err("The scenario must be passed, regressed or unmeasured.".into());
+    }
+    let bot = state
+        .store
+        .get_bot(bot_id.clone())
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "That bot was not found.".to_owned())?;
+    let model_key = memory_harness::model_key(&bot);
+    if model_key.is_empty() {
+        return Err("Bind a model to the bot before seeding a canary.".into());
+    }
+    if !state.store.memory_enabled().await.unwrap_or(false) {
+        return Err("Memory is disabled for this owner.".into());
+    }
+    let now = now_ms();
+    // The canary gate requires a strict improvement over the profile the
+    // candidate was developed against. The scenario therefore starts from a
+    // base profile that ranks worse on the canary set, and the candidate
+    // either improves on it or regresses against it.
+    let seeded_default = state
+        .store
+        .memory_harness_profile("default".into())
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "The default harness profile is missing.".to_owned())?;
+    let mut base_config = MemoryHarnessConfig::parse_json(&seeded_default.config_json)
+        .map_err(|error| format!("{error:?}"))?;
+    base_config.relevance_weight = 4.0;
+    let mut candidate_config = MemoryHarnessConfig::parse_json(&seeded_default.config_json)
+        .map_err(|error| format!("{error:?}"))?;
+    if outcome == "regressed" {
+        candidate_config.relevance_weight = 5.0;
+    }
+    let base_profile = state
+        .store
+        .create_memory_harness_profile(
+            format!("M022 canary base {outcome}"),
+            model_key.clone(),
+            Some("default".into()),
+            base_config.to_json(),
+            now,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    // The settings row has to carry the bot's model key and the base profile
+    // the candidate is developed against, or the apply revalidation refuses
+    // the candidate.
+    state
+        .store
+        .put_bot_memory_harness(eggui_store::BotMemoryHarness {
+            bot_id: bot.id.clone(),
+            enabled: true,
+            paused: false,
+            active_profile_id: Some(base_profile.id.clone()),
+            previous_profile_id: None,
+            model_key: model_key.clone(),
+            updated_at_ms: now,
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    let config_json = candidate_config.to_json();
+    let profile = state
+        .store
+        .create_memory_harness_profile(
+            format!("M022 canary {outcome}"),
+            model_key.clone(),
+            Some(base_profile.id.clone()),
+            config_json.clone(),
+            now,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let candidate = state
+        .store
+        .create_memory_harness_candidate(
+            bot.id.clone(),
+            base_profile.id.clone(),
+            config_json,
+            model_key.clone(),
+            None,
+            format!("M022-canary-{outcome}"),
+            "A browser gate canary scenario.".into(),
+            "The candidate changes the retrieval weights.".into(),
+            now,
+            now.saturating_add(60 * 60 * 1000),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let run = state
+        .store
+        .create_memory_harness_run(
+            profile.id.clone(),
+            Some(bot.id.clone()),
+            model_key.clone(),
+            "shadow".into(),
+            now,
+            now,
+            now,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    state
+        .store
+        .finish_memory_harness_run(run.id.clone(), "{}".into(), "completed".into(), 0)
+        .await
+        .map_err(|error| error.to_string())?;
+    state
+        .store
+        .mark_memory_harness_candidate_evaluating(candidate.id.clone(), run.id.clone())
+        .await
+        .map_err(|error| error.to_string())?;
+    // The candidate is applied over the canonical canary window. The fixture
+    // cannot wait a day for it to close, so the canary processing runs with a
+    // controlled clock instead.
+    let applied_at = now.saturating_sub(60 * 1000);
+    state
+        .store
+        .apply_memory_harness_candidate(
+            bot.id.clone(),
+            candidate.id.clone(),
+            profile.id.clone(),
+            run.id.clone(),
+            model_key.clone(),
+            applied_at,
+            applied_at.saturating_add(CANARY_WINDOW_MS),
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "The candidate was not applied.".to_owned())?;
+    if outcome == "passed" {
+        // The measured outcome needs a full sample in both windows: the
+        // observed window and the equal-length pre-apply baseline.
+        seed_canary_sample(
+            state,
+            &bot,
+            &outcome,
+            "observed",
+            applied_at.saturating_add(1_000),
+            applied_at.saturating_add(2_000),
+        )
+        .await?;
+        seed_canary_sample(
+            state,
+            &bot,
+            &outcome,
+            "baseline",
+            applied_at
+                .saturating_sub(CANARY_WINDOW_MS)
+                .saturating_add(1_000),
+            applied_at.saturating_sub(1_000),
+        )
+        .await?;
+    }
+    // The real canary processing runs with a controlled clock.
+    let settled_at = applied_at
+        .saturating_add(CANARY_WINDOW_MS)
+        .saturating_add(1_000);
+    process_canaries(state, &bot, &model_key, settled_at, true).await;
+    // The seeded runs are removed once the decision is recorded, so a later
+    // scenario on the same bot is not measured against this sample.
+    clear_canary_sample(state, &outcome).await?;
+    if outcome == "unmeasured" {
+        // An unmeasured window is extended once before it is settled, so the
+        // second pass runs after the extension window has closed.
+        process_canaries(
+            state,
+            &bot,
+            &model_key,
+            settled_at.saturating_add(CANARY_WINDOW_MS),
+            true,
+        )
+        .await;
+    }
+    let edits = state
+        .store
+        .list_memory_harness_edits(bot.id.clone(), 20)
+        .await
+        .map_err(|error| error.to_string())?;
+    let edit = edits
+        .iter()
+        .find(|row| row.candidate_id.as_deref() == Some(candidate.id.as_str()))
+        .ok_or_else(|| "The canary decision was not recorded.".to_owned())?;
+    Ok(json!({
+        "candidate_id": candidate.id,
+        "profile_id": profile.id,
+        "decision": edit.decision,
+        "canary_result": edit.canary_result,
+        "observed_outcome": edit.observed_outcome,
+        "evidence_json": edit.evidence_json,
+    }))
+}
+
+/// Remove the runs a scenario seeded.
+#[cfg(feature = "test-fixtures")]
+async fn clear_canary_sample(state: &AppState, scenario: &str) -> Result<(), String> {
+    let connection =
+        rusqlite::Connection::open(state.store.path()).map_err(|error| error.to_string())?;
+    connection
+        .execute(
+            "DELETE FROM runs WHERE id LIKE ?1",
+            rusqlite::params![format!("m022-canary-{scenario}-%")],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Seed the bounded production health sample the canary reads.
+///
+/// The rows are completed root-bot runs that carry only snapshot metadata,
+/// which is exactly what the canary sample query reads.
+#[cfg(feature = "test-fixtures")]
+async fn seed_canary_sample(
+    state: &AppState,
+    bot: &BotRecord,
+    scenario: &str,
+    window: &str,
+    from_ms: i64,
+    to_ms: i64,
+) -> Result<(), String> {
+    let agent_id = state
+        .store
+        .bot_root_agent(bot.id.clone())
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "The bot has no root agent.".to_owned())?;
+    let snapshot = json!({
+        "status": "ok",
+        "item_ids": ["canary-item"],
+        "rendered_bytes": 512,
+        "own_memory_bytes": 384,
+        "owner_context": { "status": "ok" },
+        "sections": [{ "section": "bot_memory", "truncated": false }],
+    })
+    .to_string();
+    let connection =
+        rusqlite::Connection::open(state.store.path()).map_err(|error| error.to_string())?;
+    let span = (to_ms - from_ms).max(1);
+    for index in 0..MIN_CANARY_SNAPSHOTS {
+        let id = format!("m022-canary-{scenario}-{window}-run-{index}");
+        let created_at_ms = from_ms + (span * index as i64) / MIN_CANARY_SNAPSHOTS as i64;
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO runs(id,conversation_id,branch_id,agent_id,model_connection_id,model_id,status,partial_text,created_at_ms,updated_at_ms,memory_snapshot_json)
+                 SELECT ?1,b.conversation_id,c.selected_branch_id,?2,?3,?4,'completed','',?5,?5,?6
+                 FROM bots b JOIN conversations c ON c.id=b.conversation_id WHERE b.id=?7",
+                rusqlite::params![
+                    id,
+                    agent_id,
+                    bot.model_connection_id.clone().unwrap_or_default(),
+                    bot.model_id.clone().unwrap_or_default(),
+                    created_at_ms,
+                    snapshot,
+                    bot.id,
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1050,6 +1387,136 @@ mod tests {
             })
             .unwrap(),
             expected
+        );
+    }
+
+    #[tokio::test]
+    async fn a_canary_decision_too_large_for_the_log_is_rendered_compacted() {
+        let directory = tempfile::tempdir().unwrap();
+        let providers = crate::ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .unwrap();
+        let store = eggui_store::Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let bot = store.create_bot(Some("Harness log".into())).await.unwrap();
+        // A settled canary decision carries the per-sample windows twice, so
+        // the row is larger than the bounded log on its own.
+        let window = |start_ms: i64| {
+            let sample: Vec<Value> = (0..20)
+                .map(|index| {
+                    json!([
+                        start_ms + index * 1000,
+                        true,
+                        "ok",
+                        1,
+                        512,
+                        384,
+                        "ok",
+                        false
+                    ])
+                })
+                .collect();
+            json!({
+                "start_ms": start_ms,
+                "end_ms": start_ms + 86_400_000,
+                "completed_runs": 20,
+                "snapshot_count": 20,
+                "snapshot_present_rate": 1.0,
+                "memory_omitted_rate": 0.0,
+                "zero_item_rate": 0.0,
+                "owner_context_failure_rate": 0.0,
+                "truncated_rate": 0.0,
+                "mean_rendered_bytes": 512.0,
+                "sample": sample,
+            })
+        };
+        let fixture = |role: &str, mrr: f64| {
+            json!({
+                "cases": 64,
+                "cost_tokens": 0,
+                "distribution": "two_relevance_heavy_distractors",
+                "evaluation_set": CANARY_EVALUATION_SET,
+                "hard_metrics": { "leakage": 0, "mrr@10": mrr, "recall@5": 1.0 },
+                "memory_retrieval_version": 4,
+                "model_key": "connection:model",
+                "profile": role,
+                "profile_id": role,
+                "provider_free": true,
+                "seed": "0x4d30313920261124",
+                "split": { "heldout_cases": 64, "training_cases": 16 },
+            })
+        };
+        let evidence = json!({
+            "canary": true,
+            "canary_evaluation_set": CANARY_EVALUATION_SET,
+            "shadow_evaluation_set": EVALUATION_SET,
+            "case_count": 64,
+            "seed": "0x4d30313920261124",
+            "decision": "passed",
+            "decision_reason": "no_health_or_fixture_regression",
+            "unmeasured_reason": Value::Null,
+            "sample_size": 20,
+            "regression_signals": [],
+            "observed_window": window(1_700_000_000_000),
+            "baseline_window": window(1_699_913_600_000),
+            "fixture": {
+                "base": fixture("base", 0.3333333333333332),
+                "candidate": fixture("candidate", 1.0),
+            },
+        })
+        .to_string();
+        let connection = rusqlite::Connection::open(store.path()).unwrap();
+        connection
+            .execute(
+                "INSERT INTO memory_harness_edits(id,bot_id,model_key,problem_key,rationale,predicted_outcome,observed_outcome,evaluation_context_json,evidence_json,decision,canary_result,created_at_ms,applied_at_ms,settled_at_ms)
+                 VALUES('edit-canary',?1,'connection:model','canary_health','Raised relevance weight.','MRR improves.','Held-out metrics passed.',?2,?2,'kept','passed',1700000000000,1700000000000,1700000000000)",
+                rusqlite::params![bot.id, evidence],
+            )
+            .unwrap();
+        drop(connection);
+
+        let state = AppState::new("127.0.0.1:1", providers, store.clone());
+        let response = owner_log(State(state), AxumPath(bot.id.clone())).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 16_384)
+            .await
+            .unwrap();
+        assert!(
+            bytes.len() <= OWNER_LOG_MAX_BYTES,
+            "the log stays byte-bounded, got {} bytes",
+            bytes.len()
+        );
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let decisions = body["decisions"].as_array().unwrap();
+        assert_eq!(decisions.len(), 1, "the decision is visible: {body}");
+        assert_eq!(decisions[0]["decision"], "kept");
+        assert_eq!(decisions[0]["canary_result"], "passed");
+        let rendered: Value =
+            serde_json::from_str(decisions[0]["evidence_json"].as_str().unwrap()).unwrap();
+        assert_eq!(rendered["observed_window"]["snapshot_count"], 20);
+        assert_eq!(
+            rendered["decision_reason"],
+            "no_health_or_fixture_regression"
+        );
+        assert!(
+            rendered["observed_window"].get("sample").is_none(),
+            "the per-sample arrays are dropped from the bounded log"
+        );
+        // The stored row keeps every sample, and the row itself is larger
+        // than the bounded log, so the log renders a compacted copy of it.
+        let stored = store
+            .list_memory_harness_edits(bot.id.clone(), 20)
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert!(stored[0].evidence_json.contains("sample"));
+        assert!(
+            !owner_log_fits(
+                &[],
+                &memory_harness::memory_harness_edit_dto(stored[0].clone())
+            ),
+            "the stored row must exceed the bounded log"
         );
     }
 

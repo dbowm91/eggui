@@ -1396,4 +1396,65 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[tokio::test]
+    async fn deleting_a_bot_whose_lead_owns_an_admitted_playbook_succeeds() {
+        let (_directory, store, root, agent) = fixture().await;
+        let bot_id = root.bot_id.clone().unwrap();
+        verified_task(&store, &agent, "baseline-result", r#"{"success":true}"#, 1).await;
+        verified_task(&store, &agent, "step-result-0", r#"{"success":true}"#, 2).await;
+        let draft = store
+            .create_agent_playbook_draft(
+                agent.id.clone(),
+                input_with_evidence(
+                    "Release playbook",
+                    vec!["check the signed package".into()],
+                    vec![
+                        evidence_ref("task_result", "baseline-result", None, None),
+                        evidence_ref(
+                            "task_result",
+                            "step-result-0",
+                            Some(0),
+                            Some(r#"{"success":true}"#),
+                        ),
+                    ],
+                ),
+                3,
+            )
+            .await
+            .unwrap();
+        let admitted = store
+            .admit_agent_playbook(draft.id.clone(), None, None, 4)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(admitted.admitted, "{}", admitted.reason);
+        let (run_count, _) = admission_run(&store, &draft.id).await;
+        assert_eq!(run_count, 1);
+
+        // The admission run must not block the bot's own deletion: a playbook
+        // that lives on an agent goes with the agent.
+        assert!(store.delete_bot(bot_id).await.unwrap());
+        let remaining = store
+            .call(|connection| {
+                let playbooks: i64 =
+                    connection.query_row("SELECT COUNT(*) FROM memory_playbooks", [], |row| {
+                        row.get(0)
+                    })?;
+                let runs: i64 = connection.query_row(
+                    "SELECT COUNT(*) FROM memory_playbook_runs",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let proposals: i64 = connection.query_row(
+                    "SELECT COUNT(*) FROM memory_playbook_proposals",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok((playbooks, runs, proposals))
+            })
+            .await
+            .unwrap();
+        assert_eq!(remaining, (0, 0, 0));
+    }
 }

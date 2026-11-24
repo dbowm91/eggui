@@ -68,7 +68,7 @@ pub use portable::{
     PortableTaskGroupCost, PortableTaskItem, TaskGroupArchive,
 };
 
-pub const SCHEMA_VERSION: i64 = 52;
+pub const SCHEMA_VERSION: i64 = 54;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -13481,6 +13481,18 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
                 "../migrations/0052_bot_memory_maintenance_visibility.sql"
             ))?;
             migrated = 52;
+        }
+        if migrated == 52 {
+            transaction.execute_batch(include_str!(
+                "../migrations/0053_canary_unmeasured_outcome.sql"
+            ))?;
+            migrated = 53;
+        }
+        if migrated == 53 {
+            transaction.execute_batch(include_str!(
+                "../migrations/0054_playbook_owner_cascade.sql"
+            ))?;
+            migrated = 54;
         }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(

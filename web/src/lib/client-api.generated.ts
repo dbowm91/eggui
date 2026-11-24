@@ -149,11 +149,28 @@ export type BotContextPreviewContextProfile = "chat" | "wake";
  */
 export type BotContextMemoryChannel = "bot" | "owner";
 /**
+ * Every section name the bot context composition can emit.
+ *
+ * Memory M024: this list is the contract, and the server builds its sections
+ * from these variants, so a section the composition can render is always a
+ * section a client can name. `team` (the root agent's own tree), `episodes`
+ * (Memory M016's hot/warm episode tail) and `harness_development` (the
+ * Memory M019 decision log) were emitted before the contract covered them.
+ *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "BotContextSectionName".
  */
 export type BotContextSectionName =
-  "summary" | "continuity" | "outcomes" | "tail" | "memory" | "bot_memory" | "procedures" | "owner_context";
+  | "summary"
+  | "continuity"
+  | "outcomes"
+  | "team"
+  | "bot_memory"
+  | "episodes"
+  | "owner_context"
+  | "procedures"
+  | "harness_development"
+  | "tail";
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "BotMcpAuditDecision".

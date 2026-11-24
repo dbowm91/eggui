@@ -1506,7 +1506,11 @@ fn app(state: AppState) -> Router {
     let router = router
         .route("/__test/stream", get(test_stream))
         .route("/__test/release", post(test_stream_release))
-        .route("/__test/wait-cancelled", get(test_stream_wait_cancelled));
+        .route("/__test/wait-cancelled", get(test_stream_wait_cancelled))
+        .route(
+            "/__test/memory-harness/canary",
+            post(test_memory_harness_canary),
+        );
     router
         .fallback(fallback)
         .layer(DefaultBodyLimit::max(JSON_REQUEST_LIMIT))
@@ -3075,6 +3079,32 @@ impl Drop for TestStreamDrop {
             .test_stream_cancel_count
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.0.test_stream_cancelled.notify_one();
+    }
+}
+
+/// Memory M022: a test-only route that seeds a canary scenario and runs the
+/// real canary processing, so the browser gate can see a settled canary row.
+#[cfg(feature = "test-fixtures")]
+#[derive(serde::Deserialize)]
+struct CanaryScenarioInput {
+    bot_id: String,
+    outcome: String,
+}
+
+#[cfg(feature = "test-fixtures")]
+async fn test_memory_harness_canary(
+    State(state): State<AppState>,
+    Json(input): Json<CanaryScenarioInput>,
+) -> Response {
+    match bots::memory_harness_development::seed_canary_scenario(
+        &state,
+        input.bot_id,
+        input.outcome,
+    )
+    .await
+    {
+        Ok(value) => Json(value).into_response(),
+        Err(message) => api_error(StatusCode::BAD_REQUEST, "canary_scenario_failed", &message),
     }
 }
 
@@ -34513,12 +34543,12 @@ mod tests {
         assert_eq!(payload["bot_id"], bot.id);
         assert_eq!(payload["context_profile"], "chat");
         assert_eq!(
-            payload["budget_bytes"].as_u64().unwrap(),
-            bots::context::CHAT_CONTEXT_MAX_BYTES as u64
+            payload["budget_bytes"].as_f64().unwrap(),
+            bots::context::CHAT_CONTEXT_MAX_BYTES as f64
         );
-        assert_eq!(payload["summary_version"], 1);
-        assert_eq!(payload["continuity_version"], 1);
-        assert_eq!(payload["tail_messages"], 5);
+        assert_eq!(payload["summary_version"].as_f64().unwrap(), 1.0);
+        assert_eq!(payload["continuity_version"].as_f64().unwrap(), 1.0);
+        assert_eq!(payload["tail_messages"].as_f64().unwrap(), 5.0);
         assert_eq!(payload["memory_items"].as_array().unwrap().len(), 1);
         assert_eq!(payload["memory_items"][0]["title"], "PREVIEW-MEMORY");
         let sections = payload["sections"].as_array().unwrap();
@@ -34537,8 +34567,8 @@ mod tests {
             ]
         );
         assert_eq!(
-            sections[4]["cap_bytes"].as_u64().unwrap(),
-            bots::context::CHAT_TAIL_MAX_BYTES as u64
+            sections[4]["cap_bytes"].as_f64().unwrap(),
+            bots::context::CHAT_TAIL_MAX_BYTES as f64
         );
         assert!(sections[0]["detail"].as_str().unwrap().contains("v1"));
         assert!(
@@ -34604,8 +34634,8 @@ mod tests {
         let run_composed = composed_system_message(&run_messages);
         let run_text = run_composed.content.as_str().unwrap();
         assert_eq!(
-            run_text.len() as u64,
-            payload["total_bytes"].as_u64().unwrap()
+            run_text.len() as f64,
+            payload["total_bytes"].as_f64().unwrap()
         );
         let run_build = bots::context::build_bot_context(
             &state.store,
@@ -34620,8 +34650,25 @@ mod tests {
         )
         .await;
         assert_eq!(run_build.rendered, run_text);
+        // The composition counts bytes and the client contract carries them
+        // as JSON numbers, so the two are compared field by field.
         let run_sections = serde_json::to_value(&run_build.sections).unwrap();
-        assert_eq!(run_sections, payload["sections"]);
+        let run_sections = run_sections.as_array().unwrap();
+        let served_sections = payload["sections"].as_array().unwrap();
+        assert_eq!(run_sections.len(), served_sections.len());
+        for (built, served) in run_sections.iter().zip(served_sections) {
+            assert_eq!(built["section"], served["section"]);
+            assert_eq!(
+                built["bytes"].as_f64().unwrap(),
+                served["bytes"].as_f64().unwrap()
+            );
+            assert_eq!(
+                built["cap_bytes"].as_f64().unwrap(),
+                served["cap_bytes"].as_f64().unwrap()
+            );
+            assert_eq!(built["truncated"], served["truncated"]);
+            assert_eq!(built["detail"], served["detail"]);
+        }
         assert_eq!(run_messages.last().unwrap().role, "user");
         assert_eq!(
             run_messages.last().unwrap().content.as_str(),
@@ -34731,8 +34778,8 @@ mod tests {
         let payload = response_json(response).await;
         assert_eq!(payload["context_profile"], "wake");
         assert_eq!(
-            payload["budget_bytes"].as_u64().unwrap(),
-            bots::context::BOT_CONTEXT_MAX_BYTES as u64
+            payload["budget_bytes"].as_f64().unwrap(),
+            bots::context::BOT_CONTEXT_MAX_BYTES as f64
         );
         let sections = payload["sections"].as_array().unwrap();
         assert_eq!(
@@ -34813,8 +34860,8 @@ mod tests {
         let with = response_json(with).await;
         assert_eq!(with["context_profile"], "chat");
         assert_eq!(
-            with["tail_messages"].as_u64().unwrap() + 1,
-            without["tail_messages"].as_u64().unwrap(),
+            with["tail_messages"].as_f64().unwrap() + 1.0,
+            without["tail_messages"].as_f64().unwrap(),
             "the pending message leaves the tail"
         );
 

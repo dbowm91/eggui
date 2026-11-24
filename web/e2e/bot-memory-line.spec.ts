@@ -1,6 +1,7 @@
 import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import { mockProviderUrl } from './test-config';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = 'http://127.0.0.1:' + port;
@@ -50,6 +51,15 @@ async function createBot(request: APIRequestContext, name: string): Promise<BotR
   return await response.json() as BotRecord;
 }
 
+async function createConnection(request: APIRequestContext): Promise<{ id: string; name: string }> {
+  const response = await request.post('/api/v1/connections', {
+    headers,
+    data: { name: 'M022 mock ' + Date.now(), base_url: mockProviderUrl }
+  });
+  expect(response.status()).toBe(201);
+  return await response.json() as { id: string; name: string };
+}
+
 async function pauseBot(request: APIRequestContext, botId: string): Promise<void> {
   const response = await request.post('/api/v1/bots/' + botId + '/pause', {
     headers: { Origin: origin }
@@ -71,6 +81,44 @@ async function rootAgent(request: APIRequestContext, botId: string): Promise<Age
   const root = roots.find(agent => agent.bot_id === botId);
   expect(root, 'bot root agent should exist').toBeDefined();
   return root!;
+}
+
+// M027: a stored task result that admission can resolve is `done` and
+// `verified`. The owner waiver is the public path that marks one, so the
+// browser gate can build the evidence a playbook needs without a fixture.
+async function verifiedTaskResult(
+  request: APIRequestContext,
+  groupId: string,
+  agentId: string,
+  title: string,
+  result: string
+): Promise<string> {
+  const created = await request.post('/api/v1/task-groups/' + groupId + '/items', {
+    headers,
+    data: {
+      title,
+      goal: title,
+      acceptance: title,
+      assignee_agent_id: agentId,
+      budget_tokens: 100
+    }
+  });
+  expect(created.status()).toBe(201);
+  const id = ((await created.json()) as { id: string }).id;
+  const patched = await request.patch('/api/v1/task-items/' + id, {
+    headers,
+    data: { result_json: result }
+  });
+  expect(patched.status()).toBe(200);
+  const waived = await request.post('/api/v1/task-items/' + id + '/waive', {
+    headers,
+    data: { notes: 'M027 browser gate fixture.' }
+  });
+  expect(waived.ok(), await waived.text()).toBe(true);
+  const item = (await waived.json()) as { state: string; verification: string };
+  expect(item.state).toBe('done');
+  expect(item.verification).toBe('verified');
+  return id;
 }
 
 test('M025 Memory shows the empty maintenance state and saves bounded quota edits', async ({ page, request }) => {
@@ -188,6 +236,153 @@ test('M027 Playbooks renders partially mapped and legacy drafts without promotin
   await mkdir(evidence027, { recursive: true });
   await playbooks.scrollIntoViewIfNeeded();
   await page.screenshot({ path: resolve(evidence027, '01-playbook-draft-step-evidence.png'), fullPage: false });
+});
+
+test('M027 Playbooks admits a draft on per-step evidence and a distinct baseline', async ({ page, request }) => {
+  const bot = await createBot(request, 'M027 admission bot');
+  const root = await rootAgent(request, bot.id);
+
+  // A task group is led by a lead agent, and a stored result is only
+  // resolvable for the agent that owns it, so the lead owns the evidence and
+  // the playbook it supports.
+  const leadResponse = await request.post('/api/v1/agents', {
+    headers,
+    data: {
+      parent_agent_id: root.id,
+      kind: 'lead',
+      lifetime: 'persistent',
+      name: 'M027 lead',
+      slot_budget: 2,
+      daily_token_budget: 1000
+    }
+  });
+  expect(leadResponse.status(), await leadResponse.text()).toBe(201);
+  const lead = (await leadResponse.json()) as { id: string };
+
+  // The without-candidate baseline is a stored, verified task result that
+  // carries no step mapping. The step evidence is a second, distinct stored
+  // result mapped to step 1 with the outcome it must carry.
+  const group = await request.post('/api/v1/task-groups', {
+    headers,
+    data: {
+      lead_agent_id: lead.id,
+      title: 'M027 release check',
+      goal: 'Verify the signed release package.',
+      priority: 3,
+      budget_tokens: 1000
+    }
+  });
+  expect(group.status(), await group.text()).toBe(201);
+  const groupId = ((await group.json()) as { id: string }).id;
+
+  const baselineId = await verifiedTaskResult(request, groupId, lead.id, 'M027 baseline result', '{"success":true}');
+  const stepId = await verifiedTaskResult(request, groupId, lead.id, 'M027 step result', '{"success":true}');
+
+  const created = await request.post('/api/v1/agents/' + lead.id + '/playbooks', {
+    headers,
+    data: {
+      name: 'M027 admitted playbook',
+      goal: 'Verify the signed release package.',
+      preconditions: ['package is ready'],
+      steps: ['Check the signed package result.'],
+      evidence: [
+        { kind: 'task_result', id: baselineId },
+        { kind: 'task_result', id: stepId, step: 0, expected: '{"success":true}' }
+      ]
+    }
+  });
+  expect(created.status(), await created.text()).toBe(201);
+  const playbook = (await created.json()) as { id: string; status: string };
+  expect(playbook.status).toBe('draft');
+
+  const admission = await request.post('/api/v1/playbooks/' + playbook.id + '/admit', {
+    headers,
+    data: {}
+  });
+  expect(admission.ok(), await admission.text()).toBe(true);
+  const result = (await admission.json()) as {
+    admitted: boolean;
+    reason: string;
+    steps_total: number;
+    steps_mapped: number;
+    steps_unmapped: number;
+    first_missing_step: number | null;
+    fixture_id: string | null;
+    playbook: { status: string; replay_result: Record<string, unknown> };
+  };
+  expect(result.admitted).toBe(true);
+  expect(result.reason).toBe('admitted');
+  expect(result.steps_total).toBe(1);
+  expect(result.steps_mapped).toBe(1);
+  expect(result.steps_unmapped).toBe(0);
+  expect(result.first_missing_step).toBeNull();
+  expect(result.fixture_id).toBe(baselineId);
+  expect(result.playbook.status).toBe('active');
+  // The admission is stored evidence, not an execution.
+  expect(result.playbook.replay_result.provider_called).toBe(false);
+  expect(result.playbook.replay_result.executed).toBe(false);
+  expect(result.playbook.replay_result.method).toBe('per_step_stored_evidence_v1');
+
+  await page.goto('/#/agents/' + lead.id);
+  const agentMemory = page.getByRole('region', { name: 'Agent memory' });
+  await expect(agentMemory).toBeVisible();
+  const playbooks = agentMemory.getByRole('region', { name: 'Playbooks' });
+  await expect(playbooks).toBeVisible();
+  const card = playbooks.locator('.playbook-card').filter({ hasText: 'M027 admitted playbook' });
+  await expect(card).toContainText('active');
+  await expect(card).toContainText('1 of 1 steps have stored evidence.');
+  await expect(card).not.toContainText('Not yet admitted');
+  await expect(card).toContainText('Successes: 1');
+  await mkdir(evidence027, { recursive: true });
+  await playbooks.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: resolve(evidence027, '02-playbook-admitted.png'), fullPage: false });
+});
+
+test('M022 Harness records a passed, a reverted and an unmeasured canary row', async ({ page, request }) => {
+  // A passed window keeps the candidate; a regression reverts it; an
+  // unmeasured window is kept after its one extension. Each scenario runs on
+  // its own bot, because the owner decision log is byte-bounded and one log
+  // cannot carry three full canary samples.
+  const scenarios = [
+    { outcome: 'passed', canary: 'passed', decision: 'kept' },
+    { outcome: 'regressed', canary: 'regressed', decision: 'reverted' },
+    { outcome: 'unmeasured', canary: 'unmeasured', decision: 'kept' }
+  ];
+  await mkdir(evidence022, { recursive: true });
+  for (const scenario of scenarios) {
+    const scenarioBot = await createBot(request, 'M022 canary ' + scenario.outcome);
+    const scenarioConnection = await createConnection(request);
+    const scenarioBound = await request.patch('/api/v1/bots/' + scenarioBot.id, {
+      headers,
+      data: { model_connection_id: scenarioConnection.id, model_id: 'bot-model' }
+    });
+    expect(scenarioBound.status(), await scenarioBound.text()).toBe(200);
+    const response = await request.post('/__test/memory-harness/canary', {
+      headers,
+      data: { bot_id: scenarioBot.id, outcome: scenario.outcome }
+    });
+    expect(response.ok(), await response.text()).toBe(true);
+    const result = await response.json() as { decision: string; canary_result: string };
+    expect(result.canary_result).toBe(scenario.canary);
+    expect(result.decision).toBe(scenario.decision);
+
+    await page.goto('/#/settings');
+    const scenarioMemory = page.locator('[data-bot-memory="' + scenarioBot.id + '"]');
+    await expect(scenarioMemory).toBeVisible();
+    await scenarioMemory.getByRole('button', { name: 'Show memory for ' + scenarioBot.name }).click();
+    const harness = scenarioMemory.locator('[data-memory-harness="' + scenarioBot.id + '"]');
+    await expect(harness).toBeVisible();
+    await expect(harness).toContainText('Canary ' + scenario.canary);
+    await expect(harness).toContainText(scenario.decision + ' · ' + scenario.canary);
+    if (scenario.outcome === 'unmeasured') {
+      await expect(harness).toContainText('Unmeasured: fewer_than_20_snapshots');
+    }
+    await harness.scrollIntoViewIfNeeded();
+    await page.screenshot({
+      path: resolve(evidence022, '02-harness-canary-' + scenario.outcome + '.png'),
+      fullPage: false
+    });
+  }
 });
 
 test('M022 Harness exposes the empty decision state before a canary window exists', async ({ page, request }) => {

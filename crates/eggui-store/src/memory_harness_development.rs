@@ -1182,6 +1182,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unmeasured_canary_is_kept_and_records_its_outcome() {
+        // Memory M022: a window whose production sample cannot be measured is
+        // kept, not reverted, and the edit says `unmeasured` so the owner can
+        // see that the window was never measured.
+        let (_directory, store, bot_id, _baseline_id, profile_id, candidate_id, memory_before) =
+            applied_canary_fixture().await;
+        assert!(
+            store
+                .settle_memory_harness_canary(
+                    candidate_id,
+                    "Production health sample remained unmeasured after its one extension; profile kept."
+                        .into(),
+                    r#"{"decision":"unmeasured","unmeasured_reason":"fewer_than_20_snapshots"}"#
+                        .into(),
+                    false,
+                    200,
+                )
+                .await
+                .unwrap()
+        );
+        let settings = store
+            .bot_memory_harness(bot_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            settings.active_profile_id.as_deref(),
+            Some(profile_id.as_str()),
+            "an unmeasured window keeps the overlay"
+        );
+        let profile = store
+            .memory_harness_profile(profile_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(profile.status, "active");
+        let edit = store
+            .list_memory_harness_edits(bot_id.clone(), 1)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(edit.decision, "kept");
+        assert_eq!(edit.canary_result.as_deref(), Some("unmeasured"));
+        assert_eq!(
+            store.memory_item(memory_before.id.clone()).await.unwrap(),
+            Some(memory_before)
+        );
+    }
+
+    #[tokio::test]
     async fn memory_harness_canary_reverts_a_regression_to_the_previous_overlay() {
         let (_directory, store, bot_id, baseline_id, profile_id, candidate_id, memory_before) =
             applied_canary_fixture().await;
