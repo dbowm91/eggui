@@ -564,6 +564,40 @@ pub(super) fn insert_task_episode(
     )
 }
 
+fn bot_wake_tool_labels(
+    transaction: &Transaction<'_>,
+    run_id: &str,
+) -> rusqlite::Result<Vec<String>> {
+    const MAX_LABELS_PER_RUN: usize = 3;
+    let mut statement = transaction.prepare(
+        "SELECT json_extract(event_json,'$.event.label') FROM run_events
+         WHERE run_id=?1 AND json_extract(event_json,'$.event.type')='tool_activity'
+         ORDER BY sequence",
+    )?;
+    let mut labels = Vec::new();
+    for row in statement.query_map([run_id], |row| row.get::<_, Option<String>>(0))? {
+        let Some(label) = row?.map(|label| label.trim().to_owned()) else {
+            continue;
+        };
+        if label.is_empty() || labels.contains(&label) {
+            continue;
+        }
+        labels.push(label);
+        if labels.len() == MAX_LABELS_PER_RUN {
+            break;
+        }
+    }
+    Ok(labels)
+}
+
+fn render_bot_wake_tool_labels(labels: rusqlite::Result<Vec<String>>) -> String {
+    match labels {
+        Ok(labels) if labels.is_empty() => "Tools: none recorded.".into(),
+        Ok(labels) => format!("Tools: {}.", bounded_text(&labels.join(", "), 120)),
+        Err(_) => "Tools: not recorded.".into(),
+    }
+}
+
 /// Memory M016: one deterministic episode for a completed bot wake.
 ///
 /// The episode is written in the wake's terminal transaction, so a crash leaves
@@ -621,11 +655,16 @@ pub(super) fn insert_bot_wake_episode(
         )
         .unwrap_or(0);
     let title = format!("Wake: {}", bounded_text(reason.trim(), 180));
+    let tools = match run_id.as_deref() {
+        Some(run_id) => render_bot_wake_tool_labels(bot_wake_tool_labels(transaction, run_id)),
+        None => "Tools: not recorded.".into(),
+    };
     let summary = format!(
-        "Wake completed. Trigger: {}. Reason: {}. Outcome: {}. Tools: not recorded. Tokens: {}.",
+        "Wake completed. Trigger: {}. Reason: {}. Outcome: {}. {} Tokens: {}.",
         bounded_text(trigger.trim(), 40),
         bounded_text(reason.trim(), 600),
         state,
+        tools,
         tokens
     );
     insert_agent_episode(
@@ -1474,5 +1513,163 @@ mod tests {
         assert_eq!(bundle.episodes[0].title, "Quarterly report");
         assert_eq!(bundle.nodes.len(), 1);
         assert_eq!(bundle.nodes[0].level, 2);
+    }
+
+    async fn begin_wake_run(store: &Store, conversation_id: &str) -> String {
+        store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: conversation_id.into(),
+                user_content: "Wake episode test".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: "test-connection".into(),
+                model_id: "test-model".into(),
+            })
+            .await
+            .unwrap()
+            .run
+            .id
+    }
+
+    async fn insert_completed_bot_wake(
+        store: &Store,
+        bot_id: &str,
+        run_id: &str,
+        wake_id: &str,
+        reason: &str,
+        labels: &[&str],
+    ) -> bool {
+        let bot_id = bot_id.to_owned();
+        let run_id = run_id.to_owned();
+        let wake_id = wake_id.to_owned();
+        let reason = reason.to_owned();
+        let labels = labels
+            .iter()
+            .map(|label| label.to_string())
+            .collect::<Vec<_>>();
+        store
+            .call(move |connection| {
+                let transaction =
+                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                transaction.execute(
+                    "INSERT INTO bot_wakes
+                       (id,bot_id,trigger,reason,state,scheduled_for_ms,started_at_ms,
+                        finished_at_ms,run_id,created_at_ms)
+                     VALUES(?1,?2,'manual',?3,'completed',1,2,3,?4,1)",
+                    params![wake_id, bot_id, reason, run_id],
+                )?;
+                for (index, label) in labels.iter().enumerate() {
+                    let event_json = serde_json::json!({
+                        "event": {"type": "tool_activity", "label": label}
+                    })
+                    .to_string();
+                    transaction.execute(
+                        "INSERT INTO run_events
+                           (run_id,sequence,version,event_json,terminal,created_at_ms)
+                         VALUES(?1,?2,1,?3,0,4)",
+                        params![run_id, index as i64 + 1, event_json],
+                    )?;
+                }
+                let inserted = insert_bot_wake_episode(&transaction, &wake_id, 5)?;
+                transaction.commit()?;
+                Ok(inserted)
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn completed_bot_wake_records_deduplicated_tools_and_a_bounded_summary() {
+        let (_directory, store, root, lead, _ephemeral) = agents().await;
+        let bot_id = root.bot_id.clone().unwrap();
+        let run_id = begin_wake_run(&store, lead.conversation_id.as_deref().unwrap()).await;
+        let reason = "é".repeat(2000);
+        assert!(
+            insert_completed_bot_wake(
+                &store,
+                &bot_id,
+                &run_id,
+                "wake-tools",
+                &reason,
+                &[
+                    " web search ",
+                    "workspace read",
+                    "web search",
+                    "workspace write",
+                    "shell"
+                ],
+            )
+            .await
+        );
+        let episode = store
+            .bot_memory_episodes(bot_id, None, 20)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|episode| episode.id == format!("episode:{}:wake:wake-tools", root.id))
+            .unwrap();
+        assert!(
+            episode
+                .summary
+                .contains("Tools: web search, workspace read, workspace write.")
+        );
+        assert!(!episode.summary.contains("shell"));
+        assert!(episode.summary.contains("Trigger: manual."));
+        assert!(
+            episode
+                .summary
+                .contains(&format!("Reason: {}.", bounded_text(&reason, 600)))
+        );
+        assert!(episode.summary.contains("Outcome: completed."));
+        assert!(episode.summary.contains("Tokens: 0."));
+        assert!(episode.summary.len() <= 4096);
+    }
+
+    #[tokio::test]
+    async fn completed_bot_wake_without_tool_activity_says_none_recorded() {
+        let (_directory, store, root, lead, _ephemeral) = agents().await;
+        let bot_id = root.bot_id.clone().unwrap();
+        let run_id = begin_wake_run(&store, lead.conversation_id.as_deref().unwrap()).await;
+        assert!(
+            insert_completed_bot_wake(
+                &store,
+                &bot_id,
+                &run_id,
+                "wake-no-tools",
+                "A quiet wake",
+                &[]
+            )
+            .await
+        );
+        let episode = store
+            .bot_memory_episodes(bot_id, None, 20)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|episode| episode.id.ends_with(":wake:wake-no-tools"))
+            .unwrap();
+        assert!(episode.summary.contains("Tools: none recorded."));
+    }
+
+    #[test]
+    fn wake_tool_label_text_is_capped_at_120_bytes() {
+        let rendered = render_bot_wake_tool_labels(Ok(vec!["é".repeat(80)]));
+        let text = rendered
+            .strip_prefix("Tools: ")
+            .unwrap()
+            .strip_suffix('.')
+            .unwrap();
+        assert_eq!(text.len(), 120);
+        assert_eq!(text, "é".repeat(60));
+    }
+
+    #[test]
+    fn wake_tool_label_query_errors_render_not_recorded() {
+        assert_eq!(
+            render_bot_wake_tool_labels(Err(rusqlite::Error::InvalidQuery)),
+            "Tools: not recorded."
+        );
     }
 }

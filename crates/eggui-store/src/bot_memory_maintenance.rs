@@ -32,6 +32,7 @@ pub struct BotMemoryEpisodeRecord {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BotMemoryMaintenanceOutcome {
     pub bot_id: String,
+    pub ran_at_ms: i64,
     pub items: i64,
     pub episodes: i64,
     pub nodes: i64,
@@ -94,6 +95,39 @@ fn protected_episode_ids(
     Ok(ids)
 }
 
+fn upsert_bot_memory_maintenance(
+    tx: &rusqlite::Transaction<'_>,
+    outcome: &BotMemoryMaintenanceOutcome,
+    updated_at_ms: i64,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO bot_memory_maintenance
+           (bot_id,ran_at_ms,items,episodes,nodes,bytes,rollups,demoted_episodes,
+            demoted_nodes,quota_exceeded,updated_at_ms)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+         ON CONFLICT(bot_id) DO UPDATE SET ran_at_ms=excluded.ran_at_ms,
+           items=excluded.items,episodes=excluded.episodes,nodes=excluded.nodes,
+           bytes=excluded.bytes,rollups=excluded.rollups,
+           demoted_episodes=excluded.demoted_episodes,
+           demoted_nodes=excluded.demoted_nodes,quota_exceeded=excluded.quota_exceeded,
+           updated_at_ms=excluded.updated_at_ms",
+        params![
+            outcome.bot_id,
+            outcome.ran_at_ms,
+            outcome.items,
+            outcome.episodes,
+            outcome.nodes,
+            outcome.bytes,
+            outcome.rollups,
+            outcome.demoted_episodes,
+            outcome.demoted_nodes,
+            if outcome.quota_exceeded { 1i64 } else { 0i64 },
+            updated_at_ms,
+        ],
+    )?;
+    Ok(())
+}
+
 impl Store {
     /// Run one bounded rollup and quota pass for a bot. The caller holds the
     /// five-minute maintenance cadence; a concurrent pass serializes on the
@@ -108,6 +142,7 @@ impl Store {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut outcome = BotMemoryMaintenanceOutcome {
                 bot_id: bot_id.clone(),
+                ran_at_ms: now,
                 ..Default::default()
             };
             let agent = tx
@@ -122,6 +157,8 @@ impl Store {
                 )
                 .optional()?;
             let Some((agent_id, Some(folder_id))) = agent else {
+                upsert_bot_memory_maintenance(&tx, &outcome, now)?;
+                tx.commit()?;
                 return Ok(outcome);
             };
 
@@ -283,8 +320,42 @@ impl Store {
                 || eligible_episodes > policy.quota_episodes
                 || eligible_nodes > policy.quota_nodes
                 || eligible_bytes > policy.quota_bytes;
+            upsert_bot_memory_maintenance(&tx, &outcome, now)?;
             tx.commit()?;
             Ok(outcome)
+        })
+        .await
+    }
+
+    /// Return the most recent committed maintenance outcome for a bot.
+    pub async fn bot_memory_maintenance_outcome(
+        &self,
+        bot_id: String,
+    ) -> Result<Option<BotMemoryMaintenanceOutcome>, StoreError> {
+        self.call(move |connection| {
+            connection
+                .query_row(
+                    "SELECT bot_id,ran_at_ms,items,episodes,nodes,bytes,rollups,
+                            demoted_episodes,demoted_nodes,quota_exceeded
+                     FROM bot_memory_maintenance WHERE bot_id=?1",
+                    [bot_id],
+                    |row| {
+                        Ok(BotMemoryMaintenanceOutcome {
+                            bot_id: row.get(0)?,
+                            ran_at_ms: row.get(1)?,
+                            items: row.get(2)?,
+                            episodes: row.get(3)?,
+                            nodes: row.get(4)?,
+                            bytes: row.get(5)?,
+                            rollups: row.get(6)?,
+                            demoted_episodes: row.get(7)?,
+                            demoted_nodes: row.get(8)?,
+                            quota_exceeded: row.get::<_, i64>(9)? != 0,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(Into::into)
         })
         .await
     }
@@ -359,5 +430,74 @@ impl Store {
             Ok((episodes, nodes))
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn maintenance_outcomes_upsert_and_rollback_with_the_pass() {
+        let directory = tempdir().unwrap();
+        let store = Store::open(directory.path().join("maintenance.sqlite"))
+            .await
+            .unwrap();
+        let bot = store
+            .create_bot(Some("Maintenance outcome".into()))
+            .await
+            .unwrap();
+        let first = store
+            .run_bot_memory_maintenance(bot.id.clone(), 1_000)
+            .await
+            .unwrap();
+        assert_eq!(first.ran_at_ms, 1_000);
+        assert_eq!(
+            store
+                .bot_memory_maintenance_outcome(bot.id.clone())
+                .await
+                .unwrap(),
+            Some(first)
+        );
+
+        let second = store
+            .run_bot_memory_maintenance(bot.id.clone(), 2_000)
+            .await
+            .unwrap();
+        assert_eq!(second.ran_at_ms, 2_000);
+        assert_eq!(
+            store.bot_memory_maintenance_outcome(bot.id).await.unwrap(),
+            Some(second)
+        );
+
+        let rollback_bot = store
+            .create_bot(Some("Rolled back outcome".into()))
+            .await
+            .unwrap();
+        store
+            .call(|connection| {
+                connection.execute_batch(
+                    "CREATE TRIGGER fail_bot_memory_maintenance_insert
+                     BEFORE INSERT ON bot_memory_maintenance
+                     BEGIN SELECT RAISE(ABORT,'injected outcome failure'); END;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(
+            store
+                .run_bot_memory_maintenance(rollback_bot.id.clone(), 3_000)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .bot_memory_maintenance_outcome(rollback_bot.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

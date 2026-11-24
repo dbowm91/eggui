@@ -64,7 +64,7 @@ pub use portable::{
     PortableTaskGroupCost, PortableTaskItem, TaskGroupArchive,
 };
 
-pub const SCHEMA_VERSION: i64 = 51;
+pub const SCHEMA_VERSION: i64 = 52;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -13453,6 +13453,12 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
         if migrated == 50 {
             transaction.execute_batch(include_str!("../migrations/0051_memory_playbooks.sql"))?;
             migrated = 51;
+        }
+        if migrated == 51 {
+            transaction.execute_batch(include_str!(
+                "../migrations/0052_bot_memory_maintenance_visibility.sql"
+            ))?;
+            migrated = 52;
         }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
