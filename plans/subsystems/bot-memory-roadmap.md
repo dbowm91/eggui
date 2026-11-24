@@ -3,7 +3,8 @@
 Status: **implemented**, 2026-11-24, schema 51.
 [ADR-0031](../adrs/ADR-0031-long-running-bot-memory-and-bounded-harness-self-improvement.md)
 authorizes the M015–M021 line. All seven milestones are implemented; closure
-records and the browser gates remain pending.
+records and the browser gates remain pending. A 2026-11-24 gap review added six
+corrective plans, M022–M027, which are ready.
 Research:
 [2026-11-23 long-running bot memory](../research/2026-11-23-long-running-bot-memory-and-self-improving-harness.md).
 
@@ -73,6 +74,25 @@ service, a shared team memory, a retrieval-version change or a new model.
 The schema numbers are planning placeholders. The implementation order in the
 global migration ladder is fixed when the first plan is promoted; later plans
 take the next free number and do not renumber earlier ones.
+
+## Corrective follow-ups (2026-11-24)
+
+A post-commit review of the schema-51 line found six gaps. These plans are the
+closure blockers for M019–M021; none changes the retrieval version, adds a
+provider call or authorizes M014. Evidence: [gap review](../research/2026-11-24-memory-line-gap-review.md).
+
+| Plan | Gap | Class | Status | Schema | Depends on |
+|---|---|---|---|---|---|
+| [M022](../implementation/memory/022-canary-observation-and-fail-closed-rollback.md) | Independent canary and fail-closed rollback | correctness | ready | none | M019, M018 |
+| [M023](../implementation/memory/023-memory-write-path-under-agent-grants.md) | Mode and final tool set agree | correctness | ready | none | M021 |
+| [M024](../implementation/memory/024-client-contract-coverage-for-bot-memory.md) | Typed policy, episode and harness DTOs | contract | ready | none | M016, M018, ADR-0029 |
+| [M025](../implementation/memory/025-episode-fidelity-and-maintenance-visibility.md) | Tool labels and maintenance outcome | quality | ready | 52 (additive) | M016 |
+| [M026](../implementation/memory/026-store-boundary-validation-for-harness-and-policy.md) | Shared config/policy validation | hardening | ready | none | M016, M018 |
+| [M027](../implementation/memory/027-playbook-replay-admission-v2.md) | Per-step evidence and outcome comparison | correctness | ready | none | M020 |
+
+M022 and M025 should land before the M015–M021 closure records, because they
+change the canary and maintenance evidence those records must cite. M024 and
+M025 share the policy DTO; M024 defines it and M025 adds `last_maintenance`.
 
 ## Milestones
 
