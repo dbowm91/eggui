@@ -1772,6 +1772,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_superseded_canary_settles_without_moving_the_newer_active_profile() {
+        let (_directory, _state, store, bot, stale_candidate, stale_profile) =
+            applied_canary_fixture().await;
+        let model_key = "connection:model";
+        let stale_config = store
+            .memory_harness_profile(stale_profile.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .config_json;
+        let newer_profile = store
+            .create_automated_memory_harness_profile(
+                "canary-superseding-candidate".into(),
+                model_key.into(),
+                stale_profile.clone(),
+                stale_config.clone(),
+                110,
+            )
+            .await
+            .unwrap();
+        let newer_candidate = store
+            .create_memory_harness_candidate(
+                bot.id.clone(),
+                stale_profile.clone(),
+                stale_config,
+                model_key.into(),
+                None,
+                "canary_supersede".into(),
+                "A newer candidate applies while the first is still in its window.".into(),
+                "The newer overlay is the active one.".into(),
+                111,
+                20_000,
+            )
+            .await
+            .unwrap();
+        let newer_run = store
+            .create_memory_harness_run(
+                newer_profile.id.clone(),
+                Some(bot.id.clone()),
+                model_key.into(),
+                "shadow".into(),
+                112,
+                112,
+                112,
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .mark_memory_harness_candidate_evaluating(
+                    newer_candidate.id.clone(),
+                    newer_run.id.clone()
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .finish_memory_harness_run(newer_run.id.clone(), "{}".into(), "completed".into(), 0)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .apply_memory_harness_candidate(
+                    bot.id.clone(),
+                    newer_candidate.id.clone(),
+                    newer_profile.id.clone(),
+                    newer_run.id,
+                    model_key.into(),
+                    113,
+                    116,
+                )
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // The older canary closes after being superseded. It did not regress, so
+        // it settles as kept and must leave the newer overlay in place.
+        assert!(
+            store
+                .settle_memory_harness_canary(
+                    stale_candidate.clone(),
+                    "The superseded window did not regress.".into(),
+                    r#"{"decision":"passed"}"#.into(),
+                    false,
+                    108,
+                )
+                .await
+                .unwrap()
+        );
+        let settings = store
+            .bot_memory_harness(bot.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            settings.active_profile_id.as_deref(),
+            Some(newer_profile.id.as_str()),
+            "a superseded canary must not move the active pointer"
+        );
+        let stale_edit = store
+            .list_memory_harness_edits(bot.id, 20)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|edit| edit.candidate_id.as_deref() == Some(stale_candidate.as_str()))
+            .expect("the superseded edit stays visible");
+        assert_eq!(stale_edit.decision, "kept");
+        assert_eq!(stale_edit.canary_result.as_deref(), Some("passed"));
+    }
+
+    #[tokio::test]
     async fn canary_reverts_immediately_after_model_change_or_global_disable() {
         let (_directory, state, store, bot, _candidate_id, profile_id) =
             applied_canary_fixture().await;

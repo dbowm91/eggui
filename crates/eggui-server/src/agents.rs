@@ -2268,7 +2268,11 @@ pub(crate) async fn build_agent_context(
             serde_json::to_string(&notes).unwrap_or_default()
         ));
     }
-    if agent.lifetime == "persistent" && agent.state == "active" && agent.superseded_by.is_none() {
+    if agent.lifetime == "persistent"
+        && agent.state == "active"
+        && agent.superseded_by.is_none()
+        && state.store.memory_enabled().await.unwrap_or(false)
+    {
         // Rank the agent's own folder against the work it is doing now. The
         // current item, the wake that started the run and the agent's name are
         // the whole query: no sibling, parent or global folder is read unless

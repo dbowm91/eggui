@@ -426,8 +426,10 @@ impl Store {
                         with_outcome="success";
                         // The without-candidate baseline is the stored task result that
                         // carries no step mapping. A step-mapped result is the "with"
-                        // evidence, so it can never stand in for the baseline.
-                        let baseline_ref=p.evidence.iter().find(|reference|reference.kind=="task_result"&&reference.step.is_none());
+                        // evidence, so it can never stand in for the baseline, and the
+                        // same stored row may not be submitted twice under both roles.
+                        let baseline_ref=p.evidence.iter().find(|reference|reference.kind=="task_result"&&reference.step.is_none())
+                            .filter(|baseline|!p.evidence.iter().any(|reference|reference.kind=="task_result"&&reference.step.is_some()&&reference.id==baseline.id));
                         let baseline=if let Some(reference)=baseline_ref {
                             match evidence_text(&tx,&p.agent_id,&p.folder_id,std::slice::from_ref(reference),false) {
                                 Ok(mut resolved)=>resolved.pop().map(|(_,body)|body),
@@ -494,10 +496,24 @@ impl Store {
         evidence: Vec<PlaybookEvidenceRef>,
         now: i64,
     ) -> Result<Option<PlaybookRun>, StoreError> {
+        // `evidence_json` is capped at 8192 characters by its column CHECK, so
+        // the serialized payload is validated here instead of failing the insert
+        // and surfacing as a server error.
+        let Ok(evidence_json) = serde_json::to_string(&evidence) else {
+            return Err(StoreError(PLAYBOOK_INVALID.into()));
+        };
         if !["success", "failure", "partial"].contains(&outcome.as_str())
             || run_id.is_empty()
             || run_id.len() > 240
             || evidence.len() > 16
+            || evidence_json.len() > 8192
+            || evidence.iter().any(|e| {
+                e.id.trim().is_empty()
+                    || e.id.len() > 240
+                    || e.expected
+                        .as_ref()
+                        .is_some_and(|value| value.chars().count() > 200)
+            })
         {
             return Err(StoreError(PLAYBOOK_INVALID.into()));
         }
@@ -507,7 +523,7 @@ impl Store {
             let Some((owner,status))=owner else{return Ok(None)};
             if actor_agent_id!=owner || status!="active" || !tx.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1 AND agent_id=?2)",params![run_id,owner],|r|r.get::<_,bool>(0))? {return Err(StoreError(PLAYBOOK_FORBIDDEN.into()));}
             if !evidence.is_empty() {let folder:String=tx.query_row("SELECT folder_id FROM memory_playbooks WHERE id=?1",[&id],|r|r.get(0))?;let _=evidence_text(&tx,&owner,&folder,&evidence,false)?;}
-            let inserted=tx.execute("INSERT OR IGNORE INTO memory_playbook_runs(id,playbook_id,run_id,episode_id,outcome,evidence_json,idempotency_key,created_at_ms) VALUES(?1,?2,?3,NULL,?4,?5,?3,?6)",params![Uuid::new_v4().to_string(),id,run_id,outcome,serde_json::to_string(&evidence).unwrap_or_default(),now])?;
+            let inserted=tx.execute("INSERT OR IGNORE INTO memory_playbook_runs(id,playbook_id,run_id,episode_id,outcome,evidence_json,idempotency_key,created_at_ms) VALUES(?1,?2,?3,NULL,?4,?5,?3,?6)",params![Uuid::new_v4().to_string(),id,run_id,outcome,evidence_json,now])?;
             if inserted==1 {match outcome.as_str(){"success"=>{tx.execute("UPDATE memory_playbooks SET success_count=success_count+1,updated_at_ms=?2 WHERE id=?1",params![id,now])?;},"failure"=>{tx.execute("UPDATE memory_playbooks SET failure_count=failure_count+1,updated_at_ms=?2 WHERE id=?1",params![id,now])?;},_=>{tx.execute("UPDATE memory_playbooks SET updated_at_ms=?2 WHERE id=?1",params![id,now])?;}}}
             let row=tx.query_row("SELECT id,playbook_id,run_id,episode_id,outcome,evidence_json,created_at_ms FROM memory_playbook_runs WHERE playbook_id=?1 AND run_id=?2",params![id,run_id],|r|Ok(PlaybookRun{id:r.get(0)?,playbook_id:r.get(1)?,run_id:r.get(2)?,episode_id:r.get(3)?,outcome:r.get(4)?,evidence:parse_json(r.get(5)?),created_at_ms:r.get(6)?}))?;
             tx.commit()?;Ok(Some(row))
@@ -1060,6 +1076,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_baseline_that_aliases_a_mapped_step_result_keeps_draft() {
+        let (_directory, store, _root, agent) = fixture().await;
+        verified_task(&store, &agent, "shared-result", r#"{"success":true}"#, 1).await;
+        // The same stored row is submitted twice: once as the step evidence and
+        // once as the unmapped baseline. That proves nothing, so it is refused.
+        let draft = store
+            .create_agent_playbook_draft(
+                agent.id.clone(),
+                input_with_evidence(
+                    "Aliased baseline",
+                    vec!["check readiness".into()],
+                    vec![
+                        evidence_ref(
+                            "task_result",
+                            "shared-result",
+                            None,
+                            Some(r#"{"success":true}"#),
+                        ),
+                        evidence_ref(
+                            "task_result",
+                            "shared-result",
+                            Some(0),
+                            Some(r#"{"success":true}"#),
+                        ),
+                    ],
+                ),
+                2,
+            )
+            .await
+            .unwrap();
+        let admission = store
+            .admit_agent_playbook(draft.id, None, None, 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!admission.admitted, "{}", admission.reason);
+        assert_eq!(admission.reason, "fixture_failed");
+        assert_eq!(admission.playbook.status, "draft");
+    }
+
+    #[tokio::test]
     async fn previously_active_legacy_playbook_stays_active_and_retrievable() {
         let (_directory, store, _root, agent) = fixture().await;
         verified_task(
@@ -1375,6 +1432,32 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn run_evidence_outside_the_field_bounds_is_a_validation_error() {
+        let (_directory, store, _root, agent) = fixture().await;
+        // `expected` is capped at 200 characters and `evidence_json` at 8192;
+        // oversized refs are refused before the insert can fail the column CHECK
+        // and surface as a server error.
+        let oversized = "x".repeat(9000);
+        let error = store
+            .record_agent_playbook_run(
+                "any-playbook".into(),
+                agent.id.clone(),
+                "run-1".into(),
+                "success".into(),
+                vec![evidence_ref(
+                    "task_result",
+                    "shared-result",
+                    None,
+                    Some(oversized.as_str()),
+                )],
+                1,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, PLAYBOOK_INVALID);
     }
 
     #[tokio::test]

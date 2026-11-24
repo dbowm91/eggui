@@ -497,10 +497,19 @@ async fn build_bot_context_with(
     });
     // Memory M016: a bounded tail of the bot's own hot/warm episodes. The
     // owner's oversight view still reads every class; this prompt does not.
-    let episodes = store
-        .bot_recent_episodes(bot.id.clone(), EPISODES_MAX_LINES)
-        .await
-        .unwrap_or_default();
+    // Episodes are memory, so the section obeys the same policy as the ranked
+    // block above: reading them unconditionally let an incognito conversation,
+    // a project `off` mode and the global pause leak episode summaries into
+    // the wake and chat prompts.
+    let policy = bot_memory_policy(store, bot, conversation_id).await;
+    let episodes = if policy.own_enabled {
+        store
+            .bot_recent_episodes(bot.id.clone(), EPISODES_MAX_LINES)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     if !episodes.is_empty() {
         let text = episodes
             .iter()
@@ -552,8 +561,7 @@ async fn build_bot_context_with(
     // Memory M020: procedures are a separate, task-ranked reference section.
     // Reserve the existing tail budget so procedures never displace memory or
     // recent conversation. Retrieval stays inside the root agent's own folder.
-    let procedure_policy = bot_memory_policy(store, bot, conversation_id).await;
-    let root = if procedure_policy.own_enabled {
+    let root = if policy.own_enabled {
         store
             .get_agent_for_conversation(bot.conversation_id.clone())
             .await
@@ -2256,6 +2264,18 @@ mod tests {
             ))
             .await
             .unwrap();
+        // An episode is memory too, so every omitted-policy branch below must
+        // also keep its summary out of the prompt.
+        let root_agent_id = store.bot_root_agent(bot.id.clone()).await.unwrap().unwrap();
+        let connection = rusqlite::Connection::open(store.path()).unwrap();
+        connection
+            .execute(
+                "INSERT INTO memory_episodes(id,agent_id,scope,folder_id,conversation_id,title,summary,source,started_at_ms,ended_at_ms,created_at_ms)
+                 VALUES('episode-portal',?1,'project',?2,NULL,'Garden wake','EPISODE-SECRET summary','wake',1,2,2)",
+                rusqlite::params![root_agent_id, bot.folder_id],
+            )
+            .unwrap();
+        drop(connection);
         let branch_id = selected_branch(&store, &bot.conversation_id).await;
         append_messages(&store, &bot, &branch_id, 1, "garden schedule");
         let enabled = build_bot_context(
@@ -2268,6 +2288,7 @@ mod tests {
         )
         .await;
         assert!(enabled.rendered.contains("PORTAL-SECRET"));
+        assert!(enabled.rendered.contains("EPISODE-SECRET"));
         assert_eq!(enabled.memory_items.len(), 1);
         assert_eq!(enabled.memory_snapshot.status, "ok");
         assert_eq!(enabled.memory_snapshot.scope.as_deref(), Some("project"));
@@ -2286,6 +2307,12 @@ mod tests {
         )
         .await;
         assert!(!off.rendered.contains("PORTAL-SECRET"));
+        assert!(!off.rendered.contains("EPISODE-SECRET"));
+        assert!(
+            off.sections
+                .iter()
+                .all(|section| section.section != client_dto::BotContextSectionName::Episodes)
+        );
         assert!(off.memory_items.is_empty());
         assert!(
             off.sections
@@ -2318,6 +2345,13 @@ mod tests {
         )
         .await;
         assert!(!incognito.rendered.contains("PORTAL-SECRET"));
+        assert!(!incognito.rendered.contains("EPISODE-SECRET"));
+        assert!(
+            incognito
+                .sections
+                .iter()
+                .all(|section| section.section != client_dto::BotContextSectionName::Episodes)
+        );
         assert!(incognito.memory_items.is_empty());
         assert!(
             incognito
@@ -2347,6 +2381,13 @@ mod tests {
         )
         .await;
         assert!(!paused.rendered.contains("PORTAL-SECRET"));
+        assert!(!paused.rendered.contains("EPISODE-SECRET"));
+        assert!(
+            paused
+                .sections
+                .iter()
+                .all(|section| section.section != client_dto::BotContextSectionName::Episodes)
+        );
         assert!(paused.memory_items.is_empty());
         assert!(
             paused

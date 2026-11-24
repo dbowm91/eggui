@@ -188,6 +188,19 @@ impl Store {
             }) else {
                 return Err(StoreError("Only active persistent agents can remember.".into()));
             };
+            // Memory being off gates the write itself, not only the reads: a
+            // project `off` mode and the global pause both refuse to remember.
+            let memory_disabled: bool = tx.query_row(
+                "SELECT COALESCE((SELECT value FROM app_settings WHERE key='memory_enabled'),'1')='0'
+                    OR COALESCE((SELECT memory_mode FROM folders WHERE id=?1),'inherit_global')='off'",
+                [&folder_id],
+                |row| row.get(0),
+            )?;
+            if memory_disabled {
+                return Err(StoreError(
+                    "Memory is off for this agent's project, so nothing was stored.".into(),
+                ));
+            }
             let result_json: Option<String> = tx
                 .query_row(
                     "SELECT result_json FROM task_items WHERE id=?1 AND assignee_agent_id=?2",
@@ -346,11 +359,14 @@ impl Store {
         if bundle.lifetime != "persistent" || bundle.read_only {
             return Ok(Some(bundle));
         }
+        // The global pause covers every memory read, not just the bot block: a
+        // paused setting must not still hand stored agent memory to a provider.
+        let paused = !self.memory_enabled().await.unwrap_or(false);
         let mode = self
             .folder_memory_mode(folder_id.clone())
             .await?
             .unwrap_or_else(|| "project_only".into());
-        if mode == "off" {
+        if paused || mode == "off" {
             bundle.memories.clear();
             bundle.episodes.clear();
             bundle.nodes.clear();
@@ -1277,6 +1293,83 @@ mod tests {
             source_excerpt: None,
             evidence_role: None,
         }
+    }
+
+    async fn remember_lead(store: &Store, agent: &AgentRecord) -> Result<(), StoreError> {
+        store
+            .write_agent_memory(
+                agent.id.clone(),
+                "item-1".into(),
+                "run-1".into(),
+                "Release note".into(),
+                "The release package is signed.".into(),
+                "fact".into(),
+                "The release package is signed.".into(),
+                "observed in the verified task item".into(),
+                Vec::new(),
+                true,
+                10,
+            )
+            .await
+            .map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn memory_off_and_the_global_pause_gate_agent_reads_and_writes() {
+        let (_directory, store, _root, lead, _ephemeral) = agents().await;
+        let folder = lead.folder_id.clone().unwrap();
+        store
+            .create_memory(project_memory(
+                &folder,
+                "Reporting queue",
+                "The reporting queue runs on QUARTZ-FACT.",
+            ))
+            .await
+            .unwrap();
+        let enabled = store
+            .agent_memory_prompt_read(lead.id.clone(), "reporting queue".into(), Vec::new(), 8)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            enabled
+                .memories
+                .iter()
+                .any(|item| item.title == "Reporting queue")
+        );
+
+        // The global pause empties the agent prompt read and refuses writes, so
+        // a paused setting cannot still hand stored memory to a provider.
+        store.set_memory_enabled(false).await.unwrap();
+        let paused = store
+            .agent_memory_prompt_read(lead.id.clone(), "reporting queue".into(), Vec::new(), 8)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(paused.memories.is_empty());
+        assert!(paused.episodes.is_empty());
+        assert!(paused.nodes.is_empty());
+        assert!(
+            remember_lead(&store, &lead)
+                .await
+                .unwrap_err()
+                .0
+                .contains("Memory is off")
+        );
+
+        // A project `off` mode refuses the write just as the pause does.
+        store.set_memory_enabled(true).await.unwrap();
+        store
+            .set_folder_memory_mode(folder, "off".into())
+            .await
+            .unwrap();
+        assert!(
+            remember_lead(&store, &lead)
+                .await
+                .unwrap_err()
+                .0
+                .contains("Memory is off")
+        );
     }
 
     #[tokio::test]

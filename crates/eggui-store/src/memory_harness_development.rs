@@ -473,9 +473,13 @@ impl Store {
                 [&bot],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            let revert = regressed || enabled == 0 || live_key != key || active.as_deref() != Some(profile.as_str());
+            // A candidate that is no longer the active overlay was superseded by
+            // a newer apply. It may settle, but it must never move the owner's
+            // active pointer back to its own previous profile.
+            let owns_active = active.as_deref() == Some(profile.as_str());
+            let revert = regressed || enabled == 0 || live_key != key;
             if revert {
-                let safe = if live_key == key {
+                let safe = if owns_active && live_key == key {
                     if let Some(id) = previous.as_deref() {
                         let valid: bool = tx.query_row(
                             "SELECT EXISTS(SELECT 1 FROM memory_harness_profiles WHERE id=?1 AND model_key=?2 AND status='previous')",
@@ -485,17 +489,26 @@ impl Store {
                         if valid { Some(id.to_owned()) } else { None }
                     } else { None }
                 } else { None };
-                tx.execute(
-                    "UPDATE memory_harness_profiles SET status='reverted',canary_until_ms=NULL WHERE id=?1",
-                    [&profile],
-                )?;
-                if let Some(id) = safe.as_deref() {
-                    tx.execute("UPDATE memory_harness_profiles SET status='active' WHERE id=?1", [id])?;
+                if owns_active {
+                    tx.execute(
+                        "UPDATE memory_harness_profiles SET status='reverted',canary_until_ms=NULL WHERE id=?1",
+                        [&profile],
+                    )?;
+                    if let Some(id) = safe.as_deref() {
+                        tx.execute("UPDATE memory_harness_profiles SET status='active' WHERE id=?1", [id])?;
+                    }
+                    tx.execute(
+                        "UPDATE bot_memory_profiles SET active_profile_id=?2,previous_profile_id=NULL,model_key=?3,updated_at_ms=?4 WHERE bot_id=?1",
+                        params![bot, safe, live_key, now_ms],
+                    )?;
+                } else {
+                    // Superseded: retire this candidate's own profile and leave
+                    // the newer overlay and the bot's active pointer untouched.
+                    tx.execute(
+                        "UPDATE memory_harness_profiles SET status='reverted',canary_until_ms=NULL WHERE id=?1 AND status!='active'",
+                        [&profile],
+                    )?;
                 }
-                tx.execute(
-                    "UPDATE bot_memory_profiles SET active_profile_id=?2,previous_profile_id=NULL,model_key=?3,updated_at_ms=?4 WHERE bot_id=?1",
-                    params![bot, safe, live_key, now_ms],
-                )?;
                 tx.execute(
                     "UPDATE memory_harness_candidates SET status='reverted',settled_at_ms=?2 WHERE id=?1",
                     params![candidate_id, now_ms],
