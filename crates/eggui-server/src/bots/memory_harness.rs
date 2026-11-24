@@ -737,7 +737,9 @@ pub(crate) async fn retire_profile(
         .retire_memory_harness_profile(id, now_ms())
         .await
     {
-        Ok(true) => Json(json!({ "retired": true })).into_response(),
+        Ok(true) => {
+            Json(client_dto::RetireMemoryHarnessProfileResult { retired: true }).into_response()
+        }
         Ok(false) => harness_not_found(),
         Err(error) if error.0.contains("immutable") => api_error(
             StatusCode::CONFLICT,

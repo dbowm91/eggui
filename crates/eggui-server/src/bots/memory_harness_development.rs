@@ -1411,6 +1411,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_settlement_pending_past_the_deadline_escalates_to_a_fail_closed_revert() {
+        let (_directory, state, store, bot, candidate_id, profile_id) =
+            applied_canary_fixture().await;
+        // One failed pass is below the retry limit, so only the deadline can
+        // escalate this settlement.
+        assert_eq!(
+            store
+                .mark_memory_harness_canary_settlement_pending(
+                    candidate_id.clone(),
+                    "Canary settlement is pending.".into(),
+                    r#"{"decision":"passed"}"#.into(),
+                    false,
+                    110,
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        let deadline = store
+            .list_memory_harness_canaries(bot.id.clone())
+            .await
+            .unwrap()
+            .first()
+            .and_then(|candidate| candidate.canary_until_ms)
+            .expect("the applied candidate carries a canary deadline");
+        let past_deadline = deadline + 48 * 60 * 60 * 1000 + 1;
+        process_canaries(&state, &bot, "connection:model", past_deadline, true).await;
+        let edit = store
+            .list_memory_harness_edits(bot.id.clone(), 1)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(edit.decision, "reverted");
+        assert_eq!(edit.canary_result.as_deref(), Some("regressed"));
+        let context = serde_json::from_str::<Value>(&edit.evaluation_context_json).unwrap();
+        assert_eq!(context["decision_reason"], "settlement_retry_escalation");
+        assert_eq!(context["settlement_escalated"], true);
+        assert_eq!(
+            store
+                .memory_harness_profile(profile_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "reverted"
+        );
+    }
+
+    #[tokio::test]
     async fn memory_harness_group_and_work_item_are_idempotent() {
         let directory = tempfile::tempdir().unwrap();
         let providers = crate::ProviderManager::open(directory.path().join("providers.toml"))

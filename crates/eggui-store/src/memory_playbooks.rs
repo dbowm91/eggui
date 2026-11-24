@@ -424,6 +424,9 @@ impl Store {
                     let all_steps_satisfied=satisfied.iter().all(|matched|*matched);
                     if expected_ok&&all_steps_satisfied {
                         with_outcome="success";
+                        // The without-candidate baseline is the stored task result that
+                        // carries no step mapping. A step-mapped result is the "with"
+                        // evidence, so it can never stand in for the baseline.
                         let baseline_ref=p.evidence.iter().find(|reference|reference.kind=="task_result"&&reference.step.is_none());
                         let baseline=if let Some(reference)=baseline_ref {
                             match evidence_text(&tx,&p.agent_id,&p.folder_id,std::slice::from_ref(reference),false) {
@@ -431,11 +434,12 @@ impl Store {
                                 Err(_)=>{reason="evidence_unresolved";None}
                             }
                         } else {
-                            resolved_step_refs.iter().find(|(reference,_)|reference.kind=="task_result").map(|(_,body)|body.clone())
+                            reason="fixture_failed";
+                            None
                         };
                         if reason!="evidence_unresolved" {
                             if let Some(body)=baseline {
-                                fixture_id=baseline_ref.map(|reference|reference.id.clone()).or_else(||resolved_step_refs.iter().find(|(reference,_)|reference.kind=="task_result").map(|(reference,_)|reference.id.clone()));
+                                fixture_id=baseline_ref.map(|reference|reference.id.clone());
                                 let value=serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
                                 if stored_outcome_failed(&value) {
                                     without_outcome="failure";
@@ -444,7 +448,7 @@ impl Store {
                                     without_outcome="success";
                                     reason="admitted";
                                 }
-                            } else {
+                            } else if reason!="fixture_failed" {
                                 reason="outcome_mismatch";
                             }
                         }
@@ -948,18 +952,31 @@ mod tests {
     async fn stored_failing_baseline_keeps_draft() {
         let (_directory, store, _root, agent) = fixture().await;
         verified_task(&store, &agent, "failing-result", r#"{"success":false}"#, 1).await;
+        verified_task(
+            &store,
+            &agent,
+            "passing-step-result",
+            r#"{"success":true}"#,
+            1,
+        )
+        .await;
+        // The failing stored result is the unmapped baseline, so it is the
+        // without-candidate counterfactual the admission compares against.
         let draft = store
             .create_agent_playbook_draft(
                 agent.id.clone(),
                 input_with_evidence(
                     "Failing baseline",
                     vec!["check failure state".into()],
-                    vec![evidence_ref(
-                        "task_result",
-                        "failing-result",
-                        Some(0),
-                        Some(r#"{"success":false}"#),
-                    )],
+                    vec![
+                        evidence_ref("task_result", "failing-result", None, None),
+                        evidence_ref(
+                            "task_result",
+                            "passing-step-result",
+                            Some(0),
+                            Some(r#"{"success":true}"#),
+                        ),
+                    ],
                 ),
                 2,
             )
@@ -1003,6 +1020,43 @@ mod tests {
         assert_eq!(admission.reason, "steps_unmapped");
         assert_eq!(admission.first_missing_step, Some(0));
         assert_eq!(admission.playbook.status, "draft");
+    }
+
+    #[tokio::test]
+    async fn a_step_mapped_result_cannot_stand_in_for_the_without_candidate_baseline() {
+        let (_directory, store, _root, agent) = fixture().await;
+        verified_task(&store, &agent, "only-step-result", r#"{"success":true}"#, 1).await;
+        let draft = store
+            .create_agent_playbook_draft(
+                agent.id.clone(),
+                input_with_evidence(
+                    "No baseline",
+                    vec!["check readiness".into()],
+                    vec![evidence_ref(
+                        "task_result",
+                        "only-step-result",
+                        Some(0),
+                        Some(r#"{"success":true}"#),
+                    )],
+                ),
+                2,
+            )
+            .await
+            .unwrap();
+        let admission = store
+            .admit_agent_playbook(draft.id.clone(), None, None, 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!admission.admitted, "{}", admission.reason);
+        assert_eq!(admission.reason, "fixture_failed");
+        assert_eq!(admission.playbook.status, "draft");
+        assert_eq!(admission.playbook.success_count, 0);
+        assert_eq!(admission.playbook.failure_count, 1);
+        let result = &admission.playbook.replay_result;
+        assert_eq!(result["without_outcome"], "unknown");
+        assert_eq!(result["with_outcome"], "success");
+        assert_eq!(result["admitted"], false);
     }
 
     #[tokio::test]
@@ -1100,10 +1154,30 @@ mod tests {
             4,
         )
         .await;
+        verified_task(
+            &store,
+            &agent,
+            "verified-release-baseline",
+            r#"{"summary":"The signed package check passed and was verified.","success":true}"#,
+            4,
+        )
+        .await;
         let draft = store
             .create_agent_playbook_draft(
                 agent.id.clone(),
-                input("Verified release", "task_result", "verified-release"),
+                input_with_evidence(
+                    "Verified release",
+                    vec!["check the signed package".into()],
+                    vec![
+                        evidence_ref("task_result", "verified-release-baseline", None, None),
+                        evidence_ref(
+                            "task_result",
+                            "verified-release",
+                            Some(0),
+                            Some(r#"{"success":true}"#),
+                        ),
+                    ],
+                ),
                 5,
             )
             .await
@@ -1160,10 +1234,30 @@ mod tests {
             10,
         )
         .await;
+        verified_task(
+            &store,
+            &agent,
+            "version-task-baseline",
+            r#"{"summary":"The signed package check passed.","success":true}"#,
+            10,
+        )
+        .await;
         let draft = store
             .create_agent_playbook_draft(
                 agent.id.clone(),
-                input("Release", "task_result", "version-task"),
+                input_with_evidence(
+                    "Release",
+                    vec!["check the signed package".into()],
+                    vec![
+                        evidence_ref("task_result", "version-task-baseline", None, None),
+                        evidence_ref(
+                            "task_result",
+                            "version-task",
+                            Some(0),
+                            Some(r#"{"success":true}"#),
+                        ),
+                    ],
+                ),
                 11,
             )
             .await
