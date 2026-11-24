@@ -747,7 +747,7 @@ Standard long-horizon baseline. Default parity still depends on the M017
 `memory_eval` Standard test and the bot-context default fixture; the synthetic
 report alone does not establish baseline parity. M019 owns automatic tuning.
 
-## Procedural memory and replay admission (Memory M020)
+## Procedural memory and replay admission (Memory M020, M027)
 
 Migration `0051` (schema version 51) adds versioned, text-only playbooks owned
 by one persistent agent. Evidence must refer to stored, verified experience;
@@ -755,11 +755,22 @@ playbooks are reference data, not executable procedures, and cannot grant tools,
 permissions, scope or network access. Superseded and retired rows remain
 readable, and promotion records an explicit proposal without copying a playbook.
 
-Drafts are not retrieved. Admission is deterministic and provider-free: it
-checks stored verified task evidence, lexical coverage of each declared step,
-and refuses explicitly failing outcomes. This is an equivalent stored-outcome
-check, not execution of the steps or a with/without-candidate replay. Active
-retrieval is limited to two playbooks / 2 KiB in a separate `## Procedures`
+Drafts are not retrieved. Admission is deterministic and provider-free. Each
+declared step must have a mapped, resolvable task-result or owner-instruction
+reference in the playbook's agent and folder scope, with a bounded expected
+value matching the stored evidence. Task-result expectations are matched
+against stored JSON; owner-instruction expectations are matched against stored
+text. Episodes may provide supporting evidence but cannot satisfy a step. The
+recorded baseline must not indicate failure. Missing mappings, unresolved or
+foreign evidence, mismatched expectations, and missing or failing baselines
+leave the playbook in draft and record a reason. The admission result includes
+mapped, unmapped and total step counts and the first missing step. This is a
+stored-evidence check, not execution of a step, tool, model or workspace.
+Legacy evidence references remain valid records but cannot admit a draft
+without step mappings; already-active legacy playbooks retain their status.
+Admission is idempotent.
+
+Active retrieval is limited to two playbooks / 2 KiB in a separate `## Procedures`
 section, ranked against the current task and restricted to that agent's own
 playbooks; it makes no provider call and does not displace memory or the tail.
 
@@ -767,3 +778,104 @@ The owner oversight view is read-only. The subject agent may inspect its own
 playbooks and the root may inspect descendants; siblings and superiors are
 refused. Run outcomes are recorded as auditable, idempotent history and do not
 cause automatic promotion.
+
+
+## Memory write path under agent grants (Memory M023)
+
+The effective memory-write mode is resolved after the run's final tool
+allowlist, not from the agent's identity alone. The identity and autonomy
+rules still choose the path, but the path exists only when its write tool
+survives the run's and the agent's allowlists; otherwise the run has no
+memory-write tool. The resolved mode is stored with the run's tool state,
+and the brief, the tool description and the tool result name the same path.
+
+A wake brief is composed before dispatch knows the final tool set, so the
+stored brief states only the base rule and makes no claim about a write
+path in either direction. Dispatch rewrites the closing rule with the mode
+it resolved, so the provider sees the truthful path. Agent grants are
+attenuating: they can remove a write path but never add one, and a grant
+change affects the next run rather than the one in flight. The generated
+`Harness engineer` lead holds only the read-only log tool, so it resolves
+to no write path and its brief claims none.
+
+## Episode fidelity and maintenance visibility (Memory M025)
+
+Migration `0052` (schema version 52) adds `bot_memory_maintenance`, one
+upserted row per bot holding the last pass's item, episode, node and byte
+counts, its rollups, its demotions and whether the quota was exceeded. The
+row is written inside the pass transaction, so a crash or a rollback leaves
+no outcome and a second pass updates the same row.
+`GET /api/v1/bots/{id}/memory-policy` returns it as `last_maintenance`, and
+a bot with no completed pass returns `null`.
+
+A completed wake episode records the trigger, the reason, the outcome, the
+token cost and up to three deduplicated tool labels read from the wake's own
+run. A wake with no tool activity renders `Tools: none recorded.`, and a
+failed label lookup renders `Tools: not recorded.` without failing the
+episode write. The summary stays deterministic and capped at 4 KiB.
+
+The Memory panel shows the last pass — its time, its rollups, its demoted
+episodes and nodes, whether the quota was exceeded and the eligible bytes it
+measured — or "No maintenance pass yet." It edits the same bounded quota and
+retention fields the PATCH route accepts, validates them against the same
+bounds and keeps the stored values when a save is refused. Quotas still
+demote; they never delete, and a rejected edit leaves the stored values
+unchanged.
+
+## Client contract coverage for bot memory (Memory M024)
+
+The bot-memory policy, episode list, harness profiles, evaluation runs,
+decision edits, per-bot harness state, decision log and resolved profile are
+part of the generated client contract. Each has a named DTO in the contract
+schema, and the web imports those DTOs instead of redeclaring a wire shape.
+The generated schema and TypeScript are reproducible from their generators; a
+hand edit to either is a failure. Route behavior, authorization and status
+codes are unchanged, and the episode route stays read-only.
+
+## Store boundary validation (Memory M026)
+
+Memory-harness configuration is validated against the bounded M018 space at
+the store boundary on every profile, automated-profile and candidate write,
+and again by the server route before it accepts a configuration. The
+configured key list, ranges and error text live in the store and the server
+imports them, so there is one validator rather than two copies of the
+limits. Bot memory-policy ranges are validated at the store boundary and
+again by the HTTP route, so a direct store call and a routed write enforce
+the same bounds and the same `invalid_memory_policy` response. A rejected
+write leaves the previous row unchanged, and the existing SQL checks stay as
+the last line of defence.
+
+
+## Canary observation and fail-closed rollback (Memory M022)
+
+A canary observes the applied profile independently of the shadow gate that
+selected it. It runs its own deterministic 64-case fixture
+(`m019-canary-hard-v1`, with its own seed and hard-negative distribution) and
+reads a bounded production health sample of at most 200 completed root-bot
+snapshots per window, compared across the canary window and an equal-length
+pre-apply baseline window. The sample reads `runs.memory_snapshot_json`
+metadata only — status, item count, rendered bytes, own-memory bytes,
+owner-context status and truncation — and never prompt text, provider output or
+memory content. It makes no provider call, writes no memory row and adds no
+scheduler. The run snapshot records whether any composed section was cut, so a
+later canary can read the truncation signal from existing runs.
+
+A health comparison needs at least 20 snapshots in each window and truncation
+metadata on every sample. The regression triggers are a snapshot-presence drop
+of more than 10 points, a rise of more than 10 points in the omitted or
+zero-item rate, a rise of more than 5 points in the owner-context failure or
+truncation rate, or a mean-rendered-bytes drop of more than 25%. The
+thresholds are named constants with a stated rationale and are not tuned per
+bot.
+
+A window that cannot be measured is `unmeasured`, never a pass and never a
+revert: the canary extends once by the same window and then settles `kept`
+with `canary_result = "unmeasured"`. A settlement failure is recorded as a
+bounded pending marker and retried on the next maintenance pass; after three
+failed attempts, or 48 hours past the deadline, the same atomic settlement runs
+with an explicit revert reason. The resolver fails closed: an active profile
+whose canary deadline has passed while its candidate is still applied resolves
+to a valid previous profile for the same model key, or to the default, and
+records the `canary_unsettled` fallback. The fallback is read-only and the
+next successful settlement clears it. A decision is recorded once and is
+idempotent, and a model change or a disable still reverts immediately.

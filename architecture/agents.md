@@ -72,6 +72,13 @@ argument values. The MCP server remains responsible for authenticating and
 authorizing its account; a tool labelled read-only is not a separate harness
 permission.
 
+Agent tool grants are attenuating: they can only remove tools. The memory-write
+mode is resolved after the run's final allowlist is applied, so the mode may
+name only a write tool that remains available. When the corresponding tool is
+absent, the run has no memory-write tool and its instructions must not claim
+otherwise. A grant change affects subsequent runs, not a run in flight, and the
+handler revalidates scope and lifetime at call time.
+
 ## Messages and the question bridge
 
 `agent_messages` carries question, answer, report, request, decision and note

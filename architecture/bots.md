@@ -340,6 +340,13 @@ on the five-minute bot maintenance pass (M009; it was six-hourly in M004) when
 more than 200 messages or 96 KiB sit after the installed summary, under a
 per-bot lock, in one transaction.
 
+The Memory panel shows the last maintenance pass: when it ran, its rollups,
+its demoted episodes and nodes, whether the quota was exceeded and the eligible
+bytes it measured. It edits the same bounded quota and retention fields the
+PATCH route accepts, validates them against the same bounds and keeps the
+stored values when a save is refused. The episode list shows the tool labels
+each completed wake recorded, and a wake with no tool activity says so.
+
 A dream is a wake with the `dream` trigger, scheduled through the wake queue
 (M009 makes the schedule three triggers with a one-hour interval; see "Wake
 leases and threshold dreaming"). It consolidates memory, records a
@@ -405,6 +412,21 @@ Every overlay is model-keyed; a model change falls back to default. The
 current hard gate is a deterministic provider-free synthetic ranking fixture,
 not evidence from production failure logs or a full M017 replay; profile changes
 leave memory rows untouched.
+
+The Harness panel consumes generated client-contract DTOs for profiles,
+evaluations, decisions, per-bot state and the resolved profile. Request and
+response field types are generated from `crates/eggui-core` rather than
+maintained separately in the web API layer.
+
+The canary is an independent observation rather than a replay of the shadow
+gate: it runs its own deterministic fixture and compares a bounded production
+health sample across the canary window and an equal-length baseline window.
+The panel shows the sample size, the observed and baseline rates, the decision
+and the reason a window could not be measured. A window that cannot be
+measured is `unmeasured`, never a pass and never a revert. A failed
+settlement is retried and, past the deadline, resolves to the previous profile
+or the default; the resolver fails closed rather than leaving an unverified
+overlay active.
 
 ## Dream memory proposals (M013)
 
