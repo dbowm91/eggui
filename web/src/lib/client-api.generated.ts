@@ -443,7 +443,7 @@ export type MemoryHarnessEditDecision = "proposed" | "rejected" | "applied" | "r
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "MemoryHarnessEditCanaryResult".
  */
-export type MemoryHarnessEditCanaryResult = "pending" | "passed" | "regressed";
+export type MemoryHarnessEditCanaryResult = ("pending" | "passed" | "regressed") | "unmeasured";
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "MemoryHarnessProfileCreatedBy".
@@ -656,6 +656,7 @@ export interface EggUIClientAPISharedWireTypes {
   bot_memory_episode: BotMemoryEpisode;
   bot_memory_episodes_response: BotMemoryEpisodesResponse;
   bot_memory_harness_state: BotMemoryHarnessState;
+  bot_memory_maintenance: BotMemoryMaintenance;
   bot_memory_policy: BotMemoryPolicy;
   bot_memory_profile_source: BotMemoryProfileSource;
   bot_onboarding: BotOnboarding;
@@ -1834,11 +1835,43 @@ export interface BotMemoryHarnessState {
 }
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "BotMemoryMaintenance".
+ */
+export interface BotMemoryMaintenance {
+  bot_id: string;
+  bytes: number;
+  demoted_episodes: number;
+  demoted_nodes: number;
+  episodes: number;
+  items: number;
+  nodes: number;
+  quota_exceeded: boolean;
+  ran_at_ms: number;
+  rollups: number;
+  updated_at_ms: number;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "BotMemoryPolicy".
  */
 export interface BotMemoryPolicy {
   bot_id: string;
   cold_episode_days: number;
+  last_maintenance: {
+    bot_id: string;
+    bytes: number;
+    demoted_episodes: number;
+    demoted_nodes: number;
+    episodes: number;
+    items: number;
+    nodes: number;
+    quota_exceeded: boolean;
+    ran_at_ms: number;
+    rollups: number;
+    updated_at_ms: number;
+    [k: string]: unknown;
+  } | null;
   quota_bytes: number;
   quota_episodes: number;
   quota_items: number;
@@ -3658,7 +3691,7 @@ export interface MemoryHarnessConfig {
 export interface MemoryHarnessEdit {
   applied_at_ms: number | null;
   bot_id: string;
-  canary_result: ("pending" | "passed" | "regressed") | null;
+  canary_result: (("pending" | "passed" | "regressed") | "unmeasured") | null;
   candidate_id: string | null;
   created_at_ms: number;
   decision: MemoryHarnessEditDecision;

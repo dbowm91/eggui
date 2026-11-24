@@ -1973,6 +1973,21 @@ pub struct PlaybookPromotionProposal {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BotMemoryMaintenance {
+    pub bot_id: String,
+    pub ran_at_ms: f64,
+    pub items: f64,
+    pub episodes: f64,
+    pub nodes: f64,
+    pub bytes: f64,
+    pub rollups: f64,
+    pub demoted_episodes: f64,
+    pub demoted_nodes: f64,
+    pub quota_exceeded: bool,
+    pub updated_at_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BotMemoryPolicy {
     pub bot_id: String,
     pub quota_items: f64,
@@ -1982,6 +1997,9 @@ pub struct BotMemoryPolicy {
     pub warm_episode_days: f64,
     pub cold_episode_days: f64,
     pub updated_at_ms: f64,
+    #[serde(default)]
+    #[schemars(required)]
+    pub last_maintenance: Option<BotMemoryMaintenance>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2096,6 +2114,10 @@ pub enum MemoryHarnessEditCanaryResult {
     Passed,
     #[serde(rename = "regressed")]
     Regressed,
+    /// The production sample was too small to measure, so the canary settled
+    /// without a pass or a revert.
+    #[serde(rename = "unmeasured")]
+    Unmeasured,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]

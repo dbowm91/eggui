@@ -9,6 +9,7 @@ vi.mock('../../api', async importOriginal => {
     botContinuity: vi.fn(),
     botMemoryEpisodes: vi.fn(),
     botMemoryPolicy: vi.fn(),
+    patchBotMemoryPolicy: vi.fn(),
     dreamBot: vi.fn(),
     patchBot: vi.fn()
   };
@@ -24,7 +25,7 @@ import {
 } from '../../bots-state.svelte';
 import { formatAbsoluteTimestamp } from '../../format';
 import { toasts } from '../../toasts.svelte';
-import type { BotContinuity, BotRecord, BotWakeRecord } from '../../api';
+import type { BotContinuity, BotMemoryPolicy, BotRecord, BotWakeRecord } from '../../api';
 
 function bot(overrides: Partial<BotRecord> = {}): BotRecord {
   return {
@@ -89,6 +90,21 @@ function wake(overrides: Partial<BotWakeRecord> = {}): BotWakeRecord {
   };
 }
 
+function memoryPolicy(overrides: Partial<BotMemoryPolicy> = {}): BotMemoryPolicy {
+  return {
+    bot_id: 'b1',
+    quota_items: 5000,
+    quota_episodes: 20000,
+    quota_nodes: 2000,
+    quota_bytes: 52428800,
+    warm_episode_days: 90,
+    cold_episode_days: 365,
+    updated_at_ms: 0,
+    last_maintenance: null,
+    ...overrides
+  };
+}
+
 async function openPanel(row: BotRecord = bot()) {
   render(BotMemoryPanel, { props: { bot: row } });
   await fireEvent.click(screen.getByRole('button', { name: `Show memory for ${row.name}` }));
@@ -98,10 +114,8 @@ beforeEach(() => {
   vi.mocked(api.bots).mockResolvedValue([]);
   vi.mocked(api.botContinuity).mockResolvedValue(continuity());
   vi.mocked(api.botMemoryEpisodes).mockResolvedValue({ episodes: [], counts: {}, node_counts: {} });
-  vi.mocked(api.botMemoryPolicy).mockResolvedValue({
-    bot_id: 'b1', quota_items: 5000, quota_episodes: 20000, quota_nodes: 2000,
-    quota_bytes: 52428800, warm_episode_days: 90, cold_episode_days: 365, updated_at_ms: 0
-  });
+  vi.mocked(api.botMemoryPolicy).mockResolvedValue(memoryPolicy());
+  vi.mocked(api.patchBotMemoryPolicy).mockResolvedValue(memoryPolicy());
   vi.mocked(api.dreamBot).mockResolvedValue(wake());
   vi.mocked(api.patchBot).mockResolvedValue(bot({ dream_hour: 5 }));
   botsState.bots = [];
@@ -272,6 +286,49 @@ describe('Settings bot memory panel', () => {
     expect(panel.textContent).toContain('1 warm');
     await fireEvent.change(screen.getByLabelText('Episode class'), { target: { value: 'cold' } });
     await vi.waitFor(() => expect(api.botMemoryEpisodes).toHaveBeenCalledWith('b1', 'cold'));
+  });
+
+  it('renders the empty last-maintenance state', async () => {
+    await openPanel();
+
+    expect(await screen.findByText('No maintenance pass yet.')).toBeTruthy();
+  });
+
+  it('saves quota edits and displays the returned values', async () => {
+    vi.mocked(api.patchBotMemoryPolicy).mockResolvedValue(memoryPolicy({ quota_items: 6000 }));
+    await openPanel();
+
+    const input = screen.getByLabelText('Item quota for Ada') as HTMLInputElement;
+    expect(input.value).toBe('5000');
+    await fireEvent.input(input, { target: { value: '6000' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save memory quota settings for Ada' }));
+
+    await vi.waitFor(() =>
+      expect(api.patchBotMemoryPolicy).toHaveBeenCalledWith('b1', {
+        quota_items: 6000,
+        quota_episodes: 20000,
+        quota_nodes: 2000,
+        quota_bytes: 52428800,
+        warm_episode_days: 90,
+        cold_episode_days: 365
+      })
+    );
+    expect(input.value).toBe('6000');
+    expect(screen.getByText(/Quotas:/).textContent).toContain('6000 items');
+  });
+
+  it('restores saved quotas when the server refuses a policy edit', async () => {
+    vi.mocked(api.patchBotMemoryPolicy).mockRejectedValue(
+      new Error('The memory policy could not be stored.')
+    );
+    await openPanel();
+
+    const input = screen.getByLabelText('Item quota for Ada') as HTMLInputElement;
+    await fireEvent.input(input, { target: { value: '6000' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save memory quota settings for Ada' }));
+
+    expect(await screen.findByText('The memory policy could not be stored.')).toBeTruthy();
+    expect(input.value).toBe('5000');
   });
 
   it('requests a dream and refreshes the row and the continuity payload', async () => {

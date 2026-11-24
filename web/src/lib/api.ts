@@ -810,6 +810,17 @@ export async function botMemoryEpisodes(id: string, retention = 'all'): Promise<
 export async function botMemoryPolicy(id: string): Promise<BotMemoryPolicy> {
   return request('/api/v1/bots/' + encodeURIComponent(id) + '/memory-policy');
 }
+export async function patchBotMemoryPolicy(
+  id: string,
+  patch: {
+    quota_items?: number; quota_episodes?: number; quota_nodes?: number; quota_bytes?: number;
+    warm_episode_days?: number; cold_episode_days?: number;
+  }
+): Promise<BotMemoryPolicy> {
+  return request('/api/v1/bots/' + encodeURIComponent(id) + '/memory-policy', {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch)
+  });
+}
 
 /**
  * Bots M004: the continuity note, the dream schedule and the rolling-summary

@@ -11,10 +11,21 @@
   } from '../../bots-state.svelte';
   import { formatAbsoluteTimestamp, formatBytes } from '../../format';
   import type { BotMemoryEpisode, BotMemoryPolicy } from '../../api';
-  import { botMemoryEpisodes, botMemoryPolicy } from '../../api';
+  import { botMemoryEpisodes, botMemoryPolicy, patchBotMemoryPolicy } from '../../api';
+
   import Button from '../ui/Button.svelte';
   import BotMemoryProposals from './BotMemoryProposals.svelte';
   import BotMemoryHarness from './BotMemoryHarness.svelte';
+
+  type BotMemoryPolicyDraft = Pick<
+    BotMemoryPolicy,
+    | 'quota_items'
+    | 'quota_episodes'
+    | 'quota_nodes'
+    | 'quota_bytes'
+    | 'warm_episode_days'
+    | 'cold_episode_days'
+  >;
 
   // Bots M004: the Settings memory panel. Continuity, the dream schedule and the
   // rolling-summary diagnostics are internal context for the bot's runs; none of
@@ -33,6 +44,9 @@
   let episodeCounts = $state<Record<string, number>>({});
   let nodeCounts = $state<Record<string, number>>({});
   let memoryPolicy = $state<BotMemoryPolicy | null>(null);
+  let memoryPolicyDraft = $state<BotMemoryPolicyDraft | null>(null);
+  let policySaving = $state(false);
+  let policySaveError = $state('');
   let retentionLoading = $state(false);
   let retentionError = $state('');
 
@@ -45,6 +59,9 @@
   const loading = $derived(app.botContinuityLoading(bot.id));
   const loadError = $derived(app.botContinuityError(bot.id));
   const saveError = $derived(app.botDreamHourError(bot.id));
+  const policyDraftError = $derived.by(() =>
+    memoryPolicyDraft ? validateMemoryPolicyDraft(memoryPolicyDraft) : ''
+  );
 
   const continuityVersion = $derived(continuity?.continuity_version ?? bot.continuity_version ?? 0);
   const lastDreamedAt = $derived(
@@ -117,6 +134,57 @@
     if (!saved) dreamHourDraft = botDreamHour(bot);
   }
 
+  function memoryPolicyDraftFrom(policy: BotMemoryPolicy): BotMemoryPolicyDraft {
+    return {
+      quota_items: policy.quota_items,
+      quota_episodes: policy.quota_episodes,
+      quota_nodes: policy.quota_nodes,
+      quota_bytes: policy.quota_bytes,
+      warm_episode_days: policy.warm_episode_days,
+      cold_episode_days: policy.cold_episode_days
+    };
+  }
+
+  function validateMemoryPolicyDraft(draft: BotMemoryPolicyDraft): string {
+    const limits: Array<{ key: keyof BotMemoryPolicyDraft; label: string; max: number }> = [
+      { key: 'quota_items', label: 'Item quota', max: 1_000_000 },
+      { key: 'quota_episodes', label: 'Episode quota', max: 10_000_000 },
+      { key: 'quota_nodes', label: 'Node quota', max: 1_000_000 },
+      { key: 'quota_bytes', label: 'Byte quota', max: 1_073_741_824 },
+      { key: 'warm_episode_days', label: 'Warm retention', max: 3_650 },
+      { key: 'cold_episode_days', label: 'Cold retention', max: 3_650 }
+    ];
+    for (const field of limits) {
+      const value = draft[field.key];
+      if (!Number.isInteger(value) || value < 1 || value > field.max) {
+        return field.label + ' must be an integer from 1 to ' + field.max.toLocaleString() + '.';
+      }
+    }
+    if (draft.cold_episode_days < draft.warm_episode_days) {
+      return 'Cold retention must be at least warm retention.';
+    }
+    return '';
+  }
+
+  async function saveMemoryPolicy(event: SubmitEvent) {
+    event.preventDefault();
+    if (!memoryPolicy || !memoryPolicyDraft || policyDraftError) return;
+    const storedPolicy = memoryPolicy;
+    const draft = { ...memoryPolicyDraft };
+    policySaving = true;
+    policySaveError = '';
+    try {
+      const saved = await patchBotMemoryPolicy(bot.id, draft);
+      memoryPolicy = saved;
+      memoryPolicyDraft = memoryPolicyDraftFrom(saved);
+    } catch (cause) {
+      memoryPolicyDraft = memoryPolicyDraftFrom(storedPolicy);
+      policySaveError = cause instanceof Error ? cause.message : 'Memory policy could not be saved.';
+    } finally {
+      policySaving = false;
+    }
+  }
+
   async function loadRetention() {
     retentionLoading = true;
     retentionError = '';
@@ -129,6 +197,7 @@
       episodeCounts = list.counts;
       nodeCounts = list.node_counts;
       memoryPolicy = policy;
+      memoryPolicyDraft = memoryPolicyDraftFrom(policy);
     } catch (cause) {
       retentionError = cause instanceof Error ? cause.message : 'Retention could not be loaded.';
     } finally {
@@ -245,6 +314,85 @@
               {memoryPolicy.quota_nodes} nodes · {formatBytes(memoryPolicy.quota_bytes)}.
               Warm {memoryPolicy.warm_episode_days}d · cold {memoryPolicy.cold_episode_days}d.
             </p>
+          {/if}
+          {#if memoryPolicy}
+            <div class="bot-memory-last-run">
+              <h5>Last maintenance</h5>
+              {#if memoryPolicy.last_maintenance}
+                <p class="hint">
+                  Ran {formatAbsoluteTimestamp(memoryPolicy.last_maintenance.ran_at_ms)} ·
+                  {memoryPolicy.last_maintenance.rollups.toLocaleString()} rollups ·
+                  {memoryPolicy.last_maintenance.demoted_episodes.toLocaleString()} episodes and
+                  {memoryPolicy.last_maintenance.demoted_nodes.toLocaleString()} nodes demoted ·
+                  Quota {memoryPolicy.last_maintenance.quota_exceeded ? 'exceeded' : 'not exceeded'} ·
+                  {formatBytes(memoryPolicy.last_maintenance.bytes)} eligible.
+                </p>
+              {:else}
+                <p class="hint">No maintenance pass yet.</p>
+              {/if}
+            </div>
+            <form
+              class="bot-memory-policy-form"
+              onsubmit={(event) => void saveMemoryPolicy(event)}
+              novalidate
+            >
+              <h5>Quota and retention settings</h5>
+              {#if memoryPolicyDraft}
+                <div class="bot-memory-policy-fields">
+                  <label class="field">
+                    <span>Items</span>
+                    <input class="input" type="number" min="1" max="1000000" step="1"
+                      aria-label="Item quota for {bot.name}" bind:value={memoryPolicyDraft.quota_items}
+                      disabled={policySaving} oninput={() => (policySaveError = '')} />
+                  </label>
+                  <label class="field">
+                    <span>Episodes</span>
+                    <input class="input" type="number" min="1" max="10000000" step="1"
+                      aria-label="Episode quota for {bot.name}" bind:value={memoryPolicyDraft.quota_episodes}
+                      disabled={policySaving} oninput={() => (policySaveError = '')} />
+                  </label>
+                  <label class="field">
+                    <span>Nodes</span>
+                    <input class="input" type="number" min="1" max="1000000" step="1"
+                      aria-label="Node quota for {bot.name}" bind:value={memoryPolicyDraft.quota_nodes}
+                      disabled={policySaving} oninput={() => (policySaveError = '')} />
+                  </label>
+                  <label class="field">
+                    <span>Eligible bytes</span>
+                    <input class="input" type="number" min="1" max="1073741824" step="1"
+                      aria-label="Byte quota for {bot.name}" bind:value={memoryPolicyDraft.quota_bytes}
+                      disabled={policySaving} oninput={() => (policySaveError = '')} />
+                  </label>
+                  <label class="field">
+                    <span>Warm days</span>
+                    <input class="input" type="number" min="1" max="3650" step="1"
+                      aria-label="Warm retention days for {bot.name}" bind:value={memoryPolicyDraft.warm_episode_days}
+                      disabled={policySaving} oninput={() => (policySaveError = '')} />
+                  </label>
+                  <label class="field">
+                    <span>Cold days</span>
+                    <input class="input" type="number" min="1" max="3650" step="1"
+                      aria-label="Cold retention days for {bot.name}" bind:value={memoryPolicyDraft.cold_episode_days}
+                      disabled={policySaving} oninput={() => (policySaveError = '')} />
+                  </label>
+                </div>
+                {#if policyDraftError}
+                  <p class="error-text" role="alert">{policyDraftError}</p>
+                {/if}
+                {#if policySaveError}
+                  <p class="error-text" role="alert">{policySaveError}</p>
+                {/if}
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  type="submit"
+                  label="Save memory quota settings for {bot.name}"
+                  disabled={policySaving || Boolean(policyDraftError)}
+                >
+                  {policySaving ? 'Saving…' : 'Save quota settings'}
+                </Button>
+              {/if}
+            </form>
           {/if}
           <p class="hint">
             Episodes: {episodeCounts.hot ?? 0} hot · {episodeCounts.warm ?? 0} warm ·
@@ -445,6 +593,15 @@
   .bot-memory-retention h5 { margin: 0; font-size: 12px; }
   .bot-memory-episodes { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
   .bot-memory-episodes li { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; font-size: 12px; }
+  .bot-memory-last-run { display: grid; gap: 4px; }
+  .bot-memory-last-run h5, .bot-memory-policy-form h5 { margin: 0; font-size: 12px; }
+  .bot-memory-policy-form { display: grid; gap: 6px; }
+  .bot-memory-policy-fields {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 6px 10px;
+  }
+  .bot-memory-policy-fields .field { min-width: 0; }
   .bot-memory-owner-context .hint {
     margin: 3px 0 0;
   }

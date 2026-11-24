@@ -1016,10 +1016,40 @@ pub(crate) async fn bot_memory_policy_route(
         Ok(None) => return bot_not_found(),
         Err(_) => return store_error(),
     }
-    match state.store.bot_memory_policy(id).await {
-        Ok(policy) => Json(policy).into_response(),
-        Err(_) => store_error(),
-    }
+    let policy = match state.store.bot_memory_policy(id.clone()).await {
+        Ok(policy) => policy,
+        Err(_) => return store_error(),
+    };
+    let last_maintenance = match state.store.bot_memory_maintenance_outcome(id).await {
+        Ok(outcome) => outcome,
+        Err(_) => return store_error(),
+    };
+    Json(eggui_core::client_api_dtos::BotMemoryPolicy {
+        bot_id: policy.bot_id,
+        quota_items: policy.quota_items as f64,
+        quota_episodes: policy.quota_episodes as f64,
+        quota_nodes: policy.quota_nodes as f64,
+        quota_bytes: policy.quota_bytes as f64,
+        warm_episode_days: policy.warm_episode_days as f64,
+        cold_episode_days: policy.cold_episode_days as f64,
+        updated_at_ms: policy.updated_at_ms as f64,
+        last_maintenance: last_maintenance.map(|outcome| {
+            eggui_core::client_api_dtos::BotMemoryMaintenance {
+                bot_id: outcome.bot_id,
+                ran_at_ms: outcome.ran_at_ms as f64,
+                items: outcome.items as f64,
+                episodes: outcome.episodes as f64,
+                nodes: outcome.nodes as f64,
+                bytes: outcome.bytes as f64,
+                rollups: outcome.rollups as f64,
+                demoted_episodes: outcome.demoted_episodes as f64,
+                demoted_nodes: outcome.demoted_nodes as f64,
+                quota_exceeded: outcome.quota_exceeded,
+                updated_at_ms: outcome.ran_at_ms as f64,
+            }
+        }),
+    })
+    .into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -1044,6 +1074,11 @@ pub(crate) async fn patch_bot_memory_policy_route(
     AxumPath(id): AxumPath<String>,
     Json(input): Json<PatchBotMemoryPolicyRequest>,
 ) -> Response {
+    match state.store.get_bot(id.clone()).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return bot_not_found(),
+        Err(_) => return store_error(),
+    }
     let mut policy = match state.store.bot_memory_policy(id.clone()).await {
         Ok(policy) => policy,
         Err(_) => return store_error(),
@@ -1073,14 +1108,46 @@ pub(crate) async fn patch_bot_memory_policy_route(
             "Quotas must be positive, retention days must be 1..3650, and cold must be at least warm.",
         );
     }
-    match state.store.set_bot_memory_policy(policy).await {
-        Ok(policy) => Json(policy).into_response(),
-        Err(_) => api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_memory_policy",
-            "The memory policy could not be stored.",
-        ),
-    }
+    let policy = match state.store.set_bot_memory_policy(policy).await {
+        Ok(policy) => policy,
+        Err(_) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_memory_policy",
+                "The memory policy could not be stored.",
+            );
+        }
+    };
+    let last_maintenance = match state.store.bot_memory_maintenance_outcome(id).await {
+        Ok(outcome) => outcome,
+        Err(_) => return store_error(),
+    };
+    Json(eggui_core::client_api_dtos::BotMemoryPolicy {
+        bot_id: policy.bot_id,
+        quota_items: policy.quota_items as f64,
+        quota_episodes: policy.quota_episodes as f64,
+        quota_nodes: policy.quota_nodes as f64,
+        quota_bytes: policy.quota_bytes as f64,
+        warm_episode_days: policy.warm_episode_days as f64,
+        cold_episode_days: policy.cold_episode_days as f64,
+        updated_at_ms: policy.updated_at_ms as f64,
+        last_maintenance: last_maintenance.map(|outcome| {
+            eggui_core::client_api_dtos::BotMemoryMaintenance {
+                bot_id: outcome.bot_id,
+                ran_at_ms: outcome.ran_at_ms as f64,
+                items: outcome.items as f64,
+                episodes: outcome.episodes as f64,
+                nodes: outcome.nodes as f64,
+                bytes: outcome.bytes as f64,
+                rollups: outcome.rollups as f64,
+                demoted_episodes: outcome.demoted_episodes as f64,
+                demoted_nodes: outcome.demoted_nodes as f64,
+                quota_exceeded: outcome.quota_exceeded,
+                updated_at_ms: outcome.ran_at_ms as f64,
+            }
+        }),
+    })
+    .into_response()
 }
 
 /// `GET /api/v1/bots/{id}/memory-proposals?status=pending` — the owner's review

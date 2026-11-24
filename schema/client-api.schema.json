@@ -4213,6 +4213,66 @@
       ],
       "type": "object"
     },
+    "BotMemoryMaintenance": {
+      "properties": {
+        "bot_id": {
+          "type": "string"
+        },
+        "bytes": {
+          "format": "double",
+          "type": "number"
+        },
+        "demoted_episodes": {
+          "format": "double",
+          "type": "number"
+        },
+        "demoted_nodes": {
+          "format": "double",
+          "type": "number"
+        },
+        "episodes": {
+          "format": "double",
+          "type": "number"
+        },
+        "items": {
+          "format": "double",
+          "type": "number"
+        },
+        "nodes": {
+          "format": "double",
+          "type": "number"
+        },
+        "quota_exceeded": {
+          "type": "boolean"
+        },
+        "ran_at_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "rollups": {
+          "format": "double",
+          "type": "number"
+        },
+        "updated_at_ms": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "bot_id",
+        "ran_at_ms",
+        "items",
+        "episodes",
+        "nodes",
+        "bytes",
+        "rollups",
+        "demoted_episodes",
+        "demoted_nodes",
+        "quota_exceeded",
+        "updated_at_ms"
+      ],
+      "type": "object"
+    },
     "BotMemoryPolicy": {
       "properties": {
         "bot_id": {
@@ -4221,6 +4281,70 @@
         "cold_episode_days": {
           "format": "double",
           "type": "number"
+        },
+        "last_maintenance": {
+          "default": null,
+          "properties": {
+            "bot_id": {
+              "type": "string"
+            },
+            "bytes": {
+              "format": "double",
+              "type": "number"
+            },
+            "demoted_episodes": {
+              "format": "double",
+              "type": "number"
+            },
+            "demoted_nodes": {
+              "format": "double",
+              "type": "number"
+            },
+            "episodes": {
+              "format": "double",
+              "type": "number"
+            },
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "nodes": {
+              "format": "double",
+              "type": "number"
+            },
+            "quota_exceeded": {
+              "type": "boolean"
+            },
+            "ran_at_ms": {
+              "format": "double",
+              "type": "number"
+            },
+            "rollups": {
+              "format": "double",
+              "type": "number"
+            },
+            "updated_at_ms": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "bot_id",
+            "ran_at_ms",
+            "items",
+            "episodes",
+            "nodes",
+            "bytes",
+            "rollups",
+            "demoted_episodes",
+            "demoted_nodes",
+            "quota_exceeded",
+            "updated_at_ms"
+          ],
+          "type": [
+            "object",
+            "null"
+          ]
         },
         "quota_bytes": {
           "format": "double",
@@ -4255,7 +4379,8 @@
         "quota_bytes",
         "warm_episode_days",
         "cold_episode_days",
-        "updated_at_ms"
+        "updated_at_ms",
+        "last_maintenance"
       ],
       "type": "object"
     },
@@ -8213,16 +8338,29 @@
           "type": "string"
         },
         "canary_result": {
-          "default": null,
-          "enum": [
-            "pending",
-            "passed",
-            "regressed"
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "enum": [
+                    "pending",
+                    "passed",
+                    "regressed"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "const": "unmeasured",
+                  "description": "The production sample was too small to measure, so the canary settled\nwithout a pass or a revert.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
           ],
-          "type": [
-            "string",
-            "null"
-          ]
+          "default": null
         },
         "candidate_id": {
           "default": null,
@@ -8327,12 +8465,21 @@
       "type": "object"
     },
     "MemoryHarnessEditCanaryResult": {
-      "enum": [
-        "pending",
-        "passed",
-        "regressed"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "pending",
+            "passed",
+            "regressed"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "unmeasured",
+          "description": "The production sample was too small to measure, so the canary settled\nwithout a pass or a revert.",
+          "type": "string"
+        }
+      ]
     },
     "MemoryHarnessEditDecision": {
       "enum": [
@@ -13675,6 +13822,9 @@
     "bot_memory_harness_state": {
       "$ref": "#/$defs/BotMemoryHarnessState"
     },
+    "bot_memory_maintenance": {
+      "$ref": "#/$defs/BotMemoryMaintenance"
+    },
     "bot_memory_policy": {
       "$ref": "#/$defs/BotMemoryPolicy"
     },
@@ -14388,6 +14538,7 @@
     "playbook_run",
     "playbook_promotion_proposal",
     "bot_memory_policy",
+    "bot_memory_maintenance",
     "bot_memory_episode",
     "bot_memory_episodes_response",
     "memory_harness_config",

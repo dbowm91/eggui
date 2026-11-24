@@ -129,6 +129,7 @@ pub struct ClientApiTypeCatalog {
     pub playbook_run: crate::client_api_dtos::PlaybookRun,
     pub playbook_promotion_proposal: crate::client_api_dtos::PlaybookPromotionProposal,
     pub bot_memory_policy: crate::client_api_dtos::BotMemoryPolicy,
+    pub bot_memory_maintenance: crate::client_api_dtos::BotMemoryMaintenance,
     pub bot_memory_episode: crate::client_api_dtos::BotMemoryEpisode,
     pub bot_memory_episodes_response: crate::client_api_dtos::BotMemoryEpisodesResponse,
     pub memory_harness_config: crate::client_api_dtos::MemoryHarnessConfig,
@@ -149,7 +150,8 @@ pub struct ClientApiTypeCatalog {
     pub new_memory_harness_run: crate::client_api_dtos::NewMemoryHarnessRun,
     pub patch_bot_memory_harness: crate::client_api_dtos::PatchBotMemoryHarness,
     pub assign_bot_memory_profile: crate::client_api_dtos::AssignBotMemoryProfile,
-    pub retire_memory_harness_profile_result: crate::client_api_dtos::RetireMemoryHarnessProfileResult,
+    pub retire_memory_harness_profile_result:
+        crate::client_api_dtos::RetireMemoryHarnessProfileResult,
     pub active_agent_group: crate::client_api_dtos::ActiveAgentGroup,
     pub agent_tree_node: crate::client_api_dtos::AgentTreeNode,
     pub agent_detail: crate::client_api_dtos::AgentDetail,
