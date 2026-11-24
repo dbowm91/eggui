@@ -24,6 +24,7 @@ enum Fallback {
     InvalidProfile,
     InactiveProfile,
     StoreUnavailable,
+    CanaryUnsettled,
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +120,51 @@ pub(crate) async fn resolve_memory_harness(
     if profile.status != "active" {
         return fallback(Some(Fallback::InactiveProfile));
     }
+    let now = now_ms();
+    let unsettled = if profile
+        .canary_until_ms
+        .is_some_and(|deadline| deadline <= now)
+    {
+        match store.list_memory_harness_canaries(bot.id.clone()).await {
+            Ok(candidates) => candidates.into_iter().find(|candidate| {
+                candidate.applied_profile_id.as_deref() == Some(profile.id.as_str())
+                    && candidate.model_key == key
+                    && candidate
+                        .canary_until_ms
+                        .is_some_and(|deadline| deadline <= now)
+            }),
+            Err(_) => return fallback(Some(Fallback::StoreUnavailable)),
+        }
+    } else {
+        None
+    };
+    if let Some(candidate) = unsettled {
+        let previous = match candidate.previous_profile_id {
+            Some(previous_id) => match store.memory_harness_profile(previous_id).await {
+                Ok(Some(previous))
+                    if previous.model_key == key && previous.status == "previous" =>
+                {
+                    MemoryHarnessConfig::parse_json(&previous.config_json)
+                        .ok()
+                        .map(|config| (config, previous.id, previous.version))
+                }
+                _ => None,
+            },
+            None => None,
+        };
+        let (config, profile_id, version) =
+            previous.unwrap_or_else(|| (MemoryHarnessConfig::default(), "default".into(), 1));
+        return resolved(
+            config,
+            profile_id,
+            version,
+            key,
+            enabled,
+            paused,
+            "canary_unsettled",
+            Some(Fallback::CanaryUnsettled),
+        );
+    }
     match MemoryHarnessConfig::parse_json(&profile.config_json) {
         Ok(config) => resolved(
             config,
@@ -149,6 +195,7 @@ impl ResolvedMemoryHarness {
             Fallback::InvalidProfile => "invalid_profile",
             Fallback::InactiveProfile => "inactive_profile",
             Fallback::StoreUnavailable => "store_unavailable",
+            Fallback::CanaryUnsettled => "canary_unsettled",
         })
     }
 }
@@ -1006,6 +1053,119 @@ mod tests {
         assert_eq!(
             resolve_memory_harness(&store, &bot).await.reason_text(),
             Some("missing_profile")
+        );
+    }
+
+    #[tokio::test]
+    async fn resolver_fails_closed_for_expired_unsettled_canary_without_writing_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("canary-unsettled.sqlite3"))
+            .await
+            .unwrap();
+        let created_bot = store
+            .create_bot(Some("Canary resolver".into()))
+            .await
+            .unwrap();
+        store
+            .set_bot_model_binding(created_bot.id.clone(), "connection".into(), "model".into())
+            .await
+            .unwrap();
+        let bot = store
+            .get_bot(created_bot.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let key = "connection:model";
+        let now = now_ms();
+        let previous_config = MemoryHarnessConfig {
+            relevance_weight: 1.0,
+            ..MemoryHarnessConfig::default()
+        };
+        let previous = store
+            .create_memory_harness_profile(
+                "canary-previous".into(),
+                key.into(),
+                Some("default".into()),
+                previous_config.to_json(),
+                now - 3,
+            )
+            .await
+            .unwrap();
+        store
+            .assign_bot_memory_harness_profile(
+                bot.id.clone(),
+                Some(previous.id.clone()),
+                key.into(),
+                now - 2,
+            )
+            .await
+            .unwrap();
+        let overlay_config = MemoryHarnessConfig {
+            relevance_weight: 4.0,
+            ..MemoryHarnessConfig::default()
+        };
+        let overlay = store
+            .create_memory_harness_profile(
+                "canary-active".into(),
+                key.into(),
+                Some(previous.id.clone()),
+                overlay_config.to_json(),
+                now - 1,
+            )
+            .await
+            .unwrap();
+        store
+            .assign_bot_memory_harness_profile(
+                bot.id.clone(),
+                Some(overlay.id.clone()),
+                key.into(),
+                now,
+            )
+            .await
+            .unwrap();
+        let candidate = store
+            .create_memory_harness_candidate(
+                bot.id.clone(),
+                previous.id.clone(),
+                overlay_config.to_json(),
+                key.into(),
+                None,
+                "resolver_fixture".into(),
+                "test candidate".into(),
+                "test outcome".into(),
+                now - 1,
+                now + 60_000,
+            )
+            .await
+            .unwrap();
+        let connection = rusqlite::Connection::open(store.path()).unwrap();
+        let deadline = now - 1;
+        connection
+            .execute(
+                "UPDATE memory_harness_profiles SET canary_until_ms=?2 WHERE id=?1",
+                rusqlite::params![overlay.id, deadline],
+            )
+            .unwrap();
+        connection.execute("UPDATE memory_harness_candidates SET status='applied',applied_profile_id=?2,previous_profile_id=?3,canary_until_ms=?4 WHERE id=?1", rusqlite::params![candidate.id, overlay.id, previous.id, deadline]).unwrap();
+        drop(connection);
+
+        let resolved = resolve_memory_harness(&store, &bot).await;
+        assert_eq!(resolved.profile_id, previous.id);
+        assert_eq!(resolved.config.relevance_weight, 1.0);
+        assert_eq!(resolved.source, "canary_unsettled");
+        assert_eq!(resolved.reason_text(), Some("canary_unsettled"));
+        assert_eq!(
+            store
+                .memory_harness_profile(overlay.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "active"
+        );
+        assert_eq!(
+            store.list_memory_harness_canaries(bot.id).await.unwrap()[0].status,
+            "applied"
         );
     }
 }

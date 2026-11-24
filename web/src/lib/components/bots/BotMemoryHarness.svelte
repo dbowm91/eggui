@@ -42,6 +42,33 @@
     try { return JSON.parse(lastRun.metrics_json) as { evaluation_set?: string; mean_reciprocal_rank?: number; hit_at_1?: number; hit_at_3?: number }; }
     catch { return null; }
   });
+  type CanaryWindowSummary = {
+    snapshot_count?: number;
+    snapshot_present_rate?: number | null;
+    memory_omitted_rate?: number | null;
+    zero_item_rate?: number | null;
+    owner_context_failure_rate?: number | null;
+    truncated_rate?: number | null;
+    mean_rendered_bytes?: number | null;
+  };
+  type CanaryEvidence = {
+    canary?: boolean;
+    decision?: string;
+    decision_reason?: string;
+    unmeasured_reason?: string | null;
+    sample_size?: number;
+    baseline_window?: CanaryWindowSummary;
+    observed_window?: CanaryWindowSummary;
+  };
+  function canaryEvidence(decision: MemoryHarnessEdit): CanaryEvidence | null {
+    try {
+      const evidence = JSON.parse(decision.evidence_json) as CanaryEvidence;
+      return evidence.canary === true ? evidence : null;
+    } catch { return null; }
+  }
+  function formatRate(value?: number | null): string {
+    return value == null ? '—' : (value * 100).toFixed(0) + '%';
+  }
 
   async function refresh() {
     loading = true; error = '';
@@ -132,11 +159,22 @@
       {:else if decisions.length}
         <ul>
           {#each decisions as decision (decision.id)}
+            {@const canary = canaryEvidence(decision)}
             <li>
               <span class="badge">{decision.decision}{decision.canary_result ? ' · ' + decision.canary_result : ''}</span>
               <strong>{decision.problem_key}</strong>
               <span class="hint">{new Date(decision.created_at_ms).toLocaleString()} · {decision.rationale}</span>
               <span class="hint">predicted {decision.predicted_outcome} · observed {decision.observed_outcome ?? 'pending'} · model {decision.model_key}</span>
+              {#if canary}
+                <span class="hint">Canary {canary.decision ?? decision.canary_result ?? 'pending'} · sample {canary.observed_window?.snapshot_count ?? canary.sample_size ?? 0} snapshots</span>
+                <span class="hint">present {formatRate(canary.observed_window?.snapshot_present_rate)} vs baseline {formatRate(canary.baseline_window?.snapshot_present_rate)} · omitted {formatRate(canary.observed_window?.memory_omitted_rate)} vs baseline {formatRate(canary.baseline_window?.memory_omitted_rate)}</span>
+                <span class="hint">zero items {formatRate(canary.observed_window?.zero_item_rate)} vs baseline {formatRate(canary.baseline_window?.zero_item_rate)} · owner failures {formatRate(canary.observed_window?.owner_context_failure_rate)} vs baseline {formatRate(canary.baseline_window?.owner_context_failure_rate)} · truncated {formatRate(canary.observed_window?.truncated_rate)} vs baseline {formatRate(canary.baseline_window?.truncated_rate)} · mean bytes {canary.observed_window?.mean_rendered_bytes ?? '—'} vs baseline {canary.baseline_window?.mean_rendered_bytes ?? '—'}</span>
+                {#if canary.unmeasured_reason}
+                  <span class="hint">Unmeasured: {canary.unmeasured_reason}</span>
+                {:else if canary.decision_reason}
+                  <span class="hint">Canary reason: {canary.decision_reason}</span>
+                {/if}
+              {/if}
             </li>
           {/each}
         </ul>

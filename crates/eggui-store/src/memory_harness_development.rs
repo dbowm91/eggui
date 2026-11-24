@@ -235,6 +235,187 @@ impl Store {
         }).await
     }
 
+    pub async fn extend_memory_harness_canary_once(
+        &self,
+        candidate_id: String,
+        evidence: String,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        const CANARY_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
+        self.call(move |connection| {
+            if evidence.len() > 8192 {
+                return Err(StoreError("Invalid canary extension evidence.".into()));
+            }
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let state = tx
+                .query_row(
+                    "SELECT c.applied_profile_id,c.canary_until_ms,c.status,p.applied_at_ms,p.status
+                     FROM memory_harness_candidates c
+                     LEFT JOIN memory_harness_profiles p ON p.id=c.applied_profile_id
+                     WHERE c.id=?1",
+                    [&candidate_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, Option<i64>>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, Option<i64>>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((Some(profile_id), Some(until), status, Some(applied_at), Some(profile_status))) = state else {
+                return Ok(false);
+            };
+            let original_deadline = applied_at.checked_add(CANARY_WINDOW_MS);
+            if status != "applied"
+                || profile_status != "active"
+                || until > now_ms
+                || original_deadline != Some(until)
+            {
+                return Ok(false);
+            }
+            let Some(extended_until) = until.checked_add(CANARY_WINDOW_MS) else {
+                return Err(StoreError("Canary deadline overflow.".into()));
+            };
+            tx.execute(
+                "UPDATE memory_harness_profiles SET canary_until_ms=?2 WHERE id=?1 AND status='active'",
+                params![profile_id, extended_until],
+            )?;
+            tx.execute(
+                "UPDATE memory_harness_candidates SET canary_until_ms=?2 WHERE id=?1 AND status='applied'",
+                params![candidate_id, extended_until],
+            )?;
+            let changed = tx.execute(
+                "UPDATE memory_harness_edits SET evaluation_context_json=?2,evidence_json=?2
+                 WHERE candidate_id=?1 AND decision='applied' AND settled_at_ms IS NULL",
+                params![candidate_id, evidence],
+            )?;
+            if changed != 1 {
+                return Err(StoreError("Canary edit is unavailable for extension.".into()));
+            }
+            tx.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Read the persisted decision after a transient atomic-settlement failure.
+    pub async fn memory_harness_canary_settlement_pending(
+        &self,
+        candidate_id: String,
+    ) -> Result<Option<(String, String, bool, u32, i64)>, StoreError> {
+        self.call(move |connection| {
+            let encoded: Option<String> = connection
+                .query_row(
+                    "SELECT evaluation_context_json FROM memory_harness_edits WHERE candidate_id=?1",
+                    [&candidate_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(encoded) = encoded else { return Ok(None) };
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&encoded) else {
+                return Ok(None);
+            };
+            let Some(marker) = value.get("settlement_pending") else { return Ok(None) };
+            if marker.get("pending").and_then(serde_json::Value::as_bool) != Some(true) {
+                return Ok(None);
+            }
+            let observed = marker
+                .get("observed")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Canary settlement is pending.")
+                .to_owned();
+            let decision_context = marker.get("decision_context").cloned().unwrap_or_default();
+            let context = match decision_context {
+                serde_json::Value::String(value) => value,
+                value => serde_json::to_string(&value)
+                    .map_err(|_| StoreError("Invalid pending canary decision.".into()))?,
+            };
+            let regressed = marker
+                .get("regressed")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let failed_passes = marker
+                .get("failed_passes")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1)
+                .min(u32::MAX as u64) as u32;
+            let first_failed_at_ms = marker
+                .get("first_failed_at_ms")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            Ok(Some((observed, context, regressed, failed_passes, first_failed_at_ms)))
+        })
+        .await
+    }
+
+    /// Persist a small retry marker without changing the candidate's applied state.
+    pub async fn mark_memory_harness_canary_settlement_pending(
+        &self,
+        candidate_id: String,
+        observed: String,
+        context: String,
+        regressed: bool,
+        now_ms: i64,
+    ) -> Result<u32, StoreError> {
+        self.call(move |connection| {
+            if observed.len() > 2000 || context.len() > 8192 {
+                return Err(StoreError("Invalid pending canary decision.".into()));
+            }
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let previous: Option<String> = tx
+                .query_row(
+                    "SELECT evaluation_context_json FROM memory_harness_edits WHERE candidate_id=?1",
+                    [&candidate_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let previous_value = previous
+                .as_deref()
+                .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok());
+            let previous_marker = previous_value
+                .as_ref()
+                .and_then(|value| value.get("settlement_pending"));
+            let previous_failures = previous_marker
+                .and_then(|marker| marker.get("failed_passes"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+                .min(u32::MAX as u64) as u32;
+            let failed_passes = previous_failures.saturating_add(1);
+            let first_failed_at_ms = previous_marker
+                .and_then(|marker| marker.get("first_failed_at_ms"))
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(now_ms);
+            let decision_context = serde_json::from_str::<serde_json::Value>(&context)
+                .unwrap_or(serde_json::Value::String(context));
+            let encoded = serde_json::json!({
+                "settlement_pending": {
+                    "pending": true,
+                    "failed_passes": failed_passes,
+                    "first_failed_at_ms": first_failed_at_ms,
+                    "observed": observed,
+                    "decision_context": decision_context,
+                    "regressed": regressed,
+                    "failure": "atomic_settlement_failed"
+                }
+            })
+            .to_string();
+            if encoded.len() > 8192 {
+                return Err(StoreError("Pending canary marker exceeds its limit.".into()));
+            }
+            let changed = tx.execute(
+                "UPDATE memory_harness_edits SET evaluation_context_json=?2
+                 WHERE candidate_id=?1 AND decision='applied' AND settled_at_ms IS NULL",
+                params![candidate_id, encoded],
+            )?;
+            tx.commit()?;
+            if changed == 0 { Ok(0) } else { Ok(failed_passes) }
+        })
+        .await
+    }
+
     pub async fn settle_memory_harness_canary(
         &self,
         candidate_id: String,
@@ -243,30 +424,104 @@ impl Store {
         regressed: bool,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
-        self.call(move |c| { if observed.len()>2000||context.len()>8192{return Err(StoreError("Invalid canary result.".into()));}
-            let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let data=tx.query_row("SELECT bot_id,applied_profile_id,previous_profile_id,model_key,canary_until_ms,status FROM memory_harness_candidates WHERE id=?1",[&candidate_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<i64>>(4)?,r.get::<_,String>(5)?))).optional()?;
-            let Some((bot,profile,previous,key,until,status))=data else{return Ok(false)};
-            if status!="applied"||until.is_none_or(|x|x>now_ms){return Ok(false)};
-            let profile=profile.ok_or_else(||StoreError("Canary profile is missing.".into()))?;
-            let live:(Option<String>,Option<String>)=tx.query_row("SELECT model_connection_id,model_id FROM bots WHERE id=?1",[&bot],|r|Ok((r.get(0)?,r.get(1)?)))?;
-            let live_key=match live{(Some(a),Some(b))=>format!("{a}:{b}"),_=>String::new()};
-            let (active,enabled):(Option<String>,i64)=tx.query_row("SELECT active_profile_id,enabled FROM bot_memory_profiles WHERE bot_id=?1",[&bot],|r|Ok((r.get(0)?,r.get(1)?)))?;
-            let revert=regressed||enabled==0||live_key!=key||active.as_deref()!=Some(profile.as_str());
-            if revert {
-                let safe=if live_key==key { if let Some(id)=previous.as_deref(){let ok:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM memory_harness_profiles WHERE id=?1 AND model_key=?2 AND status='previous')",params![id,key],|r|r.get(0))?;if ok{Some(id.to_owned())}else{None}}else{None} }else{None};
-                tx.execute("UPDATE memory_harness_profiles SET status='reverted',canary_until_ms=NULL WHERE id=?1",[&profile])?;
-                if let Some(id)=safe.as_deref(){tx.execute("UPDATE memory_harness_profiles SET status='active' WHERE id=?1",[id])?;}
-                tx.execute("UPDATE bot_memory_profiles SET active_profile_id=?2,previous_profile_id=NULL,model_key=?3,updated_at_ms=?4 WHERE bot_id=?1",params![bot,safe,live_key,now_ms])?;
-                tx.execute("UPDATE memory_harness_candidates SET status='reverted',settled_at_ms=?2 WHERE id=?1",params![candidate_id,now_ms])?;
-                tx.execute("UPDATE memory_harness_edits SET decision='reverted',canary_result='regressed',observed_outcome=?2,evaluation_context_json=?3,settled_at_ms=?4 WHERE candidate_id=?1",params![candidate_id,observed,context,now_ms])?;
-            }else{
-                tx.execute("UPDATE memory_harness_profiles SET canary_until_ms=NULL WHERE id=?1",[&profile])?;
-                tx.execute("UPDATE memory_harness_candidates SET status='kept',settled_at_ms=?2 WHERE id=?1",params![candidate_id,now_ms])?;
-                tx.execute("UPDATE memory_harness_edits SET decision='kept',canary_result='passed',observed_outcome=?2,evaluation_context_json=?3,settled_at_ms=?4 WHERE candidate_id=?1",params![candidate_id,observed,context,now_ms])?;
+        self.call(move |c| {
+            if observed.len() > 2000 || context.len() > 8192 {
+                return Err(StoreError("Invalid canary result.".into()));
             }
-            tx.commit()?;Ok(true)
-        }).await
+            let decision = serde_json::from_str::<serde_json::Value>(&context)
+                .ok()
+                .and_then(|value| value.get("decision").and_then(serde_json::Value::as_str).map(str::to_owned));
+            let canary_result = if regressed {
+                "regressed"
+            } else if decision.as_deref() == Some("unmeasured") {
+                "unmeasured"
+            } else {
+                "passed"
+            };
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let data = tx
+                .query_row(
+                    "SELECT bot_id,applied_profile_id,previous_profile_id,model_key,canary_until_ms,status
+                     FROM memory_harness_candidates WHERE id=?1",
+                    [&candidate_id],
+                    |row| Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
+                        row.get::<_, String>(5)?,
+                    )),
+                )
+                .optional()?;
+            let Some((bot, profile, previous, key, until, status)) = data else { return Ok(false) };
+            if status != "applied" || (!regressed && until.is_none_or(|deadline| deadline > now_ms)) {
+                return Ok(false);
+            }
+            let profile = profile.ok_or_else(|| StoreError("Canary profile is missing.".into()))?;
+            let live: (Option<String>, Option<String>) = tx.query_row(
+                "SELECT model_connection_id,model_id FROM bots WHERE id=?1",
+                [&bot],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let live_key = match live {
+                (Some(connection), Some(model)) => format!("{connection}:{model}"),
+                _ => String::new(),
+            };
+            let (active, enabled): (Option<String>, i64) = tx.query_row(
+                "SELECT active_profile_id,enabled FROM bot_memory_profiles WHERE bot_id=?1",
+                [&bot],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let revert = regressed || enabled == 0 || live_key != key || active.as_deref() != Some(profile.as_str());
+            if revert {
+                let safe = if live_key == key {
+                    if let Some(id) = previous.as_deref() {
+                        let valid: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM memory_harness_profiles WHERE id=?1 AND model_key=?2 AND status='previous')",
+                            params![id, key],
+                            |row| row.get(0),
+                        )?;
+                        if valid { Some(id.to_owned()) } else { None }
+                    } else { None }
+                } else { None };
+                tx.execute(
+                    "UPDATE memory_harness_profiles SET status='reverted',canary_until_ms=NULL WHERE id=?1",
+                    [&profile],
+                )?;
+                if let Some(id) = safe.as_deref() {
+                    tx.execute("UPDATE memory_harness_profiles SET status='active' WHERE id=?1", [id])?;
+                }
+                tx.execute(
+                    "UPDATE bot_memory_profiles SET active_profile_id=?2,previous_profile_id=NULL,model_key=?3,updated_at_ms=?4 WHERE bot_id=?1",
+                    params![bot, safe, live_key, now_ms],
+                )?;
+                tx.execute(
+                    "UPDATE memory_harness_candidates SET status='reverted',settled_at_ms=?2 WHERE id=?1",
+                    params![candidate_id, now_ms],
+                )?;
+                tx.execute(
+                    "UPDATE memory_harness_edits SET decision='reverted',canary_result=?5,observed_outcome=?2,evaluation_context_json=?3,evidence_json=?3,settled_at_ms=?4 WHERE candidate_id=?1",
+                    params![candidate_id, observed, context, now_ms, canary_result],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE memory_harness_profiles SET canary_until_ms=NULL WHERE id=?1",
+                    [&profile],
+                )?;
+                tx.execute(
+                    "UPDATE memory_harness_candidates SET status='kept',settled_at_ms=?2 WHERE id=?1",
+                    params![candidate_id, now_ms],
+                )?;
+                tx.execute(
+                    "UPDATE memory_harness_edits SET decision='kept',canary_result=?5,observed_outcome=?2,evaluation_context_json=?3,evidence_json=?3,settled_at_ms=?4 WHERE candidate_id=?1",
+                    params![candidate_id, observed, context, now_ms, canary_result],
+                )?;
+            }
+            tx.commit()?;
+            Ok(true)
+        })
+        .await
     }
 
     pub async fn list_memory_harness_edits(
@@ -340,7 +595,10 @@ mod tests {
         let store = Store::open(directory.path().join("config-validation.sqlite3"))
             .await
             .unwrap();
-        let bot = store.create_bot(Some("config validation".into())).await.unwrap();
+        let bot = store
+            .create_bot(Some("config validation".into()))
+            .await
+            .unwrap();
         let default = store
             .memory_harness_profile("default".into())
             .await
@@ -440,8 +698,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(
-                error.0,
-                "Invalid automated memory harness profile.",
+                error.0, "Invalid automated memory harness profile.",
                 "{}",
                 case.name
             );
@@ -461,10 +718,17 @@ mod tests {
                 )
                 .await
                 .unwrap_err();
-            assert_eq!(error.0, "Invalid memory harness candidate.", "{}", case.name);
+            assert_eq!(
+                error.0, "Invalid memory harness candidate.",
+                "{}",
+                case.name
+            );
         }
 
-        assert_eq!(store.list_memory_harness_profiles().await.unwrap(), profiles_before);
+        assert_eq!(
+            store.list_memory_harness_profiles().await.unwrap(),
+            profiles_before
+        );
         let connection = rusqlite::Connection::open(store.path()).unwrap();
         let candidate_after = connection
             .query_row(
@@ -490,7 +754,10 @@ mod tests {
         let store = Store::open(directory.path().join("policy-validation.sqlite3"))
             .await
             .unwrap();
-        let bot = store.create_bot(Some("policy validation".into())).await.unwrap();
+        let bot = store
+            .create_bot(Some("policy validation".into()))
+            .await
+            .unwrap();
         let saved = store
             .set_bot_memory_policy(crate::BotMemoryPolicyRecord::defaults(bot.id.clone()))
             .await
@@ -535,7 +802,6 @@ mod tests {
             );
         }
     }
-
 
     async fn evaluated_canary_fixture() -> (
         tempfile::TempDir,
@@ -778,6 +1044,92 @@ mod tests {
             error.0.contains("apply revalidation"),
             "a foreign evaluation run must not apply a candidate: {error:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn canary_settlement_retries_count_and_clear_idempotently() {
+        let (_directory, store, bot_id, _baseline_id, _profile_id, candidate_id, _memory_before) =
+            applied_canary_fixture().await;
+        let first_context = r#"{"decision":"passed"}"#;
+        assert_eq!(
+            store
+                .mark_memory_harness_canary_settlement_pending(
+                    candidate_id.clone(),
+                    "Canary passed.".into(),
+                    first_context.into(),
+                    false,
+                    210,
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .memory_harness_canary_settlement_pending(candidate_id.clone())
+                .await
+                .unwrap(),
+            Some(("Canary passed.".into(), first_context.into(), false, 1, 210))
+        );
+
+        assert_eq!(
+            store
+                .mark_memory_harness_canary_settlement_pending(
+                    candidate_id.clone(),
+                    "Canary passed.".into(),
+                    first_context.into(),
+                    false,
+                    220,
+                )
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .memory_harness_canary_settlement_pending(candidate_id.clone())
+                .await
+                .unwrap(),
+            Some(("Canary passed.".into(), first_context.into(), false, 2, 210))
+        );
+
+        let settled = store
+            .settle_memory_harness_canary(
+                candidate_id.clone(),
+                "Canary passed.".into(),
+                first_context.into(),
+                false,
+                300,
+            )
+            .await
+            .unwrap();
+        assert!(settled);
+        assert_eq!(
+            store
+                .memory_harness_canary_settlement_pending(candidate_id.clone())
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            !store
+                .settle_memory_harness_canary(
+                    candidate_id,
+                    "Duplicate settlement.".into(),
+                    first_context.into(),
+                    false,
+                    301,
+                )
+                .await
+                .unwrap()
+        );
+        let edit = store
+            .list_memory_harness_edits(bot_id, 1)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(edit.decision, "kept");
+        assert_eq!(edit.observed_outcome.as_deref(), Some("Canary passed."));
     }
 
     #[tokio::test]

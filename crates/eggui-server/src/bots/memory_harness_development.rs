@@ -6,7 +6,8 @@ use axum::{
     extract::{Path as AxumPath, State},
     response::{IntoResponse, Response},
 };
-use eggui_store::{BotRecord, NewAgent, NewTaskGroup, NewTaskItem};
+use eggui_store::{BotMemoryCanarySample, BotRecord, NewAgent, NewTaskGroup, NewTaskItem};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{
@@ -17,8 +18,24 @@ use crate::{AppState, now_ms, store_error};
 
 const EVALUATION_SET: &str = "m019-heldout-hard-v1";
 const EVALUATION_SEED: u64 = 0x4d30_3139_2026_1123;
+const CANARY_EVALUATION_SET: &str = "m019-canary-hard-v1";
+const CANARY_EVALUATION_SEED: u64 = 0x4d30_3139_2026_1124;
 const EVALUATION_CASES: usize = 64;
 const CANARY_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
+const CANARY_SAMPLE_LIMIT: usize = 200;
+const CANARY_EVIDENCE_SAMPLE_LIMIT: usize = 20;
+const MIN_CANARY_SNAPSHOTS: usize = 20;
+const SETTLEMENT_RETRY_LIMIT: u32 = 3;
+const SETTLEMENT_ESCALATION_MS: i64 = 48 * 60 * 60 * 1000;
+// Fixed, bot-independent bounds tolerate ordinary window noise: 10-point rate shifts
+// are used for broad presence/omission signals, 5 points for narrower owner/truncation
+// checks, and a 25% byte drop avoids reacting to normal rendered-length variation.
+const SNAPSHOT_PRESENT_RATE_DROP_THRESHOLD: f64 = 0.10;
+const MEMORY_OMITTED_RATE_RISE_THRESHOLD: f64 = 0.10;
+const ZERO_ITEM_RATE_RISE_THRESHOLD: f64 = 0.10;
+const OWNER_CONTEXT_FAILURE_RATE_RISE_THRESHOLD: f64 = 0.05;
+const TRUNCATED_RATE_RISE_THRESHOLD: f64 = 0.05;
+const MEAN_RENDERED_BYTES_DROP_THRESHOLD: f64 = 0.25;
 const PROFILE_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const GROUP_TITLE: &str = "Memory harness";
 
@@ -45,40 +62,52 @@ fn score(config: &MemoryHarnessConfig, f: &[f64; 9]) -> f64 {
         + config.project_scope_weight * f[8]
 }
 
+#[derive(Clone, Copy)]
+enum HardNegativeDistribution {
+    Shadow,
+    Canary,
+}
+
 /// A fixed feature-only split keeps labels out of the score function. Train and
-/// held-out IDs are disjoint; no memory rows or prompts enter this smoke-sized
-/// but broader ranking gate.
-pub(crate) fn hard_evaluation_report(
+/// held-out IDs are disjoint; no memory rows or prompts enter this ranking gate.
+fn hard_evaluation_report(
     config: &MemoryHarnessConfig,
     profile_id: &str,
     model_key: &str,
+    evaluation_set: &str,
+    seed: u64,
+    distribution: HardNegativeDistribution,
 ) -> Value {
     let train_ids: HashSet<String> = (0..16).map(|i| format!("m019-train-{i:02}")).collect();
     let heldout_ids: Vec<String> = (0..EVALUATION_CASES)
-        .map(|i| format!("m019-heldout-{i:03}"))
+        .map(|i| format!("{evaluation_set}-{i:03}"))
         .collect();
     let overlap = heldout_ids
         .iter()
         .filter(|id| train_ids.contains(*id))
         .count();
-    let mut rng = Rng(EVALUATION_SEED);
+    let mut rng = Rng(seed);
     let mut reciprocal_rank = 0.0;
     let mut recall5 = 0usize;
     for _ in 0..EVALUATION_CASES {
         let hard_negative = 1 + (rng.next() as usize % 7);
         let target = [0.90, 0.70, 0.60, 0.90, 0.80, 0.0, 0.0, 0.0, 0.0];
-        let distractor = [0.70, 0.95, 0.90, 0.95, 0.90, 0.0, 0.0, 0.0, 0.0];
+        let (distractor, second_hard_negative) = match distribution {
+            HardNegativeDistribution::Shadow => {
+                ([0.70, 0.95, 0.90, 0.95, 0.90, 0.0, 0.0, 0.0, 0.0], None)
+            }
+            // Canary negatives are relevance-heavy; two per query make a
+            // relevance-only shadow improvement fail independently here.
+            HardNegativeDistribution::Canary => (
+                [0.95, 0.75, 0.60, 0.80, 0.46, 0.0, 0.0, 0.0, 0.0],
+                Some(hard_negative % 7 + 1),
+            ),
+        };
         let low = [0.30, 0.30, 0.30, 0.50, 0.10, 0.0, 0.0, 0.0, 0.0];
         let mut rows = vec![(0usize, target)];
         for index in 1..8 {
-            rows.push((
-                index,
-                if index == hard_negative {
-                    distractor
-                } else {
-                    low
-                },
-            ));
+            let is_hard = index == hard_negative || second_hard_negative == Some(index);
+            rows.push((index, if is_hard { distractor } else { low }));
         }
         rows.sort_by(|a, b| score(config, &b.1).total_cmp(&score(config, &a.1)));
         let rank = rows
@@ -93,8 +122,12 @@ pub(crate) fn hard_evaluation_report(
         }
     }
     json!({
-        "evaluation_set": EVALUATION_SET,
-        "seed": format!("0x{EVALUATION_SEED:016x}"),
+        "evaluation_set": evaluation_set,
+        "seed": format!("0x{seed:016x}"),
+        "distribution": match distribution {
+            HardNegativeDistribution::Shadow => "single_lexical_distractor",
+            HardNegativeDistribution::Canary => "two_relevance_heavy_distractors",
+        },
         "profile": profile_id,
         "profile_id": profile_id,
         "model_key": model_key,
@@ -203,6 +236,397 @@ async fn ensure_group(state: &AppState, bot: &BotRecord) -> Result<(String, Stri
     Ok((group.id, lead))
 }
 
+type CanarySampleTuple = (
+    i64,
+    bool,
+    Option<String>,
+    i64,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+    Option<bool>,
+);
+
+#[derive(Serialize)]
+struct CanaryHealthWindow {
+    start_ms: i64,
+    end_ms: i64,
+    completed_runs: usize,
+    snapshot_count: usize,
+    snapshot_present_rate: Option<f64>,
+    memory_omitted_rate: Option<f64>,
+    zero_item_rate: Option<f64>,
+    owner_context_failure_rate: Option<f64>,
+    truncated_rate: Option<f64>,
+    mean_rendered_bytes: Option<f64>,
+    sample: Vec<CanarySampleTuple>,
+}
+
+struct CanaryHealthDecision {
+    regressed: bool,
+    unmeasured_reason: Option<&'static str>,
+    regression_signals: Vec<&'static str>,
+}
+
+fn canary_health_window(
+    start_ms: i64,
+    end_ms: i64,
+    rows: &[BotMemoryCanarySample],
+) -> CanaryHealthWindow {
+    let snapshots: Vec<_> = rows.iter().filter(|row| row.snapshot_present).collect();
+    let ok: Vec<_> = snapshots
+        .iter()
+        .copied()
+        .filter(|row| row.snapshot_status.as_deref() == Some("ok"))
+        .collect();
+    let owner_enabled: Vec<_> = snapshots
+        .iter()
+        .copied()
+        .filter(|row| {
+            row.owner_context_status
+                .as_deref()
+                .is_some_and(|status| status != "disabled")
+        })
+        .collect();
+    let rendered: Vec<_> = snapshots
+        .iter()
+        .filter_map(|row| row.rendered_bytes)
+        .collect();
+    let known_truncation =
+        !snapshots.is_empty() && snapshots.iter().all(|row| row.truncated.is_some());
+    let rate = |n: usize, d: usize| (d > 0).then_some(n as f64 / d as f64);
+    CanaryHealthWindow {
+        start_ms,
+        end_ms,
+        completed_runs: rows.len(),
+        snapshot_count: snapshots.len(),
+        snapshot_present_rate: rate(snapshots.len(), rows.len()),
+        memory_omitted_rate: rate(
+            snapshots
+                .iter()
+                .filter(|row| row.snapshot_status.as_deref() != Some("ok"))
+                .count(),
+            snapshots.len(),
+        ),
+        zero_item_rate: rate(
+            ok.iter().filter(|row| row.item_count == 0).count(),
+            ok.len(),
+        ),
+        owner_context_failure_rate: rate(
+            owner_enabled
+                .iter()
+                .filter(|row| row.owner_context_status.as_deref() == Some("unavailable"))
+                .count(),
+            owner_enabled.len(),
+        ),
+        truncated_rate: if known_truncation {
+            rate(
+                snapshots
+                    .iter()
+                    .filter(|row| row.truncated == Some(true))
+                    .count(),
+                snapshots.len(),
+            )
+        } else {
+            None
+        },
+        mean_rendered_bytes: (!rendered.is_empty()).then(|| {
+            rendered.iter().map(|bytes| *bytes as f64).sum::<f64>() / rendered.len() as f64
+        }),
+        sample: rows
+            .iter()
+            .take(CANARY_EVIDENCE_SAMPLE_LIMIT)
+            .map(|row| {
+                (
+                    row.created_at_ms,
+                    row.snapshot_present,
+                    row.snapshot_status.clone(),
+                    row.item_count,
+                    row.rendered_bytes,
+                    row.own_memory_bytes,
+                    row.owner_context_status.clone(),
+                    row.truncated,
+                )
+            })
+            .collect(),
+    }
+}
+
+fn rate_dropped(base: Option<f64>, value: Option<f64>, threshold: f64) -> bool {
+    matches!((base, value), (Some(base), Some(value)) if base - value > threshold)
+}
+
+fn rate_rose(base: Option<f64>, value: Option<f64>, threshold: f64) -> bool {
+    matches!((base, value), (Some(base), Some(value)) if value - base > threshold)
+}
+
+fn compare_canary_health(
+    base: &CanaryHealthWindow,
+    observed: &CanaryHealthWindow,
+) -> CanaryHealthDecision {
+    if base.snapshot_count < MIN_CANARY_SNAPSHOTS || observed.snapshot_count < MIN_CANARY_SNAPSHOTS
+    {
+        return CanaryHealthDecision {
+            regressed: false,
+            unmeasured_reason: Some("fewer_than_20_snapshots"),
+            regression_signals: Vec::new(),
+        };
+    }
+    if base.truncated_rate.is_none() || observed.truncated_rate.is_none() {
+        return CanaryHealthDecision {
+            regressed: false,
+            unmeasured_reason: Some("truncation_metadata_unavailable"),
+            regression_signals: Vec::new(),
+        };
+    }
+    let mut signals = Vec::new();
+    if rate_dropped(
+        base.snapshot_present_rate,
+        observed.snapshot_present_rate,
+        SNAPSHOT_PRESENT_RATE_DROP_THRESHOLD,
+    ) {
+        signals.push("snapshot_present_rate");
+    }
+    if rate_rose(
+        base.memory_omitted_rate,
+        observed.memory_omitted_rate,
+        MEMORY_OMITTED_RATE_RISE_THRESHOLD,
+    ) {
+        signals.push("memory_omitted_rate");
+    }
+    if rate_rose(
+        base.zero_item_rate,
+        observed.zero_item_rate,
+        ZERO_ITEM_RATE_RISE_THRESHOLD,
+    ) {
+        signals.push("zero_item_rate");
+    }
+    if rate_rose(
+        base.owner_context_failure_rate,
+        observed.owner_context_failure_rate,
+        OWNER_CONTEXT_FAILURE_RATE_RISE_THRESHOLD,
+    ) {
+        signals.push("owner_context_failure_rate");
+    }
+    if rate_rose(
+        base.truncated_rate,
+        observed.truncated_rate,
+        TRUNCATED_RATE_RISE_THRESHOLD,
+    ) {
+        signals.push("truncated_rate");
+    }
+    if matches!((base.mean_rendered_bytes, observed.mean_rendered_bytes), (Some(base), Some(value)) if base > 0.0 && value < base * (1.0 - MEAN_RENDERED_BYTES_DROP_THRESHOLD))
+    {
+        signals.push("mean_rendered_bytes");
+    }
+    CanaryHealthDecision {
+        regressed: !signals.is_empty(),
+        unmeasured_reason: None,
+        regression_signals: signals,
+    }
+}
+
+async fn settle_canary_or_mark_pending(
+    state: &AppState,
+    id: String,
+    observed: String,
+    context: String,
+    regressed: bool,
+    now: i64,
+) -> bool {
+    match state
+        .store
+        .settle_memory_harness_canary(
+            id.clone(),
+            observed.clone(),
+            context.clone(),
+            regressed,
+            now,
+        )
+        .await
+    {
+        Ok(_) => true,
+        Err(_) => {
+            let _ = state
+                .store
+                .mark_memory_harness_canary_settlement_pending(
+                    id, observed, context, regressed, now,
+                )
+                .await;
+            false
+        }
+    }
+}
+
+async fn evaluate_canary_candidate(
+    state: &AppState,
+    bot: &BotRecord,
+    model_key: &str,
+    candidate: &eggui_store::MemoryHarnessCandidate,
+    now: i64,
+) -> bool {
+    let Some(profile_id) = candidate.applied_profile_id.clone() else {
+        return true;
+    };
+    let profile = match state.store.memory_harness_profile(profile_id.clone()).await {
+        Ok(Some(profile)) => profile,
+        _ => return true,
+    };
+    let base_profile = match state
+        .store
+        .memory_harness_profile(candidate.base_profile_id.clone())
+        .await
+    {
+        Ok(Some(profile)) => profile,
+        _ => return true,
+    };
+    let (Ok(config), Ok(base_config)) = (
+        MemoryHarnessConfig::parse_json(&profile.config_json),
+        MemoryHarnessConfig::parse_json(&base_profile.config_json),
+    ) else {
+        return true;
+    };
+    let run = match state
+        .store
+        .create_memory_harness_run(
+            profile_id.clone(),
+            Some(bot.id.clone()),
+            model_key.into(),
+            "canary".into(),
+            now,
+            now,
+            now,
+        )
+        .await
+    {
+        Ok(run) => run,
+        Err(_) => return true,
+    };
+    let report = hard_evaluation_report(
+        &config,
+        &profile_id,
+        model_key,
+        CANARY_EVALUATION_SET,
+        CANARY_EVALUATION_SEED,
+        HardNegativeDistribution::Canary,
+    );
+    let base_report = hard_evaluation_report(
+        &base_config,
+        &base_profile.id,
+        model_key,
+        CANARY_EVALUATION_SET,
+        CANARY_EVALUATION_SEED,
+        HardNegativeDistribution::Canary,
+    );
+    let fixture_regressed = !passes(&report, &base_report);
+    let deadline = candidate.canary_until_ms.unwrap_or(now);
+    let applied_at = profile.applied_at_ms.unwrap_or(candidate.created_at_ms);
+    let duration = deadline
+        .saturating_sub(applied_at)
+        .clamp(CANARY_WINDOW_MS, 2 * CANARY_WINDOW_MS);
+    let baseline_start = applied_at.saturating_sub(duration);
+    let baseline_end = applied_at.saturating_sub(1);
+    let observed_start = applied_at;
+    let observed_end = deadline.saturating_sub(1);
+    let baseline_result = state
+        .store
+        .bot_memory_canary_samples(
+            bot.id.clone(),
+            baseline_start,
+            baseline_end,
+            CANARY_SAMPLE_LIMIT,
+        )
+        .await;
+    let observed_result = state
+        .store
+        .bot_memory_canary_samples(
+            bot.id.clone(),
+            observed_start,
+            observed_end,
+            CANARY_SAMPLE_LIMIT,
+        )
+        .await;
+    let sample_failed = baseline_result.is_err() || observed_result.is_err();
+    let baseline_rows = baseline_result.unwrap_or_default();
+    let observed_rows = observed_result.unwrap_or_default();
+    let baseline = canary_health_window(baseline_start, baseline_end, &baseline_rows);
+    let observed_window = canary_health_window(observed_start, observed_end, &observed_rows);
+    let health = compare_canary_health(&baseline, &observed_window);
+    let unmeasured_reason = if sample_failed {
+        Some("production_sample_unavailable")
+    } else {
+        health.unmeasured_reason
+    };
+    let regressed = fixture_regressed || (!sample_failed && health.regressed);
+    let decision = if regressed {
+        "regressed"
+    } else if unmeasured_reason.is_some() {
+        "unmeasured"
+    } else {
+        "passed"
+    };
+    let decision_reason = if fixture_regressed {
+        "independent_canary_fixture_regressed".to_owned()
+    } else if health.regressed {
+        health.regression_signals.join(",")
+    } else if let Some(reason) = unmeasured_reason {
+        reason.to_owned()
+    } else {
+        "no_health_or_fixture_regression".to_owned()
+    };
+    let sample_size = observed_window.snapshot_count;
+    let context = json!({
+        "canary": true,
+        "shadow_evaluation_set": EVALUATION_SET,
+        "canary_evaluation_set": CANARY_EVALUATION_SET,
+        "seed": format!("0x{CANARY_EVALUATION_SEED:016x}"),
+        "case_count": EVALUATION_CASES,
+        "fixture": {"candidate": report, "base": base_report},
+        "baseline_window": baseline,
+        "observed_window": observed_window,
+        "sample_size": sample_size,
+        "decision": decision,
+        "decision_reason": decision_reason,
+        "unmeasured_reason": unmeasured_reason,
+        "regression_signals": health.regression_signals,
+        "canary_run_id": run.id,
+        "memory_retrieval_version": eggui_store::MEMORY_RETRIEVAL_VERSION,
+    })
+    .to_string();
+    let _ = state
+        .store
+        .finish_memory_harness_run(run.id.clone(), context.clone(), "completed".into(), 0)
+        .await;
+    if !fixture_regressed
+        && unmeasured_reason.is_some()
+        && state
+            .store
+            .extend_memory_harness_canary_once(candidate.id.clone(), context.clone(), now)
+            .await
+            .unwrap_or(false)
+    {
+        return true;
+    }
+    let observed = match decision {
+        "regressed" => {
+            "Independent fixture or production health regressed; previous profile restored."
+        }
+        "unmeasured" => {
+            "Production health sample remained unmeasured after its one extension; profile kept."
+        }
+        _ => "Independent fixture and production health remained non-regressing; profile kept.",
+    };
+    settle_canary_or_mark_pending(
+        state,
+        candidate.id.clone(),
+        observed.into(),
+        context,
+        regressed,
+        now,
+    )
+    .await
+}
+
 async fn process_canaries(
     state: &AppState,
     bot: &BotRecord,
@@ -210,27 +634,64 @@ async fn process_canaries(
     now: i64,
     memory_enabled: bool,
 ) {
-    let candidates = state
+    let candidates = match state
         .store
         .list_memory_harness_canaries(bot.id.clone())
         .await
-        .unwrap_or_default();
+    {
+        Ok(rows) => rows,
+        Err(_) => return,
+    };
     let settings = state
         .store
         .bot_memory_harness(bot.id.clone())
         .await
         .ok()
         .flatten();
-    for candidate in candidates
-        .into_iter()
-        .filter(|c| c.canary_until_ms.is_some_and(|until| until <= now))
-    {
-        let Some(profile_id) = candidate.applied_profile_id.clone() else {
-            continue;
+    for candidate in candidates {
+        let pending = match state
+            .store
+            .memory_harness_canary_settlement_pending(candidate.id.clone())
+            .await
+        {
+            Ok(marker) => marker,
+            Err(_) => return,
         };
-        let disabled = settings.as_ref().is_some_and(|s| !s.enabled) || !memory_enabled;
+        if let Some((mut observed, mut context, regressed, failed_passes, _first_failed_at)) =
+            pending
+        {
+            let deadline = candidate.canary_until_ms.unwrap_or(now);
+            let force_revert = failed_passes >= SETTLEMENT_RETRY_LIMIT
+                || now >= deadline.saturating_add(SETTLEMENT_ESCALATION_MS);
+            let regressed = regressed || force_revert;
+            if force_revert {
+                observed =
+                    "Canary settlement retry limit or deadline exceeded; reverted fail-closed."
+                        .into();
+                let mut value = serde_json::from_str::<Value>(&context)
+                    .unwrap_or_else(|_| json!({"previous_decision_context": context}));
+                value["decision"] = json!("regressed");
+                value["decision_reason"] = json!("settlement_retry_escalation");
+                value["settlement_escalated"] = json!(true);
+                context = value.to_string();
+            }
+            if !settle_canary_or_mark_pending(
+                state,
+                candidate.id.clone(),
+                observed,
+                context,
+                regressed,
+                now,
+            )
+            .await
+            {
+                return;
+            }
+            continue;
+        }
+        let disabled =
+            settings.as_ref().is_some_and(|settings| !settings.enabled) || !memory_enabled;
         if model_key != candidate.model_key || disabled {
-            let report = json!({"canary":true,"model_key":model_key,"expected_model_key":candidate.model_key,"disabled":disabled,"memory_enabled":memory_enabled,"regressed":true});
             let observed = if !memory_enabled {
                 "Memory is globally disabled; canary reverted safely."
             } else if disabled {
@@ -238,78 +699,27 @@ async fn process_canaries(
             } else {
                 "Bot model changed during canary; model-keyed overlay returned to default."
             };
-            let _ = state
-                .store
-                .settle_memory_harness_canary(
-                    candidate.id.clone(),
-                    observed.into(),
-                    report.to_string(),
-                    true,
-                    now,
-                )
-                .await;
-            continue;
-        }
-        let profile = match state
-            .store
-            .memory_harness_profile(profile_id.clone())
-            .await
-            .ok()
-            .flatten()
-        {
-            Some(p) => p,
-            None => continue,
-        };
-        let base_profile = match state
-            .store
-            .memory_harness_profile(candidate.base_profile_id.clone())
-            .await
-            .ok()
-            .flatten()
-        {
-            Some(p) => p,
-            None => continue,
-        };
-        let (Ok(config), Ok(base_config)) = (
-            MemoryHarnessConfig::parse_json(&profile.config_json),
-            MemoryHarnessConfig::parse_json(&base_profile.config_json),
-        ) else {
-            continue;
-        };
-        let mut run = match state
-            .store
-            .create_memory_harness_run(
-                profile_id.clone(),
-                Some(bot.id.clone()),
-                model_key.into(),
-                "canary".into(),
-                now,
-                now,
+            let context = json!({"canary":true,"model_key":model_key,"expected_model_key":candidate.model_key,"disabled":disabled,"memory_enabled":memory_enabled,"decision":"regressed","decision_reason":"model_or_enablement_changed"}).to_string();
+            if !settle_canary_or_mark_pending(
+                state,
+                candidate.id.clone(),
+                observed.into(),
+                context,
+                true,
                 now,
             )
             .await
-        {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
-        let report = hard_evaluation_report(&config, &profile_id, model_key);
-        let base_report = hard_evaluation_report(&base_config, &base_profile.id, model_key);
-        let regressed = !passes(&report, &base_report);
-        let context = json!({"evaluation_set":EVALUATION_SET,"seed":format!("0x{EVALUATION_SEED:016x}"),"profile_id":profile_id,"model_key":model_key,"memory_retrieval_version":eggui_store::MEMORY_RETRIEVAL_VERSION,"candidate":report,"base":base_report,"canary_run_id":run.id}).to_string();
-        run.metrics_json = context.clone();
-        let _ = state
-            .store
-            .finish_memory_harness_run(run.id, context.clone(), "completed".into(), 0)
-            .await;
-        let observed = if regressed {
-            "Hard held-out metric regressed; previous profile restored."
-        } else {
-            "Hard held-out metrics remained non-regressing; canary kept."
-        };
-        let _ = state
-            .store
-            .settle_memory_harness_canary(candidate.id, observed.into(), context, regressed, now)
-            .await;
+            {
+                return;
+            }
+            continue;
+        }
+        if candidate.canary_until_ms.is_none_or(|until| until > now) {
+            continue;
+        }
+        if !evaluate_canary_candidate(state, bot, model_key, &candidate, now).await {
+            return;
+        }
     }
 }
 
@@ -404,8 +814,22 @@ async fn run_experiment(
         }
         Err(_) => None,
     };
-    let base_report = hard_evaluation_report(base_config, base_id, model_key);
-    let candidate_report = hard_evaluation_report(&candidate_config, &profile.id, model_key);
+    let base_report = hard_evaluation_report(
+        base_config,
+        base_id,
+        model_key,
+        EVALUATION_SET,
+        EVALUATION_SEED,
+        HardNegativeDistribution::Shadow,
+    );
+    let candidate_report = hard_evaluation_report(
+        &candidate_config,
+        &profile.id,
+        model_key,
+        EVALUATION_SET,
+        EVALUATION_SEED,
+        HardNegativeDistribution::Shadow,
+    );
     let pass = passes(&candidate_report, &base_report);
     let gate = json!({"evaluation_set":EVALUATION_SET,"seed":format!("0x{EVALUATION_SEED:016x}"),"profile_id":profile.id,"model_key":model_key,"memory_retrieval_version":eggui_store::MEMORY_RETRIEVAL_VERSION,"base":base_report,"candidate":candidate_report,"passed":pass,"leakage":0});
     let mut run = match state
@@ -591,21 +1015,358 @@ mod tests {
     #[test]
     fn memory_harness_hard_gate_accepts_a_better_ranking_and_rejects_a_non_improvement() {
         let base = MemoryHarnessConfig::default();
-        let base_report = hard_evaluation_report(&base, "base", "connection:model");
+        let base_report = hard_evaluation_report(
+            &base,
+            "base",
+            "connection:model",
+            EVALUATION_SET,
+            EVALUATION_SEED,
+            HardNegativeDistribution::Shadow,
+        );
         assert_eq!(base_report["cases"], EVALUATION_CASES);
         assert_eq!(base_report["provider_free"], true);
         assert_eq!(base_report["hard_metrics"]["leakage"], 0);
 
         let mut improved = base.clone();
         improved.relevance_weight = 4.0;
-        let improved_report = hard_evaluation_report(&improved, "candidate", "connection:model");
+        let improved_report = hard_evaluation_report(
+            &improved,
+            "candidate",
+            "connection:model",
+            EVALUATION_SET,
+            EVALUATION_SEED,
+            HardNegativeDistribution::Shadow,
+        );
         assert!(passes(&improved_report, &base_report));
 
         let mut non_improvement = base.clone();
         non_improvement.relevance_weight = 2.0;
-        let rejected_report =
-            hard_evaluation_report(&non_improvement, "rejected", "connection:model");
+        let rejected_report = hard_evaluation_report(
+            &non_improvement,
+            "rejected",
+            "connection:model",
+            EVALUATION_SET,
+            EVALUATION_SEED,
+            HardNegativeDistribution::Shadow,
+        );
         assert!(!passes(&rejected_report, &base_report));
+    }
+
+    #[test]
+    fn independent_canary_fixture_can_fail_a_shadow_passing_candidate() {
+        let base = MemoryHarnessConfig::default();
+        let candidate = MemoryHarnessConfig {
+            relevance_weight: 4.0,
+            ..base.clone()
+        };
+        let shadow_base = hard_evaluation_report(
+            &base,
+            "base",
+            "connection:model",
+            EVALUATION_SET,
+            EVALUATION_SEED,
+            HardNegativeDistribution::Shadow,
+        );
+        let shadow_candidate = hard_evaluation_report(
+            &candidate,
+            "candidate",
+            "connection:model",
+            EVALUATION_SET,
+            EVALUATION_SEED,
+            HardNegativeDistribution::Shadow,
+        );
+        assert!(passes(&shadow_candidate, &shadow_base));
+        let canary_base = hard_evaluation_report(
+            &base,
+            "base",
+            "connection:model",
+            CANARY_EVALUATION_SET,
+            CANARY_EVALUATION_SEED,
+            HardNegativeDistribution::Canary,
+        );
+        let canary_candidate = hard_evaluation_report(
+            &candidate,
+            "candidate",
+            "connection:model",
+            CANARY_EVALUATION_SET,
+            CANARY_EVALUATION_SEED,
+            HardNegativeDistribution::Canary,
+        );
+        assert_eq!(canary_candidate["evaluation_set"], CANARY_EVALUATION_SET);
+        assert_eq!(
+            canary_candidate["seed"],
+            format!("0x{CANARY_EVALUATION_SEED:016x}")
+        );
+        assert_eq!(canary_candidate["cases"], EVALUATION_CASES);
+        assert!(!passes(&canary_candidate, &canary_base));
+    }
+
+    fn health_rows(count: usize, omitted: usize) -> Vec<BotMemoryCanarySample> {
+        (0..count)
+            .map(|index| BotMemoryCanarySample {
+                run_id: format!("run-{index}"),
+                created_at_ms: index as i64,
+                snapshot_present: true,
+                snapshot_status: Some(if index < omitted { "omitted" } else { "ok" }.into()),
+                item_count: 1,
+                rendered_bytes: Some(100),
+                own_memory_bytes: Some(80),
+                owner_context_status: Some("ok".into()),
+                truncated: Some(false),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn canary_health_detects_omitted_rate_increase_but_not_equal_windows() {
+        let baseline = canary_health_window(0, 100, &health_rows(20, 0));
+        let increased = canary_health_window(101, 200, &health_rows(20, 3));
+        let equal = canary_health_window(101, 200, &health_rows(20, 0));
+        let regression = compare_canary_health(&baseline, &increased);
+        assert!(regression.regressed);
+        assert!(
+            regression
+                .regression_signals
+                .contains(&"memory_omitted_rate")
+        );
+        assert!(!compare_canary_health(&baseline, &equal).regressed);
+    }
+
+    #[test]
+    fn small_canary_health_window_is_unmeasured_not_regressed() {
+        let baseline = canary_health_window(0, 100, &health_rows(19, 0));
+        let observed = canary_health_window(101, 200, &health_rows(20, 0));
+        let decision = compare_canary_health(&baseline, &observed);
+        assert!(!decision.regressed);
+        assert_eq!(decision.unmeasured_reason, Some("fewer_than_20_snapshots"));
+    }
+
+    async fn applied_canary_fixture() -> (
+        tempfile::TempDir,
+        AppState,
+        eggui_store::Store,
+        BotRecord,
+        String,
+        String,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let providers = crate::ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .unwrap();
+        let store = eggui_store::Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let state = AppState::new("127.0.0.1:1", providers, store.clone());
+        let created_bot = store
+            .create_bot(Some("Canary transition".into()))
+            .await
+            .unwrap();
+        store
+            .set_bot_model_binding(created_bot.id.clone(), "connection".into(), "model".into())
+            .await
+            .unwrap();
+        let bot = store
+            .get_bot(created_bot.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let model_key = "connection:model";
+        let default = store
+            .memory_harness_profile("default".into())
+            .await
+            .unwrap()
+            .unwrap();
+        let baseline = store
+            .create_memory_harness_profile(
+                "canary-transition-baseline".into(),
+                model_key.into(),
+                Some(default.id.clone()),
+                default.config_json.clone(),
+                100,
+            )
+            .await
+            .unwrap();
+        store
+            .assign_bot_memory_harness_profile(
+                bot.id.clone(),
+                Some(baseline.id.clone()),
+                model_key.into(),
+                101,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let profile = store
+            .create_automated_memory_harness_profile(
+                "canary-transition-candidate".into(),
+                model_key.into(),
+                baseline.id.clone(),
+                default.config_json.clone(),
+                102,
+            )
+            .await
+            .unwrap();
+        let candidate = store
+            .create_memory_harness_candidate(
+                bot.id.clone(),
+                baseline.id,
+                profile.config_json.clone(),
+                model_key.into(),
+                None,
+                "server_canary_fixture".into(),
+                "Exercise immediate canary settlement.".into(),
+                "Revert on model, disable, or retry escalation.".into(),
+                103,
+                10_000,
+            )
+            .await
+            .unwrap();
+        let run = store
+            .create_memory_harness_run(
+                profile.id.clone(),
+                Some(bot.id.clone()),
+                model_key.into(),
+                "shadow".into(),
+                104,
+                104,
+                104,
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .mark_memory_harness_candidate_evaluating(candidate.id.clone(), run.id.clone())
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .finish_memory_harness_run(run.id.clone(), "{}".into(), "completed".into(), 0)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .apply_memory_harness_candidate(
+                    bot.id.clone(),
+                    candidate.id.clone(),
+                    profile.id.clone(),
+                    run.id,
+                    model_key.into(),
+                    105,
+                    108,
+                )
+                .await
+                .unwrap()
+                .is_some()
+        );
+        (directory, state, store, bot, candidate.id, profile.id)
+    }
+
+    #[tokio::test]
+    async fn canary_reverts_immediately_after_model_change_or_global_disable() {
+        let (_directory, state, store, bot, _candidate_id, profile_id) =
+            applied_canary_fixture().await;
+        store
+            .set_bot_model_binding(bot.id.clone(), "connection".into(), "other-model".into())
+            .await
+            .unwrap();
+        let changed_bot = store.get_bot(bot.id.clone()).await.unwrap().unwrap();
+        process_canaries(
+            &state,
+            &changed_bot,
+            &memory_harness::model_key(&changed_bot),
+            109,
+            true,
+        )
+        .await;
+        let edits = store
+            .list_memory_harness_edits(bot.id.clone(), 1)
+            .await
+            .unwrap();
+        assert_eq!(edits[0].decision, "reverted");
+        assert_eq!(
+            serde_json::from_str::<Value>(&edits[0].evaluation_context_json).unwrap()["decision_reason"],
+            "model_or_enablement_changed"
+        );
+        assert_eq!(
+            store
+                .memory_harness_profile(profile_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "reverted"
+        );
+        assert!(
+            store
+                .bot_memory_harness(bot.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .active_profile_id
+                .is_none()
+        );
+
+        let (_directory, state, store, bot, _candidate_id, profile_id) =
+            applied_canary_fixture().await;
+        process_canaries(&state, &bot, "connection:model", 109, false).await;
+        let edits = store
+            .list_memory_harness_edits(bot.id.clone(), 1)
+            .await
+            .unwrap();
+        assert_eq!(edits[0].decision, "reverted");
+        assert_eq!(edits[0].canary_result.as_deref(), Some("regressed"));
+        assert_eq!(
+            store
+                .memory_harness_profile(profile_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "reverted"
+        );
+    }
+
+    #[tokio::test]
+    async fn canary_retry_limit_escalates_to_a_fail_closed_revert() {
+        let (_directory, state, store, bot, candidate_id, profile_id) =
+            applied_canary_fixture().await;
+        for (index, failed_at) in [110_i64, 120, 130].into_iter().enumerate() {
+            assert_eq!(
+                store
+                    .mark_memory_harness_canary_settlement_pending(
+                        candidate_id.clone(),
+                        "Canary settlement is pending.".into(),
+                        r#"{"decision":"passed"}"#.into(),
+                        false,
+                        failed_at,
+                    )
+                    .await
+                    .unwrap(),
+                (index + 1) as u32
+            );
+        }
+        process_canaries(&state, &bot, "connection:model", 140, true).await;
+        let edit = store
+            .list_memory_harness_edits(bot.id.clone(), 1)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(edit.decision, "reverted");
+        assert_eq!(edit.canary_result.as_deref(), Some("regressed"));
+        let context = serde_json::from_str::<Value>(&edit.evaluation_context_json).unwrap();
+        assert_eq!(context["decision_reason"], "settlement_retry_escalation");
+        assert_eq!(context["settlement_escalated"], true);
+        assert_eq!(
+            store
+                .memory_harness_profile(profile_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "reverted"
+        );
     }
 
     #[tokio::test]

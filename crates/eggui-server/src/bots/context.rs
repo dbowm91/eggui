@@ -619,6 +619,11 @@ async fn build_bot_context_with(
         detail: tail_detail(tail.len(), profile),
     });
 
+    // Bots M022: record whether any composed section was cut. The snapshot
+    // is the only durable evidence a later canary reads, and an unknown cut
+    // stays unknown rather than reading as a clean run.
+    memory.snapshot.truncated = Some(sections.iter().any(|section| section.truncated));
+
     ComposedBotContext {
         rendered,
         sections,
@@ -1166,6 +1171,7 @@ async fn memory_block(
         enabled: Some(harness.enabled),
         paused: Some(harness.paused),
         source: Some(harness.source.to_owned()),
+        truncated: None,
     };
 
     let mut items = Vec::with_capacity(bot_count + owner_count);

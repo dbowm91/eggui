@@ -22,6 +22,7 @@ mod agent_grants;
 mod agent_memory;
 mod agents;
 mod bot_mcp;
+mod bot_memory_canary;
 mod bot_memory_maintenance;
 mod memory_harness;
 pub mod memory_harness_config;
@@ -50,12 +51,13 @@ pub use bot_mcp::{
     BOT_MCP_GRANT_INVALID, BotMcpApproval, BotMcpApprovalRequest, BotMcpAuditRecord,
     BotMcpAuditRequest, BotMcpToolGrant,
 };
+pub use bot_memory_canary::BotMemoryCanarySample;
 pub use bot_memory_maintenance::{
     BotMemoryEpisodeRecord, BotMemoryMaintenanceOutcome, EPISODE_ROLLUP_THRESHOLD,
 };
 pub use memory_harness::{BotMemoryHarness, MemoryHarnessProfile, MemoryHarnessRun};
-pub use memory_harness_development::{MemoryHarnessCandidate, MemoryHarnessEdit};
 pub use memory_harness_config::{ConfigError, MemoryHarnessConfig};
+pub use memory_harness_development::{MemoryHarnessCandidate, MemoryHarnessEdit};
 pub use memory_playbooks::{
     AgentPlaybook, NewAgentPlaybook, PLAYBOOK_FORBIDDEN, PLAYBOOK_INVALID, PLAYBOOK_REPLAY_REFUSED,
     PlaybookAdmission, PlaybookEvidenceRef, PlaybookPromotionProposal, PlaybookRun,
@@ -2130,6 +2132,11 @@ pub struct MemorySnapshot {
     pub paused: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Bots M022: whether any composed section was cut by a cap. `None` on
+    /// runs recorded before the field existed, so a health comparison never
+    /// treats an unknown cut as a clean one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

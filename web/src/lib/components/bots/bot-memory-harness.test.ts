@@ -121,6 +121,29 @@ describe('bot Memory Harness controls', () => {
     await waitFor(() => expect(api.patchBotMemoryHarness).toHaveBeenCalledWith('b1', { paused: true }));
   });
 
+  it('shows canary sample size, observed and baseline rates, and the unmeasured reason', async () => {
+    const decision: MemoryHarnessEdit = {
+      id: 'edit-canary', candidate_id: 'candidate-canary', bot_id: 'b1', profile_id: 'profile-1',
+      previous_profile_id: null, model_key: 'connection-a:model-a', group_id: null, item_id: null,
+      problem_key: 'canary_health', rationale: 'Observed a bounded health window.',
+      predicted_outcome: 'No regression.', observed_outcome: 'Canary sample was unmeasured.',
+      evaluation_context_json: '{}',
+      evidence_json: JSON.stringify({
+        canary: true, decision: 'unmeasured', decision_reason: 'fewer_than_20_snapshots',
+        unmeasured_reason: 'fewer_than_20_snapshots', sample_size: 12,
+        observed_window: { snapshot_count: 12, snapshot_present_rate: 1, memory_omitted_rate: 0.25, zero_item_rate: 0, owner_context_failure_rate: 0, truncated_rate: null, mean_rendered_bytes: 90 },
+        baseline_window: { snapshot_count: 23, snapshot_present_rate: 1, memory_omitted_rate: 0, zero_item_rate: 0, owner_context_failure_rate: 0, truncated_rate: null, mean_rendered_bytes: 100 }
+      }),
+      decision: 'kept', canary_result: 'unmeasured', created_at_ms: 1700000000000,
+      applied_at_ms: 1700000000000, settled_at_ms: 1700000001000
+    };
+    vi.mocked(api.botMemoryHarnessLog).mockResolvedValue({ decisions: [decision], limit: 20, max_bytes: 8192 });
+    render(BotMemoryHarness, { props: { bot } });
+    expect(await screen.findByText(/Canary unmeasured · sample 12 snapshots/)).toBeTruthy();
+    expect(screen.getByText(/omitted 25% vs baseline 0%/)).toBeTruthy();
+    expect(screen.getByText(/Unmeasured: fewer_than_20_snapshots/)).toBeTruthy();
+  });
+
   it('requires a completed same-model evaluation before assigning a profile', async () => {
     const draft: MemoryHarnessProfile = {
       ...profile, id: 'draft-1', name: 'Draft', status: 'draft', model_key: 'connection-a:model-a'
