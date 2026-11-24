@@ -40,21 +40,45 @@ const DREAM_MAX_BYTES: usize = 4_000;
 const OPEN_LOOPS_MAX_BYTES: usize = 1_200;
 /// The longest reason one outcome line carries.
 const OUTCOME_REASON_CHARS: usize = 120;
-fn closing_rule(mode: MemoryWriteMode) -> &'static str {
+/// The closing rule of a brief whose memory-write mode is not resolved yet.
+///
+/// It makes no claim about a write path: the run's final tool set is only
+/// known at dispatch, so a provisional brief must not name a tool that may
+/// not be present, and must not deny one that may be.
+const BASE_RULE: &str = "Do only what is due now. Then call bot_schedule_wake to schedule the next wake, or stop if there is nothing left to do.";
+
+/// The closing rule for a resolved mode. It names only the write tool this
+/// run actually holds.
+fn closing_rule(mode: MemoryWriteMode) -> String {
     match mode {
-        MemoryWriteMode::Active => {
-            "Do only what is due now. Then call bot_schedule_wake to schedule the next wake, or stop if there is nothing left to do. If this wake learned a durable fact, use memory_remember; it is stored active in your own memory without owner review."
-        }
-        MemoryWriteMode::Proposal => {
-            "Do only what is due now. Then call bot_schedule_wake to schedule the next wake, or stop if there is nothing left to do. If this wake learned a durable fact, use memory_propose; it is queued for owner review and is not stored until applied."
-        }
-        MemoryWriteMode::Quarantine => {
-            "Do only what is due now. Then call bot_schedule_wake to schedule the next wake, or stop if there is nothing left to do. If this wake learned a durable fact, use memory_remember; it is stored in quarantine for owner review."
-        }
-        MemoryWriteMode::None => {
-            "Do only what is due now. Then call bot_schedule_wake to schedule the next wake, or stop if there is nothing left to do. This run has no memory-write tool; do not claim a memory was stored."
-        }
+        MemoryWriteMode::Active => format!(
+            "{BASE_RULE} If this wake learned a durable fact, use memory_remember; it is stored active in your own memory without owner review."
+        ),
+        MemoryWriteMode::Proposal => format!(
+            "{BASE_RULE} If this wake learned a durable fact, use memory_propose; it is queued for owner review and is not stored until applied."
+        ),
+        MemoryWriteMode::Quarantine => format!(
+            "{BASE_RULE} If this wake learned a durable fact, use memory_remember; it is stored in quarantine for owner review."
+        ),
+        MemoryWriteMode::None => format!(
+            "{BASE_RULE} This run has no memory-write tool; do not claim a memory was stored."
+        ),
     }
+}
+
+/// Replace the provisional rule on a stored wake brief with the mode resolved
+/// after dispatch has applied the run's final tool allowlist.
+pub(crate) fn with_memory_write_mode(brief: &str, mode: MemoryWriteMode) -> String {
+    if !is_wake_brief(brief) {
+        return brief.to_owned();
+    }
+    let Some((body, _)) = brief.rsplit_once("\n\n## Rule\n") else {
+        return brief.to_owned();
+    };
+    truncate_bytes(
+        &format!("{body}\n\n## Rule\n{}", closing_rule(mode)),
+        BOT_BRIEF_MAX_BYTES,
+    )
 }
 const DREAM_INSTRUCTIONS: &str = "This is a dream cycle: reconcile your own memory, then refresh your continuity note. Work only from stored memory and this conversation — never invent a fact.
 - Consolidate duplicate facts. Deterministic consolidation also runs after this cycle, so do not create a second row for a fact you already hold. If two rows say the same thing, do not create a second row or claim a merge.
@@ -79,8 +103,10 @@ pub(crate) struct BriefContext {
     /// Memory M009: the snapshot of exactly the memory block inside `context`.
     /// The caller persists it as the wake run's authoritative record.
     pub memory_snapshot: MemorySnapshot,
-    /// The same identity/autonomy decision used to filter this run's tools.
-    pub memory_write_mode: MemoryWriteMode,
+    /// The memory-write mode dispatch resolved for this run. `None` means the
+    /// brief was composed before dispatch knew the final tool set, so the
+    /// stored brief makes no write claim and dispatch rewrites the rule.
+    pub memory_write_mode: Option<MemoryWriteMode>,
 }
 
 /// Build one wake brief, bounded to [`BOT_BRIEF_MAX_BYTES`], and the memory
@@ -141,14 +167,9 @@ pub(crate) async fn brief_context(
     )
     .await;
     let context = composed.rendered;
-    let memory_write_mode = match state
-        .store
-        .get_agent_for_conversation(bot.conversation_id.clone())
-        .await
-    {
-        Ok(Some(agent)) => crate::agents::memory_write_mode(state, &agent).await,
-        _ => MemoryWriteMode::None,
-    };
+    // The wake brief is built before dispatch knows the final tool set. Until
+    // dispatch replaces this rule, make no memory-write claim.
+    let memory_write_mode: Option<MemoryWriteMode> = None;
     BriefContext {
         identity: format!(
             "You are {}, the owner's bot. You are waking on your own; no owner message asked for this run.",
@@ -275,7 +296,10 @@ fn render_brief(context: &BriefContext, wake: &BotWakeRecord, remaining_today: i
         "\n\n## Budget\nRemaining token budget today: {remaining} tokens."
     ));
     brief.push_str("\n\n## Rule\n");
-    brief.push_str(closing_rule(context.memory_write_mode));
+    match context.memory_write_mode {
+        Some(mode) => brief.push_str(&closing_rule(mode)),
+        None => brief.push_str(BASE_RULE),
+    }
     truncate_bytes(&brief, BOT_BRIEF_MAX_BYTES)
 }
 
@@ -442,20 +466,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn brief_names_the_memory_tool_and_outcome_selected_by_autonomy() {
+    async fn brief_write_rule_matches_the_effective_mode() {
         let (_directory, state) = test_state().await;
         let bot = state
             .store
             .create_bot(Some("Memory mode".into()))
             .await
             .unwrap();
-        state
-            .store
-            .set_bot_autonomous(bot.id.clone(), true)
-            .await
-            .unwrap();
         let current = wake("wake-1", "queued", "standing", "Record the result.");
-        let (active, _) = build_bot_brief(
+        let (provisional, _) = build_bot_brief(
             &state,
             &bot,
             &current,
@@ -463,26 +482,36 @@ mod tests {
             std::slice::from_ref(&current),
         )
         .await;
+        // The provisional brief makes no write claim in either direction: the
+        // final tool set is only known at dispatch.
+        assert!(!provisional.contains("This run has no memory-write tool"));
+        assert!(!provisional.contains("memory_remember"));
+        assert!(!provisional.contains("memory_propose"));
+        assert!(provisional.contains("Do only what is due now."));
+
+        let active = with_memory_write_mode(&provisional, MemoryWriteMode::Active);
         assert!(active.contains("memory_remember"));
         assert!(active.contains("stored active in your own memory"));
         assert!(!active.contains("memory_propose"));
 
-        state
-            .store
-            .set_bot_autonomous(bot.id.clone(), false)
-            .await
-            .unwrap();
-        let (reviewed, _) = build_bot_brief(
-            &state,
-            &bot,
-            &current,
-            1_000,
-            std::slice::from_ref(&current),
-        )
-        .await;
+        let reviewed = with_memory_write_mode(&provisional, MemoryWriteMode::Proposal);
         assert!(reviewed.contains("memory_propose"));
         assert!(reviewed.contains("queued for owner review"));
         assert!(!reviewed.contains("memory_remember"));
+
+        let quarantined = with_memory_write_mode(&provisional, MemoryWriteMode::Quarantine);
+        assert!(quarantined.contains("memory_remember"));
+        assert!(quarantined.contains("stored in quarantine"));
+        assert!(!quarantined.contains("memory_propose"));
+
+        let no_write = with_memory_write_mode(&active, MemoryWriteMode::None);
+        assert!(no_write.contains("This run has no memory-write tool"));
+        assert!(!no_write.contains("memory_remember"));
+        assert!(!no_write.contains("memory_propose"));
+        assert_eq!(
+            with_memory_write_mode("ordinary text", MemoryWriteMode::Active),
+            "ordinary text"
+        );
     }
 
     #[tokio::test]
@@ -506,8 +535,10 @@ mod tests {
         assert!(!brief.contains("record the contradiction as a supersession"));
         assert!(brief.contains("set_bot_continuity"));
         assert!(brief.contains("Do not duplicate"));
-        // The wake closing rule names the tool too, bounded to one sentence.
-        assert!(brief.contains("no memory-write tool"));
+        // The provisional closing rule names no write tool; dispatch rewrites
+        // it once the final tool set is known.
+        assert!(!brief.contains("no memory-write tool"));
+        assert!(!brief.contains("memory_remember"));
     }
 
     #[tokio::test]

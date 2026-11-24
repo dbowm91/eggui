@@ -97,44 +97,68 @@ impl MemoryWriteMode {
             }
         }
     }
+
+    pub(crate) fn agent_instruction(self) -> &'static str {
+        match self {
+            Self::Active => {
+                "This run's memory-write path is memory_remember; it stores evidence-backed memory as active in this agent's folder."
+            }
+            Self::Proposal => {
+                "This run's memory-write path is memory_propose; proposals wait for owner review."
+            }
+            Self::Quarantine => {
+                "This run's memory-write path is memory_remember; it stores evidence-backed memory in quarantine for owner review."
+            }
+            Self::None => "This run has no memory-write tool; do not claim a memory was stored.",
+        }
+    }
 }
 
-/// One shared identity/autonomy decision for memory selection and writes.
-pub(crate) async fn memory_write_mode(
+/// Resolve the identity/autonomy mode only when its write tool survives this
+/// run's effective allowlist.
+pub(crate) async fn effective_memory_write_mode(
     state: &AppState,
     agent: &eggui_store::AgentRecord,
+    tool_set: &crate::tools::ToolSet,
 ) -> MemoryWriteMode {
     if agent.lifetime != "persistent" || agent.state != "active" || agent.superseded_by.is_some() {
         return MemoryWriteMode::None;
     }
     let mut bot_id = agent.bot_id.clone();
     let mut parent_id = agent.parent_agent_id.clone();
+    let mut lookup_failed = false;
     while bot_id.is_none() {
         let Some(id) = parent_id else {
-            return MemoryWriteMode::Quarantine;
+            break;
         };
         let Ok(Some(parent)) = state.store.get_agent(id).await else {
-            return MemoryWriteMode::Quarantine;
+            lookup_failed = true;
+            break;
         };
         bot_id = parent.bot_id.clone();
         parent_id = parent.parent_agent_id.clone();
     }
-    let autonomous = state
-        .store
-        .bot_autonomous(bot_id.unwrap())
-        .await
-        .unwrap_or(false);
-    if agent.kind == "main" && agent.parent_agent_id.is_none() {
-        if autonomous {
+    let identity_mode = if lookup_failed {
+        None
+    } else if let Some(bot_id) = bot_id {
+        let autonomous = state.store.bot_autonomous(bot_id).await.unwrap_or(false);
+        Some(if agent.kind == "main" && agent.parent_agent_id.is_none() {
+            if autonomous {
+                MemoryWriteMode::Active
+            } else {
+                MemoryWriteMode::Proposal
+            }
+        } else if autonomous {
             MemoryWriteMode::Active
         } else {
-            MemoryWriteMode::Proposal
-        }
-    } else if autonomous {
-        MemoryWriteMode::Active
+            MemoryWriteMode::Quarantine
+        })
     } else {
-        MemoryWriteMode::Quarantine
-    }
+        Some(MemoryWriteMode::Quarantine)
+    };
+    identity_mode
+        .filter(|mode| mode.tool().is_some_and(|tool| tool_set.contains(tool)))
+        .unwrap_or(MemoryWriteMode::None)
 }
 
 /// The main agent of an autonomous bot. That agent decides what it and
@@ -2165,6 +2189,7 @@ fn render_agent_memory_block(memory: &eggui_store::AgentMemoryBundle, unverified
 pub(crate) async fn build_agent_context(
     state: &AppState,
     agent: &eggui_store::AgentRecord,
+    memory_write_mode: MemoryWriteMode,
 ) -> String {
     let mut sections = Vec::new();
     sections.push(format!(
@@ -2309,6 +2334,7 @@ pub(crate) async fn build_agent_context(
             .unwrap_or_default()
             .join(", ")
     ));
+    sections.push(memory_write_mode.agent_instruction().into());
     let messages = state
         .store
         .list_agent_messages(agent.id.clone(), false)
@@ -4837,8 +4863,18 @@ mod tests {
             .agent
     }
 
+    fn memory_tool_set(allowed: &[&str]) -> crate::tools::ToolSet {
+        let mut tool_set = crate::tools::ToolSet::open();
+        let allowed = allowed
+            .iter()
+            .map(|tool| (*tool).to_owned())
+            .collect::<Vec<_>>();
+        tool_set.restrict_to(&allowed);
+        tool_set
+    }
+
     #[tokio::test]
-    async fn memory_write_mode_covers_autonomy_and_agent_lifetime_matrix() {
+    async fn effective_memory_write_mode_covers_identity_and_grant_matrix() {
         let directory = tempfile::tempdir().unwrap();
         let providers =
             eggui_integrations::ProviderManager::open(directory.path().join("providers.toml"))
@@ -4851,47 +4887,46 @@ mod tests {
         let (root, lead, _) = memory_team(&store).await;
         let mut ephemeral = lead.clone();
         ephemeral.lifetime = "ephemeral".into();
-        let mut non_bot_persistent = lead.clone();
-        non_bot_persistent.bot_id = None;
-        non_bot_persistent.parent_agent_id = None;
         let bot_id = root.bot_id.clone().unwrap();
+        let remember_and_propose = memory_tool_set(&["memory_remember", "memory_propose"]);
+        let remember_only = memory_tool_set(&["memory_remember"]);
+        let no_write_tools = memory_tool_set(&["memory_harness_log"]);
 
         store
             .set_bot_autonomous(bot_id.clone(), true)
             .await
             .unwrap();
-        let active_snapshot = memory_write_mode(&state, &root).await;
-        assert_eq!(active_snapshot, MemoryWriteMode::Active);
         assert_eq!(
-            memory_write_mode(&state, &lead).await,
-            MemoryWriteMode::Active
+            effective_memory_write_mode(&state, &root, &remember_and_propose).await,
+            MemoryWriteMode::Active,
+            "autonomous root"
         );
         assert_eq!(
-            memory_write_mode(&state, &ephemeral).await,
-            MemoryWriteMode::None
+            effective_memory_write_mode(&state, &lead, &remember_only).await,
+            MemoryWriteMode::Active,
+            "autonomous lead with memory_remember in its grant"
         );
         assert_eq!(
-            memory_write_mode(&state, &non_bot_persistent).await,
-            MemoryWriteMode::Quarantine
+            effective_memory_write_mode(&state, &lead, &no_write_tools).await,
+            MemoryWriteMode::None,
+            "autonomous lead without a write tool in its grant"
+        );
+        assert_eq!(
+            effective_memory_write_mode(&state, &ephemeral, &remember_only).await,
+            MemoryWriteMode::None,
+            "ephemeral agent"
         );
 
         store.set_bot_autonomous(bot_id, false).await.unwrap();
-        assert_eq!(active_snapshot, MemoryWriteMode::Active);
         assert_eq!(
-            memory_write_mode(&state, &root).await,
-            MemoryWriteMode::Proposal
+            effective_memory_write_mode(&state, &root, &remember_and_propose).await,
+            MemoryWriteMode::Proposal,
+            "non-autonomous root"
         );
         assert_eq!(
-            memory_write_mode(&state, &lead).await,
-            MemoryWriteMode::Quarantine
-        );
-        assert_eq!(
-            memory_write_mode(&state, &ephemeral).await,
-            MemoryWriteMode::None
-        );
-        assert_eq!(
-            memory_write_mode(&state, &non_bot_persistent).await,
-            MemoryWriteMode::Quarantine
+            effective_memory_write_mode(&state, &lead, &remember_only).await,
+            MemoryWriteMode::Quarantine,
+            "non-autonomous persistent lead"
         );
     }
 
@@ -5199,9 +5234,10 @@ mod tests {
         .await
         .unwrap();
         let state = super::super::AppState::new("127.0.0.1:1", providers, store.clone());
-        let context = build_agent_context(&state, &lead).await;
+        let context = build_agent_context(&state, &lead, MemoryWriteMode::None).await;
         assert!(context.contains(&note_title));
-        let ephemeral_context = build_agent_context(&state, &ephemeral).await;
+        let ephemeral_context =
+            build_agent_context(&state, &ephemeral, MemoryWriteMode::None).await;
         assert!(!ephemeral_context.contains("AGENT MEMORY"));
         assert!(!ephemeral_context.contains(&note_title));
         let bundle = store
@@ -5255,7 +5291,8 @@ mod tests {
             })
             .await
             .unwrap();
-        let context_with_quarantine = build_agent_context(&state, &lead).await;
+        let context_with_quarantine =
+            build_agent_context(&state, &lead, MemoryWriteMode::None).await;
         let memory_block = context_with_quarantine
             .split("<<<AGENT MEMORY>>>")
             .nth(1)

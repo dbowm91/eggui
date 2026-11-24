@@ -364,7 +364,7 @@ struct ToolRunState {
     /// settings change applies to the next run and a stale call is refused
     /// without calling the handler.
     tool_set: ToolSet,
-    /// Memory M021: the autonomy/identity decision captured for this run.
+    /// Memory M023: the effective write path captured with this run's tool set.
     pub(crate) memory_write_mode: agents::MemoryWriteMode,
     /// Bots M001: the bot owning this run's conversation. A run with `None`
     /// never executes `set_bot_name`.
@@ -6086,6 +6086,21 @@ fn apply_memory_write_filter(tool_set: &mut ToolSet, mode: agents::MemoryWriteMo
         .map(str::to_owned)
         .collect::<Vec<_>>();
     tool_set.restrict_to(&allowed);
+}
+
+/// Call after all run and agent allowlists have attenuated the catalog. The
+/// chosen path can only survive when its corresponding tool is already present.
+async fn resolve_agent_memory_write_tools(
+    state: &AppState,
+    agent: Option<&eggui_store::AgentRecord>,
+    tool_set: &mut ToolSet,
+) -> agents::MemoryWriteMode {
+    let mode = match agent {
+        Some(agent) => agents::effective_memory_write_mode(state, agent, tool_set).await,
+        None => agents::MemoryWriteMode::None,
+    };
+    apply_memory_write_filter(tool_set, mode);
+    mode
 }
 
 fn specialize_memory_remember_description(
@@ -14446,7 +14461,7 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
     // Bots M004: a wake's provider context is the whole stored brief, not the
     // 1,000-character prompt slice used for retrieval and attachments. Reading
     // the branch here is safe because the brief is already stored.
-    let wake_provider_content = if bot_wake.is_some() {
+    let mut wake_provider_content = if bot_wake.is_some() {
         state
             .store
             .get_conversation_branch(run.conversation_id.clone(), run.branch_id.clone())
@@ -14896,11 +14911,6 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
         delegation_allowed,
     };
     let mut tool_set = ToolSet::resolve(&availability, &tool_settings);
-    let memory_write_mode = match agent.as_ref() {
-        Some(agent) => agents::memory_write_mode(&state, agent).await,
-        None => agents::MemoryWriteMode::None,
-    };
-    apply_memory_write_filter(&mut tool_set, memory_write_mode);
     let harness_log_allowed = match agent.as_ref() {
         Some(agent) => agents::memory_harness_log_bot_id(&state, agent)
             .await
@@ -14937,6 +14947,11 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
             allowed.retain(|tool| tool != "memory_search");
         }
         tool_set.restrict_to(&allowed);
+    }
+    let memory_write_mode =
+        resolve_agent_memory_write_tools(&state, agent.as_ref(), &mut tool_set).await;
+    if let Some(brief) = wake_provider_content.as_mut() {
+        *brief = bots::brief::with_memory_write_mode(brief, memory_write_mode);
     }
     tracing::debug!(
         run_id = %run.id,
@@ -15332,7 +15347,8 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
             .as_ref()
             .filter(|agent| agent.parent_agent_id.is_some())
         {
-            let context = agents::build_agent_context(&state, agent).await;
+            let context =
+                agents::build_agent_context(&state, agent, tool_state.memory_write_mode).await;
             base_messages.insert(
                 0,
                 ChatMessage {
@@ -32517,6 +32533,182 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_memory_write_tools_follow_the_final_grants() {
+        let (_directory, state) = test_state().await;
+        let bot = state
+            .store
+            .create_bot(Some("Memory grant matrix".into()))
+            .await
+            .unwrap();
+        let root = state
+            .store
+            .get_agent_for_conversation(bot.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .store
+            .update_agent(
+                root.id.clone(),
+                eggui_store::AgentPatch {
+                    slot_budget: Some(5),
+                    daily_token_budget: Some(50_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .store
+            .set_bot_autonomous(bot.id.clone(), true)
+            .await
+            .unwrap();
+        let writer = state
+            .store
+            .create_agent(eggui_store::NewAgent {
+                kind: "lead".into(),
+                parent_agent_id: root.id.clone(),
+                lifetime: "persistent".into(),
+                name: "Memory writer".into(),
+                instructions: None,
+                slot_budget: 0,
+                daily_token_budget: 10_000,
+                model_connection_id: None,
+                model_id: None,
+            })
+            .await
+            .unwrap();
+        let engineer = state
+            .store
+            .create_agent(eggui_store::NewAgent {
+                kind: "lead".into(),
+                parent_agent_id: root.id.clone(),
+                lifetime: "persistent".into(),
+                name: "Harness engineer".into(),
+                instructions: Some(
+                    "Observe and report harness outcomes; do not change memory or permissions."
+                        .into(),
+                ),
+                slot_budget: 0,
+                daily_token_budget: 10_000,
+                model_connection_id: None,
+                model_id: None,
+            })
+            .await
+            .unwrap();
+        let group = state
+            .store
+            .create_task_group(eggui_store::NewTaskGroup {
+                id: Some(format!("memory-harness-{}", bot.id)),
+                lead_agent_id: engineer.id.clone(),
+                parent_group_id: None,
+                title: "Memory harness".into(),
+                goal: "Observe and report harness outcomes.".into(),
+                priority: 3,
+                budget_tokens: 5_000,
+                deadline_ms: None,
+            })
+            .await
+            .unwrap();
+        let raw = rusqlite::Connection::open(state.store.path()).unwrap();
+        raw.execute(
+            "UPDATE agents SET tools_json=?2 WHERE id=?1",
+            rusqlite::params![
+                writer.id,
+                serde_json::to_string(&["memory_remember"]).unwrap()
+            ],
+        )
+        .unwrap();
+        raw.execute(
+            "UPDATE agents SET tools_json=?2 WHERE id=?1",
+            rusqlite::params![
+                engineer.id,
+                serde_json::to_string(&["memory_harness_log"]).unwrap()
+            ],
+        )
+        .unwrap();
+        drop(raw);
+        assert!(
+            state
+                .store
+                .ensure_memory_harness_log_tool(root.id.clone(), engineer.id.clone())
+                .await
+                .unwrap()
+        );
+        assert_eq!(group.id, format!("memory-harness-{}", bot.id));
+        assert_eq!(
+            agents::memory_harness_log_bot_id(&state, &engineer).await,
+            Some(bot.id.clone())
+        );
+
+        let writer_allowlist = state.store.agent_tools(writer.id.clone()).await.unwrap();
+        assert_eq!(writer_allowlist, ["memory_remember"]);
+        let mut writer_tools = ToolSet::open();
+        writer_tools.restrict_to(&writer_allowlist);
+        let writer_mode =
+            resolve_agent_memory_write_tools(&state, Some(&writer), &mut writer_tools).await;
+        assert_eq!(writer_mode, agents::MemoryWriteMode::Active);
+        assert!(writer_tools.contains("memory_remember"));
+        assert!(!writer_tools.contains("memory_propose"));
+
+        let engineer_allowlist = state.store.agent_tools(engineer.id.clone()).await.unwrap();
+        assert_eq!(engineer_allowlist, ["memory_harness_log"]);
+        let mut engineer_tools = ToolSet::open();
+        engineer_tools.restrict_to(&engineer_allowlist);
+        let engineer_mode =
+            resolve_agent_memory_write_tools(&state, Some(&engineer), &mut engineer_tools).await;
+        assert_eq!(engineer_mode, agents::MemoryWriteMode::None);
+        assert!(engineer_tools.contains("memory_harness_log"));
+        assert!(!engineer_tools.contains("memory_remember"));
+        assert!(!engineer_tools.contains("memory_propose"));
+
+        let mut definitions = run_tool_definitions_with(&engineer_tools).unwrap_or_default();
+        specialize_memory_remember_description(&mut definitions, engineer_mode);
+        assert!(
+            definitions
+                .iter()
+                .any(|definition| { definition.function.name == "memory_harness_log" })
+        );
+        assert!(!definitions.iter().any(|definition| {
+            matches!(
+                definition.function.name.as_str(),
+                "memory_remember" | "memory_propose"
+            ) || definition.function.description.contains("memory_remember")
+                || definition.function.description.contains("memory_propose")
+        }));
+        let context = agents::build_agent_context(&state, &engineer, engineer_mode).await;
+        assert!(context.contains("This run has no memory-write tool"));
+        assert!(context.contains("Allowed tools: memory_harness_log"));
+        assert!(!context.contains("memory_remember"));
+        assert!(!context.contains("memory_propose"));
+
+        let run = begin_bot_run(
+            &state,
+            engineer
+                .conversation_id
+                .as_deref()
+                .expect("persistent agent conversation"),
+        )
+        .await;
+        let cancel = tokio::sync::watch::channel(false).1;
+        let mut tools = scheduled_tool_state();
+        tools.tool_set = engineer_tools;
+        tools.memory_write_mode = engineer_mode;
+        let rejected = agents::handle_agent_tool(
+            &state,
+            &run,
+            &tool_call("memory_remember", serde_json::json!({"item_id":"invented"})),
+            &tools,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let rejected: serde_json::Value = serde_json::from_str(tool_content(&rejected)).unwrap();
+        assert_eq!(rejected["error"]["code"], "memory_scope_forbidden");
+        state.store.cancel_run(run.id).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn memory_remember_stores_active_or_quarantined_in_the_calling_agent_folder() {
         let (_directory, state) = test_state().await;
         let bot = state
@@ -32623,7 +32815,9 @@ mod tests {
             .unwrap();
         let cancel = tokio::sync::watch::channel(false).1;
         let mut tools = scheduled_tool_state();
-        tools.memory_write_mode = agents::MemoryWriteMode::Active;
+        tools.memory_write_mode =
+            agents::effective_memory_write_mode(&state, &root, &tools.tool_set).await;
+        assert_eq!(tools.memory_write_mode, agents::MemoryWriteMode::Active);
         let root_run = begin_bot_run(&state, &bot.conversation_id).await;
         let cross_scope = agents::handle_agent_tool(
             &state,
@@ -32685,7 +32879,8 @@ mod tests {
         );
         state.store.cancel_run(root_run.id.clone()).await.unwrap();
 
-        let lead_active_mode = agents::memory_write_mode(&state, &lead).await;
+        let lead_active_mode =
+            agents::effective_memory_write_mode(&state, &lead, &tools.tool_set).await;
         assert_eq!(lead_active_mode, agents::MemoryWriteMode::Active);
         tools.memory_write_mode = lead_active_mode;
         let lead_run = begin_bot_run(
@@ -32732,7 +32927,8 @@ mod tests {
             .set_bot_autonomous(bot.id.clone(), false)
             .await
             .unwrap();
-        tools.memory_write_mode = agents::memory_write_mode(&state, &lead).await;
+        tools.memory_write_mode =
+            agents::effective_memory_write_mode(&state, &lead, &tools.tool_set).await;
         assert_eq!(tools.memory_write_mode, agents::MemoryWriteMode::Quarantine);
         let lead_review_run = begin_bot_run(
             &state,
@@ -35044,10 +35240,22 @@ mod tests {
             "a wake sends its brief as the only message"
         );
         assert_eq!(captured[0].messages[0].role, "user");
-        assert_eq!(
-            captured[0].messages[0].content.as_str(),
-            Some(brief.as_str())
-        );
+        // Dispatch rewrites the provisional closing rule with the mode it
+        // resolved from the run's final tool set. Everything before that rule
+        // is the stored brief, unchanged, and the branch history never
+        // replaces it.
+        let sent = captured[0].messages[0].content.as_str().unwrap();
+        let (sent_body, sent_rule) = sent
+            .rsplit_once("\n\n## Rule\n")
+            .expect("the sent brief keeps its rule section");
+        let (brief_body, _) = brief
+            .rsplit_once("\n\n## Rule\n")
+            .expect("the stored brief keeps its rule section");
+        assert_eq!(sent_body, brief_body, "only the closing rule is rewritten");
+        // This bot root is autonomous and keeps memory_remember, so the sent
+        // rule names that tool and never denies one.
+        assert!(sent_rule.contains("memory_remember"), "{sent_rule}");
+        assert!(!sent_rule.contains("no memory-write tool"), "{sent_rule}");
     }
 
     #[test]
@@ -35693,6 +35901,15 @@ mod tests {
                             .function
                             .description
                             .contains("in quarantine in your own agent folder")
+                }));
+            }
+            if mode == agents::MemoryWriteMode::None {
+                assert!(!definitions.iter().any(|definition| {
+                    matches!(
+                        definition.function.name.as_str(),
+                        "memory_remember" | "memory_propose"
+                    ) || definition.function.description.contains("memory_remember")
+                        || definition.function.description.contains("memory_propose")
                 }));
             }
         }
