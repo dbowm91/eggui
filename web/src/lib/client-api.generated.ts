@@ -1156,8 +1156,10 @@ export interface AgentPlaybook {
  * via the `definition` "PlaybookEvidenceRef".
  */
 export interface PlaybookEvidenceRef {
+  expected?: string | null;
   id: string;
   kind: string;
+  step?: number | null;
   [k: string]: unknown;
 }
 /**
@@ -3913,10 +3915,14 @@ export interface PetRecordAtlas {
  */
 export interface PlaybookAdmission {
   admitted: boolean;
+  first_missing_step: number | null;
   fixture_id: string | null;
   playbook: AgentPlaybook;
   reason: string;
   step_coverage: number;
+  steps_mapped: number;
+  steps_total: number;
+  steps_unmapped: number;
   [k: string]: unknown;
 }
 /**

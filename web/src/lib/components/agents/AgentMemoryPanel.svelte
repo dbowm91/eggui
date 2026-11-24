@@ -66,9 +66,15 @@
       </label>
       {#if visiblePlaybooks.length}
         <ul>{#each visiblePlaybooks as playbook (playbook.id)}
+          {@const mappedSteps = playbook.steps.filter((_, index) => playbook.evidence.some(item => item.step === index)).length}
+          {@const firstMissingStep = playbook.steps.findIndex((_, index) => !playbook.evidence.some(item => item.step === index))}
+          {@const needsStepEvidence = playbook.status === 'draft' && !playbook.evidence.some(item => item.step !== null && item.step !== undefined)}
           <li class="playbook-card">
             <strong>{playbook.name}</strong> <span>v{playbook.version} · {playbook.status}</span>
             <p>{playbook.goal}</p>
+            <p>{mappedSteps} of {playbook.steps.length} steps have stored evidence.</p>
+            {#if firstMissingStep >= 0}<p>First missing step {firstMissingStep + 1}: {playbook.steps[firstMissingStep]}</p>{/if}
+            {#if needsStepEvidence}<p class="playbook-draft">Needs per-step evidence.</p>{/if}
             {#if playbook.status === 'draft'}<p class="playbook-draft">Not yet admitted — not available for retrieval.</p>{/if}
             <p>Successes: {playbook.success_count} · Failures: {playbook.failure_count} · Last verified: {playbook.last_verified_at_ms ?? 'Never'}</p>
             {#if playbook.evidence.length}<p>Evidence: {playbook.evidence.map(item => item.kind + ':' + item.id).join(', ')}</p>{/if}

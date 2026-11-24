@@ -8,12 +8,16 @@ use uuid::Uuid;
 pub const PLAYBOOK_INVALID: &str = "The playbook details or evidence are invalid.";
 pub const PLAYBOOK_FORBIDDEN: &str = "This agent cannot modify that playbook.";
 pub const PLAYBOOK_REPLAY_REFUSED: &str =
-    "Replay admission requires verified stored task evidence that covers every step.";
+    "Replay admission requires mapped stored evidence and matching expected outcomes.";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlaybookEvidenceRef {
     pub kind: String,
     pub id: String,
+    #[serde(default)]
+    pub step: Option<usize>,
+    #[serde(default)]
+    pub expected: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -79,6 +83,10 @@ pub struct PlaybookAdmission {
     pub admitted: bool,
     pub reason: String,
     pub step_coverage: usize,
+    pub steps_mapped: usize,
+    pub steps_unmapped: usize,
+    pub steps_total: usize,
+    pub first_missing_step: Option<usize>,
     pub fixture_id: Option<String>,
 }
 
@@ -129,10 +137,13 @@ fn validate_input(input: &NewAgentPlaybook) -> Result<(), StoreError> {
         || !bounded_text_list(&input.preconditions, 16, 512, true)
         || !bounded_text_list(&input.steps, 32, 1024, false)
         || input.evidence.is_empty()
-        || input.evidence.len() > 16
+        || input.evidence.len() > 32
         || input.evidence.iter().any(|e| {
             e.id.trim().is_empty()
                 || e.id.len() > 240
+                || e.expected
+                    .as_ref()
+                    .is_some_and(|value| value.chars().count() > 200)
                 || ![
                     "episode",
                     "task_result",
@@ -212,8 +223,8 @@ fn evidence_text(
     for item in evidence {
         let text: Option<String> = match item.kind.as_str() {
             "episode" => tx.query_row("SELECT title||' '||summary FROM memory_episodes WHERE id=?1 AND agent_id=?2 AND folder_id=?3",params![item.id,agent_id,folder_id],|r|r.get(0)).optional()?,
-            "task_result" => tx.query_row("SELECT result_json FROM task_items WHERE id=?1 AND assignee_agent_id=?2 AND state='done' AND verification='verified'",params![item.id,agent_id],|r|r.get(0)).optional()?,
-            "verified_tool" => tx.query_row("SELECT detail_json FROM agent_audit_log WHERE id=?1 AND agent_id=?2 AND outcome='success' AND kind='tool_result_verified' AND json_extract(detail_json,'$.verified')=1",params![item.id,agent_id],|r|r.get(0)).optional()?,
+            "task_result" => tx.query_row("SELECT ti.result_json FROM task_items ti JOIN agents a ON a.id=ti.assignee_agent_id LEFT JOIN folders f ON f.bot_id=a.bot_id WHERE ti.id=?1 AND ti.assignee_agent_id=?2 AND COALESCE(a.folder_id,f.id)=?3 AND ti.state='done' AND ti.verification='verified'",params![item.id,agent_id,folder_id],|r|r.get(0)).optional()?,
+            "verified_tool" => tx.query_row("SELECT l.detail_json FROM agent_audit_log l JOIN agents a ON a.id=l.agent_id LEFT JOIN folders f ON f.bot_id=a.bot_id WHERE l.id=?1 AND l.agent_id=?2 AND COALESCE(a.folder_id,f.id)=?3 AND l.outcome='success' AND l.kind='tool_result_verified' AND json_extract(l.detail_json,'$.verified')=1",params![item.id,agent_id,folder_id],|r|r.get(0)).optional()?,
             "owner_instruction" if allow_owner_instruction => {
                 let instructions: Option<String> = tx.query_row("SELECT instructions FROM agents WHERE id=?1",[agent_id],|r|r.get(0)).optional()?.flatten();
                 instructions.filter(|value| value.contains(&item.id))
@@ -235,11 +246,72 @@ fn word_set(value: &str) -> std::collections::HashSet<String> {
         .map(str::to_lowercase)
         .collect()
 }
-fn step_covered(step: &str, evidence: &str) -> bool {
-    let words = word_set(step);
-    let haystack = word_set(evidence);
-    !words.is_empty()
-        && words.iter().filter(|word| haystack.contains(*word)).count() * 2 >= words.len()
+fn scalar_object(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(fields) => {
+            !fields.is_empty() && fields.values().all(scalar_object)
+        }
+        serde_json::Value::Array(_) => false,
+        _ => true,
+    }
+}
+
+fn json_subset(expected: &serde_json::Value, actual: &serde_json::Value) -> bool {
+    let (Some(expected), Some(actual)) = (expected.as_object(), actual.as_object()) else {
+        return false;
+    };
+    !expected.is_empty()
+        && expected.iter().all(|(key, value)| {
+            actual.get(key).is_some_and(|stored| match value {
+                serde_json::Value::Object(_) => json_subset(value, stored),
+                serde_json::Value::Array(_) => false,
+                _ => value == stored,
+            })
+        })
+}
+
+fn expected_matches(reference: &PlaybookEvidenceRef, text: &str) -> bool {
+    let Some(expected) = reference.expected.as_deref() else {
+        return false;
+    };
+    let expected = expected.trim();
+    if expected.is_empty() || expected.chars().count() > 200 {
+        return false;
+    }
+    match reference.kind.as_str() {
+        "task_result" => {
+            let Ok(expected_value) = serde_json::from_str::<serde_json::Value>(expected) else {
+                return false;
+            };
+            let Ok(stored_value) = serde_json::from_str::<serde_json::Value>(text) else {
+                return false;
+            };
+            scalar_object(&expected_value) && json_subset(&expected_value, &stored_value)
+        }
+        "owner_instruction" => text.contains(expected),
+        // Non-task evidence can support a mapped ref but never satisfies a step.
+        _ => true,
+    }
+}
+
+fn stored_outcome_failed(value: &serde_json::Value) -> bool {
+    let Some(fields) = value.as_object() else {
+        return false;
+    };
+    if fields.get("success").and_then(serde_json::Value::as_bool) == Some(false) {
+        return true;
+    }
+    ["outcome", "status"].iter().any(|key| {
+        fields
+            .get(*key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|outcome| {
+                ["failure", "failed", "regression", "error", "unsuccessful"]
+                    .contains(&outcome.trim().to_ascii_lowercase().as_str())
+            })
+    }) || fields
+        .values()
+        .any(|value| value.is_object() && stored_outcome_failed(value))
 }
 
 impl Store {
@@ -301,32 +373,112 @@ impl Store {
             let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let Some(mut p)=tx.query_row(&format!("SELECT {PLAYBOOK_COLUMNS} FROM memory_playbooks WHERE id=?1"),[&id],row_playbook).optional()? else {return Ok(None)};
             if !actor_is_owner_or_subject(&tx,&p.agent_id,actor_agent_id.as_deref(),run_id.as_deref())? {return Err(StoreError(PLAYBOOK_FORBIDDEN.into()));}
-            if p.status=="active" {return Ok(Some(PlaybookAdmission{playbook:p,admitted:true,reason:"Already admitted; replay is idempotent.".into(),step_coverage:0,fixture_id:None}));}
-            if p.status!="draft" {return Err(StoreError(PLAYBOOK_REPLAY_REFUSED.into()));}
-            let evidence=evidence_text(&tx,&p.agent_id,&p.folder_id,&p.evidence,false)?;
-            let fixtures:Vec<_>=evidence.iter().filter(|(e,_)|e.kind=="task_result").collect();
-            let fixture=fixtures.first();
-            let mut coverage=0; let mut outcome_ok=false; let mut fixture_id=None; let mut reason=PLAYBOOK_REPLAY_REFUSED.to_owned();
-            if let Some((reference,body))=fixture {
-                fixture_id=Some(reference.id.clone());
-                let all_steps=p.steps.iter().all(|step|{let covered=step_covered(step,body);if covered{coverage+=1;}covered});
-                let value:serde_json::Value=serde_json::from_str(body).unwrap_or_default();
-                let failed=value.get("success").and_then(serde_json::Value::as_bool)==Some(false)
-                    || value.get("outcome").and_then(serde_json::Value::as_str).is_some_and(|v|["failure","failed","regression"].contains(&v));
-                outcome_ok = !failed;
-                if all_steps && outcome_ok {reason="Verified stored task outcome covers all recorded steps; no execution or provider call was performed.".into();}
-                else {reason=if failed {"Stored fixture records a failing outcome; the candidate remains a draft.".into()} else {PLAYBOOK_REPLAY_REFUSED.into()};}
+
+            let steps_total=p.steps.len();
+            let steps_mapped=(0..steps_total).filter(|step|p.evidence.iter().any(|reference|reference.step==Some(*step))).count();
+            let steps_unmapped=steps_total-steps_mapped;
+            let first_missing_step=(0..steps_total).find(|step|!p.evidence.iter().any(|reference|reference.step==Some(*step)));
+            if p.status=="active" {
+                return Ok(Some(PlaybookAdmission{playbook:p,admitted:true,reason:"Already admitted; replay is idempotent.".into(),step_coverage:steps_mapped,steps_mapped,steps_unmapped,steps_total,first_missing_step,fixture_id:None}));
             }
-            let admitted=fixture.is_some() && coverage==p.steps.len() && outcome_ok;
-            let result=serde_json::json!({"method":"stored_verified_outcome_check","provider_called":false,"steps_covered":coverage,"steps_total":p.steps.len(),"fixture_id":fixture_id,"admitted":admitted,"reason":reason});
+            if p.status!="draft" {return Err(StoreError(PLAYBOOK_REPLAY_REFUSED.into()));}
+
+            let mut reason=if first_missing_step.is_some(){"steps_unmapped"}else{"outcome_mismatch"};
+            let mut with_outcome="not_evaluated";
+            let mut without_outcome="unknown";
+            let mut fixture_id=None;
+            let mut resolved_step_refs:Vec<(PlaybookEvidenceRef,String)>=Vec::new();
+            if first_missing_step.is_none() {
+                let mut unresolved=false;
+                for reference in p.evidence.iter().filter(|reference|reference.step.is_some()) {
+                    match evidence_text(&tx,&p.agent_id,&p.folder_id,std::slice::from_ref(reference),actor_agent_id.is_none()) {
+                        Ok(mut resolved)=>resolved_step_refs.append(&mut resolved),
+                        Err(_)=>{unresolved=true;break;}
+                    }
+                }
+                if unresolved {
+                    reason="evidence_unresolved";
+                } else {
+                    let mut satisfied=vec![false;steps_total];
+                    let mut expected_ok=true;
+                    for (reference,body) in &resolved_step_refs {
+                        let expected_valid=reference.expected.as_ref().is_some_and(|value|!value.trim().is_empty()&&value.chars().count()<=200);
+                        if !expected_valid {
+                            expected_ok=false;
+                            continue;
+                        }
+                        if ["task_result","owner_instruction"].contains(&reference.kind.as_str()) {
+                            let matches=expected_matches(reference,body);
+                            if !matches {
+                                expected_ok=false;
+                            } else if let Some(step)=reference.step.filter(|step|*step<steps_total) {
+                                satisfied[step]=true;
+                            } else {
+                                expected_ok=false;
+                            }
+                        }
+                    }
+                    if p.evidence.iter().any(|reference|reference.step.is_some_and(|step|step>=steps_total)) {
+                        expected_ok=false;
+                    }
+                    let all_steps_satisfied=satisfied.iter().all(|matched|*matched);
+                    if expected_ok&&all_steps_satisfied {
+                        with_outcome="success";
+                        let baseline_ref=p.evidence.iter().find(|reference|reference.kind=="task_result"&&reference.step.is_none());
+                        let baseline=if let Some(reference)=baseline_ref {
+                            match evidence_text(&tx,&p.agent_id,&p.folder_id,std::slice::from_ref(reference),false) {
+                                Ok(mut resolved)=>resolved.pop().map(|(_,body)|body),
+                                Err(_)=>{reason="evidence_unresolved";None}
+                            }
+                        } else {
+                            resolved_step_refs.iter().find(|(reference,_)|reference.kind=="task_result").map(|(_,body)|body.clone())
+                        };
+                        if reason!="evidence_unresolved" {
+                            if let Some(body)=baseline {
+                                fixture_id=baseline_ref.map(|reference|reference.id.clone()).or_else(||resolved_step_refs.iter().find(|(reference,_)|reference.kind=="task_result").map(|(reference,_)|reference.id.clone()));
+                                let value=serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
+                                if stored_outcome_failed(&value) {
+                                    without_outcome="failure";
+                                    reason="fixture_failed";
+                                } else {
+                                    without_outcome="success";
+                                    reason="admitted";
+                                }
+                            } else {
+                                reason="outcome_mismatch";
+                            }
+                        }
+                    } else {
+                        with_outcome="mismatch";
+                        reason="outcome_mismatch";
+                    }
+                }
+            }
+            let admitted=reason=="admitted";
+            let result=serde_json::json!({
+                "method":"per_step_stored_evidence_v1",
+                "steps_total":steps_total,
+                "steps_mapped":steps_mapped,
+                "steps_unmapped":steps_unmapped,
+                "first_missing_step":first_missing_step,
+                "with_outcome":with_outcome,
+                "without_outcome":without_outcome,
+                "fixture_id":fixture_id,
+                "admitted":admitted,
+                "provider_called":false,
+                "executed":false,
+                "reason":reason
+            });
             let result_json=result.to_string();
-            let digest=format!("admission:{}",hex_digest(format!("{}:{}",id,result_json).as_bytes()));
+            let evidence_json=serde_json::to_string(&p.evidence).unwrap_or_default();
+            let key_material=serde_json::json!({"playbook_id":id.as_str(),"evidence_json":evidence_json,"result":result}).to_string();
+            let digest=format!("admission:{}",hex_digest(key_material.as_bytes()));
             let outcome=if admitted{"success"}else{"failure"};
-            tx.execute("INSERT OR IGNORE INTO memory_playbook_runs(id,playbook_id,run_id,episode_id,outcome,evidence_json,idempotency_key,created_at_ms) VALUES(?1,?2,NULL,NULL,?3,?4,?5,?6)",params![Uuid::new_v4().to_string(),id,outcome,serde_json::to_string(&p.evidence).unwrap_or_default(),digest,now])?;
+            tx.execute("INSERT OR IGNORE INTO memory_playbook_runs(id,playbook_id,run_id,episode_id,outcome,evidence_json,idempotency_key,created_at_ms) VALUES(?1,?2,NULL,NULL,?3,?4,?5,?6)",params![Uuid::new_v4().to_string(),id,outcome,result_json,digest,now])?;
             if tx.changes()==1 {if admitted {tx.execute("UPDATE memory_playbooks SET success_count=success_count+1 WHERE id=?1",[&id])?;} else {tx.execute("UPDATE memory_playbooks SET failure_count=failure_count+1 WHERE id=?1",[&id])?;}}
             tx.execute("UPDATE memory_playbooks SET status=?2,last_verified_at_ms=CASE WHEN ?2='active' THEN ?3 ELSE last_verified_at_ms END,replay_result_json=?4,updated_at_ms=?3 WHERE id=?1",params![id,if admitted{"active"}else{"draft"},now,result_json])?;
             p=tx.query_row(&format!("SELECT {PLAYBOOK_COLUMNS} FROM memory_playbooks WHERE id=?1"),[&id],row_playbook)?;
-            tx.commit()?;Ok(Some(PlaybookAdmission{playbook:p,admitted,reason,step_coverage:coverage,fixture_id}))
+            tx.commit()?;Ok(Some(PlaybookAdmission{playbook:p,admitted,reason:reason.into(),step_coverage:steps_mapped,steps_mapped,steps_unmapped,steps_total,first_missing_step,fixture_id}))
         }).await
     }
     pub async fn record_agent_playbook_run(
@@ -471,19 +623,439 @@ mod tests {
         }).await.unwrap();
     }
 
-    fn input(name: &str, evidence_kind: &str, evidence_id: &str) -> NewAgentPlaybook {
+    fn evidence_ref(
+        kind: &str,
+        id: &str,
+        step: Option<usize>,
+        expected: Option<&str>,
+    ) -> PlaybookEvidenceRef {
+        PlaybookEvidenceRef {
+            kind: kind.into(),
+            id: id.into(),
+            step,
+            expected: expected.map(str::to_owned),
+        }
+    }
+
+    fn input_with_evidence(
+        name: &str,
+        steps: Vec<String>,
+        evidence: Vec<PlaybookEvidenceRef>,
+    ) -> NewAgentPlaybook {
         NewAgentPlaybook {
             name: name.into(),
             goal: "Prepare a verified release".into(),
             preconditions: vec!["package is ready".into()],
-            steps: vec!["check the signed package".into()],
-            evidence: vec![PlaybookEvidenceRef {
-                kind: evidence_kind.into(),
-                id: evidence_id.into(),
-            }],
+            steps,
+            evidence,
             creator_agent_id: None,
             run_id: None,
         }
+    }
+
+    fn input(name: &str, evidence_kind: &str, evidence_id: &str) -> NewAgentPlaybook {
+        input_with_evidence(
+            name,
+            vec!["check the signed package".into()],
+            vec![evidence_ref(
+                evidence_kind,
+                evidence_id,
+                Some(0),
+                Some(r#"{"success":true}"#),
+            )],
+        )
+    }
+
+    async fn replace_evidence(
+        store: &Store,
+        playbook_id: &str,
+        evidence: Vec<PlaybookEvidenceRef>,
+    ) {
+        let playbook_id = playbook_id.to_owned();
+        let evidence_json = serde_json::to_string(&evidence).unwrap();
+        store
+            .call(move |c| {
+                c.execute(
+                    "UPDATE memory_playbooks SET evidence_json=?1 WHERE id=?2",
+                    params![evidence_json, playbook_id],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn admission_run(store: &Store, playbook_id: &str) -> (i64, String) {
+        let playbook_id = playbook_id.to_owned();
+        store.call(move |c| {
+            c.query_row(
+                "SELECT COUNT(*),COALESCE(MAX(evidence_json),'') FROM memory_playbook_runs WHERE playbook_id=?1 AND run_id IS NULL",
+                [playbook_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).map_err(Into::into)
+        }).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn per_step_matching_stored_outcomes_admit_and_are_idempotent() {
+        let (_directory, store, _root, agent) = fixture().await;
+        verified_task(&store, &agent, "step-result-0", r#"{"success":true}"#, 1).await;
+        verified_task(
+            &store,
+            &agent,
+            "step-result-1",
+            r#"{"outcome":"completed"}"#,
+            2,
+        )
+        .await;
+        verified_task(&store, &agent, "baseline-result", r#"{"success":true}"#, 3).await;
+        let draft = store
+            .create_agent_playbook_draft(
+                agent.id.clone(),
+                input_with_evidence(
+                    "Two-step release",
+                    vec!["check readiness".into(), "confirm completion".into()],
+                    vec![
+                        evidence_ref("task_result", "baseline-result", None, None),
+                        evidence_ref(
+                            "task_result",
+                            "step-result-0",
+                            Some(0),
+                            Some(r#"{"success":true}"#),
+                        ),
+                        evidence_ref(
+                            "task_result",
+                            "step-result-1",
+                            Some(1),
+                            Some(r#"{"outcome":"completed"}"#),
+                        ),
+                    ],
+                ),
+                4,
+            )
+            .await
+            .unwrap();
+
+        let first = store
+            .admit_agent_playbook(draft.id.clone(), None, None, 5)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first.admitted, "{}", first.reason);
+        assert_eq!(first.reason, "admitted");
+        assert_eq!(
+            (first.steps_mapped, first.steps_unmapped, first.steps_total),
+            (2, 0, 2)
+        );
+        assert_eq!(first.first_missing_step, None);
+        assert_eq!(first.playbook.status, "active");
+        assert_eq!(first.playbook.last_verified_at_ms, Some(5));
+        let result = &first.playbook.replay_result;
+        assert_eq!(result["method"], "per_step_stored_evidence_v1");
+        assert_eq!(result["with_outcome"], "success");
+        assert_eq!(result["without_outcome"], "success");
+        assert_eq!(result["provider_called"], false);
+        assert_eq!(result["executed"], false);
+        let (run_count, run_evidence_json) = admission_run(&store, &draft.id).await;
+        assert_eq!(run_count, 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&run_evidence_json).unwrap(),
+            *result
+        );
+
+        let second = store
+            .admit_agent_playbook(draft.id.clone(), None, None, 6)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(second.admitted);
+        assert_eq!(second.playbook.success_count, 1);
+        assert_eq!(second.playbook.failure_count, 0);
+        assert_eq!(admission_run(&store, &draft.id).await.0, 1);
+        assert!(
+            store
+                .agent_playbooks_prompt_read(agent.id, "release readiness".into())
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p.id == draft.id)
+        );
+    }
+
+    #[tokio::test]
+    async fn unmapped_step_reports_first_missing_index_and_keeps_draft() {
+        let (_directory, store, _root, agent) = fixture().await;
+        verified_task(&store, &agent, "mapped-only-zero", r#"{"success":true}"#, 1).await;
+        let draft = store
+            .create_agent_playbook_draft(
+                agent.id.clone(),
+                input_with_evidence(
+                    "Missing step",
+                    vec!["step zero".into(), "step one".into()],
+                    vec![evidence_ref(
+                        "task_result",
+                        "mapped-only-zero",
+                        Some(0),
+                        Some(r#"{"success":true}"#),
+                    )],
+                ),
+                2,
+            )
+            .await
+            .unwrap();
+        let admission = store
+            .admit_agent_playbook(draft.id, None, None, 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!admission.admitted);
+        assert_eq!(admission.reason, "steps_unmapped");
+        assert_eq!(
+            (
+                admission.steps_mapped,
+                admission.steps_unmapped,
+                admission.steps_total
+            ),
+            (1, 1, 2)
+        );
+        assert_eq!(admission.first_missing_step, Some(1));
+        assert_eq!(admission.playbook.status, "draft");
+        assert_eq!(admission.playbook.replay_result["first_missing_step"], 1);
+    }
+
+    #[tokio::test]
+    async fn missing_and_foreign_step_evidence_are_unresolved() {
+        let (_directory, store, root, agent) = fixture().await;
+        verified_task(
+            &store,
+            &agent,
+            "local-missing-ref",
+            r#"{"success":true}"#,
+            1,
+        )
+        .await;
+        verified_task(
+            &store,
+            &agent,
+            "local-foreign-ref",
+            r#"{"success":true}"#,
+            2,
+        )
+        .await;
+        verified_task(
+            &store,
+            &root,
+            "foreign-task-result",
+            r#"{"success":true}"#,
+            3,
+        )
+        .await;
+
+        let missing = store
+            .create_agent_playbook_draft(
+                agent.id.clone(),
+                input("Missing evidence", "task_result", "local-missing-ref"),
+                4,
+            )
+            .await
+            .unwrap();
+        replace_evidence(
+            &store,
+            &missing.id,
+            vec![evidence_ref(
+                "task_result",
+                "missing-task-result",
+                Some(0),
+                Some(r#"{"success":true}"#),
+            )],
+        )
+        .await;
+        let missing_result = store
+            .admit_agent_playbook(missing.id, None, None, 5)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(missing_result.reason, "evidence_unresolved");
+        assert_eq!(missing_result.playbook.status, "draft");
+
+        let foreign = store
+            .create_agent_playbook_draft(
+                agent.id.clone(),
+                input("Foreign evidence", "task_result", "local-foreign-ref"),
+                6,
+            )
+            .await
+            .unwrap();
+        replace_evidence(
+            &store,
+            &foreign.id,
+            vec![evidence_ref(
+                "task_result",
+                "foreign-task-result",
+                Some(0),
+                Some(r#"{"success":true}"#),
+            )],
+        )
+        .await;
+        let foreign_result = store
+            .admit_agent_playbook(foreign.id, None, None, 7)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(foreign_result.reason, "evidence_unresolved");
+        assert_eq!(foreign_result.playbook.status, "draft");
+    }
+
+    #[tokio::test]
+    async fn mismatched_expected_value_keeps_draft() {
+        let (_directory, store, _root, agent) = fixture().await;
+        verified_task(
+            &store,
+            &agent,
+            "mismatch-result",
+            r#"{"success":true,"outcome":"completed"}"#,
+            1,
+        )
+        .await;
+        let draft = store
+            .create_agent_playbook_draft(
+                agent.id.clone(),
+                input_with_evidence(
+                    "Mismatched outcome",
+                    vec!["confirm completion".into()],
+                    vec![evidence_ref(
+                        "task_result",
+                        "mismatch-result",
+                        Some(0),
+                        Some(r#"{"outcome":"failed"}"#),
+                    )],
+                ),
+                2,
+            )
+            .await
+            .unwrap();
+        let admission = store
+            .admit_agent_playbook(draft.id, None, None, 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!admission.admitted);
+        assert_eq!(admission.reason, "outcome_mismatch");
+        assert_eq!(admission.playbook.status, "draft");
+    }
+
+    #[tokio::test]
+    async fn stored_failing_baseline_keeps_draft() {
+        let (_directory, store, _root, agent) = fixture().await;
+        verified_task(&store, &agent, "failing-result", r#"{"success":false}"#, 1).await;
+        let draft = store
+            .create_agent_playbook_draft(
+                agent.id.clone(),
+                input_with_evidence(
+                    "Failing baseline",
+                    vec!["check failure state".into()],
+                    vec![evidence_ref(
+                        "task_result",
+                        "failing-result",
+                        Some(0),
+                        Some(r#"{"success":false}"#),
+                    )],
+                ),
+                2,
+            )
+            .await
+            .unwrap();
+        let admission = store
+            .admit_agent_playbook(draft.id, None, None, 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!admission.admitted);
+        assert_eq!(admission.reason, "fixture_failed");
+        assert_eq!(admission.playbook.status, "draft");
+        assert_eq!(
+            admission.playbook.replay_result["without_outcome"],
+            "failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_evidence_without_step_does_not_promote() {
+        let (_directory, store, _root, agent) = fixture().await;
+        verified_task(&store, &agent, "legacy-result", r#"{"success":true}"#, 1).await;
+        let legacy: PlaybookEvidenceRef =
+            serde_json::from_str(r#"{"kind":"task_result","id":"legacy-result"}"#).unwrap();
+        assert_eq!(legacy.step, None);
+        assert_eq!(legacy.expected, None);
+        let draft = store
+            .create_agent_playbook_draft(
+                agent.id.clone(),
+                input_with_evidence("Legacy draft", vec!["check result".into()], vec![legacy]),
+                2,
+            )
+            .await
+            .unwrap();
+        let admission = store
+            .admit_agent_playbook(draft.id, None, None, 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admission.reason, "steps_unmapped");
+        assert_eq!(admission.first_missing_step, Some(0));
+        assert_eq!(admission.playbook.status, "draft");
+    }
+
+    #[tokio::test]
+    async fn previously_active_legacy_playbook_stays_active_and_retrievable() {
+        let (_directory, store, _root, agent) = fixture().await;
+        verified_task(
+            &store,
+            &agent,
+            "legacy-active-result",
+            r#"{"success":true}"#,
+            1,
+        )
+        .await;
+        let draft = store
+            .create_agent_playbook_draft(
+                agent.id.clone(),
+                input("Old active release", "task_result", "legacy-active-result"),
+                2,
+            )
+            .await
+            .unwrap();
+        let id = draft.id.clone();
+        store
+            .call(move |c| {
+                c.execute(
+                    "UPDATE memory_playbooks SET status='active',evidence_json=?1 WHERE id=?2",
+                    params![
+                        r#"[{"kind":"task_result","id":"legacy-active-result"}]"#,
+                        id
+                    ],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let admission = store
+            .admit_agent_playbook(draft.id.clone(), None, None, 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(admission.admitted);
+        assert_eq!(admission.playbook.status, "active");
+        assert_eq!(admission.steps_unmapped, 1);
+        assert_eq!(admission.playbook.success_count, 0);
+        assert_eq!(admission.playbook.evidence[0].step, None);
+        assert!(
+            store
+                .agent_playbooks_prompt_read(agent.id, "verified release".into())
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p.id == draft.id)
+        );
     }
 
     #[tokio::test]

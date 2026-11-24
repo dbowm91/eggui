@@ -1898,6 +1898,11 @@ pub struct AgentMemoryBundle {
 pub struct PlaybookEvidenceRef {
     pub kind: String,
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 200))]
+    pub expected: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1938,6 +1943,10 @@ pub struct PlaybookAdmission {
     pub admitted: bool,
     pub reason: String,
     pub step_coverage: f64,
+    pub steps_mapped: f64,
+    pub steps_unmapped: f64,
+    pub steps_total: f64,
+    pub first_missing_step: Option<f64>,
     pub fixture_id: Option<String>,
 }
 

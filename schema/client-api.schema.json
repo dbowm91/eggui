@@ -9900,6 +9900,13 @@
         "admitted": {
           "type": "boolean"
         },
+        "first_missing_step": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "fixture_id": {
           "type": [
             "string",
@@ -9915,6 +9922,18 @@
         "step_coverage": {
           "format": "double",
           "type": "number"
+        },
+        "steps_mapped": {
+          "format": "double",
+          "type": "number"
+        },
+        "steps_total": {
+          "format": "double",
+          "type": "number"
+        },
+        "steps_unmapped": {
+          "format": "double",
+          "type": "number"
         }
       },
       "required": [
@@ -9922,17 +9941,35 @@
         "admitted",
         "reason",
         "step_coverage",
+        "steps_mapped",
+        "steps_unmapped",
+        "steps_total",
+        "first_missing_step",
         "fixture_id"
       ],
       "type": "object"
     },
     "PlaybookEvidenceRef": {
       "properties": {
+        "expected": {
+          "maxLength": 200,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "id": {
           "type": "string"
         },
         "kind": {
           "type": "string"
+        },
+        "step": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
         }
       },
       "required": [
