@@ -620,6 +620,48 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/agents/{id}/playbooks",
+      "class": "domain",
+      "response_body": "json"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/agents/{id}/playbooks",
+      "class": "domain",
+      "response_body": "json"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/playbooks/{id}/admit",
+      "class": "domain",
+      "response_body": "json"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/playbooks/{id}/supersede",
+      "class": "domain",
+      "response_body": "json"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/playbooks/{id}/retire",
+      "class": "domain",
+      "response_body": "json"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/playbooks/{id}/promote",
+      "class": "domain",
+      "response_body": "json"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/playbooks/{id}/runs",
+      "class": "domain",
+      "response_body": "json"
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/agents/{id}/grants",
       "class": "domain",
       "response_body": "json"
@@ -1029,6 +1071,84 @@
     {
       "method": "POST",
       "path": "/api/v1/bots/{id}/memory-proposals/{proposal_id}/reject",
+      "class": "domain",
+      "response_body": "json"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/bots/{id}/memory-harness",
+      "class": "domain",
+      "response_body": "json"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/bots/{id}/memory-harness/log",
+      "class": "domain",
+      "response_body": "json"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/bots/{id}/memory-harness",
+      "class": "domain",
+      "response_body": "json"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/bots/{id}/memory-harness/rollback",
+      "class": "domain",
+      "response_body": "json"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/bots/{id}/memory-policy",
+      "class": "domain",
+      "response_body": "json"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/bots/{id}/memory-policy",
+      "class": "domain",
+      "response_body": "json"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/bots/{id}/memory-profile",
+      "class": "domain",
+      "response_body": "json"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/bots/{id}/memory-profile",
+      "class": "domain",
+      "response_body": "json"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/memory/harness/profiles",
+      "class": "domain",
+      "response_body": "json"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/memory/harness/profiles",
+      "class": "domain",
+      "response_body": "json"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/memory/harness/profiles/{id}/retire",
+      "class": "domain",
+      "response_body": "json"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/memory/harness/runs",
+      "class": "domain",
+      "response_body": "json"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/memory/harness/runs/{id}",
       "class": "domain",
       "response_body": "json"
     },

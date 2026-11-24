@@ -319,9 +319,14 @@ ALTER TABLE bots ADD COLUMN last_dream_at_ms INTEGER;
 ALTER TABLE bots ADD COLUMN dream_token_cap INTEGER NOT NULL DEFAULT 5000000;
 ```
 
-The bot's hidden folder is its memory scope, so retrieval, extraction and
-consolidation work unchanged: retrieval sees that folder and, because the folder
-is `inherit_global`, the owner's global memory, never another project's.
+The bot's hidden folder is its memory scope. Memory M015 composes two labelled
+channels from one 12 KiB block: `## Bot memory` from that folder, then a
+read-only `## Owner context` from global memory when
+`bots.owner_context_enabled` is 1 (the default). The owner channel is capped at
+2 KiB and six items and never displaces bot memory or the tail. A bot's
+`memory_search` searches its own folder only; owner context is injected, not
+searchable. Disabling the toggle omits the owner channel for future runs without
+touching a memory row.
 
 A bot wake's provider context is composed, not accumulated: the installed rolling
 summary (8 KiB), the continuity note (8 KiB), the recent terminal-wake outcomes
@@ -385,13 +390,34 @@ truncated with a marker at 2,000 characters rather than refused.
 the retrieval signal, which is exactly what the send does. The Context panel
 exposes the two profiles with an "Owner turn" / "Wake" switch and a reason field.
 
+## Memory harness (M018/M019)
+
+The bot Memory panel has a Harness section: development enabled (default on),
+paused (default off), the active and previous profile, the model key, the
+resolved source and fallback reason, the last evaluation, the canary and the
+recent decisions with predicted versus observed outcomes. The owner can
+evaluate a draft, assign it only after a compatible held-out evaluation, roll
+back, retire and inspect the full log. There is no per-change approval control:
+a passing candidate is applied automatically and a hard-metric regression is
+reverted automatically. Disabling resolves the bot to the default memory
+system; pausing keeps the current harness active and stops new experiments.
+Every overlay is model-keyed; a model change falls back to default. The
+current hard gate is a deterministic provider-free synthetic ranking fixture,
+not evidence from production failure logs or a full M017 replay; profile changes
+leave memory rows untouched.
+
 ## Dream memory proposals (M013)
 
-The dream is told to reconcile memory, and the wake rule tells a wake to propose
-a durable fact it learned. Neither can write: the only model-facing memory
-function is `memory_propose`, advertised in bot runs only, which queues a
-proposal for the owner. Schema 36 adds `memory_proposals`; the store, the quote
-rules and the owner routes are documented in
+The dream is told to reconcile memory, and a wake is told to store a durable
+fact it learned. Memory M021 resolves exactly one write path per run: under an
+autonomous bot the main agent and every persistent agent in its tree get
+`memory_remember` and write active memory in their own folder with a verbatim
+quote and provenance; under a non-autonomous bot the main agent gets
+`memory_propose` and a persistent agent gets `memory_remember` in quarantine.
+An ephemeral agent gets neither. The tool description, wake brief and result
+all name the resolved path and outcome, and the owner can inspect, edit, revert
+or delete an active row. Schema 36 adds `memory_proposals`; the store, the
+quote rules and the owner routes are documented in
 [memory](memory.md#memory-proposals-bots-m013).
 
 `memory_propose` takes `action` (`supersede|merge|promote`), `target_id` for the

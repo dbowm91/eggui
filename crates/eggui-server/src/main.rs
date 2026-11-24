@@ -68,6 +68,7 @@ mod memory_eval;
 mod memory_quote;
 mod memory_worker;
 mod pets;
+mod playbooks;
 mod plugins;
 mod questions;
 mod remote_assets;
@@ -363,6 +364,8 @@ struct ToolRunState {
     /// settings change applies to the next run and a stale call is refused
     /// without calling the handler.
     tool_set: ToolSet,
+    /// Memory M021: the autonomy/identity decision captured for this run.
+    pub(crate) memory_write_mode: agents::MemoryWriteMode,
     /// Bots M001: the bot owning this run's conversation. A run with `None`
     /// never executes `set_bot_name`.
     bot_id: Option<String>,
@@ -1136,6 +1139,30 @@ fn app(state: AppState) -> Router {
         )
         .route("/api/v1/agents/{id}/memory", get(agents::get_agent_memory))
         .route(
+            "/api/v1/agents/{id}/playbooks",
+            get(playbooks::list_agent_playbooks).post(playbooks::create_agent_playbook),
+        )
+        .route(
+            "/api/v1/playbooks/{id}/admit",
+            post(playbooks::admit_playbook),
+        )
+        .route(
+            "/api/v1/playbooks/{id}/supersede",
+            post(playbooks::supersede_playbook),
+        )
+        .route(
+            "/api/v1/playbooks/{id}/retire",
+            post(playbooks::retire_playbook),
+        )
+        .route(
+            "/api/v1/playbooks/{id}/promote",
+            post(playbooks::promote_playbook),
+        )
+        .route(
+            "/api/v1/playbooks/{id}/runs",
+            post(playbooks::record_playbook_run),
+        )
+        .route(
             "/api/v1/agents/{id}/grants",
             get(agents::list_agent_grants_route).post(agents::owner_grant_agent_capability),
         )
@@ -1298,6 +1325,48 @@ fn app(state: AppState) -> Router {
         .route("/api/v1/bots/{id}/wake", post(bots::wake_bot))
         .route("/api/v1/bots/{id}/wakes", get(bots::bot_wakes))
         .route("/api/v1/bots/{id}/continuity", get(bots::bot_continuity))
+        .route(
+            "/api/v1/bots/{id}/memory-policy",
+            get(bots::bot_memory_policy_route).patch(bots::patch_bot_memory_policy_route),
+        )
+        .route(
+            "/api/v1/bots/{id}/memory-episodes",
+            get(bots::bot_memory_episodes_route),
+        )
+        .route(
+            "/api/v1/bots/{id}/memory-harness",
+            get(bots::memory_harness::get_bot_harness)
+                .patch(bots::memory_harness::patch_bot_harness),
+        )
+        .route(
+            "/api/v1/bots/{id}/memory-harness/rollback",
+            post(bots::memory_harness::rollback_bot_profile),
+        )
+        .route(
+            "/api/v1/bots/{id}/memory-harness/log",
+            get(bots::memory_harness_development::owner_log),
+        )
+        .route(
+            "/api/v1/bots/{id}/memory-profile",
+            get(bots::memory_harness::get_bot_profile)
+                .patch(bots::memory_harness::assign_bot_profile),
+        )
+        .route(
+            "/api/v1/memory/harness/profiles",
+            get(bots::memory_harness::list_profiles).post(bots::memory_harness::create_profile),
+        )
+        .route(
+            "/api/v1/memory/harness/profiles/{id}/retire",
+            post(bots::memory_harness::retire_profile),
+        )
+        .route(
+            "/api/v1/memory/harness/runs",
+            post(bots::memory_harness::create_run),
+        )
+        .route(
+            "/api/v1/memory/harness/runs/{id}",
+            get(bots::memory_harness::get_run),
+        )
         .route(
             "/api/v1/bots/{id}/context-preview",
             get(bots::context_preview),
@@ -5960,6 +6029,7 @@ fn tool_definition_candidates(id: &str) -> Vec<ToolDefinition> {
         "revoke_capability" => vec![agents::revoke_capability_definition()],
         "resolve_capability_request" => vec![agents::resolve_capability_request_definition()],
         "memory_remember" => vec![agents::memory_remember_definition()],
+        "memory_harness_log" => vec![agents::memory_harness_log_definition()],
         "request_budget" => vec![agents::request_budget_definition()],
         "request_slots" => vec![agents::request_slots_definition()],
         "manage_agent" => vec![agents::manage_agent_definition()],
@@ -6001,6 +6071,36 @@ fn run_tool_definitions_with(enabled: &ToolSet) -> Option<Vec<ToolDefinition>> {
         definitions.extend(tool_definition_candidates(spec.id));
     }
     (!definitions.is_empty()).then_some(definitions)
+}
+
+/// M021: attenuate the resolved set to the one memory-write path selected for
+/// this run. This only removes catalog tools, so parent grants still apply.
+fn apply_memory_write_filter(tool_set: &mut ToolSet, mode: agents::MemoryWriteMode) {
+    let selected = mode.tool();
+    let allowed = tool_set
+        .enabled_ids()
+        .into_iter()
+        .filter(|name| {
+            !matches!(*name, "memory_propose" | "memory_remember") || Some(*name) == selected
+        })
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    tool_set.restrict_to(&allowed);
+}
+
+fn specialize_memory_remember_description(
+    definitions: &mut [ToolDefinition],
+    mode: agents::MemoryWriteMode,
+) {
+    if mode.tool() != Some("memory_remember") {
+        return;
+    }
+    if let Some(definition) = definitions
+        .iter_mut()
+        .find(|definition| definition.function.name == "memory_remember")
+    {
+        definition.function.description = mode.remember_description().into();
+    }
 }
 
 /// The catalog defaults for a run: what the hard matrix and the catalog allow
@@ -11151,6 +11251,12 @@ async fn handle_memory_propose(
             "Memory proposals are only available in a bot conversation.",
         );
     };
+    if tools.memory_write_mode != agents::MemoryWriteMode::Proposal {
+        return tool_message(
+            call,
+            serde_json::json!({"error":{"code":"memory_write_path_unavailable","message":"This run does not have the proposal write path."}}).to_string(),
+        );
+    }
     if tools.bot_proposal_calls >= MAX_BOT_PROPOSALS_PER_RUN {
         return tool_message(
             call,
@@ -11283,7 +11389,7 @@ async fn handle_memory_propose(
         if item.scope != "project" || item.folder_id.as_deref() != Some(bot.folder_id.as_str()) {
             return tool_message(
                 call,
-                "That memory belongs to another project or another bot, so it cannot be proposed here.",
+                serde_json::json!({"error":{"code":"memory_scope_forbidden","message":"That memory belongs to another project or another bot; cross-scope writes are refused and not queued."}}).to_string(),
             );
         }
         if item.status != "active" {
@@ -11351,7 +11457,7 @@ async fn handle_memory_propose(
             tool_message(
                 call,
                 format!(
-                    "Proposed a {} (id {}, status pending){} for the owner to review. Nothing was written; the memory is unchanged until the owner applies it.{}",
+                    "Queued for owner review: proposed a {} (id {}, status pending){} for the owner. Nothing was written; the memory is unchanged until the owner applies it.{}",
                     proposal.action, proposal.id, target_note, confirm
                 ),
             )
@@ -12475,6 +12581,15 @@ async fn refresh_memory_tool_policy(
         tools.memory_inherit_global = false;
         return false;
     }
+    // Bots M015: a bot's memory_search is its own folder only. Owner context
+    // is composed as reference and is never searchable by the bot.
+    let is_bot = state
+        .store
+        .bot_for_conversation(run.conversation_id.clone())
+        .await
+        .ok()
+        .flatten()
+        .is_some();
     let folder_id = detail.conversation.folder_id;
     let mode = match folder_id.as_deref() {
         Some(folder_id) => match state.store.folder_memory_mode(folder_id.to_owned()).await {
@@ -12507,7 +12622,7 @@ async fn refresh_memory_tool_policy(
     } else {
         None
     };
-    tools.memory_inherit_global = allowed && mode == "inherit_global" && global_enabled;
+    tools.memory_inherit_global = allowed && mode == "inherit_global" && global_enabled && !is_bot;
     allowed
 }
 
@@ -12611,6 +12726,7 @@ async fn execute_tool_calls(
                 | "revoke_capability"
                 | "resolve_capability_request"
                 | "memory_remember"
+                | "memory_harness_log"
                 | "request_budget"
                 | "request_slots"
                 | "manage_agent"
@@ -14413,7 +14529,9 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
         _ => None,
     };
     let memory_tool_allowed = match bot_memory.as_ref() {
-        Some(policy) => policy.eligible(),
+        // Bots M015: the bot's memory_search is its own channel only. Owner
+        // context is injected as reference and is never searchable.
+        Some(policy) => policy.status == "ok" && policy.own_enabled,
         None => prepared_memory.as_ref().is_some_and(|prepared| {
             !matches!(
                 prepared.snapshot.status.as_str(),
@@ -14422,7 +14540,7 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
         }),
     };
     let memory_inherit_global = match bot_memory.as_ref() {
-        Some(policy) => policy.inherit_global,
+        Some(_) => false,
         None => prepared_memory
             .as_ref()
             .is_some_and(|prepared| prepared.snapshot.inherited_global),
@@ -14778,6 +14896,26 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
         delegation_allowed,
     };
     let mut tool_set = ToolSet::resolve(&availability, &tool_settings);
+    let memory_write_mode = match agent.as_ref() {
+        Some(agent) => agents::memory_write_mode(&state, agent).await,
+        None => agents::MemoryWriteMode::None,
+    };
+    apply_memory_write_filter(&mut tool_set, memory_write_mode);
+    let harness_log_allowed = match agent.as_ref() {
+        Some(agent) => agents::memory_harness_log_bot_id(&state, agent)
+            .await
+            .is_some(),
+        None => false,
+    };
+    if !harness_log_allowed {
+        let allowed = tool_set
+            .enabled_ids()
+            .into_iter()
+            .filter(|name| *name != "memory_harness_log")
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        tool_set.restrict_to(&allowed);
+    }
     if let Some(agent) = agent
         .as_ref()
         .filter(|agent| agent.parent_agent_id.is_some())
@@ -14796,7 +14934,7 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
             allowed.push("mcp".into());
         }
         if agent.lifetime == "ephemeral" {
-            allowed.retain(|tool| tool != "memory_search" && tool != "memory_remember");
+            allowed.retain(|tool| tool != "memory_search");
         }
         tool_set.restrict_to(&allowed);
     }
@@ -14886,6 +15024,7 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
             ..Default::default()
         },
         bot_id: bot.as_ref().map(|bot| bot.id.clone()),
+        memory_write_mode,
         bot_name_calls: 0,
         bot_continuity_calls: 0,
         bot_proposal_calls: 0,
@@ -15252,6 +15391,9 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
         // only turns it into definitions. A settings change during the run
         // therefore cannot alter this run's schema.
         let mut normal_definitions = run_tool_definitions_with(&tool_state.tool_set);
+        if let Some(definitions) = normal_definitions.as_mut() {
+            specialize_memory_remember_description(definitions, tool_state.memory_write_mode);
+        }
         if !plugin_tools.is_empty() && tool_state.tool_set.contains("plugin") {
             let plugin_definitions = plugin_tool_definitions(&plugin_tools);
             match normal_definitions.as_mut() {
@@ -22757,6 +22899,211 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn memory_harness_routes_cover_default_overlay_evaluation_and_rollback() {
+        let (_directory, state) = test_state().await;
+        let bot = state
+            .store
+            .create_bot(Some("Harness routes".into()))
+            .await
+            .unwrap();
+        state
+            .store
+            .set_bot_model_binding(bot.id.clone(), "connection".into(), "model".into())
+            .await
+            .unwrap();
+        let router = app(state.clone());
+
+        let profiles = router
+            .clone()
+            .oneshot(memory_http(
+                Method::GET,
+                "/api/v1/memory/harness/profiles".into(),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(profiles.status(), StatusCode::OK);
+        assert_eq!(response_json(profiles).await[0]["id"], "default");
+
+        let bot_path = format!("/api/v1/bots/{}/memory-harness", bot.id);
+        let initial = router
+            .clone()
+            .oneshot(memory_http(Method::GET, bot_path.clone(), None))
+            .await
+            .unwrap();
+        assert_eq!(initial.status(), StatusCode::OK);
+        let initial = response_json(initial).await;
+        assert_eq!(initial["enabled"], true);
+        assert_eq!(initial["source"], "default");
+        assert_eq!(initial["fallback_reason"], serde_json::Value::Null);
+
+        let invalid = router
+            .clone()
+            .oneshot(memory_http(
+                Method::POST,
+                "/api/v1/memory/harness/profiles".into(),
+                Some(serde_json::json!({
+                    "name": "invalid",
+                    "model_key": "connection:model",
+                    "config": {"unknown": 1}
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+        let created = router
+            .clone()
+            .oneshot(memory_http(
+                Method::POST,
+                "/api/v1/memory/harness/profiles".into(),
+                Some(serde_json::json!({
+                    "name": "route-overlay",
+                    "model_key": "connection:model",
+                    "parent_profile_id": "default",
+                    "config": {"relevance_weight": 4.0}
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let profile = response_json(created).await;
+        let profile_id = profile["id"].as_str().unwrap().to_owned();
+
+        let evaluated = router
+            .clone()
+            .oneshot(memory_http(
+                Method::POST,
+                "/api/v1/memory/harness/runs".into(),
+                Some(serde_json::json!({
+                    "profile_id": profile_id,
+                    "bot_id": bot.id,
+                    "kind": "shadow"
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(evaluated.status(), StatusCode::CREATED);
+        let run = response_json(evaluated).await;
+        assert_eq!(run["status"], "completed");
+        assert_eq!(run["cost_tokens"], 0);
+        let metrics: serde_json::Value =
+            serde_json::from_str(run["metrics_json"].as_str().unwrap()).unwrap();
+        assert_eq!(metrics["provider_free"], true);
+        assert_eq!(metrics["cases"], 4);
+
+        let run_path = format!(
+            "/api/v1/memory/harness/runs/{}",
+            run["id"].as_str().unwrap()
+        );
+        let fetched_run = router
+            .clone()
+            .oneshot(memory_http(Method::GET, run_path, None))
+            .await
+            .unwrap();
+        assert_eq!(fetched_run.status(), StatusCode::OK);
+        assert_eq!(response_json(fetched_run).await["id"], run["id"]);
+
+        let assigned = router
+            .clone()
+            .oneshot(memory_http(
+                Method::PATCH,
+                format!("/api/v1/bots/{}/memory-profile", bot.id),
+                Some(serde_json::json!({"profile_id": profile_id})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(assigned.status(), StatusCode::OK);
+        let assigned = response_json(assigned).await;
+        assert_eq!(assigned["source"], "bot");
+        assert_eq!(assigned["profile_id"], profile_id);
+
+        let paused = router
+            .clone()
+            .oneshot(memory_http(
+                Method::PATCH,
+                bot_path.clone(),
+                Some(serde_json::json!({"paused": true})),
+            ))
+            .await
+            .unwrap();
+        let paused = response_json(paused).await;
+        assert_eq!(paused["paused"], true);
+        assert_eq!(paused["source"], "bot");
+
+        let disabled = router
+            .clone()
+            .oneshot(memory_http(
+                Method::PATCH,
+                bot_path.clone(),
+                Some(serde_json::json!({"enabled": false})),
+            ))
+            .await
+            .unwrap();
+        let disabled = response_json(disabled).await;
+        assert_eq!(disabled["source"], "default");
+        assert_eq!(disabled["fallback_reason"], "disabled");
+
+        let resumed = router
+            .clone()
+            .oneshot(memory_http(
+                Method::PATCH,
+                bot_path,
+                Some(serde_json::json!({"enabled": true})),
+            ))
+            .await
+            .unwrap();
+        let resumed = response_json(resumed).await;
+        assert_eq!(resumed["source"], "bot");
+        assert_eq!(resumed["profile_id"], profile_id);
+
+        let rollback = router
+            .clone()
+            .oneshot(memory_http(
+                Method::POST,
+                format!("/api/v1/bots/{}/memory-harness/rollback", bot.id),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rollback.status(), StatusCode::OK);
+        assert_eq!(response_json(rollback).await["source"], "default");
+
+        let immutable_default = router
+            .clone()
+            .oneshot(memory_http(
+                Method::POST,
+                "/api/v1/memory/harness/profiles/default/retire".into(),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(immutable_default.status(), StatusCode::CONFLICT);
+
+        let approval = router
+            .clone()
+            .oneshot(memory_http(
+                Method::POST,
+                format!("/api/v1/bots/{}/memory-harness/approve", bot.id),
+                Some(serde_json::json!({"candidate_id":"not-a-real-candidate"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(approval.status(), StatusCode::NOT_FOUND);
+
+        let retired = router
+            .oneshot(memory_http(
+                Method::POST,
+                format!("/api/v1/memory/harness/profiles/{profile_id}/retire"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(retired.status(), StatusCode::OK);
+        assert_eq!(response_json(retired).await["retired"], true);
+    }
+
+    #[tokio::test]
     async fn memory_api_manages_scoped_items_and_global_settings() {
         let directory = tempfile::tempdir().unwrap();
         let providers = ProviderManager::open(directory.path().join("providers.toml"))
@@ -25093,6 +25440,7 @@ mod tests {
             bot_continuity_calls: 0,
             bot_proposal_calls: 0,
             tool_set: ToolSet::default(),
+            memory_write_mode: agents::MemoryWriteMode::None,
         };
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let calls = vec![eggui_core::ToolCallReady {
@@ -25760,6 +26108,7 @@ mod tests {
             bot_continuity_calls: 0,
             bot_proposal_calls: 0,
             tool_set: ToolSet::default(),
+            memory_write_mode: agents::MemoryWriteMode::None,
         }
     }
 
@@ -27399,6 +27748,7 @@ mod tests {
             bot_continuity_calls: 0,
             bot_proposal_calls: 0,
             tool_set: ToolSet::default(),
+            memory_write_mode: agents::MemoryWriteMode::None,
         }
     }
 
@@ -28242,6 +28592,7 @@ mod tests {
             bot_continuity_calls: 0,
             bot_proposal_calls: 0,
             tool_set: ToolSet::default(),
+            memory_write_mode: agents::MemoryWriteMode::None,
         }
     }
 
@@ -31793,6 +32144,11 @@ mod tests {
 
     fn bot_tool_state(bot_id: Option<String>) -> ToolRunState {
         let mut state = scheduled_tool_state();
+        state.memory_write_mode = if bot_id.is_some() {
+            agents::MemoryWriteMode::Proposal
+        } else {
+            agents::MemoryWriteMode::None
+        };
         state.bot_id = bot_id;
         state
     }
@@ -32160,6 +32516,268 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn memory_remember_stores_active_or_quarantined_in_the_calling_agent_folder() {
+        let (_directory, state) = test_state().await;
+        let bot = state
+            .store
+            .create_bot(Some("Memory writer".into()))
+            .await
+            .unwrap();
+        let root = state
+            .store
+            .get_agent_for_conversation(bot.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .store
+            .update_agent(
+                root.id.clone(),
+                eggui_store::AgentPatch {
+                    slot_budget: Some(5),
+                    daily_token_budget: Some(50_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let lead = state
+            .store
+            .create_agent(eggui_store::NewAgent {
+                kind: "lead".into(),
+                parent_agent_id: root.id.clone(),
+                lifetime: "persistent".into(),
+                name: "Memory lead".into(),
+                instructions: None,
+                slot_budget: 0,
+                daily_token_budget: 10_000,
+                model_connection_id: None,
+                model_id: None,
+            })
+            .await
+            .unwrap();
+        let group = state
+            .store
+            .create_task_group(eggui_store::NewTaskGroup {
+                id: None,
+                lead_agent_id: lead.id.clone(),
+                parent_group_id: None,
+                title: "Evidence task".into(),
+                goal: "Keep stored task evidence for memory writes.".into(),
+                priority: 3,
+                budget_tokens: 5_000,
+                deadline_ms: None,
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .transition_task_group(group.id.clone(), "active".into())
+            .await
+            .unwrap();
+        let make_item = |id: &str| eggui_store::NewTaskItem {
+            id: Some(id.into()),
+            parent_item_id: None,
+            title: "Verified evidence".into(),
+            goal: "Store verified evidence".into(),
+            acceptance: "Evidence is recorded".into(),
+            assignee_agent_id: Some(lead.id.clone()),
+            budget_tokens: 1_000,
+            deadline_ms: None,
+        };
+        let root_item = state
+            .store
+            .create_task_item(group.id.clone(), make_item("memory-root-item"))
+            .await
+            .unwrap();
+        let lead_active_item = state
+            .store
+            .create_task_item(group.id.clone(), make_item("memory-lead-active-item"))
+            .await
+            .unwrap();
+        let lead_review_item = state
+            .store
+            .create_task_item(group.id.clone(), make_item("memory-lead-review-item"))
+            .await
+            .unwrap();
+        let raw = rusqlite::Connection::open(state.store.path()).unwrap();
+        let evidence = serde_json::json!({"evidence":["The build passed all checks."]}).to_string();
+        raw.execute(
+            "UPDATE task_items SET assignee_agent_id=?2,state='done',result_json=?3 WHERE id=?1",
+            rusqlite::params![root_item.id, root.id, evidence],
+        )
+        .unwrap();
+        for item in [&lead_active_item, &lead_review_item] {
+            raw.execute(
+                "UPDATE task_items SET state='done',result_json=?2 WHERE id=?1",
+                rusqlite::params![item.id, evidence],
+            )
+            .unwrap();
+        }
+
+        state
+            .store
+            .set_bot_autonomous(bot.id.clone(), true)
+            .await
+            .unwrap();
+        let cancel = tokio::sync::watch::channel(false).1;
+        let mut tools = scheduled_tool_state();
+        tools.memory_write_mode = agents::MemoryWriteMode::Active;
+        let root_run = begin_bot_run(&state, &bot.conversation_id).await;
+        let cross_scope = agents::handle_agent_tool(
+            &state,
+            &root_run,
+            &tool_call(
+                "memory_remember",
+                serde_json::json!({
+                    "item_id": root_item.id,
+                    "title": "Build result",
+                    "content": "The build passed all checks.",
+                    "kind": "fact",
+                    "quote": "The build passed all checks.",
+                    "rationale": "Verified task evidence.",
+                    "folder_id": "foreign-folder"
+                }),
+            ),
+            &tools,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let cross_scope: serde_json::Value =
+            serde_json::from_str(tool_content(&cross_scope)).unwrap();
+        assert_eq!(cross_scope["error"]["code"], "memory_scope_forbidden");
+
+        let root_result = agents::handle_agent_tool(
+            &state,
+            &root_run,
+            &tool_call(
+                "memory_remember",
+                serde_json::json!({
+                    "item_id": root_item.id,
+                    "title": "Build result",
+                    "content": "The build passed all checks.",
+                    "kind": "fact",
+                    "quote": "The build passed all checks.",
+                    "rationale": "Verified task evidence."
+                }),
+            ),
+            &tools,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let root_result: serde_json::Value =
+            serde_json::from_str(tool_content(&root_result)).unwrap();
+        assert_eq!(root_result["status"], "active", "{root_result}");
+        assert_eq!(root_result["message"], "Stored active");
+        let root_memory = state
+            .store
+            .memory_item(root_result["memory_id"].as_str().unwrap().to_owned())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(root_memory.status, "active");
+        assert_eq!(
+            root_memory.folder_id.as_deref(),
+            Some(bot.folder_id.as_str())
+        );
+        state.store.cancel_run(root_run.id.clone()).await.unwrap();
+
+        let lead_active_mode = agents::memory_write_mode(&state, &lead).await;
+        assert_eq!(lead_active_mode, agents::MemoryWriteMode::Active);
+        tools.memory_write_mode = lead_active_mode;
+        let lead_run = begin_bot_run(
+            &state,
+            lead.conversation_id
+                .as_deref()
+                .expect("persistent agent conversation"),
+        )
+        .await;
+        let lead_active_result = agents::handle_agent_tool(
+            &state,
+            &lead_run,
+            &tool_call(
+                "memory_remember",
+                serde_json::json!({
+                    "item_id": lead_active_item.id,
+                    "title": "Lead build result",
+                    "content": "The build passed all checks.",
+                    "kind": "fact",
+                    "quote": "The build passed all checks.",
+                    "rationale": "Verified task evidence."
+                }),
+            ),
+            &tools,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let lead_active_result: serde_json::Value =
+            serde_json::from_str(tool_content(&lead_active_result)).unwrap();
+        assert_eq!(lead_active_result["message"], "Stored active");
+        let lead_active_memory = state
+            .store
+            .memory_item(lead_active_result["memory_id"].as_str().unwrap().to_owned())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lead_active_memory.status, "active");
+        assert_eq!(lead_active_memory.folder_id, lead.folder_id);
+        state.store.cancel_run(lead_run.id.clone()).await.unwrap();
+
+        state
+            .store
+            .set_bot_autonomous(bot.id.clone(), false)
+            .await
+            .unwrap();
+        tools.memory_write_mode = agents::memory_write_mode(&state, &lead).await;
+        assert_eq!(tools.memory_write_mode, agents::MemoryWriteMode::Quarantine);
+        let lead_review_run = begin_bot_run(
+            &state,
+            lead.conversation_id
+                .as_deref()
+                .expect("persistent agent conversation"),
+        )
+        .await;
+        let lead_review_result = agents::handle_agent_tool(
+            &state,
+            &lead_review_run,
+            &tool_call(
+                "memory_remember",
+                serde_json::json!({
+                    "item_id": lead_review_item.id,
+                    "title": "Reviewed lead result",
+                    "content": "The build passed all checks.",
+                    "kind": "fact",
+                    "quote": "The build passed all checks.",
+                    "rationale": "Verified task evidence."
+                }),
+            ),
+            &tools,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let lead_review_result: serde_json::Value =
+            serde_json::from_str(tool_content(&lead_review_result)).unwrap();
+        assert_eq!(lead_review_result["message"], "Stored in quarantine");
+        let lead_review_memory = state
+            .store
+            .memory_item(lead_review_result["memory_id"].as_str().unwrap().to_owned())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lead_review_memory.status, "quarantined");
+        assert_eq!(lead_review_memory.folder_id, lead.folder_id);
+        state
+            .store
+            .cancel_run(lead_review_run.id.clone())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn memory_propose_is_bot_only_and_refuses_a_brief_quote_or_a_foreign_target() {
         let (_directory, state) = test_state().await;
         // Ordinary chat and deep research never see the tool.
@@ -32189,6 +32807,11 @@ mod tests {
         );
 
         let bot = state.store.create_bot(Some("Scout".into())).await.unwrap();
+        state
+            .store
+            .set_bot_autonomous(bot.id.clone(), false)
+            .await
+            .unwrap();
         let other = state.store.create_bot(Some("Rival".into())).await.unwrap();
         let detail = state
             .store
@@ -32328,7 +32951,7 @@ mod tests {
         // The owner said the same sentence, so this resolves as mixed/owner and
         // is accepted; the tainted-assistant rule is asserted separately below.
         assert!(
-            tool_content(&own_output).contains("Proposed a promote"),
+            tool_content(&own_output).contains("Queued for owner review: proposed a promote"),
             "{}",
             tool_content(&own_output)
         );
@@ -32357,6 +32980,11 @@ mod tests {
     async fn memory_propose_queues_a_pending_proposal_and_the_owner_applies_it() {
         let (_directory, state) = test_state().await;
         let bot = state.store.create_bot(Some("Scout".into())).await.unwrap();
+        state
+            .store
+            .set_bot_autonomous(bot.id.clone(), false)
+            .await
+            .unwrap();
         let detail = state
             .store
             .get_conversation(bot.conversation_id.clone())
@@ -34947,6 +35575,118 @@ mod tests {
         );
         // A name the catalog does not know is not a provider-facing tool.
         assert!(tool_definition_candidates("made_up_tool").is_empty());
+    }
+
+    #[tokio::test]
+    async fn bot_memory_search_is_own_folder_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let providers = ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .unwrap();
+        let store = Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let bot = store.create_bot(Some("Scout".into())).await.unwrap();
+        store
+            .create_memory(tool_test_memory(
+                "project",
+                Some(bot.folder_id.clone()),
+                "BOT-ONLY",
+                "The bot-only marker lives in the bot folder.",
+            ))
+            .await
+            .unwrap();
+        store
+            .create_memory(tool_test_memory(
+                "global",
+                None,
+                "OWNER-ONLY",
+                "The owner-only marker lives in global memory.",
+            ))
+            .await
+            .unwrap();
+        let started = store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: bot.conversation_id.clone(),
+                user_content: "marker".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: "connection".into(),
+                model_id: "model".into(),
+            })
+            .await
+            .unwrap();
+        let state = AppState::new("127.0.0.1:1", providers, store.clone());
+        let mut tools =
+            worker_tool_state(ResearchBudget::standard(Duration::from_secs(180)), false);
+        tools.memory_allowed = true;
+        tools.memory_folder = Some(bot.folder_id.clone());
+        // A stale true must be corrected by the bot-conversation check.
+        tools.memory_inherit_global = true;
+        let (_cancel_sender, cancel) = tokio::sync::watch::channel(false);
+        let payload = call_memory_test_tool(
+            &state,
+            &started.run,
+            &mut tools,
+            &cancel,
+            "memory_search",
+            serde_json::json!({"query":"marker"}),
+        )
+        .await;
+        assert!(payload.contains("BOT-ONLY"), "{payload}");
+        assert!(!payload.contains("OWNER-ONLY"), "{payload}");
+        assert!(
+            !tools.memory_inherit_global,
+            "bot search is own-folder only"
+        );
+    }
+
+    #[test]
+    fn memory_write_tools_and_descriptions_follow_the_resolved_mode() {
+        let availability = ToolAvailability {
+            bot_identity: true,
+            agent_identity: true,
+            ..Default::default()
+        };
+        for (mode, expected_tool) in [
+            (agents::MemoryWriteMode::Active, Some("memory_remember")),
+            (agents::MemoryWriteMode::Proposal, Some("memory_propose")),
+            (agents::MemoryWriteMode::Quarantine, Some("memory_remember")),
+            (agents::MemoryWriteMode::None, None),
+        ] {
+            let mut set = ToolSet::resolve(&availability, &ToolSettings::default());
+            apply_memory_write_filter(&mut set, mode);
+            assert_eq!(
+                set.contains("memory_remember"),
+                expected_tool == Some("memory_remember")
+            );
+            assert_eq!(
+                set.contains("memory_propose"),
+                expected_tool == Some("memory_propose")
+            );
+            let mut definitions = run_tool_definitions_with(&set).unwrap_or_default();
+            specialize_memory_remember_description(&mut definitions, mode);
+            if mode == agents::MemoryWriteMode::Active {
+                assert!(definitions.iter().any(|definition| {
+                    definition.function.name == "memory_remember"
+                        && definition
+                            .function
+                            .description
+                            .contains("active in your own agent folder")
+                }));
+            }
+            if mode == agents::MemoryWriteMode::Quarantine {
+                assert!(definitions.iter().any(|definition| {
+                    definition.function.name == "memory_remember"
+                        && definition
+                            .function
+                            .description
+                            .contains("in quarantine in your own agent folder")
+                }));
+            }
+        }
     }
 
     /// Integration M014: the browser settings default off, round-trip through

@@ -27,6 +27,7 @@
   const isAssistant = $derived(message.role === 'assistant');
   const attachments = $derived(app.messageAttachments(message.content_json));
   const memorySources = $derived(app.messageMemories(message.content_json));
+  const botChat = $derived(Boolean(app.botForConversation(app.currentConversation?.id)));
   const researchPaper = $derived(app.messageResearchPaper(message.content_json));
   const branchAttachments = $derived(app.branchAttachments());
   const researchBundles = $derived(app.messageResearchBundles(message.content_json));
@@ -163,7 +164,7 @@
       </div>
     {/if}
     {#if isAssistant}
-      <MemorySources items={memorySources} projectChat={Boolean(app.currentConversation?.folder_id)} />
+      <MemorySources items={memorySources} projectChat={Boolean(app.currentConversation?.folder_id)} {botChat} />
     {/if}
   </div>
 

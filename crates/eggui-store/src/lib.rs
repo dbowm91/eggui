@@ -22,6 +22,10 @@ mod agent_grants;
 mod agent_memory;
 mod agents;
 mod bot_mcp;
+mod bot_memory_maintenance;
+mod memory_harness;
+mod memory_harness_development;
+mod memory_playbooks;
 mod portable;
 pub use agent_grants::{
     AGENT_CAPABILITY_DENIED, AGENT_GRANT_DENIED, AGENT_GRANT_INVALID, AgentAuditEntry, AgentGrant,
@@ -45,13 +49,22 @@ pub use bot_mcp::{
     BOT_MCP_GRANT_INVALID, BotMcpApproval, BotMcpApprovalRequest, BotMcpAuditRecord,
     BotMcpAuditRequest, BotMcpToolGrant,
 };
+pub use bot_memory_maintenance::{
+    BotMemoryEpisodeRecord, BotMemoryMaintenanceOutcome, EPISODE_ROLLUP_THRESHOLD,
+};
+pub use memory_harness::{BotMemoryHarness, MemoryHarnessProfile, MemoryHarnessRun};
+pub use memory_harness_development::{MemoryHarnessCandidate, MemoryHarnessEdit};
+pub use memory_playbooks::{
+    AgentPlaybook, NewAgentPlaybook, PLAYBOOK_FORBIDDEN, PLAYBOOK_INVALID, PLAYBOOK_REPLAY_REFUSED,
+    PlaybookAdmission, PlaybookEvidenceRef, PlaybookPromotionProposal, PlaybookRun,
+};
 pub use portable::{
     PortableAgent, PortableAgentMessage, PortableAgentNote, PortableBlackboardEntry, PortableBot,
     PortableMemoryEpisode, PortableMemorySummaryNode, PortableTaskEvent, PortableTaskGroup,
     PortableTaskGroupCost, PortableTaskItem, TaskGroupArchive,
 };
 
-pub const SCHEMA_VERSION: i64 = 46;
+pub const SCHEMA_VERSION: i64 = 51;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -1124,10 +1137,46 @@ pub struct BotRecord {
     /// store cannot know it, so the server fills it at the HTTP boundary.
     #[serde(default)]
     pub pending_question: bool,
+    /// Bots M015: read-only owner-global memory context is enabled by default.
+    #[serde(default = "default_owner_context_enabled")]
+    pub owner_context_enabled: bool,
+}
+
+/// Memory M016: per-bot quotas and retention. A missing row means these
+/// bounded defaults, so a bot created before schema 48 needs no backfill.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BotMemoryPolicyRecord {
+    pub bot_id: String,
+    pub quota_items: i64,
+    pub quota_episodes: i64,
+    pub quota_nodes: i64,
+    pub quota_bytes: i64,
+    pub warm_episode_days: i64,
+    pub cold_episode_days: i64,
+    pub updated_at_ms: i64,
+}
+
+impl BotMemoryPolicyRecord {
+    pub fn defaults(bot_id: String) -> Self {
+        Self {
+            bot_id,
+            quota_items: 5_000,
+            quota_episodes: 20_000,
+            quota_nodes: 2_000,
+            quota_bytes: 52_428_800,
+            warm_episode_days: 90,
+            cold_episode_days: 365,
+            updated_at_ms: 0,
+        }
+    }
 }
 
 fn default_bot_dream_hour() -> i64 {
     DEFAULT_BOT_DREAM_HOUR
+}
+
+fn default_owner_context_enabled() -> bool {
+    true
 }
 
 /// The continuity note and dream controls that are too large for every bot
@@ -1770,7 +1819,6 @@ pub const MEMORY_PAUSED: &str = "Memory is paused. Resume memory before consolid
 /// sensitive. The row stays `active`; the manager, export and a temporal query
 /// still return it. This is eligibility, not pruning.
 pub const MEMORY_UNUSED_RETENTION_DAYS: i64 = 180;
-const MEMORY_UNUSED_RETENTION_MS: i64 = MEMORY_UNUSED_RETENTION_DAYS * 86_400_000;
 
 pub const MEMORY_ORIGINS: [&str; 5] = ["manual", "explicit", "import", "inferred", "autonomous"];
 /// How far a memory item's stored evidence can be attributed. `owner` means the
@@ -2002,6 +2050,20 @@ pub struct MemorySource {
     pub scope: String,
 }
 
+/// Bots M015: the read-only owner-context channel of a bot's memory block.
+/// It is recorded separately from the bot's own items so the disclosure and
+/// the inspector can describe each channel without a second retrieval.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct OwnerContextSnapshot {
+    pub status: String,
+    #[serde(default)]
+    pub item_ids: Vec<String>,
+    #[serde(default)]
+    pub bytes: usize,
+    #[serde(default)]
+    pub rendered: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct MemorySnapshot {
     pub status: String,
@@ -2035,6 +2097,27 @@ pub struct MemorySnapshot {
     pub conversation_summary_version: Option<i64>,
     #[serde(default)]
     pub project_summary_version: Option<i64>,
+    /// Bots M015: the owner-context channel, when one was composed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_context: Option<OwnerContextSnapshot>,
+    /// Bots M015: bytes of the bot's own channel, excluding owner context.
+    #[serde(default)]
+    pub own_memory_bytes: usize,
+    /// Memory M018: the resolved harness snapshot; absent on older runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_version: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -4010,9 +4093,36 @@ impl Store {
         recent_turns: Vec<String>,
         limit: usize,
     ) -> Result<Vec<MemoryScore>, StoreError> {
-        let limit = limit.clamp(1, 32);
+        self.retrieve_memories_with_harness(
+            folder_id,
+            inherit_global,
+            prompt,
+            recent_turns,
+            limit,
+            MemoryWeights::default(),
+            MEMORY_UNUSED_RETENTION_DAYS,
+            true,
+        )
+        .await
+    }
+
+    /// M018 retrieval entry point. The old entry point above keeps the same
+    /// defaults, while bot composition can supply its resolved, bounded overlay.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn retrieve_memories_with_harness(
+        &self,
+        folder_id: Option<String>,
+        inherit_global: bool,
+        prompt: String,
+        recent_turns: Vec<String>,
+        limit: usize,
+        weights: MemoryWeights,
+        unused_retention_days: i64,
+        query_expansion_enabled: bool,
+    ) -> Result<Vec<MemoryScore>, StoreError> {
+        let limit = limit.clamp(1, 64);
         let terms = memory_terms_parts(&prompt, &recent_turns);
-        let fts = memory_fts_query(&terms);
+        let fts = memory_fts_query_with_expansion(&terms, query_expansion_enabled);
         let temporal =
             is_temporal_query(&prompt) || recent_turns.iter().any(|turn| is_temporal_query(turn));
         let folder_id = folder_id.filter(|value| !value.trim().is_empty());
@@ -4026,6 +4136,8 @@ impl Store {
             window,
             limit,
             now,
+            weights,
+            unused_retention_days.clamp(1, 730),
         )
         .await
     }
@@ -4043,6 +4155,8 @@ impl Store {
         window: Option<MemoryTimeWindow>,
         limit: usize,
         now: i64,
+        weights: MemoryWeights,
+        unused_retention_days: i64,
     ) -> Result<Vec<MemoryScore>, StoreError> {
         self.call(move |connection| {
             let mut candidates = Vec::new();
@@ -4056,6 +4170,8 @@ impl Store {
                     window.as_ref(),
                     true,
                     true,
+                    limit,
+                    unused_retention_days,
                 )?);
                 if inherit_global {
                     candidates.extend(collect_memory_candidates(
@@ -4067,6 +4183,8 @@ impl Store {
                         window.as_ref(),
                         true,
                         false,
+                        limit,
+                        unused_retention_days,
                     )?);
                 }
             } else {
@@ -4079,9 +4197,11 @@ impl Store {
                     window.as_ref(),
                     true,
                     false,
+                    limit,
+                    unused_retention_days,
                 )?);
             }
-            let mut scored = score_memory_candidates(candidates, now);
+            let mut scored = score_memory_candidates(candidates, now, &weights);
             scored.truncate(limit);
             Ok(scored)
         })
@@ -4134,8 +4254,10 @@ impl Store {
                 None,
                 false,
                 false,
+                32,
+                MEMORY_UNUSED_RETENTION_DAYS,
             )?;
-            let mut scored = score_memory_candidates(candidates, now);
+            let mut scored = score_memory_candidates(candidates, now, &MemoryWeights::default());
             scored.retain(|score| score.item.status == "active");
             scored.truncate(12);
             for score in scored {
@@ -4531,6 +4653,77 @@ impl Store {
         .await
     }
 
+    /// Memory M016: the per-bot quota and retention policy. A missing row is
+    /// the bounded default, never an error.
+    pub async fn bot_memory_policy(
+        &self,
+        bot_id: String,
+    ) -> Result<BotMemoryPolicyRecord, StoreError> {
+        self.call(move |connection| {
+            let policy = connection
+                .query_row(
+                    "SELECT bot_id,quota_items,quota_episodes,quota_nodes,quota_bytes,
+                            warm_episode_days,cold_episode_days,updated_at_ms
+                     FROM bot_memory_policy WHERE bot_id=?1",
+                    [&bot_id],
+                    |row| {
+                        Ok(BotMemoryPolicyRecord {
+                            bot_id: row.get(0)?,
+                            quota_items: row.get(1)?,
+                            quota_episodes: row.get(2)?,
+                            quota_nodes: row.get(3)?,
+                            quota_bytes: row.get(4)?,
+                            warm_episode_days: row.get(5)?,
+                            cold_episode_days: row.get(6)?,
+                            updated_at_ms: row.get(7)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(policy.unwrap_or_else(|| BotMemoryPolicyRecord::defaults(bot_id)))
+        })
+        .await
+    }
+
+    /// Memory M016: upsert the bounded policy row. The schema CHECKs enforce
+    /// positive quotas and `cold >= warm`; the route validates before calling.
+    pub async fn set_bot_memory_policy(
+        &self,
+        policy: BotMemoryPolicyRecord,
+    ) -> Result<BotMemoryPolicyRecord, StoreError> {
+        self.call(move |connection| {
+            let now = now_ms();
+            connection.execute(
+                "INSERT INTO bot_memory_policy(bot_id,quota_items,quota_episodes,quota_nodes,
+                    quota_bytes,warm_episode_days,cold_episode_days,updated_at_ms)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+                 ON CONFLICT(bot_id) DO UPDATE SET
+                    quota_items=excluded.quota_items,
+                    quota_episodes=excluded.quota_episodes,
+                    quota_nodes=excluded.quota_nodes,
+                    quota_bytes=excluded.quota_bytes,
+                    warm_episode_days=excluded.warm_episode_days,
+                    cold_episode_days=excluded.cold_episode_days,
+                    updated_at_ms=excluded.updated_at_ms",
+                params![
+                    policy.bot_id,
+                    policy.quota_items,
+                    policy.quota_episodes,
+                    policy.quota_nodes,
+                    policy.quota_bytes,
+                    policy.warm_episode_days,
+                    policy.cold_episode_days,
+                    now
+                ],
+            )?;
+            Ok(BotMemoryPolicyRecord {
+                updated_at_ms: now,
+                ..policy
+            })
+        })
+        .await
+    }
+
     pub async fn get_bot(&self, id: String) -> Result<Option<BotRecord>, StoreError> {
         self.call(move |connection| {
             Ok(connection
@@ -4693,6 +4886,7 @@ impl Store {
         budget: BotBudgetPatch,
         dream_hour: Option<i64>,
         wake_cap_per_day: Option<i64>,
+        owner_context_enabled: Option<bool>,
     ) -> Result<Option<BotRecord>, StoreError> {
         let name = match name {
             Some(raw) => Some(validate_bot_name(&raw)?),
@@ -4841,6 +5035,12 @@ impl Store {
                 transaction.execute(
                     "UPDATE bots SET wake_cap_per_day=?2 WHERE id=?1",
                     params![id, value],
+                )?;
+            }
+            if let Some(value) = owner_context_enabled {
+                transaction.execute(
+                    "UPDATE bots SET owner_context_enabled=?2 WHERE id=?1",
+                    params![id, i64::from(value)],
                 )?;
             }
             transaction.execute(
@@ -7083,6 +7283,7 @@ impl Store {
                                    WHERE id=?1 AND trigger<>'dream')",
                         [&wake_id],
                     )?;
+                    let _ = agent_memory::insert_bot_wake_episode(&transaction, &wake_id, now)?;
                 }
                 materialize_wake_plan(&transaction, &wake_id)?;
                 if state == "completed" {
@@ -13227,6 +13428,32 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
                 .execute_batch(include_str!("../migrations/0046_autonomous_main_agent.sql"))?;
             migrated = 46;
         }
+        if migrated == 46 {
+            transaction.execute_batch(include_str!("../migrations/0047_bot_owner_context.sql"))?;
+            migrated = 47;
+        }
+        if migrated == 47 {
+            transaction.execute_batch(include_str!(
+                "../migrations/0048_bot_wake_episodes_and_retention.sql"
+            ))?;
+            migrated = 48;
+        }
+        if migrated == 48 {
+            transaction.execute_batch(include_str!(
+                "../migrations/0049_memory_harness_profiles.sql"
+            ))?;
+            migrated = 49;
+        }
+        if migrated == 49 {
+            transaction.execute_batch(include_str!(
+                "../migrations/0050_memory_harness_development.sql"
+            ))?;
+            migrated = 50;
+        }
+        if migrated == 50 {
+            transaction.execute_batch(include_str!("../migrations/0051_memory_playbooks.sql"))?;
+            migrated = 51;
+        }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
                 "No migration path exists for this database schema.".into(),
@@ -14342,6 +14569,20 @@ fn memory_fts_query(terms: &[String]) -> Option<String> {
     })
 }
 
+fn memory_fts_query_with_expansion(terms: &[String], enabled: bool) -> Option<String> {
+    if enabled {
+        memory_fts_query(terms)
+    } else {
+        (!terms.is_empty()).then(|| {
+            terms
+                .iter()
+                .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+                .collect::<Vec<_>>()
+                .join(" OR ")
+        })
+    }
+}
+
 fn is_temporal_query(query: &str) -> bool {
     let lower = query.to_lowercase();
     let tokens = lower
@@ -15454,7 +15695,6 @@ struct MemoryRetrievalCandidate {
     scope_boost: bool,
 }
 
-const MEMORY_FTS_CANDIDATES: usize = 24;
 const MEMORY_PINNED_CANDIDATES: usize = 8;
 /// BM25 column weights, positional over `memory_fts(memory_id UNINDEXED,
 /// title, content, retrieval_keys, entities)`. Title hits carry the most
@@ -15471,11 +15711,13 @@ fn collect_memory_candidates(
     window: Option<&MemoryTimeWindow>,
     exclude_unused: bool,
     scope_boost: bool,
+    candidate_limit: usize,
+    unused_retention_days: i64,
 ) -> Result<Vec<MemoryRetrievalCandidate>, StoreError> {
     // A history query is already the time filter; the unused exclusion is for
     // ordinary prompt retrieval and memory_search only.
     let exclude_unused = exclude_unused && !temporal;
-    let unused_before = now - MEMORY_UNUSED_RETENTION_MS;
+    let unused_before = now - unused_retention_days * 86_400_000;
     let window_start = window.map(|window| window.start_ms);
     let window_end = window.map(|window| window.end_ms);
     let window_label = window
@@ -15488,9 +15730,11 @@ fn collect_memory_candidates(
     };
     let folder = folder_id.map(str::to_owned);
     let mut hits: Vec<(String, Option<f64>)> = Vec::new();
+    let pinned_limit = (candidate_limit / 4).clamp(1, MEMORY_PINNED_CANDIDATES);
+    let fts_limit = candidate_limit.saturating_sub(pinned_limit).max(1);
     if let Some(fts) = fts {
         let mut statement = connection.prepare(&format!(
-            "SELECT m.id, bm25(memory_fts, {MEMORY_BM25_COLUMNS}) FROM memory_fts f JOIN memories m ON m.id=f.memory_id WHERE memory_fts MATCH ?1 AND m.scope=?2 AND ((?3 IS NULL AND m.folder_id IS NULL) OR (?3 IS NOT NULL AND m.folder_id=?3)) AND ((?5 AND ((m.status='active' AND m.valid_from_ms<=?4 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?4)) OR (m.status='superseded' AND m.valid_from_ms<=?4))) OR (NOT ?5 AND m.status='active' AND m.valid_from_ms<=?4 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?4))) AND (?6 IS NULL OR (m.valid_from_ms < ?7 AND (m.valid_to_ms IS NULL OR m.valid_to_ms > ?6)) OR (?8 IS NOT NULL AND (m.title LIKE ?8 OR m.content LIKE ?8 OR m.retrieval_keys LIKE ?8))) AND (NOT ?9 OR m.pinned=1 OR m.kind='profile' OR m.user_edited=1 OR m.sensitivity='sensitive' OR coalesce(m.last_used_at_ms, m.updated_at_ms) >= ?10) ORDER BY bm25(memory_fts, {MEMORY_BM25_COLUMNS}), m.importance DESC, m.updated_at_ms DESC LIMIT {MEMORY_FTS_CANDIDATES}"
+            "SELECT m.id, bm25(memory_fts, {MEMORY_BM25_COLUMNS}) FROM memory_fts f JOIN memories m ON m.id=f.memory_id WHERE memory_fts MATCH ?1 AND m.scope=?2 AND ((?3 IS NULL AND m.folder_id IS NULL) OR (?3 IS NOT NULL AND m.folder_id=?3)) AND ((?5 AND ((m.status='active' AND m.valid_from_ms<=?4 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?4)) OR (m.status='superseded' AND m.valid_from_ms<=?4))) OR (NOT ?5 AND m.status='active' AND m.valid_from_ms<=?4 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?4))) AND (?6 IS NULL OR (m.valid_from_ms < ?7 AND (m.valid_to_ms IS NULL OR m.valid_to_ms > ?6)) OR (?8 IS NOT NULL AND (m.title LIKE ?8 OR m.content LIKE ?8 OR m.retrieval_keys LIKE ?8))) AND (NOT ?9 OR m.pinned=1 OR m.kind='profile' OR m.user_edited=1 OR m.sensitivity='sensitive' OR coalesce(m.last_used_at_ms, m.updated_at_ms) >= ?10) ORDER BY bm25(memory_fts, {MEMORY_BM25_COLUMNS}), m.importance DESC, m.updated_at_ms DESC LIMIT {fts_limit}"
         ))?;
         let rows = statement.query_map(
             params![
@@ -15515,7 +15759,7 @@ fn collect_memory_candidates(
         }
     }
     let mut statement = connection.prepare(&format!(
-        "SELECT m.id FROM memories m WHERE m.scope=?1 AND ((?2 IS NULL AND m.folder_id IS NULL) OR (?2 IS NOT NULL AND m.folder_id=?2)) AND ((?4 AND ((m.status='active' AND m.valid_from_ms<=?3 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?3)) OR (m.status='superseded' AND m.valid_from_ms<=?3))) OR (NOT ?4 AND m.status='active' AND m.valid_from_ms<=?3 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?3))) AND (m.pinned=1 OR m.kind='profile') AND (?5 IS NULL OR (m.valid_from_ms < ?6 AND (m.valid_to_ms IS NULL OR m.valid_to_ms > ?5)) OR (?7 IS NOT NULL AND (m.title LIKE ?7 OR m.content LIKE ?7 OR m.retrieval_keys LIKE ?7))) AND (NOT ?8 OR m.pinned=1 OR m.kind='profile' OR m.user_edited=1 OR m.sensitivity='sensitive' OR coalesce(m.last_used_at_ms, m.updated_at_ms) >= ?9) ORDER BY m.pinned DESC, (m.kind='profile') DESC, m.importance DESC, m.updated_at_ms DESC LIMIT {MEMORY_PINNED_CANDIDATES}"
+        "SELECT m.id FROM memories m WHERE m.scope=?1 AND ((?2 IS NULL AND m.folder_id IS NULL) OR (?2 IS NOT NULL AND m.folder_id=?2)) AND ((?4 AND ((m.status='active' AND m.valid_from_ms<=?3 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?3)) OR (m.status='superseded' AND m.valid_from_ms<=?3))) OR (NOT ?4 AND m.status='active' AND m.valid_from_ms<=?3 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?3))) AND (m.pinned=1 OR m.kind='profile') AND (?5 IS NULL OR (m.valid_from_ms < ?6 AND (m.valid_to_ms IS NULL OR m.valid_to_ms > ?5)) OR (?7 IS NOT NULL AND (m.title LIKE ?7 OR m.content LIKE ?7 OR m.retrieval_keys LIKE ?7))) AND (NOT ?8 OR m.pinned=1 OR m.kind='profile' OR m.user_edited=1 OR m.sensitivity='sensitive' OR coalesce(m.last_used_at_ms, m.updated_at_ms) >= ?9) ORDER BY m.pinned DESC, (m.kind='profile') DESC, m.importance DESC, m.updated_at_ms DESC LIMIT {pinned_limit}"
     ))?;
     let rows = statement.query_map(
         params![
@@ -15566,8 +15810,8 @@ fn collect_memory_candidates(
 fn score_memory_candidates(
     candidates: Vec<MemoryRetrievalCandidate>,
     now: i64,
+    weights: &MemoryWeights,
 ) -> Vec<MemoryScore> {
-    let weights = MemoryWeights::default();
     let max_relevance = candidates
         .iter()
         .filter_map(|candidate| candidate.bm25.map(|bm25| -bm25))
@@ -16601,7 +16845,7 @@ fn row_folder(row: &rusqlite::Row<'_>) -> rusqlite::Result<FolderRecord> {
 /// Every bot read joins its hidden folder and conversation so a half-created
 /// bot is impossible to observe. The two trailing values are derived: unread
 /// notifications for the bot conversation and the conversation's last write.
-const BOT_COLUMNS: &str = "b.id,b.name,b.icon,b.color,b.conversation_id,f.id,b.instructions,b.onboarding,b.state,b.pause_reason,b.created_at_ms,b.updated_at_ms,b.retired_at_ms,(SELECT count(*) FROM notifications n WHERE n.conversation_id=b.conversation_id AND n.read_at_ms IS NULL),c.updated_at_ms,b.daily_token_budget,b.temp_budget_extra,b.temp_budget_until_ms,b.budget_paused,b.next_wake_at_ms,b.wake_cap_per_day,(SELECT count(*) FROM bot_wakes w WHERE w.bot_id=b.id AND w.state IN ('claimed','running')),b.continuity_version,b.dream_hour,b.last_dream_at_ms,(SELECT cs.version FROM conversation_summaries cs WHERE cs.conversation_id=b.conversation_id AND cs.branch_id=c.selected_branch_id),(SELECT cs.updated_at_ms FROM conversation_summaries cs WHERE cs.conversation_id=b.conversation_id AND cs.branch_id=c.selected_branch_id),(SELECT cs.through_message_id FROM conversation_summaries cs WHERE cs.conversation_id=b.conversation_id AND cs.branch_id=c.selected_branch_id),b.model_connection_id,b.model_id,b.idle_wake_streak";
+const BOT_COLUMNS: &str = "b.id,b.name,b.icon,b.color,b.conversation_id,f.id,b.instructions,b.onboarding,b.state,b.pause_reason,b.created_at_ms,b.updated_at_ms,b.retired_at_ms,(SELECT count(*) FROM notifications n WHERE n.conversation_id=b.conversation_id AND n.read_at_ms IS NULL),c.updated_at_ms,b.daily_token_budget,b.temp_budget_extra,b.temp_budget_until_ms,b.budget_paused,b.next_wake_at_ms,b.wake_cap_per_day,(SELECT count(*) FROM bot_wakes w WHERE w.bot_id=b.id AND w.state IN ('claimed','running')),b.continuity_version,b.dream_hour,b.last_dream_at_ms,(SELECT cs.version FROM conversation_summaries cs WHERE cs.conversation_id=b.conversation_id AND cs.branch_id=c.selected_branch_id),(SELECT cs.updated_at_ms FROM conversation_summaries cs WHERE cs.conversation_id=b.conversation_id AND cs.branch_id=c.selected_branch_id),(SELECT cs.through_message_id FROM conversation_summaries cs WHERE cs.conversation_id=b.conversation_id AND cs.branch_id=c.selected_branch_id),b.model_connection_id,b.model_id,b.idle_wake_streak,b.owner_context_enabled";
 
 fn row_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotRecord> {
     Ok(BotRecord {
@@ -16645,6 +16889,7 @@ fn row_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotRecord> {
         model_connection_id: row.get(28)?,
         model_id: row.get(29)?,
         idle_wake_streak: row.get(30)?,
+        owner_context_enabled: row.get::<_, i64>(31)? != 0,
         connection_problem: false,
         connection_error: None,
         running_work: false,
@@ -24890,7 +25135,17 @@ mod tests {
         let mut baseline: Option<Vec<(String, u64)>> = None;
         for _ in 0..100 {
             let results = store
-                .retrieve_memories_with_policy_at(None, false, fts.clone(), false, None, 16, now)
+                .retrieve_memories_with_policy_at(
+                    None,
+                    false,
+                    fts.clone(),
+                    false,
+                    None,
+                    16,
+                    now,
+                    MemoryWeights::default(),
+                    MEMORY_UNUSED_RETENTION_DAYS,
+                )
                 .await
                 .unwrap();
             let signature = results
@@ -31188,6 +31443,157 @@ mod tests {
         let open = store.list_bot_wakes(bot.id.clone(), 10).await.unwrap();
         assert!(open[0].reason.contains("First trigger."));
         assert!(open[0].reason.contains("Second trigger."));
+    }
+
+    #[tokio::test]
+    async fn bot_memory_maintenance_rolls_up_and_demotes_without_deleting() {
+        let (_directory, store) = new_store().await;
+        let bot = wake_bot(&store, "Rollup").await;
+        let agent_id = store.bot_root_agent(bot.id.clone()).await.unwrap().unwrap();
+        let now = now_ms();
+        let connection = rusqlite::Connection::open(store.path()).unwrap();
+        for index in 0..25 {
+            connection
+                .execute(
+                    "INSERT INTO memory_episodes(id,agent_id,scope,folder_id,title,summary,source,started_at_ms,ended_at_ms,created_at_ms) VALUES(?1,?2,'project',?3,?4,'Wake completed.','wake',?5,?5,?5)",
+                    params![
+                        format!("ep-{index}"),
+                        agent_id,
+                        bot.folder_id,
+                        format!("Wake {index}"),
+                        now
+                    ],
+                )
+                .unwrap();
+        }
+        drop(connection);
+        let first = store
+            .run_bot_memory_maintenance(bot.id.clone(), now)
+            .await
+            .unwrap();
+        assert_eq!(first.rollups, 1, "one over-threshold day writes one node");
+        // An active playbook cites ep-0 as evidence; M016 protects it.
+        let connection = rusqlite::Connection::open(store.path()).unwrap();
+        connection
+            .execute(
+                "INSERT INTO memory_playbooks(id,agent_id,folder_id,name,goal,steps_json,evidence_json,version,status,created_at_ms,updated_at_ms) VALUES('pb-protect',?1,?2,'Protect evidence','Keep the cited episode.',?3,?4,1,'active',?5,?5)",
+                params![
+                    agent_id,
+                    bot.folder_id,
+                    r#"["Record the cited episode."]"#,
+                    r#"[{"kind":"episode","id":"ep-0"}]"#,
+                    now
+                ],
+            )
+            .unwrap();
+        drop(connection);
+        let policy = BotMemoryPolicyRecord {
+            quota_episodes: 10,
+            ..BotMemoryPolicyRecord::defaults(bot.id.clone())
+        };
+        store.set_bot_memory_policy(policy).await.unwrap();
+        let second = store
+            .run_bot_memory_maintenance(bot.id.clone(), now)
+            .await
+            .unwrap();
+        assert_eq!(
+            second.demoted_episodes, 15,
+            "only the excess is demoted, not the whole warm set"
+        );
+        assert!(!second.quota_exceeded, "the eligible set is within quota");
+        let connection = rusqlite::Connection::open(store.path()).unwrap();
+        let total: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM memory_episodes WHERE agent_id=?1",
+                [&agent_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(total, 25, "demotion never deletes a row");
+        let cold: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM memory_episodes WHERE agent_id=?1 AND retention_class='cold'",
+                [&agent_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cold, 15);
+        let warm: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM memory_episodes WHERE agent_id=?1 AND retention_class='warm'",
+                [&agent_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(warm, 10);
+        let protected: String = connection
+            .query_row(
+                "SELECT retention_class FROM memory_episodes WHERE id='ep-0'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(protected, "warm", "active playbook evidence is protected");
+    }
+
+    #[tokio::test]
+    async fn a_completed_bot_wake_writes_one_idempotent_episode() {
+        let (_directory, store) = new_store().await;
+        let (start, end) = wake_day();
+        let today = "2026-11-13".to_owned();
+        let now = now_ms();
+        let bot = wake_bot(&store, "Episodic").await;
+        store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                "manual".into(),
+                "Record this wake.".into(),
+                now,
+                start,
+                end,
+            )
+            .await
+            .unwrap();
+        let claimed = store
+            .claim_due_bot_wake(now, today, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .finish_bot_wake(
+                claimed.id.clone(),
+                claimed.lease_token,
+                "completed".into(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let episodes = store.bot_recent_episodes(bot.id.clone(), 10).await.unwrap();
+        assert_eq!(episodes.len(), 1, "one completed wake writes one episode");
+        assert_eq!(episodes[0].source, "wake");
+        assert!(episodes[0].summary.contains("Trigger: manual"));
+        assert!(episodes[0].summary.contains("Record this wake."));
+        // A replayed finish is a no-op, so the episode is not duplicated.
+        let _ = store
+            .finish_bot_wake(
+                claimed.id.clone(),
+                claimed.lease_token,
+                "completed".into(),
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(
+            store
+                .bot_recent_episodes(bot.id.clone(), 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]

@@ -632,6 +632,100 @@
       },
       "type": "object"
     },
+    "AgentPlaybook": {
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        },
+        "created_at_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "evidence": {
+          "items": {
+            "$ref": "#/$defs/PlaybookEvidenceRef"
+          },
+          "type": "array"
+        },
+        "failure_count": {
+          "format": "double",
+          "type": "number"
+        },
+        "folder_id": {
+          "type": "string"
+        },
+        "goal": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "last_verified_at_ms": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "preconditions": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "replay_result": true,
+        "status": {
+          "type": "string"
+        },
+        "steps": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "success_count": {
+          "format": "double",
+          "type": "number"
+        },
+        "superseded_by": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "updated_at_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "version": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "agent_id",
+        "folder_id",
+        "name",
+        "goal",
+        "preconditions",
+        "steps",
+        "evidence",
+        "version",
+        "status",
+        "success_count",
+        "failure_count",
+        "last_verified_at_ms",
+        "superseded_by",
+        "replay_result",
+        "created_at_ms",
+        "updated_at_ms"
+      ],
+      "type": "object"
+    },
     "AgentRecord": {
       "properties": {
         "archived_at_ms": {
@@ -3415,6 +3509,13 @@
       ],
       "type": "string"
     },
+    "BotContextMemoryChannel": {
+      "enum": [
+        "bot",
+        "owner"
+      ],
+      "type": "string"
+    },
     "BotContextPreview": {
       "properties": {
         "bot_id": {
@@ -3482,6 +3583,9 @@
     },
     "BotContextPreviewMemoryItemsItem": {
       "properties": {
+        "channel": {
+          "$ref": "#/$defs/BotContextMemoryChannel"
+        },
         "id": {
           "type": "string"
         },
@@ -3495,7 +3599,8 @@
       "required": [
         "id",
         "title",
-        "kind"
+        "kind",
+        "channel"
       ],
       "type": "object"
     },
@@ -3534,7 +3639,10 @@
         "continuity",
         "outcomes",
         "tail",
-        "memory"
+        "memory",
+        "bot_memory",
+        "procedures",
+        "owner_context"
       ],
       "type": "string"
     },
@@ -3961,6 +4069,13 @@
             "null"
           ]
         },
+        "owner_context_enabled": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "temp_budget_extra": {
           "format": "double",
           "type": [
@@ -4120,6 +4235,9 @@
         "onboarding": {
           "$ref": "#/$defs/BotOnboarding"
         },
+        "owner_context_enabled": {
+          "type": "boolean"
+        },
         "pause_reason": {
           "default": null,
           "type": [
@@ -4241,6 +4359,7 @@
         "color",
         "conversation_id",
         "folder_id",
+        "owner_context_enabled",
         "instructions",
         "onboarding",
         "state",
@@ -9166,6 +9285,56 @@
       ],
       "type": "string"
     },
+    "NewAgentPlaybook": {
+      "properties": {
+        "creator_agent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "evidence": {
+          "items": {
+            "$ref": "#/$defs/PlaybookEvidenceRef"
+          },
+          "type": "array"
+        },
+        "goal": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "preconditions": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "steps": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "goal",
+        "preconditions",
+        "steps",
+        "evidence",
+        "creator_agent_id",
+        "run_id"
+      ],
+      "type": "object"
+    },
     "NewTaskGroup": {
       "properties": {
         "budget_tokens": {
@@ -9723,6 +9892,139 @@
         "cell_height",
         "width",
         "height"
+      ],
+      "type": "object"
+    },
+    "PlaybookAdmission": {
+      "properties": {
+        "admitted": {
+          "type": "boolean"
+        },
+        "fixture_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "playbook": {
+          "$ref": "#/$defs/AgentPlaybook"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "step_coverage": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "playbook",
+        "admitted",
+        "reason",
+        "step_coverage",
+        "fixture_id"
+      ],
+      "type": "object"
+    },
+    "PlaybookEvidenceRef": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "id"
+      ],
+      "type": "object"
+    },
+    "PlaybookPromotionProposal": {
+      "properties": {
+        "created_at_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "destination": {
+          "type": "string"
+        },
+        "from_agent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "playbook_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "to_agent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "playbook_id",
+        "from_agent_id",
+        "to_agent_id",
+        "destination",
+        "status",
+        "created_at_ms"
+      ],
+      "type": "object"
+    },
+    "PlaybookRun": {
+      "properties": {
+        "created_at_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "episode_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "evidence": {
+          "items": {
+            "$ref": "#/$defs/PlaybookEvidenceRef"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "outcome": {
+          "type": "string"
+        },
+        "playbook_id": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "playbook_id",
+        "run_id",
+        "episode_id",
+        "outcome",
+        "evidence",
+        "created_at_ms"
       ],
       "type": "object"
     },
@@ -12376,6 +12678,9 @@
     "agent_patch": {
       "$ref": "#/$defs/AgentPatch"
     },
+    "agent_playbook": {
+      "$ref": "#/$defs/AgentPlaybook"
+    },
     "agent_record": {
       "$ref": "#/$defs/AgentRecord"
     },
@@ -12817,6 +13122,9 @@
     "new_agent": {
       "$ref": "#/$defs/NewAgent"
     },
+    "new_agent_playbook": {
+      "$ref": "#/$defs/NewAgentPlaybook"
+    },
     "new_task_group": {
       "$ref": "#/$defs/NewTaskGroup"
     },
@@ -12843,6 +13151,18 @@
     },
     "pet_record": {
       "$ref": "#/$defs/PetRecord"
+    },
+    "playbook_admission": {
+      "$ref": "#/$defs/PlaybookAdmission"
+    },
+    "playbook_evidence_ref": {
+      "$ref": "#/$defs/PlaybookEvidenceRef"
+    },
+    "playbook_promotion_proposal": {
+      "$ref": "#/$defs/PlaybookPromotionProposal"
+    },
+    "playbook_run": {
+      "$ref": "#/$defs/PlaybookRun"
     },
     "plugin_add_input": {
       "$ref": "#/$defs/PluginAddInput"
@@ -13124,6 +13444,12 @@
     "agent_memory_episode",
     "agent_memory_summary_node",
     "agent_memory_bundle",
+    "playbook_evidence_ref",
+    "agent_playbook",
+    "new_agent_playbook",
+    "playbook_admission",
+    "playbook_run",
+    "playbook_promotion_proposal",
     "active_agent_group",
     "agent_tree_node",
     "agent_detail",

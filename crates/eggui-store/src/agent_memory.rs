@@ -1,6 +1,27 @@
 //! Agent-owned episodic and summary memory, kept separate from task groups.
 use super::*;
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use sha2::Digest;
+use uuid::Uuid;
+
+fn normalize_agent_memory_quote(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn agent_memory_evidence_strings(value: serde_json::Value) -> Vec<String> {
+    match value {
+        serde_json::Value::String(text) => vec![text],
+        serde_json::Value::Array(values) => values
+            .into_iter()
+            .flat_map(agent_memory_evidence_strings)
+            .collect(),
+        serde_json::Value::Object(values) => values
+            .into_values()
+            .flat_map(agent_memory_evidence_strings)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentMemoryEpisode {
@@ -82,6 +103,154 @@ fn row_summary_node(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentMemorySumm
 }
 
 impl Store {
+    /// Write one evidence-backed note to this agent's own folder. The status,
+    /// row, provenance and audit entry commit together.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn write_agent_memory(
+        &self,
+        agent_id: String,
+        item_id: String,
+        run_id: String,
+        title: String,
+        content: String,
+        kind: String,
+        quote: String,
+        rationale: String,
+        entities: Vec<String>,
+        active: bool,
+        now: i64,
+    ) -> Result<QuarantinedMemory, StoreError> {
+        let title = title.trim().to_owned();
+        let content = content.trim().to_owned();
+        let normalized_quote = normalize_agent_memory_quote(&quote);
+        if title.is_empty()
+            || title.len() > 200
+            || content.is_empty()
+            || content.len() > 4096
+            || ![
+                "preference",
+                "fact",
+                "relationship",
+                "goal",
+                "decision",
+                "constraint",
+                "other",
+            ]
+            .contains(&kind.as_str())
+            || normalized_quote.is_empty()
+            || normalized_quote.len() > 512
+            || rationale.trim().is_empty()
+            || rationale.len() > 1000
+            || run_id.is_empty()
+            || run_id.len() > 128
+        {
+            return Err(StoreError(AGENT_GRANT_INVALID.into()));
+        }
+        if [title.as_str(), content.as_str(), normalized_quote.as_str()]
+            .iter()
+            .any(|value| memory_content_looks_sensitive(value))
+        {
+            return Err(StoreError(
+                "Sensitive content cannot be stored in agent memory.".into(),
+            ));
+        }
+        let mut normalized_entities = Vec::new();
+        for entity in entities {
+            let display = entity.trim();
+            if display.is_empty() || display.len() > 200 {
+                return Err(StoreError(AGENT_GRANT_INVALID.into()));
+            }
+            let key = display.to_lowercase();
+            if !normalized_entities
+                .iter()
+                .any(|(old, _): &(String, String)| old == &key)
+            {
+                normalized_entities.push((key, display.to_owned()));
+            }
+            if normalized_entities.len() > 16 {
+                return Err(StoreError(AGENT_GRANT_INVALID.into()));
+            }
+        }
+        let status_value = if active { "active" } else { "quarantined" };
+        self.call(move |connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let owner = tx
+                .query_row(
+                    "SELECT a.lifetime,a.state,a.superseded_by,COALESCE(a.folder_id,bf.id),COALESCE(a.conversation_id,b.conversation_id) FROM agents a LEFT JOIN bots b ON b.id=a.bot_id LEFT JOIN folders bf ON bf.bot_id=a.bot_id WHERE a.id=?1",
+                    [&agent_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, Option<String>>(4)?)),
+                )
+                .optional()?
+                .ok_or_else(|| StoreError(AGENT_UNKNOWN.into()))?;
+            let (lifetime, state, superseded_by, folder_id, conversation_id) = owner;
+            let Some(folder_id) = folder_id.filter(|_| {
+                lifetime == "persistent" && state == "active" && superseded_by.is_none()
+            }) else {
+                return Err(StoreError("Only active persistent agents can remember.".into()));
+            };
+            let result_json: Option<String> = tx
+                .query_row(
+                    "SELECT result_json FROM task_items WHERE id=?1 AND assignee_agent_id=?2",
+                    params![item_id, agent_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+
+            let evidence = result_json
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .and_then(|value| value.get("evidence").cloned())
+                .map(agent_memory_evidence_strings)
+                .unwrap_or_default();
+            if !evidence
+                .iter()
+                .any(|source| normalize_agent_memory_quote(source).contains(&normalized_quote))
+            {
+                tx.execute(
+                    "INSERT INTO agent_audit_log(id,agent_id,group_id,run_id,kind,capability,server_id,tool_id,outcome,detail_json,created_at_ms) VALUES(?1,?2,NULL,?3,'memory_write_denied','memory:own',NULL,'memory_remember','denied',?4,?5)",
+                    params![Uuid::new_v4().to_string(), agent_id, run_id, serde_json::json!({"reason":"evidence_unresolved","item_id":item_id}).to_string(), now],
+                )?;
+                tx.commit()?;
+                return Err(StoreError(MEMORY_EVIDENCE_INVALID.into()));
+            }
+            let id = Uuid::new_v4().to_string();
+            let content_hash = format!(
+                "{:x}",
+                sha2::Sha256::digest(format!("{}\n{}", title, content).as_bytes())
+            );
+            tx.execute(
+                "INSERT INTO memories(id,scope,folder_id,kind,title,content,retrieval_keys,confidence,importance,sensitivity,pinned,origin,status,valid_from_ms,valid_to_ms,superseded_by,source_conversation_id,source_message_id,source_run_id,source_label,source_excerpt,created_at_ms,updated_at_ms,last_used_at_ms,use_count,user_edited,content_hash,evidence_role,superseded_reason) VALUES(?1,'project',?2,?3,?4,?5,'',0.5,3,'normal',0,'autonomous',?6,?7,NULL,NULL,?8,NULL,?9,'Agent task evidence',?10,?7,?7,NULL,0,0,?11,'assistant',NULL)",
+                params![id, folder_id, kind, title, content, status_value, now, conversation_id, run_id, normalized_quote, content_hash],
+            )?;
+            for (entity, display) in &normalized_entities {
+                tx.execute(
+                    "INSERT INTO memory_entities(memory_id,entity,display) VALUES(?1,?2,?3)",
+                    params![id, entity, display],
+                )?;
+            }
+            let audit_kind = if active {
+                "memory_write_active"
+            } else {
+                "memory_quarantined"
+            };
+            tx.execute(
+                "INSERT INTO agent_audit_log(id,agent_id,group_id,run_id,kind,capability,server_id,tool_id,outcome,detail_json,created_at_ms) VALUES(?1,?2,NULL,?3,?4,'memory:own',NULL,'memory_remember',?5,?6,?7)",
+                params![Uuid::new_v4().to_string(), agent_id, run_id, audit_kind, status_value, serde_json::json!({"memory_id":id,"item_id":item_id,"rationale":rationale.trim(),"evidence_role":"assistant"}).to_string(), now],
+            )?;
+            let item = tx.query_row(
+                "SELECT id,title,content,kind,origin,status,confidence,evidence_role,created_at_ms,updated_at_ms FROM memories WHERE id=?1",
+                [&id],
+                |row| Ok(QuarantinedMemory {
+                    id: row.get(0)?, title: row.get(1)?, content: row.get(2)?, kind: row.get(3)?,
+                    origin: row.get(4)?, status: row.get(5)?, confidence: row.get(6)?,
+                    evidence_role: row.get(7)?, created_at_ms: row.get(8)?, updated_at_ms: row.get(9)?,
+                }),
+            )?;
+            tx.commit()?;
+            Ok(item)
+        }).await
+    }
+
     /// Agents can read their own folder; only the root can inspect descendants.
     pub async fn can_view_agent_memory(
         &self,
@@ -128,6 +297,31 @@ impl Store {
             let nodes = statement.query_map(params![id,folder], row_summary_node)?.collect::<Result<Vec<_>,_>>()?;
             Ok(Some(AgentMemoryBundle { agent_id:id, folder_id, lifetime, state, read_only, memories, episodes, nodes }))
         }).await
+    }
+
+    /// Memory M016: the bot's own hot/warm episodes for its context tail.
+    pub async fn bot_recent_episodes(
+        &self,
+        bot_id: String,
+        limit: usize,
+    ) -> Result<Vec<AgentMemoryEpisode>, StoreError> {
+        let limit = limit.clamp(1, 20) as i64;
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT e.id,e.agent_id,e.scope,e.folder_id,e.conversation_id,e.group_id,
+                        e.title,e.summary,e.source,e.started_at_ms,e.ended_at_ms,
+                        e.through_message_id,e.created_at_ms
+                 FROM memory_episodes e JOIN agents a ON a.id=e.agent_id
+                 WHERE a.bot_id=?1 AND a.kind='main' AND a.parent_agent_id IS NULL
+                   AND e.retention_class IN ('hot','warm')
+                 ORDER BY e.ended_at_ms DESC,e.id DESC LIMIT ?2",
+            )?;
+            let episodes = statement
+                .query_map(params![bot_id, limit], row_episode)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(episodes)
+        })
+        .await
     }
 
     /// The prompt-facing read for a persistent agent. It ranks the agent's own
@@ -181,7 +375,7 @@ impl Store {
         let (episode, node) = self
             .call(move |connection| {
                 let mut statement = connection.prepare(
-                    "SELECT id,agent_id,scope,folder_id,conversation_id,group_id,title,summary,source,started_at_ms,ended_at_ms,through_message_id,created_at_ms FROM memory_episodes WHERE agent_id=?1 AND folder_id=?2 ORDER BY ended_at_ms DESC,id DESC LIMIT 16",
+                    "SELECT id,agent_id,scope,folder_id,conversation_id,group_id,title,summary,source,started_at_ms,ended_at_ms,through_message_id,created_at_ms FROM memory_episodes WHERE agent_id=?1 AND folder_id=?2 AND retention_class IN ('hot','warm') ORDER BY ended_at_ms DESC,id DESC LIMIT 16",
                 )?;
                 let episodes = statement
                     .query_map(params![agent_id, folder_id], row_episode)?
@@ -193,7 +387,7 @@ impl Store {
                     .or_else(|| episodes.into_iter().next());
                 let node = connection
                     .query_row(
-                        "SELECT id,agent_id,scope,folder_id,parent_id,level,title,summary,through_message_id,version,updated_at_ms FROM memory_summary_nodes WHERE agent_id=?1 AND folder_id=?2 ORDER BY level DESC,updated_at_ms DESC,id LIMIT 1",
+                        "SELECT id,agent_id,scope,folder_id,parent_id,level,title,summary,through_message_id,version,updated_at_ms FROM memory_summary_nodes WHERE agent_id=?1 AND folder_id=?2 AND retention_class IN ('hot','warm') ORDER BY level DESC,updated_at_ms DESC,id LIMIT 1",
                         params![agent_id, folder_id],
                         row_summary_node,
                     )
@@ -364,6 +558,86 @@ pub(super) fn insert_task_episode(
             title: &title,
             summary: &body,
             started_at_ms,
+            ended_at_ms: now,
+            through_message_id: None,
+        },
+    )
+}
+
+/// Memory M016: one deterministic episode for a completed bot wake.
+///
+/// The episode is written in the wake's terminal transaction, so a crash leaves
+/// either the old wake with no episode or the new state with exactly one. The
+/// id is keyed by `(root agent, wake id)` through `insert_agent_episode`, which
+/// makes a retry idempotent.
+pub(super) fn insert_bot_wake_episode(
+    transaction: &Transaction<'_>,
+    wake_id: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let wake = transaction
+        .query_row(
+            "SELECT bot_id,trigger,reason,state,started_at_ms,created_at_ms,run_id
+             FROM bot_wakes WHERE id=?1",
+            [wake_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((bot_id, trigger, reason, state, started_at_ms, created_at_ms, run_id)) = wake else {
+        return Ok(false);
+    };
+    if state != "completed" {
+        return Ok(false);
+    }
+    let agent_id: Option<String> = transaction
+        .query_row(
+            "SELECT id FROM agents WHERE bot_id=?1 AND kind='main'
+                AND parent_agent_id IS NULL AND lifetime='persistent'
+                AND state='active' AND superseded_by IS NULL
+             ORDER BY created_at_ms,id LIMIT 1",
+            [&bot_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(agent_id) = agent_id else {
+        return Ok(false);
+    };
+    let tokens: i64 = transaction
+        .query_row(
+            "SELECT COALESCE(SUM(input_tokens+output_tokens),0)
+             FROM bot_usage_calls WHERE run_id=?1",
+            [run_id.as_deref().unwrap_or("")],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    let title = format!("Wake: {}", bounded_text(reason.trim(), 180));
+    let summary = format!(
+        "Wake completed. Trigger: {}. Reason: {}. Outcome: {}. Tools: not recorded. Tokens: {}.",
+        bounded_text(trigger.trim(), 40),
+        bounded_text(reason.trim(), 600),
+        state,
+        tokens
+    );
+    insert_agent_episode(
+        transaction,
+        AgentEpisodeInput {
+            agent_id: &agent_id,
+            source: "wake",
+            source_id: wake_id,
+            group_id: None,
+            title: &title,
+            summary: &summary,
+            started_at_ms: started_at_ms.unwrap_or(created_at_ms),
             ended_at_ms: now,
             through_message_id: None,
         },

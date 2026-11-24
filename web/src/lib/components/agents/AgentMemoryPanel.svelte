@@ -1,8 +1,11 @@
 <script lang="ts">
-  import { getAgentMemory, type AgentMemoryBundle } from '../../api';
+  import { getAgentMemory, getAgentPlaybooks, type AgentMemoryBundle, type AgentPlaybook } from '../../api';
 
   let { agentId, viewerAgentId, idPrefix = 'agent-memory' }: { agentId: string; viewerAgentId: string; idPrefix?: string } = $props();
   let memory = $state<AgentMemoryBundle | null>(null);
+  let playbooks = $state<AgentPlaybook[]>([]);
+  let playbookView = $state<'current' | 'history' | 'all'>('current');
+  let visiblePlaybooks = $derived(playbooks.filter(item => playbookView === 'all' || (playbookView === 'history' ? ['retired', 'superseded'].includes(item.status) : ['draft', 'active'].includes(item.status))));
   let loading = $state(true);
   let error = $state('');
 
@@ -11,10 +14,11 @@
     const viewer = viewerAgentId;
     let current = true;
     memory = null;
+    playbooks = [];
     loading = true;
     error = '';
-    void getAgentMemory(subject, viewer).then(value => {
-      if (current) memory = value;
+    void Promise.all([getAgentMemory(subject, viewer), getAgentPlaybooks(subject, viewer)]).then(([value, rows]) => {
+      if (current) { memory = value; playbooks = rows; }
     }).catch(cause => {
       if (current) error = cause instanceof Error ? cause.message : 'Agent memory could not be loaded.';
     }).finally(() => {
@@ -50,6 +54,29 @@
         <ul>{#each memory.nodes as node (node.id)}<li><strong>{node.title}</strong><span>Level {node.level} · v{node.version}</span><p>{node.summary}</p></li>{/each}</ul>
       {:else}<p class="memory-empty">No summary nodes.</p>{/if}
     </section>
+    <section class="memory-group" aria-labelledby={idPrefix + '-playbooks-heading'}>
+      <h3 id={idPrefix + '-playbooks-heading'}>Playbooks</h3>
+      <p class="memory-empty">Text-only reference data. Procedures may be stale and never grant tools or permissions.</p>
+      <label class="playbook-filter" for={idPrefix + '-playbook-filter'}>Show
+        <select id={idPrefix + '-playbook-filter'} bind:value={playbookView}>
+          <option value="current">Active and drafts</option>
+          <option value="history">Retired and superseded</option>
+          <option value="all">All statuses</option>
+        </select>
+      </label>
+      {#if visiblePlaybooks.length}
+        <ul>{#each visiblePlaybooks as playbook (playbook.id)}
+          <li class="playbook-card">
+            <strong>{playbook.name}</strong> <span>v{playbook.version} · {playbook.status}</span>
+            <p>{playbook.goal}</p>
+            {#if playbook.status === 'draft'}<p class="playbook-draft">Not yet admitted — not available for retrieval.</p>{/if}
+            <p>Successes: {playbook.success_count} · Failures: {playbook.failure_count} · Last verified: {playbook.last_verified_at_ms ?? 'Never'}</p>
+            {#if playbook.evidence.length}<p>Evidence: {playbook.evidence.map(item => item.kind + ':' + item.id).join(', ')}</p>{/if}
+            {#if Object.keys(playbook.replay_result ?? {}).length}<details><summary>Replay result</summary><pre>{JSON.stringify(playbook.replay_result, null, 2)}</pre></details>{:else}<p class="memory-empty">No replay result.</p>{/if}
+          </li>
+        {/each}</ul>
+      {:else}<p class="memory-empty">No playbooks in this view.</p>{/if}
+    </section>
   {/if}
 </section>
 
@@ -61,4 +88,8 @@
   .agent-memory ul { display: grid; gap: .65rem; padding-left: 1.2rem; }
   .agent-memory li p { margin: .25rem 0; overflow-wrap: anywhere; }
   .agent-memory li span, .memory-scope, .memory-empty { color: var(--muted); }
+  .playbook-filter { display: flex; align-items: center; gap: .5rem; margin: .75rem 0; }
+  .playbook-card { padding: .65rem; border: 1px solid var(--border, #d5d5d5); border-radius: .5rem; }
+  .playbook-card pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .playbook-draft { font-weight: 600; }
 </style>

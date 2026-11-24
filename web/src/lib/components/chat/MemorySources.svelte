@@ -10,15 +10,25 @@
     summarySourceNote
   } from '../../memory';
 
-  let { items, projectChat = false }: { items: MemorySourceRef[]; projectChat?: boolean } = $props();
+  let { items, projectChat = false, botChat = false }: { items: MemorySourceRef[]; projectChat?: boolean; botChat?: boolean } = $props();
 
   const memoryCount = $derived(items.filter(item => !isSummarySource(item)).length);
+  const botMemoryCount = $derived(items.filter(item => !isSummarySource(item) && item.scope === 'project').length);
+  const ownerMemoryCount = $derived(items.filter(item => !isSummarySource(item) && item.scope === 'global').length);
   const summaryCount = $derived(items.filter(isSummarySource).length);
+  const memoryLabel = $derived(
+    botChat && botMemoryCount + ownerMemoryCount === memoryCount
+      ? [
+          botMemoryCount ? String(botMemoryCount) + ' bot' : '',
+          ownerMemoryCount ? String(ownerMemoryCount) + ' owner' : ''
+        ].filter(Boolean).join(', ')
+      : memoryCount ? `${memoryCount} ${memoryCount === 1 ? 'memory' : 'memories'}` : ''
+  );
   const countLabel = $derived([
-    memoryCount ? `${memoryCount} ${memoryCount === 1 ? 'memory' : 'memories'}` : '',
+    memoryLabel,
     summaryCount ? `${summaryCount} ${summaryCount === 1 ? 'summary' : 'summaries'}` : ''
   ].filter(Boolean).join(' and '));
-  const inheritedGlobal = $derived(projectChat && hasInheritedGlobalSources(items));
+  const inheritedGlobal = $derived(projectChat && !botChat && hasInheritedGlobalSources(items));
   const includesSummary = $derived(hasSummarySources(items));
 </script>
 
@@ -36,7 +46,13 @@
         <li class:memory-disclosure-summary={isSummarySource(item)}>
           <span class="memory-disclosure-title">{item.title}</span>
           <span class="badge" class:badge--accent={isSummarySource(item)}>{memorySourceKindLabel(item)}</span>
-          <span class="hint">{memorySourceScopeLabel(item)}</span>
+          <span class="hint">
+            {botChat && item.scope === 'project'
+              ? 'Bot memory'
+              : botChat && item.scope === 'global'
+                ? 'Owner context'
+                : memorySourceScopeLabel(item)}
+          </span>
         </li>
       {/each}
     </ul>

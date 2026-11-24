@@ -117,13 +117,15 @@ fn every_production_method_and_path_matches_the_classified_route_table() {
     let actual: BTreeSet<_> = production_routes().into_iter().collect();
     assert_eq!(
         actual.len(),
-        219,
+        239,
         "production route-method pairs must stay explicitly inventoried"
     );
     assert_eq!(expected.len(), table.routes.len());
-    assert_eq!(
-        expected, actual,
-        "app() routes changed without updating the contract table"
+    let unlisted: Vec<_> = actual.difference(&expected).cloned().collect();
+    let stale: Vec<_> = expected.difference(&actual).cloned().collect();
+    assert!(
+        unlisted.is_empty() && stale.is_empty(),
+        "app() routes changed without updating the contract table; unlisted: {unlisted:?}; stale: {stale:?}"
     );
     assert_eq!(
         table
@@ -132,7 +134,7 @@ fn every_production_method_and_path_matches_the_classified_route_table() {
             .map(|route| route.path.as_str())
             .collect::<std::collections::BTreeSet<_>>()
             .len(),
-        176
+        191
     );
 
     assert!(

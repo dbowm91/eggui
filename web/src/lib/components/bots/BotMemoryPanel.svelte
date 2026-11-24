@@ -9,9 +9,12 @@
     dreamBlockedExplanation,
     messageIdPrefix
   } from '../../bots-state.svelte';
-  import { formatAbsoluteTimestamp } from '../../format';
+  import { formatAbsoluteTimestamp, formatBytes } from '../../format';
+  import type { BotMemoryEpisode, BotMemoryPolicy } from '../../api';
+  import { botMemoryEpisodes, botMemoryPolicy } from '../../api';
   import Button from '../ui/Button.svelte';
   import BotMemoryProposals from './BotMemoryProposals.svelte';
+  import BotMemoryHarness from './BotMemoryHarness.svelte';
 
   // Bots M004: the Settings memory panel. Continuity, the dream schedule and the
   // rolling-summary diagnostics are internal context for the bot's runs; none of
@@ -23,8 +26,18 @@
   let open = $state(false);
   // svelte-ignore state_referenced_locally
   let dreamHourDraft = $state<number | undefined>(botDreamHour(bot));
+  // svelte-ignore state_referenced_locally
+  let ownerContextEnabled = $state(bot.owner_context_enabled ?? true);
+  let retention = $state<'all' | 'hot' | 'warm' | 'cold' | 'archive'>('all');
+  let episodes = $state<BotMemoryEpisode[]>([]);
+  let episodeCounts = $state<Record<string, number>>({});
+  let nodeCounts = $state<Record<string, number>>({});
+  let memoryPolicy = $state<BotMemoryPolicy | null>(null);
+  let retentionLoading = $state(false);
+  let retentionError = $state('');
 
   const bodyId = $derived(`bot-memory-body-${bot.id}`);
+  const ownerContextDescriptionId = $derived(`bot-memory-owner-context-help-${bot.id}`);
   const noteHeadingId = $derived(`bot-memory-note-title-${bot.id}`);
   const blockedExplanation = $derived(dreamBlockedExplanation(bot));
   const busy = $derived(app.botActionBusy === bot.id);
@@ -87,6 +100,8 @@
     void app.loadBotContinuity(bot.id);
     // Bots M013: the review queue loads beside the note.
     void app.loadMemoryProposals(bot.id, app.memoryProposalStatus(bot.id));
+    // Memory M016: episodes and retention load with the panel.
+    void loadRetention();
   }
 
   async function dreamNow() {
@@ -100,6 +115,38 @@
     const saved = await app.setBotDreamHour(bot.id, dreamHourDraft);
     // A refusal never writes optimistically: the field returns to the stored hour.
     if (!saved) dreamHourDraft = botDreamHour(bot);
+  }
+
+  async function loadRetention() {
+    retentionLoading = true;
+    retentionError = '';
+    try {
+      const [list, policy] = await Promise.all([
+        botMemoryEpisodes(bot.id, retention),
+        botMemoryPolicy(bot.id)
+      ]);
+      episodes = list.episodes;
+      episodeCounts = list.counts;
+      nodeCounts = list.node_counts;
+      memoryPolicy = policy;
+    } catch (cause) {
+      retentionError = cause instanceof Error ? cause.message : 'Retention could not be loaded.';
+    } finally {
+      retentionLoading = false;
+    }
+  }
+
+  async function setRetention(event: Event) {
+    retention = (event.currentTarget as HTMLSelectElement).value as typeof retention;
+    await loadRetention();
+  }
+
+  async function saveOwnerContext(event: Event) {
+    const enabled = (event.currentTarget as HTMLInputElement).checked;
+    ownerContextEnabled = enabled;
+    const saved = await app.setBotOwnerContextEnabled(bot.id, enabled);
+    // Keep the stored value visible after a refused update.
+    if (!saved) ownerContextEnabled = bot.owner_context_enabled ?? true;
   }
 </script>
 
@@ -168,6 +215,69 @@
         {/if}
       </div>
 
+      <div class="bot-memory-owner-context">
+        <label class="check-row">
+          <input
+            type="checkbox"
+            aria-label="Owner context for {bot.name}"
+            aria-describedby={ownerContextDescriptionId}
+            checked={ownerContextEnabled}
+            disabled={busy}
+            onchange={(event) => void saveOwnerContext(event)}
+          />
+          <span>Owner context</span>
+        </label>
+        <p class="hint" id={ownerContextDescriptionId}>
+          The bot can read your global memory as reference. It cannot change it.
+        </p>
+      </div>
+
+      <div class="bot-memory-retention">
+        <h5>Retention</h5>
+        {#if retentionLoading}
+          <p class="hint">Loading episodes…</p>
+        {:else if retentionError}
+          <p class="error-text" role="alert">{retentionError}</p>
+        {:else}
+          {#if memoryPolicy}
+            <p class="hint">
+              Quotas: {memoryPolicy.quota_items} items · {memoryPolicy.quota_episodes} episodes ·
+              {memoryPolicy.quota_nodes} nodes · {formatBytes(memoryPolicy.quota_bytes)}.
+              Warm {memoryPolicy.warm_episode_days}d · cold {memoryPolicy.cold_episode_days}d.
+            </p>
+          {/if}
+          <p class="hint">
+            Episodes: {episodeCounts.hot ?? 0} hot · {episodeCounts.warm ?? 0} warm ·
+            {episodeCounts.cold ?? 0} cold · {episodeCounts.archive ?? 0} archive.
+            Nodes: {nodeCounts.hot ?? 0} hot · {nodeCounts.warm ?? 0} warm ·
+            {nodeCounts.cold ?? 0} cold · {nodeCounts.archive ?? 0} archive.
+          </p>
+          <label class="field">
+            <span>Episode class</span>
+            <select class="input" value={retention} onchange={(event) => void setRetention(event)}>
+              <option value="all">All</option>
+              <option value="hot">Hot</option>
+              <option value="warm">Warm</option>
+              <option value="cold">Cold</option>
+              <option value="archive">Archive</option>
+            </select>
+          </label>
+          {#if episodes.length}
+            <ul class="bot-memory-episodes">
+              {#each episodes as episode (episode.id)}
+                <li>
+                  <span class="badge">{episode.retention_class}</span>
+                  <strong>{episode.title}</strong>
+                  <span class="hint">{episode.source}</span>
+                </li>
+              {/each}
+            </ul>
+          {:else}
+            <p class="hint">No episodes in this class.</p>
+          {/if}
+        {/if}
+      </div>
+
       <form class="bot-memory-form" onsubmit={(event) => void saveDreamHour(event)} novalidate>
         <label class="field">
           <span>Dream hour (local time)</span>
@@ -222,6 +332,7 @@
         </p>
       </div>
 
+      <BotMemoryHarness {bot} />
       <BotMemoryProposals {bot} />
     </div>
   {/if}
@@ -328,6 +439,14 @@
     align-items: center;
     gap: 4px 10px;
     min-width: 0;
+  }
+
+  .bot-memory-retention { display: grid; gap: 6px; border-top: 1px solid var(--border); padding-top: 8px; }
+  .bot-memory-retention h5 { margin: 0; font-size: 12px; }
+  .bot-memory-episodes { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+  .bot-memory-episodes li { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; font-size: 12px; }
+  .bot-memory-owner-context .hint {
+    margin: 3px 0 0;
   }
 
   .bot-memory-blocked {

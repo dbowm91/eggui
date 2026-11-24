@@ -30,7 +30,10 @@
     continuity: 'Continuity note',
     outcomes: 'Recent outcomes',
     tail: 'Recent tail',
-    memory: 'Memory'
+    memory: 'Memory',
+    bot_memory: 'Bot memory',
+    procedures: 'Procedures',
+    owner_context: 'Owner context'
   };
 
   // Bots M012: a wake composes a different shape than an owner turn — it
@@ -298,6 +301,7 @@
                     <li>
                       <span class="bot-context-memory-title">{item.title}</span>
                       <span class="hint">{item.kind}</span>
+                      <span class="badge">{item.channel === 'bot' ? 'Bot memory' : 'Owner context'}</span>
                     </li>
                   {/each}
                 </ul>

@@ -1895,6 +1895,75 @@ pub struct AgentMemoryBundle {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PlaybookEvidenceRef {
+    pub kind: String,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentPlaybook {
+    pub id: String,
+    pub agent_id: String,
+    pub folder_id: String,
+    pub name: String,
+    pub goal: String,
+    pub preconditions: Vec<String>,
+    pub steps: Vec<String>,
+    pub evidence: Vec<PlaybookEvidenceRef>,
+    pub version: f64,
+    pub status: String,
+    pub success_count: f64,
+    pub failure_count: f64,
+    pub last_verified_at_ms: Option<f64>,
+    pub superseded_by: Option<String>,
+    pub replay_result: serde_json::Value,
+    pub created_at_ms: f64,
+    pub updated_at_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct NewAgentPlaybook {
+    pub name: String,
+    pub goal: String,
+    pub preconditions: Vec<String>,
+    pub steps: Vec<String>,
+    pub evidence: Vec<PlaybookEvidenceRef>,
+    pub creator_agent_id: Option<String>,
+    pub run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PlaybookAdmission {
+    pub playbook: AgentPlaybook,
+    pub admitted: bool,
+    pub reason: String,
+    pub step_coverage: f64,
+    pub fixture_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PlaybookRun {
+    pub id: String,
+    pub playbook_id: String,
+    pub run_id: Option<String>,
+    pub episode_id: Option<String>,
+    pub outcome: String,
+    pub evidence: Vec<PlaybookEvidenceRef>,
+    pub created_at_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PlaybookPromotionProposal {
+    pub id: String,
+    pub playbook_id: String,
+    pub from_agent_id: Option<String>,
+    pub to_agent_id: Option<String>,
+    pub destination: String,
+    pub status: String,
+    pub created_at_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ActiveAgentGroup {
     pub id: String,
     pub title: String,
@@ -2602,6 +2671,7 @@ pub struct BotRecord {
     pub color: String,
     pub conversation_id: String,
     pub folder_id: String,
+    pub owner_context_enabled: bool,
     #[serde(default)]
     #[schemars(required)]
     pub instructions: Option<String>,
@@ -2715,6 +2785,12 @@ pub enum BotContextSectionName {
     Tail,
     #[serde(rename = "memory")]
     Memory,
+    #[serde(rename = "bot_memory")]
+    BotMemory,
+    #[serde(rename = "procedures")]
+    Procedures,
+    #[serde(rename = "owner_context")]
+    OwnerContext,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2734,11 +2810,20 @@ pub enum BotContextPreviewContextProfile {
     Wake,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+pub enum BotContextMemoryChannel {
+    #[serde(rename = "bot")]
+    Bot,
+    #[serde(rename = "owner")]
+    Owner,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BotContextPreviewMemoryItemsItem {
     pub id: String,
     pub title: String,
     pub kind: String,
+    pub channel: BotContextMemoryChannel,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2778,6 +2863,8 @@ pub struct BotPatch {
     pub model_connection_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_context_enabled: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

@@ -898,6 +898,22 @@ class BotsState {
     }
   }
 
+  /** Bots M015: update the read-only owner context channel without changing memory rows. */
+  async setOwnerContextEnabled(id: string, enabled: boolean): Promise<boolean> {
+    this.actionBusy = id;
+    try {
+      await patchBot(id, { owner_context_enabled: enabled ? 1 : 0 });
+      await this.load();
+      toasts.success('Owner context ' + (enabled ? 'enabled' : 'disabled') + '.');
+      return true;
+    } catch (cause) {
+      toasts.error(messageOf(cause, 'Owner context could not be updated.'));
+      return false;
+    } finally {
+      this.actionBusy = '';
+    }
+  }
+
   /**
    * Bots M010: persist the explicit provider pair. The server owns the both-or-
    * neither and connection-exists rules, so its `invalid_model_binding` or

@@ -20,6 +20,7 @@ import type { BotCapabilitySummary, BotMcpCapabilities as BotMcpState, BotRecord
 function bot(): BotRecord {
   return {
     id: 'b1', name: 'Ada', icon: 'sparkles', color: 'slate', conversation_id: 'conv-b1', folder_id: 'folder-b1',
+    owner_context_enabled: true,
     instructions: null, onboarding: 'complete', state: 'active', pause_reason: null, created_at_ms: 1, updated_at_ms: 1,
     retired_at_ms: null, unread_count: 0, last_activity_at_ms: null, daily_token_budget: 500_000_000,
     temp_budget_extra: 0, temp_budget_until_ms: null, usage_today: 0, allowance_today: 500_000_000,

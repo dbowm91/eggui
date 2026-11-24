@@ -140,6 +140,19 @@ question stays in agent_messages for its parent. The root Team context section
 is bounded to 4 KiB and eight agents, showing state, active group, spend, unread
 messages and one owner-queue reason per agent.
 
+## Harness engineer lead (M019)
+
+A bot with memory-harness development enabled owns one standing `Memory
+harness` task group, one persistent `Harness engineer` lead and one work item
+per experiment. The lead receives a bounded, read-only decision log and cannot
+change the root's profile directly; the runtime applies only a passing,
+revalidated M018 configuration candidate automatically. The log tool is granted
+only to this direct-child lead and the bot's root. The current evaluation uses
+a synthetic provider-free held-out ranking fixture, not production failure-log
+evidence or a full M017 replay. The group follows the development pause state
+and resumes only on a compatible model key. No new scheduler, queue or shared
+memory is added.
+
 ## Retention
 
 An ephemeral agent is archived after it reports. Its transcript and messages are
@@ -173,3 +186,11 @@ specialist store cannot crowd the deterministic tail out. The owner oversight
 route is read-only and permits the subject or the root to inspect descendants;
 its recency list is not the prompt, and it does not inject descendant memory
 into the root's own prompt.
+
+M020 adds text-only, versioned playbooks to the same per-agent ownership model.
+Only an agent's own active playbooks can enter its bounded Procedures context;
+there is no sibling or team retrieval. Drafts require a deterministic check
+against stored, verified outcomes before retrieval. The current check measures
+step coverage in stored task evidence; it does not execute steps or run a
+candidate-versus-baseline replay. Superseded and retired versions remain
+readable, and promotion creates an explicit proposal rather than copying data.

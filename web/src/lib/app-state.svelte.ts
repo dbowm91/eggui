@@ -2971,6 +2971,11 @@ class AppState {
     return botsState.setDreamHour(id, hour);
   }
 
+  /** Bots M015: toggle the bot's read-only owner-global context channel. */
+  async setBotOwnerContextEnabled(id: string, enabled: boolean): Promise<boolean> {
+    return botsState.setOwnerContextEnabled(id, enabled);
+  }
+
   /** Bots M008: load the composed context the bot's next turn will use. */
   async loadBotContextPreview(
     id: string,

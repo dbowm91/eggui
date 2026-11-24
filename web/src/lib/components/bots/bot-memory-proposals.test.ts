@@ -21,6 +21,7 @@ import type { BotRecord, MemoryProposal } from '../../api';
 function bot(overrides: Partial<BotRecord> = {}): BotRecord {
   return {
     id: 'b1',
+    owner_context_enabled: true,
     name: 'Ada',
     icon: 'sparkles',
     color: 'slate',

@@ -58,6 +58,7 @@ function bot(overrides: Partial<BotRecord> = {}): BotRecord {
     color: 'slate',
     conversation_id: 'conv-b1',
     folder_id: 'folder-b1',
+    owner_context_enabled: true,
     instructions: null,
     onboarding: 'complete',
     state: 'active',
@@ -121,11 +122,12 @@ function preview(overrides: Partial<BotContextPreview> = {}): BotContextPreview 
       { section: 'summary', bytes: 2_048, cap_bytes: 8_192, truncated: false, detail: 'Summary.' },
       { section: 'tail', bytes: 8_192, cap_bytes: 65_536, truncated: true, detail: 'Tail cut.' },
       { section: 'continuity', bytes: 1_024, cap_bytes: 8_192, truncated: false, detail: 'Note.' },
-      { section: 'memory', bytes: 3_072, cap_bytes: 12_288, truncated: false, detail: 'One item.' }
+      { section: 'bot_memory', bytes: 2_560, cap_bytes: 10_240, truncated: false, detail: 'One bot item.' },
+      { section: 'owner_context', bytes: 512, cap_bytes: 2_048, truncated: false, detail: 'One owner item.' }
     ],
     summary_version: 2,
     continuity_version: 3,
-    memory_items: [{ id: 'm1', title: 'Keep notes short', kind: 'preference' }],
+    memory_items: [{ id: 'm1', title: 'Keep notes short', kind: 'preference', channel: 'bot' }],
     tail_messages: 80,
     ...overrides
   };

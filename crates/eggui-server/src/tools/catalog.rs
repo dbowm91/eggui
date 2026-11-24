@@ -665,6 +665,18 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
     },
     ToolSpec {
+        id: "memory_harness_log",
+        name: "Memory harness decision log",
+        description: "Read bounded, read-only decisions from this bot's memory harness development.",
+        category: ToolCategory::Memory,
+        capability: CapabilityClass::Read,
+        surfaces: SurfaceMask::AGENT,
+        default_enabled: true,
+        requirements: &[Requirement::AgentIdentity],
+        managed_by: None,
+        family_prefix: None,
+    },
+    ToolSpec {
         id: "delegate_agent",
         name: "Delegate work",
         description: "Delegate one bounded work item to a child agent.",
@@ -763,7 +775,7 @@ pub const CATALOG: &[ToolSpec] = &[
     ToolSpec {
         id: "memory_remember",
         name: "Remember task evidence",
-        description: "Store a bounded evidence-backed note in agent quarantine.",
+        description: "Store one evidence-backed note in your own agent scope; it is active under bot autonomy and quarantined for review otherwise.",
         category: ToolCategory::Memory,
         capability: CapabilityClass::Write,
         surfaces: SurfaceMask::AGENT,

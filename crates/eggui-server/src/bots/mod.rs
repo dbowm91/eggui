@@ -25,6 +25,8 @@ pub(crate) mod compaction;
 pub(crate) mod context;
 pub(crate) mod dream;
 pub(crate) mod mcp;
+pub(crate) mod memory_harness;
+pub(crate) mod memory_harness_development;
 pub(crate) mod wakes;
 
 pub(crate) use budget::LocalDay;
@@ -48,6 +50,18 @@ pub(crate) async fn maintain(state: &AppState) {
     // Bots M011: deterministic checks run after the dream pass, at most two per
     // pass, and pocket their wake in the same queue as every other trigger.
     checks::run_due(state).await;
+    // Memory M016: one bounded rollup/quota pass per active bot. It demotes,
+    // never deletes, and a failure is recorded by the store without failing
+    // the rest of the maintenance pass.
+    if let Ok(bots) = state.store.list_bots().await {
+        for bot in bots.into_iter().filter(|bot| bot.state == "active") {
+            let _ = state
+                .store
+                .run_bot_memory_maintenance(bot.id.clone(), now_ms())
+                .await;
+            memory_harness_development::maintain(state, &bot).await;
+        }
+    }
 }
 
 fn bot_not_found() -> Response {
@@ -336,6 +350,9 @@ pub(crate) struct PatchBotRequest {
     /// Wake pacing: the owner may lower the daily wake ceiling to 1..=288.
     #[serde(default)]
     pub wake_cap_per_day: Option<i64>,
+    /// Bots M015: strict integer switch for owner-global reference context.
+    #[serde(default)]
+    pub owner_context_enabled: Option<i64>,
     /// Bots M010: the explicit model binding a wake uses. Three-state like
     /// `instructions`: absent leaves the pair alone, JSON `null` clears both
     /// columns, and a string writes the pair. A half pair is refused before
@@ -360,13 +377,14 @@ pub(crate) async fn patch_bot(
         && input.temp_budget_extra.is_none()
         && input.dream_hour.is_none()
         && input.wake_cap_per_day.is_none()
+        && input.owner_context_enabled.is_none()
         && input.model_connection_id.is_none()
         && input.model_id.is_none()
     {
         return api_error(
             StatusCode::BAD_REQUEST,
             "empty_bot_patch",
-            "Provide name, icon, color, instructions, daily_token_budget, temp_budget_extra, dream_hour, wake_cap_per_day, model_connection_id, and/or model_id to update.",
+            "Provide name, icon, color, instructions, daily_token_budget, temp_budget_extra, dream_hour, wake_cap_per_day, owner_context_enabled, model_connection_id, and/or model_id to update.",
         );
     }
     if input
@@ -377,6 +395,16 @@ pub(crate) async fn patch_bot(
             StatusCode::BAD_REQUEST,
             "invalid_dream_hour",
             eggui_store::BOT_DREAM_HOUR_INVALID,
+        );
+    }
+    if input
+        .owner_context_enabled
+        .is_some_and(|value| !(0..=1).contains(&value))
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_owner_context_enabled",
+            "owner_context_enabled must be 0 or 1.",
         );
     }
     if let Some(value) = input.daily_token_budget
@@ -476,6 +504,7 @@ pub(crate) async fn patch_bot(
             budget_patch,
             input.dream_hour,
             input.wake_cap_per_day,
+            input.owner_context_enabled.map(|value| value == 1),
         )
         .await
     {
@@ -924,6 +953,146 @@ pub(crate) async fn bot_continuity(
         "summary_through_message_id": bot.summary_through_message_id,
     }))
     .into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct MemoryEpisodesQuery {
+    #[serde(default)]
+    pub retention: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// `GET /api/v1/bots/{id}/memory-episodes?retention=all|hot|warm|cold|archive`
+pub(crate) async fn bot_memory_episodes_route(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<MemoryEpisodesQuery>,
+) -> Response {
+    let retention = match query.retention.as_deref() {
+        None | Some("") | Some("all") => None,
+        Some("hot" | "warm" | "cold" | "archive") => query.retention.clone(),
+        Some(_) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_retention",
+                "retention must be all, hot, warm, cold or archive.",
+            );
+        }
+    };
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    match state.store.get_bot(id.clone()).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return bot_not_found(),
+        Err(_) => return store_error(),
+    }
+    let episodes = match state
+        .store
+        .bot_memory_episodes(id.clone(), retention, limit)
+        .await
+    {
+        Ok(episodes) => episodes,
+        Err(_) => return store_error(),
+    };
+    let (counts, node_counts) = match state.store.bot_memory_retention_counts(id).await {
+        Ok(counts) => counts,
+        Err(_) => return store_error(),
+    };
+    Json(serde_json::json!({
+        "episodes": episodes,
+        "counts": counts,
+        "node_counts": node_counts,
+    }))
+    .into_response()
+}
+
+/// `GET /api/v1/bots/{id}/memory-policy` — quotas and retention for one bot.
+pub(crate) async fn bot_memory_policy_route(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.store.get_bot(id.clone()).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return bot_not_found(),
+        Err(_) => return store_error(),
+    }
+    match state.store.bot_memory_policy(id).await {
+        Ok(policy) => Json(policy).into_response(),
+        Err(_) => store_error(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct PatchBotMemoryPolicyRequest {
+    #[serde(default)]
+    pub quota_items: Option<i64>,
+    #[serde(default)]
+    pub quota_episodes: Option<i64>,
+    #[serde(default)]
+    pub quota_nodes: Option<i64>,
+    #[serde(default)]
+    pub quota_bytes: Option<i64>,
+    #[serde(default)]
+    pub warm_episode_days: Option<i64>,
+    #[serde(default)]
+    pub cold_episode_days: Option<i64>,
+}
+
+/// `PATCH /api/v1/bots/{id}/memory-policy` — bounded quota/retention edit.
+pub(crate) async fn patch_bot_memory_policy_route(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(input): Json<PatchBotMemoryPolicyRequest>,
+) -> Response {
+    let mut policy = match state.store.bot_memory_policy(id.clone()).await {
+        Ok(policy) => policy,
+        Err(_) => return store_error(),
+    };
+    if let Some(value) = input.quota_items {
+        policy.quota_items = value;
+    }
+    if let Some(value) = input.quota_episodes {
+        policy.quota_episodes = value;
+    }
+    if let Some(value) = input.quota_nodes {
+        policy.quota_nodes = value;
+    }
+    if let Some(value) = input.quota_bytes {
+        policy.quota_bytes = value;
+    }
+    if let Some(value) = input.warm_episode_days {
+        policy.warm_episode_days = value;
+    }
+    if let Some(value) = input.cold_episode_days {
+        policy.cold_episode_days = value;
+    }
+    let valid = policy.quota_items > 0
+        && policy.quota_items <= 1_000_000
+        && policy.quota_episodes > 0
+        && policy.quota_episodes <= 10_000_000
+        && policy.quota_nodes > 0
+        && policy.quota_nodes <= 1_000_000
+        && policy.quota_bytes > 0
+        && policy.quota_bytes <= 1_073_741_824
+        && policy.warm_episode_days > 0
+        && policy.warm_episode_days <= 3_650
+        && policy.cold_episode_days >= policy.warm_episode_days
+        && policy.cold_episode_days <= 3_650;
+    if !valid {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_memory_policy",
+            "Quotas must be positive, retention days must be 1..3650, and cold must be at least warm.",
+        );
+    }
+    match state.store.set_bot_memory_policy(policy).await {
+        Ok(policy) => Json(policy).into_response(),
+        Err(_) => api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_memory_policy",
+            "The memory policy could not be stored.",
+        ),
+    }
 }
 
 /// `GET /api/v1/bots/{id}/memory-proposals?status=pending` — the owner's review

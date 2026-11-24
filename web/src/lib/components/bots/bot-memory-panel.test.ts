@@ -7,6 +7,8 @@ vi.mock('../../api', async importOriginal => {
     ...actual,
     bots: vi.fn(),
     botContinuity: vi.fn(),
+    botMemoryEpisodes: vi.fn(),
+    botMemoryPolicy: vi.fn(),
     dreamBot: vi.fn(),
     patchBot: vi.fn()
   };
@@ -27,6 +29,7 @@ import type { BotContinuity, BotRecord, BotWakeRecord } from '../../api';
 function bot(overrides: Partial<BotRecord> = {}): BotRecord {
   return {
     id: 'b1',
+    owner_context_enabled: true,
     name: 'Ada',
     icon: 'sparkles',
     color: 'slate',
@@ -94,6 +97,11 @@ async function openPanel(row: BotRecord = bot()) {
 beforeEach(() => {
   vi.mocked(api.bots).mockResolvedValue([]);
   vi.mocked(api.botContinuity).mockResolvedValue(continuity());
+  vi.mocked(api.botMemoryEpisodes).mockResolvedValue({ episodes: [], counts: {}, node_counts: {} });
+  vi.mocked(api.botMemoryPolicy).mockResolvedValue({
+    bot_id: 'b1', quota_items: 5000, quota_episodes: 20000, quota_nodes: 2000,
+    quota_bytes: 52428800, warm_episode_days: 90, cold_episode_days: 365, updated_at_ms: 0
+  });
   vi.mocked(api.dreamBot).mockResolvedValue(wake());
   vi.mocked(api.patchBot).mockResolvedValue(bot({ dream_hour: 5 }));
   botsState.bots = [];
@@ -244,6 +252,26 @@ describe('Settings bot memory panel', () => {
     const dreamNow = screen.getByRole('button', { name: 'Dream now for Ada' }) as HTMLButtonElement;
     expect(dreamNow.disabled).toBe(true);
     expect(screen.getByText(BOT_OUT_OF_BUDGET_EXPLANATION)).toBeTruthy();
+  });
+
+  it('shows episodes and filters them by retention class', async () => {
+    vi.mocked(api.botMemoryEpisodes).mockResolvedValue({
+      episodes: [
+        {
+          id: 'e1', title: 'Wake: nightly build', summary: 'Wake completed.',
+          source: 'wake', retention_class: 'warm', started_at_ms: 1, ended_at_ms: 2
+        }
+      ],
+      counts: { warm: 1 },
+      node_counts: { warm: 1 }
+    });
+    await openPanel();
+
+    expect(await screen.findByText('Wake: nightly build')).toBeTruthy();
+    const panel = screen.getByRole('region', { name: 'Memory for Ada' });
+    expect(panel.textContent).toContain('1 warm');
+    await fireEvent.change(screen.getByLabelText('Episode class'), { target: { value: 'cold' } });
+    await vi.waitFor(() => expect(api.botMemoryEpisodes).toHaveBeenCalledWith('b1', 'cold'));
   });
 
   it('requests a dream and refreshes the row and the continuity payload', async () => {

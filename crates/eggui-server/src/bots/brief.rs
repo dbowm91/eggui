@@ -10,6 +10,7 @@ use super::context::{
     ContextInputs, ContextProfile, OUTCOMES_MAX_LINES, WakeRecall, build_bot_context,
 };
 use crate::AppState;
+use crate::agents::MemoryWriteMode;
 
 /// The wake brief cap. The composed context is bounded to 68 KiB inside this,
 /// leaving room for identity, instructions, trigger, open loops and the rule.
@@ -39,10 +40,25 @@ const DREAM_MAX_BYTES: usize = 4_000;
 const OPEN_LOOPS_MAX_BYTES: usize = 1_200;
 /// The longest reason one outcome line carries.
 const OUTCOME_REASON_CHARS: usize = 120;
-const CLOSING_RULE: &str = "Do only what is due now. Then call bot_schedule_wake to schedule the next wake, or stop if there is nothing left to do. If this wake learned a durable fact, propose it with memory_propose; do not assume it is stored.";
+fn closing_rule(mode: MemoryWriteMode) -> &'static str {
+    match mode {
+        MemoryWriteMode::Active => {
+            "Do only what is due now. Then call bot_schedule_wake to schedule the next wake, or stop if there is nothing left to do. If this wake learned a durable fact, use memory_remember; it is stored active in your own memory without owner review."
+        }
+        MemoryWriteMode::Proposal => {
+            "Do only what is due now. Then call bot_schedule_wake to schedule the next wake, or stop if there is nothing left to do. If this wake learned a durable fact, use memory_propose; it is queued for owner review and is not stored until applied."
+        }
+        MemoryWriteMode::Quarantine => {
+            "Do only what is due now. Then call bot_schedule_wake to schedule the next wake, or stop if there is nothing left to do. If this wake learned a durable fact, use memory_remember; it is stored in quarantine for owner review."
+        }
+        MemoryWriteMode::None => {
+            "Do only what is due now. Then call bot_schedule_wake to schedule the next wake, or stop if there is nothing left to do. This run has no memory-write tool; do not claim a memory was stored."
+        }
+    }
+}
 const DREAM_INSTRUCTIONS: &str = "This is a dream cycle: reconcile your own memory, then refresh your continuity note. Work only from stored memory and this conversation — never invent a fact.
-- Consolidate duplicate facts. Deterministic consolidation also runs after this cycle, so do not create a second row for a fact you already hold. If two rows say the same thing, propose a merge with memory_propose.
-- When a newer fact contradicts an older one, propose the supersession with memory_propose and the exact quote from the conversation. The owner applies or rejects it. Do not claim you changed memory, and never overwrite or delete the older fact.
+- Consolidate duplicate facts. Deterministic consolidation also runs after this cycle, so do not create a second row for a fact you already hold. If two rows say the same thing, do not create a second row or claim a merge.
+- When a newer fact contradicts an older one, preserve the older row; follow the memory-write rule below and never claim an overwrite or deletion.
 - Refresh the continuity note with set_bot_continuity. Keep it short: what matters, the work still open, and what to do next. It is bounded to 8192 bytes and must not repeat the whole transcript.
 - Drop stale open loops from the continuity note. Keep a loop only while real work remains.
 - A note of 512 bytes or more may not be replaced by one smaller than half its size. That refusal protects against losing your goals in one bad rewrite. Set allow_shrink=true only when you are deliberately pruning loops that are genuinely done.
@@ -63,6 +79,8 @@ pub(crate) struct BriefContext {
     /// Memory M009: the snapshot of exactly the memory block inside `context`.
     /// The caller persists it as the wake run's authoritative record.
     pub memory_snapshot: MemorySnapshot,
+    /// The same identity/autonomy decision used to filter this run's tools.
+    pub memory_write_mode: MemoryWriteMode,
 }
 
 /// Build one wake brief, bounded to [`BOT_BRIEF_MAX_BYTES`], and the memory
@@ -123,6 +141,14 @@ pub(crate) async fn brief_context(
     )
     .await;
     let context = composed.rendered;
+    let memory_write_mode = match state
+        .store
+        .get_agent_for_conversation(bot.conversation_id.clone())
+        .await
+    {
+        Ok(Some(agent)) => crate::agents::memory_write_mode(state, &agent).await,
+        _ => MemoryWriteMode::None,
+    };
     BriefContext {
         identity: format!(
             "You are {}, the owner's bot. You are waking on your own; no owner message asked for this run.",
@@ -132,6 +158,7 @@ pub(crate) async fn brief_context(
         open_loops,
         context,
         memory_snapshot: composed.memory_snapshot,
+        memory_write_mode,
     }
 }
 
@@ -248,7 +275,7 @@ fn render_brief(context: &BriefContext, wake: &BotWakeRecord, remaining_today: i
         "\n\n## Budget\nRemaining token budget today: {remaining} tokens."
     ));
     brief.push_str("\n\n## Rule\n");
-    brief.push_str(CLOSING_RULE);
+    brief.push_str(closing_rule(context.memory_write_mode));
     truncate_bytes(&brief, BOT_BRIEF_MAX_BYTES)
 }
 
@@ -309,6 +336,7 @@ mod tests {
             color: "slate".into(),
             conversation_id: format!("conversation-{name}"),
             folder_id: format!("folder-{name}"),
+            owner_context_enabled: true,
             instructions,
             onboarding: "complete".into(),
             state: "active".into(),
@@ -414,6 +442,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn brief_names_the_memory_tool_and_outcome_selected_by_autonomy() {
+        let (_directory, state) = test_state().await;
+        let bot = state
+            .store
+            .create_bot(Some("Memory mode".into()))
+            .await
+            .unwrap();
+        state
+            .store
+            .set_bot_autonomous(bot.id.clone(), true)
+            .await
+            .unwrap();
+        let current = wake("wake-1", "queued", "standing", "Record the result.");
+        let (active, _) = build_bot_brief(
+            &state,
+            &bot,
+            &current,
+            1_000,
+            std::slice::from_ref(&current),
+        )
+        .await;
+        assert!(active.contains("memory_remember"));
+        assert!(active.contains("stored active in your own memory"));
+        assert!(!active.contains("memory_propose"));
+
+        state
+            .store
+            .set_bot_autonomous(bot.id.clone(), false)
+            .await
+            .unwrap();
+        let (reviewed, _) = build_bot_brief(
+            &state,
+            &bot,
+            &current,
+            1_000,
+            std::slice::from_ref(&current),
+        )
+        .await;
+        assert!(reviewed.contains("memory_propose"));
+        assert!(reviewed.contains("queued for owner review"));
+        assert!(!reviewed.contains("memory_remember"));
+    }
+
+    #[tokio::test]
     async fn a_dream_brief_instructs_reconciliation_and_continuity_without_inventing_facts() {
         let (_directory, state) = test_state().await;
         let bot = bot("Ada", None);
@@ -428,15 +500,14 @@ mod tests {
         .await;
         assert!(brief.contains("## Dreaming"));
         assert!(brief.contains("never invent a fact"));
-        // Bots M013: the dream proposes, the owner applies, and the brief must
-        // say so rather than telling the model to supersede directly.
-        assert!(brief.contains("propose the supersession with memory_propose"));
-        assert!(brief.contains("Do not claim you changed memory"));
+        // The dream never promises a write action that this run may not have.
+        assert!(brief.contains("preserve the older row"));
+        assert!(!brief.contains("propose the supersession with memory_propose"));
         assert!(!brief.contains("record the contradiction as a supersession"));
         assert!(brief.contains("set_bot_continuity"));
         assert!(brief.contains("Do not duplicate"));
         // The wake closing rule names the tool too, bounded to one sentence.
-        assert!(brief.contains("propose it with memory_propose"));
+        assert!(brief.contains("no memory-write tool"));
     }
 
     #[tokio::test]

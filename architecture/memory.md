@@ -534,6 +534,113 @@ vocabulary in its queries and cannot measure ranking quality in either
 direction. Live provider extraction quality, latency and cost remain unmeasured
 without a live smoke.
 
+## Owner context channel (Memory M015)
+
+A bot composes two labelled memory sections from one 12 KiB block. `## Bot
+memory` is retrieved from the bot's hidden folder and keeps at least 10 KiB.
+`## Owner context` is a read-only view of global memory, enabled per bot by
+`bots.owner_context_enabled` (default 1), capped at 2 KiB and six items. The
+owner channel never displaces bot memory or the tail, is not searchable by the
+bot and cannot be written by the bot. The run snapshot records the owner status,
+item ids, bytes and rendered body separately from the bot's own items; older
+snapshots remain readable. Disabling the toggle affects future runs only and
+does not delete or re-scope a row. If one channel fails, the other still renders
+and the snapshot records the failure.
+
+## Bot wake episodes and retention (Memory M016)
+
+A completed bot wake writes exactly one deterministic episode in the same
+transaction as its terminal state. The episode belongs to the bot's root agent
+and hidden folder, is capped at 4 KiB, and is keyed by the wake id, so a replay
+or restart cannot duplicate it. Failed, cancelled, skipped and interrupted
+wakes write none.
+
+Episodes and summary nodes carry a `retention_class` (`hot`, `warm`, `cold`,
+`archive`). Ordinary bot and agent context reads hot/warm only; the owner's
+oversight view, export and a history query read every class. A five-minute pass
+groups an over-threshold day into one idempotent level-1 rollup node, demotes
+warm episodes older than `warm_episode_days` to cold, and demotes the oldest
+unprotected rows when a per-bot quota is exceeded. Quotas count the hot/warm
+set context reads, not cold history, so the pass demotes only the excess and
+stops when nothing demotable remains. Hot rows and an episode cited by an
+active playbook are protected. It never deletes, re-scopes or rewrites a row.
+`bot_memory_policy` supplies the quotas and windows; a bot with no row uses the
+bounded defaults.
+
+## Long-horizon bot evaluation (Memory M017)
+
+`memory_eval::long_horizon` simulates ninety days of autonomous bot work with a
+fake clock and no provider call. The cast is two bots, one lead, one persistent
+subagent and one ephemeral subagent, each with its own folder where the contract
+allows one. The timeline advances in minutes through at least 1,000 bot wakes
+and 200 owner turns, driving the production composition, retrieval, wake
+finish, dream, consolidation and retention paths directly; the scheduler's due
+checks are called, never slept.
+
+The events are goal creation, progress, completion and abandonment, repeated
+failure and recovery, owner corrections, contradictions, stale facts,
+interrupted runs, a compaction, a dream, a consolidation and a quota demotion.
+At fixed checkpoints the harness asks a known-answer question, a temporal
+question, a contradiction question, an abstention question and a cross-scope
+isolation probe, and records `recall@5`, `recall@10`, `mrr@10`,
+`stale_hit_rate`, `contradiction_resolution`, `abstention`, `context_bytes`,
+`p95_latency_ms`, `growth`, `duplicate_rate`, `review_load` and `leakage`.
+Leakage must be zero; a non-zero leak fails the run rather than warning, and
+the ephemeral agent must have no memory block.
+
+A synthetic wake outcome is a deterministic label, not a model judgement. The
+harness makes no provider call, downloads nothing and writes only to a
+temporary store. The printed block and JSON artifact record the seed, build
+commit, profile, `MEMORY_RETRIEVAL_VERSION`, per-slice `n`, values and the
+measured wall clock. The Standard run is the CI gate with a 60 s budget on the
+development machine; the unoptimized debug test keeps a 120 s ceiling so host
+load cannot fail it, and the Long run is `#[ignore]`d and opt-in. The harness
+does not measure answer quality, provider extraction quality or the M004
+embedding gate, and its numbers are a regression baseline, not a production
+claim.
+
+## Memory write path (Memory M021)
+
+One run has at most one memory-write tool, selected by the same predicate the
+handler uses. Under an autonomous bot the main agent and every persistent agent
+in its tree write active memory in their own folder with a verbatim evidence
+quote and provenance; no owner approval is required, and the owner can inspect,
+edit, revert or delete the row. Under a non-autonomous bot the main agent
+proposes and a persistent agent quarantines for owner review. An ephemeral
+agent has no write tool. A write that names another scope, folder or agent is
+refused, not queued. The tool description, the wake brief and the tool result
+all name the resolved path and outcome.
+
+## Harness development (Memory M019)
+
+Migration `0050` (schema version 50) adds the per-bot development claim,
+validated candidates and append-only decision evidence without changing the
+memory retrieval version. Development is enabled by default and uses the
+existing daily bot-maintenance claim, not a new scheduler. The current bounded
+implementation proposes at most one validated M018 configuration delta per
+day, shadow-evaluates it against a deterministic held-out gate, applies a
+passing candidate atomically without owner approval, and starts a 24-hour
+canary. A hard-metric regression reverts to the compatible previous profile or
+the default. Only M018 retrieval/budget configuration may be auto-applied;
+code, schema, tools, permissions, scopes, provider choice, network policy and
+memory content never are. M021 owns the bot's own memory writes.
+
+The work is managed by one standing `Memory harness` task group owned by the
+bot's root, with a persistent `Harness engineer` lead and one work item per
+experiment. The root applies because it owns the harness; the lead cannot
+change the root's profile directly. The owner can pause (the current harness
+stays active), disable (the bot resolves to default), roll back, and inspect
+the full decision log. There is no apply/reject approval route. The bot sees a
+bounded `## Harness development` section (2 KiB, last five decisions) and a
+read-only `memory_harness_log` tool; both are reference data and cannot grant
+a tool, permission or scope.
+
+The current gate is a small deterministic, provider-free synthetic ranking
+fixture. It is not production failure-log evidence and is not a full M017
+long-horizon replay; its report does not establish production retrieval quality
+or M017 baseline parity. The harness applies only profile configuration and
+does not insert, edit or delete memory rows.
+
 ## Agent memory (A005)
 
 Migration 0043 adds host-side memory_episodes, memory_summary_nodes and the
@@ -585,3 +692,76 @@ embedding job or retrieval-time model call. memory_embedding_model defaults
 to empty; memory_second_pass_enabled defaults to 1. A configured provider
 and a passing, unchanged gate are prerequisites for dense candidates or a
 version-5 default.
+
+## Memory harness profiles (Memory M018)
+
+Migration `0049` (schema version 49) seeds an immutable, model-agnostic
+`default` profile at version 1 with the existing retrieval weights and bot
+budgets. Profiles, per-bot pointers and evaluation runs are local configuration;
+portable memory import/export does not include them. No profile changes memory
+content, scope, status, provenance or retention class, and retrieval remains
+version 4.
+
+The bot overlay is a bounded JSON object with unknown keys refused and an 8 KiB
+limit. The tunable retrieval and budget values are:
+
+| Setting | Default | Overlay range |
+|---|---:|---:|
+| relevance / importance / pinned / profile weight | 3 / 2 / 2 / 1 | 0–5 each |
+| recency / confidence / use weight | 0.5 / 1 / 0.5 | 0–2 each |
+| owner-evidence weight | 0.75 | 0–2 |
+| project-scope weight | 5 | 0–10 |
+| candidate limit | 32 | 8–64 |
+| bot block bytes | 12,288 | 4,096–16,384 |
+| owner-context bytes / items (M015) | 2,048 / 6 | 0–4,096 / 0–12 |
+| unused-memory retrieval age (M013) | 180 days | 30–730 |
+| query expansion | enabled | boolean |
+
+Consolidation Jaccard (0.85), episode rollup threshold (24), warm-episode age
+(90 days), and extraction debounce (90 seconds) remain present in the versioned
+default for audit but cannot be changed by an M018 overlay. The second pass is
+false and enabling it is refused; none of these settings silently becomes a
+no-op or changes a write/maintenance path.
+
+The resolver uses the default when development is disabled, no overlay is
+assigned, or the active profile is missing, invalid, inactive, reverted,
+retired, or for a different model key. It records a typed fallback reason.
+Pausing keeps the active overlay and only stops development; disabling selects
+the default without deleting the overlay. Assignment requires a completed
+held-out evaluation for the same model key. Snapshots record the resolved
+profile id/version, config hash, model key, enabled/paused flags and `bot` or
+`default` source, so later edits do not rewrite prior runs.
+
+For bot context only, configured weights and candidate/retention limits feed the
+existing lexical retrieval path; block and owner-context caps feed M015's
+composition. Ordinary chat retrieval remains unchanged. The `Harness` controls
+are in the bot Memory panel; APIs list/create/retire profiles, inspect/update
+bot settings, assign/roll back a profile, and create/read evaluation runs.
+
+The current M018 evaluation endpoint runs a deterministic four-case,
+provider-free ranking fixture synchronously, reports zero token cost and does
+not edit memory rows. It is a small profile smoke check, **not** the M017
+Standard long-horizon baseline. Default parity still depends on the M017
+`memory_eval` Standard test and the bot-context default fixture; the synthetic
+report alone does not establish baseline parity. M019 owns automatic tuning.
+
+## Procedural memory and replay admission (Memory M020)
+
+Migration `0051` (schema version 51) adds versioned, text-only playbooks owned
+by one persistent agent. Evidence must refer to stored, verified experience;
+playbooks are reference data, not executable procedures, and cannot grant tools,
+permissions, scope or network access. Superseded and retired rows remain
+readable, and promotion records an explicit proposal without copying a playbook.
+
+Drafts are not retrieved. Admission is deterministic and provider-free: it
+checks stored verified task evidence, lexical coverage of each declared step,
+and refuses explicitly failing outcomes. This is an equivalent stored-outcome
+check, not execution of the steps or a with/without-candidate replay. Active
+retrieval is limited to two playbooks / 2 KiB in a separate `## Procedures`
+section, ranked against the current task and restricted to that agent's own
+playbooks; it makes no provider call and does not displace memory or the tail.
+
+The owner oversight view is read-only. The subject agent may inspect its own
+playbooks and the root may inspect descendants; siblings and superiors are
+refused. Run outcomes are recorded as auditable, idempotent history and do not
+cause automatic promotion.

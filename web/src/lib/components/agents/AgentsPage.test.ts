@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/sv
 
 vi.mock('../../api', async importOriginal => {
   const actual = await importOriginal<typeof import('../../api')>();
-  return { ...actual, agentTree: vi.fn(), listAgentTeams: vi.fn(), getAgentActivity: vi.fn(), getAgent: vi.fn(), getAgentMemory: vi.fn(), getTaskGroup: vi.fn(), ownerQueue: vi.fn(), manageAgentLifecycle: vi.fn() };
+  return { ...actual, agentTree: vi.fn(), listAgentTeams: vi.fn(), getAgentActivity: vi.fn(), getAgent: vi.fn(), getAgentMemory: vi.fn(), getAgentPlaybooks: vi.fn(), getTaskGroup: vi.fn(), ownerQueue: vi.fn(), manageAgentLifecycle: vi.fn() };
 });
 
 import * as api from '../../api';
@@ -30,6 +30,7 @@ beforeEach(() => {
   vi.mocked(api.listAgentTeams).mockReset().mockResolvedValue({ teams: [] });
   vi.mocked(api.getAgentActivity).mockReset().mockResolvedValue({ agent_id: '', entries: [] });
   vi.mocked(api.getAgent).mockReset();
+  vi.mocked(api.getAgentPlaybooks).mockReset().mockResolvedValue([]);
   vi.mocked(api.getAgentMemory).mockReset().mockResolvedValue({
     agent_id: 'lead', folder_id: 'folder-1', lifetime: 'persistent', state: 'active', read_only: false,
     memories: [{ id: 'memory-1', scope: 'project', folder_id: 'folder-1', kind: 'fact', title: 'Build preference', content: 'Keep the change small.', retrieval_keys: '', confidence: 1, importance: 3, sensitivity: 'normal', pinned: false, origin: 'manual', status: 'active', valid_from_ms: 1, valid_to_ms: null, superseded_by: null, source_conversation_id: null, source_message_id: null, source_run_id: null, source_label: null, source_excerpt: null, evidence_role: 'owner', entities: [], created_at_ms: 1, updated_at_ms: 2, last_used_at_ms: null, use_count: 0, user_edited: false }],

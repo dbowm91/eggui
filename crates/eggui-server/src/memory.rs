@@ -480,6 +480,9 @@ pub(crate) async fn prepare(
         rendered: block.clone(),
         conversation_summary_version: conversation_summary.map(|record| record.version),
         project_summary_version: project_summary.map(|record| record.source_version),
+        owner_context: None,
+        own_memory_bytes: block.len(),
+        ..Default::default()
     };
     if store
         .set_run_memory_snapshot(run.id.clone(), Some(snapshot.clone()))
@@ -959,6 +962,9 @@ mod tests {
             rendered: "r".repeat(MEMORY_BLOCK_BYTES),
             conversation_summary_version: None,
             project_summary_version: None,
+            owner_context: None,
+            own_memory_bytes: MEMORY_BLOCK_BYTES,
+            ..Default::default()
         };
         let encoded = serde_json::to_string(&snapshot).unwrap();
         assert!(

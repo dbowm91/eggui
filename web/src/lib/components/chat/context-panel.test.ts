@@ -24,6 +24,7 @@ function bot(overrides: Partial<BotRecord> = {}): BotRecord {
     color: 'slate',
     conversation_id: 'conv-b1',
     folder_id: 'folder-b1',
+    owner_context_enabled: true,
     instructions: null,
     onboarding: 'complete',
     state: 'active',
@@ -66,16 +67,26 @@ function preview(overrides: Partial<BotContextPreview> = {}): BotContextPreview 
         detail: 'Continuity note v2.'
       },
       {
-        section: 'memory',
-        bytes: 3_072,
-        cap_bytes: 12_288,
+        section: 'bot_memory',
+        bytes: 2_560,
+        cap_bytes: 10_240,
         truncated: false,
-        detail: 'One memory item.'
+        detail: '1 bot item included.'
+      },
+      {
+        section: 'owner_context',
+        bytes: 512,
+        cap_bytes: 2_048,
+        truncated: false,
+        detail: '1 owner item included.'
       }
     ],
     summary_version: 3,
     continuity_version: 2,
-    memory_items: [{ id: 'm1', title: 'Prefers concise answers', kind: 'preference' }],
+    memory_items: [
+      { id: 'm1', title: 'Prefers concise answers', kind: 'preference', channel: 'bot' },
+      { id: 'm2', title: 'Owner timezone is Pacific', kind: 'fact', channel: 'owner' }
+    ],
     tail_messages: 80,
     ...overrides
   };
@@ -179,11 +190,18 @@ describe('Bot context panel', () => {
           detail: '40 messages after the summary watermark.'
         },
         {
-          section: 'memory',
-          bytes: 3_072,
-          cap_bytes: 12_288,
+          section: 'bot_memory',
+          bytes: 2_560,
+          cap_bytes: 10_240,
           truncated: false,
-          detail: 'One memory item.'
+          detail: '1 bot item included.'
+        },
+        {
+          section: 'owner_context',
+          bytes: 512,
+          cap_bytes: 2_048,
+          truncated: false,
+          detail: '1 owner item included.'
         }
       ]
     });
@@ -215,7 +233,7 @@ describe('Bot context panel', () => {
       Array.from(panel.querySelectorAll('[data-context-section]')).map(section =>
         section.getAttribute('data-context-section')
       )
-    ).toEqual(['summary', 'continuity', 'outcomes', 'tail', 'memory']);
+    ).toEqual(['summary', 'continuity', 'outcomes', 'tail', 'bot_memory', 'owner_context']);
   });
 
   it('renders every section with its bytes against its cap, the truncation marker and the versions', async () => {
@@ -252,7 +270,34 @@ describe('Bot context panel', () => {
     expect(within(panel).getByText('v2')).toBeTruthy();
     expect(within(panel).getByText('80')).toBeTruthy();
     expect(within(panel).getByText('Prefers concise answers')).toBeTruthy();
+    expect(within(panel).getByText('Owner timezone is Pacific')).toBeTruthy();
     expect(within(panel).getByText('preference')).toBeTruthy();
+    expect(within(panel).getAllByText('Bot memory').length).toBeGreaterThan(0);
+    expect(within(panel).getAllByText('Owner context').length).toBeGreaterThan(1);
+  });
+
+  it('shows the bounded Procedures section in the context inspector', async () => {
+    vi.mocked(api.botContextPreview).mockResolvedValue(preview({
+      sections: [{
+        section: 'procedures',
+        bytes: 512,
+        cap_bytes: 2_048,
+        truncated: false,
+        detail: '1 active playbook included.'
+      }]
+    }));
+    openBotConversation();
+    render(ContextPanel);
+
+    const panel = screen.getByRole('tabpanel', { name: 'Bot context' });
+    const procedures = await vi.waitFor(() => {
+      const section = panel.querySelector('[data-context-section="procedures"]') as HTMLElement;
+      expect(section).toBeTruthy();
+      return section;
+    });
+    expect(within(procedures).getByRole('heading', { name: 'Procedures' })).toBeTruthy();
+    expect(within(procedures).getByText('512 B of 2 KiB')).toBeTruthy();
+    expect(within(procedures).getByText('1 active playbook included.')).toBeTruthy();
   });
 
   it('states an empty memory section without inventing items', async () => {

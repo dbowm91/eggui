@@ -57,6 +57,9 @@ use eggui_store::{
 
 use crate::memory;
 
+#[cfg(test)]
+mod long_horizon;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ScopeSeed {
     Global,
@@ -5039,8 +5042,9 @@ async fn the_wake_replay_bounds_outcomes_and_proves_the_hint_changes_recall() {
             "continuity",
             "outcomes",
             "team",
-            "tail",
-            "memory"
+            "bot_memory",
+            "harness_development",
+            "tail"
         ]
     );
     let outcomes_section = with_hint

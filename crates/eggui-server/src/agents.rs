@@ -67,6 +67,76 @@ pub(crate) async fn list_agents(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemoryWriteMode {
+    Active,
+    Proposal,
+    Quarantine,
+    None,
+}
+
+impl MemoryWriteMode {
+    pub(crate) fn tool(self) -> Option<&'static str> {
+        match self {
+            Self::Active | Self::Quarantine => Some("memory_remember"),
+            Self::Proposal => Some("memory_propose"),
+            Self::None => None,
+        }
+    }
+
+    pub(crate) fn remember_description(self) -> &'static str {
+        match self {
+            Self::Active => {
+                "Store one evidence-backed memory as active in your own agent folder. Quote stored task evidence; the owner can inspect, edit, revert or delete it."
+            }
+            Self::Quarantine => {
+                "Store one evidence-backed memory in quarantine in your own agent folder for owner review. Quote stored task evidence; this does not update owner memory."
+            }
+            Self::Proposal | Self::None => {
+                "Store one evidence-backed memory in your own agent folder only when this run's memory write path allows it."
+            }
+        }
+    }
+}
+
+/// One shared identity/autonomy decision for memory selection and writes.
+pub(crate) async fn memory_write_mode(
+    state: &AppState,
+    agent: &eggui_store::AgentRecord,
+) -> MemoryWriteMode {
+    if agent.lifetime != "persistent" || agent.state != "active" || agent.superseded_by.is_some() {
+        return MemoryWriteMode::None;
+    }
+    let mut bot_id = agent.bot_id.clone();
+    let mut parent_id = agent.parent_agent_id.clone();
+    while bot_id.is_none() {
+        let Some(id) = parent_id else {
+            return MemoryWriteMode::Quarantine;
+        };
+        let Ok(Some(parent)) = state.store.get_agent(id).await else {
+            return MemoryWriteMode::Quarantine;
+        };
+        bot_id = parent.bot_id.clone();
+        parent_id = parent.parent_agent_id.clone();
+    }
+    let autonomous = state
+        .store
+        .bot_autonomous(bot_id.unwrap())
+        .await
+        .unwrap_or(false);
+    if agent.kind == "main" && agent.parent_agent_id.is_none() {
+        if autonomous {
+            MemoryWriteMode::Active
+        } else {
+            MemoryWriteMode::Proposal
+        }
+    } else if autonomous {
+        MemoryWriteMode::Active
+    } else {
+        MemoryWriteMode::Quarantine
+    }
+}
+
 /// The main agent of an autonomous bot. That agent decides what it and
 /// the agents under it need, so work carried out on the owner's behalf never
 /// waits for an owner decision.
@@ -2202,6 +2272,24 @@ pub(crate) async fn build_agent_context(
                 sections.push(block);
             }
         }
+        let mut procedure_query = vec![agent.name.clone()];
+        if let Some(item) = current_item.as_ref() {
+            procedure_query.push(item.title.clone());
+            procedure_query.push(item.goal.clone());
+        }
+        if let Ok(Some(reason)) = state.store.active_agent_wake_reason(agent.id.clone()).await {
+            procedure_query.push(reason);
+        }
+        if let Ok(playbooks) = state
+            .store
+            .agent_playbooks_prompt_read(agent.id.clone(), procedure_query.join(" "))
+            .await
+        {
+            let procedures = crate::playbooks::render_playbooks(&playbooks);
+            if !procedures.is_empty() {
+                sections.push(procedures);
+            }
+        }
     }
     if let Some(instructions) = agent
         .instructions
@@ -2295,8 +2383,16 @@ pub(crate) fn resolve_capability_request_definition() -> eggui_integrations::ope
 pub(crate) fn memory_remember_definition() -> eggui_integrations::openai::ToolDefinition {
     agent_tool_definition(
         "memory_remember",
-        "Store one evidence-backed memory in your own quarantine. Quote stored task evidence; this does not update owner memory.",
+        "Store one evidence-backed memory in your own agent folder. Under an autonomous bot it is active; otherwise it waits in quarantine for owner review. Quote stored task evidence; this never updates owner memory.",
         serde_json::json!({"type":"object","properties":{"item_id":{"type":"string"},"title":{"type":"string","minLength":1,"maxLength":200},"content":{"type":"string","minLength":1,"maxLength":4096},"kind":{"type":"string","enum":["preference","fact","relationship","goal","decision","constraint","other"]},"quote":{"type":"string","minLength":1,"maxLength":512},"rationale":{"type":"string","minLength":1,"maxLength":1000},"entities":{"type":"array","items":{"type":"string","maxLength":200},"maxItems":16}},"required":["item_id","title","content","kind","quote","rationale"],"additionalProperties":false}),
+    )
+}
+
+pub(crate) fn memory_harness_log_definition() -> eggui_integrations::openai::ToolDefinition {
+    agent_tool_definition(
+        "memory_harness_log",
+        "Read the last bounded memory-harness decisions for this bot. This is read-only reference data; it cannot change a profile, memory row, tool, permission or owner request.",
+        serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
     )
 }
 
@@ -2448,6 +2544,36 @@ async fn run_agent(
         .flatten()
 }
 
+/// Return the bot whose harness log this agent may read, if it is the bot root
+/// or the designated persistent lead of that bot's standing harness group.
+pub(crate) async fn memory_harness_log_bot_id(
+    state: &AppState,
+    agent: &eggui_store::AgentRecord,
+) -> Option<String> {
+    if agent.lifetime != "persistent" || agent.state != "active" || agent.superseded_by.is_some() {
+        return None;
+    }
+    let root_id = state.store.agent_root_id(agent.id.clone()).await.ok()??;
+    let root = state.store.get_agent(root_id).await.ok()??;
+    if root.kind != "main" || root.parent_agent_id.is_some() || root.state != "active" {
+        return None;
+    }
+    let bot_id = root.bot_id.clone()?;
+    if agent.id == root.id {
+        return Some(bot_id);
+    }
+    if agent.kind != "lead"
+        || agent.name != "Harness engineer"
+        || agent.parent_agent_id.as_deref() != Some(root.id.as_str())
+    {
+        return None;
+    }
+    let group_id = format!("memory-harness-{bot_id}");
+    let group = state.store.get_task_group(group_id).await.ok()??;
+    (group.group.title == "Memory harness" && group.group.lead_agent_id == agent.id)
+        .then_some(bot_id)
+}
+
 async fn wake_parent(state: &AppState, parent_id: &str, trigger: &str, reason: String) -> bool {
     let Ok(Some(parent)) = state.store.get_agent(parent_id.to_owned()).await else {
         return false;
@@ -2521,12 +2647,88 @@ pub(crate) async fn handle_agent_tool(
         "resolve_capability_request" => {
             Some(handle_resolve_capability_request(state, run, call).await)
         }
-        "memory_remember" => Some(handle_memory_remember(state, run, call).await),
+        "memory_remember" => {
+            Some(handle_memory_remember(state, run, call, tools.memory_write_mode).await)
+        }
+        "memory_harness_log" => Some(handle_memory_harness_log(state, run, call).await),
         "manage_agent" => Some(handle_manage_agent(state, run, call).await),
         "manage_subagent" => Some(handle_manage_subagent(state, run, call).await),
         "task_verify" => Some(handle_task_verify(state, run, call).await),
         _ => None,
     }
+}
+
+async fn handle_memory_harness_log(
+    state: &AppState,
+    run: &eggui_core::RunRecord,
+    call: &eggui_core::ToolCallReady,
+) -> eggui_integrations::openai::ChatMessage {
+    let Some(agent) = run_agent(state, run).await else {
+        return super::tool_message(call, "memory_harness_log requires an agent identity.");
+    };
+    let Some(bot_id) = memory_harness_log_bot_id(state, &agent).await else {
+        return super::tool_message(
+            call,
+            "memory_harness_log is limited to the bot root and its Harness engineer lead.",
+        );
+    };
+    let Some(arguments) = super::parse_tool_arguments(call, 1024) else {
+        return super::tool_message(call, "Invalid memory_harness_log arguments.");
+    };
+    if !arguments.as_object().is_some_and(serde_json::Map::is_empty) {
+        return super::tool_message(call, "memory_harness_log accepts no arguments.");
+    }
+    let rows = match state.store.list_memory_harness_edits(bot_id, 20).await {
+        Ok(rows) => rows,
+        Err(_) => {
+            return super::tool_message(call, "The memory harness decision log is unavailable.");
+        }
+    };
+    let mut decisions = Vec::new();
+    for row in rows {
+        let decision = memory_harness_log_entry(&row);
+        let mut trial = decisions.clone();
+        trial.push(decision.clone());
+        let payload = serde_json::json!({"decisions":trial,"limit":20,"max_bytes":8192});
+        if serde_json::to_vec(&payload).map_or(true, |encoded| encoded.len() > 8192) {
+            break;
+        }
+        decisions.push(decision);
+    }
+    super::tool_message(
+        call,
+        serde_json::json!({"decisions":decisions,"limit":20,"max_bytes":8192}).to_string(),
+    )
+}
+
+fn memory_harness_log_entry(row: &eggui_store::MemoryHarnessEdit) -> serde_json::Value {
+    let context: serde_json::Value =
+        serde_json::from_str(&row.evaluation_context_json).unwrap_or(serde_json::Value::Null);
+    let bounded = |value: &str, limit: usize| {
+        let value = value.replace(['\n', '\r'], " ");
+        let mut end = limit.min(value.len());
+        while end > 0 && !value.is_char_boundary(end) {
+            end -= 1;
+        }
+        value[..end].to_owned()
+    };
+    serde_json::json!({
+        "id": row.id,
+        "time_ms": row.created_at_ms,
+        "problem": bounded(&row.problem_key, 96),
+        "change": bounded(&row.rationale, 240),
+        "predicted": bounded(&row.predicted_outcome, 240),
+        "observed": row.observed_outcome.as_deref().map(|value| bounded(value, 240)),
+        "status": row.decision,
+        "canary": row.canary_result,
+        "model_key": bounded(&row.model_key, 120),
+        "evaluation_summary": {
+            "evaluation_set": context.get("evaluation_set").cloned(),
+            "passed": context.get("passed").cloned(),
+            "candidate_metrics": context.get("candidate").and_then(|value| value.get("hard_metrics")).cloned(),
+            "base_metrics": context.get("base").and_then(|value| value.get("hard_metrics")).cloned(),
+        }
+    })
 }
 
 async fn handle_delegate_agent(
@@ -3421,20 +3623,55 @@ async fn handle_resolve_capability_request(
     }
 }
 
+fn memory_write_error(
+    call: &eggui_core::ToolCallReady,
+    code: &'static str,
+    message: impl Into<String>,
+) -> eggui_integrations::openai::ChatMessage {
+    super::tool_message(
+        call,
+        serde_json::json!({"error":{"code":code,"message":message.into()}}).to_string(),
+    )
+}
+
 async fn handle_memory_remember(
     state: &AppState,
     run: &eggui_core::RunRecord,
     call: &eggui_core::ToolCallReady,
+    mode: MemoryWriteMode,
 ) -> eggui_integrations::openai::ChatMessage {
     let Some(agent) = run_agent(state, run).await else {
-        return super::tool_message(call, "memory_remember requires an agent identity.");
+        return memory_write_error(
+            call,
+            "agent_identity_required",
+            "memory_remember requires an agent identity.",
+        );
     };
-    if agent.lifetime != "persistent" {
-        return super::tool_message(call, "Only persistent agents can remember task evidence.");
+    if !matches!(mode, MemoryWriteMode::Active | MemoryWriteMode::Quarantine)
+        || agent.lifetime != "persistent"
+        || agent.state != "active"
+        || agent.superseded_by.is_some()
+    {
+        return memory_write_error(
+            call,
+            "memory_scope_forbidden",
+            "This run has no memory_remember write path in the agent's own scope.",
+        );
     }
     let Some(value) = super::parse_tool_arguments(call, 12 * 1024) else {
         return super::tool_message(call, "Invalid memory_remember arguments.");
     };
+    if value.as_object().is_some_and(|object| {
+        ["scope", "folder_id", "agent_id", "bot_id", "target_id"]
+            .iter()
+            .any(|key| object.contains_key(*key))
+    }) {
+        return memory_write_error(
+            call,
+            "memory_scope_forbidden",
+            "Memory can only be written to this agent's own folder; cross-scope writes are refused.",
+        );
+    }
     let text = |key: &str| {
         value
             .get(key)
@@ -3454,6 +3691,21 @@ async fn handle_memory_remember(
             "memory_remember requires item_id, title, content, kind, quote and rationale.",
         );
     };
+    if [
+        title.as_str(),
+        content.as_str(),
+        quote.as_str(),
+        rationale.as_str(),
+    ]
+    .iter()
+    .any(|value| eggui_store::memory_content_looks_sensitive(value))
+    {
+        return memory_write_error(
+            call,
+            "memory_sensitive_content",
+            "Sensitive content cannot be stored through this memory-write path.",
+        );
+    }
     let entities = value
         .get("entities")
         .and_then(serde_json::Value::as_array)
@@ -3465,35 +3717,50 @@ async fn handle_memory_remember(
                 .collect()
         })
         .unwrap_or_default();
-    // An autonomous main agent decides its own memory, so the item goes
-    // straight to active instead of waiting in quarantine for the owner.
-    let autonomous = autonomous_root_agent(state, &agent).await.is_some();
+    let active = mode == MemoryWriteMode::Active;
     match state
         .store
-        .quarantine_memory(eggui_store::QuarantineMemoryRequest {
-            agent_id: agent.id,
+        .write_agent_memory(
+            agent.id.clone(),
             item_id,
+            run.id.clone(),
             title,
             content,
             kind,
             quote,
             rationale,
             entities,
-            now: super::now_ms(),
-        })
+            active,
+            super::now_ms(),
+        )
         .await
     {
         Ok(item) => {
-            if autonomous {
-                let _ = state
-                    .store
-                    .promote_memory(item.id.clone(), item.updated_at_ms, super::now_ms())
-                    .await;
-            }
+            let message = if item.status == "active" {
+                "Stored active"
+            } else {
+                "Stored in quarantine"
+            };
             state.workspace_notify.notify_waiters();
-            super::tool_message(call, serde_json::json!({"memory_id":item.id,"status":if autonomous{"active"}else{"quarantined"},"origin":"autonomous","confidence":item.confidence}).to_string())
+            let activity = format!("{message} · memory {}", item.id);
+            let _ = super::append_activity(state, &run.id, "memory", &activity).await;
+            super::tool_message(
+                call,
+                serde_json::json!({"memory_id":item.id,"status":item.status,"message":message,"origin":item.origin,"confidence":item.confidence}).to_string(),
+            )
         }
-        Err(error) => super::tool_message(call, format!("The memory was not stored: {}", error.0)),
+        Err(error) => {
+            let code = if error.0 == eggui_store::MEMORY_EVIDENCE_INVALID {
+                "memory_evidence_invalid"
+            } else {
+                "memory_write_failed"
+            };
+            memory_write_error(
+                call,
+                code,
+                format!("The memory was not stored: {}", error.0),
+            )
+        }
     }
 }
 
@@ -4568,6 +4835,64 @@ mod tests {
             .find(|node| node.agent.bot_id.as_deref() == Some(bot_id))
             .expect("bot creation inserts its root agent")
             .agent
+    }
+
+    #[tokio::test]
+    async fn memory_write_mode_covers_autonomy_and_agent_lifetime_matrix() {
+        let directory = tempfile::tempdir().unwrap();
+        let providers =
+            eggui_integrations::ProviderManager::open(directory.path().join("providers.toml"))
+                .await
+                .unwrap();
+        let store = eggui_store::Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let state = AppState::new("127.0.0.1:1", providers, store.clone());
+        let (root, lead, _) = memory_team(&store).await;
+        let mut ephemeral = lead.clone();
+        ephemeral.lifetime = "ephemeral".into();
+        let mut non_bot_persistent = lead.clone();
+        non_bot_persistent.bot_id = None;
+        non_bot_persistent.parent_agent_id = None;
+        let bot_id = root.bot_id.clone().unwrap();
+
+        store
+            .set_bot_autonomous(bot_id.clone(), true)
+            .await
+            .unwrap();
+        let active_snapshot = memory_write_mode(&state, &root).await;
+        assert_eq!(active_snapshot, MemoryWriteMode::Active);
+        assert_eq!(
+            memory_write_mode(&state, &lead).await,
+            MemoryWriteMode::Active
+        );
+        assert_eq!(
+            memory_write_mode(&state, &ephemeral).await,
+            MemoryWriteMode::None
+        );
+        assert_eq!(
+            memory_write_mode(&state, &non_bot_persistent).await,
+            MemoryWriteMode::Quarantine
+        );
+
+        store.set_bot_autonomous(bot_id, false).await.unwrap();
+        assert_eq!(active_snapshot, MemoryWriteMode::Active);
+        assert_eq!(
+            memory_write_mode(&state, &root).await,
+            MemoryWriteMode::Proposal
+        );
+        assert_eq!(
+            memory_write_mode(&state, &lead).await,
+            MemoryWriteMode::Quarantine
+        );
+        assert_eq!(
+            memory_write_mode(&state, &ephemeral).await,
+            MemoryWriteMode::None
+        );
+        assert_eq!(
+            memory_write_mode(&state, &non_bot_persistent).await,
+            MemoryWriteMode::Quarantine
+        );
     }
 
     async fn memory_team(

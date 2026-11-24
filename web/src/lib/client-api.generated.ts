@@ -145,9 +145,15 @@ export type BotCheckState = "active" | "paused";
 export type BotContextPreviewContextProfile = "chat" | "wake";
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "BotContextMemoryChannel".
+ */
+export type BotContextMemoryChannel = "bot" | "owner";
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "BotContextSectionName".
  */
-export type BotContextSectionName = "summary" | "continuity" | "outcomes" | "tail" | "memory";
+export type BotContextSectionName =
+  "summary" | "continuity" | "outcomes" | "tail" | "memory" | "bot_memory" | "procedures" | "owner_context";
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "BotMcpAuditDecision".
@@ -572,6 +578,7 @@ export interface EggUIClientAPISharedWireTypes {
   agent_message_record: AgentMessageRecord;
   agent_note_record: AgentNoteRecord;
   agent_patch: AgentPatch;
+  agent_playbook: AgentPlaybook;
   agent_record: AgentRecord;
   agent_state: AgentState;
   agent_task_event: AgentTaskEvent;
@@ -719,6 +726,7 @@ export interface EggUIClientAPISharedWireTypes {
   message_record: MessageRecord;
   model: Model;
   new_agent: NewAgent;
+  new_agent_playbook: NewAgentPlaybook;
   new_task_group: NewTaskGroup;
   new_task_item: NewTaskItem;
   notification_record: NotificationRecord;
@@ -728,6 +736,10 @@ export interface EggUIClientAPISharedWireTypes {
   patch_conversation: PatchConversation;
   pending_question: PendingQuestion;
   pet_record: PetRecord;
+  playbook_admission: PlaybookAdmission;
+  playbook_evidence_ref: PlaybookEvidenceRef;
+  playbook_promotion_proposal: PlaybookPromotionProposal;
+  playbook_run: PlaybookRun;
   plugin_add_input: PluginAddInput;
   plugin_call_content: PluginCallContent;
   plugin_call_result: PluginCallResult;
@@ -1113,6 +1125,39 @@ export interface AgentPatch {
   model_id?: string | null;
   name?: string | null;
   slot_budget?: number | null;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "AgentPlaybook".
+ */
+export interface AgentPlaybook {
+  agent_id: string;
+  created_at_ms: number;
+  evidence: PlaybookEvidenceRef[];
+  failure_count: number;
+  folder_id: string;
+  goal: string;
+  id: string;
+  last_verified_at_ms: number | null;
+  name: string;
+  preconditions: string[];
+  replay_result: unknown;
+  status: string;
+  steps: string[];
+  success_count: number;
+  superseded_by: string | null;
+  updated_at_ms: number;
+  version: number;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "PlaybookEvidenceRef".
+ */
+export interface PlaybookEvidenceRef {
+  id: string;
+  kind: string;
   [k: string]: unknown;
 }
 /**
@@ -1531,6 +1576,7 @@ export interface BotContextPreview {
  * via the `definition` "BotContextPreviewMemoryItemsItem".
  */
 export interface BotContextPreviewMemoryItemsItem {
+  channel: BotContextMemoryChannel;
   id: string;
   kind: string;
   title: string;
@@ -1672,6 +1718,7 @@ export interface BotPatch {
   model_connection_id?: string | null;
   model_id?: string | null;
   name?: string | null;
+  owner_context_enabled?: number | null;
   temp_budget_extra?: number | null;
   wake_cap_per_day?: number | null;
   [k: string]: unknown;
@@ -1708,6 +1755,7 @@ export interface BotRecord {
   name: string;
   next_wake_at_ms?: number | null;
   onboarding: BotOnboarding;
+  owner_context_enabled: boolean;
   pause_reason: string | null;
   pending_question?: boolean | null;
   remaining_today?: number | null;
@@ -3719,6 +3767,20 @@ export interface NewAgent {
 }
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "NewAgentPlaybook".
+ */
+export interface NewAgentPlaybook {
+  creator_agent_id: string | null;
+  evidence: PlaybookEvidenceRef[];
+  goal: string;
+  name: string;
+  preconditions: string[];
+  run_id: string | null;
+  steps: string[];
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "NewTaskGroup".
  */
 export interface NewTaskGroup {
@@ -3843,6 +3905,46 @@ export interface PetRecordAtlas {
   height: number;
   rows: number;
   width: number;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "PlaybookAdmission".
+ */
+export interface PlaybookAdmission {
+  admitted: boolean;
+  fixture_id: string | null;
+  playbook: AgentPlaybook;
+  reason: string;
+  step_coverage: number;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "PlaybookPromotionProposal".
+ */
+export interface PlaybookPromotionProposal {
+  created_at_ms: number;
+  destination: string;
+  from_agent_id: string | null;
+  id: string;
+  playbook_id: string;
+  status: string;
+  to_agent_id: string | null;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "PlaybookRun".
+ */
+export interface PlaybookRun {
+  created_at_ms: number;
+  episode_id: string | null;
+  evidence: PlaybookEvidenceRef[];
+  id: string;
+  outcome: string;
+  playbook_id: string;
+  run_id: string | null;
   [k: string]: unknown;
 }
 /**
