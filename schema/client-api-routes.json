@@ -1076,6 +1076,12 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/bots/{id}/memory-episodes",
+      "class": "domain",
+      "response_body": "json"
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/bots/{id}/memory-harness",
       "class": "domain",
       "response_body": "json"

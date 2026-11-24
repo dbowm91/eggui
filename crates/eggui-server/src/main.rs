@@ -17748,7 +17748,8 @@ mod tests {
                 "next_wake_at_ms": null,
                 "wake_cap_per_day": 288,
                 "idle_wake_streak": 0,
-                "wakes_today": 0
+                "wakes_today": 0,
+                "owner_context_enabled": true
             })
             .as_object()
             .unwrap()
@@ -34323,24 +34324,30 @@ mod tests {
         assert_eq!(payload["memory_items"].as_array().unwrap().len(), 1);
         assert_eq!(payload["memory_items"][0]["title"], "PREVIEW-MEMORY");
         let sections = payload["sections"].as_array().unwrap();
-        assert_eq!(sections.len(), 4);
+        assert_eq!(sections.len(), 5);
         assert_eq!(
             sections
                 .iter()
                 .map(|section| section["section"].as_str().unwrap())
                 .collect::<Vec<_>>(),
-            vec!["summary", "continuity", "tail", "memory"]
+            vec![
+                "summary",
+                "continuity",
+                "bot_memory",
+                "harness_development",
+                "tail"
+            ]
         );
         assert_eq!(
-            sections[2]["cap_bytes"].as_u64().unwrap(),
+            sections[4]["cap_bytes"].as_u64().unwrap(),
             bots::context::CHAT_TAIL_MAX_BYTES as u64
         );
         assert!(sections[0]["detail"].as_str().unwrap().contains("v1"));
         assert!(
-            sections[3]["detail"]
+            sections[2]["detail"]
                 .as_str()
                 .unwrap()
-                .contains("1 memory item")
+                .contains("1 bot item included")
         );
         // The route is read-only.
         assert_eq!(raw_count(&state.store, "messages"), messages_before);
@@ -34540,8 +34547,9 @@ mod tests {
                 "continuity",
                 "outcomes",
                 "team",
-                "tail",
-                "memory"
+                "bot_memory",
+                "harness_development",
+                "tail"
             ]
         );
         assert!(
@@ -35546,6 +35554,7 @@ mod tests {
                 "set_bot_continuity",
                 "bot_check",
                 "memory_propose",
+                "memory_harness_log",
                 "delegate_agent",
                 "ask_parent",
                 "answer_agent",

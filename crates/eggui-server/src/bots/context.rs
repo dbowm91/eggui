@@ -581,23 +581,29 @@ async fn build_bot_context_with(
             }
         }
     }
-    let harness_push = push_section(
-        &mut rendered,
-        "## Harness development",
-        &harness_development_text,
-        HARNESS_LOG_MAX_BYTES,
-        &mut remaining,
-    );
-    sections.push(BotContextSection {
-        section: "harness_development",
-        bytes: harness_push.bytes,
-        cap_bytes: HARNESS_LOG_MAX_BYTES,
-        truncated: harness_push.truncated,
-        detail: format!(
-            "{} recent decisions; reference data only",
-            harness_decisions.len()
-        ),
-    });
+    // The harness section sits after memory and procedures and before the tail.
+    // It may use the remaining budget only after the tail reserve, so it can
+    // never shorten the recent conversation.
+    let harness_cap = HARNESS_LOG_MAX_BYTES.min(remaining.saturating_sub(profile.tail_max_bytes()));
+    if !harness_development_text.is_empty() && harness_cap > 0 {
+        let harness_push = push_section(
+            &mut rendered,
+            "## Harness development",
+            &harness_development_text,
+            harness_cap,
+            &mut remaining,
+        );
+        sections.push(BotContextSection {
+            section: "harness_development",
+            bytes: harness_push.bytes,
+            cap_bytes: harness_cap,
+            truncated: harness_push.truncated,
+            detail: format!(
+                "{} recent decisions; reference data only",
+                harness_decisions.len()
+            ),
+        });
+    }
     let tail_push = push_section(
         &mut rendered,
         "## Recent conversation",
@@ -1508,12 +1514,14 @@ mod tests {
         let team_at = context.find("## Team").unwrap();
         let tail_at = context.find("## Recent conversation").unwrap();
         let memory_at = context.find("## Bot memory").unwrap();
-        // The wake's team snapshot follows the self-model and precedes the transcript.
+        let harness_at = context.find("## Harness development").unwrap();
+        // Memory M019 places memory and the harness before the transcript tail.
         assert!(
             summary_at < continuity_at
                 && continuity_at < team_at
-                && team_at < tail_at
-                && tail_at < memory_at
+                && team_at < memory_at
+                && memory_at < harness_at
+                && harness_at < tail_at
         );
         assert!(context.contains("SUMMARY-MARKER"));
         assert!(context.contains("TAIL-MARKER"));
@@ -1529,12 +1537,21 @@ mod tests {
                 .iter()
                 .map(|section| section.section)
                 .collect::<Vec<_>>(),
-            vec!["summary", "continuity", "team", "tail", "bot_memory"]
+            vec![
+                "summary",
+                "continuity",
+                "team",
+                "bot_memory",
+                "harness_development",
+                "tail"
+            ]
         );
         assert_eq!(composed.sections[0].cap_bytes, SUMMARY_MAX_BYTES);
         assert_eq!(composed.sections[1].cap_bytes, CONTINUITY_MAX_BYTES);
         assert_eq!(composed.sections[2].cap_bytes, 4 * 1024);
-        assert_eq!(composed.sections[3].cap_bytes, WAKE_TAIL_MAX_BYTES);
+        assert_eq!(composed.sections[3].cap_bytes, BOT_MEMORY_MAX_BYTES);
+        assert_eq!(composed.sections[4].cap_bytes, HARNESS_LOG_MAX_BYTES);
+        assert_eq!(composed.sections[5].cap_bytes, WAKE_TAIL_MAX_BYTES);
         assert_eq!(composed.summary_version, Some(1));
         assert_eq!(composed.continuity_version, 1);
         // The bot's onboarding message plus the twelve appended turns.
@@ -2356,8 +2373,9 @@ mod tests {
                 "continuity",
                 "outcomes",
                 "team",
-                "tail",
-                "bot_memory"
+                "bot_memory",
+                "harness_development",
+                "tail"
             ]
         );
         let outcomes_at = composed.rendered.find("## Recent outcomes").unwrap();

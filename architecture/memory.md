@@ -633,7 +633,9 @@ stays active), disable (the bot resolves to default), roll back, and inspect
 the full decision log. There is no apply/reject approval route. The bot sees a
 bounded `## Harness development` section (2 KiB, last five decisions) and a
 read-only `memory_harness_log` tool; both are reference data and cannot grant
-a tool, permission or scope.
+a tool, permission or scope. The section is placed after memory and procedures
+and is capped only after the tail reserve, so it cannot shorten the
+recent-conversation tail.
 
 The current gate is a small deterministic, provider-free synthetic ranking
 fixture. It is not production failure-log evidence and is not a full M017
