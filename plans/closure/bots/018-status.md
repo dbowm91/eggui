@@ -30,7 +30,7 @@ Recorded in `target/gate-results.md` and run by the parent on the final tree; no
 
 - `cargo test --offline -p eggui-core -- --test-threads=1` — 23 passed, 0 failed, 0 ignored (0.21s).
 - `cargo test --offline -p eggui-store -- --test-threads=1` — 302 passed, 0 failed, 0 ignored (76.06s).
-- `cargo test --offline -p eggui-server --bin eggui -- --test-threads=1` — 965 passed, 0 failed, 5 ignored (256.55s).
+- `cargo test --offline -p eggui-server --bin eggui -- --test-threads=1` — 966 passed, 0 failed, 5 ignored (240.70s). The final count includes the Local Ops M002 import-assembly test added after this plan's implementation; the M018 tests are unchanged.
 - `cargo clippy --offline -p eggui-core -p eggui-store -p eggui-server --all-targets -- -D warnings` — clean, `-D warnings`.
 - `cargo fmt --all -- --check` — clean (no output).
 - `npm --prefix web run check` — generated types match schema; 0 errors and 0 warnings.

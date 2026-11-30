@@ -49,7 +49,7 @@ Results run by the parent on the final tree:
 |---|---|
 | `cargo test --offline -p eggui-core -- --test-threads=1` | 23 passed; 0 failed/ignored. |
 | `cargo test --offline -p eggui-store -- --test-threads=1` | 302 passed; 0 failed/ignored. |
-| `cargo test --offline -p eggui-server --bin eggui -- --test-threads=1` | 965 passed; 0 failed; 5 ignored. |
+| `cargo test --offline -p eggui-server --bin eggui -- --test-threads=1` | 966 passed; 0 failed; 5 ignored. The final count includes the Local Ops M002 import-assembly test added after this plan's implementation; the M019 tests are unchanged. |
 | `cargo clippy --offline -p eggui-core -p eggui-store -p eggui-server --all-targets -- -D warnings` | Clean, `-D warnings`. |
 | `cargo fmt --all -- --check` | Clean; no output. |
 | `npm --prefix web run check` | Generated API types match; Svelte check: 0 errors, 0 warnings. |
