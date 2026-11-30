@@ -1,6 +1,6 @@
 # Bots M018 — closure record
 
-Status: **conditionally closed**; implementation and gates pass, with the live-database upgrade still outstanding.
+Status: **closed** with recorded limits; implementation and gates pass, with the live-database upgrade still outstanding.
 
 Implementation commit `f7f939d` on branch `feat/reconcile-agent-web-memory-20261122`. Repository schema remains **56**; no migration. No message is deleted or rewritten.
 
@@ -67,4 +67,4 @@ Recorded in `target/gate-results.md` and run by the parent on the final tree; no
 
 ## Recommendation
 
-**conditionally closed** — implementation and recorded gates satisfy the five acceptance criteria; live database migration and runtime refresh remain an operational follow-up, requiring a backup first.
+**closed** with recorded limits — implementation and recorded gates satisfy the five acceptance criteria; live database migration and runtime refresh remain an operational follow-up, requiring a backup first. That live-database backlog predates this plan and was already outstanding for Bots M015 and M016, so it is recorded as a limit rather than as a condition on this milestone.

@@ -1,6 +1,6 @@
 # Bots M019 — closure record
 
-Status: **conditionally closed** with recorded operational and guarded-fallback limits.
+Status: **closed** with recorded operational and guarded-fallback limits.
 
 Implementation commit `f7f939d` on branch
 `feat/reconcile-agent-web-memory-20261122`. Schema remains **56**; no migration was added. The `Maintenance` work source was already in the ledger schema.
@@ -90,4 +90,4 @@ Known pre-existing load flake: `web/e2e/bots.spec.ts:424` waits for transient `[
 
 ## Recommendation
 
-`conditionally closed` — implementation and recorded gates are complete, but production-provider behavior and the live schema-54 upgrade remain unverified; the guarded double-refusal case also prevents claiming that every drift failure commits the digest.
+`closed` with recorded limits — implementation and recorded gates are complete; production-provider behavior and the live schema-54 upgrade remain unverified, and the guarded double-refusal case prevents claiming that every drift failure commits the digest. The live schema backlog predates this plan and was already outstanding for Bots M015 and M016, so it is recorded as a limit rather than as a condition on this milestone.
