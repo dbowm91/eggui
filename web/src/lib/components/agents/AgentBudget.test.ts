@@ -63,6 +63,20 @@ describe('AgentBudget', () => {
     expect(api.manageAgentLifecycle).not.toHaveBeenCalled();
   });
 
+  it('shows remaining budget and applies a child allocation percentage', async () => {
+    const child = { ...agent('child', 'root', 1_000), spent_tokens_today: 250, budget_percent: 40 };
+    render(AgentBudget, { props: { agent: child } });
+    expect(screen.getByText('Remaining today').parentElement?.textContent).toContain('750');
+    expect(screen.getByText('Budget share').parentElement?.textContent).toContain('40% of parent allowance');
+    await fireEvent.input(screen.getByLabelText('Set parent allowance share (%)'), { target: { value: '30' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Set share' }));
+    await waitFor(() => expect(api.manageAgentLifecycle).toHaveBeenCalledWith('child', {
+      action: 'budget',
+      reason: 'Owner set the token allocation as a share of the parent allowance.',
+      budget_percent: 30
+    }));
+  });
+
   it('shows the server refusal instead of silently doing nothing', async () => {
     vi.mocked(api.manageAgentLifecycle).mockRejectedValue(
       new Error("Only an agent's parent or the owner may raise its token budget.")

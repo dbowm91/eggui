@@ -2334,8 +2334,10 @@ pub(crate) async fn build_agent_context(
         sections.push(format!("Instructions: {instructions}"));
     }
     sections.push(format!(
-        "Daily token budget: {}. Delegation slots: {}. Allowed tools: {}.",
+        "Daily token budget: {} tokens. Spent today: {} tokens. Remaining: {} tokens. Budget increases must be requested upward with request_budget; the root budget is controlled by its owner. Delegation slots: {}. Allowed tools: {}.",
         agent.daily_token_budget,
+        state.store.agent_spent_today(agent.id.clone()).await.unwrap_or(0),
+        agent.daily_token_budget.saturating_sub(state.store.agent_spent_today(agent.id.clone()).await.unwrap_or(0)).max(0),
         agent.slot_budget,
         state
             .store
@@ -2379,8 +2381,8 @@ pub(crate) async fn build_agent_context(
 pub(crate) fn delegate_agent_definition() -> eggui_integrations::openai::ToolDefinition {
     agent_tool_definition(
         "delegate_agent",
-        "Delegate one bounded work item to a child agent. Choose a task, bounded tools, slot budget, token budget and optional deadline. The server checks every ancestor and never allows budget, slots or tools to grow.",
-        serde_json::json!({"type":"object","properties":{"kind":{"type":"string","enum":["lead","subagent"]},"lifetime":{"type":"string","enum":["persistent","ephemeral"]},"title":{"type":"string","minLength":1,"maxLength":160},"goal":{"type":"string","minLength":1,"maxLength":8000},"acceptance":{"type":"string","minLength":1,"maxLength":4000},"tools":{"type":"array","items":{"type":"string"},"maxItems":128},"slot_budget":{"type":"integer","minimum":0,"maximum":500},"budget_tokens":{"type":"integer","minimum":0},"deadline_ms":{"type":["integer","null"]},"group_id":{"type":["string","null"]},"item_id":{"type":["string","null"]},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["kind","lifetime","title","goal","acceptance","tools","slot_budget","budget_tokens","idempotency_key"],"additionalProperties":false}),
+        "Delegate one bounded work item to a child agent. Choose a task, bounded tools, slot budget and optional deadline. State the budget as an absolute token count or as a percent of your remaining allowance; the server resolves and validates it.",
+        serde_json::json!({"type":"object","properties":{"kind":{"type":"string","enum":["lead","subagent"]},"lifetime":{"type":"string","enum":["persistent","ephemeral"]},"title":{"type":"string","minLength":1,"maxLength":160},"goal":{"type":"string","minLength":1,"maxLength":8000},"acceptance":{"type":"string","minLength":1,"maxLength":4000},"tools":{"type":"array","items":{"type":"string"},"maxItems":128},"slot_budget":{"type":"integer","minimum":0,"maximum":500},"budget_tokens":{"type":"integer","minimum":0},"budget_percent":{"type":"integer","minimum":1,"maximum":100},"deadline_ms":{"type":["integer","null"]},"group_id":{"type":["string","null"]},"item_id":{"type":["string","null"]},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["kind","lifetime","title","goal","acceptance","tools","slot_budget","idempotency_key"],"additionalProperties":false}),
     )
 }
 
@@ -2435,8 +2437,8 @@ pub(crate) fn memory_harness_log_definition() -> eggui_integrations::openai::Too
 pub(crate) fn request_budget_definition() -> eggui_integrations::openai::ToolDefinition {
     agent_tool_definition(
         "request_budget",
-        "Request a token budget adjustment from the parent agent.",
-        serde_json::json!({"type":"object","properties":{"budget_tokens":{"type":"integer","minimum":0},"rationale":{"type":"string","minLength":1,"maxLength":2000}},"required":["budget_tokens","rationale"],"additionalProperties":false}),
+        "Request a token budget adjustment from the nearest ancestor able to fund it. Specify an absolute token budget or a percent of the parent allowance; the request does not grant itself.",
+        serde_json::json!({"type":"object","properties":{"budget_tokens":{"type":"integer","minimum":0},"budget_percent":{"type":"integer","minimum":1,"maximum":100},"rationale":{"type":"string","minLength":1,"maxLength":2000}},"required":["rationale"],"additionalProperties":false}),
     )
 }
 pub(crate) fn request_slots_definition() -> eggui_integrations::openai::ToolDefinition {
@@ -2451,7 +2453,7 @@ pub(crate) fn manage_agent_definition() -> eggui_integrations::openai::ToolDefin
     agent_tool_definition(
         "manage_agent",
         "The root agent manages agents anywhere in its team. Give a short reason. Deletion, archiving, repurposing and superseding never grant a capability.",
-        serde_json::json!({"type":"object","properties":{"agent_id":{"type":"string"},"action":{"type":"string","enum":["pause","resume","activate","archive","delete","repurpose","supersede","move"]},"reason":{"type":"string","minLength":1,"maxLength":2000},"new_goal":{"type":"string","maxLength":8000},"budget":{"type":"integer","minimum":0},"slot_budget":{"type":"integer","minimum":0,"maximum":500},"new_parent_agent_id":{"type":"string"},"new_group_id":{"type":"string"}},"required":["agent_id","action","reason"],"additionalProperties":false}),
+        serde_json::json!({"type":"object","properties":{"agent_id":{"type":"string"},"action":{"type":"string","enum":["pause","resume","activate","archive","delete","repurpose","supersede","move","budget"]},"reason":{"type":"string","minLength":1,"maxLength":2000},"new_goal":{"type":"string","maxLength":8000},"budget":{"type":"integer","minimum":0},"budget_percent":{"type":"integer","minimum":1,"maximum":100},"slot_budget":{"type":"integer","minimum":0,"maximum":500},"new_parent_agent_id":{"type":"string"},"new_group_id":{"type":"string"}},"required":["agent_id","action","reason"],"additionalProperties":false}),
     )
 }
 
@@ -2459,7 +2461,7 @@ pub(crate) fn manage_subagent_definition() -> eggui_integrations::openai::ToolDe
     agent_tool_definition(
         "manage_subagent",
         "A lead manages only its own descendants: pause, activate, retire, reassign or move them. Give a short reason.",
-        serde_json::json!({"type":"object","properties":{"agent_id":{"type":"string"},"action":{"type":"string","enum":["pause","activate","retire","reassign","move"]},"reason":{"type":"string","minLength":1,"maxLength":2000},"slot_budget":{"type":"integer","minimum":0,"maximum":500},"new_parent_agent_id":{"type":"string"},"new_group_id":{"type":"string"}},"required":["agent_id","action","reason"],"additionalProperties":false}),
+        serde_json::json!({"type":"object","properties":{"agent_id":{"type":"string"},"action":{"type":"string","enum":["pause","activate","retire","reassign","move","budget"]},"reason":{"type":"string","minLength":1,"maxLength":2000},"budget":{"type":"integer","minimum":0},"budget_percent":{"type":"integer","minimum":1,"maximum":100},"slot_budget":{"type":"integer","minimum":0,"maximum":500},"new_parent_agent_id":{"type":"string"},"new_group_id":{"type":"string"}},"required":["agent_id","action","reason"],"additionalProperties":false}),
     )
 }
 
@@ -2520,7 +2522,10 @@ struct DelegateToolInput {
     #[serde(default)]
     tools: Vec<String>,
     slot_budget: i64,
-    budget_tokens: i64,
+    #[serde(default)]
+    budget_tokens: Option<i64>,
+    #[serde(default)]
+    budget_percent: Option<i64>,
     #[serde(default)]
     deadline_ms: Option<i64>,
     #[serde(default)]
@@ -2540,6 +2545,8 @@ struct ManageAgentInput {
     #[serde(default)]
     budget: Option<i64>,
     #[serde(default)]
+    budget_percent: Option<i64>,
+    #[serde(default)]
     slot_budget: Option<i64>,
     #[serde(default)]
     new_parent_agent_id: Option<String>,
@@ -2552,6 +2559,10 @@ struct ManageSubagentInput {
     agent_id: String,
     action: String,
     reason: String,
+    #[serde(default)]
+    budget: Option<i64>,
+    #[serde(default)]
+    budget_percent: Option<i64>,
     #[serde(default)]
     slot_budget: Option<i64>,
     #[serde(default)]
@@ -2822,6 +2833,7 @@ async fn handle_delegate_agent(
         tools: requested,
         slot_budget: input.slot_budget,
         budget_tokens: input.budget_tokens,
+        budget_percent: input.budget_percent,
         deadline_ms: input.deadline_ms,
         group_id: input.group_id,
         item_id: input.item_id,
@@ -2840,7 +2852,7 @@ async fn handle_delegate_agent(
     {
         Ok(result) => {
             state.workspace_notify.notify_waiters();
-            super::tool_message(call,serde_json::json!({"agent_id":result.agent_id,"item_id":result.item_id,"state":result.state}).to_string())
+            super::tool_message(call,serde_json::json!({"agent_id":result.agent_id,"item_id":result.item_id,"state":result.state,"budget_tokens":result.budget_tokens,"budget_percent":result.budget_percent}).to_string())
         }
         Err(error) => super::tool_message(call, format!("Delegation refused: {}", error.0)),
     }
@@ -3147,6 +3159,45 @@ async fn handle_agent_request(
     let Some(value) = super::parse_tool_arguments(call, 12 * 1024) else {
         return super::tool_message(call, "Invalid request arguments.");
     };
+    if call.name == "request_budget" {
+        let budget_tokens = value
+            .get("budget_tokens")
+            .and_then(serde_json::Value::as_i64);
+        let budget_percent = value
+            .get("budget_percent")
+            .and_then(serde_json::Value::as_i64);
+        let rationale = value
+            .get("rationale")
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.trim().is_empty() && text.len() <= 2000);
+        if (budget_tokens.is_none() == budget_percent.is_none()) || rationale.is_none() {
+            return super::tool_message(
+                call,
+                "request_budget needs exactly one budget_tokens or budget_percent value and a rationale.",
+            );
+        }
+        return match state
+            .store
+            .resolve_agent_budget_request(
+                agent.id.clone(),
+                call.id.clone(),
+                budget_tokens,
+                budget_percent,
+                rationale.unwrap().to_owned(),
+            )
+            .await
+        {
+            Ok(resolution) => {
+                if resolution.granted {
+                    state.workspace_notify.notify_waiters();
+                }
+                super::tool_message(call, serde_json::to_string(&resolution).unwrap_or_default())
+            }
+            Err(error) => {
+                super::tool_message(call, format!("The budget request was refused: {}", error.0))
+            }
+        };
+    }
     if call.name == "request_capability" {
         let valid = value
             .get("capability")
@@ -3825,6 +3876,28 @@ async fn handle_manage_agent(
             "manage_agent may target only agents in the root's team.",
         );
     }
+    if input.action == "budget" {
+        return match state
+            .store
+            .set_agent_budget(
+                actor.id.clone(),
+                input.agent_id.clone(),
+                input.budget,
+                input.budget_percent,
+            )
+            .await
+        {
+            Ok(Some(agent)) => {
+                state.workspace_notify.notify_waiters();
+                super::tool_message(call, serde_json::json!({"agent":agent,"budget_tokens":agent.daily_token_budget,"budget_percent":agent.budget_percent}).to_string())
+            }
+            Ok(None) => super::tool_message(
+                call,
+                "Budget changes through manage_agent are limited to direct children.",
+            ),
+            Err(error) => super::tool_message(call, format!("Budget change refused: {}", error.0)),
+        };
+    }
     match apply_agent_lifecycle(
         state,
         &input.agent_id,
@@ -3833,6 +3906,7 @@ async fn handle_manage_agent(
         AgentLifecycleChanges {
             new_goal: input.new_goal,
             budget: input.budget,
+            budget_percent: input.budget_percent,
             slot_budget: input.slot_budget,
             new_parent_agent_id: input.new_parent_agent_id,
             new_group_id: input.new_group_id,
@@ -3870,6 +3944,28 @@ async fn handle_manage_subagent(
     if !agent_in_subtree(state, &actor.id, &input.agent_id, false).await {
         return super::tool_message(call, "A lead may manage only its own descendants.");
     }
+    if input.action == "budget" {
+        return match state
+            .store
+            .set_agent_budget(
+                actor.id.clone(),
+                input.agent_id.clone(),
+                input.budget,
+                input.budget_percent,
+            )
+            .await
+        {
+            Ok(Some(agent)) => {
+                state.workspace_notify.notify_waiters();
+                super::tool_message(call, serde_json::json!({"agent":agent,"budget_tokens":agent.daily_token_budget,"budget_percent":agent.budget_percent}).to_string())
+            }
+            Ok(None) => super::tool_message(
+                call,
+                "Budget changes through manage_subagent are limited to direct children.",
+            ),
+            Err(error) => super::tool_message(call, format!("Budget change refused: {}", error.0)),
+        };
+    }
     if let Some(new_parent) = input.new_parent_agent_id.as_deref()
         && !agent_in_subtree(state, &actor.id, new_parent, true).await
     {
@@ -3886,6 +3982,7 @@ async fn handle_manage_subagent(
         AgentLifecycleChanges {
             new_goal: None,
             budget: None,
+            budget_percent: None,
             slot_budget: input.slot_budget,
             new_parent_agent_id: input.new_parent_agent_id,
             new_group_id: input.new_group_id,
@@ -3973,6 +4070,7 @@ async fn cancel_agent_runs(state: &AppState, run_ids: Vec<String>) {
 struct AgentLifecycleChanges {
     new_goal: Option<String>,
     budget: Option<i64>,
+    budget_percent: Option<i64>,
     slot_budget: Option<i64>,
     new_parent_agent_id: Option<String>,
     new_group_id: Option<String>,
@@ -3988,6 +4086,7 @@ async fn apply_agent_lifecycle(
     let AgentLifecycleChanges {
         new_goal,
         budget,
+        budget_percent,
         slot_budget,
         new_parent_agent_id,
         new_group_id,
@@ -4006,11 +4105,23 @@ async fn apply_agent_lifecycle(
                 .allocate_agent_slots(parent_id.to_owned(), agent_id.to_owned(), slots)
                 .await?;
         }
-        if let Some(tokens) = budget {
-            state
-                .store
-                .raise_agent_budget(parent_id.to_owned(), agent_id.to_owned(), tokens)
-                .await?;
+        if budget.is_some() || budget_percent.is_some() {
+            if budget_percent.is_some() {
+                state
+                    .store
+                    .set_agent_budget(
+                        parent_id.to_owned(),
+                        agent_id.to_owned(),
+                        budget,
+                        budget_percent,
+                    )
+                    .await?;
+            } else if let Some(tokens) = budget {
+                state
+                    .store
+                    .raise_agent_budget(parent_id.to_owned(), agent_id.to_owned(), tokens)
+                    .await?;
+            }
         }
         target = state
             .store
@@ -4119,12 +4230,12 @@ async fn apply_agent_lifecycle(
         // or moving the agent: before them the only owner path was to
         // piggyback the change onto an unrelated action.
         "budget" | "slots" => {
-            let requested = if action == "budget" {
-                budget
+            let has_requested_budget = if action == "budget" {
+                budget.is_some() || budget_percent.is_some()
             } else {
-                slot_budget
+                slot_budget.is_some()
             };
-            if requested.is_none() || parent_id.is_none() {
+            if !has_requested_budget || parent_id.is_none() {
                 // A root has no parent to allocate from: its token budget is
                 // the bot ledger and its slot budget is the owner-set ceiling,
                 // both changed through the agent PATCH route.
@@ -4442,6 +4553,8 @@ pub(crate) struct OwnerLifecycleRequest {
     #[serde(default)]
     budget: Option<i64>,
     #[serde(default)]
+    budget_percent: Option<i64>,
+    #[serde(default)]
     slot_budget: Option<i64>,
     #[serde(default)]
     new_parent_agent_id: Option<String>,
@@ -4481,6 +4594,7 @@ pub(crate) async fn owner_lifecycle(
         AgentLifecycleChanges {
             new_goal: input.new_goal,
             budget: input.budget,
+            budget_percent: input.budget_percent,
             slot_budget: input.slot_budget,
             new_parent_agent_id: input.new_parent_agent_id,
             new_group_id: input.new_group_id,
@@ -5574,7 +5688,7 @@ mod tests {
                 root.id.clone(),
                 eggui_store::AgentPatch {
                     slot_budget: Some(5),
-                    daily_token_budget: Some(50_000),
+                    daily_token_budget: Some(500_000),
                     ..Default::default()
                 },
             )
@@ -5683,7 +5797,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .daily_token_budget,
-            50_000
+            500_000
         );
     }
 

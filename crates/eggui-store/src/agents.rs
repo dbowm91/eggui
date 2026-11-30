@@ -15,6 +15,8 @@ pub const GROUP_INVALID: &str = "The task group details are invalid.";
 pub const ITEM_INVALID: &str = "The work item details are invalid.";
 pub const AGENT_TOKEN_BUDGET_EXCEEDED: &str =
     "A child token budget cannot exceed its parent's budget.";
+pub const DELEGATION_BUDGET_FLOOR: i64 = 250_000;
+pub const AGENT_BUDGET_FLOOR_REFUSED: &str = "budget_floor";
 /// The PATCH route may lower an agent's budget but never raise it: only the
 /// agent's parent (`raise_agent_budget`) or the owner (the lifecycle route)
 /// allocates more. A separate constant keeps the refusal honest; reusing
@@ -78,6 +80,7 @@ pub struct AgentRecord {
     pub model_id: Option<String>,
     pub slot_budget: i64,
     pub daily_token_budget: i64,
+    pub budget_percent: Option<i64>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub retired_at_ms: Option<i64>,
@@ -125,7 +128,10 @@ pub struct DelegateAgent {
     pub acceptance: String,
     pub tools: Vec<String>,
     pub slot_budget: i64,
-    pub budget_tokens: i64,
+    #[serde(default)]
+    pub budget_tokens: Option<i64>,
+    #[serde(default)]
+    pub budget_percent: Option<i64>,
     pub deadline_ms: Option<i64>,
     pub group_id: Option<String>,
     pub item_id: Option<String>,
@@ -137,6 +143,33 @@ pub struct DelegationResult {
     pub agent_id: String,
     pub item_id: String,
     pub state: String,
+    pub budget_tokens: i64,
+    pub budget_percent: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentDelegationEventRecord {
+    pub id: String,
+    pub parent_agent_id: String,
+    pub requested_kind: String,
+    pub requested_title: String,
+    pub budget_percent: Option<i64>,
+    pub resolved_budget: i64,
+    pub reason_code: String,
+    pub detail: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentBudgetRequestResolution {
+    pub request_id: String,
+    pub escalation_depth: i64,
+    pub granted: bool,
+    pub budget_tokens: i64,
+    pub budget_percent: Option<i64>,
+    pub resolved_by: Option<String>,
+    pub message: String,
+    pub message_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -234,6 +267,7 @@ pub struct TaskItemRecord {
     pub state: String,
     pub assignee_agent_id: Option<String>,
     pub budget_tokens: i64,
+    pub budget_percent: Option<i64>,
     pub spent_tokens: i64,
     pub deadline_ms: Option<i64>,
     pub result_json: Option<String>,
@@ -320,14 +354,15 @@ fn row_agent(row: &Row<'_>) -> rusqlite::Result<AgentRecord> {
         model_id: row.get(13)?,
         slot_budget: row.get(14)?,
         daily_token_budget: row.get(15)?,
-        created_at_ms: row.get(16)?,
-        updated_at_ms: row.get(17)?,
-        retired_at_ms: row.get(18)?,
-        archived_at_ms: row.get(19)?,
-        superseded_by: row.get(20)?,
+        budget_percent: row.get(16)?,
+        created_at_ms: row.get(17)?,
+        updated_at_ms: row.get(18)?,
+        retired_at_ms: row.get(19)?,
+        archived_at_ms: row.get(20)?,
+        superseded_by: row.get(21)?,
     })
 }
-const AGENT_COLUMNS: &str = "id,bot_id,kind,parent_agent_id,depth,lifetime,state,name,instructions,conversation_id,folder_id,workspace_id,model_connection_id,model_id,slot_budget,daily_token_budget,created_at_ms,updated_at_ms,retired_at_ms,archived_at_ms,superseded_by";
+const AGENT_COLUMNS: &str = "id,bot_id,kind,parent_agent_id,depth,lifetime,state,name,instructions,conversation_id,folder_id,workspace_id,model_connection_id,model_id,slot_budget,daily_token_budget,budget_percent,created_at_ms,updated_at_ms,retired_at_ms,archived_at_ms,superseded_by";
 
 fn row_group(row: &Row<'_>) -> rusqlite::Result<TaskGroupRecord> {
     Ok(TaskGroupRecord {
@@ -358,20 +393,21 @@ fn row_item(row: &Row<'_>) -> rusqlite::Result<TaskItemRecord> {
         state: row.get(6)?,
         assignee_agent_id: row.get(7)?,
         budget_tokens: row.get(8)?,
-        spent_tokens: row.get(9)?,
-        deadline_ms: row.get(10)?,
-        result_json: row.get(11)?,
-        verification: row.get(12)?,
-        verified_by_agent_id: row.get(13)?,
-        blocked_reason: row.get(14)?,
-        attempts: row.get(15)?,
-        created_at_ms: row.get(16)?,
-        updated_at_ms: row.get(17)?,
-        verified_at_ms: row.get(18)?,
-        waived_by_owner: row.get::<_, i64>(19)? != 0,
+        budget_percent: row.get(9)?,
+        spent_tokens: row.get(10)?,
+        deadline_ms: row.get(11)?,
+        result_json: row.get(12)?,
+        verification: row.get(13)?,
+        verified_by_agent_id: row.get(14)?,
+        blocked_reason: row.get(15)?,
+        attempts: row.get(16)?,
+        created_at_ms: row.get(17)?,
+        updated_at_ms: row.get(18)?,
+        verified_at_ms: row.get(19)?,
+        waived_by_owner: row.get::<_, i64>(20)? != 0,
     })
 }
-const ITEM_COLUMNS: &str = "id,group_id,parent_item_id,title,goal,acceptance,state,assignee_agent_id,budget_tokens,spent_tokens,deadline_ms,result_json,verification,verified_by_agent_id,blocked_reason,attempts,created_at_ms,updated_at_ms,verified_at_ms,waived_by_owner";
+const ITEM_COLUMNS: &str = "id,group_id,parent_item_id,title,goal,acceptance,state,assignee_agent_id,budget_tokens,budget_percent,spent_tokens,deadline_ms,result_json,verification,verified_by_agent_id,blocked_reason,attempts,created_at_ms,updated_at_ms,verified_at_ms,waived_by_owner";
 fn row_event(row: &Row<'_>) -> rusqlite::Result<TaskEvent> {
     Ok(TaskEvent {
         id: row.get(0)?,
@@ -691,7 +727,7 @@ impl Store {
                 tx.execute("INSERT INTO folders(id,name,created_at_ms,memory_mode,pinned,icon,color,instructions) VALUES(?1,?2,?3,'project_only',0,'folder','slate',NULL)",params![folder_id,folder_name,now])?;
                 tx.execute("INSERT INTO conversation_folders(conversation_id,folder_id) VALUES(?1,?2)",params![conv,folder_id])?;
             }
-            tx.execute(&format!("INSERT INTO agents({AGENT_COLUMNS}) VALUES(?1,NULL,?2,?3,?4,?5,'active',?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?15,NULL,NULL,NULL)"),params![id,input.kind,input.parent_agent_id,depth,input.lifetime,name,input.instructions,conv,folder,workspace,input.model_connection_id,input.model_id,input.slot_budget,input.daily_token_budget,now])?;
+            tx.execute(&format!("INSERT INTO agents({AGENT_COLUMNS}) VALUES(?1,NULL,?2,?3,?4,?5,'active',?6,?7,?8,?9,?10,?11,?12,?13,?14,NULL,?15,?15,NULL,NULL,NULL)"),params![id,input.kind,input.parent_agent_id,depth,input.lifetime,name,input.instructions,conv,folder,workspace,input.model_connection_id,input.model_id,input.slot_budget,input.daily_token_budget,now])?;
             validate_slot_tree(&tx)?;
             validate_token_tree(&tx)?;
             let agent=tx.query_row(&format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1"),[&id],row_agent)?;
@@ -716,7 +752,11 @@ impl Store {
             || !bounded_text(&input.goal, 1, 8000)
             || !bounded_text(&input.acceptance, 1, 4000)
             || !(0..=MAX_AGENTS_PER_ROOT).contains(&input.slot_budget)
-            || input.budget_tokens < 0
+            || input.budget_tokens.is_some_and(|budget| budget < 0)
+            || input
+                .budget_percent
+                .is_some_and(|percent| !(1..=100).contains(&percent))
+            || (input.budget_tokens.is_some() && input.budget_percent.is_some())
             || input.idempotency_key.trim().is_empty()
             || input.idempotency_key.len() > 128
             || input.tools.len() > 128
@@ -733,17 +773,17 @@ impl Store {
         }
         self.call(move |connection| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if let Some((agent_id, item_id, state)) = tx
+            if let Some((agent_id, item_id, state, budget_tokens, budget_percent)) = tx
                 .query_row(
-                    "SELECT id,delegation_item_id,state FROM agents WHERE parent_agent_id=?1 AND delegation_key=?2",
+                    "SELECT id,delegation_item_id,state,daily_token_budget,budget_percent FROM agents WHERE parent_agent_id=?1 AND delegation_key=?2",
                     params![parent_id, input.idempotency_key],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?)),
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?, row.get::<_, Option<i64>>(4)?)),
                 )
                 .optional()?
             {
                 let item_id = item_id.ok_or(rusqlite::Error::InvalidQuery)?;
                 tx.commit()?;
-                return Ok(DelegationResult { agent_id, item_id, state });
+                return Ok(DelegationResult { agent_id, item_id, state, budget_tokens, budget_percent });
             }
             let parent = tx
                 .query_row(&format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1"), [&parent_id], row_agent)
@@ -774,10 +814,31 @@ impl Store {
                 parent.daily_token_budget.min(budget).saturating_sub(spent).saturating_sub(reserved)
             } else {
                 parent.daily_token_budget.saturating_sub(committed_child_budget)
-            }.min(remaining_agent_allowance(&tx,&parent_id,None)?);
-            if input.budget_tokens > remaining {
+            }.min(remaining_agent_allowance(&tx,&parent_id,None)?).max(0);
+            let resolved = resolve_delegation_budget_for_allowance(
+                &tx,
+                &parent_id,
+                input.budget_percent,
+                input.budget_tokens,
+                None,
+                remaining,
+            )?;
+            let budget_tokens = resolved.budget_tokens;
+            let usable = remaining.saturating_sub(DELEGATION_BUDGET_FLOOR);
+            if budget_tokens < DELEGATION_BUDGET_FLOOR {
+                let shortfall = DELEGATION_BUDGET_FLOOR - budget_tokens;
+                let detail = format!("budget_floor: resolved budget {budget_tokens} has a shortfall of {shortfall} tokens below the {DELEGATION_BUDGET_FLOOR}-token floor; parent allowance is {remaining} tokens; request_key={}", input.idempotency_key);
+                insert_delegation_event(&tx, &parent_id, &input.kind, &input.title, resolved.budget_percent, budget_tokens, AGENT_BUDGET_FLOOR_REFUSED, &detail)?;
+                tx.commit()?;
+                return Err(StoreError(format!("{AGENT_BUDGET_FLOOR_REFUSED}: {detail}")));
+            }
+            if budget_tokens > usable {
+                let detail = format!("budget_over_allowance: resolved budget {budget_tokens} exceeds the {usable}-token child allowance after retaining the {DELEGATION_BUDGET_FLOOR}-token parent reserve; parent allowance is {remaining} tokens; request_key={}", input.idempotency_key);
+                insert_delegation_event(&tx, &parent_id, &input.kind, &input.title, resolved.budget_percent, budget_tokens, "budget_over_allowance", &detail)?;
+                tx.commit()?;
                 return Err(StoreError(AGENT_TOKEN_BUDGET_EXCEEDED.into()));
             }
+            let budget_percent = resolved.budget_percent;
             let parent_tools_json: String = tx.query_row("SELECT tools_json FROM agents WHERE id=?1", [&parent_id], |row| row.get(0))?;
             if parent.parent_agent_id.is_some() {
                 let inherited: Vec<String> = serde_json::from_str(&parent_tools_json).unwrap_or_default();
@@ -811,11 +872,11 @@ impl Store {
                 tx.execute("INSERT INTO conversation_folders(conversation_id,folder_id) VALUES(?1,?2)", params![conversation_id, folder_id])?;
             }
             let depth = parent.depth + 1;
-            tx.execute(&format!("INSERT INTO agents({AGENT_COLUMNS}) VALUES(?1,NULL,?2,?3,?4,?5,'active',?6,NULL,?7,?8,?9,?10,?11,?12,?13,?14,?14,NULL,NULL,NULL)"), params![id, input.kind, parent_id, depth, input.lifetime, name, conversation_id, folder_id, workspace, parent.model_connection_id, parent.model_id, input.slot_budget, input.budget_tokens, now])?;
+            tx.execute(&format!("INSERT INTO agents({AGENT_COLUMNS}) VALUES(?1,NULL,?2,?3,?4,?5,'active',?6,NULL,?7,?8,?9,?10,?11,?12,?13,?14,?15,?15,NULL,NULL,NULL)"), params![id, input.kind, parent_id, depth, input.lifetime, name, conversation_id, folder_id, workspace, parent.model_connection_id, parent.model_id, input.slot_budget, budget_tokens, budget_percent, now])?;
             let requested_tools = serde_json::to_string(&input.tools).map_err(|_| rusqlite::Error::InvalidQuery)?;
             tx.execute("UPDATE agents SET delegation_key=?2,tools_json=?3 WHERE id=?1", params![id, input.idempotency_key, requested_tools])?;
             if input.group_id.is_none() {
-                tx.execute("INSERT INTO task_groups(id,lead_agent_id,parent_group_id,title,goal,state,priority,budget_tokens,created_at_ms,updated_at_ms) VALUES(?1,?2,NULL,?3,?4,'active',3,?5,?6,?6)", params![group_id, parent_id, format!("Delegated: {}", name), input.goal, input.budget_tokens, now])?;
+                tx.execute("INSERT INTO task_groups(id,lead_agent_id,parent_group_id,title,goal,state,priority,budget_tokens,created_at_ms,updated_at_ms) VALUES(?1,?2,NULL,?3,?4,'active',3,?5,?6,?6)", params![group_id, parent_id, format!("Delegated: {}", name), input.goal, budget_tokens, now])?;
             } else {
                 let group_lead: Option<String> = tx.query_row("SELECT lead_agent_id FROM task_groups WHERE id=?1", [&group_id], |row| row.get(0)).optional()?;
                 if group_lead.as_deref() != Some(parent_id.as_str()) { return Err(StoreError(GROUP_UNKNOWN.into())); }
@@ -824,9 +885,9 @@ impl Store {
                 let item: Option<(String, String, Option<String>)> = tx.query_row("SELECT group_id,state,assignee_agent_id FROM task_items WHERE id=?1", [existing_item], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).optional()?;
                 let Some((existing_group, state, assignee)) = item else { return Err(StoreError(ITEM_UNKNOWN.into())); };
                 if existing_group != group_id || !matches!(state.as_str(), "proposed" | "queued") || assignee.as_deref().is_some_and(|value| value != parent_id) { return Err(StoreError(STATE_INVALID.into())); }
-                tx.execute("UPDATE task_items SET title=?2,goal=?3,acceptance=?4,state='queued',assignee_agent_id=?5,budget_tokens=?6,deadline_ms=?7,updated_at_ms=?8 WHERE id=?1", params![existing_item, name, input.goal, input.acceptance, id, input.budget_tokens, input.deadline_ms, now])?;
+                tx.execute("UPDATE task_items SET title=?2,goal=?3,acceptance=?4,state='queued',assignee_agent_id=?5,budget_tokens=?6,budget_percent=?7,deadline_ms=?8,updated_at_ms=?9 WHERE id=?1", params![existing_item, name, input.goal, input.acceptance, id, budget_tokens, budget_percent, input.deadline_ms, now])?;
             } else {
-                tx.execute("INSERT INTO task_items(id,group_id,parent_item_id,title,goal,acceptance,state,assignee_agent_id,budget_tokens,deadline_ms,created_at_ms,updated_at_ms) VALUES(?1,?2,NULL,?3,?4,?5,'queued',?6,?7,?8,?9,?9)", params![item_id, group_id, name, input.goal, input.acceptance, id, input.budget_tokens, input.deadline_ms, now])?;
+                tx.execute("INSERT INTO task_items(id,group_id,parent_item_id,title,goal,acceptance,state,assignee_agent_id,budget_tokens,budget_percent,deadline_ms,created_at_ms,updated_at_ms) VALUES(?1,?2,NULL,?3,?4,?5,'queued',?6,?7,?8,?9,?10,?10)", params![item_id, group_id, name, input.goal, input.acceptance, id, budget_tokens, budget_percent, input.deadline_ms, now])?;
             }
             tx.execute("UPDATE agents SET delegation_item_id=?2 WHERE id=?1", params![id, item_id])?;
             insert_event(&tx, &group_id, Some(&item_id), Some(&parent_id), "delegated", &format!("Delegated {} to {}.", name, id), now)?;
@@ -834,7 +895,116 @@ impl Store {
             validate_slot_tree(&tx)?;
             validate_token_tree(&tx)?;
             tx.commit()?;
-            Ok(DelegationResult { agent_id: id, item_id, state: "active".into() })
+            Ok(DelegationResult { agent_id: id, item_id, state: "active".into(), budget_tokens, budget_percent })
+        }).await
+    }
+
+    pub async fn resolve_agent_budget_request(
+        &self,
+        requester_agent_id: String,
+        request_id: String,
+        budget_tokens: Option<i64>,
+        budget_percent: Option<i64>,
+        rationale: String,
+    ) -> Result<AgentBudgetRequestResolution, StoreError> {
+        if (budget_tokens.is_none() == budget_percent.is_none())
+            || budget_tokens.is_some_and(|budget| budget < 0)
+            || budget_percent.is_some_and(|percent| !(1..=100).contains(&percent))
+            || request_id.trim().is_empty()
+            || request_id.len() > 128
+            || !bounded_text(&rationale, 1, 2000)
+        {
+            return Err(StoreError(AGENT_INVALID.into()));
+        }
+        self.call(move |connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(body) = tx.query_row(
+                "SELECT body FROM agent_messages WHERE to_agent_id=?1 AND kind='answer' AND json_extract(body,'$.request_id')=?2 AND json_extract(body,'$.escalation_depth')=0 ORDER BY created_at_ms DESC LIMIT 1",
+                params![requester_agent_id, request_id],
+                |row| row.get::<_, String>(0),
+            ).optional()? {
+                let prior = serde_json::from_str::<AgentBudgetRequestResolution>(&body)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                tx.commit()?;
+                return Ok(prior);
+            }
+            let target = tx.query_row(
+                &format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1"),
+                [&requester_agent_id],
+                row_agent,
+            ).optional()?.ok_or_else(|| StoreError(AGENT_UNKNOWN.into()))?;
+            if target.state != "active" {
+                return Err(StoreError(STATE_INVALID.into()));
+            }
+            let parent_id = target.parent_agent_id.as_deref()
+                .ok_or_else(|| StoreError(AGENT_BUDGET_RAISE_REFUSED.into()))?;
+            let requested = resolve_delegation_budget(
+                &tx, parent_id, budget_percent, budget_tokens, Some(&requester_agent_id),
+            )?;
+            if requested.budget_tokens <= target.daily_token_budget {
+                return Err(StoreError(AGENT_INVALID.into()));
+            }
+            let mut hops = vec![insert_budget_request_hop(
+                &tx,
+                &requester_agent_id,
+                parent_id,
+                &requester_agent_id,
+                requested.budget_tokens,
+                requested.budget_percent,
+                &request_id,
+                &rationale,
+                0,
+            )?];
+            let resolved_by = grant_budget_with_escalation(
+                &tx,
+                &requester_agent_id,
+                requested,
+                0,
+                &request_id,
+                &rationale,
+                &mut hops,
+            )?;
+            let granted = resolved_by.is_some();
+            let result_message = if granted {
+                format!("The budget request was granted at {} tokens.", requested.budget_tokens)
+            } else {
+                format!("No ancestor could fund the requested {} tokens; the current allocation remains {} tokens.", requested.budget_tokens, target.daily_token_budget)
+            };
+            let mut result = None;
+            for hop in &hops {
+                let response = answer_budget_request_hop(
+                    &tx,
+                    hop,
+                    &request_id,
+                    granted,
+                    &result_message,
+                    resolved_by.as_deref(),
+                )?;
+                if hop.escalation_depth == 0 {
+                    result = Some(response);
+                }
+            }
+            let result = result.ok_or(rusqlite::Error::InvalidQuery)?;
+            tx.commit()?;
+            Ok(result)
+        }).await
+    }
+
+    pub async fn list_agent_delegation_events(
+        &self,
+        parent_agent_id: String,
+        limit: usize,
+    ) -> Result<Vec<AgentDelegationEventRecord>, StoreError> {
+        let limit = limit.clamp(1, 500) as i64;
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT id,parent_agent_id,requested_kind,requested_title,budget_percent,resolved_budget,reason_code,detail,created_at_ms FROM agent_delegation_events WHERE parent_agent_id=?1 ORDER BY created_at_ms DESC,id DESC LIMIT ?2",
+            )?;
+            statement.query_map(params![parent_agent_id, limit], |row| Ok(AgentDelegationEventRecord {
+                id: row.get(0)?, parent_agent_id: row.get(1)?, requested_kind: row.get(2)?,
+                requested_title: row.get(3)?, budget_percent: row.get(4)?, resolved_budget: row.get(5)?,
+                reason_code: row.get(6)?, detail: row.get(7)?, created_at_ms: row.get(8)?,
+            }))?.collect::<Result<Vec<_>, _>>().map_err(Into::into)
         }).await
     }
 
@@ -852,6 +1022,72 @@ impl Store {
                 [agent_id], |row| row.get(0),
             )?;
             Ok(available)
+        }).await
+    }
+
+    pub async fn block_item_for_budget_exhaustion(
+        &self,
+        agent_id: String,
+        item_id: String,
+        spent_tokens: i64,
+        requested_tokens: i64,
+    ) -> Result<bool, StoreError> {
+        self.call(move |connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let item: Option<(String, String)> = tx.query_row(
+                "SELECT group_id,state FROM task_items WHERE id=?1 AND assignee_agent_id=?2",
+                params![item_id, agent_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?;
+            let Some((group_id, state)) = item else { return Ok(false) };
+            if !matches!(state.as_str(), "queued" | "running") {
+                tx.commit()?;
+                return Ok(false);
+            }
+            let now = now_ms();
+            tx.execute(
+                "UPDATE task_items SET state='blocked',blocked_reason='budget_exhausted',updated_at_ms=?2 WHERE id=?1 AND state IN ('queued','running')",
+                params![item_id, now],
+            )?;
+            insert_event(
+                &tx,
+                &group_id,
+                Some(&item_id),
+                Some(&agent_id),
+                "blocked",
+                &format!("Budget exhausted after {spent_tokens} tokens; requested budget was {requested_tokens} tokens."),
+                now,
+            )?;
+            let parent_id: Option<String> = tx.query_row(
+                "SELECT parent_agent_id FROM agents WHERE id=?1",
+                [&agent_id],
+                |row| row.get(0),
+            )?;
+            if let Some(parent_id) = parent_id {
+                let body = serde_json::json!({
+                    "request_type": "request_budget",
+                    "requester_agent_id": agent_id,
+                    "request": {
+                        "spent_tokens": spent_tokens,
+                        "requested_tokens": requested_tokens,
+                        "budget_tokens": requested_tokens,
+                        "rationale": "The work item was blocked because its token budget was exhausted."
+                    }
+                }).to_string();
+                tx.execute(
+                    "INSERT INTO agent_messages(id,from_agent_id,to_agent_id,group_id,item_id,kind,body,status,created_at_ms) VALUES(?1,?2,?3,?4,?5,'request',?6,'open',?7)",
+                    params![Uuid::new_v4().to_string(), agent_id, parent_id, group_id, item_id, body, now],
+                )?;
+                enqueue_wake_in_tx(
+                    &tx,
+                    &parent_id,
+                    "request",
+                    &format!("{} requests a budget raise after spending {spent_tokens} of {requested_tokens} tokens.", agent_id),
+                    now,
+                )?;
+            }
+            tx.commit()?;
+            Ok(true)
         }).await
     }
 
@@ -1828,6 +2064,36 @@ mod tests {
             .unwrap()
     }
 
+    fn delegation_request(
+        kind: &str,
+        title: &str,
+        budget_tokens: Option<i64>,
+        budget_percent: Option<i64>,
+        slot_budget: i64,
+        idempotency_key: &str,
+    ) -> DelegateAgent {
+        DelegateAgent {
+            kind: kind.into(),
+            lifetime: if kind == "lead" {
+                "persistent"
+            } else {
+                "ephemeral"
+            }
+            .into(),
+            title: title.into(),
+            goal: "Perform one bounded task".into(),
+            acceptance: "Report a bounded result".into(),
+            tools: Vec::new(),
+            slot_budget,
+            budget_tokens,
+            budget_percent,
+            deadline_ms: None,
+            group_id: None,
+            item_id: None,
+            idempotency_key: idempotency_key.into(),
+        }
+    }
+
     #[tokio::test]
     async fn schema_40_backfills_every_existing_bot_to_a_root_agent() {
         let (dir, store) = setup().await;
@@ -2404,7 +2670,9 @@ mod tests {
             acceptance: "A result is reported".into(),
             tools: vec!["web_search".into()],
             slot_budget: 2,
-            budget_tokens: 1000,
+            budget_tokens: Some(1_000_000),
+
+            budget_percent: None,
             deadline_ms: None,
             group_id: None,
             item_id: None,
@@ -2438,7 +2706,9 @@ mod tests {
                     acceptance: "Evidence is attached".into(),
                     tools: vec!["web_search".into()],
                     slot_budget: 0,
-                    budget_tokens: 900,
+                    budget_tokens: Some(250_000),
+
+                    budget_percent: None,
                     deadline_ms: None,
                     group_id: None,
                     item_id: None,
@@ -2472,7 +2742,9 @@ mod tests {
                         acceptance: "No".into(),
                         tools: vec![],
                         slot_budget: 0,
-                        budget_tokens: parent.daily_token_budget + 1,
+                        budget_tokens: Some(parent.daily_token_budget + 1),
+
+                        budget_percent: None,
                         deadline_ms: None,
                         group_id: None,
                         item_id: None,
@@ -2497,7 +2769,9 @@ mod tests {
                         acceptance: "No".into(),
                         tools: vec![],
                         slot_budget: 0,
-                        budget_tokens: parent.daily_token_budget - 1,
+                        budget_tokens: Some(parent.daily_token_budget - 1),
+
+                        budget_percent: None,
                         deadline_ms: None,
                         group_id: None,
                         item_id: None,
@@ -2522,7 +2796,9 @@ mod tests {
                         acceptance: "No".into(),
                         tools: vec![],
                         slot_budget: 10,
-                        budget_tokens: 1,
+                        budget_tokens: Some(250_000),
+
+                        budget_percent: None,
                         deadline_ms: None,
                         group_id: None,
                         item_id: None,
@@ -2535,6 +2811,680 @@ mod tests {
                 .0,
             SLOT_BUDGET_EXCEEDED
         );
+    }
+
+    #[tokio::test]
+    async fn delegation_shares_use_free_slots_and_preserve_absolute_provenance() {
+        let (_dir, store) = setup().await;
+        let bot = store.create_bot(Some("Share root".into())).await.unwrap();
+        let root = root_for(&store, &bot.id).await;
+        store
+            .update_agent(
+                root.id.clone(),
+                AgentPatch {
+                    slot_budget: Some(10),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let initial = root.daily_token_budget;
+
+        let default = store
+            .delegate_agent(
+                root.id.clone(),
+                delegation_request("lead", "Default share", None, None, 0, "share-default"),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(default.budget_percent, Some(9));
+        assert_eq!(default.budget_tokens, initial * 9 / 100);
+        let first_agent = store
+            .get_agent(default.agent_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_agent.daily_token_budget, default.budget_tokens);
+        assert_eq!(first_agent.budget_percent, default.budget_percent);
+
+        let remaining = initial - default.budget_tokens;
+        let explicit_share = store
+            .delegate_agent(
+                root.id.clone(),
+                delegation_request(
+                    "lead",
+                    "Explicit share",
+                    None,
+                    Some(20),
+                    0,
+                    "share-explicit",
+                ),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(explicit_share.budget_percent, Some(20));
+        assert_eq!(explicit_share.budget_tokens, remaining * 20 / 100);
+
+        let absolute = store
+            .delegate_agent(
+                root.id.clone(),
+                delegation_request(
+                    "lead",
+                    "Absolute budget",
+                    Some(300_000),
+                    None,
+                    0,
+                    "share-absolute",
+                ),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(absolute.budget_tokens, 300_000);
+        assert_eq!(absolute.budget_percent, None);
+        let item = store
+            .task_item_for_agent(absolute.agent_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.budget_tokens, 300_000);
+        assert_eq!(item.budget_percent, None);
+
+        assert_eq!(
+            store
+                .delegate_agent(
+                    root.id.clone(),
+                    delegation_request(
+                        "lead",
+                        "Over-reserved share",
+                        None,
+                        Some(100),
+                        0,
+                        "share-over-request",
+                    ),
+                    Vec::new(),
+                )
+                .await
+                .unwrap_err()
+                .0,
+            AGENT_TOKEN_BUDGET_EXCEEDED
+        );
+        let events = store
+            .list_agent_delegation_events(root.id.clone(), 10)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].reason_code, "budget_over_allowance");
+
+        let one_slot_bot = store
+            .create_bot(Some("One free slot root".into()))
+            .await
+            .unwrap();
+        let one_slot_root = root_for(&store, &one_slot_bot.id).await;
+        store
+            .update_agent(
+                one_slot_root.id.clone(),
+                AgentPatch {
+                    slot_budget: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let one_free_slot = store
+            .delegate_agent(
+                one_slot_root.id.clone(),
+                delegation_request("lead", "One free slot", None, None, 0, "share-one-slot"),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(one_free_slot.budget_percent, Some(50));
+        assert_eq!(
+            one_free_slot.budget_tokens,
+            one_slot_root.daily_token_budget / 2
+        );
+    }
+
+    #[tokio::test]
+    async fn delegation_floor_refusal_audits_without_creating_agent_resources() {
+        let (_dir, store) = setup().await;
+        let bot = store.create_bot(Some("Floor root".into())).await.unwrap();
+        let root = root_for(&store, &bot.id).await;
+        store
+            .update_agent(
+                root.id.clone(),
+                AgentPatch {
+                    slot_budget: Some(2),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let before = store
+            .call(|connection| {
+                Ok((
+                    connection.query_row("SELECT count(*) FROM agents", [], |row| {
+                        row.get::<_, i64>(0)
+                    })?,
+                    connection.query_row("SELECT count(*) FROM task_items", [], |row| {
+                        row.get::<_, i64>(0)
+                    })?,
+                    connection.query_row("SELECT count(*) FROM conversations", [], |row| {
+                        row.get::<_, i64>(0)
+                    })?,
+                ))
+            })
+            .await
+            .unwrap();
+
+        let error = store
+            .delegate_agent(
+                root.id.clone(),
+                delegation_request(
+                    "lead",
+                    "Below floor",
+                    Some(100_000),
+                    None,
+                    0,
+                    "floor-refusal",
+                ),
+                Vec::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.0.contains("budget_floor"), "{}", error.0);
+        assert!(
+            error.0.contains("shortfall of 150000 tokens"),
+            "{}",
+            error.0
+        );
+        assert!(error.0.contains("parent allowance"), "{}", error.0);
+
+        let after = store
+            .call(|connection| {
+                Ok((
+                    connection.query_row("SELECT count(*) FROM agents", [], |row| {
+                        row.get::<_, i64>(0)
+                    })?,
+                    connection.query_row("SELECT count(*) FROM task_items", [], |row| {
+                        row.get::<_, i64>(0)
+                    })?,
+                    connection.query_row("SELECT count(*) FROM conversations", [], |row| {
+                        row.get::<_, i64>(0)
+                    })?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(after, before);
+        let events = store
+            .list_agent_delegation_events(root.id, 10)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].requested_title, "Below floor");
+        assert_eq!(events[0].reason_code, AGENT_BUDGET_FLOOR_REFUSED);
+        assert_eq!(events[0].resolved_budget, 100_000);
+        assert!(events[0].detail.contains("shortfall of 150000 tokens"));
+        assert!(events[0].detail.contains("parent allowance"));
+    }
+
+    #[tokio::test]
+    async fn budget_request_is_granted_by_the_nearest_funding_parent() {
+        let (_dir, store) = setup().await;
+        let bot = store
+            .create_bot(Some("Direct grant root".into()))
+            .await
+            .unwrap();
+        let root = root_for(&store, &bot.id).await;
+        store
+            .update_agent(
+                root.id.clone(),
+                AgentPatch {
+                    slot_budget: Some(4),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let lead = store
+            .delegate_agent(
+                root.id.clone(),
+                delegation_request("lead", "Fund child", Some(2_000_000), None, 2, "fund-lead"),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let child = store
+            .delegate_agent(
+                lead.agent_id.clone(),
+                delegation_request(
+                    "subagent",
+                    "Requester",
+                    Some(250_000),
+                    None,
+                    0,
+                    "fund-child",
+                ),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+
+        let result = store
+            .resolve_agent_budget_request(
+                child.agent_id.clone(),
+                "request-direct".into(),
+                Some(400_000),
+                None,
+                "The task needs one more bounded analysis pass.".into(),
+            )
+            .await
+            .unwrap();
+        assert!(result.granted);
+        assert_eq!(result.escalation_depth, 0);
+        assert_eq!(result.budget_tokens, 400_000);
+        assert_eq!(result.resolved_by.as_deref(), Some(lead.agent_id.as_str()));
+        let updated = store
+            .get_agent(child.agent_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.daily_token_budget, 400_000);
+        let events = store
+            .list_agent_lifecycle_events(child.agent_id.clone(), 10)
+            .await
+            .unwrap();
+        assert!(events.iter().any(|event| {
+            event.action == "budget_changed"
+                && event.actor_agent_id.as_deref() == Some(lead.agent_id.as_str())
+        }));
+    }
+
+    #[tokio::test]
+    async fn budget_request_escalates_when_the_lead_cannot_fund_the_child() {
+        let (_dir, store) = setup().await;
+        let bot = store
+            .create_bot(Some("Escalation root".into()))
+            .await
+            .unwrap();
+        let root = root_for(&store, &bot.id).await;
+        store
+            .update_agent(
+                root.id.clone(),
+                AgentPatch {
+                    slot_budget: Some(4),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let lead = store
+            .delegate_agent(
+                root.id.clone(),
+                delegation_request(
+                    "lead",
+                    "Constrained lead",
+                    Some(500_000),
+                    None,
+                    1,
+                    "escalate-lead",
+                ),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let child = store
+            .delegate_agent(
+                lead.agent_id.clone(),
+                delegation_request(
+                    "subagent",
+                    "Escalating child",
+                    Some(250_000),
+                    None,
+                    0,
+                    "escalate-child",
+                ),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+
+        let result = store
+            .resolve_agent_budget_request(
+                child.agent_id.clone(),
+                "request-escalate".into(),
+                Some(600_000),
+                None,
+                "The assigned result needs more tokens.".into(),
+            )
+            .await
+            .unwrap();
+        assert!(result.granted);
+        assert_eq!(result.escalation_depth, 0);
+        assert_eq!(result.budget_tokens, 600_000);
+        assert_eq!(result.resolved_by.as_deref(), Some(root.id.as_str()));
+        assert_eq!(
+            store
+                .get_agent(lead.agent_id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .daily_token_budget,
+            850_000
+        );
+        let child_events = store
+            .list_agent_lifecycle_events(child.agent_id.clone(), 10)
+            .await
+            .unwrap();
+        assert!(child_events.iter().any(|event| {
+            event.action == "budget_changed"
+                && event.actor_agent_id.as_deref() == Some(lead.agent_id.as_str())
+        }));
+        let lead_events = store
+            .list_agent_lifecycle_events(lead.agent_id.clone(), 10)
+            .await
+            .unwrap();
+        assert!(lead_events.iter().any(|event| {
+            event.action == "budget_changed"
+                && event.actor_agent_id.as_deref() == Some(root.id.as_str())
+        }));
+    }
+
+    #[tokio::test]
+    async fn budget_exhaustion_blocks_work_and_a_top_up_resumes_it() {
+        let (_dir, store) = setup().await;
+        let bot = store.create_bot(Some("Block root".into())).await.unwrap();
+        let root = root_for(&store, &bot.id).await;
+        store
+            .update_agent(
+                root.id.clone(),
+                AgentPatch {
+                    slot_budget: Some(2),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let child = store
+            .delegate_agent(
+                root.id.clone(),
+                delegation_request(
+                    "lead",
+                    "Budget-bound work",
+                    Some(250_000),
+                    None,
+                    0,
+                    "block-child",
+                ),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .block_item_for_budget_exhaustion(
+                    child.agent_id.clone(),
+                    child.item_id.clone(),
+                    260_000,
+                    250_000,
+                )
+                .await
+                .unwrap()
+        );
+        let blocked: TaskItemRecord = store
+            .call({
+                let item_id = child.item_id.clone();
+                move |connection| {
+                    connection
+                        .query_row(
+                            &format!("SELECT {ITEM_COLUMNS} FROM task_items WHERE id=?1"),
+                            [item_id],
+                            row_item,
+                        )
+                        .map_err(Into::into)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(blocked.state, "blocked");
+        assert_eq!(blocked.blocked_reason.as_deref(), Some("budget_exhausted"));
+        let message: (String, String, String) = store
+            .call({
+                let root_id = root.id.clone();
+                move |connection| {
+                    connection
+                        .query_row(
+                            "SELECT kind,status,body FROM agent_messages WHERE to_agent_id=?1 AND kind='request' ORDER BY created_at_ms DESC LIMIT 1",
+                            [root_id],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        )
+                        .map_err(Into::into)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(message.0, "request");
+        assert_eq!(message.1, "open");
+        assert!(message.2.contains("260000"));
+        assert!(message.2.contains("250000"));
+        assert!(
+            !store
+                .agent_wakes_in_state("queued".into())
+                .await
+                .unwrap()
+                .iter()
+                .all(|wake| wake.agent_id != root.id)
+        );
+
+        store
+            .set_agent_budget(root.id.clone(), child.agent_id.clone(), Some(400_000), None)
+            .await
+            .unwrap();
+        let resumed = store
+            .task_item_for_agent(child.agent_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.state, "queued");
+        assert_eq!(resumed.blocked_reason, None);
+        assert_eq!(resumed.budget_tokens, 400_000);
+        let wake = store
+            .agent_wakes_in_state("queued".into())
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|wake| wake.agent_id == child.agent_id)
+            .expect("the top-up leaves a wake queued for resumed work");
+        assert!(wake.reason.contains("token-budget top-up"));
+    }
+
+    #[tokio::test]
+    async fn delegation_budget_migration_replays_on_a_schema_56_copy() {
+        let directory = tempdir().unwrap();
+        let source_path = directory.path().join("schema_60.sqlite3");
+        let copy_path = directory.path().join("schema_56_copy.sqlite3");
+        let store = Store::open(source_path.clone()).await.unwrap();
+        let bot = store
+            .create_bot(Some("Migration rehearsal".into()))
+            .await
+            .unwrap();
+        let root = root_for(&store, &bot.id).await;
+        store
+            .update_agent(
+                root.id.clone(),
+                AgentPatch {
+                    slot_budget: Some(2),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let child = store
+            .delegate_agent(
+                root.id.clone(),
+                delegation_request(
+                    "lead",
+                    "Pre-migration lead",
+                    Some(350_000),
+                    None,
+                    0,
+                    "migration-rehearsal",
+                ),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        store
+            .call(|connection| {
+                connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+                connection.pragma_update(None, "journal_mode", "DELETE")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(store);
+
+        std::fs::copy(&source_path, &copy_path).unwrap();
+        let copy = Connection::open(&copy_path).unwrap();
+        copy.execute_batch(
+            "DROP TABLE agent_delegation_events;
+             ALTER TABLE task_items DROP COLUMN budget_percent;
+             ALTER TABLE agents DROP COLUMN budget_percent;
+             ALTER TABLE agents DROP COLUMN tools_mode;
+             ALTER TABLE agents DROP COLUMN workspace_mode;
+             ALTER TABLE bots DROP COLUMN wake_notice_at_ms;
+             ALTER TABLE bots DROP COLUMN wake_paused_until_ms;
+             ALTER TABLE bots DROP COLUMN wake_consecutive_failures;
+             PRAGMA user_version=56;",
+        )
+        .unwrap();
+        assert_eq!(
+            copy.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            56
+        );
+        drop(copy);
+
+        let upgraded = Store::open(copy_path).await.unwrap();
+        let version = upgraded
+            .call(|connection| {
+                Ok(connection
+                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let restored = upgraded
+            .get_agent(child.agent_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.daily_token_budget, 350_000);
+        assert_eq!(restored.budget_percent, None);
+        let item = upgraded
+            .task_item_for_agent(child.agent_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.budget_tokens, 350_000);
+        assert_eq!(item.budget_percent, None);
+    }
+
+    #[tokio::test]
+    async fn parent_budget_management_accepts_shares_and_audits_both_granters() {
+        let (_dir, store) = setup().await;
+        let bot = store.create_bot(Some("Managed root".into())).await.unwrap();
+        let root = root_for(&store, &bot.id).await;
+        store
+            .update_agent(
+                root.id.clone(),
+                AgentPatch {
+                    slot_budget: Some(4),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let lead = store
+            .delegate_agent(
+                root.id.clone(),
+                delegation_request(
+                    "lead",
+                    "Managed lead",
+                    Some(1_000_000),
+                    None,
+                    1,
+                    "managed-lead",
+                ),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let child = store
+            .delegate_agent(
+                lead.agent_id.clone(),
+                delegation_request(
+                    "subagent",
+                    "Managed child",
+                    Some(250_000),
+                    None,
+                    0,
+                    "managed-child",
+                ),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+
+        let child_updated = store
+            .set_agent_budget(
+                lead.agent_id.clone(),
+                child.agent_id.clone(),
+                None,
+                Some(40),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(child_updated.daily_token_budget, 400_000);
+        assert_eq!(child_updated.budget_percent, Some(40));
+        let lead_updated = store
+            .set_agent_budget(
+                root.id.clone(),
+                lead.agent_id.clone(),
+                Some(2_000_000),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lead_updated.daily_token_budget, 2_000_000);
+        assert_eq!(lead_updated.budget_percent, None);
+
+        let child_events = store
+            .list_agent_lifecycle_events(child.agent_id, 10)
+            .await
+            .unwrap();
+        assert!(child_events.iter().any(|event| {
+            event.action == "budget_changed"
+                && event.actor_agent_id.as_deref() == Some(lead.agent_id.as_str())
+                && event
+                    .body
+                    .as_deref()
+                    .is_some_and(|body| body.contains("40"))
+        }));
+        let lead_events = store
+            .list_agent_lifecycle_events(lead.agent_id, 10)
+            .await
+            .unwrap();
+        assert!(lead_events.iter().any(|event| {
+            event.action == "budget_changed"
+                && event.actor_agent_id.as_deref() == Some(root.id.as_str())
+        }));
     }
 
     #[tokio::test]
@@ -2563,7 +3513,9 @@ mod tests {
                     acceptance: "Usage is charged once".into(),
                     tools: vec![],
                     slot_budget: 0,
-                    budget_tokens: 200,
+                    budget_tokens: Some(250_000),
+
+                    budget_percent: None,
                     deadline_ms: None,
                     group_id: None,
                     item_id: None,
@@ -2669,7 +3621,9 @@ mod tests {
                     acceptance: "Children stop".into(),
                     tools: vec![],
                     slot_budget: 1,
-                    budget_tokens: 1000,
+                    budget_tokens: Some(1_000_000),
+
+                    budget_percent: None,
                     deadline_ms: None,
                     group_id: None,
                     item_id: None,
@@ -2690,7 +3644,9 @@ mod tests {
                     acceptance: "Run stops".into(),
                     tools: vec![],
                     slot_budget: 0,
-                    budget_tokens: 500,
+                    budget_tokens: Some(250_000),
+
+                    budget_percent: None,
                     deadline_ms: None,
                     group_id: None,
                     item_id: None,
@@ -2797,7 +3753,9 @@ mod tests {
                     acceptance: "Delegated work is cancelled".into(),
                     tools: vec![],
                     slot_budget: 1,
-                    budget_tokens: 1_000,
+                    budget_tokens: Some(1_000_000),
+
+                    budget_percent: None,
                     deadline_ms: None,
                     group_id: None,
                     item_id: None,
@@ -2852,7 +3810,9 @@ mod tests {
                     acceptance: "Work stops on cancellation".into(),
                     tools: vec![],
                     slot_budget: 0,
-                    budget_tokens: 500,
+                    budget_tokens: Some(250_000),
+
+                    budget_percent: None,
                     deadline_ms: None,
                     group_id: Some(group_id.clone()),
                     item_id: Some(item.id.clone()),
@@ -2981,7 +3941,9 @@ mod tests {
                     acceptance: "Resume".into(),
                     tools: vec![],
                     slot_budget: 1,
-                    budget_tokens: 1000,
+                    budget_tokens: Some(1_000_000),
+
+                    budget_percent: None,
                     deadline_ms: None,
                     group_id: None,
                     item_id: None,
@@ -3002,7 +3964,9 @@ mod tests {
                     acceptance: "Use answer".into(),
                     tools: vec![],
                     slot_budget: 0,
-                    budget_tokens: 500,
+                    budget_tokens: Some(250_000),
+
+                    budget_percent: None,
                     deadline_ms: None,
                     group_id: None,
                     item_id: None,
@@ -3456,6 +4420,90 @@ fn check_slot_room(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolvedAgentBudget {
+    budget_tokens: i64,
+    budget_percent: Option<i64>,
+}
+
+fn resolve_delegation_budget(
+    connection: &Connection,
+    parent_id: &str,
+    requested_percent: Option<i64>,
+    absolute_budget: Option<i64>,
+    excluded_child_id: Option<&str>,
+) -> Result<ResolvedAgentBudget, StoreError> {
+    let allowance = remaining_agent_allowance(connection, parent_id, excluded_child_id)?;
+    resolve_delegation_budget_for_allowance(
+        connection,
+        parent_id,
+        requested_percent,
+        absolute_budget,
+        excluded_child_id,
+        allowance,
+    )
+}
+
+fn resolve_delegation_budget_for_allowance(
+    connection: &Connection,
+    parent_id: &str,
+    requested_percent: Option<i64>,
+    absolute_budget: Option<i64>,
+    excluded_child_id: Option<&str>,
+    allowance: i64,
+) -> Result<ResolvedAgentBudget, StoreError> {
+    if requested_percent.is_some_and(|percent| !(1..=100).contains(&percent))
+        || absolute_budget.is_some_and(|budget| budget < 0)
+        || (requested_percent.is_some() && absolute_budget.is_some())
+    {
+        return Err(StoreError(AGENT_INVALID.into()));
+    }
+    if let Some(budget_tokens) = absolute_budget {
+        return Ok(ResolvedAgentBudget {
+            budget_tokens,
+            budget_percent: None,
+        });
+    }
+    let (slot_budget, occupied_slots): (i64, i64) = connection.query_row(
+        "SELECT p.slot_budget,(SELECT COALESCE(sum(c.slot_budget+1),0) FROM agents c WHERE c.parent_agent_id=p.id AND c.state NOT IN ('paused','retired','archived','deleted') AND (?2 IS NULL OR c.id<>?2)) FROM agents p WHERE p.id=?1",
+        params![parent_id, excluded_child_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?.ok_or_else(|| StoreError(AGENT_UNKNOWN.into()))?;
+    let free_slots = slot_budget.saturating_sub(occupied_slots).max(0);
+    let default_percent = (100 / (free_slots + 1)).max(1);
+    let floor_percent = if allowance <= 0 {
+        100
+    } else {
+        ((DELEGATION_BUDGET_FLOOR as i128 * 100 + allowance as i128 - 1) / allowance as i128)
+            .clamp(1, 100) as i64
+    };
+    let budget_percent = requested_percent.unwrap_or(default_percent.max(floor_percent).min(100));
+    let resolved =
+        ((allowance.max(0) as i128 * budget_percent as i128) / 100).min(i64::MAX as i128) as i64;
+    Ok(ResolvedAgentBudget {
+        budget_tokens: resolved,
+        budget_percent: Some(budget_percent),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_delegation_event(
+    tx: &Transaction<'_>,
+    parent_id: &str,
+    requested_kind: &str,
+    requested_title: &str,
+    budget_percent: Option<i64>,
+    resolved_budget: i64,
+    reason_code: &str,
+    detail: &str,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO agent_delegation_events(id,parent_agent_id,requested_kind,requested_title,budget_percent,resolved_budget,reason_code,detail,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![Uuid::new_v4().to_string(), parent_id, requested_kind, requested_title, budget_percent, resolved_budget, reason_code, detail, now_ms()],
+    )?;
+    Ok(())
+}
+
 fn remaining_agent_allowance(
     connection: &Connection,
     parent_id: &str,
@@ -3530,6 +4578,254 @@ fn insert_lifecycle_event(
     Ok(())
 }
 
+fn write_child_budget_in_tx(
+    tx: &Transaction<'_>,
+    parent_id: &str,
+    old: &AgentRecord,
+    resolved: ResolvedAgentBudget,
+    allow_lower: bool,
+    retain_parent_floor: bool,
+) -> Result<AgentRecord, StoreError> {
+    let allowance = remaining_agent_allowance(tx, parent_id, Some(&old.id))?;
+    let usable = if retain_parent_floor {
+        allowance.saturating_sub(DELEGATION_BUDGET_FLOOR)
+    } else {
+        allowance
+    };
+    if (!allow_lower && resolved.budget_tokens < old.daily_token_budget)
+        || resolved.budget_tokens > usable
+    {
+        return Err(StoreError(AGENT_TOKEN_BUDGET_EXCEEDED.into()));
+    }
+    let now = now_ms();
+    let was_budget_blocked: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_items WHERE assignee_agent_id=?1 AND state='blocked' AND blocked_reason='budget_exhausted' AND ?2>spent_tokens)",
+        params![old.id, resolved.budget_tokens],
+        |row| row.get(0),
+    )?;
+    tx.execute(
+        "UPDATE agents SET daily_token_budget=?2,budget_percent=?3,updated_at_ms=?4 WHERE id=?1",
+        params![old.id, resolved.budget_tokens, resolved.budget_percent, now],
+    )?;
+    tx.execute(
+        "UPDATE task_items SET budget_tokens=?2,budget_percent=?3,state=CASE WHEN state='blocked' AND blocked_reason='budget_exhausted' AND ?2>spent_tokens THEN 'queued' ELSE state END,blocked_reason=CASE WHEN state='blocked' AND blocked_reason='budget_exhausted' AND ?2>spent_tokens THEN NULL ELSE blocked_reason END,updated_at_ms=?4 WHERE assignee_agent_id=?1 AND state IN ('queued','running','blocked')",
+        params![old.id, resolved.budget_tokens, resolved.budget_percent, now],
+    )?;
+    if was_budget_blocked {
+        enqueue_wake_in_tx(
+            tx,
+            &old.id,
+            "budget",
+            "A token-budget top-up resumed blocked work.",
+            now,
+        )?;
+    }
+    validate_token_tree(tx)?;
+    let body = serde_json::json!({
+        "granter": parent_id,
+        "grantee": old.id,
+        "previous": old.daily_token_budget,
+        "new": resolved.budget_tokens,
+        "budget_percent": resolved.budget_percent,
+    })
+    .to_string();
+    insert_lifecycle_event(
+        tx,
+        LifecycleEventInput {
+            agent_id: &old.id,
+            actor_agent_id: Some(parent_id),
+            action: "budget_changed",
+            from_state: Some(&old.state),
+            to_state: Some(&old.state),
+            body: Some(&body),
+            now,
+        },
+    )?;
+    Ok(tx.query_row(
+        &format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1"),
+        [&old.id],
+        row_agent,
+    )?)
+}
+
+struct BudgetRequestHop {
+    message_id: String,
+    requester_id: String,
+    recipient_id: String,
+    target_agent_id: String,
+    group_id: Option<String>,
+    item_id: Option<String>,
+    escalation_depth: i64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_budget_request_hop(
+    tx: &Transaction<'_>,
+    requester_id: &str,
+    recipient_id: &str,
+    target_agent_id: &str,
+    budget: i64,
+    budget_percent: Option<i64>,
+    request_id: &str,
+    rationale: &str,
+    escalation_depth: i64,
+) -> Result<BudgetRequestHop, StoreError> {
+    let item: Option<(String, String)> = tx.query_row(
+        "SELECT group_id,id FROM task_items WHERE assignee_agent_id=?1 AND state IN ('queued','running','blocked') ORDER BY updated_at_ms DESC,id LIMIT 1",
+        [requester_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    let (group_id, item_id) = item.map_or((None, None), |(group, item)| (Some(group), Some(item)));
+    let body = serde_json::json!({
+        "request_type": "request_budget",
+        "request": { "budget_tokens": budget, "budget_percent": budget_percent, "rationale": rationale },
+        "requester_agent_id": requester_id,
+        "target_agent_id": target_agent_id,
+        "request_id": request_id,
+        "escalation_depth": escalation_depth,
+    }).to_string();
+    let message_id = Uuid::new_v4().to_string();
+    tx.execute(
+        "INSERT INTO agent_messages(id,from_agent_id,to_agent_id,group_id,item_id,kind,body,status,created_at_ms) VALUES(?1,?2,?3,?4,?5,'request',?6,'open',?7)",
+        params![message_id, requester_id, recipient_id, group_id, item_id, body, now_ms()],
+    )?;
+    Ok(BudgetRequestHop {
+        message_id,
+        requester_id: requester_id.to_owned(),
+        recipient_id: recipient_id.to_owned(),
+        target_agent_id: target_agent_id.to_owned(),
+        group_id,
+        item_id,
+        escalation_depth,
+    })
+}
+
+fn answer_budget_request_hop(
+    tx: &Transaction<'_>,
+    hop: &BudgetRequestHop,
+    request_id: &str,
+    granted: bool,
+    message: &str,
+    resolved_by: Option<&str>,
+) -> Result<AgentBudgetRequestResolution, StoreError> {
+    let (budget_tokens, budget_percent): (i64, Option<i64>) = tx.query_row(
+        "SELECT daily_token_budget,budget_percent FROM agents WHERE id=?1",
+        [&hop.target_agent_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let answer_id = Uuid::new_v4().to_string();
+    let resolution = AgentBudgetRequestResolution {
+        request_id: request_id.to_owned(),
+        escalation_depth: hop.escalation_depth,
+        granted,
+        budget_tokens,
+        budget_percent,
+        resolved_by: if granted {
+            resolved_by.map(str::to_owned)
+        } else {
+            None
+        },
+        message: message.to_owned(),
+        message_id: answer_id.clone(),
+    };
+    let body = serde_json::to_string(&resolution).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let now = now_ms();
+    tx.execute(
+        "UPDATE agent_messages SET status='answered',answered_at_ms=?2 WHERE id=?1 AND status='open'",
+        params![hop.message_id, now],
+    )?;
+    tx.execute(
+        "INSERT INTO agent_messages(id,from_agent_id,to_agent_id,group_id,item_id,kind,body,status,created_at_ms,answered_at_ms) VALUES(?1,?2,?3,?4,?5,'answer',?6,'closed',?7,?7)",
+        params![answer_id, hop.recipient_id, hop.requester_id, hop.group_id, hop.item_id, body, now],
+    )?;
+    Ok(resolution)
+}
+
+fn grant_budget_with_escalation(
+    tx: &Transaction<'_>,
+    target_agent_id: &str,
+    requested: ResolvedAgentBudget,
+    escalation_depth: i64,
+    request_id: &str,
+    rationale: &str,
+    hops: &mut Vec<BudgetRequestHop>,
+) -> Result<Option<String>, StoreError> {
+    let target = tx
+        .query_row(
+            &format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1"),
+            [target_agent_id],
+            row_agent,
+        )
+        .optional()?
+        .ok_or_else(|| StoreError(AGENT_UNKNOWN.into()))?;
+    let Some(parent_id) = target.parent_agent_id.as_deref() else {
+        return Ok(None);
+    };
+    let parent = tx
+        .query_row(
+            &format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1"),
+            [parent_id],
+            row_agent,
+        )
+        .optional()?
+        .ok_or_else(|| StoreError(AGENT_UNKNOWN.into()))?;
+    let allowance = remaining_agent_allowance(tx, parent_id, Some(target_agent_id))?;
+    if allowance.saturating_sub(DELEGATION_BUDGET_FLOOR) >= requested.budget_tokens {
+        write_child_budget_in_tx(tx, parent_id, &target, requested, false, true)?;
+        return Ok(Some(parent_id.to_owned()));
+    }
+    if escalation_depth >= 5 || parent.parent_agent_id.is_none() || parent.state != "active" {
+        return Ok(None);
+    }
+    let needed = requested
+        .budget_tokens
+        .saturating_add(DELEGATION_BUDGET_FLOOR)
+        .saturating_sub(allowance);
+    let raised_parent_budget = parent.daily_token_budget.saturating_add(needed);
+    let recipient_id = parent
+        .parent_agent_id
+        .as_deref()
+        .ok_or_else(|| StoreError(STATE_INVALID.into()))?;
+    let hop = insert_budget_request_hop(
+        tx,
+        &parent.id,
+        recipient_id,
+        &parent.id,
+        raised_parent_budget,
+        None,
+        request_id,
+        rationale,
+        escalation_depth + 1,
+    )?;
+    hops.push(hop);
+    let Some(grantor) = grant_budget_with_escalation(
+        tx,
+        &parent.id,
+        ResolvedAgentBudget {
+            budget_tokens: raised_parent_budget,
+            budget_percent: None,
+        },
+        escalation_depth + 1,
+        request_id,
+        rationale,
+        hops,
+    )?
+    else {
+        return Ok(None);
+    };
+    let refreshed_target = tx.query_row(
+        &format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1"),
+        [target_agent_id],
+        row_agent,
+    )?;
+    let refreshed_allowance = remaining_agent_allowance(tx, parent_id, Some(target_agent_id))?;
+    if refreshed_allowance.saturating_sub(DELEGATION_BUDGET_FLOOR) < requested.budget_tokens {
+        return Ok(None);
+    }
+    write_child_budget_in_tx(tx, parent_id, &refreshed_target, requested, false, true)?;
+    Ok(Some(grantor))
+}
+
 fn agent_is_descendant(
     connection: &Connection,
     ancestor_id: &str,
@@ -3588,6 +4884,46 @@ impl Store {
         }).await
     }
 
+    pub async fn set_agent_budget(
+        &self,
+        parent_agent_id: String,
+        child_agent_id: String,
+        budget_tokens: Option<i64>,
+        budget_percent: Option<i64>,
+    ) -> Result<Option<AgentRecord>, StoreError> {
+        if (budget_tokens.is_none() == budget_percent.is_none())
+            || budget_tokens.is_some_and(|budget| budget < 0)
+            || budget_percent.is_some_and(|percent| !(1..=100).contains(&percent))
+        {
+            return Err(StoreError(AGENT_INVALID.into()));
+        }
+        self.call(move |connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let old = tx
+                .query_row(
+                    &format!(
+                        "SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1 AND parent_agent_id=?2"
+                    ),
+                    params![child_agent_id, parent_agent_id],
+                    row_agent,
+                )
+                .optional()?;
+            let Some(old) = old else { return Ok(None) };
+            let resolved = resolve_delegation_budget(
+                &tx,
+                &parent_agent_id,
+                budget_percent,
+                budget_tokens,
+                Some(&child_agent_id),
+            )?;
+            let updated =
+                write_child_budget_in_tx(&tx, &parent_agent_id, &old, resolved, true, true)?;
+            tx.commit()?;
+            Ok(Some(updated))
+        })
+        .await
+    }
+
     pub async fn raise_agent_budget(
         &self,
         parent_agent_id: String,
@@ -3598,20 +4934,32 @@ impl Store {
             return Err(StoreError(AGENT_INVALID.into()));
         }
         self.call(move |connection| {
-            let tx=connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let old=tx.query_row(&format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1 AND parent_agent_id=?2"),params![child_agent_id,parent_agent_id],row_agent).optional()?;
-            let Some(old)=old else{return Ok(None)};
-            if daily_token_budget<old.daily_token_budget || daily_token_budget>remaining_agent_allowance(&tx,&parent_agent_id,Some(&child_agent_id))? {
-                return Err(StoreError(AGENT_TOKEN_BUDGET_EXCEEDED.into()));
-            }
-            let now=now_ms();
-            tx.execute("UPDATE agents SET daily_token_budget=?2,updated_at_ms=?3 WHERE id=?1 AND parent_agent_id=?4",params![child_agent_id,daily_token_budget,now,parent_agent_id])?;
-            validate_token_tree(&tx)?;
-            insert_lifecycle_event(&tx, LifecycleEventInput { agent_id: &child_agent_id, actor_agent_id: Some(&parent_agent_id), action: "budget_changed", from_state: Some(&old.state), to_state: Some(&old.state), body: Some("Parent raised the child token budget."), now })?;
-            let updated=tx.query_row(&format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1"),[&child_agent_id],row_agent)?;
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let old = tx
+                .query_row(
+                    &format!(
+                        "SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1 AND parent_agent_id=?2"
+                    ),
+                    params![child_agent_id, parent_agent_id],
+                    row_agent,
+                )
+                .optional()?;
+            let Some(old) = old else { return Ok(None) };
+            let updated = write_child_budget_in_tx(
+                &tx,
+                &parent_agent_id,
+                &old,
+                ResolvedAgentBudget {
+                    budget_tokens: daily_token_budget,
+                    budget_percent: None,
+                },
+                false,
+                true,
+            )?;
             tx.commit()?;
             Ok(Some(updated))
-        }).await
+        })
+        .await
     }
 
     pub async fn root_agent_usage_rollup(
@@ -3652,6 +5000,17 @@ impl Store {
             rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
         })
         .await
+    }
+
+    /// Provider spend under one agent today, including the bot ledger for a root.
+    pub async fn agent_spent_today(&self, agent_id: String) -> Result<i64, StoreError> {
+        self.call(move |connection| {
+            Ok(connection.query_row(
+                "WITH RECURSIVE tree(id) AS (SELECT id FROM agents WHERE id=?1 UNION ALL SELECT a.id FROM agents a JOIN tree t ON a.parent_agent_id=t.id) SELECT COALESCE((SELECT SUM(input_tokens+output_tokens) FROM agent_usage_calls WHERE agent_id IN (SELECT id FROM tree) AND day=strftime('%Y-%m-%d','now','localtime')),0)+CASE WHEN (SELECT bot_id FROM agents WHERE id=?1) IS NULL THEN 0 ELSE COALESCE((SELECT SUM(input_tokens+output_tokens) FROM bot_usage_calls WHERE bot_id=(SELECT bot_id FROM agents WHERE id=?1) AND day=strftime('%Y-%m-%d','now','localtime')),0) END",
+                [&agent_id],
+                |row| row.get(0),
+            )?)
+        }).await
     }
 
     /// What the tree under one root agent has spent today.
@@ -4411,8 +5770,8 @@ mod a004_tests {
     #[tokio::test]
     async fn token_budgets_attenuate_and_only_parent_can_raise() {
         let (_dir, store) = setup().await;
-        let root = make_root(&store, "A004 budgets", 10, 1_000).await;
-        let lead = make_agent(&store, &root, "lead", "Budget lead", 0, 700).await;
+        let root = make_root(&store, "A004 budgets", 10, 1_500_000).await;
+        let lead = make_agent(&store, &root, "lead", "Budget lead", 0, 700_000).await;
         assert_eq!(
             store
                 .create_agent(NewAgent {
@@ -4422,7 +5781,7 @@ mod a004_tests {
                     name: "Overcommitted sibling".into(),
                     instructions: None,
                     slot_budget: 0,
-                    daily_token_budget: 400,
+                    daily_token_budget: 900_000,
                     model_connection_id: None,
                     model_id: None
                 })
@@ -4432,12 +5791,12 @@ mod a004_tests {
             AGENT_TOKEN_BUDGET_EXCEEDED
         );
         store
-            .raise_agent_budget(root.id.clone(), lead.id.clone(), 800)
+            .raise_agent_budget(root.id.clone(), lead.id.clone(), 800_000)
             .await
             .unwrap();
         assert_eq!(
             store
-                .raise_agent_budget(root.id.clone(), lead.id.clone(), 1_100)
+                .raise_agent_budget(root.id.clone(), lead.id.clone(), 1_600_000)
                 .await
                 .unwrap_err()
                 .0,
@@ -4448,7 +5807,7 @@ mod a004_tests {
                 .update_agent(
                     lead.id.clone(),
                     AgentPatch {
-                        daily_token_budget: Some(900),
+                        daily_token_budget: Some(900_000),
                         ..Default::default()
                     }
                 )
@@ -4466,7 +5825,7 @@ mod a004_tests {
                     name: "Too much".into(),
                     instructions: None,
                     slot_budget: 0,
-                    daily_token_budget: 900,
+                    daily_token_budget: 900_000,
                     model_connection_id: None,
                     model_id: None
                 })

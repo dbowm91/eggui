@@ -767,6 +767,14 @@
           "format": "double",
           "type": "number"
         },
+        "budget_percent": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "depth": {
           "format": "double",
           "type": "number"
@@ -1235,6 +1243,14 @@
         "daily_token_budget": {
           "format": "double",
           "type": "number"
+        },
+        "budget_percent": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
         },
         "depth": {
           "format": "double",
@@ -10707,6 +10723,13 @@
             "null"
           ]
         },
+        "budget_percent": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "new_goal": {
           "type": [
             "string",
@@ -13178,6 +13201,14 @@
         "budget_tokens": {
           "format": "double",
           "type": "number"
+        },
+        "budget_percent": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
         },
         "created_at_ms": {
           "format": "double",
