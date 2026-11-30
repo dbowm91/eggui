@@ -1508,7 +1508,6 @@ mod tests {
             .apply_conversation_summary(
                 bot.conversation_id.clone(),
                 branch_id.clone(),
-                None,
                 "SUMMARY-MARKER: the portal uses PostgreSQL.".into(),
                 0,
                 0,
@@ -1821,10 +1820,10 @@ mod tests {
         let branch_id = selected_branch(&store, &bot.conversation_id).await;
         let ids = append_messages(&store, &bot, &branch_id, 500, &"z".repeat(900));
         store
-            .apply_conversation_summary(
+            .apply_conversation_summary_archiving(
                 bot.conversation_id.clone(),
                 branch_id.clone(),
-                Some(ids[349].clone()),
+                ids[349].clone(),
                 "The first 350 messages are summarized.".into(),
                 0,
                 0,
@@ -1946,7 +1945,6 @@ mod tests {
             .apply_conversation_summary(
                 bot.conversation_id.clone(),
                 main_branch.clone(),
-                None,
                 "MAIN-SUMMARY".into(),
                 0,
                 0,
@@ -1966,7 +1964,6 @@ mod tests {
             .apply_conversation_summary(
                 bot.conversation_id.clone(),
                 edited.id.clone(),
-                None,
                 "EDITED-SUMMARY".into(),
                 0,
                 0,
@@ -2795,7 +2792,6 @@ mod tests {
             .apply_conversation_summary(
                 bot.conversation_id.clone(),
                 branch_id.clone(),
-                None,
                 "RESTART-SUMMARY".into(),
                 0,
                 0,

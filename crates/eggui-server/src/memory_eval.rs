@@ -1507,11 +1507,12 @@ async fn memory_ranking_fixture_meets_m005_thresholds() {
         .await
         .unwrap();
     store
-        .upsert_conversation_summary(
+        .apply_conversation_summary(
             run.conversation_id.clone(),
             run.branch_id.clone(),
-            Some(run.parent_message_id.clone().unwrap_or_default()),
             "c".repeat(4_096),
+            0,
+            0,
         )
         .await
         .unwrap();
@@ -3517,11 +3518,12 @@ async fn render_prompt_block(
             .await
             .unwrap();
         store
-            .upsert_conversation_summary(
+            .apply_conversation_summary(
                 run.conversation_id.clone(),
                 run.branch_id.clone(),
-                Some(run.parent_message_id.clone().unwrap_or_default()),
                 "c".repeat(4_096),
+                0,
+                0,
             )
             .await
             .unwrap();

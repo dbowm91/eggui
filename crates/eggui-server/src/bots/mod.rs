@@ -3692,10 +3692,10 @@ mod tests {
         let through = detail.messages.last().unwrap().id.clone();
         state
             .store
-            .apply_conversation_summary(
+            .apply_conversation_summary_archiving(
                 bot.conversation_id.clone(),
                 branch_id,
-                Some(through.clone()),
+                through.clone(),
                 "The owner is preparing a release.".into(),
                 0,
                 0,

@@ -11,7 +11,7 @@ use std::{
 
 use eggui_core::MessageRecord;
 use eggui_integrations::openai::ChatMessage;
-use eggui_store::{BotUsageCharge, ConversationSummaryRecord, SummaryUpdate};
+use eggui_store::{BotUsageCharge, ConversationDetail, ConversationSummaryRecord, SummaryUpdate};
 use tokio::sync::watch;
 
 use super::brief::is_wake_brief;
@@ -99,6 +99,18 @@ pub(crate) async fn run(state: &AppState) {
     for (conversation_id, branch_id) in candidates {
         let _ = compact_branch(state, &conversation_id, &branch_id).await;
     }
+    // Bots M020: a watermark that claims messages the store never archived is
+    // closed on this pass, independently of the tail threshold. The query is
+    // bounded to the branches that carry such a claim, so the pass still
+    // never loads every transcript.
+    let covered = state
+        .store
+        .branches_needing_prefix_close(32)
+        .await
+        .unwrap_or_default();
+    for (conversation_id, branch_id) in covered {
+        let _ = compact_branch(state, &conversation_id, &branch_id).await;
+    }
 }
 
 /// Compact one bot if its conversation crossed the threshold. Returns None
@@ -143,17 +155,22 @@ pub(crate) async fn compact_branch(
     compact_branch_inner(state, conversation_id, branch_id, None).await
 }
 
-/// The selected bot branch is the only compaction path that may call a model.
-/// Ordinary conversations, agent branches and background branches stay on the
-/// deterministic candidate.
-async fn compact_branch_inner(
+/// Bots M020: close a prefix the installed watermark claims but the store
+/// never archived.
+///
+/// The keep-tail policy is the compaction's own: the newest visible turns stay
+/// live, so the owner's own turns are never hidden and the branch still shows
+/// its recent conversation. The prefix that can be closed is the claimed
+/// prefix minus that keep-tail. When nothing can be closed the watermark is
+/// left exactly as it is: the claim stays visible in the store and the repair
+/// is a no-op, so a second pass archives nothing either.
+///
+/// Returns the branch and its summary as they are after the repair.
+async fn close_claimed_prefix(
     state: &AppState,
     conversation_id: &str,
     branch_id: &str,
-    bot: Option<&eggui_store::BotRecord>,
-) -> Option<SummaryUpdate<ConversationSummaryRecord>> {
-    let key = format!("{conversation_id}:{branch_id}");
-    let _lock = try_lock(&key)?;
+) -> Option<(ConversationDetail, Option<ConversationSummaryRecord>)> {
     let detail = state
         .store
         .get_conversation_branch(conversation_id.to_owned(), branch_id.to_owned())
@@ -166,6 +183,100 @@ async fn compact_branch_inner(
         .await
         .ok()
         .flatten();
+    let Some(through) = summary
+        .as_ref()
+        .and_then(|summary| summary.through_message_id.as_deref())
+    else {
+        return Some((detail, summary));
+    };
+    let Some(position) = detail
+        .messages
+        .iter()
+        .position(|message| message.id == through)
+    else {
+        // A watermark that is not a message of this branch is skipped and
+        // logged, so one bad row cannot stall the pass.
+        tracing::warn!(
+            conversation_id,
+            branch_id,
+            "conversation summary watermark is not a message of its branch"
+        );
+        return Some((detail, summary));
+    };
+    let claimed = &detail.messages[..=position];
+    let Some(keep_start) = visible_keep_tail_start(claimed) else {
+        // No visible turn in the claimed prefix: nothing to summarize and
+        // nothing to close.
+        return Some((detail, summary));
+    };
+    let closed = &claimed[..keep_start];
+    let Some(last) = closed.last() else {
+        // The whole claimed prefix is the keep-tail. The owner's own turns
+        // stay live, so the watermark is left where it is.
+        tracing::info!(
+            conversation_id,
+            branch_id,
+            "the covered prefix is inside the keep tail; nothing to close"
+        );
+        return Some((detail, summary));
+    };
+    match state
+        .store
+        .close_covered_prefix(
+            conversation_id.to_owned(),
+            branch_id.to_owned(),
+            last.id.clone(),
+        )
+        .await
+    {
+        Ok(archived) => {
+            tracing::info!(
+                conversation_id,
+                branch_id,
+                archived,
+                "closed a covered prefix the watermark had claimed"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                conversation_id,
+                branch_id,
+                "the covered prefix could not be closed"
+            );
+            return Some((detail, summary));
+        }
+    }
+    // The archived rows leave the live branch, so it is read again.
+    let detail = state
+        .store
+        .get_conversation_branch(conversation_id.to_owned(), branch_id.to_owned())
+        .await
+        .ok()
+        .flatten()?;
+    let summary = state
+        .store
+        .conversation_summary(conversation_id.to_owned(), branch_id.to_owned())
+        .await
+        .ok()
+        .flatten();
+    Some((detail, summary))
+}
+
+/// The selected bot branch is the only compaction path that may call a model.
+/// Ordinary conversations, agent branches and background branches stay on the
+/// deterministic candidate.
+async fn compact_branch_inner(
+    state: &AppState,
+    conversation_id: &str,
+    branch_id: &str,
+    bot: Option<&eggui_store::BotRecord>,
+) -> Option<SummaryUpdate<ConversationSummaryRecord>> {
+    let key = format!("{conversation_id}:{branch_id}");
+    let _lock = try_lock(&key)?;
+    // Bots M020: a claimed prefix is closed here, before the threshold is
+    // measured, so a branch whose prefix was never archived is repaired even
+    // when its tail is small.
+    let (detail, summary) = close_claimed_prefix(state, conversation_id, branch_id).await?;
     let through = summary
         .as_ref()
         .and_then(|summary| summary.through_message_id.as_deref());
@@ -210,7 +321,7 @@ async fn compact_branch_inner(
         .apply_conversation_summary_archiving(
             conversation_id.to_owned(),
             branch_id.to_owned(),
-            Some(last.id.clone()),
+            last.id.clone(),
             candidate,
             0,
             closed.len(),
@@ -226,7 +337,7 @@ async fn compact_branch_inner(
                 .apply_conversation_summary_archiving(
                     conversation_id.to_owned(),
                     branch_id.to_owned(),
-                    Some(last.id.clone()),
+                    last.id.clone(),
                     deterministic,
                     0,
                     closed.len(),
@@ -239,7 +350,7 @@ async fn compact_branch_inner(
                 .apply_conversation_summary_archiving(
                     conversation_id.to_owned(),
                     branch_id.to_owned(),
-                    Some(last.id.clone()),
+                    last.id.clone(),
                     deterministic,
                     0,
                     closed.len(),
@@ -512,7 +623,7 @@ pub(crate) async fn compact_before(
         .apply_conversation_summary_archiving(
             conversation_id.to_owned(),
             branch_id.to_owned(),
-            Some(last.id.clone()),
+            last.id.clone(),
             candidate,
             0,
             closed.len(),
@@ -1149,6 +1260,223 @@ mod tests {
         assert!(second.is_none(), "the watermark leaves nothing to compact");
     }
 
+    /// Bots M020: a watermark that claims messages the store never archived is
+    /// closed on the next pass, even when the tail is below both thresholds.
+    /// The keep-tail stays live, the summary text is not rewritten, and a
+    /// second pass archives nothing.
+    #[tokio::test]
+    async fn a_claimed_prefix_is_closed_below_the_threshold() {
+        let (_directory, state, bot, branch_id) = fixture("Ada").await;
+        let rows: Vec<(String, String)> = (0..12)
+            .map(|index| ("user".to_owned(), format!("Turn {index}.")))
+            .collect();
+        let ids = append_test_rows(&state.store, &bot.conversation_id, &branch_id, &rows);
+        let tip = ids.last().cloned().unwrap();
+        // The legacy shape: a summary that claims the branch tip while the
+        // store never archived it. A non-archiving writer used to produce it.
+        let connection = test_connection(&state.store);
+        connection
+            .execute(
+                "INSERT INTO conversation_summaries(conversation_id,branch_id,through_message_id,summary,version,updated_at_ms) VALUES(?1,?2,?3,'The owner asked twelve questions.',1,1)",
+                rusqlite::params![bot.conversation_id, branch_id, tip],
+            )
+            .unwrap();
+        let live_before = state
+            .store
+            .get_conversation(bot.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .messages
+            .len();
+        let expected_closed = live_before - COMPACTION_KEEP_VISIBLE_MESSAGES;
+        assert!(expected_closed > 0, "the branch holds more than the keep tail");
+        // The tail is below both thresholds, so no compaction would run.
+        assert!(
+            compact_bot(&state, &bot).await.is_none(),
+            "the tail is below the message and byte thresholds"
+        );
+        let detail = state
+            .store
+            .get_conversation(bot.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            detail.messages.len(),
+            COMPACTION_KEEP_VISIBLE_MESSAGES,
+            "the keep tail stays live"
+        );
+        let summary = state
+            .store
+            .conversation_summary(bot.conversation_id.clone(), branch_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            summary.summary, "The owner asked twelve questions.",
+            "the repair does not rewrite the summary"
+        );
+        assert_eq!(
+            summary.through_message_id.as_deref(),
+            Some(ids[3].as_str()),
+            "the boundary is the end of the archived prefix"
+        );
+        let (_, archived) = state
+            .store
+            .conversation_message_counts(bot.conversation_id.clone(), branch_id.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            archived as usize, expected_closed,
+            "the claimed prefix is archived"
+        );
+        // The repair is idempotent: a second pass archives nothing.
+        assert!(compact_bot(&state, &bot).await.is_none());
+        let (_, archived_again) = state
+            .store
+            .conversation_message_counts(bot.conversation_id.clone(), branch_id.clone())
+            .await
+            .unwrap();
+        assert_eq!(archived_again as usize, expected_closed);
+    }
+
+    /// Bots M020 / M021: after any sequence of writers the boundary the row
+    /// advertises is the boundary the store holds. A seed never claims one, a
+    /// compaction archives what it claims, and an extraction on a claimed
+    /// branch changes nothing.
+    #[tokio::test]
+    async fn the_watermark_and_the_archived_prefix_always_agree() {
+        let (_directory, state, bot, branch_id) = fixture("Ada").await;
+        append_messages(
+            &state.store,
+            &bot.conversation_id,
+            &branch_id,
+            COMPACTION_MESSAGE_THRESHOLD + 1,
+            "A stored turn.",
+        );
+        let seeded = "The owner asked about the rollout and wants it on Friday.";
+        let seed = state
+            .store
+            .apply_conversation_summary(
+                bot.conversation_id.clone(),
+                branch_id.clone(),
+                seeded.into(),
+                1,
+                6,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(seed, SummaryUpdate::Written(_)));
+        let summary = state
+            .store
+            .conversation_summary(bot.conversation_id.clone(), branch_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            summary.through_message_id, None,
+            "a seed never claims a boundary"
+        );
+        let update = compact_bot(&state, &bot)
+            .await
+            .expect("the threshold triggers");
+        let SummaryUpdate::Written(compacted) = update else {
+            panic!("the compaction writes a summary: {update:?}");
+        };
+        assert!(compacted.through_message_id.is_some());
+        assert!(
+            compacted.summary.contains(seeded),
+            "the seeded prose is carried into the first digest"
+        );
+        // The extraction runs again on the claimed branch and changes nothing.
+        let refused = state
+            .store
+            .apply_conversation_summary(
+                bot.conversation_id.clone(),
+                branch_id.clone(),
+                "The owner's own note.".into(),
+                1,
+                6,
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused, SummaryUpdate::Claimed);
+        let after = state
+            .store
+            .conversation_summary(bot.conversation_id.clone(), branch_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after.summary, compacted.summary,
+            "the compaction's digest survives the extraction"
+        );
+        assert_eq!(after.through_message_id, compacted.through_message_id);
+        // The invariant: everything up to the boundary is archived.
+        let watermark = compacted.through_message_id.clone().unwrap();
+        let archived = state
+            .store
+            .archived_branch_messages(bot.conversation_id.clone(), branch_id.clone())
+            .await
+            .unwrap();
+        assert!(
+            archived.iter().any(|message| message.id == watermark),
+            "the boundary is the end of the archived prefix"
+        );
+        let live = state
+            .store
+            .get_conversation(bot.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !live.messages.iter().any(|message| message.id == watermark),
+            "the boundary is not a live message"
+        );
+    }
+
+    /// Bots M021: the seeded prose is carried into the compaction's first
+    /// digest, so seeding a branch the compaction has never claimed is not a
+    /// dead end.
+    #[tokio::test]
+    async fn the_first_digest_carries_the_seeded_prose() {
+        let (_directory, state, bot, branch_id) = fixture("Ada").await;
+        append_messages(
+            &state.store,
+            &bot.conversation_id,
+            &branch_id,
+            COMPACTION_MESSAGE_THRESHOLD + 1,
+            "A stored turn.",
+        );
+        let seeded = "The owner asked about the rollout and wants it on Friday.".to_owned();
+        state
+            .store
+            .apply_conversation_summary(
+                bot.conversation_id.clone(),
+                branch_id.clone(),
+                seeded.clone(),
+                1,
+                6,
+            )
+            .await
+            .unwrap();
+        let update = compact_bot(&state, &bot)
+            .await
+            .expect("the threshold triggers");
+        let SummaryUpdate::Written(compacted) = update else {
+            panic!("the compaction writes a summary: {update:?}");
+        };
+        assert!(
+            compacted.summary.contains(&seeded),
+            "the first digest carries the seeded prose"
+        );
+        assert_ne!(
+            compacted.summary, seeded,
+            "the digest is the compaction's own text"
+        );
+    }
+
     #[tokio::test]
     async fn below_the_threshold_nothing_is_written() {
         let (_directory, state, bot, branch_id) = fixture("Ada").await;
@@ -1322,7 +1650,6 @@ mod tests {
             .apply_conversation_summary(
                 bot.conversation_id.clone(),
                 branch_id.clone(),
-                None,
                 previous.clone(),
                 0,
                 0,
@@ -1620,7 +1947,6 @@ Hidden brief {index}-{brief}"
             .apply_conversation_summary(
                 conversation.id.clone(),
                 branch_id.clone(),
-                None,
                 "Existing marker.".into(),
                 0,
                 0,
@@ -2253,7 +2579,6 @@ Hidden reminder."
             .apply_conversation_summary(
                 bot.conversation_id.clone(),
                 branch_id.clone(),
-                None,
                 previous.clone(),
                 0,
                 0,

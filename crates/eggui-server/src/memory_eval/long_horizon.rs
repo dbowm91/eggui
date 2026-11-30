@@ -1112,14 +1112,7 @@ Reason: {reason}",
                     .unwrap()
                     .unwrap();
                 self.store
-                    .apply_conversation_summary(
-                        self.bot_a.conversation_id.clone(),
-                        detail.conversation.selected_branch_id,
-                        None,
-                        "Day-45 fixture compaction: Aurora migration rehearsal passed; keep the cache correction and restore procedure current.".into(),
-                        0,
-                        0,
-                    )
+                    .apply_conversation_summary(self.bot_a.conversation_id.clone(), detail.conversation.selected_branch_id, "Day-45 fixture compaction: Aurora migration rehearsal passed; keep the cache correction and restore procedure current.".into(), 0, 0, )
                     .await
                     .unwrap();
                 self.compaction_at = Some(at);

@@ -2229,6 +2229,19 @@ pub struct ProjectSummaryRecord {
     pub rejected_updates: i64,
 }
 
+/// Bots M020: which writer is installing a conversation summary. The
+/// compaction owns the row's text and its boundary; the extraction may only
+/// seed a row the compaction has not claimed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SummaryWriter {
+    /// The compaction: it owns the text and the boundary, and archives the
+    /// prefix it claims in the same transaction.
+    Compaction,
+    /// The extraction: it may seed an unclaimed row and it may never create,
+    /// move or lower a watermark.
+    Seed,
+}
+
 /// What one drift-guarded summary write did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SummaryUpdate<T> {
@@ -2239,6 +2252,9 @@ pub enum SummaryUpdate<T> {
     /// The replacement dropped known distinctive tokens; nothing but the
     /// rejection counter changed.
     Rejected { tokens: Vec<String> },
+    /// Bots M021: the row already belongs to the compaction, so the write was
+    /// skipped and nothing changed.
+    Claimed,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -8135,44 +8151,19 @@ impl Store {
         .await
     }
 
-    pub async fn upsert_conversation_summary(
-        &self,
-        conversation_id: String,
-        branch_id: String,
-        through_message_id: Option<String>,
-        summary: String,
-    ) -> Result<ConversationSummaryRecord, StoreError> {
-        let summary = summary.trim().to_owned();
-        if summary.is_empty() || summary.len() > 4096 {
-            return Err(StoreError(
-                "Conversation summary must contain 1 to 4096 bytes.".into(),
-            ));
-        }
-        self.call(move |connection| {
-            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let now = now_ms();
-            transaction.execute("INSERT INTO conversation_summaries(conversation_id,branch_id,through_message_id,summary,version,updated_at_ms) VALUES(?1,?2,?3,?4,1,?5) ON CONFLICT(conversation_id,branch_id) DO UPDATE SET through_message_id=excluded.through_message_id,summary=excluded.summary,version=conversation_summaries.version+1,updated_at_ms=excluded.updated_at_ms", params![conversation_id, branch_id, through_message_id, summary, now])?;
-            let record = transaction.query_row(
-                "SELECT conversation_id,branch_id,through_message_id,summary,version,updated_at_ms,previous_summary,previous_updated_at_ms,rejected_updates FROM conversation_summaries WHERE conversation_id=?1 AND branch_id=?2",
-                params![conversation_id, branch_id],
-                row_conversation_summary,
-            )?;
-            transaction.commit()?;
-            Ok(record)
-        })
-        .await
-    }
-
-    /// Drift-guarded replacement used by the extraction worker. The cadence
-    /// rule is evaluated first; a write rotates the current text into
-    /// `previous_summary` in the same transaction. A rejection only increments
+    /// Bots M021: the seed write of the extraction worker. It installs text
+    /// only on a row that no compaction has claimed — a row with no watermark —
+    /// and it never creates, moves or lowers a watermark. A write to a claimed
+    /// row is refused with `SummaryUpdate::Claimed`, so the compaction's
+    /// rolling summary survives an extraction.
+    ///
+    /// The cadence rule is evaluated first. A rejection only increments
     /// `rejected_updates`, so `summary` and `previous_summary` can never
     /// diverge and a rejection never leaves an empty summary.
     pub async fn apply_conversation_summary(
         &self,
         conversation_id: String,
         branch_id: String,
-        through_message_id: Option<String>,
         summary: String,
         produced_memories: usize,
         new_messages: usize,
@@ -8180,23 +8171,27 @@ impl Store {
         self.apply_conversation_summary_inner(
             conversation_id,
             branch_id,
-            through_message_id,
+            None,
             summary,
             produced_memories,
             new_messages,
-            false,
+            SummaryWriter::Seed,
         )
         .await
     }
 
-    /// Bots M016: install a summary and archive the prefix it covers in the
-    /// same transaction. A drift refusal writes neither, so the watermark and
-    /// the archived prefix can never disagree.
+    /// Bots M016 / M020: install a summary and archive the prefix it covers in
+    /// the same transaction. A drift refusal writes neither, so the watermark
+    /// and the archived prefix can never disagree.
+    ///
+    /// This is the only writer that may create or move
+    /// `through_message_id`, and the watermark it installs is the end of the
+    /// archived prefix: everything up to it is archived.
     pub async fn apply_conversation_summary_archiving(
         &self,
         conversation_id: String,
         branch_id: String,
-        through_message_id: Option<String>,
+        through_message_id: String,
         summary: String,
         produced_memories: usize,
         new_messages: usize,
@@ -8204,11 +8199,11 @@ impl Store {
         self.apply_conversation_summary_inner(
             conversation_id,
             branch_id,
-            through_message_id,
+            Some(through_message_id),
             summary,
             produced_memories,
             new_messages,
-            true,
+            SummaryWriter::Compaction,
         )
         .await
     }
@@ -8222,7 +8217,7 @@ impl Store {
         summary: String,
         produced_memories: usize,
         new_messages: usize,
-        archive: bool,
+        writer: SummaryWriter,
     ) -> Result<SummaryUpdate<ConversationSummaryRecord>, StoreError> {
         let summary = summary.trim().to_owned();
         if summary.is_empty() || summary.len() > 4096 {
@@ -8240,6 +8235,15 @@ impl Store {
                 )
                 .optional()?;
             if let Some(existing) = existing {
+                // Bots M021: a row with a watermark belongs to the compaction.
+                // The seed may not replace it, so the compaction's commitment
+                // handoff survives an extraction. The rule is decided before
+                // the cadence rule, so a claimed branch always reports the
+                // skip it made.
+                if writer == SummaryWriter::Seed && existing.through_message_id.is_some() {
+                    transaction.commit()?;
+                    return Ok(SummaryUpdate::Claimed);
+                }
                 if produced_memories == 0 && new_messages < 6 {
                     transaction.commit()?;
                     return Ok(SummaryUpdate::Skipped);
@@ -8264,21 +8268,47 @@ impl Store {
                     return Ok(SummaryUpdate::Rejected { tokens: dropped });
                 }
                 let now = now_ms();
-                transaction.execute(
-                    "UPDATE conversation_summaries SET previous_summary=summary,previous_updated_at_ms=updated_at_ms,through_message_id=?3,summary=?4,version=version+1,updated_at_ms=?5 WHERE conversation_id=?1 AND branch_id=?2",
-                    params![conversation_id, branch_id, through_message_id, summary, now],
-                )?;
+                // Bots M020: the compaction moves the boundary it archives and
+                // rotates the current text into the history slot. The seed
+                // installs text on an unclaimed row only: it never touches the
+                // watermark and it never writes the compaction's history slot.
+                let watermark = match writer {
+                    SummaryWriter::Compaction => through_message_id
+                        .clone()
+                        .or_else(|| existing.through_message_id.clone()),
+                    SummaryWriter::Seed => None,
+                };
+                match writer {
+                    SummaryWriter::Compaction => {
+                        transaction.execute(
+                            "UPDATE conversation_summaries SET previous_summary=summary,previous_updated_at_ms=updated_at_ms,through_message_id=?3,summary=?4,version=version+1,updated_at_ms=?5 WHERE conversation_id=?1 AND branch_id=?2",
+                            params![conversation_id, branch_id, watermark, summary, now],
+                        )?;
+                    }
+                    SummaryWriter::Seed => {
+                        transaction.execute(
+                            "UPDATE conversation_summaries SET summary=?3,version=version+1,updated_at_ms=?4 WHERE conversation_id=?1 AND branch_id=?2",
+                            params![conversation_id, branch_id, summary, now],
+                        )?;
+                    }
+                }
             } else {
                 let now = now_ms();
+                // Bots M020: only the archiving writer may claim the boundary,
+                // so a seed installs the row without a watermark.
+                let watermark = match writer {
+                    SummaryWriter::Compaction => through_message_id.clone(),
+                    SummaryWriter::Seed => None,
+                };
                 transaction.execute(
                     "INSERT INTO conversation_summaries(conversation_id,branch_id,through_message_id,summary,version,updated_at_ms) VALUES(?1,?2,?3,?4,1,?5)",
-                    params![conversation_id, branch_id, through_message_id, summary, now],
+                    params![conversation_id, branch_id, watermark, summary, now],
                 )?;
             }
             // Bots M016: the closed prefix commits with the summary. A
             // refusal above returned before this point, so a rejected summary
             // never closes a prefix.
-            if archive
+            if writer == SummaryWriter::Compaction
                 && let Some(through) = through_message_id.as_deref()
             {
                 Self::archive_prefix(
@@ -8339,9 +8369,11 @@ impl Store {
         Ok(archived)
     }
 
-    /// Bots M016: archive a prefix without touching the summary. Used by tests
-    /// and by an owner-requested close; compaction uses the atomic summary
-    /// install instead.
+    /// Bots M016: archive a prefix without touching the summary. It has no
+    /// production caller: the compaction installs the summary and archives in
+    /// one transaction, and the repair closes the prefix and moves the
+    /// watermark in one transaction. This call exists for tests that need an
+    /// archived prefix without a summary.
     pub async fn archive_branch_through(
         &self,
         conversation_id: String,
@@ -8356,6 +8388,84 @@ impl Store {
                 &conversation_id,
                 &branch_id,
                 &through_message_id,
+                now_ms(),
+            )?;
+            transaction.commit()?;
+            Ok(archived as i64)
+        })
+        .await
+    }
+
+    /// Bots M020: branches whose installed watermark claims messages that are
+    /// not archived. The maintenance pass closes these prefixes; the query is
+    /// bounded, so the pass never loads every transcript to decide.
+    pub async fn branches_needing_prefix_close(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        let limit = limit.clamp(1, 200) as i64;
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT cs.conversation_id,cs.branch_id FROM conversation_summaries cs
+                 WHERE cs.through_message_id IS NOT NULL
+                   AND EXISTS(SELECT 1 FROM messages m
+                              WHERE m.id=cs.through_message_id
+                                AND m.conversation_id=cs.conversation_id
+                                AND m.branch_id=cs.branch_id
+                                AND m.archived_at_ms IS NULL)
+                 ORDER BY cs.updated_at_ms DESC LIMIT ?1",
+            )?;
+            Ok(statement
+                .query_map(params![limit], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
+    /// Bots M020: close a prefix the watermark claims but never archived, and
+    /// move the watermark to the end of the archived prefix.
+    ///
+    /// The archive marker and the watermark commit in one transaction, so the
+    /// boundary the row advertises is the boundary the store holds. The
+    /// installed summary text is not rewritten and the version does not move:
+    /// the repair closes a prefix, it does not re-summarize it.
+    pub async fn close_covered_prefix(
+        &self,
+        conversation_id: String,
+        branch_id: String,
+        through_message_id: String,
+    ) -> Result<i64, StoreError> {
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let existing = transaction
+                .query_row(
+                    "SELECT conversation_id,branch_id,through_message_id,summary,version,updated_at_ms,previous_summary,previous_updated_at_ms,rejected_updates FROM conversation_summaries WHERE conversation_id=?1 AND branch_id=?2",
+                    params![conversation_id, branch_id],
+                    row_conversation_summary,
+                )
+                .optional()?;
+            let Some(existing) = existing else {
+                transaction.commit()?;
+                return Ok(0);
+            };
+            let archived = Self::archive_prefix(
+                &transaction,
+                &conversation_id,
+                &branch_id,
+                &through_message_id,
+                now_ms(),
+            )?;
+            transaction.execute(
+                "UPDATE conversation_summaries SET through_message_id=?3 WHERE conversation_id=?1 AND branch_id=?2",
+                params![conversation_id, branch_id, through_message_id],
+            )?;
+            agent_memory::upsert_conversation_node(
+                &transaction,
+                &conversation_id,
+                &branch_id,
+                Some(through_message_id.as_str()),
+                "Conversation summary",
+                existing.summary.as_str(),
                 now_ms(),
             )?;
             transaction.commit()?;
@@ -25028,27 +25138,38 @@ mod tests {
         store.set_memory_sensitive_auto_capture(true).await.unwrap();
         assert!(store.memory_sensitive_auto_capture().await.unwrap());
 
-        let first = store
-            .upsert_conversation_summary(
+        let SummaryUpdate::Written(first) = store
+            .apply_conversation_summary(
                 conversation.id.clone(),
                 started.run.branch_id.clone(),
-                Some(started.user_message.id.clone()),
                 "First bounded summary.".into(),
+                0,
+                0,
             )
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("the seed write installs the summary");
+        };
         assert_eq!(first.version, 1);
-        let second = store
-            .upsert_conversation_summary(
+        // Bots M020: the seed never claims a boundary.
+        assert_eq!(first.through_message_id, None);
+        let SummaryUpdate::Written(second) = store
+            .apply_conversation_summary(
                 conversation.id.clone(),
                 started.run.branch_id.clone(),
-                Some(started.user_message.id.clone()),
                 "Second bounded summary.".into(),
+                1,
+                6,
             )
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("the seed replaces the summary on an unclaimed row");
+        };
         assert_eq!(second.version, 2);
         assert_eq!(second.summary, "Second bounded summary.");
+        assert_eq!(second.through_message_id, None);
 
         let folder = store.create_folder("Project".into()).await.unwrap();
         let project_summary = store
@@ -29493,6 +29614,133 @@ mod tests {
         );
     }
 
+    /// Bots M020 / M021: the non-archiving writer never claims a boundary and
+    /// never replaces a summary the compaction owns.
+    #[tokio::test]
+    async fn a_seed_write_never_claims_or_moves_a_boundary() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let started = begin(&store, &conversation.id).await;
+        let branch_id = started.run.branch_id.clone();
+        let tip = started.user_message.id.clone();
+
+        let SummaryUpdate::Written(compacted) = store
+            .apply_conversation_summary_archiving(
+                conversation.id.clone(),
+                branch_id.clone(),
+                tip.clone(),
+                "Compacted conversation turns: - owner: Explain local storage".into(),
+                0,
+                0,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("the archiving writer installs the summary");
+        };
+        assert_eq!(compacted.through_message_id.as_deref(), Some(tip.as_str()));
+
+        let refused = store
+            .apply_conversation_summary(
+                conversation.id.clone(),
+                branch_id.clone(),
+                "The owner asked about local storage.".into(),
+                1,
+                6,
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused, SummaryUpdate::Claimed);
+
+        let after = store
+            .conversation_summary(conversation.id.clone(), branch_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after.summary, compacted.summary,
+            "the compaction's summary survives the seed"
+        );
+        assert_eq!(
+            after.through_message_id, compacted.through_message_id,
+            "the seed never moves the boundary"
+        );
+        assert_eq!(
+            after.version, compacted.version,
+            "a refused write changes nothing"
+        );
+    }
+
+    /// Bots M020: the repair closes a claimed prefix and moves the boundary to
+    /// the end of the archived prefix. It rewrites neither the summary text
+    /// nor its version, and a second close archives nothing.
+    #[tokio::test]
+    async fn a_covered_prefix_is_closed_without_rewriting_the_summary() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let started = begin(&store, &conversation.id).await;
+        let branch_id = started.run.branch_id.clone();
+        let tip = started.user_message.id.clone();
+        let SummaryUpdate::Written(seeded) = store
+            .apply_conversation_summary(
+                conversation.id.clone(),
+                branch_id.clone(),
+                "The owner asked about local storage.".into(),
+                0,
+                0,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("the seed write installs the summary");
+        };
+        assert_eq!(seeded.through_message_id, None);
+
+        // The legacy shape: a watermark that claims a message the store never
+        // archived. A non-archiving writer used to produce it.
+        {
+            let conversation = conversation.id.clone();
+            let branch = branch_id.clone();
+            let watermark = tip.clone();
+            store
+                .call(move |connection| {
+                    connection.execute(
+                        "UPDATE conversation_summaries SET through_message_id=?3 WHERE conversation_id=?1 AND branch_id=?2",
+                        rusqlite::params![conversation, branch, watermark],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+
+        let archived = store
+            .close_covered_prefix(conversation.id.clone(), branch_id.clone(), tip.clone())
+            .await
+            .unwrap();
+        assert_eq!(archived, 1, "the claimed message is archived");
+        let after = store
+            .conversation_summary(conversation.id.clone(), branch_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after.through_message_id.as_deref(),
+            Some(tip.as_str()),
+            "the boundary is the end of the archived prefix"
+        );
+        assert_eq!(
+            after.summary, seeded.summary,
+            "the repair does not rewrite the summary"
+        );
+        assert_eq!(after.version, seeded.version);
+        let again = store
+            .close_covered_prefix(conversation.id.clone(), branch_id.clone(), tip.clone())
+            .await
+            .unwrap();
+        assert_eq!(again, 0, "the repair is idempotent");
+    }
+
     #[tokio::test]
     async fn summary_drift_preflight_accepts_when_no_known_tokens_are_dropped() {
         let (_directory, store) = new_store().await;
@@ -29510,15 +29758,19 @@ mod tests {
                 .unwrap();
         }
         let previous = "The owner deploys to Frankfurt with Priya on Tuesdays.";
-        let seeded = store
-            .upsert_conversation_summary(
+        let SummaryUpdate::Written(seeded) = store
+            .apply_conversation_summary(
                 conversation.id.clone(),
                 conversation.selected_branch_id.clone(),
-                Some("message-1".into()),
                 previous.into(),
+                0,
+                0,
             )
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("the seed write installs the summary");
+        };
 
         let allowed = store
             .conversation_summary_drift_allowed(
@@ -29559,15 +29811,19 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let seeded = store
-            .upsert_conversation_summary(
+        let SummaryUpdate::Written(seeded) = store
+            .apply_conversation_summary(
                 conversation.id.clone(),
                 conversation.selected_branch_id.clone(),
-                Some("message-1".into()),
                 "The owner deploys to Frankfurt with Priya on Tuesdays.".into(),
+                0,
+                0,
             )
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("the seed write installs the summary");
+        };
         let allowed = store
             .conversation_summary_drift_allowed(
                 conversation.id.clone(),
@@ -29593,7 +29849,7 @@ mod tests {
             .apply_conversation_summary_archiving(
                 conversation.id.clone(),
                 conversation.selected_branch_id.clone(),
-                Some("message-2".into()),
+                "message-2".into(),
                 "The owner deploys on Tuesdays.".into(),
                 1,
                 6,
@@ -29637,20 +29893,23 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let seeded = store
-            .upsert_conversation_summary(
+        let SummaryUpdate::Written(seeded) = store
+            .apply_conversation_summary(
                 conversation.id.clone(),
                 conversation.selected_branch_id.clone(),
-                Some("message-1".into()),
                 "The owner deploys to Frankfurt with Priya on Tuesdays.".into(),
+                0,
+                0,
             )
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("the seed write installs the summary");
+        };
         let update = store
             .apply_conversation_summary(
                 conversation.id.clone(),
                 conversation.selected_branch_id.clone(),
-                Some("message-2".into()),
                 "The owner deploys with Priya on Tuesdays.".into(),
                 1,
                 6,
@@ -29662,11 +29921,12 @@ mod tests {
             other => panic!("a single dropped token must be accepted, got {other:?}"),
         };
         assert_eq!(written.summary, "The owner deploys with Priya on Tuesdays.");
-        assert_eq!(
-            written.previous_summary.as_deref(),
-            Some(seeded.summary.as_str())
-        );
-        assert_eq!(written.previous_updated_at_ms, Some(seeded.updated_at_ms));
+        // Bots M021: the seed writes the text of an unclaimed row. It does not
+        // write the compaction's history slot, which the compaction's own
+        // first write fills with the text it replaces.
+        assert_eq!(written.previous_summary, None);
+        assert_eq!(written.previous_updated_at_ms, None);
+        assert_eq!(written.through_message_id, None);
         assert_eq!(written.version, seeded.version + 1);
         assert_eq!(written.rejected_updates, 0);
     }
@@ -29675,20 +29935,23 @@ mod tests {
     async fn summary_cadence_skips_when_nothing_new() {
         let (_directory, store) = new_store().await;
         let conversation = store.create_conversation().await.unwrap();
-        let seeded = store
-            .upsert_conversation_summary(
+        let SummaryUpdate::Written(seeded) = store
+            .apply_conversation_summary(
                 conversation.id.clone(),
                 conversation.selected_branch_id.clone(),
-                Some("message-1".into()),
                 "The owner is planning a portal.".into(),
+                0,
+                0,
             )
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("the seed write installs the summary");
+        };
         let skipped = store
             .apply_conversation_summary(
                 conversation.id.clone(),
                 conversation.selected_branch_id.clone(),
-                Some("message-1".into()),
                 "The owner is planning a portal with Priya.".into(),
                 0,
                 5,
@@ -29712,7 +29975,6 @@ mod tests {
             .apply_conversation_summary(
                 conversation.id.clone(),
                 conversation.selected_branch_id.clone(),
-                Some("message-6".into()),
                 "The owner is planning a portal with Priya.".into(),
                 0,
                 6,
@@ -29742,7 +30004,6 @@ mod tests {
             .apply_conversation_summary(
                 conversation.id.clone(),
                 conversation.selected_branch_id.clone(),
-                Some("message-1".into()),
                 "The owner deploys to Frankfurt.".into(),
                 1,
                 0,
@@ -29754,7 +30015,6 @@ mod tests {
             .apply_conversation_summary(
                 conversation.id.clone(),
                 conversation.selected_branch_id.clone(),
-                Some("message-2".into()),
                 "The owner deploys to Frankfurt with Priya.".into(),
                 1,
                 0,
@@ -29769,7 +30029,6 @@ mod tests {
             .apply_conversation_summary(
                 conversation.id.clone(),
                 conversation.selected_branch_id.clone(),
-                Some("message-3".into()),
                 "The owner deploys weekly.".into(),
                 1,
                 0,

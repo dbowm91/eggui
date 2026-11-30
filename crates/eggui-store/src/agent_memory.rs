@@ -1020,6 +1020,83 @@ mod tests {
         (directory, store, root, lead, ephemeral)
     }
 
+    /// Bots M021: the conversation summary node mirrors the compaction's
+    /// rolling summary. A seed write on a claimed branch is refused, so the
+    /// node is not overwritten by the extraction.
+    #[tokio::test]
+    async fn the_conversation_node_mirrors_the_compaction_after_a_seed() {
+        let (_directory, store, _root, lead, _ephemeral) = agents().await;
+        let conversation = lead.conversation_id.clone().unwrap();
+        let branch = store
+            .call({
+                let conversation = conversation.clone();
+                move |connection| {
+                    connection
+                        .query_row(
+                            "SELECT selected_branch_id FROM conversations WHERE id=?1",
+                            [conversation],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .map_err(Into::into)
+                }
+            })
+            .await
+            .unwrap();
+        let message_id = format!("{branch}-node-mirror");
+        {
+            let conversation = conversation.clone();
+            let branch = branch.clone();
+            let id = message_id.clone();
+            store
+                .call(move |connection| {
+                    connection.execute(
+                        "INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES(?1,?2,?3,NULL,'user','[{\"type\":\"text\",\"text\":\"A durable turn.\"}]',1)",
+                        rusqlite::params![id, conversation, branch],
+                    )?;
+                    connection.execute(
+                        "UPDATE branches SET tip_message_id=?2 WHERE id=?1",
+                        rusqlite::params![branch, id],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        let digest = "Compacted conversation turns: - owner: a durable decision".to_owned();
+        store
+            .apply_conversation_summary_archiving(
+                conversation.clone(),
+                branch.clone(),
+                message_id,
+                digest.clone(),
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+        let refused = store
+            .apply_conversation_summary(
+                conversation.clone(),
+                branch.clone(),
+                "The owner's own note about the rollout.".into(),
+                1,
+                6,
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused, SummaryUpdate::Claimed);
+        let bundle = store
+            .agent_memory_bundle(lead.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let node = bundle.nodes.iter().find(|node| node.level == 1).unwrap();
+        assert_eq!(
+            node.summary, digest,
+            "the node mirrors the compaction's rolling summary"
+        );
+    }
+
     #[tokio::test]
     async fn migration_settings_and_agent_folder_policy_are_scoped() {
         let (_directory, store, root, lead, ephemeral) = agents().await;
@@ -1224,7 +1301,6 @@ mod tests {
                     .apply_conversation_summary(
                         conversation.clone(),
                         branch.clone(),
-                        None,
                         summary.clone(),
                         1,
                         6

@@ -1038,11 +1038,12 @@ mod tests {
             .unwrap();
         let run = run_for(&store).await;
         store
-            .upsert_conversation_summary(
+            .apply_conversation_summary(
                 run.conversation_id.clone(),
                 run.branch_id.clone(),
-                Some(run.parent_message_id.clone().unwrap_or_default()),
                 "The owner is planning the portal.".into(),
+                0,
+                0,
             )
             .await
             .unwrap();

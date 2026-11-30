@@ -35055,7 +35055,7 @@ mod tests {
             .apply_conversation_summary_archiving(
                 conversation.id.clone(),
                 branch_id,
-                Some(archived_id),
+                archived_id,
                 SUMMARY_TEXT.to_owned(),
                 0,
                 0,
@@ -35509,10 +35509,10 @@ mod tests {
         // An installed summary replaces the prefix for a lead.
         state
             .store
-            .apply_conversation_summary(
+            .apply_conversation_summary_archiving(
                 conversation.id.clone(),
                 branch,
-                seeded.last().cloned(),
+                seeded.last().cloned().unwrap(),
                 "SUMMARY-AGENT-MARKER: earlier turns are summarized.".into(),
                 0,
                 0,
@@ -35591,11 +35591,11 @@ mod tests {
             &format!("RECENT-TURN-TEXT {}", "y".repeat(880)),
         );
         store
-            .apply_conversation_summary(
+            .apply_conversation_summary_archiving(
                 bot.conversation_id.clone(),
                 branch_id.clone(),
-                Some(ids[1_099].clone()),
-                "SUMMARY-MARKER: the first 1,100 turns are summarized.".into(),
+                ids[1_099].clone(),
+                "SUMMARY-MARKER: the first 1, 100 turns are summarized.".into(),
                 0,
                 0,
             )
@@ -35743,10 +35743,10 @@ mod tests {
         );
         state
             .store
-            .apply_conversation_summary(
+            .apply_conversation_summary_archiving(
                 bot.conversation_id.clone(),
                 branch_id.clone(),
-                Some(ids[0].clone()),
+                ids[0].clone(),
                 "PREVIEW-SUMMARY".into(),
                 0,
                 0,
@@ -36473,10 +36473,10 @@ mod tests {
             "WAKE-BRANCH-HISTORY",
         );
         store
-            .apply_conversation_summary(
+            .apply_conversation_summary_archiving(
                 bot.conversation_id.clone(),
                 branch_id.clone(),
-                Some(ids[1].clone()),
+                ids[1].clone(),
                 "WAKE-SUMMARY-MARKER".into(),
                 0,
                 0,

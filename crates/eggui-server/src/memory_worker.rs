@@ -364,6 +364,9 @@ struct ExtractionDiagnostics {
     duplicate_noop: usize,
     superseded: usize,
     summary_drift_rejected: usize,
+    /// Bots M021: the extraction's note was dropped because the compaction
+    /// already owns the conversation summary row.
+    summary_claimed_skipped: usize,
     /// Memory M009: server-authored messages (wake briefs) dropped before role
     /// assignment. They are not owner evidence and never reach a candidate.
     rejected_server: usize,
@@ -375,12 +378,13 @@ impl ExtractionDiagnostics {
             && self.duplicate_noop == 0
             && self.superseded == 0
             && self.summary_drift_rejected == 0
+            && self.summary_claimed_skipped == 0
             && self.rejected_server == 0
         {
             return None;
         }
         let summary = format!(
-            "{EXTRACTION_VERSION} stored={} rejected_ungrounded={} rejected_tainted={} rejected_credential={} rejected_sensitive={} rejected_invalid={} rejected_server={} duplicate_noop={} superseded={} summary_drift_rejected={}",
+            "{EXTRACTION_VERSION} stored={} rejected_ungrounded={} rejected_tainted={} rejected_credential={} rejected_sensitive={} rejected_invalid={} rejected_server={} duplicate_noop={} superseded={} summary_drift_rejected={} summary_claimed_skipped={}",
             self.stored,
             self.ungrounded,
             self.tainted,
@@ -390,7 +394,8 @@ impl ExtractionDiagnostics {
             self.rejected_server,
             self.duplicate_noop,
             self.superseded,
-            self.summary_drift_rejected
+            self.summary_drift_rejected,
+            self.summary_claimed_skipped
         );
         Some(
             summary
@@ -893,7 +898,6 @@ async fn run_job(
             .apply_conversation_summary(
                 job.conversation_id.clone(),
                 job.branch_id.clone(),
-                Some(job.through_message_id.clone()),
                 summary,
                 diagnostics.stored,
                 conversation_new_messages,
@@ -902,6 +906,12 @@ async fn run_job(
         {
             Ok(eggui_store::SummaryUpdate::Rejected { .. }) => {
                 diagnostics.summary_drift_rejected += 1;
+            }
+            // Bots M021: the compaction owns the row, so the extraction's note
+            // is dropped rather than replacing the rolling summary. The skip
+            // is counted so the branch is auditable.
+            Ok(eggui_store::SummaryUpdate::Claimed) => {
+                diagnostics.summary_claimed_skipped += 1;
             }
             Ok(_) => {}
             Err(_) => {}
@@ -1359,10 +1369,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(summary.summary.contains("Rust async"));
-        assert_eq!(
-            summary.through_message_id.as_deref(),
-            Some(job.through_message_id.as_str())
-        );
+        // Bots M020: the extraction's note never claims a boundary. Only the
+        // archiving compaction writer may create or move the watermark.
+        assert_eq!(summary.through_message_id, None);
     }
 
     /// A bot conversation whose latest run is a wake. The brief is stored as a
@@ -1700,6 +1709,67 @@ mod tests {
             run_job(&store, &providers, &job).await.unwrap(),
             JobOutcome::Skipped(_)
         ));
+    }
+
+    /// Bots M021: on a branch the compaction has claimed, the extraction's
+    /// note is dropped and the skip is counted, so the branch is auditable
+    /// instead of silently losing the note.
+    #[tokio::test]
+    async fn an_extraction_skips_a_claimed_branch_and_counts_the_skip() {
+        let output = serde_json::json!({
+            "memories": [{
+                "title": "Rust answer style",
+                "content": "The owner prefers concise answers about Rust async.",
+                "kind": "preference",
+                "retrieval_keys": "rust concise async",
+                "entities": ["Rust", "answer style"],
+                "importance": 4,
+                "confidence": 0.9,
+                "sensitivity": "normal",
+                "quote": "I prefer concise answers about Rust async",
+                "supersedes": null
+            }],
+            "summary": "The owner asked about Rust async and prefers concise explanations.",
+            "project_summary": null
+        })
+        .to_string();
+        let (_directory, store, providers, job) = fixture(&output).await;
+        let detail = store
+            .get_conversation(job.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let owner_message = detail.messages.first().unwrap().id.clone();
+        let digest = "Compacted conversation turns: - owner: The owner asked about Rust async.";
+        store
+            .apply_conversation_summary_archiving(
+                job.conversation_id.clone(),
+                job.branch_id.clone(),
+                owner_message,
+                digest.into(),
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+        process_job(&store, &providers, &job).await;
+        let summary = store
+            .conversation_summary(job.conversation_id.clone(), job.branch_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            summary.summary, digest,
+            "the compaction's digest survives the extraction"
+        );
+        let (state, diagnostics) = memory_job_settlement(&store, &job.id);
+        assert_eq!(state, "done");
+        assert!(
+            diagnostics
+                .as_deref()
+                .is_some_and(|value| value.contains("summary_claimed_skipped=1")),
+            "the skip is recorded in the job diagnostics: {diagnostics:?}"
+        );
     }
 
     #[tokio::test]
@@ -2755,15 +2825,19 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let seeded = store
-            .upsert_conversation_summary(
+        let eggui_store::SummaryUpdate::Written(seeded) = store
+            .apply_conversation_summary(
                 job.conversation_id.clone(),
                 job.branch_id.clone(),
-                Some(job.through_message_id.clone()),
                 "The owner deploys to Frankfurt with Priya.".into(),
+                1,
+                6,
             )
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("the seed write installs the summary");
+        };
         process_job(&store, &providers, &job).await;
         let after = store
             .conversation_summary(job.conversation_id.clone(), job.branch_id.clone())
