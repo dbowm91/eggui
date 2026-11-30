@@ -318,6 +318,9 @@ sees itself and the blackboard of its group.
 | Agents 001 Un-retire a retired bot or agent, scrollable tab pages | store `restore_agent`, owner lifecycle `restore`, web retired section | 45 | A007 |
 | Agents 002 A main agent that decides for itself | store autonomy and capability denials, server self-resolution, web tabbed console | 46 | A007 |
 | A008 Portable export format 8 | agents, groups, messages, memory | none (formats 8–10) | A006 |
+| A009 Delegation budgets | share resolution, budget awareness, upward requests, blocking exhaustion | 57 | A003, A004 (ADR-0036) |
+| A010 Tool access and capability escalation | inherit by default, `tool:` grants at dispatch, widened work surfaces | 58 | A009 (ADR-0036) |
+| A011 Agent workspaces | per-agent allocation, `own`/`share`/`none`, dispatch preference | 59 | A010 (ADR-0036) |
 
 ## 8. Dependency graph
 
@@ -428,7 +431,37 @@ schema). [Closure](../closure/autonomy/008-status.md). Agents at any
 depth, groups, items, events, messages, notes, blackboard and memory travel;
 imported agents restore paused; grants and usage stay local.
 
+**A009 — Delegation budgets** (ready; metering; schema 57). **Ready** under
+[ADR-0036](../adrs/ADR-0036-delegated-agent-budgets-tools-and-workspaces.md),
+accepted on 2026-11-30 by owner direction. A delegated budget becomes a share of the
+parent remaining allowance with a floor, so a parent states a share of what it has
+instead of guessing an absolute. Every agent context states budget, spent and remaining, a child asks
+upward and the nearest ancestor able to fund it answers, and exhaustion blocks an
+item instead of failing it. See [the A009 plan](../implementation/autonomy/009-delegation-budgets.md).
+
+**A010 — Tool access and capability escalation** (blocked; tools; schema 58).
+**Blocked on A009.** Tool access inherits from the parent by default;
+an explicit list still restricts; `tool:` grants become effective at dispatch; and
+the attachment reads and browser tools join the bot and agent surfaces, while
+`ask_question`, `notify_owner`, `memory_manage` and `set_bot_*` stay root-only. See
+[the A010 plan](../implementation/autonomy/010-tool-access-and-capability-escalation.md).
+
+**A011 — Agent workspaces** (proposed; coding; schema 59). **Blocked on A009 and
+A010.** A delegated agent gets its own conversation-bound workspace by
+default, allocated by the harness rather than by a model tool call, with `own`,
+`share` and `none` for the parent to override and a dispatch preference for the
+agent binding over the conversation lookup. See
+[the A011 plan](../implementation/autonomy/011-agent-workspaces.md).
+
+The three are the corrective to the 2026-11-30 delegation review: 84% of the tree
+token spend happened in the root that was supposed to be managing, six of eight
+delegated children died on a model-guessed budget after one run each, and a child
+delegated with an empty tool list could search but not read a page, open
+attachment or build anything. Evidence:
+[research note](../research/2026-11-30-delegation-path-and-delegation-defaults.md).
+
 ## 12. Invariants for the whole line
+
 
 - A child never holds a tool, server, slot or token budget its parent does not
   hold.
@@ -438,6 +471,9 @@ imported agents restore paused; grants and usage stay local.
 - Moving an agent keeps its memory and notes; the new parent must have room and
   the grants must attenuate.
 - The owner talks to the root; every other agent talks to its parent.
+- A budget share never exceeds the parent remaining allowance, and a percentage
+  resolves once into a stored absolute; the token-tree validator stays the final
+  authority.
 - A persistent agent's memory outlives its group; an ephemeral agent has none
   and is pruned after 7 days.
 - Every unit of work has one owner, one budget and one deadline.

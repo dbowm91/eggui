@@ -52,6 +52,26 @@ Invariants: a fresh install starts with one unconfigured `Eggbot`; otherwise a b
 
 **M021 — Summary writer ownership** (corrective; closed; no schema). The compaction owns the `conversation_summaries` row: the extraction worker may seed a branch no compaction has claimed, and never overwrites a compaction summary, so the commitment handoff survives an extraction. A refused write is counted in the extraction's diagnostics, and the agent-memory node mirrors the compaction's rolling summary. See [the M021 plan](../implementation/bots/021-summary-writer-ownership.md), [its closure record](../closure/bots/021-status.md), [ADR-0035](../adrs/ADR-0035-summary-writer-ownership.md) (accepted 2026-11-30) and [Bots M016's closure record](../closure/bots/016-status.md) for the test gap that missed it.
 
+**M022 — Orchestrator steering** (corrective; blocked; no schema). **Blocked on**
+[A010](../implementation/autonomy/010-tool-access-and-capability-escalation.md),
+under [ADR-0036](../adrs/ADR-0036-delegated-agent-budgets-tools-and-workspaces.md)
+accepted on 2026-11-30.
+The bot composition layer never used the word delegate, and the `## Team` block was
+gated to the wake profile, so the turn that answers the owner had no view of the
+lines it owned. The plan renders the team and a delegation contract for the owner
+turn and the wake, requires a status answer to be derived from stored state,
+requires a second task to add a line instead of displacing one, and makes a refused
+delegation visible from `agent_delegation_events`. See
+[the M022 plan](../implementation/bots/022-orchestrator-steering.md).
+
+**M023 — Wake supervision and failure legibility** (corrective; ready; schema 60).
+**Ready** under ADR-0036, accepted on 2026-11-30. A failed wake settled and scheduled
+nothing, so one bad provider answer ended a line for eleven hours. The plan adds a retryable
+classification, a bounded backoff, a single owner notice per episode, a stall
+detector for an active bot with live work and no open wake, and a re-arm for the
+work an owner message preempts. It records `invalid_connection` as a class rather
+than one cause. See [the M023 plan](../implementation/bots/023-wake-supervision-and-failure-legibility.md).
+
 ### Corrective line (closed before M005)
 
 **M007 — Metering completeness** (corrective; closed). Schema 30. Every provider call made on a bot's behalf is charged exactly once, including deep-research and search-worker calls, and a call whose provider reports no usage is recorded and counted as unmetered instead of vanishing; a temporary increase always carries its next-local-midnight expiry. See [the M007 plan](../implementation/bots/007-metering-completeness.md) and its [closure record](../closure/bots/007-status.md).
