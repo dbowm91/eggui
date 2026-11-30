@@ -36,13 +36,17 @@ Invariants: a fresh install starts with one unconfigured `Eggbot`; otherwise a b
 
 **M014 — Continuity drift guard** (quality; ready; no schema). Hard: M012 and Memory M008 closed. The size guard already refuses a collapse to under half. It does not refuse a same-sized rewrite that drops names, years and identifiers. Reuse the summary distinctive-token rule. The model tool cannot skip that check; `allow_shrink` remains a size exception only, and only the owner HTTP surface may set it. A refusal keeps the installed note and does not fail the dream. No memory row is written. See [the M014 plan](../implementation/bots/014-continuity-drift-and-dream-constraints.md).
 
-### Context-continuity line (implemented 2026-11-29; schema 56)
+### Context-continuity line (implemented 2026-11-29 at schema 56; corrective M018 ready)
 
 **M015 — Effective context, background wake transcripts and dream failure policy** (corrective; closed; schema 55). The composer stops measuring stored text against 900 KiB; bot conversations report the composed measure, hidden wake briefs stop counting, and wake/dream turns move to a background branch so the owner's window holds only owner turns and the bot's answers. Dream failures gain a 5 m/15 m/1 h/6 h/24 h backoff, a pause after five consecutive failures with one notice, and no transcript write when a run cannot start. See [the M015 plan](../implementation/bots/015-effective-context-and-background-dream-isolation.md) and its [closure record](../closure/bots/015-status.md).
 
 **M016 — Closed-prefix compaction and commitment-preserving summaries** (capability; closed; schema 56). A compaction pass installs a summary and archives the covered prefix in one transaction. Archived messages remain exportable, searchable and inspectable but leave ordinary branch loads, the chat timeline and accounting. The digest gains a bounded commitment handoff. See [the M016 plan](../implementation/bots/016-closed-prefix-compaction.md) and its [closure record](../closure/bots/016-status.md).
 
 **M017 — Agent context continuity for leads and subagents** (corrective; closed; no schema). Subagents receive their constructed context only; leads receive constructed context plus a rolling summary and a bounded tail; handoffs carry commitments rather than a transcript. No lead or subagent run may fail with `context_too_large`. See [the M017 plan](../implementation/bots/017-agent-context-continuity.md) and its [closure record](../closure/bots/017-status.md).
+
+**M018 — Visible archive boundary and message admission** (corrective; ready; no schema). The keep-tail counts visible owner/assistant turns and a 64 KiB byte budget instead of hidden wake briefs; a message above the server bound is refused before storage; and an inherited over-cap tail is closed before the run's pending message once and reassembled. It also closes Chat M010's single-turn limit and supplies the 5 MB measured evidence. See [the M018 plan](../implementation/bots/018-visible-archive-boundary-and-admission.md).
+
+**M019 — Metered model-assisted summary** (capability; ready; no schema). A bot compaction installs a bounded, drift-guarded model handoff paid for from the bot's daily budget through the existing maintenance ledger source. Every failure falls back to the deterministic digest; ordinary chats, leads, subagents and background branches never call. See [the M019 plan](../implementation/bots/019-metered-model-assisted-summary.md).
 
 ### Corrective line (closed before M005)
 

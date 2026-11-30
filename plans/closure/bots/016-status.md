@@ -66,6 +66,14 @@ Clippy clean, rustfmt clean, web check/build/test green, Playwright bot specs
   only archive writer is `archive_prefix`, which archives a prefix, so this is
   unreachable through the API.
 
+Follow-up: [the 2026-11-30 remediation note](../../research/2026-11-30-known-limit-remediation.md)
+scopes the model handoff, portable format 11 and the 5 MB evidence.
+[Bots M018](../../implementation/bots/018-visible-archive-boundary-and-admission.md)
+owns the visible keep-tail and the measured fixture,
+[Bots M019](../../implementation/bots/019-metered-model-assisted-summary.md) the metered handoff, and
+[Local Ops M002](../../implementation/local-ops/002-portable-format-11-summaries-and-archive.md)
+format 11 (blocked on [ADR-0033](../../adrs/ADR-0033-portable-export-format-11.md)).
+
 ## Recommendation
 
 `closed` with the model-assisted handoff and the export flag recorded as limits.

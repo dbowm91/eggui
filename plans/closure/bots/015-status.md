@@ -81,7 +81,9 @@ not migrated or rewritten during this pass.
   until the next qualifying compaction archives the prefix (Bots M016, in the
   same pass). No historical message is rewritten.
 - The model-assisted handoff is deferred to Bots M016's recorded limit; this plan
-  adds no model call.
+  adds no model call. Follow-up: [Bots M019](../../implementation/bots/019-metered-model-assisted-summary.md)
+  owns the metered call and [Local Ops M002](../../implementation/local-ops/002-portable-format-11-summaries-and-archive.md)
+  owns format 11; see [the 2026-11-30 remediation note](../../research/2026-11-30-known-limit-remediation.md).
 - The composer no longer derives a token budget at all; `contextTokens` and
   `contextTokenLimit` remain internal conversions of the server measure.
 

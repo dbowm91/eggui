@@ -48,7 +48,9 @@ surface cases).
 - The exported archived distinction is local (M016's limit).
 - The pass runs on the five-minute maintenance cadence, so a single message that
   alone exceeds 900 KiB still fails the non-bot guard. That is a pathological
-  single turn, not accumulated history.
+  single turn, not accumulated history. Follow-up: the admission bound and the
+  over-cap preflight are owned by [Bots M018](../../implementation/bots/018-visible-archive-boundary-and-admission.md);
+  see [the remediation note](../../research/2026-11-30-known-limit-remediation.md).
 
 ## Recommendation
 
