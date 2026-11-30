@@ -35009,6 +35009,133 @@ mod tests {
             "only the live tail carries full bodies, not the archived prefix: {full_bodies}"
         );
     }
+
+    #[tokio::test]
+    async fn format_eleven_import_assembles_summary_and_live_tail_without_archived_prefix() {
+        const SUMMARY_TEXT: &str = "M002_IMPORTED_SUMMARY_DISTINCTIVE";
+        const ARCHIVED_TEXT: &str = "M002_ARCHIVED_PREFIX_MUST_NOT_REACH_PROVIDER";
+        const LIVE_TAIL_TEXT: &str = "M002_IMPORTED_LIVE_TAIL_DISTINCTIVE";
+
+        let (_source_directory, source_state) = test_state().await;
+        let conversation = source_state.store.create_conversation().await.unwrap();
+        let archived_id = "portable-m002-archived-prefix".to_owned();
+        let live_id = "portable-m002-live-tail".to_owned();
+        let archived_content = serde_json::json!([
+            { "type": "text", "text": ARCHIVED_TEXT }
+        ])
+        .to_string();
+        let live_content = serde_json::json!([
+            { "type": "text", "text": LIVE_TAIL_TEXT }
+        ])
+        .to_string();
+        let conversation_id = conversation.id.clone();
+        let branch_id = conversation.selected_branch_id.clone();
+        let connection = raw_connection(&source_state.store);
+        connection
+            .execute(
+                "INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES(?1,?2,?3,NULL,'user',?4,100)",
+                rusqlite::params![archived_id, conversation_id, branch_id, archived_content],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES(?1,?2,?3,?4,'assistant',?5,200)",
+                rusqlite::params![live_id, conversation_id, branch_id, archived_id, live_content],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE branches SET tip_message_id=?1 WHERE id=?2",
+                rusqlite::params![live_id, branch_id],
+            )
+            .unwrap();
+        drop(connection);
+        let summary_update = source_state
+            .store
+            .apply_conversation_summary_archiving(
+                conversation.id.clone(),
+                branch_id,
+                Some(archived_id),
+                SUMMARY_TEXT.to_owned(),
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            summary_update,
+            eggui_store::SummaryUpdate::Written(_)
+        ));
+
+        let bundle = source_state.store.export_bundle().await.unwrap();
+        assert_eq!(
+            bundle.format_version, 11,
+            "a summary and archived marker select portable format 11"
+        );
+
+        let imported_directory = tempfile::tempdir().unwrap();
+        let imported_store = Store::open(imported_directory.path().join("portable-import.sqlite"))
+            .await
+            .unwrap();
+        let preview = imported_store
+            .import_bundle(bundle, ImportMode::Merge, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            (preview.summaries, preview.archived_messages),
+            (Some(1), Some(1))
+        );
+
+        let imported_state = AppState::new(
+            "127.0.0.1:1",
+            source_state.providers.clone(),
+            imported_store.clone(),
+        );
+        let started = imported_store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: conversation.id,
+                user_content: "M002_IMPORTED_CURRENT_QUESTION".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: "connection".into(),
+                model_id: "model".into(),
+            })
+            .await
+            .unwrap();
+        let messages = branch_messages_for_provider(
+            &imported_state,
+            &started.run,
+            &[],
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let prompt = messages
+            .iter()
+            .filter_map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            prompt.contains(SUMMARY_TEXT),
+            "the imported summary reaches the provider"
+        );
+        assert!(
+            prompt.contains(LIVE_TAIL_TEXT),
+            "the live tail reaches the provider"
+        );
+        assert!(
+            !prompt.contains(ARCHIVED_TEXT),
+            "the archived prefix message must be absent from the assembled provider prompt"
+        );
+    }
+
     #[tokio::test]
     async fn ordinary_dispatch_preflight_closes_the_oversized_prefix_and_sends() {
         let (_directory, state, connection_id, requests) = capturing_test_state().await;
