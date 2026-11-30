@@ -1,6 +1,7 @@
 # Local Ops M002 — Portable format 11: summaries and archived prefixes
 
-Status: **ready**. No schema. Repository baseline `546f1d4`, schema 56.
+Status: **closed**; see the [closure record](../../closure/local-ops/002-status.md).
+No schema. Repository baseline `546f1d4`, schema 56.
 Source roadmap: [local-ops-roadmap](../../subsystems/local-ops-roadmap.md).
 Applicable decisions: [ADR-0028](../../adrs/ADR-0028-portable-export-format-8.md)
 (portable export), [ADR-0033](../../adrs/ADR-0033-portable-export-format-11.md)

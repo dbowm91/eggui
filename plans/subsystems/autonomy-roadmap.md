@@ -369,19 +369,19 @@ ADR.
 
 ## 11. Milestones
 
-**A001 — Search truthfulness** (implemented; reliability; no schema). [Closure](closure/autonomy/001-status.md).
+**A001 — Search truthfulness** (implemented; reliability; no schema). [Closure](../closure/autonomy/001-status.md).
 
-**A002 — Agents, groups and work items** (implemented; capability; schema 40). [Closure](closure/autonomy/002-status.md). The hierarchy,
+**A002 — Agents, groups and work items** (implemented; capability; schema 40). [Closure](../closure/autonomy/002-status.md). The hierarchy,
 the root backfill, slots, the shared workspace link, groups, items, events,
 hidden conversations and folders, and a first tree.
 
 **A003 — Delegation, subagents and the question bridge** (implemented;
-capability; schema 41). [Closure](closure/autonomy/003-status.md).
+capability; schema 41). [Closure](../closure/autonomy/003-status.md).
 `delegate_agent` at any depth, ephemeral and persistent children, agent runs,
 `ask_parent`/messages, results, wakes, budgets, deadlines and 7-day retention.
 
 **A004 — Lead autonomy, slots, notes, blackboard and lifecycle** (implemented;
-capability; schema 42). [Closure](closure/autonomy/004-status.md). Slot accounting and paused specialists, token budgets, notes, the
+capability; schema 42). [Closure](../closure/autonomy/004-status.md). Slot accounting and paused specialists, token budgets, notes, the
 group blackboard, move/transplant, pause/archive/delete/repurpose/supersede,
 verification, the cut protocol and the root rollup. The browser now proves the
 full verification cycle — root delegates a lead, the lead delegates a producer,
@@ -390,23 +390,23 @@ waives the review row — and a server test proves the team section names the on
 thing needing the owner. The cut protocol remains unproven.
 
 **A005 — Memory for persistent agents** (implemented; quality;
-schema 43). [Closure](closure/autonomy/005-status.md). Agent-scoped
+schema 43). [Closure](../closure/autonomy/005-status.md). Agent-scoped
 memory, episodes and a summary tree, hybrid retrieval behind the gate, and
 memory that travels with a moved agent. Ephemeral agents have none.
 
 **A006 — Permissive access and MCP trust** (implemented; capability;
-schema 44). [Closure](closure/autonomy/006-status.md). Attenuated
+schema 44). [Closure](../closure/autonomy/006-status.md). Attenuated
 grants, root designation, server-side auth, audit, kill switch, and quarantined
 memory writes. The browser now proves the agent MCP path against a real MCP
 server process: register, approve, grant, call, audit, no per-call owner prompt.
 
 **A007 — Agent tree and owner console** (implemented; UI; no
-schema). [Closure](closure/autonomy/007-status.md). The tree, slots,
+schema). [Closure](../closure/autonomy/007-status.md). The tree, slots,
 paused specialists, messages, notes, blackboard, budgets, lifecycle controls,
 group board and owner queue.
 
 **Agents 001 — Un-retire and scrollable tabs** (implemented; UI and
-capability; schema 45). [Closure](closure/agents/001-status.md). A retired bot
+capability; schema 45). [Closure](../closure/agents/001-status.md). A retired bot
 or an archived agent can be brought back from the agents tab: the store
 restores the agent and the agents archived with it, and a retired bot is
 re-enlisted through the bot path. The tab pages (agents, owner queue, library,
@@ -414,7 +414,7 @@ scheduled, group board) own their scrolling instead of running past the
 bottom of the window.
 
 **Agents 002 — A main agent that decides for itself** (implemented; capability
-and UI; schema 46). [Closure](closure/agents/002-status.md). A bot is autonomous
+and UI; schema 46). [Closure](../closure/agents/002-status.md). A bot is autonomous
 by default: its main agent answers its own capability requests and its own
 escalations instead of putting them in the owner queue, holds the MCP servers
 the owner installed, and decides what the agents under it may use. A new main
@@ -424,7 +424,7 @@ tabbed into Teams, Agents, Memory and Activity, and a group leader hangs under
 the main bot it works for.
 
 **A008 — Portable export format 8** (implemented; portability; no SQL
-schema). [Closure](closure/autonomy/008-status.md). Agents at any
+schema). [Closure](../closure/autonomy/008-status.md). Agents at any
 depth, groups, items, events, messages, notes, blackboard and memory travel;
 imported agents restore paused; grants and usage stay local.
 

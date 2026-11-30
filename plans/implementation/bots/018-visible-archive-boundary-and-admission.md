@@ -1,6 +1,7 @@
 # Bots M018 — Visible archive boundary and message admission corrections
 
-Status: **ready**. No schema. Repository baseline `546f1d4`, schema 56.
+Status: **closed**; see the [closure record](../../closure/bots/018-status.md).
+No schema. Repository baseline `546f1d4`, schema 56.
 Source roadmap: [bots-roadmap](../../subsystems/bots-roadmap.md).
 Applicable decisions: [ADR-0032](../../adrs/ADR-0032-autonomous-context-continuity-and-background-dreams.md)
 (accepted), [ADR-0029](../../adrs/ADR-0029-local-frontend-client-contract.md)

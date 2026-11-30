@@ -1,6 +1,7 @@
 # Bots M019 — Metered model-assisted summary handoff
 
-Status: **ready**. No schema. Repository baseline `546f1d4`, schema 56.
+Status: **closed**; see the [closure record](../../closure/bots/019-status.md).
+No schema. Repository baseline `546f1d4`, schema 56.
 Source roadmap: [bots-roadmap](../../subsystems/bots-roadmap.md).
 Applicable decisions: [ADR-0032](../../adrs/ADR-0032-autonomous-context-continuity-and-background-dreams.md)
 (accepted; decision 4 permits a bounded model summary with the deterministic
