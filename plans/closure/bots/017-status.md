@@ -2,9 +2,8 @@
 
 Status: **closed.**
 
-Implementation work is in the working tree on branch
-`feat/reconcile-agent-web-memory-20261122`; the local commit is made after the
-browser gate. No schema.
+Implementation commit `e287668` on branch
+`feat/reconcile-agent-web-memory-20261122`. No schema.
 
 Plan: [Bots M017](../../implementation/bots/017-agent-context-continuity.md).
 

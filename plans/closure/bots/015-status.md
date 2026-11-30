@@ -2,9 +2,8 @@
 
 Status: **closed.**
 
-Implementation work is in the working tree on branch
-`feat/reconcile-agent-web-memory-20261122`; the local commit is made after the
-browser gate. Schema moved 54 → **56** (M015 adds 55; M016 adds 56 in the same
+Implementation commit `e287668` on branch
+`feat/reconcile-agent-web-memory-20261122`. Schema moved 54 → **56** (M015 adds 55; M016 adds 56 in the same
 pass). No message is deleted or rewritten.
 
 Plan: [Bots M015](../../implementation/bots/015-effective-context-and-background-dream-isolation.md).

@@ -2,9 +2,8 @@
 
 Status: **closed.**
 
-Implementation work is in the working tree on branch
-`feat/reconcile-agent-web-memory-20261122`; the local commit is made after the
-browser gate. No schema of its own; it consumes Bots M016's `archived_at_ms`.
+Implementation commit `e287668` on branch
+`feat/reconcile-agent-web-memory-20261122`. No schema of its own; it consumes Bots M016's `archived_at_ms`.
 
 Plan: [Chat M010](../../implementation/chat/010-conversation-continuity.md).
 

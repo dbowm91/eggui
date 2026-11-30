@@ -2,9 +2,8 @@
 
 Status: **closed** with recorded limits.
 
-Implementation work is in the working tree on branch
-`feat/reconcile-agent-web-memory-20261122`; the local commit is made after the
-browser gate. Schema moved 55 → **56**. No message is deleted or rewritten.
+Implementation commit `e287668` on branch
+`feat/reconcile-agent-web-memory-20261122`. Schema moved 55 → **56**. No message is deleted or rewritten.
 
 Plan: [Bots M016](../../implementation/bots/016-closed-prefix-compaction.md).
 
