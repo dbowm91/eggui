@@ -40,10 +40,13 @@ export function restorableAgents(tree: AgentTreeNode[]): AgentTreeNode[] {
   });
 }
 
-export function agentBudgetSummary(node: AgentTreeNode): { allocated: number; spent: number; childrenAllocated: number } {
+export function agentBudgetSummary(node: AgentTreeNode): { allocated: number; spent: number; remaining: number; childrenAllocated: number } {
+  const allocated = node.daily_token_budget;
+  const spent = node.spent_tokens_today ?? 0;
   return {
-    allocated: node.daily_token_budget,
-    spent: node.spent_tokens_today ?? 0,
+    allocated,
+    spent,
+    remaining: Math.max(0, allocated - spent),
     childrenAllocated: node.children.reduce((total, child) => total + child.daily_token_budget, 0)
   };
 }

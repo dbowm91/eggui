@@ -5,6 +5,7 @@
 
   let { agent, onchanged }: { agent: AgentTreeNode; onchanged?: () => void } = $props();
   let amount = $state('');
+  let share = $state('');
   let error = $state('');
   let pending = $state(false);
   const summary = $derived(agentBudgetSummary(agent));
@@ -37,6 +38,27 @@
       error = cause instanceof Error ? cause.message : 'The token budget could not be changed.';
     } finally { pending = false; }
   }
+
+  async function setShare(): Promise<void> {
+    const percent = Number(share);
+    if (!Number.isInteger(percent) || percent < 1 || percent > 100) {
+      error = 'Enter a whole budget share from 1 to 100 percent.';
+      return;
+    }
+    pending = true;
+    error = '';
+    try {
+      await manageAgentLifecycle(agent.id, {
+        action: 'budget',
+        reason: 'Owner set the token allocation as a share of the parent allowance.',
+        budget_percent: percent
+      });
+      share = '';
+      onchanged?.();
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : 'The token budget could not be changed.';
+    } finally { pending = false; }
+  }
 </script>
 
 <section class="agent-budget" aria-labelledby="agent-budget-heading">
@@ -44,6 +66,8 @@
   <dl>
     <div><dt>Allocated</dt><dd>{formatTokenCount(summary.allocated)}</dd></div>
     <div><dt>Spent today</dt><dd>{formatTokenCount(summary.spent)}</dd></div>
+    <div><dt>Remaining today</dt><dd>{formatTokenCount(summary.remaining)}</dd></div>
+    <div><dt>Budget share</dt><dd>{isRoot ? 'Bot ledger' : agent.budget_percent == null ? 'Absolute allocation' : agent.budget_percent + '% of parent allowance'}</dd></div>
     <div><dt>Allocated to children</dt><dd>{formatTokenCount(summary.childrenAllocated)}</dd></div>
   </dl>
   <label for="budget-adjustment">Adjust allocation</label>
@@ -52,6 +76,13 @@
     <button class="btn btn--secondary" type="button" disabled={pending || !amount} onclick={() => void adjust(1)}>Raise</button>
     <button class="btn btn--secondary" type="button" disabled={pending || !amount} onclick={() => void adjust(-1)}>Lower</button>
   </div>
+  {#if !isRoot}
+    <label for="budget-share">Set parent allowance share (%)</label>
+    <div class="budget-actions">
+      <input id="budget-share" type="number" min="1" max="100" step="1" bind:value={share} />
+      <button class="btn btn--secondary" type="button" disabled={pending || !share} onclick={() => void setShare()}>Set share</button>
+    </div>
+  {/if}
   {#if error}<p role="alert">{error}</p>{/if}
 </section>
 

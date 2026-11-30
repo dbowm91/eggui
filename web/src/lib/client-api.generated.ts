@@ -956,6 +956,7 @@ export interface AgentTreeNode {
   conversation_id: string | null;
   created_at_ms: number;
   daily_token_budget: number;
+  budget_percent?: number | null;
   depth: number;
   folder_id: string | null;
   id: string;
@@ -1039,6 +1040,7 @@ export interface AgentRecord {
   conversation_id: string | null;
   created_at_ms: number;
   daily_token_budget: number;
+  budget_percent?: number | null;
   depth: number;
   folder_id: string | null;
   id: string;
@@ -1069,6 +1071,7 @@ export interface TaskItemRecord {
   attempts: number;
   blocked_reason: string | null;
   budget_tokens: number;
+  budget_percent?: number | null;
   created_at_ms: number;
   deadline_ms: number | null;
   goal: string;
@@ -4237,6 +4240,7 @@ export interface NotificationRecord {
 export interface OwnerLifecycleRequest {
   action: OwnerLifecycleAction;
   budget?: number | null;
+  budget_percent?: number | null;
   new_goal?: string | null;
   new_group_id?: string | null;
   new_parent_agent_id?: string | null;

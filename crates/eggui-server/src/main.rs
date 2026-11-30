@@ -14470,6 +14470,23 @@ fn spawn_dispatch_run(state: AppState, run: eggui_core::RunRecord) {
     });
 }
 
+/// A009: a budget stop is not an error. The item is blocked and the parent is
+/// asked for a top-up, so the run settles as cancelled and no retry treats the
+/// stop as a failure.
+async fn append_run_cancelled(state: &AppState, run_id: &str) -> Result<(), ()> {
+    let sequence = next_event_sequence(state, run_id).await?;
+    append_run_event(
+        state,
+        GenerationEvent {
+            version: eggui_core::GENERATION_EVENT_VERSION,
+            run_id: run_id.to_owned(),
+            sequence,
+            event: GenerationEventKind::Cancelled,
+        },
+    )
+    .await
+}
+
 async fn append_run_failed(
     state: &AppState,
     run_id: &str,
@@ -15885,9 +15902,27 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
             };
             if let Some((code, message)) = failure {
                 if code == "budget_exhausted" {
-                    agents::notify_budget_exhausted(&state, agent).await;
+                    let blocked = state
+                        .store
+                        .block_item_for_budget_exhaustion(
+                            agent.id.clone(),
+                            item.id.clone(),
+                            item.spent_tokens,
+                            item.budget_tokens.min(agent.daily_token_budget),
+                        )
+                        .await
+                        .unwrap_or(false);
+                    if blocked {
+                        // The block already wrote the request message and the
+                        // parent wake, so this reaches the parent exactly once.
+                        append_run_cancelled(&state, &run.id).await?;
+                    } else {
+                        agents::notify_budget_exhausted(&state, agent).await;
+                        append_run_failed(&state, &run.id, code, message).await?;
+                    }
+                } else {
+                    append_run_failed(&state, &run.id, code, message).await?;
                 }
-                append_run_failed(&state, &run.id, code, message).await?;
                 drop(removal);
                 return Ok(());
             }
@@ -15928,6 +15963,29 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
         if let Some(agent) = agent.as_ref() {
             let now = now_ms();
             if agent_budget_exhausted(&state, agent, now).await {
+                // A009: a delegated agent that runs out of its own allowance
+                // blocks the item and asks upward. A root has no ancestor to
+                // fund it, so it keeps the owner-facing report and the pause.
+                let mut blocked = false;
+                if agent.parent_agent_id.is_some()
+                    && let Ok(Some(item)) = state.store.task_item_for_agent(agent.id.clone()).await
+                {
+                    blocked = state
+                        .store
+                        .block_item_for_budget_exhaustion(
+                            agent.id.clone(),
+                            item.id.clone(),
+                            item.spent_tokens,
+                            item.budget_tokens.min(agent.daily_token_budget),
+                        )
+                        .await
+                        .unwrap_or(false);
+                }
+                if blocked {
+                    append_run_cancelled(&state, &run.id).await?;
+                    drop(removal);
+                    return Ok(());
+                }
                 agents::notify_budget_exhausted(&state, agent).await;
                 if let Some(context) = bot_charge.as_ref() {
                     bots::budget::pause_for_budget(&state, context, Some(run.id.clone()), now)
@@ -18340,6 +18398,7 @@ mod tests {
                 "model_id": null,
                 "slot_budget": 20,
                 "daily_token_budget": 1000000000_i64,
+                "budget_percent": null,
                 "created_at_ms": agent.agent.created_at_ms,
                 "updated_at_ms": agent.agent.updated_at_ms,
                 "retired_at_ms": null,
@@ -36671,6 +36730,143 @@ mod tests {
         assert_eq!(budget.used_today, 60, "overshoot is bounded by one call");
         let usage = store.list_bot_usage(bot.id, 1).await.unwrap();
         assert_eq!(usage[0].model_calls, 1);
+    }
+
+    #[tokio::test]
+    async fn a_delegated_run_blocks_its_item_when_its_budget_is_exhausted() {
+        let directory = tempfile::tempdir().unwrap();
+        let providers = ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .unwrap();
+        let connection = providers
+            .create(eggui_integrations::catalog::ConnectionInput {
+                name: "fixture".into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                models_url: None,
+                api_key_env: None,
+                api_key: None,
+                clear_credentials: false,
+                clear_models_url: false,
+                send_opencode_session: None,
+            })
+            .await
+            .unwrap();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let providers = ProviderManager {
+            catalog: providers.catalog,
+            backend: std::sync::Arc::new(BudgetDispatchBackend {
+                calls: calls.clone(),
+            }),
+        };
+        let store = Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let bot = store
+            .create_bot(Some("Budget-bound team".into()))
+            .await
+            .unwrap();
+        let root = store
+            .get_agent_for_conversation(bot.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .update_agent(
+                root.id.clone(),
+                eggui_store::AgentPatch {
+                    slot_budget: Some(2),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let delegated = store
+            .delegate_agent(
+                root.id.clone(),
+                eggui_store::DelegateAgent {
+                    kind: "lead".into(),
+                    lifetime: "persistent".into(),
+                    title: "Bounded item".into(),
+                    goal: "Use the assigned budget".into(),
+                    acceptance: "The item stays blocked until a top-up".into(),
+                    tools: vec![],
+                    slot_budget: 0,
+                    budget_tokens: Some(250_000),
+                    budget_percent: None,
+                    deadline_ms: None,
+                    group_id: None,
+                    item_id: None,
+                    idempotency_key: "dispatch-budget-exhausted".into(),
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let database = rusqlite::Connection::open(store.path()).unwrap();
+        database
+            .execute(
+                "UPDATE task_items SET state='running',spent_tokens=budget_tokens WHERE id=?1",
+                [&delegated.item_id],
+            )
+            .unwrap();
+        drop(database);
+        let child = store
+            .get_agent(delegated.agent_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let item_group_id = store
+            .task_item_for_agent(child.id.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .group_id;
+        let started = store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: child.conversation_id.unwrap(),
+                user_content: "[agent-wake] continue the bounded item".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: connection.id.clone(),
+                model_id: "fixture-model".into(),
+            })
+            .await
+            .unwrap();
+        let state = AppState::new("127.0.0.1:1", providers, store.clone());
+
+        dispatch_run(state, started.run.clone()).await.unwrap();
+
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let terminal = store
+            .run_terminal_event(started.run.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(terminal.event, GenerationEventKind::Cancelled),
+            "a budget stop settles the run as cancelled, never as failed"
+        );
+        let blocked = store
+            .get_task_group(item_group_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|item| item.id == delegated.item_id)
+            .unwrap();
+        assert_eq!(blocked.state, "blocked");
+        assert_eq!(blocked.blocked_reason.as_deref(), Some("budget_exhausted"));
+        assert!(
+            store
+                .agent_wakes_in_state("queued".into())
+                .await
+                .unwrap()
+                .iter()
+                .any(|wake| wake.agent_id == root.id && wake.trigger == "request")
+        );
     }
 
     #[tokio::test]

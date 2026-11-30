@@ -22,11 +22,11 @@ describe('agent console helpers', () => {
     expect(tree[0].children.map(item => item.name)).toEqual(['Ada', 'Zed']);
   });
 
-  it('labels superseded agents and computes allocated, spent and child budgets', () => {
+  it('labels superseded agents and computes allocated, spent, remaining and child budgets', () => {
     const child = node('child', 'Child', 'root');
     const root = { ...node('root', 'Root', null, [child]), spent_tokens_today: 45, superseded_by: 'next' };
     expect(statusBadgeLabel(root)).toBe('superseded');
-    expect(agentBudgetSummary(root)).toEqual({ allocated: 200, spent: 45, childrenAllocated: 200 });
+    expect(agentBudgetSummary(root)).toEqual({ allocated: 200, spent: 45, remaining: 155, childrenAllocated: 200 });
   });
 
   it('deduplicates owner decisions and keeps every kind the server emits', () => {
