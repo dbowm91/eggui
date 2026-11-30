@@ -14470,6 +14470,23 @@ fn spawn_dispatch_run(state: AppState, run: eggui_core::RunRecord) {
     });
 }
 
+/// A009: a budget stop is not an error. The item is blocked and the parent is
+/// asked for a top-up, so the run settles as cancelled and no retry treats the
+/// stop as a failure.
+async fn append_run_cancelled(state: &AppState, run_id: &str) -> Result<(), ()> {
+    let sequence = next_event_sequence(state, run_id).await?;
+    append_run_event(
+        state,
+        GenerationEvent {
+            version: eggui_core::GENERATION_EVENT_VERSION,
+            run_id: run_id.to_owned(),
+            sequence,
+            event: GenerationEventKind::Cancelled,
+        },
+    )
+    .await
+}
+
 async fn append_run_failed(
     state: &AppState,
     run_id: &str,
@@ -15895,11 +15912,17 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
                         )
                         .await
                         .unwrap_or(false);
-                    if !blocked {
+                    if blocked {
+                        // The block already wrote the request message and the
+                        // parent wake, so this reaches the parent exactly once.
+                        append_run_cancelled(&state, &run.id).await?;
+                    } else {
                         agents::notify_budget_exhausted(&state, agent).await;
+                        append_run_failed(&state, &run.id, code, message).await?;
                     }
+                } else {
+                    append_run_failed(&state, &run.id, code, message).await?;
                 }
-                append_run_failed(&state, &run.id, code, message).await?;
                 drop(removal);
                 return Ok(());
             }
@@ -15940,6 +15963,29 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
         if let Some(agent) = agent.as_ref() {
             let now = now_ms();
             if agent_budget_exhausted(&state, agent, now).await {
+                // A009: a delegated agent that runs out of its own allowance
+                // blocks the item and asks upward. A root has no ancestor to
+                // fund it, so it keeps the owner-facing report and the pause.
+                let mut blocked = false;
+                if agent.parent_agent_id.is_some()
+                    && let Ok(Some(item)) = state.store.task_item_for_agent(agent.id.clone()).await
+                {
+                    blocked = state
+                        .store
+                        .block_item_for_budget_exhaustion(
+                            agent.id.clone(),
+                            item.id.clone(),
+                            item.spent_tokens,
+                            item.budget_tokens.min(agent.daily_token_budget),
+                        )
+                        .await
+                        .unwrap_or(false);
+                }
+                if blocked {
+                    append_run_cancelled(&state, &run.id).await?;
+                    drop(removal);
+                    return Ok(());
+                }
                 agents::notify_budget_exhausted(&state, agent).await;
                 if let Some(context) = bot_charge.as_ref() {
                     bots::budget::pause_for_budget(&state, context, Some(run.id.clone()), now)
@@ -36798,10 +36844,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(matches!(
-            terminal.event,
-            GenerationEventKind::Failed { ref code, .. } if code == "budget_exhausted"
-        ));
+        assert!(
+            matches!(terminal.event, GenerationEventKind::Cancelled),
+            "a budget stop settles the run as cancelled, never as failed"
+        );
         let blocked = store
             .get_task_group(item_group_id)
             .await
