@@ -199,10 +199,22 @@ Read-only queries against the live schema-54 database:
 | sweatpants | 50 | 249,513 | selected |
 
 Both branches exceed the 96 KiB threshold, so the first maintenance pass under
-schema 56 compacts each: eight rows stay live and the rest are archived (341 and
-42 by these counts). `twentyracoons` is mostly wake briefs and dream answers, so
-the live window after the pass will be a mix of briefs and dream answers; its two
-owner turns will be summarized rather than live (see limit 5).
+schema 56 was expected to compact each: eight rows stay live and the rest are
+archived (341 and 42 by these counts).
+
+**This prediction did not hold on the live data, and the reason matters.** Under
+schema 54 a summary was a hint with no archive behind it, and each compaction
+advanced the summary watermark to the branch tip. The two bot branches therefore
+already carried a watermark near the tip (`twentyracoons` v18, `sweatpants` v1),
+so only 12 messages each sit after the watermark and the 96 KiB / 200-message
+threshold is not crossed. **No prefix was archived: all 351 and 50 messages stay
+live.** Nothing is lost and the provider prompt is still bounded, because assembly
+consumes the installed summary plus the tail after the watermark rather than the
+whole branch. What does not happen is the visible effect: the first chat open
+shows no summarized marker and no archived transcript, because nothing was
+closed. `twentyracoons` is mostly wake briefs and dream answers — only 9 of its
+351 rows are visible turns — so Bots M018's visible keep-tail will keep those
+owner turns live when a compaction does eventually fire.
 
 The dream storm also stops: the scheduler's new pre-check skips a binding whose
 connection is missing from the catalog, and a provider-side
@@ -227,6 +239,39 @@ is therefore retried at most five times, not 338.
 
 No code change is required for the migration itself. Limit 5 is the one
 behavioural decision worth taking before upgrading.
+
+### What happened on 2026-11-30
+
+The upgrade was executed with the `f7f939d` binary, following the steps above.
+
+1. The server was stopped (SIGTERM, clean exit) and two backups were taken into
+   `~/.local/share/eggui/backups/`: a byte-exact SQLite copy
+   `eggui-20261130-052708-pre-schema56.sqlite3` (SHA-256 verified identical to
+   the source) and the CLI archive `eggui-20261130-052708-pre-schema56.tar.gz`
+   (manifest plus 18 attachments plus the database).
+2. The web build was produced first, because the UI is embedded at compile time,
+   and then the server binary was rebuilt.
+3. The migration was rehearsed on a COPY of the live database in an isolated data
+   directory: schema 54 → 56, the `messages_branch_live` index created, and all
+   694 messages, 146 conversations, 148 branches, 7 summaries, 522 runs, 3 bots
+   and 28 memories preserved. That copy also served the first maintenance pass,
+   which is where the no-archive outcome above was observed.
+4. The real data directory was then upgraded by starting the new binary on it:
+   schema 56, `eggui doctor` green on every check, and the same row counts.
+5. The live dev server was left running on `127.0.0.1:4173` (widget sandbox on
+   4174) as PID 96988.
+
+Verified on the live server after the upgrade: `/api/v1/healthz` returns 200; the
+UI renders with the bot row, the real chat list and a connected composer; the
+conversation context route reports `max_message_bytes: 262144`; the export is
+format 11 carrying all 7 summaries; and a merge import of that live format-11
+bundle into a store with the attachment object store took the imported summaries
+to 14 with every watermark still mapping to a message on its own branch.
+
+Two behaviours worth recording. The import guard is real: importing the live
+bundle into a store without the attachment object store is refused with
+"Import references local attachments that are not present." And rollback remains
+restore-only, because an older binary refuses a schema-56 database.
 
 ---
 
@@ -314,7 +359,7 @@ produced by the API. No product change is needed.
 1. **Bots M018 — visible boundary and admission.** Closed at implementation commit `f7f939d`; see [its closure record](../closure/bots/018-status.md). The keep-tail counts up to eight visible owner/assistant messages under a 64 KiB visible-text budget, admission refuses messages over 256 KiB, and an over-cap non-bot dispatch gets one forced prefix close and reassembly — the measured fixture shrank an assembled prompt from 2,324,075 to 7,478 bytes. The 2/5 MiB fixture is now MEASURED: each prefix retains 8 live tail bodies, assembles to 4,890 and 4,898 bytes, and the median live read is 2.243 ms and 2.443 ms, so the live read does not grow with the archived prefix. These are test-fixture measurements, not live-database measurements. The all-brief case is explicitly a no-op until a visible turn exists, so do not claim that a branch containing only briefs advances its marker.
 2. **Bots M019 — metered summary handoff.** Closed at implementation commit `f7f939d`; see [its closure record](../closure/bots/019-status.md). The implementation is present and uses the existing maintenance ledger source without a schema change; the deterministic digest remains the fallback.
 3. **Local Ops M002 — portable format 11.** Closed at implementation commit `f7f939d`; see [its closure record](../closure/local-ops/002-status.md). The implementation is present under [ADR-0033](../adrs/ADR-0033-portable-export-format-11.md): summaries and archived-message timestamps are carried in format 11 and validated on import.
-4. **Operational upgrade remains pending.** Limit 4 still requires the documented backup, copy migration, first-pass verification and only then any live upgrade. No live database operation is part of this documentation change.
+4. **Operational upgrade: DONE.** Limit 4 was executed on 2026-11-30 with the `f7f939d` binary — documented backup, copy migration on an isolated copy, first-pass verification, then the live upgrade. The live database is now schema 56 and the dev server runs the new build. Section 4 records what happened, including the corrected expectation about archiving.
 
 ## 10. Explicit non-goals
 

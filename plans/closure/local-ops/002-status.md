@@ -48,6 +48,30 @@ Run by the parent on the final tree; not rerun for this closure.
   ```
   M002 required no browser evidence: its plan says the export/import surface and preview shape are unchanged apart from additive counts.
 
+## Live data verification (2026-11-30)
+
+After the live database was migrated to schema 56, format 11 was exercised against the
+owner's real conversations rather than a fixture.
+
+- `GET /api/v1/export` on the live server returns `format_version: 11` and carries
+  all 7 `conversation_summaries` with every column (conversation id, branch id,
+  watermark, summary text, version, updated_at_ms, previous summary, previous
+  updated_at_ms, rejected updates), together with 694 messages, 146 conversations,
+  148 branches, 522 runs, 3 bots and 28 memories. `archived_messages` is omitted
+  because no prefix has been archived yet, which is the additive shape the plan
+  specifies.
+- A merge import of that live format-11 bundle took the imported store from 694 to
+  1,388 messages, 7 to 14 summaries and 146 to 292 conversations. The imported
+  copies carry remapped conversation and branch ids while preserving the summary
+  version and watermark, and all 14 summaries still have a watermark that maps to
+  a message on their own branch — the both-or-neither rule holds on real data.
+- The import preview reported the three new counts (`summaries: 7`,
+  `archived_messages: 0`, `ignored_archived_messages: 0`) on the live server.
+- The attachment guard is real in practice: importing the same bundle into a
+  store without the attachment object store is refused with "Import references
+  local attachments that are not present. Copy the attachment object store before
+  importing this bundle."
+
 ## Measured limits
 
 - The store crate has no `tracing` or `log` dependency (`crates/eggui-store/Cargo.toml:7-15`). The counted malformed-summary warning uses `eprintln!` at `crates/eggui-store/src/lib.rs:16957-16960`, the only production `eprintln!` in that file; the other occurrences are test diagnostics. This is a deviation from the logging style; adding a store logging dependency was deliberately avoided. The preview structurally reports valid summary and applied/ignored marker counts; it has no separate `dropped_summaries` field, so a dropped-summary count itself is logged rather than returned as its own preview member.
@@ -59,4 +83,4 @@ Run by the parent on the final tree; not rerun for this closure.
 
 ## Recommendation
 
-`closed` — the recorded gates, the store round trip and the import-then-assemble test establish format, branch-state preservation and provider behaviour; every acceptance criterion is directly evidenced. The live-database upgrade and the absent screenshot asset remain open operational items.
+`closed` — the recorded gates, the store round trip and the import-then-assemble test establish format, branch-state preservation and provider behaviour; every acceptance criterion is directly evidenced. The live database has been migrated to schema 56, and the live export is format 11 carrying all 7 summaries. The absent screenshot asset remains the only open item.
