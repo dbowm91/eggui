@@ -63,9 +63,10 @@ pub use memory_playbooks::{
     PlaybookAdmission, PlaybookEvidenceRef, PlaybookPromotionProposal, PlaybookRun,
 };
 pub use portable::{
-    PortableAgent, PortableAgentMessage, PortableAgentNote, PortableBlackboardEntry, PortableBot,
-    PortableMemoryEpisode, PortableMemorySummaryNode, PortableTaskEvent, PortableTaskGroup,
-    PortableTaskGroupCost, PortableTaskItem, TaskGroupArchive,
+    PortableAgent, PortableAgentMessage, PortableAgentNote, PortableArchivedMessage,
+    PortableBlackboardEntry, PortableBot, PortableConversationSummary, PortableMemoryEpisode,
+    PortableMemorySummaryNode, PortableTaskEvent, PortableTaskGroup, PortableTaskGroupCost,
+    PortableTaskItem, TaskGroupArchive,
 };
 
 pub const SCHEMA_VERSION: i64 = 56;
@@ -2406,6 +2407,10 @@ pub struct ExportData {
     pub episodes: Vec<PortableMemoryEpisode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub summary_nodes: Vec<PortableMemorySummaryNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conversation_summaries: Vec<PortableConversationSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub archived_messages: Vec<PortableArchivedMessage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2445,6 +2450,12 @@ pub struct ImportPreview {
     pub unowned_agents: usize,
     pub archived_ephemeral: usize,
     pub archived_overflow: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summaries: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_messages: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignored_archived_messages: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -5653,7 +5664,7 @@ impl Store {
                 "SELECT COALESCE(SUM(input_tokens),0),COALESCE(SUM(output_tokens),0),
                         COALESCE(SUM(cached_tokens),0),COUNT(*)
                  FROM bot_usage_calls
-                 WHERE bot_id=?1 AND day=?2 AND work_source='extraction'",
+                 WHERE bot_id=?1 AND day=?2 AND work_source IN ('extraction','maintenance')",
                 params![bot_id, day],
                 |row| {
                     Ok(BotMemoryWork {
@@ -5679,7 +5690,7 @@ impl Store {
                 "SELECT bot_id,COALESCE(SUM(input_tokens),0),COALESCE(SUM(output_tokens),0),
                         COALESCE(SUM(cached_tokens),0),COUNT(*)
                  FROM bot_usage_calls
-                 WHERE day=?1 AND work_source='extraction'
+                 WHERE day=?1 AND work_source IN ('extraction','maintenance')
                  GROUP BY bot_id",
             )?;
             let rows = statement.query_map([&day], |row| {
@@ -8072,6 +8083,35 @@ impl Store {
         .await
     }
 
+    /// Read-only preflight for the conversation-summary drift guard. Returns
+    /// false when at least two distinctive tokens grounded in active memories
+    /// would be dropped, matching the archive writer's rejection threshold.
+    /// This does not update summaries, refusal counts, or archives.
+    pub async fn conversation_summary_drift_allowed(
+        &self,
+        conversation_id: String,
+        previous_summary: Option<String>,
+        candidate_summary: String,
+    ) -> Result<bool, StoreError> {
+        self.call(move |connection| {
+            let Some(previous_summary) = previous_summary.as_deref() else {
+                return Ok(true);
+            };
+            let (scope, folder_id) =
+                conversation_summary_memory_scope(connection, &conversation_id)?;
+            let dropped = dropped_known_summary_tokens(
+                connection,
+                previous_summary,
+                &candidate_summary,
+                &scope,
+                folder_id.as_deref(),
+            )?;
+            // The archive writer rejects at two or more dropped grounded tokens.
+            Ok(dropped.len() < 2)
+        })
+        .await
+    }
+
     /// Every conversation summary whose conversation currently sits in the
     /// given scope. `folder_id = None` selects unfiled (global) chats.
     pub async fn conversation_summaries(
@@ -8204,24 +8244,17 @@ impl Store {
                     transaction.commit()?;
                     return Ok(SummaryUpdate::Skipped);
                 }
-                let folder_id = transaction
-                    .query_row(
-                        "SELECT folder_id FROM conversation_folders WHERE conversation_id=?1 LIMIT 1",
-                        [&conversation_id],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .optional()?;
+                let (scope, folder_id) =
+                    conversation_summary_memory_scope(&transaction, &conversation_id)?;
                 let dropped = dropped_known_summary_tokens(
                     &transaction,
                     existing.summary.as_str(),
                     summary.as_str(),
-                    if folder_id.is_some() {
-                        "project"
-                    } else {
-                        "global"
-                    },
+                    &scope,
                     folder_id.as_deref(),
                 )?;
+                // Match the read-only preflight: two or more dropped grounded
+                // tokens refuse the replacement.
                 if dropped.len() >= 2 {
                     transaction.execute(
                         "UPDATE conversation_summaries SET rejected_updates=rejected_updates+1 WHERE conversation_id=?1 AND branch_id=?2",
@@ -10019,7 +10052,11 @@ impl Store {
                 || !sections.task_groups.is_empty()
                 || !sections.task_items.is_empty()
                 || !sections.task_events.is_empty();
-            let format_version = if has_autonomous_memory {
+            let has_summary_archive =
+                !sections.conversation_summaries.is_empty() || !sections.archived_messages.is_empty();
+            let format_version = if has_summary_archive {
+                11
+            } else if has_autonomous_memory {
                 10
             } else if has_memory_hierarchy {
                 9
@@ -10044,6 +10081,8 @@ impl Store {
                 task_groups:sections.task_groups, task_items:sections.task_items,
                 task_events:sections.task_events, episodes:sections.episodes,
                 summary_nodes:sections.summary_nodes,
+                conversation_summaries:sections.conversation_summaries,
+                archived_messages:sections.archived_messages,
             };
             let sha256 = checksum(&data)?;
             Ok(ExportBundle { format_version,sha256,data })
@@ -10230,7 +10269,7 @@ impl Store {
                     &transaction, &data, format_version,
                     portable::ImportIdMaps {
                         folder_map: &folder_map, conversation_map: &conversation_map,
-                        message_map: &message_map, run_map: &run_map,
+                        branch_map: &branch_map, message_map: &message_map, run_map: &run_map,
                     },
                     &mut preview,
                 )?;
@@ -15439,6 +15478,27 @@ fn memory_token_set(text: &str) -> HashSet<String> {
         .collect()
 }
 
+/// Resolve a conversation's canonical memory scope for summary drift checks.
+/// The archive writer and read-only preflight must use the same folder mapping.
+fn conversation_summary_memory_scope(
+    connection: &Connection,
+    conversation_id: &str,
+) -> Result<(String, Option<String>), StoreError> {
+    let folder_id = connection
+        .query_row(
+            "SELECT folder_id FROM conversation_folders WHERE conversation_id=?1 LIMIT 1",
+            [conversation_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let scope = if folder_id.is_some() {
+        "project"
+    } else {
+        "global"
+    };
+    Ok((scope.to_owned(), folder_id))
+}
+
 /// Tokens the replacement drops that are both present in the previous summary
 /// and still grounded in an active memory of the same scope. Deterministic
 /// ordering keeps diagnostics and tests stable.
@@ -16851,7 +16911,7 @@ fn sanitize_widget_parts(content_json: &str, format_version: u32) -> (String, us
 }
 
 fn validate_export(bundle: &ExportBundle) -> Result<ImportPreview, StoreError> {
-    if !matches!(bundle.format_version, 1..=10)
+    if !matches!(bundle.format_version, 1..=11)
         || bundle.data.format_version != bundle.format_version
     {
         return Err(StoreError("Unsupported export format version.".into()));
@@ -16883,8 +16943,23 @@ fn validate_export(bundle: &ExportBundle) -> Result<ImportPreview, StoreError> {
         unowned_agents: 0,
         archived_ephemeral: 0,
         archived_overflow: 0,
+        summaries: None,
+        archived_messages: None,
+        ignored_archived_messages: None,
     };
     portable::validate_sections(bundle, &mut preview)?;
+    if bundle.format_version >= 11 {
+        let validation = portable::validate_summary_archive(&bundle.data);
+        preview.summaries = Some(validation.summaries.len());
+        preview.archived_messages = Some(validation.archived_messages.len());
+        preview.ignored_archived_messages = Some(validation.ignored_archived_messages);
+        if validation.dropped_summaries > 0 {
+            eprintln!(
+                "warning: dropped {} invalid conversation summaries during portable import validation",
+                validation.dropped_summaries
+            );
+        }
+    }
     if preview.conversations > 10_000
         || preview.branches > 100_000
         || preview.messages > 100_000
@@ -29419,6 +29494,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn summary_drift_preflight_accepts_when_no_known_tokens_are_dropped() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        for (title, content) in [
+            (
+                "Deployment region",
+                "The owner deploys to Frankfurt every Tuesday.",
+            ),
+            ("Release owner", "Priya owns the Frankfurt release."),
+        ] {
+            store
+                .create_memory(memory_input("global", None, "fact", title, content, false))
+                .await
+                .unwrap();
+        }
+        let previous = "The owner deploys to Frankfurt with Priya on Tuesdays.";
+        let seeded = store
+            .upsert_conversation_summary(
+                conversation.id.clone(),
+                conversation.selected_branch_id.clone(),
+                Some("message-1".into()),
+                previous.into(),
+            )
+            .await
+            .unwrap();
+
+        let allowed = store
+            .conversation_summary_drift_allowed(
+                conversation.id.clone(),
+                Some(previous.into()),
+                previous.into(),
+            )
+            .await
+            .unwrap();
+        assert!(allowed, "dropping no known tokens passes the drift guard");
+        assert_eq!(
+            store
+                .conversation_summary(
+                    conversation.id.clone(),
+                    conversation.selected_branch_id.clone(),
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+            seeded,
+            "the read-only preflight does not mutate the summary"
+        );
+    }
+
+    #[tokio::test]
     async fn summary_drift_drops_two_known_tokens_is_rejected() {
         let (_directory, store) = new_store().await;
         let conversation = store.create_conversation().await.unwrap();
@@ -29443,8 +29568,29 @@ mod tests {
             )
             .await
             .unwrap();
+        let allowed = store
+            .conversation_summary_drift_allowed(
+                conversation.id.clone(),
+                Some(seeded.summary.clone()),
+                "The owner deploys on Tuesdays.".into(),
+            )
+            .await
+            .unwrap();
+        assert!(!allowed, "both dropped tokens remain grounded in memories");
+        assert_eq!(
+            store
+                .conversation_summary(
+                    conversation.id.clone(),
+                    conversation.selected_branch_id.clone(),
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+            seeded,
+            "preflight leaves the rejection counter untouched"
+        );
         let update = store
-            .apply_conversation_summary(
+            .apply_conversation_summary_archiving(
                 conversation.id.clone(),
                 conversation.selected_branch_id.clone(),
                 Some("message-2".into()),
@@ -33686,12 +33832,45 @@ mod tests {
                 .unwrap(),
             "the run charge already exists"
         );
+        assert!(
+            store
+                .charge_bot_call(
+                    "bot-legacy".into(),
+                    "run-1".into(),
+                    BotWorkSource::Maintenance,
+                    1,
+                    "2026-11-16".into(),
+                    BotUsageCharge::reported(Some(8), Some(3), Some(2)),
+                )
+                .await
+                .unwrap(),
+            "maintenance work is a distinct source for the same run and index"
+        );
         let work = store
             .bot_memory_work("bot-legacy".into(), "2026-11-16".into())
             .await
             .unwrap();
-        assert_eq!(work.calls, 1);
-        assert_eq!(work.charged_tokens(), 6);
+        assert_eq!(work.calls, 2);
+        assert_eq!(work.input_tokens, 12);
+        assert_eq!(work.output_tokens, 5);
+        assert_eq!(work.cached_tokens, 2);
+        assert_eq!(work.charged_tokens(), 17);
+
+        let by_bot = store
+            .bot_memory_work_by_bot("2026-11-16".into())
+            .await
+            .unwrap();
+        assert_eq!(by_bot.get("bot-legacy"), Some(&work));
+
+        let budget = store
+            .bot_budget("bot-legacy".into(), "2026-11-16".into(), now_ms())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            budget.used_today, 42,
+            "run, extraction, and maintenance are charged"
+        );
     }
 
     fn schema_through_thirty_four() -> Vec<&'static str> {

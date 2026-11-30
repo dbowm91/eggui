@@ -211,9 +211,9 @@ Schema 34 names the kind of work each charge paid for. `bot_usage_calls` gains
 `(run_id, work_source, call_index)`, so a run's own call and the memory worker's
 extraction call for the same run cannot collide. The day aggregate
 `bot_usage_days` is unchanged: `usage_today` still sums every work source, and
-`memory_work_tokens_today` / `memory_work_calls_today` break the extraction share
-out for the budget panel. The panel shows "Memory work: N tokens across M calls
-today. Already included above." only when the bot has memory work.
+`memory_work_tokens_today` / `memory_work_calls_today` break out extraction and
+maintenance charges for the budget panel. The panel labels this "Background memory
+work" and shows its tokens and calls only when the bot has background work.
 
 The sidebar row dims for an owner pause and takes a distinct warning treatment
 when the budget is spent, with the state also stated in text. The `...` menu
@@ -1012,3 +1012,25 @@ records hold the evidence ([M007](../plans/closure/bots/007-status.md),
   resets the episode.
 - Schema 55 adds the three dream columns and `runs.context_bytes`. Both are
   additive with defaults, so an existing database behaves as before.
+
+## Visible compaction and metered summaries (Bots M018/M019)
+
+M018 keeps up to eight visible owner/assistant messages in the maintenance
+compaction tail, with a 64 KiB budget on visible text. Wake briefs count toward
+neither limit; briefs after the summary watermark may remain live, while earlier
+briefs close with the prefix. If no visible message is pending, compaction leaves
+the current marker and watermark alone until a visible turn exists. This archive
+tail is separate from the bot chat profile's 80-message/64 KiB context tail.
+
+M019 may use a model handoff only for an active bot's selected owner branch. It
+requires an existing model binding and connection, an unpaused bot budget, and
+positive remaining allowance. The prompt contains at most 48 KiB of closed
+transcript text and 4 KiB of previous-summary context; the call has no tools,
+uses temperature 0 and times out after 20 seconds. A trimmed, non-empty response
+must be at most 4,096 bytes and pass the existing summary drift guard. Any gate,
+provider, size, empty-output or drift failure leaves the deterministic digest as
+the fallback. Reported input/output usage is charged once per bot/branch/watermark
+under `work_source='maintenance'`, including on failed calls; absent counters are
+recorded as unmetered. Ordinary chats, agent branches and background branches
+stay on the deterministic path. See [Bots M018](../plans/implementation/bots/018-visible-archive-boundary-and-admission.md)
+and [Bots M019](../plans/implementation/bots/019-metered-model-assisted-summary.md).

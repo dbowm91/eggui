@@ -90,6 +90,7 @@ use web_search::{BudgetClock, ResearchBudget, SearchTier};
 use worker_gate::WorkerRegistry;
 
 const MAX_CHAT_CONTEXT_BYTES: usize = 900 * 1024;
+pub(crate) const MAX_USER_MESSAGE_BYTES: usize = 256 * 1024;
 const MAX_TOOL_PAYLOAD_CHARS: usize = 12_000;
 /// The persisted `widget_ready` event (and its message part) is capped here.
 const MAX_WIDGET_EVENT_BYTES: usize = 256 * 1024;
@@ -5410,6 +5411,7 @@ async fn conversation_context(
         source,
         bytes,
         cap_bytes,
+        max_message_bytes: MAX_USER_MESSAGE_BYTES as f64,
         summary_version: summary.as_ref().map(|summary| summary.version as f64),
         summary_through_message_id: summary
             .as_ref()
@@ -5727,6 +5729,9 @@ async fn start_run(
     AxumPath(conversation_id): AxumPath<String>,
     Json(input): Json<StartRunRequest>,
 ) -> Response {
+    if input.user_content.len() > MAX_USER_MESSAGE_BYTES {
+        return message_too_large_response();
+    }
     if state
         .providers
         .connection(&input.model_connection_id)
@@ -5926,6 +5931,9 @@ async fn edit_message(
     AxumPath((conversation_id, message_id)): AxumPath<(String, String)>,
     Json(input): Json<EditMessageRequest>,
 ) -> Response {
+    if input.content.len() > MAX_USER_MESSAGE_BYTES {
+        return message_too_large_response();
+    }
     let (content, tool) = match resolve_composer_tool(&input.content, input.tool.as_deref()) {
         Ok(resolved) => resolved,
         Err((code, message)) => return api_error(StatusCode::BAD_REQUEST, code, message),
@@ -15505,6 +15513,7 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
         || notify_allowed
         || attachments_listable;
     let provider_timeout = Duration::from_secs(connection.timeout_seconds.max(1));
+    let mut context_preflight_attempted = false;
 
     loop {
         if *cancel_rx.borrow() {
@@ -15749,6 +15758,37 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
             tracing::warn!(run_id = %run.id, "a run context measure was not recorded");
         }
         if bot.is_none() && context_exceeds_budget(&messages) {
+            let blocking_message_id = run.parent_message_id.as_deref().unwrap_or("unknown");
+            let preflight_failure = if context_preflight_attempted {
+                None
+            } else {
+                context_preflight_attempted = true;
+                let result = if let Some(pending_message_id) = run.parent_message_id.as_deref() {
+                    bots::compaction::compact_before(
+                        &state,
+                        &run.conversation_id,
+                        &run.branch_id,
+                        pending_message_id,
+                    )
+                    .await
+                } else {
+                    Err(bots::compaction::CompactBeforeError::Store)
+                };
+                match result {
+                    Ok(_) => continue,
+                    Err(bots::compaction::CompactBeforeError::Busy) => Some(format!(
+                        "The archive could not close blocking message {blocking_message_id} because another compaction pass holds its lock. The prompt remains above the 900 KiB context budget; retry after the next archive pass."
+                    )),
+                    Err(bots::compaction::CompactBeforeError::Store) => Some(format!(
+                        "The archive could not close blocking message {blocking_message_id} because the forced archive could not be installed. The prompt remains above the 900 KiB context budget."
+                    )),
+                }
+            };
+            let message = preflight_failure.unwrap_or_else(|| {
+                format!(
+                    "The archive could not close blocking message {blocking_message_id}; the assembled prompt remains above the 900 KiB context budget. Edit or shorten this message before generating."
+                )
+            });
             let run_row = run_refresh(&state, &run.id).await?;
             let sequence = run_row.last_sequence.saturating_add(1);
             append_run_event(
@@ -15759,7 +15799,7 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
                     sequence,
                     event: GenerationEventKind::Failed {
                         code: "context_too_large".into(),
-                        message: "This branch exceeds the 900 KiB context budget. Edit or shorten messages before generating.".into(),
+                        message,
                     },
                 },
             )
@@ -17649,6 +17689,17 @@ fn api_error(status: StatusCode, code: &str, message: &str) -> Response {
     (status, Json(ApiError::new(code, message))).into_response()
 }
 
+fn message_too_large_response() -> Response {
+    api_error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "message_too_large",
+        &format!(
+            "A message must be at most {} bytes (256 KiB).",
+            MAX_USER_MESSAGE_BYTES
+        ),
+    )
+}
+
 #[derive(Clone)]
 pub(crate) struct AxumService(pub(crate) Router);
 
@@ -18053,6 +18104,97 @@ mod tests {
             .unwrap();
         let state = AppState::new("127.0.0.1:1", providers, store);
         (directory, state)
+    }
+
+    #[tokio::test]
+    async fn oversized_owner_send_is_refused_before_inserting_a_message() {
+        let (_directory, state) = test_state().await;
+        let conversation = state.store.create_conversation().await.unwrap();
+        let response = start_run(
+            State(state.clone()),
+            AxumPath(conversation.id.clone()),
+            Json(StartRunRequest {
+                user_content: "x".repeat(MAX_USER_MESSAGE_BYTES + 1),
+                tool: None,
+                attachment_ids: vec![],
+                evidence_ids: vec![],
+                model_connection_id: "missing-connection".into(),
+                model_id: "model".into(),
+                thinking_level: None,
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = response_json(response).await;
+        assert_eq!(body["code"], "message_too_large");
+        assert!(body["message"].as_str().unwrap().contains("262144"));
+        let branch = state
+            .store
+            .get_conversation_branch(conversation.id.clone(), conversation.selected_branch_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(branch.messages.is_empty(), "refusal stores no user row");
+    }
+
+    #[tokio::test]
+    async fn oversized_message_edit_is_refused_without_changing_the_branch() {
+        let (_directory, state) = test_state().await;
+        let conversation = state.store.create_conversation().await.unwrap();
+        let started = state
+            .store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: conversation.id.clone(),
+                user_content: "Original prompt.".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: "connection".into(),
+                model_id: "model".into(),
+            })
+            .await
+            .unwrap();
+        let message_id = started.run.parent_message_id.unwrap();
+        let response = edit_message(
+            State(state.clone()),
+            AxumPath((conversation.id.clone(), message_id.clone())),
+            Json(EditMessageRequest {
+                content: "x".repeat(MAX_USER_MESSAGE_BYTES + 1),
+                tool: None,
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = response_json(response).await;
+        assert_eq!(body["code"], "message_too_large");
+        let branch = state
+            .store
+            .get_conversation_branch(conversation.id.clone(), conversation.selected_branch_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(branch.messages.len(), 1);
+        assert_eq!(branch.messages[0].id, message_id);
+        assert_eq!(
+            message_text(&branch.messages[0].content_json),
+            "Original prompt."
+        );
+    }
+
+    #[tokio::test]
+    async fn conversation_context_exposes_the_server_message_byte_limit() {
+        let (_directory, state) = test_state().await;
+        let conversation = state.store.create_conversation().await.unwrap();
+        let response = conversation_context(
+            State(state),
+            AxumPath(conversation.id),
+            Query(ConversationContextQuery::default()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["max_message_bytes"], MAX_USER_MESSAGE_BYTES as f64);
     }
 
     async fn client_api_get_json(state: &AppState, path: &str) -> serde_json::Value {
@@ -34665,6 +34807,43 @@ mod tests {
         }
     }
 
+    async fn capturing_test_state() -> (
+        tempfile::TempDir,
+        AppState,
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<ChatRequest>>>,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let providers = ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .unwrap();
+        let connection = providers
+            .create(eggui_integrations::catalog::ConnectionInput {
+                name: "fixture".into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                models_url: None,
+                api_key_env: None,
+                api_key: None,
+                clear_credentials: false,
+                clear_models_url: false,
+                send_opencode_session: None,
+            })
+            .await
+            .unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let providers = ProviderManager {
+            catalog: providers.catalog,
+            backend: std::sync::Arc::new(CapturingBackend {
+                requests: requests.clone(),
+            }),
+        };
+        let store = Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let state = AppState::new("127.0.0.1:1", providers, store);
+        (directory, state, connection.id, requests)
+    }
+
     fn raw_connection(store: &Store) -> rusqlite::Connection {
         use rusqlite::functions::FunctionFlags;
         let connection = rusqlite::Connection::open(store.path()).unwrap();
@@ -34826,10 +35005,327 @@ mod tests {
             })
             .count();
         assert!(
-            full_bodies <= bots::compaction::COMPACTION_KEEP_TAIL_MESSAGES,
+            full_bodies <= bots::compaction::COMPACTION_KEEP_VISIBLE_MESSAGES,
             "only the live tail carries full bodies, not the archived prefix: {full_bodies}"
         );
     }
+    #[tokio::test]
+    async fn ordinary_dispatch_preflight_closes_the_oversized_prefix_and_sends() {
+        let (_directory, state, connection_id, requests) = capturing_test_state().await;
+        let conversation = state.store.create_conversation().await.unwrap();
+        let branch = conversation.selected_branch_id.clone();
+        let history = seed_branch_messages(
+            &state.store,
+            &conversation.id,
+            &branch,
+            1_600,
+            0,
+            &format!("HISTORY-TURN {}", "h".repeat(800)),
+        );
+        let oversized = seed_branch_messages(
+            &state.store,
+            &conversation.id,
+            &branch,
+            1,
+            history.len(),
+            &" ".repeat(950 * 1024),
+        );
+        assert!(branch_byte_total(&state.store, &branch) > 2 * 1024 * 1024);
+
+        let started = state
+            .store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: conversation.id.clone(),
+                user_content: "CURRENT QUESTION".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: connection_id,
+                model_id: "fixture-model".into(),
+            })
+            .await
+            .unwrap();
+        let pending_id = started.run.parent_message_id.clone().unwrap();
+        let before =
+            branch_messages_for_provider(&state, &started.run, &[], None, None, false, None, None)
+                .await
+                .unwrap();
+        let before_bytes = provider_messages_bytes(&before);
+        assert!(before_bytes > MAX_CHAT_CONTEXT_BYTES as i64);
+
+        dispatch_run(state.clone(), started.run.clone())
+            .await
+            .unwrap();
+
+        let captured = requests.lock().unwrap().clone();
+        assert_eq!(captured.len(), 1, "the provider is called after one close");
+        let after_bytes = provider_messages_bytes(&captured[0].messages);
+        assert!(after_bytes < MAX_CHAT_CONTEXT_BYTES as i64);
+        let joined = captured[0]
+            .messages
+            .iter()
+            .filter_map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("CURRENT QUESTION"));
+        assert!(!joined.contains(&"h".repeat(800)));
+        eprintln!(
+            "Bots M018 dispatch preflight: before={before_bytes} bytes, after={after_bytes} bytes"
+        );
+
+        let summary = state
+            .store
+            .conversation_summary(conversation.id.clone(), branch.clone())
+            .await
+            .unwrap()
+            .expect("preflight installed a summary");
+        assert_eq!(
+            summary.through_message_id.as_deref(),
+            oversized.last().map(String::as_str)
+        );
+        let live = state
+            .store
+            .get_conversation_branch(conversation.id.clone(), branch.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .messages;
+        assert_eq!(
+            live.len(),
+            2,
+            "the pending turn and provider reply stay live"
+        );
+        assert_eq!(live[0].id, pending_id, "the pending message stays live");
+        assert_eq!(
+            state
+                .store
+                .conversation_message_counts(conversation.id.clone(), branch)
+                .await
+                .unwrap(),
+            (2, (history.len() + oversized.len()) as i64)
+        );
+        assert!(matches!(
+            state
+                .store
+                .run_terminal_event(started.run.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .event,
+            GenerationEventKind::Completed { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn ordinary_dispatch_preflight_reports_a_still_oversized_pending_message() {
+        let (_directory, state, connection_id, requests) = capturing_test_state().await;
+        let conversation = state.store.create_conversation().await.unwrap();
+        let branch = conversation.selected_branch_id.clone();
+        let prefix = seed_branch_messages(
+            &state.store,
+            &conversation.id,
+            &branch,
+            1,
+            0,
+            "Earlier live context.",
+        );
+        let started = state
+            .store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: conversation.id.clone(),
+                user_content: "x".repeat(MAX_CHAT_CONTEXT_BYTES + 64 * 1024),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: connection_id,
+                model_id: "fixture-model".into(),
+            })
+            .await
+            .unwrap();
+        let pending_id = started.run.parent_message_id.clone().unwrap();
+
+        dispatch_run(state.clone(), started.run.clone())
+            .await
+            .unwrap();
+
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "no over-cap request is sent"
+        );
+        let events = state
+            .store
+            .events_after(started.run.id.clone(), 0, 100)
+            .await
+            .unwrap();
+        let failure = events
+            .iter()
+            .find_map(|event| match &event.event {
+                GenerationEventKind::Failed { code, message } if code == "context_too_large" => {
+                    Some(message)
+                }
+                _ => None,
+            })
+            .expect("the run fails with context_too_large");
+        assert!(failure.contains(&pending_id), "{failure}");
+        assert!(failure.contains("archive could not close"), "{failure}");
+        let live = state
+            .store
+            .get_conversation_branch(conversation.id.clone(), branch.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .messages;
+        assert_eq!(live.len(), 1);
+        assert_eq!(
+            live[0].id, pending_id,
+            "the pending message is not archived"
+        );
+        assert_eq!(
+            state
+                .store
+                .conversation_message_counts(conversation.id.clone(), branch)
+                .await
+                .unwrap(),
+            (1, prefix.len() as i64)
+        );
+    }
+
+    #[tokio::test]
+    async fn two_and_five_mib_compacted_prefixes_read_only_the_visible_tail() {
+        async fn fixture(state: &AppState, prefix_bytes: usize, label: &str) -> (f64, i64, usize) {
+            let conversation = state.store.create_conversation().await.unwrap();
+            let branch = conversation.selected_branch_id.clone();
+            seed_branch_messages(
+                &state.store,
+                &conversation.id,
+                &branch,
+                1,
+                0,
+                &" ".repeat(prefix_bytes),
+            );
+            let mut tail_texts = Vec::new();
+            for index in 0..=bots::compaction::COMPACTION_KEEP_VISIBLE_MESSAGES {
+                let text = format!("TAIL-{label}-{index} {}", "t".repeat(512));
+                seed_branch_messages(&state.store, &conversation.id, &branch, 1, index + 1, &text);
+                tail_texts.push(text);
+            }
+            assert!(branch_byte_total(&state.store, &branch) > MAX_CHAT_CONTEXT_BYTES as i64);
+            let update = bots::compaction::compact_branch(state, &conversation.id, &branch).await;
+            assert!(matches!(
+                update,
+                Some(eggui_store::SummaryUpdate::Written(_))
+            ));
+            let live = state
+                .store
+                .get_conversation_branch(conversation.id.clone(), branch.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .messages;
+            assert_eq!(
+                live.len(),
+                bots::compaction::COMPACTION_KEEP_VISIBLE_MESSAGES
+            );
+            assert!(
+                live.iter()
+                    .all(|message| { message_text(&message.content_json).len() < 1_000 })
+            );
+            assert_eq!(
+                state
+                    .store
+                    .conversation_message_counts(conversation.id.clone(), branch.clone())
+                    .await
+                    .unwrap(),
+                (bots::compaction::COMPACTION_KEEP_VISIBLE_MESSAGES as i64, 2)
+            );
+
+            async fn median_read_ms(store: &Store, conversation_id: &str, branch_id: &str) -> f64 {
+                for _ in 0..2 {
+                    let detail = store
+                        .get_conversation_branch(conversation_id.to_owned(), branch_id.to_owned())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        detail.messages.len(),
+                        bots::compaction::COMPACTION_KEEP_VISIBLE_MESSAGES
+                    );
+                }
+                let mut samples = Vec::with_capacity(9);
+                for _ in 0..9 {
+                    let started = std::time::Instant::now();
+                    let detail = store
+                        .get_conversation_branch(conversation_id.to_owned(), branch_id.to_owned())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    samples.push(started.elapsed().as_secs_f64() * 1_000.0);
+                    assert_eq!(
+                        detail.messages.len(),
+                        bots::compaction::COMPACTION_KEEP_VISIBLE_MESSAGES
+                    );
+                }
+                samples.sort_by(|left, right| left.total_cmp(right));
+                samples[samples.len() / 2]
+            }
+
+            let read_ms = median_read_ms(&state.store, &conversation.id, &branch).await;
+            let started = state
+                .store
+                .begin_run(BeginRun {
+                    scheduled_task_run_id: None,
+                    conversation_id: conversation.id.clone(),
+                    user_content: "CURRENT QUESTION".into(),
+                    tool: None,
+                    attachments: vec![],
+                    evidence_ids: vec![],
+                    model_connection_id: "fixture".into(),
+                    model_id: "fixture-model".into(),
+                })
+                .await
+                .unwrap();
+            let messages = branch_messages_for_provider(
+                state,
+                &started.run,
+                &[],
+                None,
+                None,
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let assembled_bytes = provider_messages_bytes(&messages);
+            assert!(assembled_bytes < MAX_CHAT_CONTEXT_BYTES as i64);
+            let full_tail_bodies = messages
+                .iter()
+                .filter_map(|message| message.content.as_str())
+                .filter(|content| tail_texts.iter().any(|text| content.contains(text)))
+                .count();
+            assert!(
+                full_tail_bodies <= bots::compaction::COMPACTION_KEEP_VISIBLE_MESSAGES,
+                "only kept turns carry full bodies: {full_tail_bodies}"
+            );
+            (read_ms, assembled_bytes, full_tail_bodies)
+        }
+
+        let (_directory, state) = test_state().await;
+        let (two_mib_ms, two_mib_prompt, two_mib_bodies) =
+            fixture(&state, 2 * 1024 * 1024, "two-mib").await;
+        let (five_mib_ms, five_mib_prompt, five_mib_bodies) =
+            fixture(&state, 5 * 1024 * 1024, "five-mib").await;
+        eprintln!(
+            "Bots M018 live-read evidence: 2 MiB prefix median={two_mib_ms:.3} ms, prompt={two_mib_prompt} bytes, full tail bodies={two_mib_bodies}; 5 MiB prefix median={five_mib_ms:.3} ms, prompt={five_mib_prompt} bytes, full tail bodies={five_mib_bodies}"
+        );
+        assert!(
+            five_mib_ms <= two_mib_ms * 4.0 + 3.0,
+            "5 MiB live read should remain bounded by its same-size tail: 2 MiB={two_mib_ms:.3} ms, 5 MiB={five_mib_ms:.3} ms"
+        );
+    }
+
     #[tokio::test]
     async fn a_subagent_sends_no_branch_history_and_a_lead_sends_a_bounded_tail() {
         let (_directory, state) = test_state().await;

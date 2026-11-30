@@ -277,7 +277,7 @@ describe('Settings Bots subsection', () => {
     const { container } = render(SettingsPage);
 
     expect(container.textContent).toContain(
-      'Memory work: 1,800 tokens across 3 calls today. Already included above.'
+      'Background memory work: 1,800 tokens across 3 calls today. Already included above.'
     );
   });
 
@@ -285,7 +285,7 @@ describe('Settings Bots subsection', () => {
     botsState.bots = [bot({ id: 'b', name: 'Bea' })];
     const { container } = render(SettingsPage);
 
-    expect(container.textContent).not.toContain('Memory work:');
+    expect(container.textContent).not.toContain('Background memory work:');
   });
 
   it('shows a temporary increase with its local expiry and applies a new one', async () => {

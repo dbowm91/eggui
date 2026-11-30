@@ -29,6 +29,7 @@ pub(crate) mod dream;
 pub(crate) mod mcp;
 pub(crate) mod memory_harness;
 pub(crate) mod memory_harness_development;
+pub(crate) mod summary_model;
 pub(crate) mod wakes;
 
 pub(crate) use budget::LocalDay;

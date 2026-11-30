@@ -213,7 +213,7 @@ describe('MessageList archived transcript', () => {
   it('renders the summarized-prefix marker and opens a read-only archived transcript', async () => {
     const context: ConversationContext = {
       conversation_id: 'c1', branch_id: 'b1', measure: 'assembled', source: 'last_run',
-      bytes: 1024, cap_bytes: 900 * 1024, live_messages: 1, archived_messages: 12,
+      bytes: 1024, cap_bytes: 900 * 1024, max_message_bytes: 256 * 1024, live_messages: 1, archived_messages: 12,
       background_branch_id: null, background_messages: 0, summary_version: 2,
       summary_through_message_id: 'm-12', dream: null
     };

@@ -166,6 +166,25 @@ pub struct PortableMemorySummaryNode {
     pub updated_at_ms: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortableConversationSummary {
+    pub conversation_id: String,
+    pub branch_id: String,
+    pub through_message_id: Option<String>,
+    pub summary: String,
+    pub version: i64,
+    pub updated_at_ms: i64,
+    pub previous_summary: Option<String>,
+    pub previous_updated_at_ms: Option<i64>,
+    pub rejected_updates: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortableArchivedMessage {
+    pub message_id: String,
+    pub archived_at_ms: i64,
+}
+
 pub(super) struct PortableSections {
     pub(super) bots: Vec<PortableBot>,
     pub(super) agents: Vec<PortableAgent>,
@@ -177,6 +196,8 @@ pub(super) struct PortableSections {
     pub(super) task_events: Vec<PortableTaskEvent>,
     pub(super) episodes: Vec<PortableMemoryEpisode>,
     pub(super) summary_nodes: Vec<PortableMemorySummaryNode>,
+    pub(super) conversation_summaries: Vec<PortableConversationSummary>,
+    pub(super) archived_messages: Vec<PortableArchivedMessage>,
 }
 
 pub(super) fn export_sections(connection: &Connection) -> Result<PortableSections, StoreError> {
@@ -200,6 +221,19 @@ pub(super) fn export_sections(connection: &Connection) -> Result<PortableSection
         .query_map([], |r| Ok(PortableMemoryEpisode { id:r.get(0)?,agent_id:r.get(1)?,scope:r.get(2)?,folder_id:r.get(3)?,conversation_id:r.get(4)?,group_id:r.get(5)?,title:r.get(6)?,summary:r.get(7)?,source:r.get(8)?,started_at_ms:r.get(9)?,ended_at_ms:r.get(10)?,through_message_id:r.get(11)?,created_at_ms:r.get(12)? }))?.collect::<Result<Vec<_>,_>>()?;
     let summary_nodes = connection.prepare("SELECT id,agent_id,scope,folder_id,parent_id,level,title,summary,through_message_id,version,updated_at_ms FROM memory_summary_nodes ORDER BY level,id")?
         .query_map([], |r| Ok(PortableMemorySummaryNode { id:r.get(0)?,agent_id:r.get(1)?,scope:r.get(2)?,folder_id:r.get(3)?,parent_id:r.get(4)?,level:r.get(5)?,title:r.get(6)?,summary:r.get(7)?,through_message_id:r.get(8)?,version:r.get(9)?,updated_at_ms:r.get(10)? }))?.collect::<Result<Vec<_>,_>>()?;
+    let conversation_summaries = connection.prepare("SELECT conversation_id,branch_id,through_message_id,summary,version,updated_at_ms,previous_summary,previous_updated_at_ms,rejected_updates FROM conversation_summaries ORDER BY conversation_id,branch_id")?
+        .query_map([], |r| Ok(PortableConversationSummary { conversation_id:r.get(0)?,branch_id:r.get(1)?,through_message_id:r.get(2)?,summary:r.get(3)?,version:r.get(4)?,updated_at_ms:r.get(5)?,previous_summary:r.get(6)?,previous_updated_at_ms:r.get(7)?,rejected_updates:r.get(8)? }))?.collect::<Result<Vec<_>,_>>()?;
+    let archived_messages = connection
+        .prepare(
+            "SELECT id,archived_at_ms FROM messages WHERE archived_at_ms IS NOT NULL ORDER BY id",
+        )?
+        .query_map([], |r| {
+            Ok(PortableArchivedMessage {
+                message_id: r.get(0)?,
+                archived_at_ms: r.get(1)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(PortableSections {
         bots,
         agents,
@@ -211,6 +245,8 @@ pub(super) fn export_sections(connection: &Connection) -> Result<PortableSection
         task_events,
         episodes,
         summary_nodes,
+        conversation_summaries,
+        archived_messages,
     })
 }
 
@@ -219,6 +255,13 @@ pub(super) fn validate_sections(
     preview: &mut ImportPreview,
 ) -> Result<(), StoreError> {
     let d = &bundle.data;
+    if bundle.format_version < 11
+        && (!d.conversation_summaries.is_empty() || !d.archived_messages.is_empty())
+    {
+        return Err(StoreError(
+            "Export format does not support conversation summaries or archived messages.".into(),
+        ));
+    }
     preview.bots = d.bots.len();
     preview.agents = d.agents.len();
     preview.leads = d.agents.iter().filter(|a| a.kind == "lead").count();
@@ -685,9 +728,95 @@ fn mapped(map: &HashMap<String, String>, id: Option<&String>) -> Option<String> 
     id.and_then(|value| map.get(value)).cloned()
 }
 
+pub(super) struct SummaryArchiveValidation {
+    pub(super) summaries: Vec<PortableConversationSummary>,
+    pub(super) archived_messages: Vec<PortableArchivedMessage>,
+    pub(super) dropped_summaries: usize,
+    pub(super) ignored_archived_messages: usize,
+}
+
+pub(super) fn validate_summary_archive(data: &ExportData) -> SummaryArchiveValidation {
+    let conversations: HashSet<&str> = data
+        .conversations
+        .iter()
+        .map(|portable| portable.conversation.id.as_str())
+        .collect();
+    let branches: HashMap<&str, &BranchRecord> = data
+        .branches
+        .iter()
+        .map(|branch| (branch.id.as_str(), branch))
+        .collect();
+    let messages: HashMap<&str, &MessageRecord> = data
+        .messages
+        .iter()
+        .map(|message| (message.id.as_str(), message))
+        .collect();
+    let mut summaries = Vec::new();
+    let mut summary_pairs = HashSet::<(String, String)>::new();
+    let mut dropped_summaries = 0;
+
+    for summary in &data.conversation_summaries {
+        let valid_ids = !summary.conversation_id.is_empty()
+            && !summary.branch_id.is_empty()
+            && conversations.contains(summary.conversation_id.as_str())
+            && branches
+                .get(summary.branch_id.as_str())
+                .is_some_and(|branch| branch.conversation_id == summary.conversation_id);
+        let valid_watermark = summary.through_message_id.as_deref().is_some_and(|id| {
+            !id.is_empty()
+                && messages.get(id).is_some_and(|message| {
+                    message.conversation_id == summary.conversation_id
+                        && message.branch_id == summary.branch_id
+                })
+        });
+        let key = (summary.conversation_id.clone(), summary.branch_id.clone());
+        if !valid_ids
+            || !valid_watermark
+            || summary.summary.len() > 4096
+            || summary.version <= 0
+            || summary.rejected_updates < 0
+            || !summary_pairs.insert(key)
+        {
+            dropped_summaries += 1;
+            continue;
+        }
+        summaries.push(summary.clone());
+    }
+
+    let mut archived_messages = Vec::new();
+    let mut seen_markers = HashSet::new();
+    let mut ignored_archived_messages = 0;
+    for marker in &data.archived_messages {
+        let Some(message) = messages.get(marker.message_id.as_str()) else {
+            ignored_archived_messages += 1;
+            continue;
+        };
+        let branch_is_valid = branches
+            .get(message.branch_id.as_str())
+            .is_some_and(|branch| branch.conversation_id == message.conversation_id);
+        let summary_pair = (message.conversation_id.clone(), message.branch_id.clone());
+        if !branch_is_valid
+            || !summary_pairs.contains(&summary_pair)
+            || !seen_markers.insert(marker.message_id.as_str())
+        {
+            ignored_archived_messages += 1;
+            continue;
+        }
+        archived_messages.push(marker.clone());
+    }
+
+    SummaryArchiveValidation {
+        summaries,
+        archived_messages,
+        dropped_summaries,
+        ignored_archived_messages,
+    }
+}
+
 pub(super) struct ImportIdMaps<'a> {
     pub(super) folder_map: &'a HashMap<String, String>,
     pub(super) conversation_map: &'a HashMap<String, String>,
+    pub(super) branch_map: &'a HashMap<String, String>,
     pub(super) message_map: &'a HashMap<String, String>,
     pub(super) run_map: &'a HashMap<String, String>,
 }
@@ -702,11 +831,77 @@ pub(super) fn import_sections(
     let ImportIdMaps {
         folder_map,
         conversation_map,
+        branch_map,
         message_map,
         run_map,
     } = maps;
     if format_version < 8 {
         return Ok(());
+    }
+    if format_version >= 11 {
+        let validation = validate_summary_archive(data);
+        let mut imported_summary_pairs = HashSet::new();
+        for summary in &validation.summaries {
+            let conversation_id =
+                conversation_map
+                    .get(&summary.conversation_id)
+                    .ok_or_else(|| {
+                        StoreError("Summary conversation is missing from the import map.".into())
+                    })?;
+            let branch_id = branch_map.get(&summary.branch_id).ok_or_else(|| {
+                StoreError("Summary branch is missing from the import map.".into())
+            })?;
+            let through_message_id = summary
+                .through_message_id
+                .as_ref()
+                .and_then(|id| message_map.get(id))
+                .ok_or_else(|| {
+                    StoreError("Summary watermark is missing from the import map.".into())
+                })?;
+            tx.execute(
+                "INSERT INTO conversation_summaries(conversation_id,branch_id,through_message_id,summary,version,updated_at_ms,previous_summary,previous_updated_at_ms,rejected_updates) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![conversation_id,branch_id,through_message_id,summary.summary,summary.version,summary.updated_at_ms,summary.previous_summary,summary.previous_updated_at_ms,summary.rejected_updates],
+            )?;
+            imported_summary_pairs.insert((conversation_id.clone(), branch_id.clone()));
+        }
+        let source_messages: HashMap<&str, &MessageRecord> = data
+            .messages
+            .iter()
+            .map(|message| (message.id.as_str(), message))
+            .collect();
+        for marker in &validation.archived_messages {
+            let source_message =
+                source_messages
+                    .get(marker.message_id.as_str())
+                    .ok_or_else(|| {
+                        StoreError("Archived message is missing after validation.".into())
+                    })?;
+            let conversation_id = conversation_map
+                .get(&source_message.conversation_id)
+                .ok_or_else(|| {
+                    StoreError(
+                        "Archived message conversation is missing from the import map.".into(),
+                    )
+                })?;
+            let branch_id = branch_map.get(&source_message.branch_id).ok_or_else(|| {
+                StoreError("Archived message branch is missing from the import map.".into())
+            })?;
+            if !imported_summary_pairs.contains(&(conversation_id.clone(), branch_id.clone())) {
+                continue;
+            }
+            let message_id = message_map.get(&marker.message_id).ok_or_else(|| {
+                StoreError("Archived message is missing from the import map.".into())
+            })?;
+            let updated = tx.execute(
+                "UPDATE messages SET archived_at_ms=?2 WHERE id=?1 AND conversation_id=?3 AND branch_id=?4",
+                params![message_id,marker.archived_at_ms,conversation_id,branch_id],
+            )?;
+            if updated != 1 {
+                return Err(StoreError(
+                    "Archived message does not belong to its mapped branch.".into(),
+                ));
+            }
+        }
     }
     let now = now_ms();
     let mut bot_state = HashMap::<String, String>::new();
@@ -1108,3 +1303,468 @@ impl Store {
 #[cfg(test)]
 #[path = "portable_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod summary_archive_tests {
+    use super::*;
+    use tempfile::{TempDir, tempdir};
+
+    struct Fixture {
+        _directory: TempDir,
+        store: Store,
+        conversation_id: String,
+        branch_id: String,
+        message_ids: Vec<String>,
+        bundle: ExportBundle,
+    }
+
+    async fn fixture() -> Fixture {
+        let directory = tempdir().unwrap();
+        let store = Store::open(directory.path().join("portable-summary.sqlite"))
+            .await
+            .unwrap();
+        let conversation = store.create_conversation().await.unwrap();
+        let conversation_id = conversation.id;
+        let branch_id = conversation.selected_branch_id;
+        let other_branch_id = Uuid::new_v4().to_string();
+        let message_ids = vec![
+            "portable-prefix-1".to_owned(),
+            "portable-prefix-2".to_owned(),
+            "portable-live-tail".to_owned(),
+        ];
+        store
+            .call({
+                let conversation_id = conversation_id.clone();
+                let branch_id = branch_id.clone();
+                let other_branch_id = other_branch_id.clone();
+                let message_ids = message_ids.clone();
+                move |connection| {
+                    for (index, id) in message_ids.iter().enumerate() {
+                        let parent_id = index.checked_sub(1).map(|parent| message_ids[parent].as_str());
+                        let role = if index % 2 == 0 { "user" } else { "assistant" };
+                        connection.execute(
+                            "INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES(?1,?2,?3,?4,?5,'[]',?6)",
+                            params![id,conversation_id,branch_id,parent_id,role,100_i64 + index as i64],
+                        )?;
+                    }
+                    connection.execute(
+                        "UPDATE branches SET tip_message_id=?1 WHERE id=?2",
+                        params![message_ids[2], branch_id],
+                    )?;
+                    connection.execute(
+                        "INSERT INTO conversation_summaries(conversation_id,branch_id,through_message_id,summary,version,updated_at_ms,previous_summary,previous_updated_at_ms,rejected_updates) VALUES(?1,?2,?3,'Portable compacted summary',7,500,'Previous summary',400,3)",
+                        params![conversation_id,branch_id,message_ids[1]],
+                    )?;
+                    connection.execute(
+                        "UPDATE messages SET archived_at_ms=1111 WHERE id=?1",
+                        [&message_ids[0]],
+                    )?;
+                    connection.execute(
+                        "UPDATE messages SET archived_at_ms=2222 WHERE id=?1",
+                        [&message_ids[1]],
+                    )?;
+
+                    connection.execute(
+                        "INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms,parent_branch_id,fork_message_id) VALUES(?1,?2,'Other branch',NULL,600,NULL,NULL)",
+                        params![other_branch_id,conversation_id],
+                    )?;
+                    connection.execute(
+                        "INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES('portable-other-branch-watermark',?1,?2,NULL,'user','[]',601)",
+                        params![conversation_id,other_branch_id],
+                    )?;
+                    connection.execute(
+                        "UPDATE branches SET tip_message_id='portable-other-branch-watermark' WHERE id=?1",
+                        [&other_branch_id],
+                    )?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        let bundle = store.export_bundle().await.unwrap();
+        assert_eq!(bundle.format_version, 11);
+        Fixture {
+            _directory: directory,
+            store,
+            conversation_id,
+            branch_id,
+            message_ids,
+            bundle,
+        }
+    }
+
+    async fn branch_state(
+        store: &Store,
+        conversation_id: String,
+        branch_id: String,
+    ) -> (
+        i64,
+        i64,
+        Option<PortableConversationSummary>,
+        Vec<(String, i64)>,
+    ) {
+        store
+            .call(move |connection| {
+                let counts = connection.query_row(
+                    "SELECT COALESCE(SUM(CASE WHEN archived_at_ms IS NULL THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN archived_at_ms IS NOT NULL THEN 1 ELSE 0 END),0) FROM messages WHERE conversation_id=?1 AND branch_id=?2",
+                    params![conversation_id,branch_id],
+                    |row| Ok((row.get(0)?,row.get(1)?)),
+                )?;
+                let summary = connection
+                    .query_row(
+                        "SELECT conversation_id,branch_id,through_message_id,summary,version,updated_at_ms,previous_summary,previous_updated_at_ms,rejected_updates FROM conversation_summaries WHERE conversation_id=?1 AND branch_id=?2",
+                        params![conversation_id,branch_id],
+                        |row| Ok(PortableConversationSummary {
+                            conversation_id: row.get(0)?,
+                            branch_id: row.get(1)?,
+                            through_message_id: row.get(2)?,
+                            summary: row.get(3)?,
+                            version: row.get(4)?,
+                            updated_at_ms: row.get(5)?,
+                            previous_summary: row.get(6)?,
+                            previous_updated_at_ms: row.get(7)?,
+                            rejected_updates: row.get(8)?,
+                        }),
+                    )
+                    .optional()?;
+                let mut statement = connection.prepare(
+                    "SELECT id,archived_at_ms FROM messages WHERE conversation_id=?1 AND branch_id=?2 AND archived_at_ms IS NOT NULL ORDER BY id",
+                )?;
+                let archived = statement
+                    .query_map(params![conversation_id,branch_id], |row| {
+                        Ok((row.get(0)?,row.get(1)?))
+                    })?
+                    .collect::<Result<Vec<_>,_>>()?;
+                Ok((counts.0,counts.1,summary,archived))
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn import_into_new_store(
+        bundle: ExportBundle,
+        mode: ImportMode,
+        dry_run: bool,
+    ) -> (TempDir, Store, ImportPreview) {
+        let directory = tempdir().unwrap();
+        let store = Store::open(directory.path().join("portable-target.sqlite"))
+            .await
+            .unwrap();
+        let preview = store.import_bundle(bundle, mode, dry_run).await.unwrap();
+        (directory, store, preview)
+    }
+
+    #[tokio::test]
+    async fn format_eleven_round_trip_dry_run_merge_and_replace_preserve_compaction() {
+        let fixture = fixture().await;
+        let source_state = branch_state(
+            &fixture.store,
+            fixture.conversation_id.clone(),
+            fixture.branch_id.clone(),
+        )
+        .await;
+        assert_eq!((source_state.0, source_state.1), (1, 2));
+        assert_eq!(source_state.2.as_ref().unwrap().version, 7);
+        assert_eq!(
+            source_state.3,
+            vec![
+                (fixture.message_ids[0].clone(), 1111),
+                (fixture.message_ids[1].clone(), 2222)
+            ]
+        );
+        assert_eq!(
+            fixture.bundle.sha256,
+            checksum(&fixture.bundle.data).unwrap()
+        );
+        let encoded = serde_json::to_value(&fixture.bundle.data).unwrap();
+        assert!(encoded.get("conversation_summaries").is_some());
+        assert!(encoded.get("archived_messages").is_some());
+
+        let dry_directory = tempdir().unwrap();
+        let dry_store = Store::open(dry_directory.path().join("dry-run.sqlite"))
+            .await
+            .unwrap();
+        let dry = dry_store
+            .import_bundle(fixture.bundle.clone(), ImportMode::Merge, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                dry.summaries,
+                dry.archived_messages,
+                dry.ignored_archived_messages
+            ),
+            (Some(1), Some(2), Some(0))
+        );
+        let conversations: i64 = dry_store
+            .call(|connection| {
+                connection
+                    .query_row("SELECT count(*) FROM conversations", [], |row| row.get(0))
+                    .map_err(Into::into)
+            })
+            .await
+            .unwrap();
+        assert_eq!(conversations, 0, "dry-run must not mutate the destination");
+
+        let (_target_directory, target, preview) =
+            import_into_new_store(fixture.bundle.clone(), ImportMode::Merge, false).await;
+        assert_eq!(
+            (
+                preview.summaries,
+                preview.archived_messages,
+                preview.ignored_archived_messages
+            ),
+            (Some(1), Some(2), Some(0))
+        );
+        let restored = branch_state(
+            &target,
+            fixture.conversation_id.clone(),
+            fixture.branch_id.clone(),
+        )
+        .await;
+        assert_eq!((restored.0, restored.1), (1, 2));
+        let summary = restored.2.unwrap();
+        assert_eq!(summary.summary, "Portable compacted summary");
+        assert_eq!(summary.version, 7);
+        assert_eq!(
+            summary.through_message_id.as_deref(),
+            Some(fixture.message_ids[1].as_str())
+        );
+        assert_eq!(summary.updated_at_ms, 500);
+        assert_eq!(
+            summary.previous_summary.as_deref(),
+            Some("Previous summary")
+        );
+        assert_eq!(summary.previous_updated_at_ms, Some(400));
+        assert_eq!(summary.rejected_updates, 3);
+        assert_eq!(restored.3, source_state.3);
+        assert_eq!(
+            target
+                .get_conversation_branch(fixture.conversation_id.clone(), fixture.branch_id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .messages
+                .len(),
+            1
+        );
+        assert_eq!(
+            target
+                .get_conversation_branch_all(
+                    fixture.conversation_id.clone(),
+                    fixture.branch_id.clone()
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .messages
+                .len(),
+            3
+        );
+
+        target
+            .import_bundle(fixture.bundle.clone(), ImportMode::Merge, false)
+            .await
+            .unwrap();
+        let merged = target.export_bundle().await.unwrap();
+        assert_eq!(merged.data.conversation_summaries.len(), 2);
+        assert_eq!(merged.data.archived_messages.len(), 4);
+        for summary in &merged.data.conversation_summaries {
+            let watermark = summary.through_message_id.as_ref().unwrap();
+            let message = merged
+                .data
+                .messages
+                .iter()
+                .find(|message| &message.id == watermark)
+                .unwrap();
+            assert_eq!(message.conversation_id, summary.conversation_id);
+            assert_eq!(message.branch_id, summary.branch_id);
+        }
+
+        target
+            .import_bundle(fixture.bundle, ImportMode::Replace, false)
+            .await
+            .unwrap();
+        let replaced = target.export_bundle().await.unwrap();
+        assert_eq!(replaced.data.conversations.len(), 1);
+        assert_eq!(replaced.data.conversation_summaries.len(), 1);
+        assert_eq!(replaced.data.archived_messages.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn format_ten_and_fail_open_summary_archive_validation_are_compatible() {
+        let fixture = fixture().await;
+        let mut legacy = fixture.bundle.clone();
+        legacy.format_version = 10;
+        legacy.data.format_version = 10;
+        legacy.data.conversation_summaries.clear();
+        legacy.data.archived_messages.clear();
+        legacy.sha256 = checksum(&legacy.data).unwrap();
+        let legacy_json = serde_json::to_value(&legacy.data).unwrap();
+        assert!(legacy_json.get("conversation_summaries").is_none());
+        assert!(legacy_json.get("archived_messages").is_none());
+        let (_legacy_directory, legacy_target, legacy_preview) =
+            import_into_new_store(legacy, ImportMode::Merge, false).await;
+        assert_eq!(
+            (
+                legacy_preview.summaries,
+                legacy_preview.archived_messages,
+                legacy_preview.ignored_archived_messages
+            ),
+            (None, None, None)
+        );
+        let legacy_state = branch_state(
+            &legacy_target,
+            fixture.conversation_id.clone(),
+            fixture.branch_id.clone(),
+        )
+        .await;
+        assert_eq!((legacy_state.0, legacy_state.1), (3, 0));
+        assert!(legacy_state.2.is_none());
+
+        let mut no_summary = fixture.bundle.clone();
+        no_summary.data.conversation_summaries.clear();
+        no_summary.sha256 = checksum(&no_summary.data).unwrap();
+        let (_directory, no_summary_target, no_summary_preview) =
+            import_into_new_store(no_summary, ImportMode::Merge, false).await;
+        assert_eq!(
+            (
+                no_summary_preview.summaries,
+                no_summary_preview.archived_messages,
+                no_summary_preview.ignored_archived_messages
+            ),
+            (Some(0), Some(0), Some(2))
+        );
+        let no_summary_state = branch_state(
+            &no_summary_target,
+            fixture.conversation_id.clone(),
+            fixture.branch_id.clone(),
+        )
+        .await;
+        assert_eq!((no_summary_state.0, no_summary_state.1), (3, 0));
+        assert!(no_summary_state.2.is_none());
+
+        let mut wrong_branch = fixture.bundle.clone();
+        wrong_branch.data.conversation_summaries[0].through_message_id =
+            Some("portable-other-branch-watermark".into());
+        wrong_branch.sha256 = checksum(&wrong_branch.data).unwrap();
+        let validation = validate_summary_archive(&wrong_branch.data);
+        assert_eq!(validation.dropped_summaries, 1);
+        assert_eq!(validation.ignored_archived_messages, 2);
+        let (_directory, wrong_branch_target, wrong_branch_preview) =
+            import_into_new_store(wrong_branch, ImportMode::Merge, false).await;
+        assert_eq!(
+            (
+                wrong_branch_preview.summaries,
+                wrong_branch_preview.archived_messages,
+                wrong_branch_preview.ignored_archived_messages
+            ),
+            (Some(0), Some(0), Some(2))
+        );
+        let wrong_branch_state = branch_state(
+            &wrong_branch_target,
+            fixture.conversation_id.clone(),
+            fixture.branch_id.clone(),
+        )
+        .await;
+        assert_eq!((wrong_branch_state.0, wrong_branch_state.1), (3, 0));
+        assert!(wrong_branch_state.2.is_none());
+
+        let mut oversized = fixture.bundle.clone();
+        oversized.data.conversation_summaries[0].summary = "x".repeat(4097);
+        oversized.sha256 = checksum(&oversized.data).unwrap();
+        assert_eq!(
+            validate_summary_archive(&oversized.data).dropped_summaries,
+            1
+        );
+        let (_directory, oversized_target, oversized_preview) =
+            import_into_new_store(oversized, ImportMode::Merge, false).await;
+        assert_eq!(
+            (
+                oversized_preview.summaries,
+                oversized_preview.archived_messages,
+                oversized_preview.ignored_archived_messages
+            ),
+            (Some(0), Some(0), Some(2))
+        );
+        let oversized_state = branch_state(
+            &oversized_target,
+            fixture.conversation_id.clone(),
+            fixture.branch_id.clone(),
+        )
+        .await;
+        assert_eq!((oversized_state.0, oversized_state.1), (3, 0));
+        assert!(oversized_state.2.is_none());
+
+        let mut missing_message = fixture.bundle.clone();
+        missing_message.data.archived_messages = vec![PortableArchivedMessage {
+            message_id: "missing-portable-message".into(),
+            archived_at_ms: 3333,
+        }];
+        missing_message.sha256 = checksum(&missing_message.data).unwrap();
+        let (_directory, missing_target, missing_preview) =
+            import_into_new_store(missing_message, ImportMode::Merge, false).await;
+        assert_eq!(
+            (
+                missing_preview.summaries,
+                missing_preview.archived_messages,
+                missing_preview.ignored_archived_messages
+            ),
+            (Some(1), Some(0), Some(1))
+        );
+        let missing_state = branch_state(
+            &missing_target,
+            fixture.conversation_id.clone(),
+            fixture.branch_id.clone(),
+        )
+        .await;
+        assert_eq!((missing_state.0, missing_state.1), (3, 0));
+        assert!(missing_state.2.is_some());
+
+        let mut tampered = fixture.bundle.clone();
+        tampered.data.conversation_summaries[0].summary.push('!');
+        let checksum_target_directory = tempdir().unwrap();
+        let checksum_target = Store::open(checksum_target_directory.path().join("checksum.sqlite"))
+            .await
+            .unwrap();
+        assert!(
+            checksum_target
+                .import_bundle(tampered, ImportMode::Merge, true)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("checksum")
+        );
+    }
+
+    #[tokio::test]
+    async fn format_selection_omits_empty_sections_and_import_keeps_the_32_mib_cap() {
+        let directory = tempdir().unwrap();
+        let plain = Store::open(directory.path().join("plain.sqlite"))
+            .await
+            .unwrap();
+        plain.create_conversation().await.unwrap();
+        let plain_bundle = plain.export_bundle().await.unwrap();
+        assert_eq!(plain_bundle.format_version, 3);
+        let plain_json = serde_json::to_value(&plain_bundle.data).unwrap();
+        assert!(plain_json.get("conversation_summaries").is_none());
+        assert!(plain_json.get("archived_messages").is_none());
+
+        let fixture = fixture().await;
+        let (_target_directory, target) = {
+            let directory = tempdir().unwrap();
+            let store = Store::open(directory.path().join("size-cap.sqlite"))
+                .await
+                .unwrap();
+            (directory, store)
+        };
+        let mut too_large = fixture.bundle;
+        too_large.data.conversation_summaries[0].summary = "x".repeat(32 * 1024 * 1024);
+        too_large.sha256 = checksum(&too_large.data).unwrap();
+        let error = target
+            .import_bundle(too_large, ImportMode::Merge, true)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("32 MiB"));
+    }
+}

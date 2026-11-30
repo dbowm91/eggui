@@ -62,7 +62,7 @@
       : 0
   );
   const memoryWorkCopy = $derived(
-    `Memory work: ${formatTokenCount(memoryWorkTokens)} tokens across ${memoryWorkCalls.toLocaleString()} ${memoryWorkCalls === 1 ? 'call' : 'calls'} today. Already included above.`
+    `Background memory work: ${formatTokenCount(memoryWorkTokens)} tokens across ${memoryWorkCalls.toLocaleString()} ${memoryWorkCalls === 1 ? 'call' : 'calls'} today. Already included above.`
   );
 
   // The draft starts from the row the editor opened with; a successful save

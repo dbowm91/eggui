@@ -768,6 +768,15 @@ class AppState {
     return this.effectiveContext?.cap_bytes ?? 0;
   }
 
+  get maxMessageBytes(): number {
+    return this.effectiveContext?.max_message_bytes ?? 0;
+  }
+
+  get messageDraftOverLimit(): boolean {
+    return this.maxMessageBytes > 0
+      && new TextEncoder().encode(this.messageDraft).byteLength > this.maxMessageBytes;
+  }
+
   get contextTokens(): number {
     return Math.ceil(this.contextBytes / 4);
   }
@@ -786,6 +795,7 @@ class AppState {
       && Boolean(this.selectedConnectionId)
       && Boolean(this.selectedModelId)
       && (Boolean(splitDeepResearchMention(this.messageDraft).content.trim()) || this.pendingAttachments.length > 0)
+      && !this.messageDraftOverLimit
       && !this.isGenerating;
   }
 

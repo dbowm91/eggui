@@ -1411,9 +1411,10 @@ impl Worker {
         let timeout = configured_timeout.min(self.clock.remaining().max(Duration::from_millis(1)));
         let mut request = request;
         request.timeout = timeout;
-        match bounded_generation::generate(
+        match bounded_generation::generate_ids(
             &self.state,
-            &self.run,
+            &self.run.id,
+            &self.run.conversation_id,
             request.clone(),
             &mut self.cancel,
         )
@@ -1427,15 +1428,15 @@ impl Worker {
                     .await;
                 Ok(text)
             }
-            Err(first) if !first.retryable() => Err(ProviderCallError::Bounded(first)),
+            Err(first) if !first.error.retryable() => Err(ProviderCallError::Bounded(first.error)),
             Err(first) => {
                 if *self.cancel.borrow() {
                     self.aborted = true;
-                    return Err(ProviderCallError::Bounded(first));
+                    return Err(ProviderCallError::Bounded(first.error));
                 }
                 let remaining = self.clock.remaining();
                 if remaining.is_zero() {
-                    return Err(ProviderCallError::Bounded(first));
+                    return Err(ProviderCallError::Bounded(first.error));
                 }
                 let pause = PROVIDER_RETRY_DELAY.min(remaining);
                 if cancellable(&self.cancel, tokio::time::sleep(pause))
@@ -1443,21 +1444,22 @@ impl Worker {
                     .is_none()
                 {
                     self.aborted = true;
-                    return Err(ProviderCallError::Bounded(first));
+                    return Err(ProviderCallError::Bounded(first.error));
                 }
                 if *self.cancel.borrow() {
                     self.aborted = true;
-                    return Err(ProviderCallError::Bounded(first));
+                    return Err(ProviderCallError::Bounded(first.error));
                 }
                 let retry_remaining = self.clock.remaining();
                 if retry_remaining.is_zero() {
-                    return Err(ProviderCallError::Bounded(first));
+                    return Err(ProviderCallError::Bounded(first.error));
                 }
                 request.timeout =
                     configured_timeout.min(retry_remaining.max(Duration::from_millis(1)));
-                match bounded_generation::generate(
+                match bounded_generation::generate_ids(
                     &self.state,
-                    &self.run,
+                    &self.run.id,
+                    &self.run.conversation_id,
                     request,
                     &mut self.cancel,
                 )
@@ -1469,7 +1471,7 @@ impl Worker {
                             .await;
                         Ok(text)
                     }
-                    Err(_) => Err(ProviderCallError::Bounded(first)),
+                    Err(_) => Err(ProviderCallError::Bounded(first.error)),
                 }
             }
         }

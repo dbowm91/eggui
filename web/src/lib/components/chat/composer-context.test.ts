@@ -15,6 +15,7 @@ function context(source: ConversationContext['source']): ConversationContext {
   return {
     conversation_id: 'c1', branch_id: 'b1', measure: 'composed', source,
     bytes: source === 'last_run' ? 110_000 : 0, cap_bytes: 96 * 1024,
+    max_message_bytes: 256 * 1024,
     live_messages: 1, archived_messages: 0, background_branch_id: null,
     background_messages: 0, dream: null, summary_version: null,
     summary_through_message_id: null
@@ -64,5 +65,16 @@ describe('Composer effective context notice', () => {
 
     expect(container.querySelector('.context-orb')).toBeNull();
     expect(container.textContent).not.toContain('context is over its budget');
+  });
+
+  it('refuses a draft above the server-provided message byte limit', () => {
+    app.effectiveContext = context('unavailable');
+    app.messageDraft = '💬'.repeat(64 * 1024 + 1);
+    const { container } = render(Composer);
+
+    expect(app.messageDraftOverLimit).toBe(true);
+    expect(app.canSend).toBe(false);
+    expect(container.textContent).toContain('This message exceeds the 256 KiB limit.');
+    expect((container.querySelector('.send-button[type="submit"]') as HTMLButtonElement | null)?.disabled).toBe(true);
   });
 });

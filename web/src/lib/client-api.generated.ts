@@ -2364,6 +2364,7 @@ export interface ConversationContext {
   conversation_id: string;
   dream: (ConversationDreamState | null) | null;
   live_messages: number;
+  max_message_bytes: number;
   measure: ConversationContextMeasure;
   source: ConversationContextSource;
   summary_through_message_id: string | null;
@@ -2798,15 +2799,28 @@ export interface ImportPreviewCounts {
   agent_notes?: number | null;
   agents?: number | null;
   archived_ephemeral?: number | null;
+  /**
+   * Local Ops M002: archived-message markers carried by a format 11 bundle.
+   */
+  archived_messages?: number | null;
   blackboard_entries?: number | null;
   bots?: number | null;
   branches: number;
   conversations: number;
   existing_id_conflicts: number;
+  /**
+   * Local Ops M002: markers left live because no valid summary accompanied
+   * them. The import still succeeds and the conversation stays whole.
+   */
+  ignored_archived_messages?: number | null;
   leads?: number | null;
   messages: number;
   runs: number;
   subagents?: number | null;
+  /**
+   * Local Ops M002: conversation summaries carried by a format 11 bundle.
+   */
+  summaries?: number | null;
   task_groups?: number | null;
   task_items?: number | null;
   unowned_agents?: number | null;

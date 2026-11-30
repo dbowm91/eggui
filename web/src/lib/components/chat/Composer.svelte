@@ -331,7 +331,9 @@
     aria-activedescendant={mention && mentionTools[mentionIndex] ? `composer-tool-${mentionTools[mentionIndex].id}` : undefined}
   ></textarea>
 
-  {#if app.contextKnown && app.contextBytes > app.contextLimitBytes}
+  {#if app.messageDraftOverLimit}
+    <p class="hint composer-limit" role="alert">This message exceeds the {formatBytes(app.maxMessageBytes)} limit. Shorten it before sending.</p>
+  {:else if app.contextKnown && app.contextBytes > app.contextLimitBytes}
     <p class="hint composer-limit">The {app.contextMeasure} context is over its budget; earlier turns will be summarized automatically.</p>
   {/if}
 

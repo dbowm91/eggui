@@ -6457,6 +6457,10 @@
           "format": "double",
           "type": "number"
         },
+        "max_message_bytes": {
+          "format": "double",
+          "type": "number"
+        },
         "measure": {
           "$ref": "#/$defs/ConversationContextMeasure"
         },
@@ -6486,6 +6490,7 @@
         "source",
         "bytes",
         "cap_bytes",
+        "max_message_bytes",
         "summary_version",
         "summary_through_message_id",
         "live_messages",
@@ -7665,6 +7670,14 @@
             "null"
           ]
         },
+        "archived_messages": {
+          "description": "Local Ops M002: archived-message markers carried by a format 11 bundle.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "blackboard_entries": {
           "format": "double",
           "type": [
@@ -7691,6 +7704,14 @@
           "format": "double",
           "type": "number"
         },
+        "ignored_archived_messages": {
+          "description": "Local Ops M002: markers left live because no valid summary accompanied\nthem. The import still succeeds and the conversation stays whole.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "leads": {
           "format": "double",
           "type": [
@@ -7707,6 +7728,14 @@
           "type": "number"
         },
         "subagents": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "summaries": {
+          "description": "Local Ops M002: conversation summaries carried by a format 11 bundle.",
           "format": "double",
           "type": [
             "number",

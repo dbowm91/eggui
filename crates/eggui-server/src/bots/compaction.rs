@@ -10,7 +10,9 @@ use std::{
 };
 
 use eggui_core::MessageRecord;
-use eggui_store::{ConversationSummaryRecord, SummaryUpdate};
+use eggui_integrations::openai::ChatMessage;
+use eggui_store::{BotUsageCharge, ConversationSummaryRecord, SummaryUpdate};
+use tokio::sync::watch;
 
 use super::brief::is_wake_brief;
 use crate::{AppState, message_text};
@@ -19,9 +21,11 @@ use crate::{AppState, message_text};
 pub(crate) const COMPACTION_MESSAGE_THRESHOLD: usize = 200;
 /// The byte count since the installed summary that triggers compaction.
 pub(crate) const COMPACTION_BYTE_THRESHOLD: usize = 96 * 1024;
-/// Bots M016: the live tail a closed prefix always leaves behind. The owner
-/// keeps reading the newest turns; everything older is summarized.
-pub(crate) const COMPACTION_KEEP_TAIL_MESSAGES: usize = 8;
+/// Bots M018: keep the newest visible owner/assistant turns live. Wake briefs
+/// do not consume this count.
+pub(crate) const COMPACTION_KEEP_VISIBLE_MESSAGES: usize = 8;
+/// Bots M018: bound the visible text retained after the summary watermark.
+pub(crate) const COMPACTION_KEEP_TAIL_BYTES: usize = 64 * 1024;
 /// The store's summary writer refuses more than this.
 const SUMMARY_MAX_BYTES: usize = 4_096;
 /// The part of the previous summary a replacement always carries verbatim, so
@@ -103,9 +107,6 @@ pub(crate) async fn compact_bot(
     state: &AppState,
     bot: &eggui_store::BotRecord,
 ) -> Option<SummaryUpdate<ConversationSummaryRecord>> {
-    if bot.state != "active" {
-        return None;
-    }
     let detail = state
         .store
         .get_conversation(bot.conversation_id.clone())
@@ -113,7 +114,7 @@ pub(crate) async fn compact_bot(
         .ok()
         .flatten()?;
     let branch_id = detail.conversation.selected_branch_id.clone();
-    compact_branch(state, &bot.conversation_id, &branch_id).await
+    compact_branch_inner(state, &bot.conversation_id, &branch_id, Some(bot)).await
 }
 
 /// Bots M017 / Chat M010: compact a conversation's selected branch. Agent
@@ -139,6 +140,18 @@ pub(crate) async fn compact_branch(
     conversation_id: &str,
     branch_id: &str,
 ) -> Option<SummaryUpdate<ConversationSummaryRecord>> {
+    compact_branch_inner(state, conversation_id, branch_id, None).await
+}
+
+/// The selected bot branch is the only compaction path that may call a model.
+/// Ordinary conversations, agent branches and background branches stay on the
+/// deterministic candidate.
+async fn compact_branch_inner(
+    state: &AppState,
+    conversation_id: &str,
+    branch_id: &str,
+    bot: Option<&eggui_store::BotRecord>,
+) -> Option<SummaryUpdate<ConversationSummaryRecord>> {
     let key = format!("{conversation_id}:{branch_id}");
     let _lock = try_lock(&key)?;
     let detail = state
@@ -163,13 +176,332 @@ pub(crate) async fn compact_branch(
     if !threshold_crossed(pending) {
         return None;
     }
-    // Keep the newest turns live so the owner's timeline does not collapse
-    // into a marker. At least one message must be closed.
-    if pending.len() <= COMPACTION_KEEP_TAIL_MESSAGES {
+    // Keep a visible, byte-bounded suffix so wake briefs cannot displace owner
+    // turns. A branch with no visible message has nothing useful to summarize.
+    let keep_start = visible_keep_tail_start(pending)?;
+    if keep_start == 0 {
         return None;
     }
-    let closed = &pending[..pending.len() - COMPACTION_KEEP_TAIL_MESSAGES];
+    let closed = &pending[..keep_start];
     let last = closed.last()?;
+    let deterministic = candidate_summary(
+        summary.as_ref().map(|summary| summary.summary.as_str()),
+        closed,
+        summary.as_ref().map(|summary| summary.version),
+    );
+    let model_candidate = match bot {
+        Some(bot) => {
+            model_summary_candidate(
+                state,
+                bot,
+                branch_id,
+                &last.id,
+                summary.as_ref().map(|summary| summary.summary.as_str()),
+                closed,
+            )
+            .await
+        }
+        None => None,
+    };
+    let used_model = model_candidate.is_some();
+    let candidate = model_candidate.unwrap_or_else(|| deterministic.clone());
+    let first_update = state
+        .store
+        .apply_conversation_summary_archiving(
+            conversation_id.to_owned(),
+            branch_id.to_owned(),
+            Some(last.id.clone()),
+            candidate,
+            0,
+            closed.len(),
+        )
+        .await;
+    // The store repeats the canonical drift guard in its archive transaction.
+    // A concurrent memory change may invalidate the preflight; retry once with
+    // the deterministic candidate rather than losing compaction progress.
+    let update = match first_update {
+        Ok(update) if used_model && matches!(&update, SummaryUpdate::Rejected { .. }) => {
+            state
+                .store
+                .apply_conversation_summary_archiving(
+                    conversation_id.to_owned(),
+                    branch_id.to_owned(),
+                    Some(last.id.clone()),
+                    deterministic,
+                    0,
+                    closed.len(),
+                )
+                .await
+        }
+        Err(_) if used_model => {
+            state
+                .store
+                .apply_conversation_summary_archiving(
+                    conversation_id.to_owned(),
+                    branch_id.to_owned(),
+                    Some(last.id.clone()),
+                    deterministic,
+                    0,
+                    closed.len(),
+                )
+                .await
+        }
+        result => result,
+    }
+    .ok()?;
+    if let SummaryUpdate::Rejected { tokens } = &update {
+        tracing::info!(
+            conversation_id,
+            branch_id,
+            dropped = tokens.len(),
+            "conversation summary was refused by the drift guard"
+        );
+    }
+    Some(update)
+}
+
+/// Try the metered summary handoff for a selected bot branch. Every gate is
+/// checked before opening a provider stream; a failed gate returns None and
+/// leaves the deterministic candidate in charge.
+async fn model_summary_candidate(
+    state: &AppState,
+    bot: &eggui_store::BotRecord,
+    branch_id: &str,
+    through_message_id: &str,
+    previous_summary: Option<&str>,
+    closed: &[MessageRecord],
+) -> Option<String> {
+    let current_bot = state.store.get_bot(bot.id.clone()).await.ok().flatten()?;
+    if current_bot.state != "active" {
+        return None;
+    }
+    let binding = state
+        .store
+        .bot_model_binding(bot.id.clone())
+        .await
+        .ok()
+        .flatten()?;
+    state
+        .providers
+        .connection(&binding.model_connection_id)
+        .await
+        .as_ref()?;
+    let now = crate::now_ms();
+    let zone = super::budget::LocalDay::for_state(state).await;
+    let day = zone.day_key(now);
+    let budget = state
+        .store
+        .bot_budget(bot.id.clone(), day.clone(), now)
+        .await
+        .ok()
+        .flatten()?;
+    if budget.budget_paused || budget.remaining_today <= 0 {
+        return None;
+    }
+
+    let prompt = crate::bots::summary_model::build_summary_prompt(
+        previous_summary,
+        &closed_summary_segment(closed),
+    );
+    let messages = vec![
+        ChatMessage {
+            role: "system".into(),
+            content: serde_json::Value::String(prompt.system_instruction.into()),
+            ..Default::default()
+        },
+        ChatMessage {
+            role: "user".into(),
+            content: serde_json::Value::String(prompt.user_message),
+            ..Default::default()
+        },
+    ];
+    let run_id = format!("summary:{}:{branch_id}:{through_message_id}", bot.id);
+    let request = crate::bounded_generation::BoundedRequest {
+        model_connection_id: binding.model_connection_id,
+        model_id: binding.model_id,
+        messages,
+        max_chars: crate::bots::summary_model::SUMMARY_OUTPUT_CAP_BYTES,
+        timeout: crate::bots::summary_model::SUMMARY_TIMEOUT,
+        temperature: Some(crate::bots::summary_model::SUMMARY_TEMPERATURE),
+    };
+    let (_cancel_sender, mut cancel_receiver) = watch::channel(false);
+    let result = crate::bounded_generation::generate_ids(
+        state,
+        &run_id,
+        &bot.conversation_id,
+        request,
+        &mut cancel_receiver,
+    )
+    .await;
+
+    // A connection disappearing between the gate and generator means no call
+    // reached the provider. Every other result is an attempted call, including
+    // a provider failure or an empty/oversized response.
+    if !matches!(
+        &result,
+        Err(failure)
+            if failure.error == crate::bounded_generation::BoundedError::ConnectionMissing
+    ) {
+        let usage = match &result {
+            Ok(text) => BotUsageCharge::reported(text.input_tokens, text.output_tokens, None),
+            Err(failure) => {
+                BotUsageCharge::reported(failure.input_tokens, failure.output_tokens, None)
+            }
+        };
+        match state
+            .store
+            .charge_bot_call(
+                bot.id.clone(),
+                run_id.clone(),
+                eggui_store::BotWorkSource::Maintenance,
+                1,
+                day,
+                usage,
+            )
+            .await
+        {
+            Ok(true) => state.workspace_notify.notify_waiters(),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(
+                    bot_id = %bot.id,
+                    run_id,
+                    error = %error.0,
+                    "bot summary usage was not recorded"
+                );
+                return None;
+            }
+        }
+    }
+
+    let text = result.ok()?.text;
+    let candidate = text.trim();
+    if candidate.is_empty()
+        || candidate.len() > crate::bots::summary_model::SUMMARY_OUTPUT_CAP_BYTES
+    {
+        return None;
+    }
+    let drift_allowed = state
+        .store
+        .conversation_summary_drift_allowed(
+            bot.conversation_id.clone(),
+            previous_summary.map(str::to_owned),
+            candidate.to_owned(),
+        )
+        .await
+        .ok()?;
+    crate::bots::summary_model::validate_summary_output(
+        previous_summary,
+        &text,
+        |previous, accepted| previous == previous_summary && accepted == candidate && drift_allowed,
+    )
+    .ok()
+}
+
+/// Render only visible transcript messages into the model's bounded segment.
+/// The prompt helper applies the canonical byte cap again after adding labels.
+fn closed_summary_segment(messages: &[MessageRecord]) -> String {
+    let mut segment = String::new();
+    for message in messages {
+        if !matches!(message.role.as_str(), "user" | "assistant") {
+            continue;
+        }
+        let text = message_text(&message.content_json);
+        if is_wake_brief(&text) {
+            continue;
+        }
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let separator = if segment.is_empty() { "" } else { "\n\n" };
+        let prefix = format!("{}{role}: ", separator, role = short_role(&message.role));
+        let remaining = crate::bots::summary_model::SUMMARY_INPUT_BUDGET_BYTES
+            .saturating_sub(segment.len() + prefix.len());
+        if remaining == 0 {
+            break;
+        }
+        let bounded = truncate_bytes(text, remaining);
+        segment.push_str(&prefix);
+        segment.push_str(&bounded);
+        if bounded.len() < text.len() {
+            break;
+        }
+    }
+    segment
+}
+
+/// Return the oldest visible message retained in the live suffix. Rows after
+/// it (including wake briefs) remain live without consuming either budget;
+/// older briefs are closed with the prefix instead of blocking progress.
+fn visible_keep_tail_start(pending: &[MessageRecord]) -> Option<usize> {
+    let mut visible_count = 0;
+    let mut visible_bytes = 0usize;
+    let mut oldest_visible = None;
+
+    for (index, message) in pending.iter().enumerate().rev() {
+        if visible_count >= COMPACTION_KEEP_VISIBLE_MESSAGES
+            || (visible_count > 0 && visible_bytes >= COMPACTION_KEEP_TAIL_BYTES)
+        {
+            break;
+        }
+
+        if matches!(message.role.as_str(), "user" | "assistant") {
+            let text = message_text(&message.content_json);
+            if !is_wake_brief(&text) {
+                let next_bytes = visible_bytes.saturating_add(text.len());
+                if visible_count > 0 && next_bytes > COMPACTION_KEEP_TAIL_BYTES {
+                    break;
+                }
+                visible_count += 1;
+                visible_bytes = next_bytes;
+                oldest_visible = Some(index);
+            }
+        }
+    }
+
+    (visible_count > 0).then_some(oldest_visible).flatten()
+}
+
+/// Force-close every live row before a run's pending message. This uses the
+/// same per-branch lock and atomic summary/archive writer as maintenance.
+/// Ok(None) means there was no earlier live prefix to close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompactBeforeError {
+    Busy,
+    Store,
+}
+
+pub(crate) async fn compact_before(
+    state: &AppState,
+    conversation_id: &str,
+    branch_id: &str,
+    before_message_id: &str,
+) -> Result<Option<SummaryUpdate<ConversationSummaryRecord>>, CompactBeforeError> {
+    let key = format!("{conversation_id}:{branch_id}");
+    let _lock = try_lock(&key).ok_or(CompactBeforeError::Busy)?;
+    let detail = state
+        .store
+        .get_conversation_branch(conversation_id.to_owned(), branch_id.to_owned())
+        .await
+        .map_err(|_| CompactBeforeError::Store)?
+        .ok_or(CompactBeforeError::Store)?;
+    let Some(before_index) = detail
+        .messages
+        .iter()
+        .position(|message| message.id == before_message_id)
+    else {
+        return Ok(None);
+    };
+    let closed = &detail.messages[..before_index];
+    let Some(last) = closed.last() else {
+        return Ok(None);
+    };
+    let summary = state
+        .store
+        .conversation_summary(conversation_id.to_owned(), branch_id.to_owned())
+        .await
+        .map_err(|_| CompactBeforeError::Store)?;
     let candidate = candidate_summary(
         summary.as_ref().map(|summary| summary.summary.as_str()),
         closed,
@@ -186,16 +518,16 @@ pub(crate) async fn compact_branch(
             closed.len(),
         )
         .await
-        .ok()?;
+        .map_err(|_| CompactBeforeError::Store)?;
     if let SummaryUpdate::Rejected { tokens } = &update {
         tracing::info!(
             conversation_id,
             branch_id,
             dropped = tokens.len(),
-            "conversation summary was refused by the drift guard"
+            "forced conversation summary was refused by the drift guard"
         );
     }
-    Some(update)
+    Ok(Some(update))
 }
 
 fn threshold_crossed(pending: &[MessageRecord]) -> bool {
@@ -212,9 +544,8 @@ fn threshold_crossed(pending: &[MessageRecord]) -> bool {
 /// Deterministic, commitment-oriented replacement text. It never invents a
 /// fact: it carries the previous summary, then extracts the lines that name a
 /// decision, an open commitment or an unresolved question, then appends a
-/// bounded line digest. Bots M016 defers the model-assisted handoff: it cannot
-/// be metered against the bot's daily budget yet, and this digest is
-/// reproducible and spends no owner tokens.
+/// bounded line digest. It remains the reproducible, unmetered fallback when a
+/// bot summary call is unavailable, refused, or cannot be safely installed.
 fn candidate_summary(
     previous: Option<&str>,
     messages: &[MessageRecord],
@@ -433,7 +764,111 @@ fn truncate_bytes(value: &str, limit: usize) -> String {
 mod tests {
     use super::*;
     use chrono::{TimeZone, Timelike};
+    use eggui_core::{GENERATION_EVENT_VERSION, GenerationEvent, GenerationEventKind};
+    use eggui_integrations::{
+        ModelBackend, ProviderManager,
+        catalog::{ConnectionInput, ProviderConnection},
+        openai::{ChatRequest, ModelDescriptor, ProviderError},
+    };
     use eggui_store::{NewMemory, Store};
+    use std::{
+        future::Future,
+        pin::Pin,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    struct CaptureBackend {
+        output: String,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        fail: bool,
+        calls: AtomicUsize,
+        requests: Mutex<Vec<Vec<ChatMessage>>>,
+    }
+
+    impl CaptureBackend {
+        fn new(
+            output: &str,
+            input_tokens: Option<u64>,
+            output_tokens: Option<u64>,
+            fail: bool,
+        ) -> Self {
+            Self {
+                output: output.into(),
+                input_tokens,
+                output_tokens,
+                fail,
+                calls: AtomicUsize::new(0),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ModelBackend for CaptureBackend {
+        fn list_models<'a>(
+            &'a self,
+            _connection: &'a ProviderConnection,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<ModelDescriptor>, ProviderError>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn stream_chat(
+            &self,
+            _connection: ProviderConnection,
+            request: ChatRequest,
+            run_id: String,
+            _conversation_id: String,
+        ) -> Result<tokio::sync::mpsc::Receiver<eggui_core::GenerationEvent>, ProviderError>
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.requests.lock().unwrap().push(request.messages);
+            let (sender, receiver) = tokio::sync::mpsc::channel(8);
+            {
+                let mut sequence = 0;
+                let mut send = |event| {
+                    sequence += 1;
+                    sender
+                        .try_send(GenerationEvent {
+                            version: GENERATION_EVENT_VERSION,
+                            run_id: run_id.clone(),
+                            sequence,
+                            event,
+                        })
+                        .unwrap();
+                };
+                if self.input_tokens.is_some() || self.output_tokens.is_some() {
+                    send(GenerationEventKind::Usage {
+                        input_tokens: self.input_tokens,
+                        output_tokens: self.output_tokens,
+                    });
+                }
+                if !self.output.is_empty() {
+                    send(GenerationEventKind::TextDelta {
+                        text: self.output.clone(),
+                    });
+                }
+                if self.fail {
+                    send(GenerationEventKind::Failed {
+                        code: "fixture_failure".into(),
+                        message: "fixture provider failure".into(),
+                    });
+                } else {
+                    send(GenerationEventKind::Completed {
+                        finish_reason: None,
+                        final_text: None,
+                        research_paper: None,
+                        gaps: Vec::new(),
+                    });
+                }
+            }
+            drop(sender);
+            Ok(receiver)
+        }
+    }
 
     async fn test_state() -> (tempfile::TempDir, AppState) {
         let directory = tempfile::tempdir().unwrap();
@@ -500,6 +935,43 @@ mod tests {
         }
     }
 
+    fn append_test_rows(
+        store: &Store,
+        conversation_id: &str,
+        branch_id: &str,
+        rows: &[(String, String)],
+    ) -> Vec<String> {
+        let connection = test_connection(store);
+        let mut tip: Option<String> = connection
+            .query_row(
+                "SELECT tip_message_id FROM branches WHERE id=?1",
+                [branch_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let batch = uuid::Uuid::new_v4().simple().to_string();
+        let mut ids = Vec::with_capacity(rows.len());
+        for (index, (role, text)) in rows.iter().enumerate() {
+            let id = format!("{branch_id}-test-{batch}-{index}");
+            let content = serde_json::json!([{ "type": "text", "text": text }]).to_string();
+            connection
+                .execute(
+                    "INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    rusqlite::params![id, conversation_id, branch_id, tip, role, content, index as i64 + 1],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "UPDATE branches SET tip_message_id=?2 WHERE id=?1",
+                    rusqlite::params![branch_id, id],
+                )
+                .unwrap();
+            tip = Some(id.clone());
+            ids.push(id);
+        }
+        ids
+    }
+
     async fn fixture(name: &str) -> (tempfile::TempDir, AppState, eggui_store::BotRecord, String) {
         let (directory, state) = test_state().await;
         let bot = state.store.create_bot(Some(name.into())).await.unwrap();
@@ -511,6 +983,126 @@ mod tests {
             .unwrap();
         let branch_id = detail.conversation.selected_branch_id;
         (directory, state, bot, branch_id)
+    }
+
+    async fn model_fixture(
+        output: &str,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        fail: bool,
+        bind: bool,
+    ) -> (
+        tempfile::TempDir,
+        AppState,
+        eggui_store::BotRecord,
+        String,
+        String,
+        Arc<CaptureBackend>,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let catalog = ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .unwrap();
+        let connection = catalog
+            .create(ConnectionInput {
+                name: "Capture".into(),
+                base_url: "http://127.0.0.1:1/v1".into(),
+                models_url: None,
+                api_key_env: None,
+                api_key: None,
+                clear_credentials: false,
+                clear_models_url: false,
+                send_opencode_session: None,
+            })
+            .await
+            .unwrap();
+        let backend = Arc::new(CaptureBackend::new(
+            output,
+            input_tokens,
+            output_tokens,
+            fail,
+        ));
+        let providers = ProviderManager {
+            catalog: catalog.catalog,
+            backend: backend.clone(),
+        };
+        let store = Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let state = AppState::new("127.0.0.1:1", providers, store);
+        let bot = state
+            .store
+            .create_bot(Some("Summary fixture".into()))
+            .await
+            .unwrap();
+        state
+            .store
+            .set_bot_budget(bot.id.clone(), Some(100_000), None)
+            .await
+            .unwrap();
+        if bind {
+            assert!(
+                state
+                    .store
+                    .set_bot_model_binding(
+                        bot.id.clone(),
+                        connection.id.clone(),
+                        "capture-model".into(),
+                    )
+                    .await
+                    .unwrap()
+            );
+        }
+        let detail = state
+            .store
+            .get_conversation(bot.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        (
+            directory,
+            state,
+            bot,
+            detail.conversation.selected_branch_id,
+            connection.id,
+            backend,
+        )
+    }
+
+    fn usage_row(
+        store: &Store,
+        bot_id: &str,
+    ) -> (String, String, i64, String, i64, i64, i64, String) {
+        rusqlite::Connection::open(store.path())
+            .unwrap()
+            .query_row(
+                "SELECT run_id,work_source,call_index,day,input_tokens,output_tokens,cached_tokens,usage_source FROM bot_usage_calls WHERE bot_id=?1",
+                [bot_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                    ))
+                },
+            )
+            .unwrap()
+    }
+
+    fn usage_row_count(store: &Store, bot_id: &str) -> i64 {
+        rusqlite::Connection::open(store.path())
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM bot_usage_calls WHERE bot_id=?1",
+                [bot_id],
+                |row| row.get(0),
+            )
+            .unwrap()
     }
 
     #[tokio::test]
@@ -543,7 +1135,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(detail.messages.len(), COMPACTION_KEEP_TAIL_MESSAGES);
+        assert_eq!(detail.messages.len(), COMPACTION_KEEP_VISIBLE_MESSAGES);
         let (_, archived) = state
             .store
             .conversation_message_counts(bot.conversation_id.clone(), branch_id.clone())
@@ -551,7 +1143,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             archived as usize,
-            pending_before - COMPACTION_KEEP_TAIL_MESSAGES
+            pending_before - COMPACTION_KEEP_VISIBLE_MESSAGES
         );
         let second = compact_bot(&state, &bot).await;
         assert!(second.is_none(), "the watermark leaves nothing to compact");
@@ -797,7 +1389,7 @@ mod tests {
             .conversation_message_counts(bot.conversation_id, branch_id)
             .await
             .unwrap();
-        assert_eq!(live as usize, COMPACTION_KEEP_TAIL_MESSAGES);
+        assert_eq!(live as usize, COMPACTION_KEEP_VISIBLE_MESSAGES);
         assert!(archived > 0);
     }
 
@@ -897,6 +1489,417 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wake_briefs_do_not_consume_the_visible_keep_tail() {
+        let (_directory, state, bot, branch_id) = fixture("Ada").await;
+        let mut rows = Vec::new();
+        for index in 0..9 {
+            rows.push((
+                if index % 2 == 0 { "user" } else { "assistant" }.to_owned(),
+                format!("Visible owner turn {index}"),
+            ));
+            for brief in 0..24 {
+                rows.push((
+                    if brief % 2 == 0 { "assistant" } else { "user" }.to_owned(),
+                    format!(
+                        "[bot-wake-brief]
+Hidden brief {index}-{brief}"
+                    ),
+                ));
+            }
+        }
+        append_test_rows(&state.store, &bot.conversation_id, &branch_id, &rows);
+
+        let update = compact_branch(&state, &bot.conversation_id, &branch_id)
+            .await
+            .expect("the row threshold triggers compaction");
+        assert!(matches!(update, SummaryUpdate::Written(_)));
+        let detail = state
+            .store
+            .get_conversation_branch(bot.conversation_id, branch_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let visible: Vec<_> = detail
+            .messages
+            .iter()
+            .filter(|message| {
+                matches!(message.role.as_str(), "user" | "assistant")
+                    && !is_wake_brief(&message_text(&message.content_json))
+            })
+            .collect();
+        assert_eq!(visible.len(), COMPACTION_KEEP_VISIBLE_MESSAGES);
+        assert_eq!(detail.messages.len(), 8 * 25);
+        assert!(visible.iter().all(|message| {
+            let text = message_text(&message.content_json);
+            !text.contains("turn 0")
+        }));
+        assert!(
+            detail
+                .messages
+                .iter()
+                .any(|message| is_wake_brief(&message_text(&message.content_json)))
+        );
+    }
+
+    #[tokio::test]
+    async fn visible_keep_tail_obeys_the_64_kibibyte_budget() {
+        let (_directory, state, bot, branch_id) = fixture("Ada").await;
+        let rows: Vec<_> = (0..30)
+            .map(|index| {
+                (
+                    if index % 2 == 0 { "user" } else { "assistant" }.to_owned(),
+                    format!("{index}:{}", "x".repeat(10_000)),
+                )
+            })
+            .collect();
+        append_test_rows(&state.store, &bot.conversation_id, &branch_id, &rows);
+        let update = compact_branch(&state, &bot.conversation_id, &branch_id)
+            .await
+            .expect("the byte threshold triggers compaction");
+        assert!(matches!(update, SummaryUpdate::Written(_)));
+        let live = state
+            .store
+            .get_conversation_branch(bot.conversation_id, branch_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .messages;
+        let visible_bytes: usize = live
+            .iter()
+            .map(|message| message_text(&message.content_json).len())
+            .sum();
+        assert_eq!(live.len(), 6, "six 10 KiB turns fit below 64 KiB");
+        assert!(visible_bytes <= COMPACTION_KEEP_TAIL_BYTES);
+    }
+
+    #[tokio::test]
+    async fn newest_visible_message_stays_live_when_it_exceeds_the_byte_budget() {
+        let (_directory, state, bot, branch_id) = fixture("Ada").await;
+        let mut rows: Vec<_> = (0..COMPACTION_MESSAGE_THRESHOLD)
+            .map(|index| {
+                (
+                    if index % 2 == 0 { "user" } else { "assistant" }.to_owned(),
+                    format!("Earlier turn {index}"),
+                )
+            })
+            .collect();
+        rows.push(("user".into(), "x".repeat(COMPACTION_KEEP_TAIL_BYTES + 1)));
+        let ids = append_test_rows(&state.store, &bot.conversation_id, &branch_id, &rows);
+        let update = compact_branch(&state, &bot.conversation_id, &branch_id)
+            .await
+            .expect("the count threshold triggers compaction");
+        assert!(matches!(update, SummaryUpdate::Written(_)));
+        let live = state
+            .store
+            .get_conversation_branch(bot.conversation_id, branch_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .messages;
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].id, *ids.last().unwrap());
+        assert_eq!(
+            message_text(&live[0].content_json).len(),
+            COMPACTION_KEEP_TAIL_BYTES + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn all_brief_prefixes_leave_the_marker_alone_until_a_visible_turn_exists() {
+        let (_directory, state) = test_state().await;
+        let conversation = state.store.create_conversation().await.unwrap();
+        let detail = state
+            .store
+            .get_conversation(conversation.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let branch_id = detail.conversation.selected_branch_id;
+        state
+            .store
+            .apply_conversation_summary(
+                conversation.id.clone(),
+                branch_id.clone(),
+                None,
+                "Existing marker.".into(),
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+        let briefs: Vec<_> = (0..=COMPACTION_MESSAGE_THRESHOLD)
+            .map(|index| {
+                (
+                    "assistant".to_owned(),
+                    format!(
+                        "[bot-wake-brief]
+Hidden brief {index}"
+                    ),
+                )
+            })
+            .collect();
+        let brief_ids = append_test_rows(&state.store, &conversation.id, &branch_id, &briefs);
+        assert!(
+            compact_branch(&state, &conversation.id, &branch_id)
+                .await
+                .is_none()
+        );
+        let marker = state
+            .store
+            .conversation_summary(conversation.id.clone(), branch_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(marker.summary, "Existing marker.");
+        assert!(marker.through_message_id.is_none());
+        assert_eq!(
+            state
+                .store
+                .get_conversation_branch(conversation.id.clone(), branch_id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .messages
+                .len(),
+            briefs.len()
+        );
+
+        let visible_id = append_test_rows(
+            &state.store,
+            &conversation.id,
+            &branch_id,
+            &[("user".into(), "Newest owner turn.".into())],
+        )
+        .pop()
+        .unwrap();
+        let update = compact_branch(&state, &conversation.id, &branch_id)
+            .await
+            .expect("the visible message lets the brief prefix progress");
+        assert!(matches!(update, SummaryUpdate::Written(_)));
+        let live = state
+            .store
+            .get_conversation_branch(conversation.id.clone(), branch_id.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .messages;
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].id, visible_id);
+        let counts = state
+            .store
+            .conversation_message_counts(conversation.id.clone(), branch_id.clone())
+            .await
+            .unwrap();
+        assert_eq!(counts, (1, briefs.len() as i64));
+        assert_eq!(brief_ids.len(), briefs.len());
+    }
+
+    #[tokio::test]
+    async fn summary_digest_output_is_unchanged_and_skips_wake_briefs() {
+        let (_directory, state) = test_state().await;
+        let conversation = state.store.create_conversation().await.unwrap();
+        let detail = state
+            .store
+            .get_conversation(conversation.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let branch_id = detail.conversation.selected_branch_id;
+        append_test_rows(
+            &state.store,
+            &conversation.id,
+            &branch_id,
+            &[
+                ("user".into(), "First visible turn.".into()),
+                (
+                    "assistant".into(),
+                    "[bot-wake-brief]
+Hidden reminder."
+                        .into(),
+                ),
+                ("assistant".into(), "Second visible turn.".into()),
+            ],
+        );
+        let messages = state
+            .store
+            .get_conversation_branch(conversation.id, branch_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .messages;
+        assert_eq!(
+            candidate_summary(None, &messages, None),
+            "Compacted conversation turns:
+- owner: First visible turn.
+- bot: Second visible turn."
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_before_archives_the_prefix_and_keeps_the_pending_message_live() {
+        let (_directory, state) = test_state().await;
+        let conversation = state.store.create_conversation().await.unwrap();
+        let detail = state
+            .store
+            .get_conversation(conversation.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let branch_id = detail.conversation.selected_branch_id;
+        let prefix_ids = append_test_rows(
+            &state.store,
+            &conversation.id,
+            &branch_id,
+            &[
+                ("user".into(), "Earlier owner turn.".into()),
+                ("assistant".into(), "Earlier reply.".into()),
+            ],
+        );
+        let started = state
+            .store
+            .begin_run(eggui_store::BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: conversation.id.clone(),
+                user_content: "Pending owner turn.".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: "connection".into(),
+                model_id: "model".into(),
+            })
+            .await
+            .unwrap();
+        let pending_id = started.run.parent_message_id.unwrap();
+        let result = compact_before(&state, &conversation.id, &branch_id, &pending_id)
+            .await
+            .unwrap()
+            .expect("the earlier prefix is closed");
+        let SummaryUpdate::Written(summary) = result else {
+            panic!("the prefix summary is installed: {result:?}");
+        };
+        assert_eq!(
+            summary.through_message_id.as_deref(),
+            prefix_ids.last().map(String::as_str)
+        );
+        let live = state
+            .store
+            .get_conversation_branch(conversation.id.clone(), branch_id.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .messages;
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].id, pending_id);
+        assert_eq!(
+            state
+                .store
+                .conversation_message_counts(conversation.id, branch_id)
+                .await
+                .unwrap(),
+            (1, prefix_ids.len() as i64)
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_before_is_a_noop_without_an_earlier_live_message() {
+        let (_directory, state) = test_state().await;
+        let conversation = state.store.create_conversation().await.unwrap();
+        let detail = state
+            .store
+            .get_conversation(conversation.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let branch_id = detail.conversation.selected_branch_id;
+        let started = state
+            .store
+            .begin_run(eggui_store::BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: conversation.id.clone(),
+                user_content: "First owner turn.".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: "connection".into(),
+                model_id: "model".into(),
+            })
+            .await
+            .unwrap();
+        let pending_id = started.run.parent_message_id.unwrap();
+        assert!(
+            compact_before(&state, &conversation.id, &branch_id, &pending_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            state
+                .store
+                .conversation_summary(conversation.id.clone(), branch_id.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            state
+                .store
+                .conversation_message_counts(conversation.id, branch_id)
+                .await
+                .unwrap(),
+            (1, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_before_returns_immediately_when_the_branch_lock_is_held() {
+        let (_directory, state) = test_state().await;
+        let conversation = state.store.create_conversation().await.unwrap();
+        let detail = state
+            .store
+            .get_conversation(conversation.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let branch_id = detail.conversation.selected_branch_id;
+        append_test_rows(
+            &state.store,
+            &conversation.id,
+            &branch_id,
+            &[("user".into(), "Earlier turn.".into())],
+        );
+        let started = state
+            .store
+            .begin_run(eggui_store::BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: conversation.id.clone(),
+                user_content: "Pending turn.".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: "connection".into(),
+                model_id: "model".into(),
+            })
+            .await
+            .unwrap();
+        let pending_id = started.run.parent_message_id.unwrap();
+        let key = format!("{}:{branch_id}", conversation.id);
+        let lock = try_lock(&key).expect("test holds the branch lock");
+        assert!(matches!(
+            compact_before(&state, &conversation.id, &branch_id, &pending_id).await,
+            Err(CompactBeforeError::Busy)
+        ));
+        drop(lock);
+        assert_eq!(
+            state
+                .store
+                .conversation_message_counts(conversation.id, branch_id)
+                .await
+                .unwrap(),
+            (2, 0)
+        );
+    }
+
+    #[tokio::test]
     async fn a_commitment_survives_three_compactions() {
         let (_directory, state, bot, branch_id) = fixture("Ada").await;
         append_messages(
@@ -933,5 +1936,363 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn selected_bot_summary_uses_model_once_and_charges_reported_usage() {
+        let (_directory, state, bot, branch_id, _, backend) = model_fixture(
+            "Model handoff preserves the owner's open commitments.",
+            Some(12),
+            Some(7),
+            false,
+            true,
+        )
+        .await;
+        append_messages(
+            &state.store,
+            &bot.conversation_id,
+            &branch_id,
+            COMPACTION_MESSAGE_THRESHOLD + 1,
+            "A stored turn for the selected bot branch.",
+        );
+
+        let update = compact_bot(&state, &bot).await.expect("compaction runs");
+        let SummaryUpdate::Written(record) = update else {
+            panic!("the model handoff writes a summary: {update:?}");
+        };
+        assert_eq!(
+            record.summary,
+            "Model handoff preserves the owner's open commitments."
+        );
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+        {
+            let requests = backend.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].len(), 2);
+            assert_eq!(requests[0][0].role, "system");
+            assert!(
+                requests[0][0]
+                    .content
+                    .as_str()
+                    .unwrap()
+                    .contains("open commitments")
+            );
+            let user_prompt = requests[0][1].content.as_str().unwrap();
+            assert!(user_prompt.contains("A stored turn for the selected bot branch."));
+            assert!(
+                user_prompt.len()
+                    <= crate::bots::summary_model::SUMMARY_INPUT_BUDGET_BYTES
+                        + crate::bots::summary_model::SUMMARY_PREVIOUS_CARRY_BYTES
+                        + 128
+            );
+        }
+
+        let day = super::super::budget::LocalDay::for_state(&state)
+            .await
+            .day_key(crate::now_ms());
+        assert_eq!(
+            usage_row(&state.store, &bot.id),
+            (
+                format!(
+                    "summary:{}:{branch_id}:{}",
+                    bot.id,
+                    record.through_message_id.as_deref().unwrap()
+                ),
+                "maintenance".into(),
+                1,
+                day.clone(),
+                12,
+                7,
+                0,
+                "provider".into(),
+            )
+        );
+        let budget = state
+            .store
+            .bot_budget(bot.id.clone(), day, crate::now_ms())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(budget.used_today, 19);
+
+        assert!(
+            compact_bot(&state, &bot).await.is_none(),
+            "the replay has no new closed content"
+        );
+        assert_eq!(
+            backend.calls.load(Ordering::SeqCst),
+            1,
+            "replay skips provider call"
+        );
+        assert_eq!(
+            usage_row_count(&state.store, &bot.id),
+            1,
+            "replay adds no ledger row"
+        );
+        assert_eq!(
+            state
+                .store
+                .conversation_summary(bot.conversation_id, branch_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .version,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_model_output_falls_back_and_records_explicit_unmetered_usage() {
+        let (_directory, state, bot, branch_id, _, backend) =
+            model_fixture("", None, None, false, true).await;
+        append_messages(
+            &state.store,
+            &bot.conversation_id,
+            &branch_id,
+            COMPACTION_MESSAGE_THRESHOLD + 1,
+            "A deterministic fallback turn.",
+        );
+        let update = compact_bot(&state, &bot)
+            .await
+            .expect("digest fallback writes");
+        let SummaryUpdate::Written(record) = update else {
+            panic!("the deterministic fallback is written: {update:?}");
+        };
+        assert!(!record.summary.is_empty());
+        assert!(record.summary.contains("A deterministic fallback turn."));
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+        let (_, source, index, _, input, output, cached, usage_source) =
+            usage_row(&state.store, &bot.id);
+        assert_eq!(source, "maintenance");
+        assert_eq!(index, 1);
+        assert_eq!((input, output, cached), (0, 0, 0));
+        assert_eq!(
+            usage_source, "none",
+            "an attempted call without usage is explicit"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_provider_call_falls_back_and_keeps_reported_usage() {
+        let (_directory, state, bot, branch_id, _, backend) =
+            model_fixture("partial model text", Some(11), Some(5), true, true).await;
+        append_messages(
+            &state.store,
+            &bot.conversation_id,
+            &branch_id,
+            COMPACTION_MESSAGE_THRESHOLD + 1,
+            "A provider failure fallback turn.",
+        );
+        let update = compact_bot(&state, &bot)
+            .await
+            .expect("digest fallback writes");
+        let SummaryUpdate::Written(record) = update else {
+            panic!("the deterministic fallback is written: {update:?}");
+        };
+        assert!(!record.summary.is_empty());
+        assert!(!record.summary.contains("partial model text"));
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+        let (_, source, index, _, input, output, cached, usage_source) =
+            usage_row(&state.store, &bot.id);
+        assert_eq!(source, "maintenance");
+        assert_eq!(index, 1);
+        assert_eq!(
+            (input, output, cached, usage_source.as_str()),
+            (11, 5, 0, "provider")
+        );
+    }
+
+    #[tokio::test]
+    async fn every_model_gate_failure_uses_the_digest_without_a_provider_call() {
+        for gate in [
+            "unbound",
+            "missing_connection",
+            "budget_paused",
+            "no_allowance",
+            "owner_paused",
+            "retired",
+        ] {
+            let bind = gate != "unbound";
+            let (_directory, state, bot, branch_id, connection_id, backend) =
+                model_fixture("must not be used", Some(3), Some(2), false, bind).await;
+            match gate {
+                "missing_connection" => {
+                    assert!(
+                        state
+                            .store
+                            .set_bot_model_binding(
+                                bot.id.clone(),
+                                "missing-provider-connection".into(),
+                                "capture-model".into()
+                            )
+                            .await
+                            .unwrap()
+                    );
+                }
+                "budget_paused" => {
+                    state
+                        .store
+                        .set_bot_budget_paused(bot.id.clone(), true)
+                        .await
+                        .unwrap();
+                }
+                "no_allowance" => {
+                    state
+                        .store
+                        .set_bot_budget(bot.id.clone(), Some(0), None)
+                        .await
+                        .unwrap();
+                }
+                "owner_paused" => {
+                    state.store.pause_bot(bot.id.clone(), None).await.unwrap();
+                }
+                "retired" => {
+                    state.store.retire_bot(bot.id.clone()).await.unwrap();
+                }
+                "unbound" => assert!(!connection_id.is_empty()),
+                _ => unreachable!(),
+            }
+            append_messages(
+                &state.store,
+                &bot.conversation_id,
+                &branch_id,
+                COMPACTION_MESSAGE_THRESHOLD + 1,
+                "A gate fallback turn.",
+            );
+            let update = compact_bot(&state, &bot)
+                .await
+                .unwrap_or_else(|| panic!("{gate} still uses deterministic compaction"));
+            let SummaryUpdate::Written(record) = update else {
+                panic!("{gate} writes the deterministic candidate: {update:?}");
+            };
+            assert!(!record.summary.is_empty(), "{gate}");
+            assert!(record.summary.contains("A gate fallback turn."), "{gate}");
+            assert_eq!(backend.calls.load(Ordering::SeqCst), 0, "{gate}");
+            assert_eq!(usage_row_count(&state.store, &bot.id), 0, "{gate}");
+        }
+    }
+
+    #[tokio::test]
+    async fn branch_and_conversation_compaction_never_call_the_model() {
+        let (_directory, state, bot, branch_id, _, backend) = model_fixture(
+            "model output must be ignored",
+            Some(9),
+            Some(4),
+            false,
+            true,
+        )
+        .await;
+        append_messages(
+            &state.store,
+            &bot.conversation_id,
+            &branch_id,
+            COMPACTION_MESSAGE_THRESHOLD + 1,
+            "A model-free branch turn.",
+        );
+        assert!(matches!(
+            compact_branch(&state, &bot.conversation_id, &branch_id).await,
+            Some(SummaryUpdate::Written(_))
+        ));
+        append_messages(
+            &state.store,
+            &bot.conversation_id,
+            &branch_id,
+            COMPACTION_MESSAGE_THRESHOLD + 1,
+            "A model-free conversation turn.",
+        );
+        assert!(matches!(
+            compact_conversation(&state, &bot.conversation_id).await,
+            Some(SummaryUpdate::Written(_))
+        ));
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(usage_row_count(&state.store, &bot.id), 0);
+    }
+
+    #[tokio::test]
+    async fn model_drift_refusal_falls_back_to_the_guarded_digest() {
+        let (_directory, state, bot, branch_id, _, backend) = model_fixture(
+            "The owner prefers concise Rust answers.",
+            Some(8),
+            Some(5),
+            false,
+            true,
+        )
+        .await;
+        for (title, content) in [
+            ("Zephyr", "The Zephyr release is the current plan."),
+            ("Quasar", "The Quasar migration was approved."),
+        ] {
+            state
+                .store
+                .create_memory(NewMemory {
+                    scope: "project".into(),
+                    folder_id: Some(bot.folder_id.clone()),
+                    kind: "fact".into(),
+                    title: title.into(),
+                    content: content.into(),
+                    retrieval_keys: None,
+                    confidence: None,
+                    importance: Some(5),
+                    sensitivity: None,
+                    pinned: Some(true),
+                    origin: None,
+                    entities: Vec::new(),
+                    source_conversation_id: None,
+                    source_message_id: None,
+                    source_run_id: None,
+                    source_label: None,
+                    source_excerpt: None,
+                    evidence_role: None,
+                })
+                .await
+                .unwrap();
+        }
+        let previous = format!("{} Zephyr Quasar", "filler ".repeat(340));
+        state
+            .store
+            .apply_conversation_summary(
+                bot.conversation_id.clone(),
+                branch_id.clone(),
+                None,
+                previous.clone(),
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+        append_messages(
+            &state.store,
+            &bot.conversation_id,
+            &branch_id,
+            COMPACTION_MESSAGE_THRESHOLD + 1,
+            "A turn without either protected memory token.",
+        );
+
+        let update = compact_bot(&state, &bot)
+            .await
+            .expect("drift refusal is observable");
+        assert!(
+            matches!(update, SummaryUpdate::Rejected { .. }),
+            "the digest cannot drop the protected tokens: {update:?}"
+        );
+        let installed = state
+            .store
+            .conversation_summary(bot.conversation_id.clone(), branch_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(installed.summary, previous);
+        assert!(installed.through_message_id.is_none());
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(usage_row_count(&state.store, &bot.id), 1);
+        assert_eq!(
+            state
+                .store
+                .conversation_message_counts(bot.conversation_id, branch_id)
+                .await
+                .unwrap()
+                .1,
+            0
+        );
     }
 }

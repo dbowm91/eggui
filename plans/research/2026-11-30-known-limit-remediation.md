@@ -311,18 +311,10 @@ produced by the API. No product change is needed.
 
 ## 9. Recommended order
 
-1. **One small corrective pass ([Bots M018](../implementation/bots/018-visible-archive-boundary-and-admission.md)):** limit 5 (visible keep-tail), limit 6
-   (message limit vs assembly budget) and limit 3 (5 MB fixture). Do it before
-   migrating the live database, because limit 5 changes what the owner sees on
-   first open.
-2. **Metered summary ([Bots M019](../implementation/bots/019-metered-model-assisted-summary.md)):**
-   limit 1. No schema change; it uses the maintenance ledger source that already
-   exists.
-3. **Portable format 11 ([Local Ops M002](../implementation/local-ops/002-portable-format-11-summaries-and-archive.md)):**
-   limit 2, under [ADR-0033](../adrs/ADR-0033-portable-export-format-11.md). The summary and the
-   archive flag travel together or not at all.
-4. **Operational upgrade:** limit 4, following the runbook in section 4 once the
-   corrective pass is in.
+1. **Bots M018 — visible boundary and admission.** The implementation is present: the keep-tail counts up to eight visible owner/assistant messages under a 64 KiB visible-text budget, admission refuses messages over 256 KiB, and an over-cap non-bot dispatch gets one forced prefix close and reassembly. The 2/5 MiB fixture asserts a bounded live tail and prompt, and compares read-time medians, but no numeric timing result is recorded here; the performance comparison remains unverified. The all-brief case is explicitly a no-op until a visible turn exists, so do not claim that a branch containing only briefs advances its marker.
+2. **Bots M019 — metered summary handoff.** The implementation is present and uses the existing maintenance ledger source without a schema change; the deterministic digest remains the fallback.
+3. **Local Ops M002 — portable format 11.** The implementation is present under [ADR-0033](../adrs/ADR-0033-portable-export-format-11.md): summaries and archived-message timestamps are carried in format 11 and validated on import.
+4. **Operational upgrade remains pending.** Limit 4 still requires the documented backup, copy migration, first-pass verification and only then any live upgrade. No live database operation is part of this documentation change.
 
 ## 10. Explicit non-goals
 

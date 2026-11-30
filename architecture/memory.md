@@ -259,7 +259,9 @@ memory-free. Consequences:
   zero tokens and `usage_source = 'none'` and counted as unmetered. A
   conversation that is not a bot's charges nothing. `usage_today` includes the
   memory share; `memory_work_tokens_today` and `memory_work_calls_today` break it
-  out.
+  out. Bots M019 also charges the selected bot-branch summary handoff as
+  `work_source = 'maintenance'`; the background-work totals include both extraction
+  and maintenance, and the budget panel labels them "Background memory work".
 
 ## Automatic extraction and summaries (M002)
 
@@ -286,7 +288,11 @@ only by inserting a new item and marking the prior item with a validity end, a
 superseded-by link and a reason. Owner-edited items are never superseded
 automatically, and text is never merged in place. Conversation and project
 summaries are bounded derived data; failure never blocks chat or memory
-retrieval. Jobs and summaries are local-only and are not in portable exports.
+retrieval. Conversation summaries and archived-message timestamps travel in
+portable format 11; import applies archive markers only with a valid summary for
+the same branch and watermark. Formats 1–10 import messages live without a
+summary. Project summaries and memory jobs remain local-only. See
+[search and export](search-and-export.md#json-export-and-import).
 
 ## Evidence and provenance (M006)
 

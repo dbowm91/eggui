@@ -45,6 +45,23 @@ pub enum BoundedError {
     ConnectionMissing,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundedFailure {
+    pub error: BoundedError,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+
+impl BoundedFailure {
+    fn new(error: BoundedError, input_tokens: Option<u64>, output_tokens: Option<u64>) -> Self {
+        Self {
+            error,
+            input_tokens,
+            output_tokens,
+        }
+    }
+}
+
 impl BoundedError {
     fn category(self) -> &'static str {
         match self {
@@ -84,23 +101,40 @@ impl BoundedError {
     }
 }
 
-/// One non-tool provider request with cancellation, timeout, and a character
-/// cap. The response text is accumulated only in memory; no run events are
-/// written.
+/// Compatibility wrapper for callers that already have a run. The bounded
+/// request itself needs only the two stream/log identifiers, so background
+/// callers can use generate_ids without constructing a synthetic run row.
+///
+/// Every in-tree caller has moved to `generate_ids`, so this wrapper has no
+/// caller today. It stays as the run-based entry point the bounded contract
+/// is specified around, and it delegates rather than duplicating the call.
+#[allow(dead_code)]
 pub async fn generate(
     state: &AppState,
     run: &RunRecord,
     request: BoundedRequest,
     cancel: &mut watch::Receiver<bool>,
-) -> Result<BoundedText, BoundedError> {
+) -> Result<BoundedText, BoundedFailure> {
+    generate_ids(state, &run.id, &run.conversation_id, request, cancel).await
+}
+
+/// One non-tool provider request keyed only by its stream/log identifiers.
+/// Reported provider usage remains available even when collection fails.
+pub async fn generate_ids(
+    state: &AppState,
+    run_id: &str,
+    conversation_id: &str,
+    request: BoundedRequest,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<BoundedText, BoundedFailure> {
     let started = Instant::now();
     let Some(connection) = state
         .providers
         .connection(&request.model_connection_id)
         .await
     else {
-        let failure = BoundedError::ConnectionMissing;
-        log_failure(run, started, failure);
+        let failure = BoundedFailure::new(BoundedError::ConnectionMissing, None, None);
+        log_failure(run_id, started, failure);
         return Err(failure);
     };
     let chat = ChatRequest {
@@ -116,13 +150,13 @@ pub async fn generate(
     let mut receiver = match state.providers.backend.stream_chat(
         connection,
         chat,
-        run.id.clone(),
-        run.conversation_id.clone(),
+        run_id.to_owned(),
+        conversation_id.to_owned(),
     ) {
         Ok(receiver) => receiver,
         Err(_error) => {
-            let failure = BoundedError::ProviderFailed;
-            log_failure(run, started, failure);
+            let failure = BoundedFailure::new(BoundedError::ProviderFailed, None, None);
+            log_failure(run_id, started, failure);
             return Err(failure);
         }
     };
@@ -130,7 +164,7 @@ pub async fn generate(
     match collect_bounded(&mut receiver, request.max_chars, request.timeout, cancel).await {
         Ok(text) => {
             tracing::info!(
-                run_id = %run.id,
+                run_id,
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 input_tokens = text.input_tokens.unwrap_or_default(),
                 output_tokens = text.output_tokens.unwrap_or_default(),
@@ -139,19 +173,19 @@ pub async fn generate(
             Ok(text)
         }
         Err(failure) => {
-            log_failure(run, started, failure);
+            log_failure(run_id, started, failure);
             Err(failure)
         }
     }
 }
 
-fn log_failure(run: &RunRecord, started: Instant, failure: BoundedError) {
+fn log_failure(run_id: &str, started: Instant, failure: BoundedFailure) {
     tracing::warn!(
-        run_id = %run.id,
+        run_id,
         elapsed_ms = started.elapsed().as_millis() as u64,
-        input_tokens = 0_u64,
-        output_tokens = 0_u64,
-        category = failure.category(),
+        input_tokens = failure.input_tokens.unwrap_or_default(),
+        output_tokens = failure.output_tokens.unwrap_or_default(),
+        category = failure.error.category(),
         "bounded generation failed"
     );
 }
@@ -175,9 +209,9 @@ async fn collect_bounded(
     max_chars: usize,
     timeout: Duration,
     cancel: &mut watch::Receiver<bool>,
-) -> Result<BoundedText, BoundedError> {
+) -> Result<BoundedText, BoundedFailure> {
     if *cancel.borrow() {
-        return Err(BoundedError::Cancelled);
+        return Err(BoundedFailure::new(BoundedError::Cancelled, None, None));
     }
     let mut text = String::new();
     let mut input_tokens = None;
@@ -190,25 +224,55 @@ async fn collect_bounded(
         let event = tokio::select! {
             changed = cancel.changed() => {
                 if changed.is_err() || *cancel.borrow() {
-                    return Err(BoundedError::Cancelled);
+                    return Err(BoundedFailure::new(BoundedError::Cancelled, input_tokens, output_tokens));
                 }
                 continue;
             }
-            _ = &mut sleep => return Err(BoundedError::Timeout),
+            _ = &mut sleep => return Err(BoundedFailure::new(BoundedError::Timeout, input_tokens, output_tokens)),
             event = receiver.recv() => event,
         };
         let Some(event) = event else {
-            return Err(BoundedError::Interrupted);
+            return Err(BoundedFailure::new(
+                BoundedError::Interrupted,
+                input_tokens,
+                output_tokens,
+            ));
         };
         match event.event {
             GenerationEventKind::TextDelta { text: delta } => {
-                append_bounded(&mut text, &delta, max_chars)?;
+                if let Err(error) = append_bounded(&mut text, &delta, max_chars) {
+                    return Err(BoundedFailure::new(error, input_tokens, output_tokens));
+                }
             }
             GenerationEventKind::Completed { .. } => break,
-            GenerationEventKind::Cancelled => return Err(BoundedError::Cancelled),
-            GenerationEventKind::Interrupted => return Err(BoundedError::Interrupted),
-            GenerationEventKind::Failed { .. } => return Err(BoundedError::ProviderFailed),
-            GenerationEventKind::ToolCallsReady { .. } => return Err(BoundedError::ToolCalls),
+            GenerationEventKind::Cancelled => {
+                return Err(BoundedFailure::new(
+                    BoundedError::Cancelled,
+                    input_tokens,
+                    output_tokens,
+                ));
+            }
+            GenerationEventKind::Interrupted => {
+                return Err(BoundedFailure::new(
+                    BoundedError::Interrupted,
+                    input_tokens,
+                    output_tokens,
+                ));
+            }
+            GenerationEventKind::Failed { .. } => {
+                return Err(BoundedFailure::new(
+                    BoundedError::ProviderFailed,
+                    input_tokens,
+                    output_tokens,
+                ));
+            }
+            GenerationEventKind::ToolCallsReady { .. } => {
+                return Err(BoundedFailure::new(
+                    BoundedError::ToolCalls,
+                    input_tokens,
+                    output_tokens,
+                ));
+            }
             // Coding M004: not part of a plain bounded provider stream.
             GenerationEventKind::CodingArtifact { .. } => {}
             // Questions M001: the server emits this, never the provider.
@@ -227,7 +291,11 @@ async fn collect_bounded(
         }
     }
     if text.trim().is_empty() {
-        return Err(BoundedError::Empty);
+        return Err(BoundedFailure::new(
+            BoundedError::Empty,
+            input_tokens,
+            output_tokens,
+        ));
     }
     Ok(BoundedText {
         text,
@@ -321,7 +389,7 @@ mod tests {
             ))
             .unwrap();
         let result = collect_bounded(&mut receiver, 4, Duration::from_secs(1), &mut cancel).await;
-        assert_eq!(result.unwrap_err(), BoundedError::Oversized);
+        assert_eq!(result.unwrap_err().error, BoundedError::Oversized);
 
         let (sender, mut receiver) = mpsc::channel(4);
         let (cancel_sender, mut cancel) = watch::channel(false);
@@ -335,7 +403,59 @@ mod tests {
             .unwrap();
         cancel_sender.send(true).unwrap();
         let result = collect_bounded(&mut receiver, 64, Duration::from_secs(1), &mut cancel).await;
-        assert_eq!(result.unwrap_err(), BoundedError::Cancelled);
+        assert_eq!(result.unwrap_err().error, BoundedError::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn collector_returns_reported_usage_with_timeout_failure() {
+        let (sender, mut receiver) = mpsc::channel(2);
+        let (_cancel_sender, mut cancel) = watch::channel(false);
+        sender
+            .try_send(event(
+                1,
+                GenerationEventKind::Usage {
+                    input_tokens: Some(13),
+                    output_tokens: Some(5),
+                },
+            ))
+            .unwrap();
+
+        let failure = collect_bounded(&mut receiver, 64, Duration::from_millis(10), &mut cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.error, BoundedError::Timeout);
+        assert_eq!(failure.input_tokens, Some(13));
+        assert_eq!(failure.output_tokens, Some(5));
+    }
+
+    #[tokio::test]
+    async fn collector_returns_reported_usage_with_oversized_failure() {
+        let (sender, mut receiver) = mpsc::channel(2);
+        let (_cancel_sender, mut cancel) = watch::channel(false);
+        sender
+            .try_send(event(
+                1,
+                GenerationEventKind::Usage {
+                    input_tokens: Some(21),
+                    output_tokens: Some(8),
+                },
+            ))
+            .unwrap();
+        sender
+            .try_send(event(
+                2,
+                GenerationEventKind::TextDelta {
+                    text: "too long".into(),
+                },
+            ))
+            .unwrap();
+
+        let failure = collect_bounded(&mut receiver, 4, Duration::from_secs(1), &mut cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.error, BoundedError::Oversized);
+        assert_eq!(failure.input_tokens, Some(21));
+        assert_eq!(failure.output_tokens, Some(8));
     }
 
     #[tokio::test]
@@ -344,7 +464,7 @@ mod tests {
         let (_cancel_sender, mut cancel) = watch::channel(false);
         let result =
             collect_bounded(&mut receiver, 64, Duration::from_millis(10), &mut cancel).await;
-        assert_eq!(result.unwrap_err(), BoundedError::Timeout);
+        assert_eq!(result.unwrap_err().error, BoundedError::Timeout);
     }
 
     #[tokio::test]
@@ -363,7 +483,7 @@ mod tests {
             ))
             .unwrap();
         let result = collect_bounded(&mut receiver, 64, Duration::from_secs(1), &mut cancel).await;
-        assert_eq!(result.unwrap_err(), BoundedError::Empty);
+        assert_eq!(result.unwrap_err().error, BoundedError::Empty);
     }
 
     #[test]
@@ -416,7 +536,7 @@ mod tests {
             sender.try_send(event(1, kind)).unwrap();
             let result =
                 collect_bounded(&mut receiver, 64, Duration::from_secs(1), &mut cancel).await;
-            assert_eq!(result.unwrap_err(), expected);
+            assert_eq!(result.unwrap_err().error, expected);
         }
     }
 }

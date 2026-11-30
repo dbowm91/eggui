@@ -3250,6 +3250,7 @@ pub struct ConversationContext {
     pub source: ConversationContextSource,
     pub bytes: f64,
     pub cap_bytes: f64,
+    pub max_message_bytes: f64,
     #[serde(default)]
     pub summary_version: Option<f64>,
     #[serde(default)]
@@ -3998,6 +3999,16 @@ pub struct ImportPreviewCounts {
     pub unowned_agents: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_ephemeral: Option<f64>,
+    /// Local Ops M002: conversation summaries carried by a format 11 bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summaries: Option<f64>,
+    /// Local Ops M002: archived-message markers carried by a format 11 bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_messages: Option<f64>,
+    /// Local Ops M002: markers left live because no valid summary accompanied
+    /// them. The import still succeeds and the conversation stays whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignored_archived_messages: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

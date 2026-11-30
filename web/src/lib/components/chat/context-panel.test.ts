@@ -420,7 +420,7 @@ describe('Effective conversation context panel', () => {
   it('uses server bytes and shows the summary, archive, background, and dream diagnostics', async () => {
     const measured: ConversationContext = {
       conversation_id: 'conv-b1', branch_id: 'branch-1', measure: 'assembled', source: 'last_run',
-      bytes: 43_008, cap_bytes: 98_304, live_messages: 2, archived_messages: 12,
+      bytes: 43_008, cap_bytes: 98_304, max_message_bytes: 256 * 1024, live_messages: 2, archived_messages: 12,
       background_branch_id: 'dream-branch', background_messages: 4,
       summary_version: 3, summary_through_message_id: 'msg-12',
       dream: { consecutive_failures: 2, paused: true, paused_until_ms: 123, notice_at_ms: null }
@@ -456,7 +456,7 @@ describe('Effective conversation context panel', () => {
     app.contextPanel = 'details';
     app.effectiveContext = {
       conversation_id: 'conv-b1', branch_id: 'branch-1', measure: 'assembled', source: 'unavailable',
-      bytes: 0, cap_bytes: 98_304, live_messages: 0, archived_messages: 0,
+      bytes: 0, cap_bytes: 98_304, max_message_bytes: 256 * 1024, live_messages: 0, archived_messages: 0,
       background_branch_id: null, background_messages: 0, summary_version: null,
       summary_through_message_id: null, dream: null
     };

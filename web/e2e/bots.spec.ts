@@ -625,7 +625,7 @@ test('a bot discloses the memory its prompt carried and charges its memory work'
   const settingsRow = page.locator(`.bot-settings-row[data-bot-id="${bot.id}"]`);
   await expect(settingsRow).toBeVisible();
   const memoryWork = settingsRow.locator('.bot-budget-memory');
-  await expect(memoryWork).toContainText('Memory work:');
+  await expect(memoryWork).toContainText('Background memory work:');
   await expect(memoryWork).toContainText('Already included above.');
   // Frame the usage lines, not the row header, so the evidence shows the
   // memory-work share beside today's total.
