@@ -69,7 +69,7 @@ pub use portable::{
     PortableTaskItem, TaskGroupArchive,
 };
 
-pub const SCHEMA_VERSION: i64 = 56;
+pub const SCHEMA_VERSION: i64 = 60;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -14104,6 +14104,30 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
                 "../migrations/0056_archived_message_prefix.sql"
             ))?;
             migrated = 56;
+        }
+        if migrated == 56 {
+            transaction.execute_batch(include_str!(
+                "../migrations/0057_delegation_budgets.sql"
+            ))?;
+            migrated = 57;
+        }
+        if migrated == 57 {
+            transaction.execute_batch(include_str!(
+                "../migrations/0058_agent_tools_mode.sql"
+            ))?;
+            migrated = 58;
+        }
+        if migrated == 58 {
+            transaction.execute_batch(include_str!(
+                "../migrations/0059_agent_workspace_mode.sql"
+            ))?;
+            migrated = 59;
+        }
+        if migrated == 59 {
+            transaction.execute_batch(include_str!(
+                "../migrations/0060_bot_wake_supervision.sql"
+            ))?;
+            migrated = 60;
         }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
