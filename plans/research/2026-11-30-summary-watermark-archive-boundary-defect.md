@@ -116,6 +116,15 @@ That is the loop: the memory worker pushes the watermark to the tip of the
 branch, which empties the compaction's measurement window, which stops the
 compaction, which is the only thing that would archive.
 
+A watermark match is not text provenance. `a2634c05` holds a compaction
+digest — headed "Compacted conversation turns:" — *and* a watermark that
+matches a memory job, because the compaction's first pass and the extraction
+captured the same branch tip at the same moment. Classifying the seven rows by
+text rather than by watermark: **2** hold a compaction digest (`8b14f656` at
+version 18 and `a2634c05` at version 1), **4** hold the extraction's prose
+with a job-matching watermark, and **1** (`08703e90`) holds prose whose writer
+is unattributed.
+
 The `8b14f656` row is a different writer and is dated. Its summary is 789
 bytes, headed `Compacted conversation turns:`, and begins with the branch's
 *first* visible turn ("Hello — I'm your new bot, Eggbot for now…"); `summary`

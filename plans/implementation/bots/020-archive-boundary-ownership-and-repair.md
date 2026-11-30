@@ -115,8 +115,11 @@ Invariants:
 Non-goals:
 
 - Resolving the conflict where the memory worker and the compaction write
-  summary text to the same row. That conflict predates this plan and is
-  recorded, not fixed here.
+  summary text to the same row. That conflict predates this plan and is owned
+  by [Bots M021](021-summary-writer-ownership.md), which is blocked on
+  [ADR-0035](../../adrs/ADR-0035-summary-writer-ownership.md). This plan only
+  stops the extraction from moving the boundary; it does not stop it from
+  writing text.
 - Giving the memory worker's summary a coverage watermark of its own. ADR-0034
   alternative B (a second column, schema 57) is the shape for that, and it is
   deferred.
@@ -155,9 +158,18 @@ Change the two non-archiving summary writers so that they cannot move the
 watermark, and make the store's rule explicit at the write site rather than by
 convention. An existing watermark is left exactly as it is; a missing watermark
 is not created by a non-archiving write; a non-archiving write may not lower
-one. Independently verifiable: a store test asserts that a non-archiving
-write leaves `through_message_id`, `version` and `previous_summary`
-untouched, and that a write to a row without a watermark does not create one.
+one. A non-archiving write may still install summary text and may still
+increment `version`; what it may not do is move, create or lower the
+watermark. Two store surfaces are settled in the same pass:
+`upsert_conversation_summary` (which also skips the `previous_summary`
+rotation, so `summary` and `previous_summary` can be identical) is brought
+under the same rule or retired, and the doc comment on
+`archive_branch_through` — which claims an owner-requested close that does not
+exist — is corrected to match its one caller, a test.
+Independently verifiable: a store test asserts that a non-archiving
+write leaves `through_message_id` and `previous_summary` untouched, that a
+write to a row without a watermark does not create one, and that a write to a
+row with a watermark is refused.
 
 **WP2 — close an already-covered prefix (compaction).**
 Extend `compact_branch_inner` so that a branch whose watermark covers
@@ -167,6 +179,19 @@ normal compaction (8 visible turns / 64 KiB), so the owner's own turns stay
 live, and it must reuse the existing per-branch lock and the atomic
 summary/archive writer. It must not write a new summary when there is nothing
 new to summarize — the repair closes a prefix, it does not re-summarize it.
+The prefix to close is computed exactly: the live rows at or before the
+watermark's position in the branch, minus the keep-tail. A watermark that is
+not on the branch is skipped and logged, one bad row does not stall the pass,
+and the repair is idempotent — a second pass archives nothing.
+Closing up to the current watermark never archives a turn the installed
+summary does not represent. Both writers install the text and the watermark in
+the same transaction — the compaction digests exactly the prefix it closes and
+sets the watermark to that prefix's last message, and the extraction's note
+covers the conversation up to the watermark it sets — so the installed text
+always covers at least up to the installed watermark, in every writer and in
+every row. That alignment is a property of the write site, not something a
+per-row repair can check, so it is held by tests rather than by a per-row
+rule.
 Independently verifiable: a server test reproduces the live shape (a watermark
 moved by a non-archiving writer, then a maintenance pass) and asserts the
 covered prefix is archived, the live read drops to the keep-tail, and no
