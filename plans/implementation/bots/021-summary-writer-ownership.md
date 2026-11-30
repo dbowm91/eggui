@@ -1,11 +1,9 @@
 # Bots M021 — Summary writer ownership
 
-Status: **blocked** on [ADR-0035](../../adrs/ADR-0035-summary-writer-ownership.md)
-(**proposed, not accepted**) and on [Bots M020](../../implementation/bots/020-archive-boundary-ownership-and-repair.md)
-(**blocked** on [ADR-0034](../../adrs/ADR-0034-summary-watermark-owns-the-archive-boundary.md),
-also proposed). An ADR is not self-accepted, so this plan authorizes no
-implementation until the owner accepts ADR-0035 and Bots M020 closes. No
-schema.
+Status: **in progress** on [ADR-0035](../../adrs/ADR-0035-summary-writer-ownership.md)
+(**accepted** 2026-11-30 by owner direction) and on [Bots M020](../../implementation/bots/020-archive-boundary-ownership-and-repair.md)
+(**in progress** on [ADR-0034](../../adrs/ADR-0034-summary-watermark-owns-the-archive-boundary.md),
+accepted). No schema.
 Repository baseline `8d6a202`, schema 56.
 Source roadmap: [bots-roadmap](../../subsystems/bots-roadmap.md).
 Applicable decisions: [ADR-0032](../../adrs/ADR-0032-autonomous-context-continuity-and-background-dreams.md)

@@ -1,8 +1,7 @@
 # Bots M020 — Archive boundary ownership and repair
 
-Status: **blocked** on [ADR-0034](../../adrs/ADR-0034-summary-watermark-owns-the-archive-boundary.md)
-(**proposed, not accepted**). An ADR is not self-accepted, so this plan
-authorizes no implementation until the owner accepts it. No schema.
+Status: **in progress** on [ADR-0034](../../adrs/ADR-0034-summary-watermark-owns-the-archive-boundary.md)
+(**accepted** 2026-11-30 by owner direction). No schema.
 Repository baseline `ab19bbb`, schema 56.
 Source roadmap: [bots-roadmap](../../subsystems/bots-roadmap.md).
 Applicable decisions: [ADR-0032](../../adrs/ADR-0032-autonomous-context-continuity-and-background-dreams.md)

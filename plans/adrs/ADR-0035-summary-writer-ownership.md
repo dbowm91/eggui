@@ -1,9 +1,11 @@
 # ADR-0035 — One owner per continuity slot: the compaction owns the conversation summary
 
-Status: **proposed**, 2026-11-30. **Not accepted.** An ADR is not
-self-accepted: it authorizes no implementation until the owner accepts it. It
-is written because the decision is durable and settles who owns a canonical
-continuity row.
+Status: **accepted**, 2026-11-30. Accepted by owner direction on 2026-11-30; it
+authorizes [Bots M021](../implementation/bots/021-summary-writer-ownership.md),
+and only after [Bots M020](../implementation/bots/020-archive-boundary-ownership-and-repair.md)
+closes. It does **not** authorize a schema change, a second summary slot, or
+composing the extraction's note as a second prompt section. The decision is
+durable and settles who owns a canonical continuity row.
 
 Related: [ADR-0034](ADR-0034-summary-watermark-owns-the-archive-boundary.md)
 (the archive boundary), [ADR-0027](ADR-0027-agent-memory-retention-and-autonomous-writes.md)

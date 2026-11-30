@@ -1,10 +1,12 @@
 # ADR-0034 — The summary watermark owns the archive boundary
 
-Status: **proposed**, 2026-11-30. **Not accepted.** An ADR is not
-self-accepted: it authorizes no implementation until the owner accepts it. It
-is written because the decision is durable and touches canonical message
-storage — the archive marker is part of the stored state of a message, and the
-watermark is the field that decides which stored messages the product shows.
+Status: **accepted**, 2026-11-30. Accepted by owner direction on 2026-11-30; it
+authorizes [Bots M020](../implementation/bots/020-archive-boundary-ownership-and-repair.md).
+It does **not** authorize deleting or rewriting a message, changing the SQL
+schema, or adding a second summary column. The decision is durable and touches
+canonical message storage: the archive marker is part of the stored state of a
+message, and the watermark is the field that decides which stored messages the
+product shows.
 
 Related: [ADR-0032](ADR-0032-autonomous-context-continuity-and-background-dreams.md)
 (closed-prefix compaction), [ADR-0027](ADR-0027-agent-memory-retention-and-autonomous-writes.md)
@@ -152,7 +154,7 @@ decision implicit in every future writer.
 
 - **Bots**: the compaction pass, the memory extraction worker, the bot
   context composition. [Bots M020](../implementation/bots/020-archive-boundary-ownership-and-repair.md)
-  implements this ADR and is blocked until it is accepted.
+  implements this ADR.
 - **Persistence**: the three summary writers and the archive prefix writer.
 - **Memory and privacy**: the extraction worker's summary write.
 - **Local operations**: portable format 11 export and import, unchanged in
