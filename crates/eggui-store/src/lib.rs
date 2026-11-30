@@ -8422,18 +8422,25 @@ impl Store {
         .await
     }
 
-    /// Bots M020: close a prefix the watermark claims but never archived, and
-    /// move the watermark to the end of the archived prefix.
+    /// Bots M020: realign the boundary with the archived prefix.
     ///
-    /// The archive marker and the watermark commit in one transaction, so the
+    /// `archive_through` is the last message of the prefix to archive, and
+    /// `watermark` is the end of the archived prefix the row may claim. When
+    /// the store archives through a message, that message is the end of the
+    /// prefix it just closed. When it archives nothing, the watermark must
+    /// already be an archived message of the branch, so the operation never
+    /// creates a claim the archive does not support.
+    ///
+    /// The archive marker and the boundary commit in one transaction, so the
     /// boundary the row advertises is the boundary the store holds. The
     /// installed summary text is not rewritten and the version does not move:
     /// the repair closes a prefix, it does not re-summarize it.
-    pub async fn close_covered_prefix(
+    pub async fn realign_covered_prefix(
         &self,
         conversation_id: String,
         branch_id: String,
-        through_message_id: String,
+        archive_through: Option<String>,
+        watermark: String,
     ) -> Result<i64, StoreError> {
         self.call(move |connection| {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -8448,22 +8455,37 @@ impl Store {
                 transaction.commit()?;
                 return Ok(0);
             };
-            let archived = Self::archive_prefix(
-                &transaction,
-                &conversation_id,
-                &branch_id,
-                &through_message_id,
-                now_ms(),
-            )?;
+            if archive_through.is_none() {
+                let archived: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM messages WHERE id=?1 AND conversation_id=?2 AND branch_id=?3 AND archived_at_ms IS NOT NULL)",
+                    params![watermark, conversation_id, branch_id],
+                    |row| row.get(0),
+                )?;
+                if !archived {
+                    return Err(StoreError(
+                        "The boundary must be an archived message of this branch.".into(),
+                    ));
+                }
+            }
+            let archived = match archive_through.as_deref() {
+                Some(through) => Self::archive_prefix(
+                    &transaction,
+                    &conversation_id,
+                    &branch_id,
+                    through,
+                    now_ms(),
+                )?,
+                None => 0,
+            };
             transaction.execute(
                 "UPDATE conversation_summaries SET through_message_id=?3 WHERE conversation_id=?1 AND branch_id=?2",
-                params![conversation_id, branch_id, through_message_id],
+                params![conversation_id, branch_id, watermark],
             )?;
             agent_memory::upsert_conversation_node(
                 &transaction,
                 &conversation_id,
                 &branch_id,
-                Some(through_message_id.as_str()),
+                Some(watermark.as_str()),
                 "Conversation summary",
                 existing.summary.as_str(),
                 now_ms(),
@@ -29715,7 +29737,12 @@ mod tests {
         }
 
         let archived = store
-            .close_covered_prefix(conversation.id.clone(), branch_id.clone(), tip.clone())
+            .realign_covered_prefix(
+                conversation.id.clone(),
+                branch_id.clone(),
+                Some(tip.clone()),
+                tip.clone(),
+            )
             .await
             .unwrap();
         assert_eq!(archived, 1, "the claimed message is archived");
@@ -29735,7 +29762,12 @@ mod tests {
         );
         assert_eq!(after.version, seeded.version);
         let again = store
-            .close_covered_prefix(conversation.id.clone(), branch_id.clone(), tip.clone())
+            .realign_covered_prefix(
+                conversation.id.clone(),
+                branch_id.clone(),
+                Some(tip.clone()),
+                tip.clone(),
+            )
             .await
             .unwrap();
         assert_eq!(again, 0, "the repair is idempotent");

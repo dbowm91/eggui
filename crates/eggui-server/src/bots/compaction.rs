@@ -161,9 +161,14 @@ pub(crate) async fn compact_branch(
 /// The keep-tail policy is the compaction's own: the newest visible turns stay
 /// live, so the owner's own turns are never hidden and the branch still shows
 /// its recent conversation. The prefix that can be closed is the claimed
-/// prefix minus that keep-tail. When nothing can be closed the watermark is
-/// left exactly as it is: the claim stays visible in the store and the repair
-/// is a no-op, so a second pass archives nothing either.
+/// prefix minus that keep-tail.
+///
+/// When the claimed prefix is inside the keep-tail there is nothing to close.
+/// The boundary is then realigned to the end of the already archived prefix,
+/// so the claim is honest and the turns a stolen boundary had hidden return
+/// to the context. A branch that was never compacted has no archived prefix,
+/// and its summary already covers those turns, so its boundary is left where
+/// it is.
 ///
 /// Returns the branch and its summary as they are after the repair.
 async fn close_claimed_prefix(
@@ -211,42 +216,79 @@ async fn close_claimed_prefix(
     };
     let closed = &claimed[..keep_start];
     let Some(last) = closed.last() else {
-        // The whole claimed prefix is the keep-tail. The owner's own turns
-        // stay live, so the watermark is left where it is.
-        tracing::info!(
-            conversation_id,
-            branch_id,
-            "the covered prefix is inside the keep tail; nothing to close"
-        );
-        return Some((detail, summary));
-    };
-    match state
-        .store
-        .close_covered_prefix(
-            conversation_id.to_owned(),
-            branch_id.to_owned(),
-            last.id.clone(),
-        )
-        .await
-    {
-        Ok(archived) => {
+        // The whole claimed prefix is the keep-tail: the owner's own turns
+        // stay live, so nothing can be closed. The boundary is realigned to
+        // the end of the archived prefix instead.
+        let Some(archived_tip) = detail
+            .messages
+            .first()
+            .and_then(|message| message.parent_id.clone())
+        else {
             tracing::info!(
                 conversation_id,
                 branch_id,
-                archived,
-                "closed a covered prefix the watermark had claimed"
+                "the covered prefix is inside the keep tail and the branch has no archived prefix"
             );
-        }
-        Err(_) => {
+            return Some((detail, summary));
+        };
+        if state
+            .store
+            .realign_covered_prefix(
+                conversation_id.to_owned(),
+                branch_id.to_owned(),
+                None,
+                archived_tip,
+            )
+            .await
+            .is_err()
+        {
             tracing::warn!(
                 conversation_id,
                 branch_id,
-                "the covered prefix could not be closed"
+                "the covered prefix could not be realigned"
             );
             return Some((detail, summary));
         }
+        tracing::info!(
+            conversation_id,
+            branch_id,
+            "realigned a boundary that claimed more than the archive held"
+        );
+        return reread_branch(state, conversation_id, branch_id).await;
+    };
+    if state
+        .store
+        .realign_covered_prefix(
+            conversation_id.to_owned(),
+            branch_id.to_owned(),
+            Some(last.id.clone()),
+            last.id.clone(),
+        )
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            conversation_id,
+            branch_id,
+            "the covered prefix could not be closed"
+        );
+        return Some((detail, summary));
     }
+    tracing::info!(
+        conversation_id,
+        branch_id,
+        "closed a covered prefix the watermark had claimed"
+    );
     // The archived rows leave the live branch, so it is read again.
+    reread_branch(state, conversation_id, branch_id).await
+}
+
+/// Read a branch and its summary again, after a repair changed them.
+async fn reread_branch(
+    state: &AppState,
+    conversation_id: &str,
+    branch_id: &str,
+) -> Option<(ConversationDetail, Option<ConversationSummaryRecord>)> {
     let detail = state
         .store
         .get_conversation_branch(conversation_id.to_owned(), branch_id.to_owned())
@@ -1290,7 +1332,10 @@ mod tests {
             .messages
             .len();
         let expected_closed = live_before - COMPACTION_KEEP_VISIBLE_MESSAGES;
-        assert!(expected_closed > 0, "the branch holds more than the keep tail");
+        assert!(
+            expected_closed > 0,
+            "the branch holds more than the keep tail"
+        );
         // The tail is below both thresholds, so no compaction would run.
         assert!(
             compact_bot(&state, &bot).await.is_none(),
@@ -1339,6 +1384,68 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(archived_again as usize, expected_closed);
+    }
+
+    /// Bots M020: when the claimed prefix is inside the keep-tail there is
+    /// nothing to close, so the boundary is realigned to the end of the
+    /// archived prefix. The turns a stolen boundary had hidden return to the
+    /// context and the claim is honest again.
+    #[tokio::test]
+    async fn a_stolen_boundary_is_realigned_to_the_archived_prefix() {
+        let (_directory, state, bot, branch_id) = fixture("Ada").await;
+        append_messages(
+            &state.store,
+            &bot.conversation_id,
+            &branch_id,
+            COMPACTION_MESSAGE_THRESHOLD + 1,
+            "A stored turn.",
+        );
+        let update = compact_bot(&state, &bot)
+            .await
+            .expect("the compaction runs");
+        let SummaryUpdate::Written(compacted) = update else {
+            panic!("the compaction writes a summary: {update:?}");
+        };
+        let boundary = compacted.through_message_id.clone().unwrap();
+        let (_, archived_before) = state
+            .store
+            .conversation_message_counts(bot.conversation_id.clone(), branch_id.clone())
+            .await
+            .unwrap();
+        // The legacy shape: a non-archiving writer moved the boundary to the
+        // branch tip without archiving anything.
+        let connection = test_connection(&state.store);
+        connection
+            .execute(
+                "UPDATE conversation_summaries SET through_message_id=(SELECT tip_message_id FROM branches WHERE id=?1) WHERE conversation_id=?2 AND branch_id=?1",
+                rusqlite::params![branch_id, bot.conversation_id],
+            )
+            .unwrap();
+        assert!(compact_bot(&state, &bot).await.is_none());
+        let after = state
+            .store
+            .conversation_summary(bot.conversation_id.clone(), branch_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after.through_message_id.as_deref(),
+            Some(boundary.as_str()),
+            "the boundary is the end of the archived prefix"
+        );
+        assert_eq!(
+            after.summary, compacted.summary,
+            "the repair does not rewrite the summary"
+        );
+        let (_, archived_after) = state
+            .store
+            .conversation_message_counts(bot.conversation_id.clone(), branch_id.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            archived_after, archived_before,
+            "the realign archives nothing new"
+        );
     }
 
     /// Bots M020 / M021: after any sequence of writers the boundary the row
