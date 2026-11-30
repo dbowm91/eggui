@@ -1,9 +1,8 @@
 # ADR-0033 — Portable export format 11: summaries and archived prefixes
 
-Status: **proposed**, 2026-11-30. **Not accepted.** Until the owner accepts it,
-this ADR authorizes no implementation. It records the decision the Local Ops M002
-plan depends on. It does not authorize deleting or rewriting a message, changing
-the SQL schema, or exporting wakes, usage, grants or approvals.
+Status: **accepted**, 2026-11-30. Accepted by owner direction on 2026-11-30; it
+authorizes Local Ops M002. It does **not** authorize deleting or rewriting a
+message, changing the SQL schema, or exporting wakes, usage, grants or approvals.
 
 Related: [ADR-0028](ADR-0028-portable-export-format-8.md) (portable export),
 [ADR-0032](ADR-0032-autonomous-context-continuity-and-background-dreams.md)

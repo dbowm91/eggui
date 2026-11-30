@@ -1,11 +1,10 @@
 # Local Ops M002 — Portable format 11: summaries and archived prefixes
 
-Status: **blocked** on [ADR-0033](../../adrs/ADR-0033-portable-export-format-11.md)
-acceptance (proposed). No schema. Repository baseline `546f1d4`, schema 56.
+Status: **ready**. No schema. Repository baseline `546f1d4`, schema 56.
 Source roadmap: [local-ops-roadmap](../../subsystems/local-ops-roadmap.md).
 Applicable decisions: [ADR-0028](../../adrs/ADR-0028-portable-export-format-8.md)
 (portable export), [ADR-0033](../../adrs/ADR-0033-portable-export-format-11.md)
-(proposed). Related: [Bots M016](../bots/016-closed-prefix-compaction.md),
+(accepted). Related: [Bots M016](../bots/016-closed-prefix-compaction.md),
 [Bots M019](../bots/019-metered-model-assisted-summary.md).
 Research: [2026-11-30 known-limit remediation](../../research/2026-11-30-known-limit-remediation.md).
 Primary class: capability.
