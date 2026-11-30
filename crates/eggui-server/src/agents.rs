@@ -5432,6 +5432,124 @@ mod tests {
         assert!(unverified.contains("[unverified]"));
     }
 
+    /// A009 acceptance 6: every agent context states its own budget, today's
+    /// spend and the amount left, for a main, a lead and a subagent.
+    #[tokio::test]
+    async fn every_agent_context_states_budget_spend_and_remaining() {
+        let directory = tempfile::tempdir().unwrap();
+        let providers =
+            eggui_integrations::ProviderManager::open(directory.path().join("providers.toml"))
+                .await
+                .unwrap();
+        let store = eggui_store::Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let bot = store
+            .create_bot(Some("Budget context".into()))
+            .await
+            .unwrap();
+        let root = root_for_bot(&store, &bot.id).await;
+        store
+            .update_agent(
+                root.id.clone(),
+                AgentPatch {
+                    slot_budget: Some(2),
+                    daily_token_budget: Some(1_000_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let delegated = store
+            .delegate_agent(
+                root.id.clone(),
+                eggui_store::DelegateAgent {
+                    kind: "lead".into(),
+                    lifetime: "persistent".into(),
+                    title: "Context lead".into(),
+                    goal: "Read its own budget line".into(),
+                    acceptance: "The line states the three facts".into(),
+                    tools: vec![],
+                    slot_budget: 1,
+                    budget_tokens: Some(300_000),
+                    budget_percent: None,
+                    deadline_ms: None,
+                    group_id: None,
+                    item_id: None,
+                    idempotency_key: "context-budget-lead".into(),
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let lead = store
+            .get_agent(delegated.agent_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let subagent = store
+            .create_agent(NewAgent {
+                kind: "subagent".into(),
+                parent_agent_id: lead.id.clone(),
+                lifetime: "persistent".into(),
+                name: "Context subagent".into(),
+                instructions: None,
+                slot_budget: 0,
+                daily_token_budget: 250_000,
+                model_connection_id: None,
+                model_id: None,
+            })
+            .await
+            .unwrap();
+        // 1,500 tokens of real usage on the lead, written the way the charge
+        // path writes it so the line reports a non-zero spend.
+        let connection = rusqlite::Connection::open(store.path()).unwrap();
+        // The fixture names a run and item that do not exist; the row is only
+        // read by the spend sum, so the foreign keys are relaxed here.
+        connection
+            .pragma_update(None, "foreign_keys", "OFF")
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO agent_usage_calls(run_id,call_index,item_id,agent_id,root_agent_id,group_id,work_source,day,input_tokens,output_tokens,cached_tokens,usage_source,created_at_ms) VALUES('context-budget-run',1,'context-budget-item',?1,?2,NULL,'run',strftime('%Y-%m-%d','now','localtime'),1000,500,0,'provider',?3)",
+                rusqlite::params![lead.id, root.id, super::super::now_ms()],
+            )
+            .unwrap();
+        drop(connection);
+        let state = super::super::AppState::new("127.0.0.1:1", providers, store.clone());
+        // The root's allowance comes from its bot, so each case reads the
+        // budget the record actually holds rather than a fixture constant.
+        let cases = [
+            (root.clone(), 1_500_i64),
+            (lead.clone(), 1_500),
+            (subagent.clone(), 0),
+        ];
+        for (agent, spent) in cases {
+            let budget = agent.daily_token_budget;
+            let context = build_agent_context(&state, &agent, MemoryWriteMode::None).await;
+            assert!(
+                context.contains(&format!("Daily token budget: {budget} tokens")),
+                "{} states its own budget: {context}",
+                agent.kind
+            );
+            assert!(
+                context.contains(&format!("Spent today: {spent} tokens")),
+                "{} states the tree spend: {context}",
+                agent.kind
+            );
+            assert!(
+                context.contains(&format!("Remaining: {} tokens", budget - spent)),
+                "{} states what is left: {context}",
+                agent.kind
+            );
+            assert!(
+                context.contains("request_budget"),
+                "{} is told how to ask upward: {context}",
+                agent.kind
+            );
+        }
+    }
+
     #[tokio::test]
     async fn agent_routes_enforce_host_and_origin_admission() {
         let (_directory, _store, router) = harness().await;
