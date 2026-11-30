@@ -65,6 +65,37 @@ pub(crate) async fn maintain(state: &AppState) {
             memory_harness_development::maintain(state, &bot).await;
         }
     }
+    // Bots M023: repair active delegated work that has no live or queued wake.
+    // The store performs the work/open-wake/episode checks in one transaction.
+    let now = now_ms();
+    let zone = budget::LocalDay::for_state(state).await;
+    let (day_start_ms, day_end_ms) = zone.day_bounds_ms(now);
+    let mut enqueued = false;
+    if let Ok(bots) = state.store.list_bots().await {
+        for bot in bots.into_iter().filter(|bot| bot.state == "active") {
+            let budget_available = budget::current_budget(state, &bot.id, now)
+                .await
+                .is_some_and(|budget| budget.remaining_today > 0 && !budget.budget_paused);
+            if matches!(
+                state
+                    .store
+                    .enqueue_stalled_bot_wake(
+                        bot.id,
+                        now,
+                        day_start_ms,
+                        day_end_ms,
+                        budget_available,
+                    )
+                    .await,
+                Ok(Some(_))
+            ) {
+                enqueued = true;
+            }
+        }
+    }
+    if enqueued {
+        state.workspace_notify.notify_waiters();
+    }
 }
 
 fn bot_not_found() -> Response {
@@ -3527,9 +3558,28 @@ mod tests {
             .expect("the owner run records the model");
         assert_eq!(binding.model_connection_id, connection.id);
         assert_eq!(binding.model_id, "fixture-model");
-        let settled = state.store.get_bot_wake(wake.id).await.unwrap().unwrap();
+        let settled = state
+            .store
+            .get_bot_wake(wake.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(settled.state, "cancelled");
         assert_eq!(settled.error_code.as_deref(), Some("owner"));
+        let history = state
+            .store
+            .list_bot_wakes(bot.id.clone(), 10)
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 2);
+        let successor = history
+            .iter()
+            .find(|candidate| candidate.id != wake.id)
+            .expect("owner preemption re-arms the displaced wake");
+        assert_eq!(successor.state, "queued");
+        assert_eq!(successor.trigger, "timer");
+        assert!(successor.reason.starts_with("owner-rearmed:"));
+        assert!(successor.scheduled_for_ms >= wake.scheduled_for_ms);
         assert_eq!(
             state
                 .store
@@ -3541,6 +3591,123 @@ mod tests {
             0,
             "the owner's turn resets the no-progress streak"
         );
+    }
+
+    #[tokio::test]
+    async fn maintain_enqueues_one_wake_for_live_delegated_work_without_an_open_wake() {
+        let (_directory, state) = test_state().await;
+        let bot = state
+            .store
+            .create_bot(Some("Stalled".into()))
+            .await
+            .unwrap();
+        let connection_id = fixture_connection(&state, "fixture").await;
+        state
+            .store
+            .set_bot_model_binding(bot.id.clone(), connection_id, "fixture-model".into())
+            .await
+            .unwrap();
+        let connection = rusqlite::Connection::open(state.store.path()).unwrap();
+        connection
+            .execute(
+                "UPDATE bots SET last_dream_at_ms=?2 WHERE id=?1",
+                rusqlite::params![bot.id, now_ms()],
+            )
+            .unwrap();
+        let root = state
+            .store
+            .get_agent_for_conversation(bot.conversation_id.clone())
+            .await
+            .unwrap()
+            .expect("the bot has a root agent");
+        state
+            .store
+            .update_agent(
+                root.id.clone(),
+                eggui_store::AgentPatch {
+                    slot_budget: Some(2),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let lead = state
+            .store
+            .create_agent(eggui_store::NewAgent {
+                kind: "lead".into(),
+                parent_agent_id: root.id,
+                lifetime: "persistent".into(),
+                name: "Stalled lead".into(),
+                instructions: None,
+                slot_budget: 1,
+                daily_token_budget: 5_000,
+                model_connection_id: None,
+                model_id: None,
+            })
+            .await
+            .unwrap();
+        let group = state
+            .store
+            .create_task_group(eggui_store::NewTaskGroup {
+                id: None,
+                lead_agent_id: lead.id.clone(),
+                parent_group_id: None,
+                title: "Active work".into(),
+                goal: "Complete the delegated work".into(),
+                priority: 3,
+                budget_tokens: 1_000,
+                deadline_ms: None,
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .transition_task_group(group.id.clone(), "active".into())
+            .await
+            .unwrap();
+        let item = state
+            .store
+            .create_task_item(
+                group.id,
+                eggui_store::NewTaskItem {
+                    id: None,
+                    parent_item_id: None,
+                    title: "Queued work".into(),
+                    goal: "Make the work resumable".into(),
+                    acceptance: "A wake is queued".into(),
+                    assignee_agent_id: Some(lead.id),
+                    budget_tokens: 500,
+                    deadline_ms: None,
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .store
+            .patch_task_item(
+                item.id,
+                eggui_store::TaskItemPatch {
+                    state: Some("queued".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .expect("the task item is queued");
+
+        maintain(&state).await;
+        let first = state
+            .store
+            .list_bot_wakes(bot.id.clone(), 10)
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].trigger, "task");
+        assert!(first[0].reason.starts_with("stall:"));
+
+        maintain(&state).await;
+        let second = state.store.list_bot_wakes(bot.id, 10).await.unwrap();
+        assert_eq!(second.len(), 1, "an unchanged stall episode is idempotent");
     }
 
     #[tokio::test]
