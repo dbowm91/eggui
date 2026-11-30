@@ -1,7 +1,8 @@
 # Bots M020 — Archive boundary ownership and repair
 
-Status: **in progress** on [ADR-0034](../../adrs/ADR-0034-summary-watermark-owns-the-archive-boundary.md)
-(**accepted** 2026-11-30 by owner direction). No schema.
+Status: **conditionally closed** on [ADR-0034](../../adrs/ADR-0034-summary-watermark-owns-the-archive-boundary.md)
+(**accepted** 2026-11-30 by owner direction). No schema. See the
+[closure record](../../closure/bots/020-status.md).
 Repository baseline `ab19bbb`, schema 56.
 Source roadmap: [bots-roadmap](../../subsystems/bots-roadmap.md).
 Applicable decisions: [ADR-0032](../../adrs/ADR-0032-autonomous-context-continuity-and-background-dreams.md)

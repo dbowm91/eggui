@@ -362,9 +362,9 @@ the memory worker has pushed that watermark to the branch tip. A product change
 is needed: one writer owns the boundary, and the maintenance pass closes an
 already-covered prefix independently of the tail threshold. See
 [ADR-0034](../adrs/ADR-0034-summary-watermark-owns-the-archive-boundary.md)
-(proposed, not accepted),
+(accepted 2026-11-30),
 [Bots M020](../implementation/bots/020-archive-boundary-ownership-and-repair.md)
-(blocked on that ADR) and the
+(conditionally closed) and the
 [research note](2026-11-30-summary-watermark-archive-boundary-defect.md).
 
 ---

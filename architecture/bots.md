@@ -1034,3 +1034,28 @@ under `work_source='maintenance'`, including on failed calls; absent counters ar
 recorded as unmetered. Ordinary chats, agent branches and background branches
 stay on the deterministic path. See [Bots M018](../plans/implementation/bots/018-visible-archive-boundary-and-admission.md)
 and [Bots M019](../plans/implementation/bots/019-metered-model-assisted-summary.md).
+
+## One owner for the summary row (Bots M020/M021)
+
+`conversation_summaries` holds one row per conversation and branch, and that row
+now has one owner. The watermark `through_message_id` is the archive boundary:
+everything up to it is archived, and only the archiving compaction writer may
+create, move or lower it. A non-archiving write may install summary text on a
+row no compaction has claimed, and it may never create, move or lower a
+watermark; on a claimed row the write is refused and counted, so the
+compaction's rolling summary survives an extraction. The third writer, which
+moved the watermark without archiving, is gone, and the store enforces the rule
+at the write site rather than by convention.
+
+The maintenance pass closes a prefix that a watermark claims but the store never
+archived, independently of the tail threshold: the claimed prefix minus the M018
+keep-tail is archived, and the boundary moves to the end of the archived prefix.
+The repair rewrites neither the summary text nor its version. When the claimed
+prefix is the keep-tail itself there is nothing to close, and the boundary is
+realigned with the archived prefix instead; a branch that was never compacted
+keeps its boundary, because its summary already covers those turns.
+
+See [ADR-0034](../plans/adrs/ADR-0034-summary-watermark-owns-the-archive-boundary.md),
+[ADR-0035](../plans/adrs/ADR-0035-summary-writer-ownership.md),
+[Bots M020](../plans/implementation/bots/020-archive-boundary-ownership-and-repair.md)
+and [Bots M021](../plans/implementation/bots/021-summary-writer-ownership.md).

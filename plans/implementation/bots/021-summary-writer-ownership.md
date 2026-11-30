@@ -1,9 +1,9 @@
 # Bots M021 — Summary writer ownership
 
-Status: **in progress** on [ADR-0035](../../adrs/ADR-0035-summary-writer-ownership.md)
+Status: **closed** on [ADR-0035](../../adrs/ADR-0035-summary-writer-ownership.md)
 (**accepted** 2026-11-30 by owner direction) and on [Bots M020](../../implementation/bots/020-archive-boundary-ownership-and-repair.md)
-(**in progress** on [ADR-0034](../../adrs/ADR-0034-summary-watermark-owns-the-archive-boundary.md),
-accepted). No schema.
+(**conditionally closed** on [ADR-0034](../../adrs/ADR-0034-summary-watermark-owns-the-archive-boundary.md),
+accepted). No schema. See the [closure record](../../closure/bots/021-status.md).
 Repository baseline `8d6a202`, schema 56.
 Source roadmap: [bots-roadmap](../../subsystems/bots-roadmap.md).
 Applicable decisions: [ADR-0032](../../adrs/ADR-0032-autonomous-context-continuity-and-background-dreams.md)
