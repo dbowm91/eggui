@@ -71,8 +71,8 @@ as `b02374e`. Baseline on the parent tree before any change is in parentheses.
 | `npm --prefix web run check` | 0 errors, 0 warnings. |
 
 The whole `eggui-server` suite was not run against this worktree in isolation. It is
-run on the integrated tree instead: 973 passed, 5 ignored, 0 failed at `f0775c7`,
-which contains the `b02374e` merge.
+run on the integrated tree instead: 975 passed, 5 ignored, 0 failed. The worktree
+numbers above exclude the A009 tests, so they are lower than the merged count.
 
 Node 22 is required for the web suite on this machine: `jsdom@30` pulls
 `undici@8`, which fails under the default Node 20 with
@@ -103,6 +103,15 @@ integrity_check` reports `ok`.
 - Existing tests changed deliberately: the restart test now expects the interrupted
   retry successor, and the owner-cancel test now expects the re-armed successor.
   Neither assertion was deleted.
+- The focused `bots::` gate was not sufficient for a change that widens a DTO.
+  Migration 60 added three bot columns, and
+  `client_api_group_wire_goldens_match_current_handler_json` in
+  `crates/eggui-server/src/main.rs` compares the `/api/v1/bots` handler JSON against
+  a golden that lives outside the `bots::` module, so a focused run could not see
+  it. The integrated suite failed on exactly that test; commit `acd31fa` carries the
+  three fields into the golden. The gate list in this plan is the reason it was
+  missed, and that is recorded rather than the gate being described as green on the
+  first try.
 
 ## Measured limits
 

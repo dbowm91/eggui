@@ -72,6 +72,12 @@ parentheses.
 | `npm --prefix web run test` (Node 22) | 104 files, 1,055 tests passed (baseline 1,054). |
 | `npm --prefix web run check` | 0 errors, 0 warnings. |
 
+Those are the worktree numbers at `be410d3`, which does not contain the Bots M023
+merge, so they do not include that plan's tests. The same commands on the merged
+tree report store **317**, server **975** passed with 5 ignored, and web **1,058**
+across 104 files, with formatting and Clippy clean. The merged tree is the number a
+reader can reproduce.
+
 Node 22 is required for the web suite on this machine: `jsdom@30` pulls
 `undici@8`, which fails to load under the default Node 20 with
 `Cannot read properties of undefined (reading 'bind')`. That is a pre-existing
@@ -111,6 +117,11 @@ the code `Store::open` runs. A separate test,
   unchanged-root assertion updated; the behaviour it asserts is unchanged.
 - The wire golden for `AgentTreeNode` now includes `budget_percent: null`. The
   expected JSON was updated deliberately; the field is additive.
+- The bot-list wire golden was red on the integrated tree until commit `acd31fa`,
+  which is the sibling Bots M023 defect recorded in its own closure record: its
+  three `wake_*` columns widened the bot DTO and its focused gate could not see the
+  golden outside the `bots::` module. It is fixed in this record's merged numbers,
+  and no part of it is A009's.
 
 ## Measured limits
 
