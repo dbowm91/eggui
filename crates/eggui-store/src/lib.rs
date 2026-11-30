@@ -14106,27 +14106,21 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
             migrated = 56;
         }
         if migrated == 56 {
-            transaction.execute_batch(include_str!(
-                "../migrations/0057_delegation_budgets.sql"
-            ))?;
+            transaction.execute_batch(include_str!("../migrations/0057_delegation_budgets.sql"))?;
             migrated = 57;
         }
         if migrated == 57 {
-            transaction.execute_batch(include_str!(
-                "../migrations/0058_agent_tools_mode.sql"
-            ))?;
+            transaction.execute_batch(include_str!("../migrations/0058_agent_tools_mode.sql"))?;
             migrated = 58;
         }
         if migrated == 58 {
-            transaction.execute_batch(include_str!(
-                "../migrations/0059_agent_workspace_mode.sql"
-            ))?;
+            transaction
+                .execute_batch(include_str!("../migrations/0059_agent_workspace_mode.sql"))?;
             migrated = 59;
         }
         if migrated == 59 {
-            transaction.execute_batch(include_str!(
-                "../migrations/0060_bot_wake_supervision.sql"
-            ))?;
+            transaction
+                .execute_batch(include_str!("../migrations/0060_bot_wake_supervision.sql"))?;
             migrated = 60;
         }
         if migrated != SCHEMA_VERSION {
