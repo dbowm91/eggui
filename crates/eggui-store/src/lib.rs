@@ -24,6 +24,7 @@ mod agents;
 mod bot_mcp;
 mod bot_memory_canary;
 mod bot_memory_maintenance;
+mod bot_wake_retry;
 mod memory_harness;
 pub mod memory_harness_config;
 mod memory_harness_development;
@@ -55,6 +56,7 @@ pub use bot_memory_canary::BotMemoryCanarySample;
 pub use bot_memory_maintenance::{
     BotMemoryEpisodeRecord, BotMemoryMaintenanceOutcome, EPISODE_ROLLUP_THRESHOLD,
 };
+pub use bot_wake_retry::{BOT_WAKE_MAX_AUTOMATIC_RETRIES, retryable_wake_error};
 pub use memory_harness::{BotMemoryHarness, MemoryHarnessProfile, MemoryHarnessRun};
 pub use memory_harness_config::{ConfigError, MemoryHarnessConfig};
 pub use memory_harness_development::{MemoryHarnessCandidate, MemoryHarnessEdit};
@@ -1165,6 +1167,15 @@ pub struct BotRecord {
     /// When the one owner notice for the current pause episode was written.
     #[serde(default)]
     pub dream_notice_at_ms: Option<i64>,
+    /// Bots M023: consecutive retryable wake failures since the last success.
+    #[serde(default)]
+    pub wake_consecutive_failures: i64,
+    /// Backoff instant for the next retry, or null while wake retries are paused.
+    #[serde(default)]
+    pub wake_paused_until_ms: Option<i64>,
+    /// Timestamp fence for the one owner notice in a wake-pause episode.
+    #[serde(default)]
+    pub wake_notice_at_ms: Option<i64>,
 }
 
 /// Memory M016: per-bot quotas and retention. A missing row means these
@@ -6700,6 +6711,141 @@ impl Store {
     }
 
     /// Recent wakes, newest first. `limit` is clamped to 1..=100 by the route.
+    /// Atomically schedule one task wake for an active bot whose live/queued
+    /// delegated work has no open wake. A durable `stall:` reason records the
+    /// episode; a later owner message, task update or productive wake advances it.
+    pub async fn enqueue_stalled_bot_wake(
+        &self,
+        bot_id: String,
+        now: i64,
+        day_start_ms: i64,
+        day_end_ms: i64,
+        budget_available: bool,
+    ) -> Result<Option<BotWakeRecord>, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if !budget_available {
+                transaction.commit()?;
+                return Ok(None);
+            }
+            let bot: Option<(String,i64,i64,Option<i64>,i64)> = transaction
+                .query_row(
+                    "SELECT state,budget_paused,wake_consecutive_failures,
+                            wake_paused_until_ms,wake_cap_per_day
+                     FROM bots WHERE id=?1",
+                    [&bot_id],
+                    |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+                )
+                .optional()?;
+            let Some((state,budget_paused,failures,paused_until,cap)) = bot else {
+                transaction.commit()?;
+                return Ok(None);
+            };
+            if state != "active"
+                || budget_paused != 0
+                || failures > BOT_WAKE_MAX_AUTOMATIC_RETRIES
+                || paused_until.is_some_and(|until| until > now)
+            {
+                transaction.commit()?;
+                return Ok(None);
+            }
+            let live_work: bool = transaction.query_row(
+                "WITH RECURSIVE bot_agents(id) AS (
+                     SELECT id FROM agents WHERE bot_id=?1
+                     UNION ALL
+                     SELECT child.id FROM agents child JOIN bot_agents parent
+                       ON child.parent_agent_id=parent.id
+                 )
+                 SELECT EXISTS(
+                     SELECT 1 FROM task_items i JOIN task_groups g ON g.id=i.group_id
+                     WHERE g.state='active' AND i.state IN ('queued','running')
+                       AND g.lead_agent_id IN (SELECT id FROM bot_agents)
+                 )",
+                [&bot_id],
+                |row| row.get::<_,i64>(0).map(|value|value!=0),
+            )?;
+            if !live_work {
+                transaction.commit()?;
+                return Ok(None);
+            }
+            let open: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_wakes
+                 WHERE bot_id=?1 AND state IN ('queued','claimed','running'))",
+                [&bot_id],
+                |row| row.get::<_,i64>(0).map(|value|value!=0),
+            )?;
+            if open {
+                transaction.commit()?;
+                return Ok(None);
+            }
+            let created_today: i64 = transaction.query_row(
+                "SELECT count(*) FROM bot_wakes
+                 WHERE bot_id=?1 AND created_at_ms>=?2 AND created_at_ms<?3",
+                params![bot_id,day_start_ms,day_end_ms],
+                |row| row.get(0),
+            )?;
+            if created_today >= cap {
+                transaction.commit()?;
+                return Ok(None);
+            }
+            let last_stall: Option<i64> = transaction.query_row(
+                "SELECT max(created_at_ms) FROM bot_wakes
+                 WHERE bot_id=?1 AND trigger='task' AND reason LIKE 'stall:%'",
+                [&bot_id],
+                |row| row.get(0),
+            )?;
+            if let Some(last_stall) = last_stall {
+                let moved: bool = transaction.query_row(
+                    "WITH RECURSIVE bot_agents(id) AS (
+                         SELECT id FROM agents WHERE bot_id=?1
+                         UNION ALL
+                         SELECT child.id FROM agents child JOIN bot_agents parent
+                           ON child.parent_agent_id=parent.id
+                     )
+                     SELECT
+                       EXISTS(SELECT 1 FROM task_items i JOIN task_groups g ON g.id=i.group_id
+                              WHERE g.lead_agent_id IN (SELECT id FROM bot_agents)
+                                AND i.updated_at_ms>?2)
+                       OR EXISTS(SELECT 1 FROM bots b JOIN conversations c ON c.id=b.conversation_id
+                                 JOIN messages m ON m.conversation_id=c.id
+                                   AND m.branch_id=c.selected_branch_id
+                                 WHERE b.id=?1 AND m.role='user' AND m.created_at_ms>?2
+                                   AND m.archived_at_ms IS NULL)
+                       OR EXISTS(SELECT 1 FROM bot_wakes w WHERE w.bot_id=?1
+                                 AND w.state='completed' AND w.productive=1
+                                 AND w.finished_at_ms>?2)",
+                    params![bot_id,last_stall],
+                    |row| row.get::<_,i64>(0).map(|value|value!=0),
+                )?;
+                if !moved {
+                    transaction.commit()?;
+                    return Ok(None);
+                }
+            }
+            let id = Uuid::new_v4().to_string();
+            let reason = format!("stall:{now}: Active delegated work has no open wake.");
+            transaction.execute(
+                "INSERT INTO bot_wakes(id,bot_id,trigger,reason,state,scheduled_for_ms,created_at_ms)
+                 VALUES(?1,?2,'task',?3,'queued',?4,?4)",
+                params![id,bot_id,reason,now],
+            )?;
+            transaction.execute(
+                "UPDATE bots SET next_wake_at_ms=?2,next_wake_reason=NULL,next_wake_trigger=NULL
+                 WHERE id=?1",
+                params![bot_id,now],
+            )?;
+            let wake = transaction.query_row(
+                &format!("SELECT {BOT_WAKE_COLUMNS} FROM bot_wakes WHERE id=?1"),
+                [&id],
+                row_bot_wake,
+            )?;
+            transaction.commit()?;
+            Ok(Some(wake))
+        })
+        .await
+    }
+
     pub async fn list_bot_wakes(
         &self,
         bot_id: String,
@@ -7367,8 +7513,13 @@ impl Store {
                     )?;
                     let _ = agent_memory::insert_bot_wake_episode(&transaction, &wake_id, now)?;
                 }
-                materialize_wake_plan(&transaction, &wake_id)?;
                 if state == "completed" {
+                    transaction.execute(
+                        "UPDATE bots SET wake_consecutive_failures=0,
+                             wake_paused_until_ms=NULL,wake_notice_at_ms=NULL
+                         WHERE id=(SELECT bot_id FROM bot_wakes WHERE id=?1)",
+                        [&wake_id],
+                    )?;
                     transaction.execute(
                         "UPDATE bots SET last_dream_at_ms=?2,
                              dream_consecutive_failures=0,dream_paused_until_ms=NULL,
@@ -7378,11 +7529,8 @@ impl Store {
                         params![wake_id, now],
                     )?;
                 } else if matches!(state.as_str(), "failed" | "cancelled") {
-                    // Bots M015: a dream that started and did not complete
-                    // backs off geometrically: 5 m, 15 m, 1 h, 6 h, then a
-                    // pause after five consecutive failures. A wake that never
-                    // started is not a dream failure; the notice timestamp
-                    // fences the one owner notice per pause episode.
+                    // Bots M015: the dream path retains its independent backoff
+                    // and notice fence. Ordinary wake retries are settled below.
                     transaction.execute(
                         "UPDATE bots SET
                              dream_consecutive_failures=dream_consecutive_failures+1,
@@ -7401,6 +7549,19 @@ impl Store {
                                      AND (run_id IS NOT NULL OR started_at_ms IS NOT NULL))",
                         params![wake_id, now],
                     )?;
+                }
+                let retry = if state == "failed" {
+                    schedule_automatic_wake_retry(
+                        &transaction,
+                        &wake_id,
+                        now,
+                        error_code.as_deref(),
+                    )?
+                } else {
+                    WakeRetrySettlement::NotRetryable
+                };
+                if retry == WakeRetrySettlement::NotRetryable {
+                    materialize_wake_plan(&transaction, &wake_id)?;
                 }
             }
             let wake = transaction
@@ -7424,9 +7585,9 @@ impl Store {
         .await
     }
 
-    /// The owner's message always wins: cancel a queued wake for the bot that
-    /// owns this conversation and record `owner` as the cause. A claimed or
-    /// running wake is left to its run; the owner cannot overlap it anyway.
+    /// The owner's message always wins: settle the queued wake with the pinned
+    /// `cancelled/owner` outcome, then re-arm the work in a successor row. A
+    /// claimed or running wake is left to its run; the owner cannot overlap it.
     pub async fn cancel_queued_bot_wakes_for_conversation(
         &self,
         conversation_id: String,
@@ -7434,20 +7595,61 @@ impl Store {
         self.call(move |connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let queued: Option<(String, String, String, String, i64)> = transaction
+                .query_row(
+                    "SELECT w.id,w.bot_id,w.trigger,w.reason,w.scheduled_for_ms
+                     FROM bot_wakes w JOIN bots b ON b.id=w.bot_id
+                     WHERE b.conversation_id=?1 AND w.state='queued'
+                     ORDER BY w.created_at_ms,w.rowid LIMIT 1",
+                    [&conversation_id],
+                    |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+                )
+                .optional()?;
+            let Some((wake_id, bot_id, trigger, reason, scheduled_for_ms)) = queued else {
+                transaction.commit()?;
+                return Ok(0);
+            };
+            let now = now_ms();
             let updated = transaction.execute(
                 "UPDATE bot_wakes SET state='cancelled',finished_at_ms=?2,
                     error_code='owner',
                     error_message='The owner sent a message, so the queued wake was cancelled.'
-                 WHERE state='queued'
-                   AND bot_id=(SELECT id FROM bots WHERE conversation_id=?1)",
-                params![conversation_id, now_ms()],
+                 WHERE id=?1 AND state='queued'",
+                params![wake_id, now],
             )?;
-            if updated > 0 {
+            if updated == 1 {
                 transaction.execute(
                     "UPDATE bots SET next_wake_at_ms=NULL,next_wake_reason=NULL,next_wake_trigger=NULL
-                     WHERE conversation_id=?1",
-                    [&conversation_id],
+                     WHERE id=?1",
+                    [&bot_id],
                 )?;
+                let (bot_state,budget_paused): (String,i64) = transaction.query_row(
+                    "SELECT state,budget_paused FROM bots WHERE id=?1",
+                    [&bot_id],
+                    |row| Ok((row.get(0)?,row.get(1)?)),
+                )?;
+                let open: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM bot_wakes
+                     WHERE bot_id=?1 AND state IN ('queued','claimed','running'))",
+                    [&bot_id],
+                    |row| row.get::<_,i64>(0).map(|value|value!=0),
+                )?;
+                if bot_state == "active" && budget_paused == 0 && !open {
+                    let successor_id = Uuid::new_v4().to_string();
+                    let successor_reason: String = format!(
+                        "owner-rearmed: continuing the preempted work. {reason}"
+                    ).chars().take(2_000).collect();
+                    let scheduled = scheduled_for_ms.max(now);
+                    transaction.execute(
+                        "INSERT INTO bot_wakes(id,bot_id,trigger,reason,state,scheduled_for_ms,created_at_ms)
+                         VALUES(?1,?2,?3,?4,'queued',?5,?6)",
+                        params![successor_id,bot_id,trigger,successor_reason,scheduled,now],
+                    )?;
+                    transaction.execute(
+                        "UPDATE bots SET next_wake_at_ms=?2 WHERE id=?1",
+                        params![bot_id,scheduled],
+                    )?;
+                }
             }
             transaction.commit()?;
             Ok(updated as i64)
@@ -17550,7 +17752,7 @@ fn row_folder(row: &rusqlite::Row<'_>) -> rusqlite::Result<FolderRecord> {
 /// Every bot read joins its hidden folder and conversation so a half-created
 /// bot is impossible to observe. The two trailing values are derived: unread
 /// notifications for the bot conversation and the conversation's last write.
-const BOT_COLUMNS: &str = "b.id,b.name,b.icon,b.color,b.conversation_id,f.id,b.instructions,b.onboarding,b.state,b.pause_reason,b.created_at_ms,b.updated_at_ms,b.retired_at_ms,(SELECT count(*) FROM notifications n WHERE n.conversation_id=b.conversation_id AND n.read_at_ms IS NULL),c.updated_at_ms,b.daily_token_budget,b.temp_budget_extra,b.temp_budget_until_ms,b.budget_paused,b.next_wake_at_ms,b.wake_cap_per_day,(SELECT count(*) FROM bot_wakes w WHERE w.bot_id=b.id AND w.state IN ('claimed','running')),b.continuity_version,b.dream_hour,b.last_dream_at_ms,(SELECT cs.version FROM conversation_summaries cs WHERE cs.conversation_id=b.conversation_id AND cs.branch_id=c.selected_branch_id),(SELECT cs.updated_at_ms FROM conversation_summaries cs WHERE cs.conversation_id=b.conversation_id AND cs.branch_id=c.selected_branch_id),(SELECT cs.through_message_id FROM conversation_summaries cs WHERE cs.conversation_id=b.conversation_id AND cs.branch_id=c.selected_branch_id),b.model_connection_id,b.model_id,b.idle_wake_streak,b.owner_context_enabled,b.dream_consecutive_failures,b.dream_paused_until_ms,b.dream_notice_at_ms";
+const BOT_COLUMNS: &str = "b.id,b.name,b.icon,b.color,b.conversation_id,f.id,b.instructions,b.onboarding,b.state,b.pause_reason,b.created_at_ms,b.updated_at_ms,b.retired_at_ms,(SELECT count(*) FROM notifications n WHERE n.conversation_id=b.conversation_id AND n.read_at_ms IS NULL),c.updated_at_ms,b.daily_token_budget,b.temp_budget_extra,b.temp_budget_until_ms,b.budget_paused,b.next_wake_at_ms,b.wake_cap_per_day,(SELECT count(*) FROM bot_wakes w WHERE w.bot_id=b.id AND w.state IN ('claimed','running')),b.continuity_version,b.dream_hour,b.last_dream_at_ms,(SELECT cs.version FROM conversation_summaries cs WHERE cs.conversation_id=b.conversation_id AND cs.branch_id=c.selected_branch_id),(SELECT cs.updated_at_ms FROM conversation_summaries cs WHERE cs.conversation_id=b.conversation_id AND cs.branch_id=c.selected_branch_id),(SELECT cs.through_message_id FROM conversation_summaries cs WHERE cs.conversation_id=b.conversation_id AND cs.branch_id=c.selected_branch_id),b.model_connection_id,b.model_id,b.idle_wake_streak,b.owner_context_enabled,b.dream_consecutive_failures,b.dream_paused_until_ms,b.dream_notice_at_ms,b.wake_consecutive_failures,b.wake_paused_until_ms,b.wake_notice_at_ms";
 
 fn row_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotRecord> {
     Ok(BotRecord {
@@ -17598,6 +17800,9 @@ fn row_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotRecord> {
         dream_consecutive_failures: row.get(32)?,
         dream_paused_until_ms: row.get(33)?,
         dream_notice_at_ms: row.get(34)?,
+        wake_consecutive_failures: row.get(35)?,
+        wake_paused_until_ms: row.get(36)?,
+        wake_notice_at_ms: row.get(37)?,
         connection_problem: false,
         connection_error: None,
         running_work: false,
@@ -18010,6 +18215,148 @@ fn materialize_wake_plan(
         params![bot_id, scheduled],
     )?;
     Ok(())
+}
+
+struct BotWakeRetryState {
+    bot_state: String,
+    budget_paused: i64,
+    previous_failures: i64,
+    planned_at: Option<i64>,
+    planned_reason: Option<String>,
+    planned_trigger: Option<String>,
+    notice_at: Option<i64>,
+    conversation_id: String,
+    bot_name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeRetrySettlement {
+    NotRetryable,
+    Scheduled,
+    Paused,
+    Deferred,
+}
+
+/// Update the retry streak and atomically add a successor only after the
+/// settled wake is terminal. A cap crossing fences one notice and consumes a
+/// parked plan rather than materializing another wake.
+fn schedule_automatic_wake_retry(
+    transaction: &rusqlite::Transaction<'_>,
+    wake_id: &str,
+    now: i64,
+    error_code: Option<&str>,
+) -> Result<WakeRetrySettlement, StoreError> {
+    let Some(code) = error_code else {
+        return Ok(WakeRetrySettlement::NotRetryable);
+    };
+    if bot_wake_retry::retryable_wake_error(code) != Some(true) {
+        return Ok(WakeRetrySettlement::NotRetryable);
+    }
+    let (bot_id, trigger, original_reason): (String, String, String) = transaction.query_row(
+        "SELECT bot_id,trigger,reason FROM bot_wakes WHERE id=?1",
+        [wake_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if trigger == "dream" {
+        return Ok(WakeRetrySettlement::NotRetryable);
+    }
+    let BotWakeRetryState {
+        bot_state,
+        budget_paused,
+        previous_failures,
+        planned_at,
+        planned_reason,
+        planned_trigger,
+        notice_at,
+        conversation_id,
+        bot_name,
+    } = transaction.query_row(
+        "SELECT state,budget_paused,wake_consecutive_failures,
+                next_wake_at_ms,next_wake_reason,next_wake_trigger,
+                wake_notice_at_ms,conversation_id,name
+         FROM bots WHERE id=?1",
+        [&bot_id],
+        |row| {
+            Ok(BotWakeRetryState {
+                bot_state: row.get(0)?,
+                budget_paused: row.get(1)?,
+                previous_failures: row.get(2)?,
+                planned_at: row.get(3)?,
+                planned_reason: row.get(4)?,
+                planned_trigger: row.get(5)?,
+                notice_at: row.get(6)?,
+                conversation_id: row.get(7)?,
+                bot_name: row.get(8)?,
+            })
+        },
+    )?;
+    if bot_state != "active" {
+        return Ok(WakeRetrySettlement::NotRetryable);
+    }
+    if budget_paused != 0 {
+        return Ok(WakeRetrySettlement::Deferred);
+    }
+    let failures = previous_failures.saturating_add(1);
+    if failures > BOT_WAKE_MAX_AUTOMATIC_RETRIES {
+        let episode_at = notice_at.unwrap_or(now);
+        transaction.execute(
+            "UPDATE bots SET state='paused',
+                 pause_reason='Repeated wake failures; automatic retries reached their limit.',
+                 updated_at_ms=?3,wake_consecutive_failures=?2,wake_paused_until_ms=NULL,
+                 wake_notice_at_ms=COALESCE(wake_notice_at_ms,?3),
+                 next_wake_at_ms=NULL,next_wake_reason=NULL,next_wake_trigger=NULL
+             WHERE id=?1",
+            params![bot_id, failures, now],
+        )?;
+        if notice_at.is_none() {
+            let title = "Bot paused after repeated wake failures";
+            let body = format!(
+                "{} stopped automatic wake retries after {} consecutive retryable failures (latest code: {}). Review the recent wake history, address the cause, then resume the bot.",
+                bot_name, failures, code
+            );
+            let notice_id = Uuid::new_v4().to_string();
+            let dedupe_key = format!("bot-wake-retry-paused:{bot_id}:{episode_at}");
+            transaction.execute(
+                "INSERT INTO notifications(id,kind,conversation_id,title,body,dedupe_key,created_at_ms,read_at_ms)
+                 VALUES(?1,'system',?2,?3,?4,?5,?6,NULL)",
+                params![notice_id, conversation_id, title, body, dedupe_key, now],
+            )?;
+        }
+        return Ok(WakeRetrySettlement::Paused);
+    }
+    let has_open_wake: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_wakes
+         WHERE bot_id=?1 AND state IN ('queued','claimed','running'))",
+        [&bot_id],
+        |row| row.get::<_, i64>(0).map(|value| value != 0),
+    )?;
+    if has_open_wake {
+        return Ok(WakeRetrySettlement::NotRetryable);
+    }
+    let backoff_at = now.saturating_add(bot_wake_retry::retry_delay_ms(failures));
+    let scheduled_at = planned_at.map_or(backoff_at, |at| at.max(backoff_at));
+    let mut reason = format!("retry:{failures} after {code}; {original_reason}");
+    if let (Some(plan), Some(_)) = (planned_reason.as_deref(), planned_trigger.as_deref())
+        && !plan.trim().is_empty()
+    {
+        reason.push_str("; continuation: ");
+        reason.push_str(plan);
+    }
+    let reason: String = reason.chars().take(2_000).collect();
+    let successor_id = Uuid::new_v4().to_string();
+    transaction.execute(
+        "INSERT INTO bot_wakes(id,bot_id,trigger,reason,state,scheduled_for_ms,created_at_ms)
+         VALUES(?1,?2,?3,?4,'queued',?5,?6)",
+        params![successor_id, bot_id, trigger, reason, scheduled_at, now],
+    )?;
+    // The retry row carries the continuation so normal materialization cannot
+    // merge it back at an earlier instant and bypass the retry delay.
+    transaction.execute(
+        "UPDATE bots SET wake_consecutive_failures=?3,wake_paused_until_ms=?2,
+             next_wake_at_ms=?2,next_wake_reason=NULL,next_wake_trigger=NULL WHERE id=?1",
+        params![bot_id, scheduled_at, failures],
+    )?;
+    Ok(WakeRetrySettlement::Scheduled)
 }
 
 fn validate_bot_name(raw: &str) -> Result<String, StoreError> {
@@ -32248,6 +32595,41 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn schema_sixty_adds_wake_retry_defaults_without_rewriting_existing_bots() {
+        let (directory, store) = new_store().await;
+        let original = store.create_bot(Some("Legacy".into())).await.unwrap();
+        store
+            .call(|connection| {
+                connection.execute_batch(
+                    "ALTER TABLE bots DROP COLUMN wake_consecutive_failures;
+                     ALTER TABLE bots DROP COLUMN wake_paused_until_ms;
+                     ALTER TABLE bots DROP COLUMN wake_notice_at_ms;
+                     PRAGMA user_version=59;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(store);
+
+        let store = Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let migrated = store.get_bot(original.id).await.unwrap().unwrap();
+        assert_eq!(migrated.name, "Legacy");
+        assert_eq!(migrated.wake_consecutive_failures, 0);
+        assert_eq!(migrated.wake_paused_until_ms, None);
+        assert_eq!(migrated.wake_notice_at_ms, None);
+        let version: i64 = store
+            .call(|connection| {
+                Ok(connection.pragma_query_value(None, "user_version", |row| row.get(0))?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(version, 60);
+    }
+
     fn wake_day() -> (i64, i64) {
         (0, i64::MAX)
     }
@@ -32901,14 +33283,15 @@ mod tests {
         let settled = store.get_bot_wake(wake.id).await.unwrap().unwrap();
         assert_eq!(settled.state, "cancelled");
         assert_eq!(settled.error_code.as_deref(), Some("owner"));
-        assert_eq!(
-            store
-                .cancel_queued_bot_wakes_for_conversation(bot.conversation_id.clone())
-                .await
-                .unwrap(),
-            0,
-            "a second cancel is a no-op"
-        );
+        let wakes = store.list_bot_wakes(bot.id, 10).await.unwrap();
+        assert_eq!(wakes.len(), 2, "the preempted work is retained once");
+        let successors = wakes
+            .iter()
+            .filter(|wake| wake.state == "queued")
+            .collect::<Vec<_>>();
+        assert_eq!(successors.len(), 1);
+        assert_eq!(successors[0].trigger, "timer");
+        assert!(successors[0].reason.starts_with("owner-rearmed:"));
     }
 
     // ---------------------------------------------------------------------
@@ -32940,6 +33323,39 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(claimed.id, wake.id);
+        let started = begin(store, &bot.conversation_id).await;
+        store
+            .start_bot_wake(claimed.id.clone(), started.run.id.clone(), now)
+            .await
+            .unwrap();
+        (claimed, started.run)
+    }
+
+    /// Make an already queued retry due without sleeping through its backoff.
+    async fn start_due_queued_wake(
+        store: &Store,
+        bot: &BotRecord,
+        wake_id: &str,
+    ) -> (BotWakeRecord, eggui_core::RunRecord) {
+        let wake_id = wake_id.to_owned();
+        let queued_wake_id = wake_id.clone();
+        store
+            .call(move |connection| {
+                connection.execute(
+                    "UPDATE bot_wakes SET scheduled_for_ms=?2 WHERE id=?1 AND state='queued'",
+                    params![queued_wake_id, now_ms().saturating_sub(1_000)],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let now = now_ms();
+        let claimed = store
+            .claim_due_bot_wake(now, "2026-11-30".into(), 2)
+            .await
+            .unwrap()
+            .expect("the queued retry is due");
+        assert_eq!(claimed.id, wake_id);
         let started = begin(store, &bot.conversation_id).await;
         store
             .start_bot_wake(claimed.id.clone(), started.run.id.clone(), now)
@@ -33119,6 +33535,175 @@ mod tests {
             2,
             "a failed wake is not evidence of a useless loop"
         );
+    }
+
+    #[tokio::test]
+    async fn retryable_wake_failures_schedule_backoff_and_success_resets_the_episode() {
+        let (_directory, store) = new_store().await;
+        let bot = wake_bot(&store, "Retry").await;
+        let (mut current, mut run) = start_running_wake(&store, &bot, "timer").await;
+
+        for (failure, delay_ms) in [(1i64, 60_000i64), (2, 120_000), (3, 240_000)] {
+            let before = now_ms();
+            store
+                .append_event(event(
+                    &run.id,
+                    1,
+                    GenerationEventKind::Failed {
+                        code: "provider_timeout".into(),
+                        message: "The provider timed out.".into(),
+                    },
+                ))
+                .await
+                .unwrap();
+            let settled = store
+                .finish_bot_wake(
+                    current.id.clone(),
+                    current.lease_token,
+                    "failed".into(),
+                    Some(run.id.clone()),
+                    Some("provider_timeout".into()),
+                    Some("The provider timed out.".into()),
+                )
+                .await
+                .unwrap();
+            assert!(settled.applied);
+
+            let retry = store
+                .list_bot_wakes(bot.id.clone(), 20)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|wake| wake.id != current.id && wake.state == "queued")
+                .expect("a retryable failure creates one queued successor");
+            assert_eq!(retry.trigger, "timer");
+            assert!(retry.reason.contains(&format!("retry:{failure}")));
+            assert!(retry.scheduled_for_ms >= before + delay_ms);
+            let after_failure = store.get_bot(bot.id.clone()).await.unwrap().unwrap();
+            assert_eq!(after_failure.wake_consecutive_failures, failure);
+            assert_eq!(
+                after_failure.wake_paused_until_ms,
+                Some(retry.scheduled_for_ms)
+            );
+
+            let (next, next_run) = start_due_queued_wake(&store, &bot, &retry.id).await;
+            current = next;
+            run = next_run;
+        }
+
+        store
+            .call({
+                let id = bot.id.clone();
+                move |connection| {
+                    connection
+                        .execute("UPDATE bots SET wake_notice_at_ms=123 WHERE id=?1", [id])?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        store
+            .append_event(event(
+                &run.id,
+                1,
+                GenerationEventKind::Completed {
+                    finish_reason: Some("stop".into()),
+                    final_text: Some("Recovered.".into()),
+                    research_paper: None,
+                    gaps: vec![],
+                },
+            ))
+            .await
+            .unwrap();
+        store
+            .finish_bot_wake(
+                current.id,
+                current.lease_token,
+                "completed".into(),
+                Some(run.id),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let recovered = store.get_bot(bot.id).await.unwrap().unwrap();
+        assert_eq!(recovered.wake_consecutive_failures, 0);
+        assert_eq!(recovered.wake_paused_until_ms, None);
+        assert_eq!(recovered.wake_notice_at_ms, None);
+    }
+
+    #[tokio::test]
+    async fn retry_cap_pauses_the_bot_and_writes_one_owner_notice() {
+        let (_directory, store) = new_store().await;
+        let bot = wake_bot(&store, "Repeated failure").await;
+        let (mut current, mut run) = start_running_wake(&store, &bot, "timer").await;
+
+        for failure in 1..=BOT_WAKE_MAX_AUTOMATIC_RETRIES + 1 {
+            let before = now_ms();
+            store
+                .append_event(event(
+                    &run.id,
+                    1,
+                    GenerationEventKind::Failed {
+                        code: "provider_unreachable".into(),
+                        message: "The provider is unreachable.".into(),
+                    },
+                ))
+                .await
+                .unwrap();
+            store
+                .finish_bot_wake(
+                    current.id.clone(),
+                    current.lease_token,
+                    "failed".into(),
+                    Some(run.id.clone()),
+                    Some("provider_unreachable".into()),
+                    Some("The provider is unreachable.".into()),
+                )
+                .await
+                .unwrap();
+            let updated = store.get_bot(bot.id.clone()).await.unwrap().unwrap();
+            assert_eq!(updated.wake_consecutive_failures, failure);
+
+            if failure <= BOT_WAKE_MAX_AUTOMATIC_RETRIES {
+                assert_eq!(updated.state, "active");
+                let retry = store
+                    .list_bot_wakes(bot.id.clone(), 20)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|wake| wake.id != current.id && wake.state == "queued")
+                    .expect("each permitted retry has one successor");
+                assert!(
+                    retry.scheduled_for_ms
+                        >= before + crate::bot_wake_retry::retry_delay_ms(failure)
+                );
+                let (next, next_run) = start_due_queued_wake(&store, &bot, &retry.id).await;
+                current = next;
+                run = next_run;
+            } else {
+                assert_eq!(updated.state, "paused");
+                assert!(updated.pause_reason.is_some());
+                assert_eq!(updated.wake_paused_until_ms, None);
+                assert!(!store.bot_has_open_wake(bot.id.clone()).await.unwrap());
+            }
+        }
+
+        let notices = store
+            .list_notifications(200, 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|notice| {
+                notice
+                    .dedupe_key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("bot-wake-retry-paused:"))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].body.contains("Repeated failure"));
+        assert!(notices[0].body.contains("provider_unreachable"));
     }
 
     #[tokio::test]

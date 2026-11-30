@@ -27,6 +27,18 @@
   const wakesToday = $derived(botWakesToday(bot));
   const wakeCap = $derived(botWakeCap(bot));
   const idleStreak = $derived(botIdleWakeStreak(bot));
+  const retryFailures = $derived(
+    typeof bot.wake_consecutive_failures === 'number' &&
+      Number.isFinite(bot.wake_consecutive_failures) &&
+      bot.wake_consecutive_failures > 0
+      ? Math.trunc(bot.wake_consecutive_failures)
+      : 0
+  );
+  const retryAt = $derived(
+    typeof bot.wake_paused_until_ms === 'number' && Number.isFinite(bot.wake_paused_until_ms)
+      ? bot.wake_paused_until_ms
+      : null
+  );
   const capSaveError = $derived(app.botWakeCapError(bot.id));
   const nextWake = $derived(
     bot.next_wake_at_ms === null || bot.next_wake_at_ms === undefined
@@ -83,18 +95,25 @@
   }
 
   /** A skip is explained in words; `budget` is the skip the owner can act on. */
+  function boundedErrorDetail(detail: string): string {
+    const characters = Array.from(detail.trim());
+    return characters.length > 180
+      ? `${characters.slice(0, 179).join('')}…`
+      : characters.join('');
+  }
+
   function errorLabel(wake: BotWakeRecord): string {
     if (isWatchdogCancellation(wake)) {
       // The server writes a readable sentence for a watchdog cancellation; the
       // fallback keeps the label meaningful when an older row has no message.
-      return wake.error_message?.trim() || WATCHDOG_FALLBACK;
+      return boundedErrorDetail(wake.error_message?.trim() || WATCHDOG_FALLBACK);
     }
     if (wake.error_code === 'budget') {
       return wake.error_message
-        ? `Out of budget: ${wake.error_message}`
+        ? `Out of budget: ${boundedErrorDetail(wake.error_message)}`
         : 'Out of budget: no allowance remained for this wake.';
     }
-    return wake.error_message ?? wake.error_code ?? '';
+    return boundedErrorDetail(wake.error_message ?? wake.error_code ?? '');
   }
 
   /**
@@ -180,6 +199,17 @@
   {#if idleStreak > 0}
     <p class="hint bot-wake-idle">Idle backoff ×{idleStreak} — the next check is delayed because recent wakes did no work.</p>
   {/if}
+  {#if retryFailures > 0}
+    <p class="hint bot-wake-retry" data-wake-retry-failures={retryFailures}>
+      {#if retryAt !== null}
+        Wake retry failures: {retryFailures} · next retry {formatAbsoluteTimestamp(retryAt)}
+      {:else if bot.state === 'paused'}
+        Automatic wake retries paused after {retryFailures} consecutive failures.
+      {:else}
+        Consecutive wake failures: {retryFailures}
+      {/if}
+    </p>
+  {/if}
 
   <div class="bot-wake-history">
     <p class="bot-wake-heading">Recent wakes</p>
@@ -218,6 +248,9 @@
               <span class="bot-wake-running">{running}</span>
             {/if}
             <span class="bot-wake-reason" title={wake.reason}>{truncatedReason(wake.reason)}</span>
+            {#if wake.error_code}
+              <span class="bot-wake-error-code">Error code: {wake.error_code}</span>
+            {/if}
             {#if error}
               <span class="bot-wake-error">{error}</span>
             {/if}
@@ -280,7 +313,8 @@
     margin: 0;
   }
 
-  .bot-wake-idle {
+  .bot-wake-idle,
+  .bot-wake-retry {
     margin: 0;
   }
 
@@ -350,6 +384,11 @@
     font-size: 12px;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .bot-wake-error-code {
+    color: var(--warning);
+    font-size: 12px;
   }
 
   .bot-wake-error {

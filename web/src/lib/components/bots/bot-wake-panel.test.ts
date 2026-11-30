@@ -14,6 +14,7 @@ vi.mock('../../api', async importOriginal => {
 
 import BotWakePanel from './BotWakePanel.svelte';
 import * as api from '../../api';
+import { formatAbsoluteTimestamp } from '../../format';
 import { BOT_WAKE_CAP_INVALID_MESSAGE, botsState } from '../../bots-state.svelte';
 import type { BotRecord, BotWakeRecord } from '../../api';
 
@@ -186,6 +187,18 @@ describe('Settings bot wake panel duration and watchdog copy', () => {
     expect(within(row).queryByText('Watchdog')).toBeNull();
     expect(row.getAttribute('data-wake-watchdog')).toBeNull();
   });
+
+  it('shows a failure code and bounds the provider detail', async () => {
+    const detail = 'x'.repeat(240);
+    const list = await renderWakes([
+      wake({ state: 'failed', error_code: 'provider_timeout', error_message: detail })
+    ]);
+    const row = within(list).getByRole('listitem');
+
+    expect(within(row).getByText('Error code: provider_timeout')).toBeTruthy();
+    expect(within(row).getByText('x'.repeat(179) + '…')).toBeTruthy();
+    expect(within(row).queryByText(detail)).toBeNull();
+  });
 });
 
 describe('Settings bot wake ceiling and idle backoff', () => {
@@ -251,5 +264,30 @@ describe('Settings bot wake ceiling and idle backoff', () => {
     render(BotWakePanel, { props: { bot: bot({ idle_wake_streak: 0 }) } });
 
     expect(screen.queryByText(/Idle backoff/)).toBeNull();
+  });
+
+  it('renders the retry failure count and next retry instant', () => {
+    const nextRetry = Date.UTC(2026, 10, 30, 12, 0);
+    render(
+      BotWakePanel,
+      { props: { bot: bot({ wake_consecutive_failures: 3, wake_paused_until_ms: nextRetry }) } }
+    );
+
+    expect(
+      screen.getByText(
+        'Wake retry failures: 3 · next retry ' + formatAbsoluteTimestamp(nextRetry)
+      )
+    ).toBeTruthy();
+  });
+
+  it('explains when the retry cap has paused the bot', () => {
+    render(
+      BotWakePanel,
+      { props: { bot: bot({ state: 'paused', wake_consecutive_failures: 6 }) } }
+    );
+
+    expect(
+      screen.getByText('Automatic wake retries paused after 6 consecutive failures.')
+    ).toBeTruthy();
   });
 });

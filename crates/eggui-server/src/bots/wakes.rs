@@ -119,6 +119,24 @@ pub(crate) async fn enqueue_check_wake(
     Some(wake)
 }
 
+const BOT_WAKE_FAILURE_LOG_DETAIL_CHARS: usize = 180;
+
+/// Keep a bounded failure detail in the default server log, tied to the durable
+/// wake row so provider classes remain diagnosable after the run is settled.
+fn warn_bot_wake_failure(wake_id: &str, run_id: &str, code: &str, detail: &str) {
+    let detail: String = detail
+        .chars()
+        .take(BOT_WAKE_FAILURE_LOG_DETAIL_CHARS)
+        .collect();
+    tracing::warn!(
+        wake_id = %wake_id,
+        run_id = %run_id,
+        error_code = %code,
+        error_detail = %detail,
+        "bot wake attempt failed"
+    );
+}
+
 /// Settle the wake a terminal run belongs to. Called from the one terminal
 /// event path and from the owner's cancel route; idempotent because the store
 /// only transitions a claimed or running wake with the current lease token.
@@ -157,8 +175,8 @@ pub(crate) async fn finish_for_run(state: &AppState, run_id: &str, kind: &Genera
             wake.lease_token,
             state_name.into(),
             Some(run_id.to_owned()),
-            code,
-            message,
+            code.clone(),
+            message.clone(),
         )
         .await;
     match settled {
@@ -171,13 +189,21 @@ pub(crate) async fn finish_for_run(state: &AppState, run_id: &str, kind: &Genera
             );
         }
         Ok(settlement) => {
-            if settlement.applied
-                && let Some(settled) = settlement.wake
-            {
-                // Bots M004: the completion transaction already moved
-                // `last_dream_at_ms`; this adds the deterministic memory pass
-                // and is a no-op for every other trigger or terminal outcome.
-                super::dream::on_wake_settled(state, &settled).await;
+            if settlement.applied {
+                if state_name == "failed" {
+                    warn_bot_wake_failure(
+                        &wake.id,
+                        run_id,
+                        code.as_deref().unwrap_or("unknown"),
+                        message.as_deref().unwrap_or_default(),
+                    );
+                }
+                if let Some(settled) = settlement.wake {
+                    // Bots M004: the completion transaction already moved
+                    // `last_dream_at_ms`; this adds the deterministic memory pass
+                    // and is a no-op for every other trigger or terminal outcome.
+                    super::dream::on_wake_settled(state, &settled).await;
+                }
             }
         }
         Err(_) => {}
@@ -757,6 +783,22 @@ mod tests {
     use super::*;
     use crate::bots::budget::LocalDay;
     use eggui_core::{GenerationEvent, GenerationEventKind, RunStatus};
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct TestLogWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for TestLogWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     async fn test_state() -> (tempfile::TempDir, AppState, String) {
         let directory = tempfile::tempdir().unwrap();
@@ -1330,11 +1372,41 @@ mod tests {
             .list_bot_wakes(bot.id.clone(), 10)
             .await
             .unwrap();
-        assert_eq!(wakes.len(), 1, "a restart never duplicates the wake");
-        assert_eq!(wakes[0].id, wake.id);
-        assert_eq!(wakes[0].state, "failed");
-        assert_eq!(wakes[0].error_code.as_deref(), Some("interrupted"));
-        assert_eq!(wakes[0].run_id.as_deref(), Some(run_id.as_str()));
+        assert_eq!(wakes.len(), 2, "restart schedules one interrupted retry");
+        let interrupted = wakes
+            .iter()
+            .find(|settled| settled.id == wake.id)
+            .expect("the original wake remains in history");
+        assert_eq!(interrupted.state, "failed");
+        assert_eq!(interrupted.error_code.as_deref(), Some("interrupted"));
+        assert_eq!(interrupted.run_id.as_deref(), Some(run_id.as_str()));
+        let retries = wakes
+            .iter()
+            .filter(|settled| settled.state == "queued")
+            .collect::<Vec<_>>();
+        assert_eq!(retries.len(), 1, "reconcile never duplicates the retry");
+        assert!(retries[0].reason.starts_with("retry:1 after interrupted;"));
+    }
+
+    #[test]
+    fn bot_wake_failure_log_includes_identity_code_and_bounded_detail() {
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let writer = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || TestLogWriter(writer.clone()))
+            .finish();
+        let detail = "x".repeat(BOT_WAKE_FAILURE_LOG_DETAIL_CHARS + 20);
+        tracing::subscriber::with_default(subscriber, || {
+            warn_bot_wake_failure("wake-123", "run-456", "provider_unreachable", &detail);
+        });
+        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("wake-123"));
+        assert!(output.contains("run-456"));
+        assert!(output.contains("provider_unreachable"));
+        assert!(output.contains(&"x".repeat(BOT_WAKE_FAILURE_LOG_DETAIL_CHARS)));
+        assert!(!output.contains(&"x".repeat(BOT_WAKE_FAILURE_LOG_DETAIL_CHARS + 1)));
     }
 
     #[tokio::test]
@@ -1369,22 +1441,50 @@ mod tests {
             .await
             .unwrap();
         let run_id = started.run.id;
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let writer = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || TestLogWriter(writer.clone()))
+            .finish();
+        let detail = "x".repeat(BOT_WAKE_FAILURE_LOG_DETAIL_CHARS + 20);
+        let guard = tracing::subscriber::set_default(subscriber);
         append_terminal(
             &state,
             &run_id,
             GenerationEventKind::Failed {
-                code: "provider_failed".into(),
-                message: "The provider refused the call.".into(),
+                code: "provider_unreachable".into(),
+                message: detail.clone(),
             },
         )
         .await;
+        drop(guard);
+        let log = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        assert!(
+            log.contains(&wake.id),
+            "the warning identifies the wake: {log}"
+        );
+        assert!(
+            log.contains(&run_id),
+            "the warning identifies the run: {log}"
+        );
+        assert!(
+            log.contains("provider_unreachable"),
+            "the warning includes the provider error code: {log}"
+        );
+        assert!(
+            log.contains(&"x".repeat(BOT_WAKE_FAILURE_LOG_DETAIL_CHARS)),
+            "the warning includes the bounded detail: {log}"
+        );
+        assert!(
+            !log.contains(&"x".repeat(BOT_WAKE_FAILURE_LOG_DETAIL_CHARS + 1)),
+            "the warning detail is truncated to its configured cap: {log}"
+        );
         let settled = state.store.get_bot_wake(wake.id).await.unwrap().unwrap();
         assert_eq!(settled.state, "failed");
-        assert_eq!(settled.error_code.as_deref(), Some("provider_failed"));
-        assert_eq!(
-            settled.error_message.as_deref(),
-            Some("The provider refused the call.")
-        );
+        assert_eq!(settled.error_code.as_deref(), Some("provider_unreachable"));
+        assert_eq!(settled.error_message.as_deref(), Some(detail.as_str()));
     }
 
     #[tokio::test]
