@@ -344,13 +344,28 @@ non-goal, not a defect.
 
 ---
 
-## 8. The non-contiguous archive invariant
+## 8. The non-contiguous archive invariant — superseded
 
 `Store::archive_prefix` is the only writer and walks backwards from the summary
 watermark, so it can only close a prefix. The live read relies on that. What is
 missing is a test: `archive_branch_through` with a watermark that is not on the
 branch is refused, and a branch with a live row after an archived row is never
 produced by the API. No product change is needed.
+
+**Corrected 2026-11-30.** This section was written before the live migration,
+and it understates the problem: a test was not what was missing. The watermark
+was moved by two writers that never archive, so on the migrated live database
+every one of the 7 summary rows claims coverage over messages that are not
+archived (392 messages, 0 archived), and the compaction that would close them
+never runs, because its measurement window is the tail *after* the watermark and
+the memory worker has pushed that watermark to the branch tip. A product change
+is needed: one writer owns the boundary, and the maintenance pass closes an
+already-covered prefix independently of the tail threshold. See
+[ADR-0034](../adrs/ADR-0034-summary-watermark-owns-the-archive-boundary.md)
+(proposed, not accepted),
+[Bots M020](../implementation/bots/020-archive-boundary-ownership-and-repair.md)
+(blocked on that ADR) and the
+[research note](2026-11-30-summary-watermark-archive-boundary-defect.md).
 
 ---
 
