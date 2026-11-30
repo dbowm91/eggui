@@ -1510,6 +1510,12 @@ async fn start_due_inner(state: &AppState) {
                 .await;
             continue;
         }
+        // Bots M017: a persistent lead compacts its own conversation at the
+        // wake boundary, so the run reads a summary plus a bounded tail instead
+        // of its whole stored branch.
+        if agent.parent_agent_id.is_some() && agent.lifetime == "persistent" {
+            let _ = crate::bots::compaction::compact_conversation(state, &conversation_id).await;
+        }
         let started = state
             .store
             .begin_run(eggui_store::BeginRun {

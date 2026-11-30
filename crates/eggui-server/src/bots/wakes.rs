@@ -609,18 +609,45 @@ async fn start_wake(state: &AppState, wake: BotWakeRecord) {
         .unwrap_or_default();
     let (brief, memory_snapshot) =
         brief::build_bot_brief(state, &bot, &wake, remaining.0, &recent).await;
+    // Bots M015: the brief and the answer live on the bot's background branch,
+    // never in the owner's window. The branch is deterministic, so two passes
+    // cannot create two.
+    let background = match state
+        .store
+        .ensure_background_branch(bot.conversation_id.clone())
+        .await
+    {
+        Ok(branch) => branch,
+        Err(error) => {
+            let _ = state
+                .store
+                .finish_bot_wake(
+                    wake.id,
+                    wake.lease_token,
+                    "failed".into(),
+                    None,
+                    Some("background_branch_failed".into()),
+                    Some(error.0.chars().take(500).collect()),
+                )
+                .await;
+            return;
+        }
+    };
     let started = state
         .store
-        .begin_run(BeginRun {
-            scheduled_task_run_id: None,
-            conversation_id: bot.conversation_id.clone(),
-            user_content: brief,
-            tool: None,
-            attachments: Vec::new(),
-            evidence_ids: Vec::new(),
-            model_connection_id: binding.model_connection_id,
-            model_id: binding.model_id,
-        })
+        .begin_background_run(
+            BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: bot.conversation_id.clone(),
+                user_content: brief,
+                tool: None,
+                attachments: Vec::new(),
+                evidence_ids: Vec::new(),
+                model_connection_id: binding.model_connection_id,
+                model_id: binding.model_id,
+            },
+            background,
+        )
         .await;
     match started {
         Ok(started) => {
@@ -846,9 +873,17 @@ mod tests {
         let run = state.store.get_run(run_id.clone()).await.unwrap().unwrap();
         assert_eq!(run.model_connection_id, connection_id);
         assert_eq!(run.model_id, "fixture-model");
+        // Bots M015: the brief is written to the background branch, never to
+        // the owner's selected branch.
+        let background = state
+            .store
+            .background_branch(bot.conversation_id.clone())
+            .await
+            .unwrap()
+            .expect("the wake created a background branch");
         let detail = state
             .store
-            .get_conversation(bot.conversation_id.clone())
+            .get_conversation_branch(bot.conversation_id.clone(), background)
             .await
             .unwrap()
             .unwrap();
@@ -860,6 +895,19 @@ mod tests {
         assert!(user.content_json.contains("You are Alpha"));
         assert!(user.content_json.contains("Do the standing work."));
         assert!(user.content_json.contains("bot_schedule_wake"));
+        let owner = state
+            .store
+            .get_conversation(bot.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !owner
+                .messages
+                .iter()
+                .any(|message| message.content_json.contains("You are Alpha")),
+            "a wake brief never enters the owner window"
+        );
         // A second tick never starts a second run for the same wake.
         start_due(&state).await;
         let after = state.store.get_bot_wake(wake.id).await.unwrap().unwrap();

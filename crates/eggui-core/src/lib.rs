@@ -809,6 +809,21 @@ pub struct MessageRecord {
     pub created_at_ms: i64,
 }
 
+/// Bots M016: one message of a closed prefix. The archived timestamp is the
+/// only difference from a live `MessageRecord`, and it is returned only by the
+/// archived-transcript view.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+pub struct ArchivedMessageRecord {
+    pub id: String,
+    pub conversation_id: String,
+    pub branch_id: String,
+    pub parent_id: Option<String>,
+    pub role: String,
+    pub content_json: String,
+    pub created_at_ms: i64,
+    pub archived_at_ms: i64,
+}
+
 /// A conversation branch as returned by the client API.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 pub struct BranchRecord {

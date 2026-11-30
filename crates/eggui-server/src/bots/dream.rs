@@ -5,7 +5,7 @@
 use chrono::{Local, LocalResult, TimeZone, Utc};
 use eggui_store::{
     BotRecord, BotWakeRecord, ConsolidationOutcome, MEMORY_MAINTENANCE_MAX_SCAN,
-    MEMORY_MAINTENANCE_MAX_SUPERSESSIONS, MEMORY_MAINTENANCE_TIMEOUT,
+    MEMORY_MAINTENANCE_MAX_SUPERSESSIONS, MEMORY_MAINTENANCE_TIMEOUT, NewNotification,
 };
 
 use super::budget::LocalDay;
@@ -20,6 +20,9 @@ pub(crate) const DREAM_MIN_INTERVAL_MS: i64 = 60 * 60 * 1000;
 /// Bots M009: the number of completed wakes since the last dream that makes the
 /// next pass due.
 pub(crate) const DREAM_COMPLETED_WAKES: i64 = 12;
+/// Bots M015: consecutive failed dreams after which dreaming pauses until the
+/// model binding changes.
+pub(crate) const DREAM_MAX_CONSECUTIVE_FAILURES: i64 = 5;
 
 /// The three M009 dream triggers, all measured against `last_dream_at_ms`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -124,13 +127,32 @@ pub(crate) async fn schedule_due(state: &AppState) {
         // minutes: each pass would spend one of the bot's 48 daily wakes and
         // notify the owner, starving its other triggers. A wake the bot can
         // start is still retried on the next pass when the dream itself fails.
-        if state
+        let Some(binding) = state
             .store
             .bot_model_binding(bot.id.clone())
             .await
             .ok()
             .flatten()
+        else {
+            continue;
+        };
+        // Bots M015: a dream that could only fail on a missing connection is
+        // never enqueued. It writes no transcript, spends no wake cap and does
+        // not count as a failure; the next pass retries once the connection is
+        // valid again.
+        if state
+            .providers
+            .connection(&binding.model_connection_id)
+            .await
             .is_none()
+        {
+            continue;
+        }
+        // A paused dream waits for a binding change (which resets the episode)
+        // or for its backoff instant to pass. Without this guard a failed dream
+        // would retry every five minutes forever.
+        if bot.dream_consecutive_failures >= DREAM_MAX_CONSECUTIVE_FAILURES
+            || bot.dream_paused_until_ms.is_some_and(|until| until > now)
         {
             continue;
         }
@@ -192,7 +214,15 @@ pub(crate) async fn schedule_due(state: &AppState) {
 /// deterministic consolidation path. Other terminal outcomes do nothing: the
 /// clock and the continuity note are left exactly as they were.
 pub(crate) async fn on_wake_settled(state: &AppState, wake: &BotWakeRecord) {
-    if wake.trigger != DREAM_TRIGGER || wake.state != "completed" {
+    if wake.trigger != DREAM_TRIGGER {
+        return;
+    }
+    if wake.state != "completed" {
+        // Bots M015: a dream that ran and failed backs off in the store; the
+        // fifth consecutive failure pauses dreaming and earns one notice.
+        if matches!(wake.state.as_str(), "failed" | "cancelled") {
+            notify_dream_paused(state, wake).await;
+        }
         return;
     }
     let Ok(Some(bot)) = state.store.get_bot(wake.bot_id.clone()).await else {
@@ -208,6 +238,40 @@ pub(crate) async fn on_wake_settled(state: &AppState, wake: &BotWakeRecord) {
             "bot dream consolidation finished"
         );
     }
+    state.workspace_notify.notify_waiters();
+}
+
+/// Bots M015: exactly one owner notice when consecutive failures pause
+/// dreaming. The settlement transaction writes `dream_notice_at_ms` at the same
+/// instant as `finished_at_ms`, so the equality check identifies the crossing
+/// settle and a retry, restart or re-settle cannot repeat the notice.
+async fn notify_dream_paused(state: &AppState, wake: &BotWakeRecord) {
+    let Ok(Some(bot)) = state.store.get_bot(wake.bot_id.clone()).await else {
+        return;
+    };
+    if bot.dream_consecutive_failures < DREAM_MAX_CONSECUTIVE_FAILURES {
+        return;
+    }
+    let Some(notice) = bot.dream_notice_at_ms else {
+        return;
+    };
+    if wake.finished_at_ms != Some(notice) {
+        return;
+    }
+    let _ = state
+        .store
+        .create_notification(NewNotification {
+            kind: "system".into(),
+            task_id: None,
+            task_run_id: None,
+            conversation_id: Some(bot.conversation_id),
+            run_id: None,
+            title: "Bot dreaming paused".into(),
+            body: "Five dreams in a row failed, so this bot stopped retrying. Dreaming resumes when its model connection is fixed or its model is changed.".into(),
+            source_url: None,
+            dedupe_key: Some(format!("bot-dream-paused:{}:{notice}", bot.id)),
+        })
+        .await;
     state.workspace_notify.notify_waiters();
 }
 
@@ -327,7 +391,7 @@ fn today_dream_at(now_ms: i64, dream_hour: i64, zone: LocalDay) -> Option<i64> {
 mod tests {
     use super::*;
     use chrono::Timelike;
-    use eggui_store::{BotUsageCharge, MemoryCandidate, MemoryQuery, NewMemory, Store};
+    use eggui_store::{BeginRun, BotUsageCharge, MemoryCandidate, MemoryQuery, NewMemory, Store};
 
     async fn test_state() -> (tempfile::TempDir, AppState) {
         let directory = tempfile::tempdir().unwrap();
@@ -485,9 +549,25 @@ mod tests {
             .await
             .unwrap();
         let bot = state.store.create_bot(Some(name.into())).await.unwrap();
+        // Bots M015: the scheduler now pre-checks the provider connection, so
+        // a test binding must name a real one.
+        let connection = state
+            .providers
+            .create(eggui_integrations::catalog::ConnectionInput {
+                name: format!("fixture-{name}"),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                models_url: None,
+                api_key_env: None,
+                api_key: None,
+                clear_credentials: false,
+                clear_models_url: false,
+                send_opencode_session: None,
+            })
+            .await
+            .unwrap();
         state
             .store
-            .set_bot_model_binding(bot.id.clone(), "connection".into(), "model".into())
+            .set_bot_model_binding(bot.id.clone(), connection.id, "model".into())
             .await
             .unwrap();
         bot
@@ -705,6 +785,40 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "a bot with no allowance gets no dream"
+        );
+
+        // A binding that points at a missing connection is not a wake either:
+        // the dream would fail before writing anything, and enqueueing it would
+        // spend the wake cap every five minutes.
+        let dangling = state
+            .store
+            .create_bot(Some("Dangling".into()))
+            .await
+            .unwrap();
+        state
+            .store
+            .set_bot_model_binding(
+                dangling.id.clone(),
+                "missing-connection".into(),
+                "model".into(),
+            )
+            .await
+            .unwrap();
+        set_dream_schedule(
+            &state,
+            &dangling.id,
+            i64::from(hour),
+            Some(now - 2 * 86_400_000),
+        );
+        schedule_due(&state).await;
+        assert!(
+            state
+                .store
+                .list_bot_wakes(dangling.id.clone(), 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "an invalid connection gets no dream and spends no cap"
         );
     }
 
@@ -982,5 +1096,113 @@ mod tests {
             run_cap_exhausted(&state, &bot, "run-dream", 1_000).await,
             "100 charged leaves 20 today; the run cap becomes 20"
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_dream_backs_off_and_pauses_with_one_notice_until_rebound() {
+        let (_directory, state) = test_state().await;
+        let bot = state.store.create_bot(Some("Ada".into())).await.unwrap();
+        state
+            .store
+            .set_bot_model_binding(bot.id.clone(), "connection".into(), "model".into())
+            .await
+            .unwrap();
+        // A wake may only name a real run, so one fixture run carries every
+        // failed attempt. It lives in its own conversation: an active run in the
+        // bot conversation would block the wake claim itself.
+        let scratch = state.store.create_conversation().await.unwrap();
+        let started = state
+            .store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: scratch.id.clone(),
+                user_content: "A dream attempt.".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: "connection".into(),
+                model_id: "model".into(),
+            })
+            .await
+            .unwrap();
+        let run_id = started.run.id.clone();
+        let schedule = [5i64, 15, 60, 360];
+        for (index, minutes) in schedule.iter().enumerate() {
+            let wake = enqueue_dream(&state, &bot).await;
+            let claimed = claim(&state, now_ms()).await;
+            assert_eq!(claimed.id, wake.id);
+            let settled = state
+                .store
+                .finish_bot_wake(
+                    wake.id,
+                    claimed.lease_token,
+                    "failed".into(),
+                    Some(run_id.clone()),
+                    Some("invalid_connection".into()),
+                    Some("The provider refused.".into()),
+                )
+                .await
+                .unwrap()
+                .wake
+                .unwrap();
+            let refreshed = state.store.get_bot(bot.id.clone()).await.unwrap().unwrap();
+            assert_eq!(refreshed.dream_consecutive_failures, index as i64 + 1);
+            let until = refreshed.dream_paused_until_ms.expect("a backoff instant");
+            assert_eq!(
+                until,
+                settled.finished_at_ms.unwrap() + minutes * 60_000,
+                "the {index}th failure waits {minutes} minutes"
+            );
+            assert!(
+                refreshed.dream_notice_at_ms.is_none(),
+                "no notice before five"
+            );
+            on_wake_settled(&state, &settled).await;
+        }
+        // The fifth failure pauses dreaming instead of scheduling another, and
+        // writes exactly one owner notice.
+        let wake = enqueue_dream(&state, &bot).await;
+        let claimed = claim(&state, now_ms()).await;
+        let settled = state
+            .store
+            .finish_bot_wake(
+                wake.id,
+                claimed.lease_token,
+                "failed".into(),
+                Some(run_id),
+                Some("invalid_connection".into()),
+                Some("The provider refused.".into()),
+            )
+            .await
+            .unwrap()
+            .wake
+            .unwrap();
+        on_wake_settled(&state, &settled).await;
+        let paused = state.store.get_bot(bot.id.clone()).await.unwrap().unwrap();
+        assert_eq!(paused.dream_consecutive_failures, 5);
+        assert_eq!(
+            paused.dream_paused_until_ms, None,
+            "a pause is not an instant"
+        );
+        assert_eq!(paused.dream_notice_at_ms, settled.finished_at_ms);
+        let notifications = state.store.list_notifications(10, 0).await.unwrap();
+        assert_eq!(notifications.len(), 1, "exactly one notice");
+        assert!(notifications[0].title.contains("paused"));
+        // Re-reporting the same settle cannot repeat the notice.
+        on_wake_settled(&state, &settled).await;
+        assert_eq!(
+            state.store.list_notifications(10, 0).await.unwrap().len(),
+            1
+        );
+        // A new model binding is the documented resume path.
+        state
+            .store
+            .set_bot_model_binding(bot.id.clone(), "connection".into(), "other-model".into())
+            .await
+            .unwrap();
+        let resumed = state.store.get_bot(bot.id).await.unwrap().unwrap();
+        assert_eq!(resumed.dream_consecutive_failures, 0);
+        assert!(resumed.dream_paused_until_ms.is_none());
+        assert!(resumed.dream_notice_at_ms.is_none());
     }
 }

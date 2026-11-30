@@ -331,8 +331,8 @@
     aria-activedescendant={mention && mentionTools[mentionIndex] ? `composer-tool-${mentionTools[mentionIndex].id}` : undefined}
   ></textarea>
 
-  {#if app.contextBytes > app.contextLimitBytes}
-    <p class="field-error composer-limit" role="alert">Context is over the {app.contextTokenLimit.toLocaleString()}-token budget. Shorten or edit this branch before generating.</p>
+  {#if app.contextKnown && app.contextBytes > app.contextLimitBytes}
+    <p class="hint composer-limit">The {app.contextMeasure} context is over its budget; earlier turns will be summarized automatically.</p>
   {/if}
 
   <div class="composer-toolbar">
@@ -458,13 +458,13 @@
       </div>
     {/if}
     <span class="composer-toolbar-spacer"></span>
-    {#if app.selectedConversationId}
+    {#if app.selectedConversationId && app.contextKnown}
       <Tooltip.Provider delayDuration={150}>
         <Tooltip.Root>
           <Tooltip.Trigger
             class="context-orb {app.contextBytes > app.contextLimitBytes ? 'is-over' : ''}"
             type="button"
-            aria-label="Context usage: {app.contextPercent}% ({app.contextTokens.toLocaleString()} of {app.contextTokenLimit.toLocaleString()} tokens)"
+            aria-label="{app.contextMeasure === 'composed' ? 'Composed' : 'Assembled'} context: {formatBytes(app.contextBytes)} / {formatBytes(app.contextLimitBytes)}"
           >
             <svg class="context-orb-ring" viewBox="0 0 36 36" aria-hidden="true">
               <circle class="context-orb-track" cx="18" cy="18" r="15.5" pathLength="100" />
@@ -481,8 +481,8 @@
           </Tooltip.Trigger>
           <Tooltip.Portal>
             <Tooltip.Content class="tooltip-content" role="tooltip" side="top" sideOffset={8}>
-              <span class="tooltip-label">Context usage</span>
-              <span>{app.contextTokens.toLocaleString()} / {app.contextTokenLimit.toLocaleString()} tokens</span>
+              <span class="tooltip-label">{app.contextMeasure === 'composed' ? 'Composed' : 'Assembled'} context</span>
+              <span>{formatBytes(app.contextBytes)} / {formatBytes(app.contextLimitBytes)}</span>
             </Tooltip.Content>
           </Tooltip.Portal>
         </Tooltip.Root>

@@ -68,7 +68,7 @@ pub use portable::{
     PortableTaskGroupCost, PortableTaskItem, TaskGroupArchive,
 };
 
-pub const SCHEMA_VERSION: i64 = 54;
+pub const SCHEMA_VERSION: i64 = 56;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -157,6 +157,15 @@ pub struct BeginRun {
     /// Set only by the scheduler. The ordinary run and its task-run row are
     /// linked inside one transaction so dispatch never sees an unlinked run.
     pub scheduled_task_run_id: Option<String>,
+}
+
+/// Bots M016: which messages a branch read returns. The live mode is the
+/// default for chat, provider assembly and accounting; the all mode is for
+/// export, history search and the read-only archived transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchReadMode {
+    Live,
+    All,
 }
 
 #[derive(Debug, Clone)]
@@ -1144,6 +1153,17 @@ pub struct BotRecord {
     /// Bots M015: read-only owner-global memory context is enabled by default.
     #[serde(default = "default_owner_context_enabled")]
     pub owner_context_enabled: bool,
+    /// Bots M015: consecutive dreams that ran and failed since the last
+    /// completed dream. A dream that cannot start is not counted.
+    #[serde(default)]
+    pub dream_consecutive_failures: i64,
+    /// The earliest instant another dream may be attempted after a failure.
+    /// Five consecutive failures pause dreams until the binding changes.
+    #[serde(default)]
+    pub dream_paused_until_ms: Option<i64>,
+    /// When the one owner notice for the current pause episode was written.
+    #[serde(default)]
+    pub dream_notice_at_ms: Option<i64>,
 }
 
 /// Memory M016: per-bot quotas and retention. A missing row means these
@@ -6865,8 +6885,21 @@ impl Store {
             ));
         }
         self.call(move |connection| {
+            // Bots M015: a valid binding is the documented resume path for a
+            // paused dream. Reset the failure episode only when the binding
+            // actually changes, so an unrelated re-send cannot erase it.
             let updated = connection.execute(
-                "UPDATE bots SET model_connection_id=?2,model_id=?3,updated_at_ms=?4 WHERE id=?1",
+                "UPDATE bots SET model_connection_id=?2,model_id=?3,updated_at_ms=?4,
+                     dream_consecutive_failures=CASE
+                         WHEN model_connection_id IS ?2 AND model_id IS ?3
+                         THEN dream_consecutive_failures ELSE 0 END,
+                     dream_paused_until_ms=CASE
+                         WHEN model_connection_id IS ?2 AND model_id IS ?3
+                         THEN dream_paused_until_ms ELSE NULL END,
+                     dream_notice_at_ms=CASE
+                         WHEN model_connection_id IS ?2 AND model_id IS ?3
+                         THEN dream_notice_at_ms ELSE NULL END
+                 WHERE id=?1",
                 params![bot_id, model_connection_id, model_id, now_ms()],
             )?;
             Ok(updated == 1)
@@ -7310,9 +7343,35 @@ impl Store {
                 materialize_wake_plan(&transaction, &wake_id)?;
                 if state == "completed" {
                     transaction.execute(
-                        "UPDATE bots SET last_dream_at_ms=?2
+                        "UPDATE bots SET last_dream_at_ms=?2,
+                             dream_consecutive_failures=0,dream_paused_until_ms=NULL,
+                             dream_notice_at_ms=NULL
                          WHERE id=(SELECT bot_id FROM bot_wakes
                                    WHERE id=?1 AND trigger='dream')",
+                        params![wake_id, now],
+                    )?;
+                } else if matches!(state.as_str(), "failed" | "cancelled") {
+                    // Bots M015: a dream that started and did not complete
+                    // backs off geometrically: 5 m, 15 m, 1 h, 6 h, then a
+                    // pause after five consecutive failures. A wake that never
+                    // started is not a dream failure; the notice timestamp
+                    // fences the one owner notice per pause episode.
+                    transaction.execute(
+                        "UPDATE bots SET
+                             dream_consecutive_failures=dream_consecutive_failures+1,
+                             dream_paused_until_ms=CASE dream_consecutive_failures+1
+                                 WHEN 1 THEN ?2 + 300000
+                                 WHEN 2 THEN ?2 + 900000
+                                 WHEN 3 THEN ?2 + 3600000
+                                 WHEN 4 THEN ?2 + 21600000
+                                 ELSE NULL END,
+                             dream_notice_at_ms=CASE
+                                 WHEN dream_consecutive_failures+1 >= 5
+                                      AND dream_notice_at_ms IS NULL THEN ?2
+                                 ELSE dream_notice_at_ms END
+                         WHERE id=(SELECT bot_id FROM bot_wakes
+                                   WHERE id=?1 AND trigger='dream'
+                                     AND (run_id IS NOT NULL OR started_at_ms IS NOT NULL))",
                         params![wake_id, now],
                     )?;
                 }
@@ -8078,6 +8137,53 @@ impl Store {
         produced_memories: usize,
         new_messages: usize,
     ) -> Result<SummaryUpdate<ConversationSummaryRecord>, StoreError> {
+        self.apply_conversation_summary_inner(
+            conversation_id,
+            branch_id,
+            through_message_id,
+            summary,
+            produced_memories,
+            new_messages,
+            false,
+        )
+        .await
+    }
+
+    /// Bots M016: install a summary and archive the prefix it covers in the
+    /// same transaction. A drift refusal writes neither, so the watermark and
+    /// the archived prefix can never disagree.
+    pub async fn apply_conversation_summary_archiving(
+        &self,
+        conversation_id: String,
+        branch_id: String,
+        through_message_id: Option<String>,
+        summary: String,
+        produced_memories: usize,
+        new_messages: usize,
+    ) -> Result<SummaryUpdate<ConversationSummaryRecord>, StoreError> {
+        self.apply_conversation_summary_inner(
+            conversation_id,
+            branch_id,
+            through_message_id,
+            summary,
+            produced_memories,
+            new_messages,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_conversation_summary_inner(
+        &self,
+        conversation_id: String,
+        branch_id: String,
+        through_message_id: Option<String>,
+        summary: String,
+        produced_memories: usize,
+        new_messages: usize,
+        archive: bool,
+    ) -> Result<SummaryUpdate<ConversationSummaryRecord>, StoreError> {
         let summary = summary.trim().to_owned();
         if summary.is_empty() || summary.len() > 4096 {
             return Err(StoreError(
@@ -8136,6 +8242,20 @@ impl Store {
                     params![conversation_id, branch_id, through_message_id, summary, now],
                 )?;
             }
+            // Bots M016: the closed prefix commits with the summary. A
+            // refusal above returned before this point, so a rejected summary
+            // never closes a prefix.
+            if archive
+                && let Some(through) = through_message_id.as_deref()
+            {
+                Self::archive_prefix(
+                    &transaction,
+                    &conversation_id,
+                    &branch_id,
+                    through,
+                    now_ms(),
+                )?;
+            }
             let record = transaction.query_row(
                 "SELECT conversation_id,branch_id,through_message_id,summary,version,updated_at_ms,previous_summary,previous_updated_at_ms,rejected_updates FROM conversation_summaries WHERE conversation_id=?1 AND branch_id=?2",
                 params![conversation_id, branch_id],
@@ -8151,6 +8271,240 @@ impl Store {
         .await
     }
 
+    /// Bots M016: mark every stored message from the branch root through
+    /// `through_message_id` as archived. The prefix is walked backwards from
+    /// the watermark, so exactly the covered ancestor chain closes and a later
+    /// message is never touched. No row is deleted or rewritten.
+    fn archive_prefix(
+        transaction: &rusqlite::Transaction<'_>,
+        conversation_id: &str,
+        branch_id: &str,
+        through_message_id: &str,
+        now: i64,
+    ) -> Result<usize, StoreError> {
+        let on_branch: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE id=?1 AND conversation_id=?2 AND branch_id=?3)",
+            params![through_message_id, conversation_id, branch_id],
+            |row| row.get(0),
+        )?;
+        if !on_branch {
+            return Err(StoreError(
+                "The summary watermark is not a message of this branch.".into(),
+            ));
+        }
+        let archived = transaction.execute(
+            "WITH RECURSIVE prefix(id) AS (
+                 SELECT id FROM messages WHERE id=?2 AND conversation_id=?1
+                 UNION ALL
+                 SELECT m.parent_id FROM messages m JOIN prefix p ON m.id=p.id
+                 WHERE m.parent_id IS NOT NULL AND m.conversation_id=?1
+             )
+             UPDATE messages SET archived_at_ms=?3
+             WHERE id IN (SELECT id FROM prefix) AND archived_at_ms IS NULL",
+            params![conversation_id, through_message_id, now],
+        )?;
+        Ok(archived)
+    }
+
+    /// Bots M016: archive a prefix without touching the summary. Used by tests
+    /// and by an owner-requested close; compaction uses the atomic summary
+    /// install instead.
+    pub async fn archive_branch_through(
+        &self,
+        conversation_id: String,
+        branch_id: String,
+        through_message_id: String,
+    ) -> Result<i64, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let archived = Self::archive_prefix(
+                &transaction,
+                &conversation_id,
+                &branch_id,
+                &through_message_id,
+                now_ms(),
+            )?;
+            transaction.commit()?;
+            Ok(archived as i64)
+        })
+        .await
+    }
+
+    /// Bots M015: the deterministic background branch of a bot conversation.
+    /// `INSERT OR IGNORE` makes it idempotent across maintenance passes, so two
+    /// passes can never create two backgrounds.
+    pub async fn ensure_background_branch(
+        &self,
+        conversation_id: String,
+    ) -> Result<String, StoreError> {
+        self.call(move |connection| {
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM conversations WHERE id=?1)",
+                [&conversation_id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(StoreError("Conversation was not found.".into()));
+            }
+            let branch_id = format!("{conversation_id}:background");
+            connection.execute(
+                "INSERT OR IGNORE INTO branches(id,conversation_id,name,created_at_ms) VALUES(?1,?2,'Background activity',?3)",
+                params![branch_id, conversation_id, now_ms()],
+            )?;
+            Ok(branch_id)
+        })
+        .await
+    }
+
+    /// Whether a branch belongs to a conversation, without loading its rows.
+    pub async fn conversation_branch_exists(
+        &self,
+        conversation_id: String,
+        branch_id: String,
+    ) -> Result<bool, StoreError> {
+        self.call(move |connection| {
+            Ok(connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM branches WHERE id=?1 AND conversation_id=?2)",
+                params![branch_id, conversation_id],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+    }
+
+    /// The background branch if one exists, without creating it.
+    pub async fn background_branch(
+        &self,
+        conversation_id: String,
+    ) -> Result<Option<String>, StoreError> {
+        self.call(move |connection| {
+            let branch_id = format!("{conversation_id}:background");
+            Ok(connection
+                .query_row(
+                    "SELECT id FROM branches WHERE id=?1 AND conversation_id=?2",
+                    params![branch_id, conversation_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    /// `(live, archived)` message counts for one branch. Accounting and the
+    /// summarized-prefix marker read this instead of loading the rows.
+    pub async fn conversation_message_counts(
+        &self,
+        conversation_id: String,
+        branch_id: String,
+    ) -> Result<(i64, i64), StoreError> {
+        self.call(move |connection| {
+            Ok(connection.query_row(
+                "SELECT COALESCE(SUM(archived_at_ms IS NULL),0),
+                        COALESCE(SUM(archived_at_ms IS NOT NULL),0)
+                 FROM messages WHERE conversation_id=?1 AND branch_id=?2",
+                params![conversation_id, branch_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .await
+    }
+
+    /// The assembled provider bytes recorded by the newest run on this branch.
+    pub async fn branch_run_context_bytes(
+        &self,
+        conversation_id: String,
+        branch_id: String,
+    ) -> Result<Option<i64>, StoreError> {
+        self.call(move |connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT context_bytes FROM runs
+                     WHERE conversation_id=?1 AND branch_id=?2 AND context_bytes IS NOT NULL
+                     ORDER BY created_at_ms DESC, rowid DESC LIMIT 1",
+                    params![conversation_id, branch_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    /// Bots M016 / Chat M010: branches whose live tail crossed the compaction
+    /// thresholds. The query is bounded to candidates, so the maintenance pass
+    /// never loads every transcript to decide.
+    pub async fn branches_needing_compaction(
+        &self,
+        min_bytes: i64,
+        min_messages: i64,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        let limit = limit.clamp(1, 200) as i64;
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT conversation_id,branch_id FROM messages
+                 WHERE archived_at_ms IS NULL
+                 GROUP BY conversation_id,branch_id
+                 HAVING SUM(LENGTH(content_json)) > ?1 OR COUNT(*) > ?2
+                 ORDER BY MAX(created_at_ms) DESC LIMIT ?3",
+            )?;
+            Ok(statement
+                .query_map(params![min_bytes, min_messages, limit], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
+    /// Bots M015: record what the run actually sent, before tools. A failed
+    /// oversized run keeps its number, which is the evidence the owner needs.
+    pub async fn set_run_context_bytes(
+        &self,
+        run_id: String,
+        context_bytes: i64,
+    ) -> Result<(), StoreError> {
+        self.call(move |connection| {
+            connection.execute(
+                "UPDATE runs SET context_bytes=?2 WHERE id=?1",
+                params![run_id, context_bytes.max(0)],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Bots M016: the archived transcript of a branch, oldest first. It is a
+    /// separate read from the live branch, so a caller cannot confuse the two.
+    pub async fn archived_branch_messages(
+        &self,
+        conversation_id: String,
+        branch_id: String,
+    ) -> Result<Vec<eggui_core::ArchivedMessageRecord>, StoreError> {
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms,archived_at_ms
+                 FROM messages
+                 WHERE conversation_id=?1 AND branch_id=?2 AND archived_at_ms IS NOT NULL
+                 ORDER BY created_at_ms,id",
+            )?;
+            Ok(statement
+                .query_map(params![conversation_id, branch_id], |row| {
+                    Ok(eggui_core::ArchivedMessageRecord {
+                        id: row.get(0)?,
+                        conversation_id: row.get(1)?,
+                        branch_id: row.get(2)?,
+                        parent_id: row.get(3)?,
+                        role: row.get(4)?,
+                        content_json: row.get(5)?,
+                        created_at_ms: row.get(6)?,
+                        archived_at_ms: row.get(7)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
     pub async fn project_summary(
         &self,
         folder_id: String,
@@ -9910,7 +10264,7 @@ impl Store {
         self.call(move |connection| {
             let conversation = connection.query_row("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled,model_ui,model_plugins FROM conversations WHERE id=?1", [&id], row_conversation).optional()?;
             let Some(conversation) = conversation else { return Ok(None) };
-            let mut statement = connection.prepare("WITH RECURSIVE chain(id,parent_id,conversation_id,branch_id,role,content_json,created_at_ms,depth) AS (SELECT id,parent_id,conversation_id,branch_id,role,content_json,created_at_ms,0 FROM messages WHERE id=(SELECT tip_message_id FROM branches WHERE id=?1) UNION ALL SELECT m.id,m.parent_id,m.conversation_id,m.branch_id,m.role,m.content_json,m.created_at_ms,c.depth+1 FROM messages m JOIN chain c ON m.id=c.parent_id) SELECT id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms FROM chain ORDER BY depth DESC")?;
+            let mut statement = connection.prepare("WITH RECURSIVE chain(id,parent_id,conversation_id,branch_id,role,content_json,created_at_ms,archived_at_ms,depth) AS (SELECT id,parent_id,conversation_id,branch_id,role,content_json,created_at_ms,archived_at_ms,0 FROM messages WHERE id=(SELECT tip_message_id FROM branches WHERE id=?1) UNION ALL SELECT m.id,m.parent_id,m.conversation_id,m.branch_id,m.role,m.content_json,m.created_at_ms,m.archived_at_ms,c.depth+1 FROM messages m JOIN chain c ON m.id=c.parent_id WHERE m.archived_at_ms IS NULL) SELECT id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms FROM chain WHERE archived_at_ms IS NULL ORDER BY depth DESC")?;
             let rows = statement.query_map([&conversation.selected_branch_id], row_message)?;
             let messages = rows.collect::<Result<Vec<_>, _>>()?;
             let mut branches_stmt = connection.prepare("SELECT id,conversation_id,name,tip_message_id,created_at_ms,parent_branch_id,fork_message_id FROM branches WHERE conversation_id=?1 ORDER BY created_at_ms,id")?;
@@ -9921,17 +10275,41 @@ impl Store {
 
     /// Load history for an explicit branch. Generation uses the branch captured
     /// by the run, even if the user switches the visible branch mid-stream.
+    /// Bots M016: the default is the live branch; an archived prefix is only
+    /// reachable through `get_conversation_branch_all`.
     pub async fn get_conversation_branch(
         &self,
         id: String,
         branch_id: String,
     ) -> Result<Option<ConversationDetail>, StoreError> {
+        self.get_conversation_branch_mode(id, branch_id, BranchReadMode::Live)
+            .await
+    }
+
+    /// The whole branch, including the archived prefix. Export, history search
+    /// and the archived-transcript view read this mode.
+    pub async fn get_conversation_branch_all(
+        &self,
+        id: String,
+        branch_id: String,
+    ) -> Result<Option<ConversationDetail>, StoreError> {
+        self.get_conversation_branch_mode(id, branch_id, BranchReadMode::All)
+            .await
+    }
+
+    pub async fn get_conversation_branch_mode(
+        &self,
+        id: String,
+        branch_id: String,
+        mode: BranchReadMode,
+    ) -> Result<Option<ConversationDetail>, StoreError> {
+        let include_archived = mode == BranchReadMode::All;
         self.call(move |connection| {
             let mut conversation = connection.query_row("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled,model_ui,model_plugins FROM conversations WHERE id=?1 AND EXISTS(SELECT 1 FROM branches WHERE id=?2 AND conversation_id=?1)", params![id,branch_id], row_conversation).optional()?;
             let Some(mut summary) = conversation.take() else { return Ok(None) };
             summary.selected_branch_id = branch_id.clone();
-            let mut statement = connection.prepare("WITH RECURSIVE chain(id,parent_id,conversation_id,branch_id,role,content_json,created_at_ms,depth) AS (SELECT id,parent_id,conversation_id,branch_id,role,content_json,created_at_ms,0 FROM messages WHERE id=(SELECT tip_message_id FROM branches WHERE id=?1) UNION ALL SELECT m.id,m.parent_id,m.conversation_id,m.branch_id,m.role,m.content_json,m.created_at_ms,c.depth+1 FROM messages m JOIN chain c ON m.id=c.parent_id) SELECT id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms FROM chain ORDER BY depth DESC")?;
-            let messages = statement.query_map([&branch_id], row_message)?.collect::<Result<Vec<_>, _>>()?;
+            let mut statement = connection.prepare("WITH RECURSIVE chain(id,parent_id,conversation_id,branch_id,role,content_json,created_at_ms,archived_at_ms,depth) AS (SELECT id,parent_id,conversation_id,branch_id,role,content_json,created_at_ms,archived_at_ms,0 FROM messages WHERE id=(SELECT tip_message_id FROM branches WHERE id=?1) UNION ALL SELECT m.id,m.parent_id,m.conversation_id,m.branch_id,m.role,m.content_json,m.created_at_ms,m.archived_at_ms,c.depth+1 FROM messages m JOIN chain c ON m.id=c.parent_id WHERE (?2 = 1 OR m.archived_at_ms IS NULL)) SELECT id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms FROM chain WHERE (?2 = 1 OR archived_at_ms IS NULL) ORDER BY depth DESC")?;
+            let messages = statement.query_map(rusqlite::params![&branch_id, include_archived as i64], row_message)?.collect::<Result<Vec<_>, _>>()?;
             let mut branches_stmt = connection.prepare("SELECT id,conversation_id,name,tip_message_id,created_at_ms,parent_branch_id,fork_message_id FROM branches WHERE conversation_id=?1 ORDER BY created_at_ms,id")?;
             let branches = branches_stmt.query_map([&id], row_branch)?.collect::<Result<Vec<_>, _>>()?;
             Ok(Some(ConversationDetail { conversation:summary, messages, branches }))
@@ -10205,7 +10583,12 @@ impl Store {
         }
         self.call(move |connection| {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let (role,parent_id,source_branch): (String,Option<String>,String) = transaction.query_row("SELECT role,parent_id,branch_id FROM messages WHERE id=?1 AND conversation_id=?2", params![message_id,conversation_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?.ok_or_else(|| StoreError("Message was not found.".into()))?;
+            let (role,parent_id,source_branch,archived_at_ms): (String,Option<String>,String,Option<i64>) = transaction.query_row("SELECT role,parent_id,branch_id,archived_at_ms FROM messages WHERE id=?1 AND conversation_id=?2", params![message_id,conversation_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional()?.ok_or_else(|| StoreError("Message was not found.".into()))?;
+            // Bots M016: editing a closed message would resurrect its content as
+            // a live message. The archive is read-only; continue from the tail.
+            if archived_at_ms.is_some() {
+                return Err(StoreError("This message is in the summarized prefix and cannot be edited. Open the archived transcript to read it, or continue from the newest turn.".into()));
+            }
             if role != "user" { return Err(StoreError("Only user messages can be edited.".into())); }
             let count: i64 = transaction.query_row("SELECT count(*) FROM branches WHERE conversation_id=?1", [&conversation_id], |row| row.get(0))?;
             let now = now_ms();
@@ -10355,8 +10738,12 @@ impl Store {
     ) -> Result<RunRecord, StoreError> {
         self.call(move |connection| {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let (conversation_id,source_branch,parent_id,role): (String,String,Option<String>,String) = transaction.query_row("SELECT conversation_id,branch_id,parent_id,role FROM messages WHERE id=?1", [&message_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional()?.ok_or_else(|| StoreError("Message was not found.".into()))?;
+            let (conversation_id,source_branch,parent_id,role,archived_at_ms): (String,String,Option<String>,String,Option<i64>) = transaction.query_row("SELECT conversation_id,branch_id,parent_id,role,archived_at_ms FROM messages WHERE id=?1", [&message_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))).optional()?.ok_or_else(|| StoreError("Message was not found.".into()))?;
             if role != "assistant" { return Err(StoreError("Only assistant messages can be regenerated.".into())); }
+            // Bots M016: regenerating a closed message would resurrect it live.
+            if archived_at_ms.is_some() {
+                return Err(StoreError("This message is in the summarized prefix and cannot be regenerated. Continue from the newest turn instead.".into()));
+            }
             let prompt_id = parent_id.ok_or_else(|| StoreError("Assistant message has no prompt to regenerate.".into()))?;
             let active: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE conversation_id=?1 AND status IN ('queued','streaming'))", [&conversation_id], |row| row.get(0))?;
             if active { return Err(StoreError("This conversation already has an active generation.".into())); }
@@ -11689,6 +12076,27 @@ impl Store {
         request: BeginRun,
         thinking_level: Option<String>,
     ) -> Result<StartedRun, StoreError> {
+        self.begin_run_inner(request, thinking_level, None).await
+    }
+
+    /// Bots M015: start a run whose user message and reply live on a background
+    /// branch instead of the conversation's selected branch. Wake and dream
+    /// turns use it so the owner's window never sees a server-authored brief.
+    /// The branch must already belong to the conversation.
+    pub async fn begin_background_run(
+        &self,
+        request: BeginRun,
+        branch_id: String,
+    ) -> Result<StartedRun, StoreError> {
+        self.begin_run_inner(request, None, Some(branch_id)).await
+    }
+
+    async fn begin_run_inner(
+        &self,
+        request: BeginRun,
+        thinking_level: Option<String>,
+        target_branch: Option<String>,
+    ) -> Result<StartedRun, StoreError> {
         if request.user_content.len() > 1024 * 1024
             || request
                 .tool
@@ -11706,7 +12114,25 @@ impl Store {
         }
         self.call(move |connection| {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let branch_id: String = transaction.query_row("SELECT selected_branch_id FROM conversations WHERE id=?1", [&request.conversation_id], |row| row.get(0))?;
+            let default_branch: String = transaction.query_row("SELECT selected_branch_id FROM conversations WHERE id=?1", [&request.conversation_id], |row| row.get(0))?;
+            // Bots M015: a wake or dream writes to its background branch; the
+            // owner's selected branch is never touched by it.
+            let branch_id = match target_branch.as_deref() {
+                Some(branch_id) => {
+                    let belongs: bool = transaction.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM branches WHERE id=?1 AND conversation_id=?2)",
+                        params![branch_id, request.conversation_id],
+                        |row| row.get(0),
+                    )?;
+                    if !belongs {
+                        return Err(StoreError(
+                            "The target branch does not belong to this conversation.".into(),
+                        ));
+                    }
+                    branch_id.to_owned()
+                }
+                None => default_branch,
+            };
             let active: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE conversation_id=?1 AND status IN ('queued','streaming'))", [&request.conversation_id], |row| row.get(0))?;
             if active { return Err(StoreError("This conversation already has an active generation.".into())); }
             let active_count: i64 = transaction.query_row("SELECT count(*) FROM runs WHERE status IN ('queued','streaming')", [], |row| row.get(0))?;
@@ -11736,7 +12162,9 @@ impl Store {
                 now,
             )?;
             transaction.execute("UPDATE branches SET tip_message_id=?2 WHERE id=?1", params![branch_id, message_id])?;
-            if !title_candidate.is_empty() {
+            // A background write never names the conversation: the owner's
+            // first message does, not a server-authored wake brief.
+            if !title_candidate.is_empty() && target_branch.is_none() {
                 transaction.execute("UPDATE conversations SET title=substr(?2,1,80) WHERE id=?1 AND title='New conversation' AND title_is_manual=0", params![request.conversation_id, title_candidate])?;
             }
             let run_id = Uuid::new_v4().to_string();
@@ -13493,6 +13921,18 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
                 "../migrations/0054_playbook_owner_cascade.sql"
             ))?;
             migrated = 54;
+        }
+        if migrated == 54 {
+            transaction.execute_batch(include_str!(
+                "../migrations/0055_bot_dream_failure_and_context_measure.sql"
+            ))?;
+            migrated = 55;
+        }
+        if migrated == 55 {
+            transaction.execute_batch(include_str!(
+                "../migrations/0056_archived_message_prefix.sql"
+            ))?;
+            migrated = 56;
         }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
@@ -16885,7 +17325,7 @@ fn row_folder(row: &rusqlite::Row<'_>) -> rusqlite::Result<FolderRecord> {
 /// Every bot read joins its hidden folder and conversation so a half-created
 /// bot is impossible to observe. The two trailing values are derived: unread
 /// notifications for the bot conversation and the conversation's last write.
-const BOT_COLUMNS: &str = "b.id,b.name,b.icon,b.color,b.conversation_id,f.id,b.instructions,b.onboarding,b.state,b.pause_reason,b.created_at_ms,b.updated_at_ms,b.retired_at_ms,(SELECT count(*) FROM notifications n WHERE n.conversation_id=b.conversation_id AND n.read_at_ms IS NULL),c.updated_at_ms,b.daily_token_budget,b.temp_budget_extra,b.temp_budget_until_ms,b.budget_paused,b.next_wake_at_ms,b.wake_cap_per_day,(SELECT count(*) FROM bot_wakes w WHERE w.bot_id=b.id AND w.state IN ('claimed','running')),b.continuity_version,b.dream_hour,b.last_dream_at_ms,(SELECT cs.version FROM conversation_summaries cs WHERE cs.conversation_id=b.conversation_id AND cs.branch_id=c.selected_branch_id),(SELECT cs.updated_at_ms FROM conversation_summaries cs WHERE cs.conversation_id=b.conversation_id AND cs.branch_id=c.selected_branch_id),(SELECT cs.through_message_id FROM conversation_summaries cs WHERE cs.conversation_id=b.conversation_id AND cs.branch_id=c.selected_branch_id),b.model_connection_id,b.model_id,b.idle_wake_streak,b.owner_context_enabled";
+const BOT_COLUMNS: &str = "b.id,b.name,b.icon,b.color,b.conversation_id,f.id,b.instructions,b.onboarding,b.state,b.pause_reason,b.created_at_ms,b.updated_at_ms,b.retired_at_ms,(SELECT count(*) FROM notifications n WHERE n.conversation_id=b.conversation_id AND n.read_at_ms IS NULL),c.updated_at_ms,b.daily_token_budget,b.temp_budget_extra,b.temp_budget_until_ms,b.budget_paused,b.next_wake_at_ms,b.wake_cap_per_day,(SELECT count(*) FROM bot_wakes w WHERE w.bot_id=b.id AND w.state IN ('claimed','running')),b.continuity_version,b.dream_hour,b.last_dream_at_ms,(SELECT cs.version FROM conversation_summaries cs WHERE cs.conversation_id=b.conversation_id AND cs.branch_id=c.selected_branch_id),(SELECT cs.updated_at_ms FROM conversation_summaries cs WHERE cs.conversation_id=b.conversation_id AND cs.branch_id=c.selected_branch_id),(SELECT cs.through_message_id FROM conversation_summaries cs WHERE cs.conversation_id=b.conversation_id AND cs.branch_id=c.selected_branch_id),b.model_connection_id,b.model_id,b.idle_wake_streak,b.owner_context_enabled,b.dream_consecutive_failures,b.dream_paused_until_ms,b.dream_notice_at_ms";
 
 fn row_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotRecord> {
     Ok(BotRecord {
@@ -16930,6 +17370,9 @@ fn row_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotRecord> {
         model_id: row.get(29)?,
         idle_wake_streak: row.get(30)?,
         owner_context_enabled: row.get::<_, i64>(31)? != 0,
+        dream_consecutive_failures: row.get(32)?,
+        dream_paused_until_ms: row.get(33)?,
+        dream_notice_at_ms: row.get(34)?,
         connection_problem: false,
         connection_error: None,
         running_work: false,

@@ -261,6 +261,16 @@ export type KnownContentPartType =
   | "memory_sources";
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "ConversationContextMeasure".
+ */
+export type ConversationContextMeasure = "composed" | "assembled";
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "ConversationContextSource".
+ */
+export type ConversationContextSource = "last_run" | "unavailable";
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "CutDecisionRequestDecision".
  */
 export type CutDecisionRequestDecision = "approve" | "force";
@@ -643,6 +653,8 @@ export interface EggUIClientAPISharedWireTypes {
   agent_usage_rollup: AgentUsageRollup;
   api_error: ApiError;
   app_settings: AppSettings;
+  archived_message: ArchivedMessage;
+  archived_transcript: ArchivedTranscript;
   assign_bot_memory_profile: AssignBotMemoryProfile;
   attachment: Attachment;
   attachment_capability_value: AttachmentCapabilityValue;
@@ -715,7 +727,11 @@ export interface EggUIClientAPISharedWireTypes {
   connection_input: ConnectionInput;
   content_part: ContentPart;
   conversation: Conversation;
+  conversation_context: ConversationContext;
+  conversation_context_measure: ConversationContextMeasure;
+  conversation_context_source: ConversationContextSource;
   conversation_detail: ConversationDetail;
+  conversation_dream_state: ConversationDreamState;
   conversation_list_entry: ConversationListEntry;
   conversation_message: ConversationMessage;
   conversation_summary: ConversationSummary;
@@ -1443,6 +1459,30 @@ export interface CodingRuntimeStatus {
 export interface CodingRuntimeIssue {
   code: string;
   message: string;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "ArchivedMessage".
+ */
+export interface ArchivedMessage {
+  archived_at_ms: number;
+  content_json: string;
+  created_at_ms: number;
+  id: string;
+  role: string;
+  [k: string]: unknown;
+}
+/**
+ * Bots M016: the read-only archived transcript of one branch.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "ArchivedTranscript".
+ */
+export interface ArchivedTranscript {
+  branch_id: string;
+  conversation_id: string;
+  messages: ArchivedMessage[];
   [k: string]: unknown;
 }
 /**
@@ -2306,6 +2346,41 @@ export interface Conversation {
   selected_branch_id: string;
   title: string;
   updated_at_ms: number;
+  [k: string]: unknown;
+}
+/**
+ * Bots M015: what the next run would actually send, never the stored bytes.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "ConversationContext".
+ */
+export interface ConversationContext {
+  archived_messages: number;
+  background_branch_id: string | null;
+  background_messages: number;
+  branch_id: string;
+  bytes: number;
+  cap_bytes: number;
+  conversation_id: string;
+  dream: (ConversationDreamState | null) | null;
+  live_messages: number;
+  measure: ConversationContextMeasure;
+  source: ConversationContextSource;
+  summary_through_message_id: string | null;
+  summary_version: number | null;
+  [k: string]: unknown;
+}
+/**
+ * Bots M015: the durable dream failure state the owner surfaces read.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "ConversationDreamState".
+ */
+export interface ConversationDreamState {
+  consecutive_failures: number;
+  notice_at_ms: number | null;
+  paused: boolean;
+  paused_until_ms: number | null;
   [k: string]: unknown;
 }
 /**

@@ -11,6 +11,7 @@
   import Button from '../ui/Button.svelte';
 
   const projectFolder = $derived(app.currentFolder);
+  const effectiveContext = $derived(app.effectiveContext);
 
   // Bots M008: the Context toggle exists only for a bot's conversation, and the
   // preview belongs to that bot. It is read-only and never becomes a message.
@@ -451,7 +452,9 @@
           <div><dt>Model</dt><dd>{app.selectedModelId || 'Not selected'}</dd></div>
           <div><dt>Connection</dt><dd>{app.selectedConnection?.name ?? 'Not selected'}</dd></div>
           <div><dt>Messages</dt><dd>{app.conversationDetail?.messages.length ?? 0}</dd></div>
-          <div><dt>Context</dt><dd>{app.contextTokens.toLocaleString()} / {app.contextTokenLimit.toLocaleString()} tokens</dd></div>
+          {#if app.contextKnown}
+            <div><dt>Effective context</dt><dd>{app.contextMeasure} · {formatBytes(app.contextBytes)} / {formatBytes(app.contextLimitBytes)}</dd></div>
+          {/if}
           <div>
             <dt>Memory</dt>
             <dd>{app.currentConversation?.memory_enabled === false ? 'Off (incognito)' : 'On'}</dd>
@@ -460,6 +463,23 @@
             <div><dt>Last usage</dt><dd>{app.usage.input ?? '—'} in / {app.usage.output ?? '—'} out</dd></div>
           {/if}
         </dl>
+        {#if effectiveContext && (effectiveContext.summary_version != null || effectiveContext.archived_messages > 0 || bot)}
+          <div class="context-memory-policy context-summary" aria-label="Summary and archive">
+            <h3>Summary and archive</h3>
+            {#if effectiveContext.summary_version != null}
+              <p class="hint">Summary v{effectiveContext.summary_version}{#if effectiveContext.summary_through_message_id}{' '}· through {effectiveContext.summary_through_message_id}{/if}</p>
+            {/if}
+            {#if effectiveContext.archived_messages > 0}
+              <p class="hint">{effectiveContext.archived_messages} earlier turns summarized</p>
+            {/if}
+            {#if bot}
+              <p class="hint">{effectiveContext.background_messages} background messages</p>
+              {#if effectiveContext.dream}
+                <p class="hint">Dream: {effectiveContext.dream.consecutive_failures} consecutive failures{#if effectiveContext.dream.paused}{' '}· paused{/if}</p>
+              {/if}
+            {/if}
+          </div>
+        {/if}
         {#if app.currentConversation?.memory_enabled === false}
           <p class="hint">
             Incognito is on: nothing is retrieved from memory and nothing new is saved. Tools, attachments,

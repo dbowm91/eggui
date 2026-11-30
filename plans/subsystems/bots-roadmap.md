@@ -36,6 +36,14 @@ Invariants: a fresh install starts with one unconfigured `Eggbot`; otherwise a b
 
 **M014 — Continuity drift guard** (quality; ready; no schema). Hard: M012 and Memory M008 closed. The size guard already refuses a collapse to under half. It does not refuse a same-sized rewrite that drops names, years and identifiers. Reuse the summary distinctive-token rule. The model tool cannot skip that check; `allow_shrink` remains a size exception only, and only the owner HTTP surface may set it. A refusal keeps the installed note and does not fail the dream. No memory row is written. See [the M014 plan](../implementation/bots/014-continuity-drift-and-dream-constraints.md).
 
+### Context-continuity line (implemented 2026-11-29; schema 56)
+
+**M015 — Effective context, background wake transcripts and dream failure policy** (corrective; closed; schema 55). The composer stops measuring stored text against 900 KiB; bot conversations report the composed measure, hidden wake briefs stop counting, and wake/dream turns move to a background branch so the owner's window holds only owner turns and the bot's answers. Dream failures gain a 5 m/15 m/1 h/6 h/24 h backoff, a pause after five consecutive failures with one notice, and no transcript write when a run cannot start. See [the M015 plan](../implementation/bots/015-effective-context-and-background-dream-isolation.md) and its [closure record](../closure/bots/015-status.md).
+
+**M016 — Closed-prefix compaction and commitment-preserving summaries** (capability; closed; schema 56). A compaction pass installs a summary and archives the covered prefix in one transaction. Archived messages remain exportable, searchable and inspectable but leave ordinary branch loads, the chat timeline and accounting. The digest gains a bounded commitment handoff. See [the M016 plan](../implementation/bots/016-closed-prefix-compaction.md) and its [closure record](../closure/bots/016-status.md).
+
+**M017 — Agent context continuity for leads and subagents** (corrective; closed; no schema). Subagents receive their constructed context only; leads receive constructed context plus a rolling summary and a bounded tail; handoffs carry commitments rather than a transcript. No lead or subagent run may fail with `context_too_large`. See [the M017 plan](../implementation/bots/017-agent-context-continuity.md) and its [closure record](../closure/bots/017-status.md).
+
 ### Corrective line (closed before M005)
 
 **M007 — Metering completeness** (corrective; closed). Schema 30. Every provider call made on a bot's behalf is charged exactly once, including deep-research and search-worker calls, and a call whose provider reports no usage is recorded and counted as unmetered instead of vanishing; a temporary increase always carries its next-local-midnight expiry. See [the M007 plan](../implementation/bots/007-metering-completeness.md) and its [closure record](../closure/bots/007-status.md).

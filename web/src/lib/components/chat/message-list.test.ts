@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import MessageList from './MessageList.svelte';
 import { app } from '../../app-state.svelte';
 import { clearWidgetHtmlCache } from '../../widget-html-cache';
+import * as api from '../../api';
 import type {
+  ConversationContext,
   ConversationDetail,
   Message,
   PluginSummary,
@@ -135,6 +137,7 @@ beforeEach(() => {
   app.plugins = [plugin];
   app.selectedConversationId = 'c1';
   app.conversationDetail = detail();
+  app.effectiveContext = null;
   app.activeRun = null;
   app.liveText = '';
   app.liveReasoning = '';
@@ -153,6 +156,7 @@ afterEach(() => {
   cleanup();
   app.plugins = [];
   app.conversationDetail = null;
+  app.effectiveContext = null;
   app.activeRun = null;
   app.liveText = '';
   app.liveReasoning = '';
@@ -202,6 +206,40 @@ describe('MessageList research details', () => {
     expect(workPanel?.open).toBe(true);
     expect(workPanel?.textContent).toContain('No independent replication was located.');
     expect(workPanel?.textContent).toContain('Two reliable sources support the same conclusion.');
+  });
+});
+
+describe('MessageList archived transcript', () => {
+  it('renders the summarized-prefix marker and opens a read-only archived transcript', async () => {
+    const context: ConversationContext = {
+      conversation_id: 'c1', branch_id: 'b1', measure: 'assembled', source: 'last_run',
+      bytes: 1024, cap_bytes: 900 * 1024, live_messages: 1, archived_messages: 12,
+      background_branch_id: null, background_messages: 0, summary_version: 2,
+      summary_through_message_id: 'm-12', dream: null
+    };
+    app.effectiveContext = context;
+    const archiveRequest = vi.spyOn(api, 'conversationArchived').mockResolvedValue({
+      conversation_id: 'c1', branch_id: 'b1', messages: [{
+        id: 'old-1', role: 'user', content_json: JSON.stringify([{ type: 'text', text: 'An archived question.' }]),
+        created_at_ms: 1, archived_at_ms: 2
+      }]
+    });
+
+    const { container } = render(MessageList);
+    const marker = container.querySelector('.message-day[role="separator"]');
+    expect(marker?.textContent).toContain('12 earlier turns summarized');
+
+    await fireEvent.click(screen.getByRole('button', { name: 'View archived' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(archiveRequest).toHaveBeenCalledWith('c1', 'b1');
+    expect(within(dialog).getByRole('heading', { name: 'User' })).toBeTruthy();
+    expect(within(dialog).getByText('An archived question.')).toBeTruthy();
+    expect(container.querySelector('.message-list-inner')?.textContent).not.toContain('An archived question.');
+    expect(within(dialog).getAllByRole('button')).toHaveLength(1);
+    expect(dialog.querySelector('form, input, textarea, [contenteditable="true"]')).toBeNull();
+
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Close archived transcript' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
 });
 

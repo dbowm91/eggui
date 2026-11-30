@@ -812,7 +812,7 @@ A completed wake episode records the trigger, the reason, the outcome, the
 token cost and up to three deduplicated tool labels read from the wake's own
 run. A wake with no tool activity renders `Tools: none recorded.`, and a
 failed label lookup renders `Tools: not recorded.` without failing the
-episode write. The summary stays deterministic and capped at 4 KiB.
+episode write. The summary stays deterministic and capped at 4 KiB. Bots M016 adds a closed-prefix contract: the summary is accompanied by an archived prefix, carries open commitments, decisions and unresolved questions before the line digest, and is installed in the same transaction that strips the covered prefix from live reads. The model-assisted handoff is deferred because it cannot yet be metered against the bot's daily budget; the deterministic handoff spends no tokens.
 
 The Memory panel shows the last pass — its time, its rollups, its demoted
 episodes and nodes, whether the quota was exceeded and the eligible bytes it

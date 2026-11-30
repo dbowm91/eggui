@@ -39,6 +39,7 @@ import {
   importBundle,
   resetBrowserProfile as resetBrowserProfileApi,
   conversation as fetchConversation,
+  conversationContext as fetchConversationContext,
   conversationWidgetSnapshots,
   writeWidgetSnapshot as writeWidgetSnapshotApi,
   plugins as fetchPlugins,
@@ -91,6 +92,7 @@ import {
   ApiRequestError,
   type Conversation,
   type ConversationDetail,
+  type ConversationContext,
   type Message,
   type QuestionAnswer,
   type QuestionSet,
@@ -235,6 +237,8 @@ type ConnectionForm = {
   clear_credentials: boolean;
   send_opencode_session: boolean;
 };
+
+type ConversationContextView = ConversationContext;
 
 type ProviderPreset = 'ollama' | 'lmstudio' | 'opencode' | 'custom';
 
@@ -422,6 +426,7 @@ class AppState {
 
   selectedConversationId = $state('');
   conversationDetail = $state<ConversationDetail | null>(null);
+  effectiveContext = $state<ConversationContextView | null>(null);
   loadingConversationId = $state('');
   selectedConnectionId = $state('');
   selectedModelId = $state('');
@@ -652,6 +657,7 @@ class AppState {
   private memoryLoadToken = 0;
   private memoryStatusToken = 0;
   private started = false;
+  private effectiveContextRequest = 0;
   private workspaceSubscription: (() => void) | null = null;
   private focusReturn: HTMLElement | null = null;
 
@@ -723,15 +729,43 @@ class AppState {
     return visibleMessages(this.conversationDetail?.messages ?? []);
   }
 
+  async loadEffectiveContext(conversationId: string, branchId: string) {
+    if (this.selectedConversationId !== conversationId
+      || this.conversationDetail?.conversation.selected_branch_id !== branchId) return;
+    const requestId = ++this.effectiveContextRequest;
+    const existing = this.effectiveContext;
+    if (!existing || existing.conversation_id !== conversationId || existing.branch_id !== branchId) {
+      this.effectiveContext = null;
+    }
+    try {
+      const context = await fetchConversationContext(conversationId, branchId);
+      if (requestId !== this.effectiveContextRequest
+        || this.selectedConversationId !== conversationId
+        || this.conversationDetail?.conversation.selected_branch_id !== branchId) return;
+      this.effectiveContext = context;
+    } catch {
+      if (requestId === this.effectiveContextRequest
+        && this.selectedConversationId === conversationId
+        && this.conversationDetail?.conversation.selected_branch_id === branchId) {
+        this.effectiveContext = null;
+      }
+    }
+  }
+
+  get contextKnown(): boolean {
+    return this.effectiveContext?.source === 'last_run';
+  }
+
+  get contextMeasure(): ConversationContextView['measure'] | null {
+    return this.effectiveContext?.measure ?? null;
+  }
+
   get contextBytes(): number {
-    const messages = (this.conversationDetail?.messages ?? [])
-      .filter(item => item.role === 'user' || item.role === 'assistant')
-      .map(item => ({ role: item.role, content: this.messageContent(item.content_json) }));
-    return new TextEncoder().encode(JSON.stringify(messages)).length;
+    return this.effectiveContext?.bytes ?? 0;
   }
 
   get contextLimitBytes(): number {
-    return 900 * 1024;
+    return this.effectiveContext?.cap_bytes ?? 0;
   }
 
   get contextTokens(): number {
@@ -743,6 +777,7 @@ class AppState {
   }
 
   get contextPercent(): number {
+    if (!this.contextKnown || this.contextLimitBytes <= 0) return 0;
     return Math.min(100, Math.round((this.contextBytes / this.contextLimitBytes) * 100));
   }
 
@@ -2413,6 +2448,8 @@ class AppState {
     this.mcpConsentLoading = false;
     this.mcpConsentConversationId = '';
     this.conversationDetail = null;
+    this.effectiveContextRequest += 1;
+    this.effectiveContext = null;
     this.activeRun = null;
     this.liveText = '';
     this.liveReasoning = '';
@@ -2457,6 +2494,7 @@ class AppState {
         conversationWidgetSnapshots(id).catch(() => [])
       ]);
       this.conversationDetail = detail;
+      void this.loadEffectiveContext(id, detail.conversation.selected_branch_id);
       this.widgetSnapshots = sanitizeWidgetSnapshots(snapshots);
       this.instructionsDraft = this.conversationDetail.conversation.instructions ?? '';
       this.webEvidence = await conversationEvidence(id).catch(() => []);
@@ -2517,6 +2555,8 @@ class AppState {
     this.monitorControllers.clear();
     this.selectedConversationId = '';
     this.conversationDetail = null;
+    this.effectiveContextRequest += 1;
+    this.effectiveContext = null;
     this.mcpConsent = true;
     this.mcpConsentLoading = false;
     this.mcpConsentConversationId = '';
@@ -3061,6 +3101,7 @@ class AppState {
     ]);
     this.conversationDetail = detail;
     this.widgetSnapshots = sanitizeWidgetSnapshots(snapshots);
+    await this.loadEffectiveContext(id, detail.conversation.selected_branch_id);
     this.webEvidence = await conversationEvidence(id).catch(() => this.webEvidence);
     document.title = `${this.conversationDetail.conversation.title} · EggUI`;
   }
@@ -3782,8 +3823,11 @@ class AppState {
       this.workEvents = [];
       this.runStartedAt = null;
       this.runFinishedAt = null;
+      this.effectiveContextRequest += 1;
+      this.effectiveContext = null;
       await selectBranch(this.selectedConversationId, branchId);
       this.conversationDetail = await fetchConversation(this.selectedConversationId);
+      void this.loadEffectiveContext(this.selectedConversationId, this.conversationDetail.conversation.selected_branch_id);
       const branchRun = await latestRun(this.selectedConversationId);
       if (branchRun) {
         this.activeRun = branchRun;

@@ -9,6 +9,8 @@ import {
   listAgentTeams,
   setBotAutonomy,
   botContextPreview,
+  conversationContext,
+  conversationArchived,
   callPluginTool,
   clearMemories,
   codingRuntime,
@@ -718,6 +720,27 @@ describe('coding artifact API', () => {
     vi.stubGlobal('fetch', fetchMock);
     await expect(libraryAsset('lib/1')).resolves.toEqual({ id: 'lib_1', title: 'Pizza Flappy Bird' });
     expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/library/assets/lib%2F1');
+  });
+});
+
+describe('conversation context and archive API', () => {
+  it('encodes conversation path segments and optional branch query values', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        conversation_id: 'chat/1', branch_id: 'branch 2', measure: 'composed', source: 'last_run',
+        bytes: 43008, cap_bytes: 98304, live_messages: 2, archived_messages: 4,
+        background_branch_id: null, background_messages: 0
+      })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        conversation_id: 'chat/1', branch_id: 'branch/3', messages: []
+      })));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await conversationContext('chat/1', 'branch 2');
+    await conversationArchived('chat/1', 'branch/3');
+
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/conversations/chat%2F1/context?branch_id=branch%202');
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/conversations/chat%2F1/archived?branch_id=branch%2F3');
   });
 });
 

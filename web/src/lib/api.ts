@@ -11,6 +11,8 @@ import type {
   Message,
   Branch,
   ConversationDetail,
+  ConversationContext,
+  ArchivedTranscript,
   SearchResult,
   MemoryMode,
   Folder,
@@ -339,6 +341,16 @@ export async function createConversation(folderId?: string, mcpConsent = true): 
   });
 }
 export async function conversation(id: string): Promise<ConversationDetail> { return request(`/api/v1/conversations/${encodeURIComponent(id)}`); }
+export async function conversationContext(id: string, branchId?: string): Promise<ConversationContext> {
+  const clean = branchId?.trim();
+  const query = clean ? `?branch_id=${encodeURIComponent(clean)}` : '';
+  return request(`/api/v1/conversations/${encodeURIComponent(id)}/context${query}`);
+}
+export async function conversationArchived(id: string, branchId?: string): Promise<ArchivedTranscript> {
+  const clean = branchId?.trim();
+  const query = clean ? `?branch_id=${encodeURIComponent(clean)}` : '';
+  return request(`/api/v1/conversations/${encodeURIComponent(id)}/archived${query}`);
+}
 export async function conversationWidgetSnapshots(id: string): Promise<WidgetSnapshot[]> {
   return request(`/api/v1/conversations/${encodeURIComponent(id)}/widget-snapshots`);
 }

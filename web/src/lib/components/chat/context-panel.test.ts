@@ -14,7 +14,7 @@ import ChatWorkspace from './ChatWorkspace.svelte';
 import * as api from '../../api';
 import { app } from '../../app-state.svelte';
 import { botsState } from '../../bots-state.svelte';
-import type { BotContextPreview, BotRecord, ConversationDetail } from '../../api';
+import type { BotContextPreview, BotRecord, ConversationContext, ConversationDetail } from '../../api';
 
 function bot(overrides: Partial<BotRecord> = {}): BotRecord {
   return {
@@ -140,6 +140,7 @@ beforeEach(() => {
   app.contextPanel = null;
   app.selectedConversationId = '';
   app.conversationDetail = null;
+  app.effectiveContext = null;
 });
 
 afterEach(() => {
@@ -153,6 +154,7 @@ afterEach(() => {
   app.contextPanel = null;
   app.selectedConversationId = '';
   app.conversationDetail = null;
+  app.effectiveContext = null;
 });
 
 describe('Bot context panel', () => {
@@ -411,6 +413,58 @@ describe('Bot context panel', () => {
       'No model bound yet — send the bot a message or choose one here.'
     );
     expect(binding.textContent).not.toMatch(/api[_-]?key|secret|token/i);
+  });
+});
+
+describe('Effective conversation context panel', () => {
+  it('uses server bytes and shows the summary, archive, background, and dream diagnostics', async () => {
+    const measured: ConversationContext = {
+      conversation_id: 'conv-b1', branch_id: 'branch-1', measure: 'assembled', source: 'last_run',
+      bytes: 43_008, cap_bytes: 98_304, live_messages: 2, archived_messages: 12,
+      background_branch_id: 'dream-branch', background_messages: 4,
+      summary_version: 3, summary_through_message_id: 'msg-12',
+      dream: { consecutive_failures: 2, paused: true, paused_until_ms: 123, notice_at_ms: null }
+    };
+    app.selectedConversationId = 'conv-b1';
+    const storedContent = JSON.stringify([{ type: 'text', text: 'x'.repeat(100_000) }]);
+    app.conversationDetail = {
+      ...detail(),
+      messages: [{ id: 'stored', conversation_id: 'conv-b1', branch_id: 'branch-1', parent_id: null, role: 'user', content_json: storedContent, created_at_ms: 1 }]
+    };
+    app.contextPanel = 'details';
+    botsState.bots = [bot()];
+    vi.spyOn(app, 'loadMcpConsent').mockResolvedValue();
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(measured)));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await app.loadEffectiveContext('conv-b1', 'branch-1');
+    expect(app.contextBytes).toBe(43_008);
+    expect(app.contextBytes).toBeLessThan(new TextEncoder().encode(storedContent).length);
+    expect(app.contextLimitBytes).toBe(98_304);
+
+    const { container } = render(ContextPanel);
+    expect(container.textContent).toContain('assembled · 42 KiB / 96 KiB');
+    expect(container.textContent).toContain('Summary v3 · through msg-12');
+    expect(container.textContent).toContain('12 earlier turns summarized');
+    expect(container.textContent).toContain('4 background messages');
+    expect(container.textContent).toContain('2 consecutive failures · paused');
+  });
+
+  it('shows no effective measure for an unavailable source', () => {
+    app.selectedConversationId = 'conv-b1';
+    app.conversationDetail = detail();
+    app.contextPanel = 'details';
+    app.effectiveContext = {
+      conversation_id: 'conv-b1', branch_id: 'branch-1', measure: 'assembled', source: 'unavailable',
+      bytes: 0, cap_bytes: 98_304, live_messages: 0, archived_messages: 0,
+      background_branch_id: null, background_messages: 0, summary_version: null,
+      summary_through_message_id: null, dream: null
+    };
+    const { container } = render(ContextPanel);
+
+    expect(app.contextKnown).toBe(false);
+    expect(container.textContent).not.toContain('Effective context');
+    expect(container.textContent).not.toContain('0 B / 96 KiB');
   });
 });
 

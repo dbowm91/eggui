@@ -3221,6 +3221,76 @@ pub struct BotContextPreview {
     pub tail_messages: f64,
 }
 
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+pub enum ConversationContextMeasure {
+    #[serde(rename = "composed")]
+    Composed,
+    #[serde(rename = "assembled")]
+    Assembled,
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+pub enum ConversationContextSource {
+    #[serde(rename = "last_run")]
+    LastRun,
+    #[serde(rename = "unavailable")]
+    Unavailable,
+}
+
+/// Bots M015: what the next run would actually send, never the stored bytes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ConversationContext {
+    pub conversation_id: String,
+    pub branch_id: String,
+    pub measure: ConversationContextMeasure,
+    pub source: ConversationContextSource,
+    pub bytes: f64,
+    pub cap_bytes: f64,
+    #[serde(default)]
+    pub summary_version: Option<f64>,
+    #[serde(default)]
+    pub summary_through_message_id: Option<String>,
+    pub live_messages: f64,
+    pub archived_messages: f64,
+    #[serde(default)]
+    pub background_branch_id: Option<String>,
+    pub background_messages: f64,
+    #[serde(default)]
+    pub dream: Option<ConversationDreamState>,
+}
+
+/// Bots M015: the durable dream failure state the owner surfaces read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ConversationDreamState {
+    pub consecutive_failures: f64,
+    pub paused: bool,
+    #[serde(default)]
+    pub paused_until_ms: Option<f64>,
+    #[serde(default)]
+    pub notice_at_ms: Option<f64>,
+}
+
+/// Bots M016: the read-only archived transcript of one branch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ArchivedTranscript {
+    pub conversation_id: String,
+    pub branch_id: String,
+    pub messages: Vec<ArchivedMessage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ArchivedMessage {
+    pub id: String,
+    pub role: String,
+    pub content_json: String,
+    pub created_at_ms: f64,
+    pub archived_at_ms: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BotPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]

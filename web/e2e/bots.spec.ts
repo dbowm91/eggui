@@ -209,7 +209,15 @@ test('a spent budget pauses the bot, disables Start and a temporary increase ret
   });
   expect(patched.ok()).toBe(true);
   const spent = await patched.json() as BotPayload;
-  expect(spent.remaining_today).toBe(0);
+  expect(spent.daily_token_budget).toBe(1000);
+  // The run's usage charge lands on its terminal event, which can trail the
+  // streamed assistant text by a moment. Wait for the charge, not the stream.
+  await expect
+    .poll(async () => {
+      const current = (await (await request.get(`/api/v1/bots/${bot.id}`)).json()) as BotPayload;
+      return current.remaining_today;
+    }, { timeout: 20_000 })
+    .toBe(0);
 
   await page.reload();
   const row = botRow(page, bot.id);

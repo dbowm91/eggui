@@ -194,6 +194,12 @@ pub struct ClientApiTypeCatalog {
     pub bot_context_section_name: crate::client_api_dtos::BotContextSectionName,
     pub bot_context_section: crate::client_api_dtos::BotContextSection,
     pub bot_context_preview: crate::client_api_dtos::BotContextPreview,
+    pub conversation_context: crate::client_api_dtos::ConversationContext,
+    pub conversation_context_measure: crate::client_api_dtos::ConversationContextMeasure,
+    pub conversation_context_source: crate::client_api_dtos::ConversationContextSource,
+    pub conversation_dream_state: crate::client_api_dtos::ConversationDreamState,
+    pub archived_transcript: crate::client_api_dtos::ArchivedTranscript,
+    pub archived_message: crate::client_api_dtos::ArchivedMessage,
     pub bot_patch: crate::client_api_dtos::BotPatch,
     pub bot_mcp_available_tool: crate::client_api_dtos::BotMcpAvailableTool,
     pub bot_mcp_tool_grant: crate::client_api_dtos::BotMcpToolGrant,
@@ -467,7 +473,7 @@ mod tests {
         // to be regenerated with it.
         assert_eq!(
             aliases.len(),
-            235,
+            237,
             "update the API DTO inventory when api.ts changes (the list now holds {} aliases)",
             aliases.len()
         );

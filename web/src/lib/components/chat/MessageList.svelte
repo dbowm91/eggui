@@ -11,6 +11,9 @@
   import MessageSources from './MessageSources.svelte';
   import QuestionCard from './QuestionCard.svelte';
   import WorkPanel from './WorkPanel.svelte';
+  import ArchivedTranscriptDialog from './ArchivedTranscriptDialog.svelte';
+
+  let archivedDialogOpen = $state(false);
 
   function terminalLabel(status: string): string {
     if (status === 'cancelled') return 'Response stopped';
@@ -70,6 +73,12 @@
       <div class="skeleton skeleton-block"></div>
       <div class="skeleton skeleton-block skeleton-block--short"></div>
     {:else if app.conversationDetail}
+      {#if app.effectiveContext && app.effectiveContext.archived_messages > 0}
+        <div class="message-day" role="separator">
+          <span>{app.effectiveContext.archived_messages} earlier turns summarized</span>
+          <button class="btn btn--ghost btn--sm" type="button" onclick={() => archivedDialogOpen = true}>View archived</button>
+        </div>
+      {/if}
       {#each visible as message, index (message.id)}
         {#if startsNewDay(visible, index)}
           <div class="message-day" role="separator">
@@ -160,3 +169,11 @@
     {/if}
   </div>
 </div>
+{#if app.conversationDetail}
+  <ArchivedTranscriptDialog
+    open={archivedDialogOpen}
+    conversationId={app.selectedConversationId}
+    branchId={app.conversationDetail.conversation.selected_branch_id}
+    onClose={() => archivedDialogOpen = false}
+  />
+{/if}

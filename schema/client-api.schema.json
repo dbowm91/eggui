@@ -2718,6 +2718,58 @@
       ],
       "type": "object"
     },
+    "ArchivedMessage": {
+      "properties": {
+        "archived_at_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "content_json": {
+          "type": "string"
+        },
+        "created_at_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "id": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "role",
+        "content_json",
+        "created_at_ms",
+        "archived_at_ms"
+      ],
+      "type": "object"
+    },
+    "ArchivedTranscript": {
+      "description": "Bots M016: the read-only archived transcript of one branch.",
+      "properties": {
+        "branch_id": {
+          "type": "string"
+        },
+        "conversation_id": {
+          "type": "string"
+        },
+        "messages": {
+          "items": {
+            "$ref": "#/$defs/ArchivedMessage"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "conversation_id",
+        "branch_id",
+        "messages"
+      ],
+      "type": "object"
+    },
     "AssignBotMemoryProfile": {
       "additionalProperties": false,
       "properties": {
@@ -6351,6 +6403,113 @@
       ],
       "type": "object"
     },
+    "ConversationContext": {
+      "description": "Bots M015: what the next run would actually send, never the stored bytes.",
+      "properties": {
+        "archived_messages": {
+          "format": "double",
+          "type": "number"
+        },
+        "background_branch_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "background_messages": {
+          "format": "double",
+          "type": "number"
+        },
+        "branch_id": {
+          "type": "string"
+        },
+        "bytes": {
+          "format": "double",
+          "type": "number"
+        },
+        "cap_bytes": {
+          "format": "double",
+          "type": "number"
+        },
+        "conversation_id": {
+          "type": "string"
+        },
+        "dream": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ConversationDreamState"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "live_messages": {
+          "format": "double",
+          "type": "number"
+        },
+        "measure": {
+          "$ref": "#/$defs/ConversationContextMeasure"
+        },
+        "source": {
+          "$ref": "#/$defs/ConversationContextSource"
+        },
+        "summary_through_message_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summary_version": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "conversation_id",
+        "branch_id",
+        "measure",
+        "source",
+        "bytes",
+        "cap_bytes",
+        "summary_version",
+        "summary_through_message_id",
+        "live_messages",
+        "archived_messages",
+        "background_branch_id",
+        "background_messages",
+        "dream"
+      ],
+      "type": "object"
+    },
+    "ConversationContextMeasure": {
+      "enum": [
+        "composed",
+        "assembled"
+      ],
+      "type": "string"
+    },
+    "ConversationContextSource": {
+      "enum": [
+        "last_run",
+        "unavailable"
+      ],
+      "type": "string"
+    },
     "ConversationDetail": {
       "description": "Conversation detail response view; deliberately separate from store-only rows.",
       "properties": {
@@ -6374,6 +6533,41 @@
         "conversation",
         "messages",
         "branches"
+      ],
+      "type": "object"
+    },
+    "ConversationDreamState": {
+      "description": "Bots M015: the durable dream failure state the owner surfaces read.",
+      "properties": {
+        "consecutive_failures": {
+          "format": "double",
+          "type": "number"
+        },
+        "notice_at_ms": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "paused": {
+          "type": "boolean"
+        },
+        "paused_until_ms": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "consecutive_failures",
+        "paused",
+        "paused_until_ms",
+        "notice_at_ms"
       ],
       "type": "object"
     },
@@ -13744,6 +13938,12 @@
     "app_settings": {
       "$ref": "#/$defs/AppSettings"
     },
+    "archived_message": {
+      "$ref": "#/$defs/ArchivedMessage"
+    },
+    "archived_transcript": {
+      "$ref": "#/$defs/ArchivedTranscript"
+    },
     "assign_bot_memory_profile": {
       "$ref": "#/$defs/AssignBotMemoryProfile"
     },
@@ -13960,8 +14160,20 @@
     "conversation": {
       "$ref": "#/$defs/Conversation"
     },
+    "conversation_context": {
+      "$ref": "#/$defs/ConversationContext"
+    },
+    "conversation_context_measure": {
+      "$ref": "#/$defs/ConversationContextMeasure"
+    },
+    "conversation_context_source": {
+      "$ref": "#/$defs/ConversationContextSource"
+    },
     "conversation_detail": {
       "$ref": "#/$defs/ConversationDetail"
+    },
+    "conversation_dream_state": {
+      "$ref": "#/$defs/ConversationDreamState"
     },
     "conversation_list_entry": {
       "$ref": "#/$defs/ConversationListEntry"
@@ -14614,6 +14826,12 @@
     "bot_context_section_name",
     "bot_context_section",
     "bot_context_preview",
+    "conversation_context",
+    "conversation_context_measure",
+    "conversation_context_source",
+    "conversation_dream_state",
+    "archived_transcript",
+    "archived_message",
     "bot_patch",
     "bot_mcp_available_tool",
     "bot_mcp_tool_grant",

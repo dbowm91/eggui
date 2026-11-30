@@ -988,3 +988,27 @@ records hold the evidence ([M007](../plans/closure/bots/007-status.md),
 [M008](../plans/closure/bots/008-status.md),
 [M009](../plans/closure/bots/009-status.md),
 [M010](../plans/closure/bots/010-status.md)).
+
+## Context continuity (Bots M015–M017)
+
+- **Effective context, not stored bytes.** Every run records the bytes it
+  actually sent in `runs.context_bytes`. `GET /api/v1/conversations/{id}/context`
+  returns that number with the applicable cap and a measure: `composed` for a
+  bot conversation and `assembled` for every other run. The composer reads the
+  server measure; it never derives a budget from stored messages and never blocks
+  a send on a heuristic.
+- **Background turns are not owner chat.** Wake and dream turns write to a
+  deterministic background branch (`<conversation>:background`), created
+  idempotently by `INSERT OR IGNORE`. The owner selected branch, branch loaders
+  and effective-context accounting never include it. The brief and its answer
+  remain reachable in the bot panels; the chat timeline stays owner turns and the
+  replies to them.
+- **A background failure backs off.** A dream that cannot start (no model, no
+  provider connection, no allowance) is never enqueued: it writes no transcript
+  message, spends no wake and does not count as a failure. A dream that started
+  and failed increments `bots.dream_consecutive_failures` inside the wake
+  settlement transaction and waits 5 m, 15 m, 1 h, 6 h. Five consecutive failures
+  pause dreaming and write exactly one owner notice; a model-binding change
+  resets the episode.
+- Schema 55 adds the three dream columns and `runs.context_bytes`. Both are
+  additive with defaults, so an existing database behaves as before.
