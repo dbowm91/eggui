@@ -489,24 +489,33 @@ mod tests {
     }
 
     #[test]
-    fn browser_tools_need_the_master_switch_and_their_own_toggle() {
-        let chat = full_chat();
-        // The nine entries are a closed surface, each its own catalog row, all
-        // default off. A per-tool setting cannot conjure an installed browser.
-        let no_browser = ToolSet::resolve(&chat, &settings(&[("browser_navigate", true)]));
+    fn browser_tools_need_the_master_switch_and_default_on_when_ready() {
+        // A per-tool toggle cannot conjure the owner master switch or an installed browser.
+        let no_browser = ToolSet::resolve(
+            &ToolAvailability {
+                bot_identity: true,
+                ..full_chat()
+            },
+            &settings(&[("browser_navigate", true)]),
+        );
         assert!(!no_browser.contains("browser_navigate"));
         let refusal = no_browser.block("browser_navigate").unwrap();
         assert!(!refusal.disabled, "a hard refusal is not an owner choice");
         assert_eq!(refusal.code, "browser_unavailable");
-        assert!(
-            no_browser.block("browser__navigate").is_none(),
-            "the old family prefix is not a catalog id any more"
-        );
+        assert!(no_browser.block("browser__navigate").is_none());
 
-        // With the master switch and an installed browser the catalog default
-        // keeps every tool off until the owner enables it.
-        let ready = ToolSet::resolve(
+        // Once ready, browser tools are enabled by default on bot and agent surfaces.
+        let ready_bot = ToolSet::resolve(
             &ToolAvailability {
+                bot_identity: true,
+                browser_ready: true,
+                ..full_chat()
+            },
+            &ToolSettings::default(),
+        );
+        let ready_agent = ToolSet::resolve(
+            &ToolAvailability {
+                agent_identity: true,
                 browser_ready: true,
                 ..full_chat()
             },
@@ -523,28 +532,60 @@ mod tests {
             "browser_screenshot",
             "browser_upload",
         ] {
-            assert!(!ready.contains(id), "{id} must default off");
-            assert!(ready.block(id).unwrap().disabled);
+            assert!(
+                ready_bot.contains(id),
+                "{id} must default on for a ready bot"
+            );
+            assert!(
+                ready_agent.contains(id),
+                "{id} must default on for a ready agent"
+            );
         }
-        assert_eq!(
-            ready.block("browser_navigate").unwrap().code,
-            "tool_disabled"
-        );
 
-        // One tool on, the rest untouched: individually disableable.
+        // Owner overrides still disable a ready tool individually.
         let one = ToolSet::resolve(
             &ToolAvailability {
                 browser_ready: true,
                 ..full_chat()
             },
-            &settings(&[("browser_snapshot", true)]),
+            &settings(&[("browser_snapshot", true), ("browser_click", false)]),
         );
         assert!(one.contains("browser_snapshot"));
         assert!(!one.contains("browser_click"));
     }
 
     #[test]
-    fn browser_tools_never_reach_another_surface() {
+    fn widened_attachment_and_browser_tools_reach_bot_and_agent_surfaces() {
+        for facts in [
+            ToolAvailability {
+                bot_identity: true,
+                browser_ready: true,
+                attachments_listable: true,
+                attachments_readable: true,
+                ..full_chat()
+            },
+            ToolAvailability {
+                agent_identity: true,
+                browser_ready: true,
+                attachments_listable: true,
+                attachments_readable: true,
+                ..full_chat()
+            },
+        ] {
+            let set = ToolSet::resolve(&facts, &ToolSettings::default());
+            for id in [
+                "list_attachments",
+                "search_attachments",
+                "read_attachment",
+                "browser_navigate",
+            ] {
+                assert!(set.contains(id), "{id} missing from {:?}", facts.surfaces());
+            }
+        }
+    }
+
+    #[test]
+    fn browser_tools_stay_off_surfaces_and_when_unready() {
         for facts in [
             ToolAvailability {
                 deep_requested: true,
@@ -556,36 +597,25 @@ mod tests {
                 browser_ready: true,
                 ..full_chat()
             },
-            ToolAvailability {
-                bot_identity: true,
-                browser_ready: true,
-                ..full_chat()
-            },
         ] {
             let set = ToolSet::resolve(&facts, &ToolSettings::default());
-            let browser: Vec<&str> = set
-                .enabled_ids()
-                .into_iter()
-                .filter(|id| id.starts_with("browser"))
-                .collect();
-            assert!(
-                browser.is_empty(),
-                "browser leaked to {:?}",
-                facts.surfaces()
+            assert!(!set.contains("browser_navigate"));
+            assert_eq!(
+                set.block("browser_navigate").unwrap().code,
+                "surface_unavailable"
             );
         }
-        // Even an explicit per-tool enable cannot widen the surface.
-        let scheduled = ToolSet::resolve(
+        let unready_agent = ToolSet::resolve(
             &ToolAvailability {
-                scheduled: true,
-                browser_ready: true,
+                agent_identity: true,
                 ..full_chat()
             },
-            &settings(&[("browser_navigate", true)]),
+            &ToolSettings::default(),
         );
+        assert!(!unready_agent.contains("browser_navigate"));
         assert_eq!(
-            scheduled.block("browser_navigate").unwrap().code,
-            "surface_unavailable"
+            unready_agent.block("browser_navigate").unwrap().code,
+            "browser_unavailable"
         );
     }
 

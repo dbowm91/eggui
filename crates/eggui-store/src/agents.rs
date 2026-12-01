@@ -1,7 +1,7 @@
 //! Agent hierarchy, slot budgets, task groups, work items and events (A002).
 use super::*;
 use rusqlite::{OptionalExtension, Row, Transaction, params};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const AGENT_UNKNOWN: &str = "That agent was not found.";
 pub const AGENT_LIMIT_REACHED: &str = "This agent tree has reached its limit.";
@@ -81,6 +81,8 @@ pub struct AgentRecord {
     pub slot_budget: i64,
     pub daily_token_budget: i64,
     pub budget_percent: Option<i64>,
+    pub tools: Vec<String>,
+    pub tools_mode: String,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub retired_at_ms: Option<i64>,
@@ -126,7 +128,10 @@ pub struct DelegateAgent {
     pub title: String,
     pub goal: String,
     pub acceptance: String,
-    pub tools: Vec<String>,
+    #[serde(default)]
+    pub tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub tools_mode: Option<String>,
     pub slot_budget: i64,
     #[serde(default)]
     pub budget_tokens: Option<i64>,
@@ -145,6 +150,20 @@ pub struct DelegationResult {
     pub state: String,
     pub budget_tokens: i64,
     pub budget_percent: Option<i64>,
+    pub effective_tool_count: usize,
+    pub removed_tools: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentToolRemoval {
+    pub id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EffectiveAgentTools {
+    pub tools: Vec<String>,
+    pub removed: Vec<AgentToolRemoval>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -216,6 +235,8 @@ pub struct AgentPatch {
     pub daily_token_budget: Option<i64>,
     pub model_connection_id: Option<Option<String>>,
     pub model_id: Option<Option<String>>,
+    pub tools_mode: Option<String>,
+    pub tools: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -360,9 +381,15 @@ fn row_agent(row: &Row<'_>) -> rusqlite::Result<AgentRecord> {
         retired_at_ms: row.get(19)?,
         archived_at_ms: row.get(20)?,
         superseded_by: row.get(21)?,
+        tools: serde_json::from_str(&row.get::<_, String>(22)?).unwrap_or_default(),
+        tools_mode: row.get(23)?,
     })
 }
-const AGENT_COLUMNS: &str = "id,bot_id,kind,parent_agent_id,depth,lifetime,state,name,instructions,conversation_id,folder_id,workspace_id,model_connection_id,model_id,slot_budget,daily_token_budget,budget_percent,created_at_ms,updated_at_ms,retired_at_ms,archived_at_ms,superseded_by";
+const AGENT_COLUMNS: &str = "id,bot_id,kind,parent_agent_id,depth,lifetime,state,name,instructions,conversation_id,folder_id,workspace_id,model_connection_id,model_id,slot_budget,daily_token_budget,budget_percent,created_at_ms,updated_at_ms,retired_at_ms,archived_at_ms,superseded_by,tools_json,tools_mode";
+
+fn is_owner_facing_tool(id: &str) -> bool {
+    matches!(id, "ask_question" | "notify_owner" | "memory_manage") || id.starts_with("set_bot_")
+}
 
 fn row_group(row: &Row<'_>) -> rusqlite::Result<TaskGroupRecord> {
     Ok(TaskGroupRecord {
@@ -727,7 +754,7 @@ impl Store {
                 tx.execute("INSERT INTO folders(id,name,created_at_ms,memory_mode,pinned,icon,color,instructions) VALUES(?1,?2,?3,'project_only',0,'folder','slate',NULL)",params![folder_id,folder_name,now])?;
                 tx.execute("INSERT INTO conversation_folders(conversation_id,folder_id) VALUES(?1,?2)",params![conv,folder_id])?;
             }
-            tx.execute(&format!("INSERT INTO agents({AGENT_COLUMNS}) VALUES(?1,NULL,?2,?3,?4,?5,'active',?6,?7,?8,?9,?10,?11,?12,?13,?14,NULL,?15,?15,NULL,NULL,NULL)"),params![id,input.kind,input.parent_agent_id,depth,input.lifetime,name,input.instructions,conv,folder,workspace,input.model_connection_id,input.model_id,input.slot_budget,input.daily_token_budget,now])?;
+            tx.execute(&format!("INSERT INTO agents({AGENT_COLUMNS}) VALUES(?1,NULL,?2,?3,?4,?5,'active',?6,?7,?8,?9,?10,?11,?12,?13,?14,NULL,?15,?15,NULL,NULL,NULL,'[]','restricted')"),params![id,input.kind,input.parent_agent_id,depth,input.lifetime,name,input.instructions,conv,folder,workspace,input.model_connection_id,input.model_id,input.slot_budget,input.daily_token_budget,now])?;
             validate_slot_tree(&tx)?;
             validate_token_tree(&tx)?;
             let agent=tx.query_row(&format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1"),[&id],row_agent)?;
@@ -759,19 +786,35 @@ impl Store {
             || (input.budget_tokens.is_some() && input.budget_percent.is_some())
             || input.idempotency_key.trim().is_empty()
             || input.idempotency_key.len() > 128
-            || input.tools.len() > 128
+            || input
+                .tools_mode
+                .as_deref()
+                .is_some_and(|mode| !matches!(mode, "inherit" | "restricted"))
+            || input.tools.as_ref().is_some_and(|tools| tools.len() > 128)
             || input
                 .tools
-                .iter()
-                .any(|tool| tool.is_empty() || tool.len() > 64)
-            || input.tools.iter().any(|tool| !parent_tools.contains(tool))
+                .as_ref()
+                .is_some_and(|tools| tools.iter().any(|tool| tool.is_empty() || tool.len() > 64))
+            || input
+                .tools
+                .as_ref()
+                .is_some_and(|tools| tools.iter().any(|tool| !parent_tools.contains(tool)))
             || input
                 .deadline_ms
                 .is_some_and(|deadline| deadline <= now_ms())
         {
             return Err(StoreError(AGENT_INVALID.into()));
         }
-        self.call(move |connection| {
+        let tools_mode = if input.tools.is_some() {
+            "restricted".to_owned()
+        } else {
+            input
+                .tools_mode
+                .clone()
+                .unwrap_or_else(|| "inherit".to_owned())
+        };
+        let effective_catalog = parent_tools.clone();
+        let mut result = self.call(move |connection| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if let Some((agent_id, item_id, state, budget_tokens, budget_percent)) = tx
                 .query_row(
@@ -783,7 +826,7 @@ impl Store {
             {
                 let item_id = item_id.ok_or(rusqlite::Error::InvalidQuery)?;
                 tx.commit()?;
-                return Ok(DelegationResult { agent_id, item_id, state, budget_tokens, budget_percent });
+                return Ok(DelegationResult { agent_id, item_id, state, budget_tokens, budget_percent, effective_tool_count: 0, removed_tools: Vec::new() });
             }
             let parent = tx
                 .query_row(&format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1"), [&parent_id], row_agent)
@@ -839,12 +882,10 @@ impl Store {
                 return Err(StoreError(AGENT_TOKEN_BUDGET_EXCEEDED.into()));
             }
             let budget_percent = resolved.budget_percent;
-            let parent_tools_json: String = tx.query_row("SELECT tools_json FROM agents WHERE id=?1", [&parent_id], |row| row.get(0))?;
-            if parent.parent_agent_id.is_some() {
-                let inherited: Vec<String> = serde_json::from_str(&parent_tools_json).unwrap_or_default();
-                if input.tools.iter().any(|tool| !inherited.contains(tool)) {
-                    return Err(StoreError(AGENT_INVALID.into()));
-                }
+            if parent.parent_agent_id.is_some()
+                && input.tools.as_ref().is_some_and(|tools| tools.iter().any(|tool| !parent_tools.contains(tool)))
+            {
+                return Err(StoreError(AGENT_INVALID.into()));
             }
             let root = root_id(&tx, &parent.id)?.ok_or_else(|| StoreError(AGENT_CYCLE.into()))?;
             let count: i64 = tx.query_row(
@@ -872,8 +913,8 @@ impl Store {
                 tx.execute("INSERT INTO conversation_folders(conversation_id,folder_id) VALUES(?1,?2)", params![conversation_id, folder_id])?;
             }
             let depth = parent.depth + 1;
-            tx.execute(&format!("INSERT INTO agents({AGENT_COLUMNS}) VALUES(?1,NULL,?2,?3,?4,?5,'active',?6,NULL,?7,?8,?9,?10,?11,?12,?13,?14,?15,?15,NULL,NULL,NULL)"), params![id, input.kind, parent_id, depth, input.lifetime, name, conversation_id, folder_id, workspace, parent.model_connection_id, parent.model_id, input.slot_budget, budget_tokens, budget_percent, now])?;
-            let requested_tools = serde_json::to_string(&input.tools).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            tx.execute(&format!("INSERT INTO agents({AGENT_COLUMNS}) VALUES(?1,NULL,?2,?3,?4,?5,'active',?6,NULL,?7,?8,?9,?10,?11,?12,?13,?14,?15,?15,NULL,NULL,NULL,'[]',?16)"), params![id, input.kind, parent_id, depth, input.lifetime, name, conversation_id, folder_id, workspace, parent.model_connection_id, parent.model_id, input.slot_budget, budget_tokens, budget_percent, now, tools_mode])?;
+            let requested_tools = serde_json::to_string(input.tools.as_deref().unwrap_or_default()).map_err(|_| rusqlite::Error::InvalidQuery)?;
             tx.execute("UPDATE agents SET delegation_key=?2,tools_json=?3 WHERE id=?1", params![id, input.idempotency_key, requested_tools])?;
             if input.group_id.is_none() {
                 tx.execute("INSERT INTO task_groups(id,lead_agent_id,parent_group_id,title,goal,state,priority,budget_tokens,created_at_ms,updated_at_ms) VALUES(?1,?2,NULL,?3,?4,'active',3,?5,?6,?6)", params![group_id, parent_id, format!("Delegated: {}", name), input.goal, budget_tokens, now])?;
@@ -895,8 +936,18 @@ impl Store {
             validate_slot_tree(&tx)?;
             validate_token_tree(&tx)?;
             tx.commit()?;
-            Ok(DelegationResult { agent_id: id, item_id, state: "active".into(), budget_tokens, budget_percent })
-        }).await
+            Ok(DelegationResult { agent_id: id, item_id, state: "active".into(), budget_tokens, budget_percent, effective_tool_count: 0, removed_tools: Vec::new() })
+        }).await?;
+        let effective = self
+            .effective_agent_tools(result.agent_id.clone(), effective_catalog)
+            .await?;
+        result.effective_tool_count = effective.tools.len();
+        result.removed_tools = effective
+            .removed
+            .into_iter()
+            .map(|removal| removal.id)
+            .collect();
+        Ok(result)
     }
 
     pub async fn resolve_agent_budget_request(
@@ -1253,6 +1304,147 @@ impl Store {
             Ok(value
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default())
+        })
+        .await
+    }
+
+    /// Resolve one agent's tool set against the catalog already resolved for its run.
+    /// The same read is used by dispatch and by the context report, so changes to a
+    /// parent, catalog, or grant take effect on the next call without rewriting a child.
+    pub async fn effective_agent_tools(
+        &self,
+        agent_id: String,
+        resolved_catalog: Vec<String>,
+    ) -> Result<EffectiveAgentTools, StoreError> {
+        self.call(move |connection| {
+            struct Policy {
+                mode: String,
+                lifetime: String,
+                tools: Vec<String>,
+                grants: HashSet<String>,
+            }
+            let now = now_ms();
+            let mut chain = Vec::new();
+            let mut current = Some(agent_id);
+            let mut root_id = String::new();
+            let mut seen = HashSet::new();
+            while let Some(id) = current {
+                if !seen.insert(id.clone()) || chain.len() >= 500 {
+                    return Err(StoreError(AGENT_CYCLE.into()));
+                }
+                root_id = id.clone();
+                let row: Option<(Option<String>, String, String, String)> = connection
+                    .query_row(
+                        "SELECT parent_agent_id,tools_mode,lifetime,tools_json FROM agents WHERE id=?1",
+                        [&id],
+                        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+                    )
+                    .optional()?;
+                let Some((parent, mode, lifetime, tools_json)) = row else {
+                    return Err(StoreError(AGENT_UNKNOWN.into()));
+                };
+                let mut grants = HashSet::new();
+                let mut statement = connection.prepare(
+                    "SELECT capability,expires_at_ms FROM agent_grants WHERE agent_id=?1 AND capability LIKE 'tool:%' AND revoked_at_ms IS NULL",
+                )?;
+                for grant in statement.query_map([&id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+                })? {
+                    let (capability, expiry) = grant?;
+                    if expiry.is_none_or(|expiry| expiry > now)
+                        && let Some(tool) = capability.strip_prefix("tool:")
+                    {
+                        grants.insert(tool.to_owned());
+                    }
+                }
+                chain.push(Policy {
+                    mode,
+                    lifetime,
+                    tools: serde_json::from_str(&tools_json).unwrap_or_default(),
+                    grants,
+                });
+                current = parent;
+            }
+            chain.reverse();
+            let resolved_set: HashSet<String> = resolved_catalog.iter().cloned().collect();
+            let mut effective = resolved_set.clone();
+            let mut removed = BTreeMap::<String, String>::new();
+            for index in 1..chain.len() {
+                let policy = &chain[index];
+                let parent_effective = effective.clone();
+                let inheriting = policy.mode == "inherit" && policy.tools.is_empty();
+                if !inheriting {
+                    let selected: HashSet<&str> = policy.tools.iter().map(String::as_str).collect();
+                    for tool in &parent_effective {
+                        if !selected.contains(tool.as_str()) {
+                            effective.remove(tool);
+                            removed.insert(tool.clone(), "excluded by this agent's explicit tools list".into());
+                        }
+                    }
+                    for tool in &policy.tools {
+                        if !resolved_set.contains(tool) {
+                            removed.insert(tool.clone(), "not available on the current run surface, requirements, or owner settings".into());
+                        } else if !parent_effective.contains(tool) {
+                            removed.insert(tool.clone(), "not held by the immediate parent".into());
+                        }
+                    }
+                }
+                for tool in effective.iter().cloned().collect::<Vec<_>>() {
+                    if is_owner_facing_tool(&tool) {
+                        effective.remove(&tool);
+                        removed.insert(tool, "owner-facing tools are root-only".into());
+                    }
+                }
+                if policy.lifetime == "ephemeral" && effective.remove("memory_search") {
+                    removed.insert("memory_search".into(), "ephemeral agents cannot search persistent memory".into());
+                }
+                // ADR-0036 D5: restoring a withheld tool needs the grant on this
+                // agent and on its immediate parent, written together when the
+                // parent approves. Requiring a row on every ancestor would demand
+                // a grant for a tool each of them already holds by inheritance,
+                // which is exactly what the decision records as unimplementable.
+                for tool in &resolved_catalog {
+                    let granted_here_and_by_parent =
+                        policy.grants.contains(tool) && chain[index - 1].grants.contains(tool);
+                    if granted_here_and_by_parent
+                        && !is_owner_facing_tool(tool)
+                        && !(policy.lifetime == "ephemeral" && tool == "memory_search")
+                    {
+                        effective.insert(tool.clone());
+                    }
+                }
+                removed.retain(|tool, _| !effective.contains(tool));
+            }
+            for ambient in ["web_search", "web_fetch", "research", "mcp"] {
+                if resolved_set.contains(ambient) && !is_owner_facing_tool(ambient) {
+                    effective.insert(ambient.to_owned());
+                    removed.remove(ambient);
+                }
+            }
+            let bot_id: Option<String> = connection
+                .query_row("SELECT bot_id FROM agents WHERE id=?1", [&root_id], |row| row.get(0))
+                .optional()?
+                .flatten();
+            for tool in effective.iter().cloned().collect::<Vec<_>>() {
+                if super::agent_grants::bot_denies_capability(
+                    connection,
+                    bot_id.as_deref(),
+                    &format!("tool:{tool}"),
+                )? {
+                    effective.remove(&tool);
+                    removed.insert(tool, "the owner withdrew this tool from the bot".into());
+                }
+            }
+            let tools = resolved_catalog
+                .into_iter()
+                .filter(|tool| effective.contains(tool))
+                .collect();
+            let removed = removed
+                .into_iter()
+                .filter(|(tool, _)| !effective.contains(tool))
+                .map(|(id, reason)| AgentToolRemoval { id, reason })
+                .collect();
+            Ok(EffectiveAgentTools { tools, removed })
         })
         .await
     }
@@ -1634,9 +1826,29 @@ impl Store {
                 .slot_budget
                 .is_some_and(|v| !(0..=MAX_AGENTS_PER_ROOT).contains(&v))
             || patch.daily_token_budget.is_some_and(|v| v < 0)
+            || patch
+                .tools_mode
+                .as_deref()
+                .is_some_and(|mode| !matches!(mode, "inherit" | "restricted"))
+            || patch.tools.as_ref().is_some_and(|tools| {
+                tools.len() > 128 || tools.iter().any(|tool| tool.is_empty() || tool.len() > 64)
+            })
         {
             return Err(StoreError(AGENT_INVALID.into()));
         }
+        let tools_json = patch
+            .tools
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|_| StoreError(AGENT_INVALID.into()))?;
+        // Supplying a list is always an explicit restriction, even when the
+        // caller also sends tools_mode="inherit".
+        let tools_mode = if patch.tools.is_some() {
+            Some("restricted".to_owned())
+        } else {
+            patch.tools_mode.clone()
+        };
         let model_pair = match (&patch.model_connection_id, &patch.model_id) {
             (None, None) => None,
             (Some(None), Some(None)) => Some(None),
@@ -1673,6 +1885,16 @@ impl Store {
                 }
             } else {
                 tx.execute("UPDATE agents SET name=COALESCE(?2,name),instructions=CASE WHEN ?3=1 THEN ?4 ELSE instructions END,slot_budget=COALESCE(?5,slot_budget),daily_token_budget=COALESCE(?6,daily_token_budget),model_connection_id=CASE WHEN ?7=1 THEN ?8 ELSE model_connection_id END,model_id=CASE WHEN ?7=1 THEN ?9 ELSE model_id END,updated_at_ms=?10 WHERE id=?1",params![id,name,patch.instructions.is_some(),patch.instructions.as_ref().and_then(|v|v.as_ref()),patch.slot_budget,patch.daily_token_budget,model_pair.is_some(),model_pair.clone().flatten().as_ref().map(|p|p.0.as_str()),model_pair.clone().flatten().as_ref().map(|p|p.1.as_str()),now])?;
+            }
+            if let Some(mode) = tools_mode.as_deref() {
+                let stored_tools = if let Some(tools) = tools_json.as_deref() {
+                    tools.to_owned()
+                } else if mode == "inherit" {
+                    "[]".to_owned()
+                } else {
+                    serde_json::to_string(&old.tools).map_err(|_| StoreError(AGENT_INVALID.into()))?
+                };
+                tx.execute("UPDATE agents SET tools_mode=?2,tools_json=?3,updated_at_ms=?4 WHERE id=?1", params![id,mode,stored_tools,now])?;
             }
             if let Some(slot)=patch.slot_budget {
                 if let Some(parent)=old.parent_agent_id.as_deref(){check_slot_room(&tx,parent,Some(&id),slot+1)?;}
@@ -2083,7 +2305,8 @@ mod tests {
             title: title.into(),
             goal: "Perform one bounded task".into(),
             acceptance: "Report a bounded result".into(),
-            tools: Vec::new(),
+            tools: None,
+            tools_mode: None,
             slot_budget,
             budget_tokens,
             budget_percent,
@@ -2668,7 +2891,8 @@ mod tests {
             title: "Lead".into(),
             goal: "Coordinate the work".into(),
             acceptance: "A result is reported".into(),
-            tools: vec!["web_search".into()],
+            tools: Some(vec!["web_search".into()]),
+            tools_mode: None,
             slot_budget: 2,
             budget_tokens: Some(1_000_000),
 
@@ -2704,7 +2928,8 @@ mod tests {
                     title: "Ephemeral".into(),
                     goal: "Inspect one thing".into(),
                     acceptance: "Evidence is attached".into(),
-                    tools: vec!["web_search".into()],
+                    tools: Some(vec!["web_search".into()]),
+                    tools_mode: None,
                     slot_budget: 0,
                     budget_tokens: Some(250_000),
 
@@ -2740,7 +2965,8 @@ mod tests {
                         title: "Too costly".into(),
                         goal: "No".into(),
                         acceptance: "No".into(),
-                        tools: vec![],
+                        tools: Some(vec![]),
+                        tools_mode: None,
                         slot_budget: 0,
                         budget_tokens: Some(parent.daily_token_budget + 1),
 
@@ -2767,7 +2993,8 @@ mod tests {
                         title: "Beyond remaining".into(),
                         goal: "No".into(),
                         acceptance: "No".into(),
-                        tools: vec![],
+                        tools: Some(vec![]),
+                        tools_mode: None,
                         slot_budget: 0,
                         budget_tokens: Some(parent.daily_token_budget - 1),
 
@@ -2794,7 +3021,8 @@ mod tests {
                         title: "Too many slots".into(),
                         goal: "No".into(),
                         acceptance: "No".into(),
-                        tools: vec![],
+                        tools: Some(vec![]),
+                        tools_mode: None,
                         slot_budget: 10,
                         budget_tokens: Some(250_000),
 
@@ -2810,6 +3038,271 @@ mod tests {
                 .unwrap_err()
                 .0,
             SLOT_BUDGET_EXCEEDED
+        );
+    }
+
+    #[test]
+    fn migration_58_keeps_existing_agents_restricted_by_default() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE agents(id TEXT PRIMARY KEY,tools_json TEXT NOT NULL);
+                 INSERT INTO agents VALUES('old-root','[]'),('old-child','[]');",
+            )
+            .unwrap();
+        connection
+            .execute_batch(include_str!("../migrations/0058_agent_tools_mode.sql"))
+            .unwrap();
+        for id in ["old-root", "old-child"] {
+            let mode: String = connection
+                .query_row("SELECT tools_mode FROM agents WHERE id=?1", [id], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(mode, "restricted", "historical row {id}");
+        }
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 58);
+    }
+
+    #[tokio::test]
+    async fn delegated_tools_inherit_with_surface_limits_and_root_only_exclusions() {
+        let (_dir, store) = setup().await;
+        let bot = store
+            .create_bot(Some("Tool policy root".into()))
+            .await
+            .unwrap();
+        let root = root_for(&store, &bot.id).await;
+        store
+            .update_agent(
+                root.id.clone(),
+                AgentPatch {
+                    slot_budget: Some(8),
+                    daily_token_budget: Some(10_000_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let parent_catalog = vec![
+            "workspace_exec".to_owned(),
+            "browser_navigate".to_owned(),
+            "memory_search".to_owned(),
+            "ask_question".to_owned(),
+            "notify_owner".to_owned(),
+            "memory_manage".to_owned(),
+            "set_bot_name".to_owned(),
+        ];
+        let inherited = store
+            .delegate_agent(
+                root.id.clone(),
+                delegation_request(
+                    "lead",
+                    "Inherited lead",
+                    Some(1_000_000),
+                    None,
+                    0,
+                    "tools-inherit",
+                ),
+                parent_catalog.clone(),
+            )
+            .await
+            .unwrap();
+        let inherited_record = store
+            .get_agent(inherited.agent_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inherited_record.tools_mode, "inherit");
+        assert!(inherited_record.tools.is_empty());
+        assert_eq!(inherited.effective_tool_count, 3);
+
+        let child_surface = vec![
+            "workspace_exec".to_owned(),
+            "memory_search".to_owned(),
+            "ask_question".to_owned(),
+            "notify_owner".to_owned(),
+            "memory_manage".to_owned(),
+            "set_bot_name".to_owned(),
+        ];
+        let policy = store
+            .effective_agent_tools(inherited.agent_id.clone(), child_surface.clone())
+            .await
+            .unwrap();
+        assert_eq!(policy.tools, ["workspace_exec", "memory_search"]);
+        for owner_tool in [
+            "ask_question",
+            "notify_owner",
+            "memory_manage",
+            "set_bot_name",
+        ] {
+            assert!(
+                policy.removed.iter().any(|removed| {
+                    removed.id == owner_tool && removed.reason.contains("root-only")
+                }),
+                "missing root-only removal for {owner_tool}"
+            );
+        }
+
+        let mut explicit = delegation_request(
+            "lead",
+            "Explicit lead",
+            Some(1_000_000),
+            None,
+            0,
+            "tools-restricted",
+        );
+        explicit.tools = Some(vec![
+            "workspace_exec".into(),
+            "browser_navigate".into(),
+            "ask_question".into(),
+            "notify_owner".into(),
+            "memory_manage".into(),
+            "set_bot_name".into(),
+        ]);
+        explicit.tools_mode = Some("inherit".into());
+        let restricted = store
+            .delegate_agent(root.id, explicit, parent_catalog)
+            .await
+            .unwrap();
+        let restricted_record = store
+            .get_agent(restricted.agent_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(restricted_record.tools_mode, "restricted");
+        let policy = store
+            .effective_agent_tools(restricted.agent_id, child_surface)
+            .await
+            .unwrap();
+        assert_eq!(policy.tools, ["workspace_exec"]);
+        assert!(policy.removed.iter().any(|removed| {
+            removed.id == "browser_navigate" && removed.reason.contains("not available")
+        }));
+        assert!(policy.removed.iter().any(|removed| {
+            removed.id == "ask_question" && removed.reason.contains("root-only")
+        }));
+    }
+
+    #[tokio::test]
+    async fn tool_grants_restore_a_tool_for_the_agent_and_its_immediate_parent() {
+        let (_dir, store) = setup().await;
+        let bot = store
+            .create_bot(Some("Tool grant root".into()))
+            .await
+            .unwrap();
+        let root = root_for(&store, &bot.id).await;
+        store
+            .update_agent(
+                root.id.clone(),
+                AgentPatch {
+                    slot_budget: Some(8),
+                    daily_token_budget: Some(10_000_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let catalog = vec!["workspace_exec".to_owned()];
+        let mut withheld = delegation_request(
+            "lead",
+            "Withheld lead",
+            Some(2_000_000),
+            None,
+            2,
+            "tool-grant-lead",
+        );
+        withheld.tools = Some(Vec::new());
+        let lead = store
+            .delegate_agent(root.id.clone(), withheld, catalog.clone())
+            .await
+            .unwrap();
+        let child = store
+            .delegate_agent(
+                lead.agent_id.clone(),
+                delegation_request(
+                    "subagent",
+                    "Inherited child",
+                    Some(500_000),
+                    None,
+                    0,
+                    "tool-grant-child",
+                ),
+                catalog.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .effective_agent_tools(child.agent_id.clone(), catalog.clone())
+                .await
+                .unwrap()
+                .tools
+                .is_empty()
+        );
+
+        let sibling = store
+            .delegate_agent(
+                lead.agent_id.clone(),
+                delegation_request(
+                    "subagent",
+                    "Sibling child",
+                    Some(500_000),
+                    None,
+                    0,
+                    "tool-grant-sibling",
+                ),
+                catalog.clone(),
+            )
+            .await
+            .unwrap();
+
+        let capability = "tool:workspace_exec".to_owned();
+        let grants = store
+            .grant_agent_tool_pair(
+                child.agent_id.clone(),
+                root.id.clone(),
+                capability,
+                1_900_000_000_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            grants.len(),
+            2,
+            "one row for the requester and one for its immediate parent"
+        );
+        // ADR-0036 D5: the pair is sufficient. The ancestor rows D5 rejects are
+        // what would make escalation unimplementable, because a root holds a tool
+        // by inheritance and would never carry a grant row for it.
+        assert_eq!(
+            store
+                .effective_agent_tools(child.agent_id.clone(), catalog.clone())
+                .await
+                .unwrap()
+                .tools,
+            ["workspace_exec"],
+            "a grant on the agent and its immediate parent restores the tool"
+        );
+        assert!(
+            store
+                .effective_agent_tools(sibling.agent_id, catalog.clone())
+                .await
+                .unwrap()
+                .tools
+                .is_empty(),
+            "the grant restores one agent, not the whole subtree"
+        );
+        assert!(
+            store
+                .effective_agent_tools(lead.agent_id, catalog)
+                .await
+                .unwrap()
+                .tools
+                .is_empty(),
+            "the restricted lead keeps its own empty set; its row exists only to pass the tool down"
         );
     }
 
@@ -3511,7 +4004,8 @@ mod tests {
                     title: "Metered child".into(),
                     goal: "Use a bounded budget".into(),
                     acceptance: "Usage is charged once".into(),
-                    tools: vec![],
+                    tools: Some(vec![]),
+                    tools_mode: None,
                     slot_budget: 0,
                     budget_tokens: Some(250_000),
 
@@ -3619,7 +4113,8 @@ mod tests {
                     title: "Cancel lead".into(),
                     goal: "Own one bounded task".into(),
                     acceptance: "Children stop".into(),
-                    tools: vec![],
+                    tools: Some(vec![]),
+                    tools_mode: None,
                     slot_budget: 1,
                     budget_tokens: Some(1_000_000),
 
@@ -3642,7 +4137,8 @@ mod tests {
                     title: "Cancel child".into(),
                     goal: "Run until cancelled".into(),
                     acceptance: "Run stops".into(),
-                    tools: vec![],
+                    tools: Some(vec![]),
+                    tools_mode: None,
                     slot_budget: 0,
                     budget_tokens: Some(250_000),
 
@@ -3751,7 +4247,8 @@ mod tests {
                     title: "Group lead".into(),
                     goal: "Own a group".into(),
                     acceptance: "Delegated work is cancelled".into(),
-                    tools: vec![],
+                    tools: Some(vec![]),
+                    tools_mode: None,
                     slot_budget: 1,
                     budget_tokens: Some(1_000_000),
 
@@ -3808,7 +4305,8 @@ mod tests {
                     title: "Group worker".into(),
                     goal: "Perform bounded work".into(),
                     acceptance: "Work stops on cancellation".into(),
-                    tools: vec![],
+                    tools: Some(vec![]),
+                    tools_mode: None,
                     slot_budget: 0,
                     budget_tokens: Some(250_000),
 
@@ -3939,7 +4437,8 @@ mod tests {
                     title: "Questioner".into(),
                     goal: "Ask for clarification".into(),
                     acceptance: "Resume".into(),
-                    tools: vec![],
+                    tools: Some(vec![]),
+                    tools_mode: None,
                     slot_budget: 1,
                     budget_tokens: Some(1_000_000),
 
@@ -3962,7 +4461,8 @@ mod tests {
                     title: "Question child".into(),
                     goal: "Ask parent".into(),
                     acceptance: "Use answer".into(),
-                    tools: vec![],
+                    tools: Some(vec![]),
+                    tools_mode: None,
                     slot_budget: 0,
                     budget_tokens: Some(250_000),
 

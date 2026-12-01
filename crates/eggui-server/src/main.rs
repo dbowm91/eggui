@@ -15257,9 +15257,8 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
         .map(|tool| tool.server_id.clone())
         .collect();
     let _mcp_run_guard = state.mcp.run_guard(&mcp_guard_servers);
-    // Integration M014: the master switch and an installed browser are one
-    // hard fact, consumed only by the catalog's `BrowserReady` requirement. The
-    // nine entries stay default off, so both are needed for a tool to appear.
+    // Integration M014: the master switch and an installed browser are hard
+    // requirements. Each browser catalog entry defaults on once both are ready.
     let browser_ready = state.store.browser_enabled().await.unwrap_or(false)
         && browser::launch::installed().is_some();
     let availability = ToolAvailability {
@@ -15300,27 +15299,19 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
             .collect::<Vec<_>>();
         tool_set.restrict_to(&allowed);
     }
-    if let Some(agent) = agent
-        .as_ref()
-        .filter(|agent| agent.parent_agent_id.is_some())
-    {
-        let mut allowed = state
+    let resolved_catalog = tool_set
+        .enabled_ids()
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if let Some(agent) = agent.as_ref() {
+        let effective = state
             .store
-            .agent_tools(agent.id.clone())
+            .effective_agent_tools(agent.id.clone(), resolved_catalog.clone())
             .await
+            .map(|result| result.tools)
             .unwrap_or_default();
-        for internet_tool in ["web_search", "web_fetch", "research"] {
-            if !allowed.iter().any(|tool| tool == internet_tool) {
-                allowed.push(internet_tool.to_owned());
-            }
-        }
-        if mcp_active && !allowed.iter().any(|tool| tool == "mcp") {
-            allowed.push("mcp".into());
-        }
-        if agent.lifetime == "ephemeral" {
-            allowed.retain(|tool| tool != "memory_search");
-        }
-        tool_set.restrict_to(&allowed);
+        tool_set.restrict_to(&effective);
     }
     let memory_write_mode =
         resolve_agent_memory_write_tools(&state, agent.as_ref(), &mut tool_set).await;
@@ -15732,8 +15723,13 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
             .as_ref()
             .filter(|agent| agent.parent_agent_id.is_some())
         {
-            let context =
-                agents::build_agent_context(&state, agent, tool_state.memory_write_mode).await;
+            let context = agents::build_agent_context(
+                &state,
+                agent,
+                tool_state.memory_write_mode,
+                resolved_catalog.clone(),
+            )
+            .await;
             base_messages.insert(
                 0,
                 ChatMessage {
@@ -18411,7 +18407,9 @@ mod tests {
                 "slots_available": 20,
                 "active_group": null,
                 "last_activity_at_ms": agent.last_activity_at_ms,
-                "children": []
+                "children": [],
+                "tools": [],
+                "tools_mode": "restricted"
             }]),
             "agent tree JSON"
         );
@@ -33394,9 +33392,20 @@ mod tests {
             ) || definition.function.description.contains("memory_remember")
                 || definition.function.description.contains("memory_propose")
         }));
-        let context = agents::build_agent_context(&state, &engineer, engineer_mode).await;
+        let context = agents::build_agent_context(
+            &state,
+            &engineer,
+            engineer_mode,
+            engineer_tools
+                .enabled_ids()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        )
+        .await;
         assert!(context.contains("This run has no memory-write tool"));
-        assert!(context.contains("Allowed tools: memory_harness_log"));
+        assert!(context.contains("Effective tools ("));
+        assert!(context.contains("memory_harness_log"));
         assert!(!context.contains("memory_remember"));
         assert!(!context.contains("memory_propose"));
 
@@ -36792,7 +36801,8 @@ mod tests {
                     title: "Bounded item".into(),
                     goal: "Use the assigned budget".into(),
                     acceptance: "The item stays blocked until a top-up".into(),
-                    tools: vec![],
+                    tools: Some(vec![]),
+                    tools_mode: Some("restricted".into()),
                     slot_budget: 0,
                     budget_tokens: Some(250_000),
                     budget_percent: None,
@@ -37492,55 +37502,54 @@ mod tests {
         assert!(!state.browser.is_busy());
     }
 
-    /// Integration M014: the nine tools are a closed surface that only appears
-    /// when the catalog says so, and never on the deep-research surface.
+    /// Integration M014: browser defaults are enabled only when the owner has
+    /// enabled the master switch and an installed browser satisfies BrowserReady.
     #[test]
-    fn browser_tools_appear_only_when_enabled_and_never_in_deep_research() {
-        let off = run_tool_definitions(ToolAvailability::default()).unwrap_or_default();
+    fn browser_tools_follow_readiness_and_never_enter_deep_research() {
+        let off = ToolSet::resolve(&ToolAvailability::default(), &ToolSettings::default());
         assert!(
-            !off.iter()
-                .any(|definition| definition.function.name.starts_with("browser_")),
-            "the catalog default is off"
-        );
-
-        let enabled: ToolSettings = ToolSettings::from_pairs(
             browser::tools::TOOL_NAMES
                 .iter()
-                .map(|name| ((*name).to_owned(), true)),
+                .all(|name| !off.contains(name))
         );
+        assert_eq!(
+            off.block("browser_navigate").unwrap().code,
+            "browser_unavailable"
+        );
+
         let ready = ToolAvailability {
+            bot_identity: true,
             browser_ready: true,
             ..Default::default()
         };
-        let definitions = run_tool_definitions_with(&ToolSet::resolve(&ready, &enabled)).unwrap();
-        let names: Vec<&str> = definitions
+        let set = ToolSet::resolve(&ready, &ToolSettings::default());
+        for name in browser::tools::TOOL_NAMES {
+            assert!(set.contains(name), "{name} missing from a ready bot run");
+        }
+        let definitions = run_tool_definitions_with(&set).unwrap();
+        let browser_names: Vec<&str> = definitions
             .iter()
             .map(|definition| definition.function.name.as_str())
-            .collect();
-        for name in browser::tools::TOOL_NAMES {
-            assert!(names.contains(&name), "missing {name}");
-        }
-        // The surface is closed: no other browser tool exists beyond the nine.
-        let browser_names: Vec<&str> = names
-            .iter()
-            .copied()
             .filter(|name| name.starts_with("browser_"))
             .collect();
         assert_eq!(browser_names.len(), 9);
         assert_eq!(browser_names, browser::tools::TOOL_NAMES.to_vec());
 
-        // Deep research replaces chat, so even an explicit per-tool enable
-        // cannot widen the surface.
+        // Deep research replaces chat, so even a per-tool enable cannot widen it.
         let deep = ToolAvailability {
             browser_ready: true,
             deep_requested: true,
             ..Default::default()
         };
-        let set = ToolSet::resolve(&deep, &enabled);
-        for name in browser::tools::TOOL_NAMES {
-            assert!(!set.contains(name), "{name} leaked into deep research");
-            assert_eq!(set.block(name).unwrap().code, "surface_unavailable");
-        }
+        let set = ToolSet::resolve(
+            &deep,
+            &ToolSettings::from_pairs([("browser_navigate".to_owned(), true)]),
+        );
+        assert!(!set.contains("browser_navigate"));
+        assert_eq!(
+            set.block("browser_navigate").unwrap().code,
+            "surface_unavailable"
+        );
     }
 
     /// Integration M014: an upload names an attachment id that must belong to
