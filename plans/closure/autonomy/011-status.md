@@ -82,7 +82,7 @@ plan inherited.
 
 The server row was then re-run on the tree that adds this plan's own ignored live
 test (`live_delegated_child_execs_in_its_own_tree`), which is why it now reports six
-ignored rather than five — 986 compiled tests rather than 984. The extra test is
+ignored rather than five. The extra test is
 the live qualification below; it is `#[ignore]`d because it needs the installed
 runtime and boots a real VM, so the ordinary gate skips it and the row below records
 its separate run.
@@ -144,14 +144,14 @@ What it asserts:
   read through `WorkspaceLayout`, proving the write landed in the child's own tree and
   not the shared root tree.
 
-Latencies, three consecutive runs of the same test on this machine (Apple silicon,
+Latencies, three runs of the same test on this machine (Apple silicon,
 Node 22 guest image `docker.io/library/node:22-bookworm-slim`):
 
 | Run | First exec incl. boot | Second exec incl. boot |
 |---|---|---|
-| 1 | 592 ms | 439 ms |
-| 2 | 505 ms | 533 ms |
-| 3 | 613 ms | 436 ms |
+| 1 | 505 ms | 533 ms |
+| 2 | 613 ms | 436 ms |
+| 3 | 444 ms | 545 ms |
 
 Both columns are around half a second, and that is the point rather than an artefact:
 `run_command_once` calls `runtime.run(spec)` for every call and stops the VM before it
@@ -221,9 +221,18 @@ rewrites no row and rebinds no agent, which is what section 10 claims.
 
 ## Recommendation
 
-`closed`. All eight acceptance items have evidence. Migration 59 was rehearsed on a
-copy of real data with every binding preserved, the gate set is green on the merged
-tree, and a delegated child's own workspace booted a real `aarch64` Linux guest and ran
-a command inside it with a host-visible write. No acceptance item is left unrun.
+`closed`. All eight acceptance items carry evidence and none is waived, but two of them
+rest on a shorter proof than the others and it is worth saying so rather than calling
+the set uniformly proven. Item 3's "unavailable without failing the run" half is argued
+from the resolver returning no workspace — the pre-existing
+`workspace_present == false` path — and not from a live `none` run. Item 6's live half
+was proven by driving the supervisor's tool entry point directly, not by a model-driven
+child turn that chooses the tool. Both limits are stated in the matrix and in the
+measured limits above.
+
+What is unambiguous: migration 59 was rehearsed on a copy of real data with every
+binding preserved, the gate set is green on the merged tree, and a delegated child's own
+workspace booted a real `aarch64` Linux guest and ran a command inside it with a
+host-visible write.
 
 
