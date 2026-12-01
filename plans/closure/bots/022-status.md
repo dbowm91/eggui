@@ -1,12 +1,14 @@
 # Bots M022 — closure record
 
-Status: **closed**, with the scripted three-task live scenario not run and one half of
-one work package deferred to integration. Both are stated below rather than waived.
+Status: **closed**, with the scripted three-task live scenario not run. The agent-detail
+half of WP6, originally deferred to integration, landed in `d2ee0a0` once A011 merged.
+Both are stated below rather than waived.
 
-Implementation commits `8fc13b5` (the plan) and `67798f5` (the two integration
-fixtures the parent owns), merged into `f111a77` on branch
-`feat/reconcile-agent-web-memory-20261122`. **No SQL schema change** and no change
-to the schema version, which stays at 60. Local commits only, nothing pushed.
+Implementation commits `8fc13b5` (the plan), `67798f5` (the two integration
+fixtures the parent owns) and `d2ee0a0` (the agent-detail refusal surface), merged
+into `f111a77` on branch `feat/reconcile-agent-web-memory-20261122`. **No SQL schema
+change** and no change to the schema version, which stays at 60. Local commits only,
+nothing pushed.
 
 Plan: [Bots M022](../../implementation/bots/022-orchestrator-steering.md). Decision:
 [ADR-0036](../../adrs/ADR-0036-delegated-agent-budgets-tools-and-workspaces.md),
@@ -58,7 +60,7 @@ and [A010](../autonomy/010-status.md), whose contracts the steering text now sta
 | 3 | An ordinary chat contains none of them. | Structural rather than tested: `build_bot_context_with` is only entered for a bot conversation, so an ordinary chat never reaches this composer. `ContextProfile::Chat` is the bot's owner turn, not an ordinary chat. No dedicated ordinary-chat integration test was added, and that is stated rather than implied. |
 | 4 | A bot with no live line cannot produce a context asserting work is running. | The empty-state line (`:810`) plus the contract clause "supervise from stored state"; asserted by `owner_chat_context_has_team_contract_without_wake_only_sections` (`:1869`). |
 | 5 | A second task adds a second live item and pauses none. | `team_context_keeps_both_live_task_lines_visible` (`:1876`) builds two live items, asserts both render, that they are deadline-sorted, and that neither is paused. Fixture only — the live scripted scenario was not run. |
-| 6 | A refused delegation is recoverable from `agent_delegation_events` and appears in the next brief. | `reads_the_three_newest_budget_refusals_for_the_bot_tree` (`crates/eggui-store/src/agent_delegation_events.rs:61`) covers ordering, the three-row bound and isolation from another bot's tree; `wake_brief_shows_recent_budget_refusal_and_shortfall` (`crates/eggui-server/src/bots/brief.rs:479`) renders the refusal with its reason and shortfall and asserts the request key is absent. The "and in the agent detail" half of WP6 is deferred — see deviations. |
+| 6 | A refused delegation is recoverable from `agent_delegation_events` and appears in the next brief. | `reads_the_three_newest_budget_refusals_for_the_bot_tree` (`crates/eggui-store/src/agent_delegation_events.rs:61`) covers ordering, the three-row bound and isolation from another bot's tree; `wake_brief_shows_recent_budget_refusal_and_shortfall` (`crates/eggui-server/src/bots/brief.rs:479`) renders the refusal with its reason and shortfall and asserts the request key is absent. The "and in the agent detail" half of WP6 landed after A011 merged — see deviations. |
 | 7 | A newly created bot receives the delegation default and an existing instruction is preserved. | `new_bots_get_the_delegation_default_and_unpatched_instructions_survive` (`crates/eggui-store/src/agent_delegation_events.rs:122`); the seeding is `crates/eggui-store/src/lib.rs:4847`. |
 | 8 | The full gate set is green and no schema changed. | Gates table below; no migration file and `SCHEMA_VERSION` unchanged at 60. |
 
@@ -85,13 +87,20 @@ fault, not a change from this plan.
 
 ## Deviations recorded
 
-- **Half of WP6 is deferred.** The plan asks for recent refusals in "the wake brief
-  and the agent detail". The wake brief shipped. The agent-detail surface needs a new
-  field on `AgentDetail` in `crates/eggui-core/src/client_api_dtos.rs`, the web
-  `AgentDetail.svelte` and the same wire golden that A011 was editing in parallel, so
-  it was held back to avoid a three-way collision on one struct and one test. The
-  work-package half is not done and is recorded as such. Acceptance item 6 is still
-  met, because it requires recoverability plus the brief.
+- **Half of WP6 was deferred, and has since landed.** The plan asks for recent refusals
+  in "the wake brief and the agent detail". The wake brief shipped with this plan. The
+  agent-detail surface needed a new field on `AgentDetail` in
+  `crates/eggui-core/src/client_api_dtos.rs`, the web `AgentDetail.svelte` and the
+  same wire golden A011 was editing in parallel, so it was held back to avoid a
+  three-way collision on one struct and one test. A011 merged at `dbba8ab` and the
+  surface landed in `d2ee0a0`: `AgentDetail.delegation_refusals` carries the newest
+  three rows from `recent_agent_delegation_refusals` with their reason code and
+  shortfall, the detail renders them with a line saying a refusal is to be retried with
+  a larger share or escalated rather than dropped, and
+  `shows recent delegation refusals with their reason code and shortfall`
+  (`web/src/lib/components/agents/AgentsPage.test.ts`) asserts two refusals render in
+  order with both fields. Both halves of WP6 are now done, and acceptance item 6 holds
+  in full rather than by the recoverability-plus-brief reading.
 - **Two integration fixtures were fixed by the parent at merge** (`67798f5`), both in
   `crates/eggui-server/src/main.rs`, which the worker did not own. Seeding a new
   bot's instructions made the bot wire golden and the agent-tree golden expect null
@@ -124,5 +133,5 @@ fault, not a change from this plan.
 
 `closed`. Six of eight acceptance items have an executable test, the seventh is
 structural and said so, and the eighth is the gate table above with no schema change.
-What is left undone — the agent-detail half of WP6 and the live scenario — is
-enumerated rather than described as complete.
+What is left undone — the scripted three-task live scenario — is enumerated rather than
+described as complete.
