@@ -3,8 +3,9 @@
 Status: **closed**, with the live delegated-workspace-tool run and the browser
 session stated plainly below as not run.
 
-Implementation commits `d959cfb` and `375f95e`, merged into `e8ac61e` on branch
-`feat/reconcile-agent-web-memory-20261122`. Schema advanced from 56 to **60** in
+Implementation commits `d959cfb` and `375f95e`, merged into `e8ac61e`, plus
+`e657b6a` which adds the root regression guard described under requirement 6, all on
+branch `feat/reconcile-agent-web-memory-20261122`. Schema advanced from 56 to **60** in
 the schema wave; migration 58 is the one this plan owns and it is additive. Local
 commits only, nothing pushed.
 
@@ -67,7 +68,7 @@ accepted 2026-11-30 by owner direction.
 | 3 | No lead or subagent ever receives `ask_question`, `notify_owner`, `memory_manage` or a `set_bot_` tool. | `is_owner_facing_tool` (`:390`) is applied in the per-level loop (`:1392-1397`); the same test asserts the absence at both depths, and the grant step re-checks it before restoring anything (`:1409-1414`). |
 | 4 | A `tool:` grant restores a withheld tool only with the grant at the agent and its immediate parent. | `tool_grants_restore_a_tool_for_the_agent_and_its_immediate_parent` (`:3190`) asserts the two rows suffice, that a sibling inheriting the same restricted parent gains nothing, and that the restricted parent keeps its own empty set. |
 | 5 | A request for a tool the parent does not hold is refused with a reason naming the level that can grant it. | `crates/eggui-server/src/agents.rs:3818` emits "escalate to {next_grantor}, the next level that can grant it", and `:3863` covers the case where the parent holds the tool by inheritance but has no direct grant row. |
-| 6 | The context states the effective set, not the requested one, for a root as well as a child. | `build_agent_context` recomputes `effective_agent_tools` from the resolved catalog (`crates/eggui-server/src/agents.rs:2368`) and prints it (`:2372`); dispatch passes the resolved catalog for every agent, root included (`main.rs:15299-15312`). |
+| 6 | The context states the effective set, not the requested one, for a root as well as a child. | `build_agent_context` recomputes `effective_agent_tools` from the resolved catalog (`crates/eggui-server/src/agents.rs:2368`) and prints it (`:2372`); dispatch passes the resolved catalog for every agent, root included (`main.rs:15299-15312`). `a_root_with_an_empty_stored_list_reports_the_whole_resolved_catalog` (`crates/eggui-store/src/agents.rs:3071`, added in `e657b6a`) pins the load-bearing case directly: a root whose stored list is empty and whose mode is `restricted` still resolves the whole catalog, so a future refactor that applies the stored list to a root fails here rather than silently emptying every root. |
 | 7 | The browser and attachment tools are reachable from the bot and agent surfaces, and browser availability follows the master switch and an installed browser. | `tools::tests::widened_attachment_and_browser_tools_reach_bot_and_agent_surfaces` (`crates/eggui-server/src/tools/mod.rs:558`), `browser_tools_need_the_master_switch_and_default_on_when_ready` (`:492`) and `browser_tools_stay_off_surfaces_and_when_unready` (`:588`). |
 | 8 | The full gate set is green and migration 58 leaves every historical row at `restricted`. | `migration_58_keeps_existing_agents_restricted_by_default` (`crates/eggui-store/src/agents.rs:3045`); gates table below. |
 
@@ -81,7 +82,7 @@ ignored, web 1,058 across 104 files.
 |---|---|
 | `cargo fmt --all -- --check` | Clean, 0 files would change. |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Clean. |
-| `cargo test -p eggui-store --lib -- --test-threads=1` | 320 passed, 0 failed. |
+| `cargo test -p eggui-store --lib -- --test-threads=1` | 321 passed, 0 failed (320 on the merged tree before `e657b6a` added the root guard). |
 | `cargo test -p eggui-server -- --test-threads=1` | 976 passed, 5 ignored, 0 failed. |
 | `npm --prefix web run test` (Node 22) | 105 files, 1,060 tests passed. |
 | `npm --prefix web run check` | 0 errors, 0 warnings. |
