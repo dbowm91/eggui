@@ -1,0 +1,14 @@
+{
+  "id": "inky",
+  "name": "Inky",
+  "description": "A cute, realistically detailed pixel-art squid companion with a curious, gentle personality.",
+  "sprite_version_number": 2,
+  "atlas": {
+    "columns": 8,
+    "rows": 11,
+    "cell_width": 192,
+    "cell_height": 208,
+    "width": 1536,
+    "height": 2288
+  }
+}

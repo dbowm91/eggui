@@ -763,10 +763,9 @@ it says what the bot said, and it takes the owner back to the message.
 
 ### What the pet is
 
-- A pet is a sprite sheet. One pet ships with EggUI as pixel art — a grid of
-  palette keys drawn as SVG rectangles at an integer scale, so the pixels stay
-  square: a chicken in a little top hat. Every other pet is a sheet: one PNG
-  in the atlas format, with a row per animation.
+- A pet is a sprite sheet: one PNG in the atlas format, with a row per
+  animation. Every pet is a sheet, so every pet in the menu is drawn the same
+  way.
 - The owner chooses a pet per bot, from the list in the pet's own menu. The
   choice is kept beside the rest of the pet's state, in the browser.
 - The binding between a bot and its pet is local: the binding, the position and
@@ -799,7 +798,7 @@ drawn rather than redrawn.
   quiet ones move slowly enough to be a glance; the busy ones move fast
   enough to read as work rather than as a picture that is stuck.
 - A cell is drawn as it is: the art keeps the shape the sheet gives it, so a
-  bird is not stretched to fill a square that was drawn for a chicken.
+  bird is not stretched to fill a square that was drawn for something else.
 - The state of the pet and the art that shows it are the same thing. A pet
   whose run failed shows the failed row, a pet being dragged runs the way it
   is being pulled, a pet with an answer to hand shows the review row, a pet
@@ -814,6 +813,9 @@ drawn rather than redrawn.
   sheet of the right size, and writes it and a manifest into
   `web/src/lib/pets/assets/`. The app finds the pets there; nothing keeps a
   list of them, so installing one is a matter of dropping its files in.
+- The pets that ship are the pigeon, which the app opens with, and the ones
+  that came with it: Percy, Inky, Ferris the Crab and Egg. Each is a sheet in
+  the atlas format, so every pet in the menu is drawn the same way.
 - A pet the owner brings is a sheet the server keeps, under `pets/` in the
   data directory. The owner adds one from the same list: the sheet is read by
   the browser and sent to the server, which checks it is a PNG of the right

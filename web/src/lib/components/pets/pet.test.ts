@@ -60,14 +60,6 @@ describe('pet', () => {
     expect(sheet?.getAttribute('style')).toContain('background-position');
   });
 
-  it('is drawn in pixel art when the pet is the starter one', () => {
-    petState.setSprite('bot-1', 'chicken-top-hat');
-    const { container } = render(Pet, { props: { bot: bot() } });
-    const svg = container.querySelector('svg');
-    expect(svg).toBeTruthy();
-    expect(svg?.querySelectorAll('rect').length).toBeGreaterThan(0);
-  });
-
   it('says a message over its head', () => {
     petState.showBubble('bot-1', 'message-1', 'The build is green.');
     render(Pet, { props: { bot: bot() } });
@@ -318,7 +310,26 @@ describe('pet', () => {
     const item = await screen.findByRole('menuitem', { name: 'Choose a pet' });
     await fireEvent.click(item);
     expect(await screen.findByRole('button', { name: 'Pigeon' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Top-hat chicken' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Egg' })).toBeTruthy();
+  });
+
+  it('the pet menu offers the pets that ship with the app', async () => {
+    render(Pet, { props: { bot: bot() } });
+    await fireEvent.contextMenu(screen.getByRole('button', { name: /^Eggbot's pet/ }));
+    const item = await screen.findByRole('menuitem', { name: 'Choose a pet' });
+    await fireEvent.click(item);
+    for (const name of ['Percy', 'Inky', 'Ferris the Crab', 'Egg']) {
+      expect(await screen.findByRole('button', { name })).toBeTruthy();
+    }
+  });
+
+  it('the owner gives the bot one of the pets that ship', async () => {
+    render(Pet, { props: { bot: bot() } });
+    await fireEvent.contextMenu(screen.getByRole('button', { name: /^Eggbot's pet/ }));
+    const item = await screen.findByRole('menuitem', { name: 'Choose a pet' });
+    await fireEvent.click(item);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Ferris the Crab' }));
+    expect(petState.binding('bot-1').spriteId).toBe('ferris-the-crab');
   });
 
   it('the owner picks the pet the bot has', async () => {
@@ -326,8 +337,8 @@ describe('pet', () => {
     await fireEvent.contextMenu(screen.getByRole('button', { name: /^Eggbot's pet/ }));
     const item = await screen.findByRole('menuitem', { name: 'Choose a pet' });
     await fireEvent.click(item);
-    await fireEvent.click(await screen.findByRole('button', { name: 'Top-hat chicken' }));
-    expect(petState.binding('bot-1').spriteId).toBe('chicken-top-hat');
+    await fireEvent.click(await screen.findByRole('button', { name: 'Egg' }));
+    expect(petState.binding('bot-1').spriteId).toBe('egg');
   });
 
   it('the pet can be dragged', async () => {

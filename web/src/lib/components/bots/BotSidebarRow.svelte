@@ -31,6 +31,8 @@
   let triggerEl = $state<HTMLElement | null>(null);
 
   const current = $derived(app.selectedConversationId === bot.conversation_id);
+  /** The pet of the bot, when there is one to draw. */
+  const sprite = $derived(petSprite(petState.binding(bot.id).spriteId));
   const pausedByOwner = $derived(bot.state === 'paused');
   const blocked = $derived(outOfBudget(bot));
   // Bots M003: a budget-paused row never shows the working indicator.
@@ -105,7 +107,9 @@
     title="Show {bot.name}'s pet"
     onclick={() => petState.toggle(bot.id)}
   >
-    <PetSprite sprite={petSprite(petState.binding(bot.id).spriteId)} size={32} />
+    {#if sprite}
+      <PetSprite {sprite} size={32} />
+    {/if}
   </button>
 
   <button

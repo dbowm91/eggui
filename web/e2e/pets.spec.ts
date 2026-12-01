@@ -134,14 +134,62 @@ test('the pet menu offers the pets, and the owner picks one', async ({ page, req
 
   const picker = page.locator('.pet-picker');
   await expect(picker).toBeVisible();
-  // The pet that ships and the starter pet are both there.
+  // The pet that ships and the ones that came with it are both there.
   await expect(picker.getByRole('button', { name: 'Pigeon', exact: true })).toBeVisible();
-  await expect(picker.getByRole('button', { name: 'Top-hat chicken' })).toBeVisible();
+  await expect(picker.getByRole('button', { name: 'Egg', exact: true })).toBeVisible();
 
   // The owner picks the other one, and the pet is drawn as that one.
-  await picker.getByRole('button', { name: 'Top-hat chicken' }).click();
-  await expect(page.locator('.pet-sprite-button svg')).toBeVisible();
-  await expect(page.locator('.pet-sprite-button svg rect')).not.toHaveCount(0);
+  await picker.getByRole('button', { name: 'Egg', exact: true }).click();
+  const cell = page.locator('.pet-sprite-button .pet-sprite--atlas');
+  await expect(cell).toBeVisible();
+  const sheetUrl = await cell.evaluate(
+    element =>
+      getComputedStyle(element).backgroundImage.match(/url\(["']?([^"')]+)["']?\)/)?.[1] ?? ''
+  );
+  expect(sheetUrl).toContain('egg');
+});
+
+test('the pets that ship with the app are there to choose', async ({ page, request }) => {
+  await createConnection(request);
+  const bot = await createBot(request, 'Pet Bot');
+  await page.goto(`/#/chat/${bot.conversation_id}`);
+  await openPet(page, bot.id);
+  await page.locator('.pet-sprite-button').click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Choose a pet' }).click();
+
+  const picker = page.locator('.pet-picker');
+  await expect(picker).toBeVisible();
+  for (const name of ['Percy', 'Inky', 'Ferris the Crab', 'Egg']) {
+    await expect(picker.getByRole('button', { name, exact: true })).toBeVisible();
+  }
+  // The sheet of each pet is a picture of its own, so the picture is only
+  // there once the sheet has arrived.
+  await page.waitForLoadState('networkidle');
+  await page.screenshot({ path: resolve(process.cwd(), '../target/pet-picker-bundled.png') });
+
+  // The owner picks one of them, and the pet is drawn from that sheet.
+  await picker.getByRole('button', { name: 'Ferris the Crab', exact: true }).click();
+  const cell = page.locator('.pet-sprite-button .pet-sprite--atlas');
+  await expect(cell).toBeVisible();
+  const sheetUrl = await cell.evaluate(
+    element =>
+      getComputedStyle(element).backgroundImage.match(/url\(["']?([^"')]+)["']?\)/)?.[1] ?? ''
+  );
+  expect(sheetUrl).toContain('ferris-the-crab');
+
+  // The sheet really is a sheet of the atlas, so the pet is drawn from the
+  // right cells rather than from a picture of the wrong size.
+  const size = await page.evaluate(
+    url =>
+      new Promise<{ width: number; height: number }>(resolve => {
+        const image = new Image();
+        image.onload = () => resolve({ width: image.naturalWidth, height: image.naturalHeight });
+        image.onerror = () => resolve({ width: 0, height: 0 });
+        image.src = url;
+      }),
+    sheetUrl
+  );
+  expect(size).toEqual({ width: 1536, height: 2288 });
 });
 
 test('a pet the owner brings is served to every browser', async ({ page, request }) => {

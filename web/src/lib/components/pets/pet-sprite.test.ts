@@ -1,10 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { render } from '@testing-library/svelte';
 import PetSprite from './PetSprite.svelte';
-import { chickenTopHat, type AtlasSprite } from '../../pets/sprites';
+import type { PetSprite as PetSpriteArt } from '../../pets/sprites';
 
-const pigeon: AtlasSprite = {
-  kind: 'atlas',
+const pigeon: PetSpriteArt = {
   id: 'pigeon',
   name: 'Pigeon',
   description: '',
@@ -13,13 +12,6 @@ const pigeon: AtlasSprite = {
 };
 
 describe('the pet sprite', () => {
-  it('draws a pet that is pixel art as rectangles', () => {
-    const { container } = render(PetSprite, { props: { sprite: chickenTopHat } });
-    const svg = container.querySelector('svg');
-    expect(svg).toBeTruthy();
-    expect(svg?.querySelectorAll('rect').length).toBeGreaterThan(0);
-  });
-
   it('draws a pet that is a sheet as the picture of the sheet', () => {
     const { container } = render(PetSprite, { props: { sprite: pigeon } });
     const cell = container.querySelector('.pet-sprite--atlas') as HTMLElement;

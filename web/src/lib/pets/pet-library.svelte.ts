@@ -7,12 +7,11 @@
 import { deletePet, listPets, petSpritesheetUrl, uploadPet, type PetRecord } from '../api';
 import { toasts } from '../toasts.svelte';
 import { BUNDLED_PETS } from './bundled-pets';
-import { chickenTopHat, PET_SPRITES, type AtlasSprite, type PetSprite } from './sprites';
+import type { PetSprite } from './sprites';
 
 /** The sheet of an uploaded pet, as the pet the renderer draws. */
-function toSprite(record: PetRecord): AtlasSprite {
+function toSprite(record: PetRecord): PetSprite {
   return {
-    kind: 'atlas',
     id: record.id,
     name: record.name,
     description: record.description,
@@ -23,7 +22,7 @@ function toSprite(record: PetRecord): AtlasSprite {
 
 class PetLibrary {
   /** The pets the owner brought, as the server holds them. */
-  uploaded = $state<AtlasSprite[]>([]);
+  uploaded = $state<PetSprite[]>([]);
   loading = $state(false);
   error = $state<string | null>(null);
 
@@ -34,7 +33,7 @@ class PetLibrary {
    * that is already installed is the one the owner is most likely to want.
    */
   all(): PetSprite[] {
-    return [...BUNDLED_PETS, ...PET_SPRITES, ...this.uploaded];
+    return [...BUNDLED_PETS, ...this.uploaded];
   }
 
   /** The pet with an id, when there is one. */
@@ -98,14 +97,11 @@ export const DEFAULT_PET_SPRITE_ID = 'pigeon';
 /**
  * The sprite for an id.
  *
- * A pet that is not there falls back to the one that ships, and that one
- * falls back to the starter pet: a pet the owner cannot see is worse than a
- * pet that is not quite the one they asked for.
+ * A pet that is not there falls back to the one that ships: a pet the owner
+ * cannot see is worse than a pet that is not quite the one they asked for.
+ * There is no pet after that one: every pet is a sheet, and a sheet that is
+ * not there is not a pet.
  */
-export function petSprite(id: string | null | undefined): PetSprite {
-  return (
-    petLibrary.find(id) ??
-    petLibrary.find(DEFAULT_PET_SPRITE_ID) ??
-    chickenTopHat
-  );
+export function petSprite(id: string | null | undefined): PetSprite | undefined {
+  return petLibrary.find(id) ?? petLibrary.find(DEFAULT_PET_SPRITE_ID);
 }

@@ -42,7 +42,6 @@
   let alertsExpanded = $state(false);
   let hovered = $state(false);
   let draft = $state('');
-  let blink = $state(false);
   let container = $state<HTMLDivElement | null>(null);
   let composerInput = $state<HTMLInputElement | null>(null);
   /** The bubble that says over the pet's head. */
@@ -315,26 +314,6 @@
     return () => clearInterval(timer);
   });
 
-  // The blink: the eyes are gone for a moment, now and then.
-  $effect(() => {
-    let blinkTimer: ReturnType<typeof setTimeout>;
-    let restoreTimer: ReturnType<typeof setTimeout>;
-    const schedule = () => {
-      blinkTimer = setTimeout(() => {
-        blink = true;
-        restoreTimer = setTimeout(() => {
-          blink = false;
-          schedule();
-        }, 130);
-      }, 2400);
-    };
-    schedule();
-    return () => {
-      clearTimeout(blinkTimer);
-      clearTimeout(restoreTimer);
-    };
-  });
-
   function onPointerDown(event: PointerEvent) {
     if (drag) return;
     // A pointer without a button is a primary press.
@@ -554,7 +533,9 @@
         onpointercancel={onPointerUp}
         onkeydown={onKeyDown}
       >
-        <PetSprite {sprite} {animation} {blink} size={PET_SIZE} />
+        {#if sprite}
+          <PetSprite {sprite} {animation} size={PET_SIZE} />
+        {/if}
       </button>
     </ContextMenu.Trigger>
     <ContextMenu.Portal>

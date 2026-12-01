@@ -8028,6 +8028,9 @@ textarea.widget-input {
   flex-direction: column;
   gap: 6px;
   padding: 8px;
+  /* The window is sized by the layout, so the picker never grows past it:
+     the list takes what is left and scrolls when there is more to show. */
+  max-height: 100%;
   border: 1px solid var(--glass-border);
   border-radius: var(--radius-md);
   background: var(--surface-raised);
@@ -8036,9 +8039,10 @@ textarea.widget-input {
 
 .pet-picker-list {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
   gap: 2px;
-  max-height: 132px;
+  min-height: 0;
   overflow-y: auto;
 }
 

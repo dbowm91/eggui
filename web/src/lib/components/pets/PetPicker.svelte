@@ -60,11 +60,11 @@
         >
           <PetSpriteView sprite={pet} animation="idle" size={26} />
           <span class="pet-picker-name">{pet.name}</span>
-          {#if pet.kind === 'atlas' && pet.origin === 'uploaded'}
+          {#if pet.origin === 'uploaded'}
             <span class="pet-picker-origin">yours</span>
           {/if}
         </button>
-        {#if pet.kind === 'atlas' && pet.origin === 'uploaded'}
+        {#if pet.origin === 'uploaded'}
           <button
             class="pet-picker-remove"
             type="button"

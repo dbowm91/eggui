@@ -5,7 +5,7 @@
 // installing one is a matter of dropping its files in.
 
 import { isPetManifest } from './pet-format';
-import type { AtlasSprite } from './sprites';
+import type { PetSprite } from './sprites';
 
 const manifests = import.meta.glob('./assets/*.json', { eager: true }) as Record<
   string,
@@ -30,7 +30,7 @@ function stem(path: string): string {
  * rather than drawn: a pet that is drawn from the wrong cells is not the pet
  * the owner installed.
  */
-export const BUNDLED_PETS: AtlasSprite[] = Object.entries(manifests)
+export const BUNDLED_PETS: PetSprite[] = Object.entries(manifests)
   .flatMap(([path, module]) => {
     const manifest = module?.default;
     if (!isPetManifest(manifest)) return [];
@@ -38,7 +38,6 @@ export const BUNDLED_PETS: AtlasSprite[] = Object.entries(manifests)
     if (!src) return [];
     return [
       {
-        kind: 'atlas' as const,
         id: manifest.id,
         name: manifest.name,
         description: manifest.description,
