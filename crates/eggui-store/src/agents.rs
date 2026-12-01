@@ -3068,6 +3068,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_root_with_an_empty_stored_list_reports_the_whole_resolved_catalog() {
+        let (_dir, store) = setup().await;
+        let bot = store.create_bot(Some("Root policy".into())).await.unwrap();
+        let root = root_for(&store, &bot.id).await;
+        assert!(root.tools.is_empty(), "a root stores no tool list");
+        assert_eq!(
+            root.tools_mode, "restricted",
+            "and it carries the historical mode"
+        );
+        // The live root stores tools_json='[]'. Dispatch ignores that list for a
+        // root, so resolution must start from the catalog rather than from the
+        // stored list, or every root would be reported as holding nothing.
+        let catalog = vec![
+            "workspace_exec".to_owned(),
+            "browser_navigate".to_owned(),
+            "memory_search".to_owned(),
+            "ask_question".to_owned(),
+        ];
+        let policy = store
+            .effective_agent_tools(root.id, catalog.clone())
+            .await
+            .unwrap();
+        assert_eq!(policy.tools, catalog);
+        assert!(policy.removed.is_empty());
+    }
+
+    #[tokio::test]
     async fn delegated_tools_inherit_with_surface_limits_and_root_only_exclusions() {
         let (_dir, store) = setup().await;
         let bot = store
