@@ -24,6 +24,10 @@ fn default_agent_tools_mode() -> String {
     "restricted".into()
 }
 
+fn default_agent_workspace_mode() -> String {
+    "share".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PortableAgent {
     pub id: String,
@@ -44,6 +48,8 @@ pub struct PortableAgent {
     pub budget_percent: Option<i64>,
     #[serde(default = "default_agent_tools_mode")]
     pub tools_mode: String,
+    #[serde(default = "default_agent_workspace_mode")]
+    pub workspace_mode: String,
     pub slot_budget: i64,
     pub continuity: Option<String>,
     pub continuity_version: i64,
@@ -211,8 +217,8 @@ pub(super) struct PortableSections {
 pub(super) fn export_sections(connection: &Connection) -> Result<PortableSections, StoreError> {
     let bots = connection.prepare("SELECT b.id,b.name,b.icon,b.color,b.instructions,b.onboarding,b.conversation_id,(SELECT f.id FROM folders f WHERE f.bot_id=b.id),b.model_connection_id,b.model_id,b.daily_token_budget,b.continuity,b.continuity_version,b.created_at_ms FROM bots b ORDER BY b.created_at_ms,b.id")?
         .query_map([], |r| Ok(PortableBot { id:r.get(0)?,name:r.get(1)?,icon:r.get(2)?,color:r.get(3)?,instructions:r.get(4)?,onboarding:r.get(5)?,conversation_id:r.get(6)?,folder_id:r.get(7)?,model_connection_id:r.get(8)?,model_id:r.get(9)?,daily_token_budget:r.get(10)?,continuity:r.get(11)?,continuity_version:r.get(12)?,created_at_ms:r.get(13)? }))?.collect::<Result<Vec<_>,_>>()?;
-    let agents = connection.prepare("SELECT a.id,a.bot_id,a.kind,a.parent_agent_id,a.depth,a.lifetime,a.state,a.name,a.instructions,a.conversation_id,a.folder_id,a.model_connection_id,a.model_id,a.daily_token_budget,a.budget_percent,a.tools_mode,a.slot_budget,CASE WHEN a.kind='main' THEN b.continuity ELSE NULL END,CASE WHEN a.kind='main' THEN b.continuity_version ELSE 0 END,a.created_at_ms FROM agents a LEFT JOIN bots b ON b.id=a.bot_id ORDER BY a.created_at_ms,a.id")?
-        .query_map([], |r| Ok(PortableAgent { id:r.get(0)?,bot_id:r.get(1)?,kind:r.get(2)?,parent_agent_id:r.get(3)?,depth:r.get(4)?,lifetime:r.get(5)?,state:r.get(6)?,name:r.get(7)?,instructions:r.get(8)?,conversation_id:r.get(9)?,folder_id:r.get(10)?,model_connection_id:r.get(11)?,model_id:r.get(12)?,daily_token_budget:r.get(13)?,budget_percent:r.get(14)?,tools_mode:r.get(15)?,slot_budget:r.get(16)?,continuity:r.get(17)?,continuity_version:r.get(18)?,created_at_ms:r.get(19)? }))?.collect::<Result<Vec<_>,_>>()?;
+    let agents = connection.prepare("SELECT a.id,a.bot_id,a.kind,a.parent_agent_id,a.depth,a.lifetime,a.state,a.name,a.instructions,a.conversation_id,a.folder_id,a.model_connection_id,a.model_id,a.daily_token_budget,a.budget_percent,a.tools_mode,a.slot_budget,CASE WHEN a.kind='main' THEN b.continuity ELSE NULL END,CASE WHEN a.kind='main' THEN b.continuity_version ELSE 0 END,a.created_at_ms,a.workspace_mode FROM agents a LEFT JOIN bots b ON b.id=a.bot_id ORDER BY a.created_at_ms,a.id")?
+        .query_map([], |r| Ok(PortableAgent { id:r.get(0)?,bot_id:r.get(1)?,kind:r.get(2)?,parent_agent_id:r.get(3)?,depth:r.get(4)?,lifetime:r.get(5)?,state:r.get(6)?,name:r.get(7)?,instructions:r.get(8)?,conversation_id:r.get(9)?,folder_id:r.get(10)?,model_connection_id:r.get(11)?,model_id:r.get(12)?,daily_token_budget:r.get(13)?,budget_percent:r.get(14)?,tools_mode:r.get(15)?,slot_budget:r.get(16)?,continuity:r.get(17)?,continuity_version:r.get(18)?,created_at_ms:r.get(19)?,workspace_mode:r.get(20)? }))?.collect::<Result<Vec<_>,_>>()?;
     let agent_messages = connection.prepare("SELECT id,from_agent_id,to_agent_id,group_id,item_id,kind,body,status,created_at_ms,answered_at_ms FROM agent_messages ORDER BY created_at_ms,id")?
         .query_map([], |r| Ok(PortableAgentMessage { id:r.get(0)?,from_agent_id:r.get(1)?,to_agent_id:r.get(2)?,group_id:r.get(3)?,item_id:r.get(4)?,kind:r.get(5)?,body:r.get(6)?,status:r.get(7)?,created_at_ms:r.get(8)?,answered_at_ms:r.get(9)? }))?.collect::<Result<Vec<_>,_>>()?;
     let agent_notes = connection.prepare("SELECT id,author_agent_id,subject_agent_id,body,tags,created_at_ms,updated_at_ms FROM agent_notes ORDER BY created_at_ms,id")?
@@ -1036,8 +1042,8 @@ pub(super) fn import_sections(
             .and_then(|value| folder_map.get(value))
             .cloned()
             .or_else(|| bot_folder_map.get(bot_id).cloned());
-        tx.execute("INSERT INTO agents(id,bot_id,kind,parent_agent_id,depth,lifetime,state,name,instructions,conversation_id,folder_id,workspace_id,model_connection_id,model_id,slot_budget,daily_token_budget,budget_percent,created_at_ms,updated_at_ms,retired_at_ms,archived_at_ms,superseded_by,tools_json,tools_mode) VALUES(?1,?2,'main',NULL,0,'persistent',?3,?4,?5,?6,?7,NULL,?8,?9,?10,?11,?12,?13,?14,?15,NULL,NULL,'[]',?16) ON CONFLICT(id) DO UPDATE SET bot_id=excluded.bot_id,parent_agent_id=NULL,depth=0,lifetime='persistent',state=excluded.state,name=excluded.name,instructions=excluded.instructions,conversation_id=excluded.conversation_id,folder_id=excluded.folder_id,model_connection_id=excluded.model_connection_id,model_id=excluded.model_id,slot_budget=excluded.slot_budget,daily_token_budget=excluded.daily_token_budget,budget_percent=excluded.budget_percent,tools_mode=excluded.tools_mode,tools_json='[]',updated_at_ms=excluded.updated_at_ms,retired_at_ms=excluded.retired_at_ms,archived_at_ms=NULL,superseded_by=NULL",
-            params![id,bot_id,state,a.name,a.instructions,conversation,a.folder_id.as_ref().and_then(|v|folder_map.get(v)).cloned().or(folder),a.model_connection_id,a.model_id,a.slot_budget,a.daily_token_budget,a.budget_percent,a.created_at_ms,now,(state=="retired").then_some(now),a.tools_mode])?;
+        tx.execute("INSERT INTO agents(id,bot_id,kind,parent_agent_id,depth,lifetime,state,name,instructions,conversation_id,folder_id,workspace_id,model_connection_id,model_id,slot_budget,daily_token_budget,budget_percent,created_at_ms,updated_at_ms,retired_at_ms,archived_at_ms,superseded_by,tools_json,tools_mode,workspace_mode) VALUES(?1,?2,'main',NULL,0,'persistent',?3,?4,?5,?6,?7,NULL,?8,?9,?10,?11,?12,?13,?14,?15,NULL,NULL,'[]',?16,?17) ON CONFLICT(id) DO UPDATE SET bot_id=excluded.bot_id,parent_agent_id=NULL,depth=0,lifetime='persistent',state=excluded.state,name=excluded.name,instructions=excluded.instructions,conversation_id=excluded.conversation_id,folder_id=excluded.folder_id,model_connection_id=excluded.model_connection_id,model_id=excluded.model_id,slot_budget=excluded.slot_budget,daily_token_budget=excluded.daily_token_budget,budget_percent=excluded.budget_percent,tools_mode=excluded.tools_mode,workspace_mode=excluded.workspace_mode,tools_json='[]',updated_at_ms=excluded.updated_at_ms,retired_at_ms=excluded.retired_at_ms,archived_at_ms=NULL,superseded_by=NULL",
+            params![id,bot_id,state,a.name,a.instructions,conversation,a.folder_id.as_ref().and_then(|v|folder_map.get(v)).cloned().or(folder),a.model_connection_id,a.model_id,a.slot_budget,a.daily_token_budget,a.budget_percent,a.created_at_ms,now,(state=="retired").then_some(now),a.tools_mode,a.workspace_mode])?;
     }
 
     let mut pending = data
@@ -1111,8 +1117,8 @@ pub(super) fn import_sections(
             } else {
                 folder_source.and_then(|v| folder_map.get(v)).cloned()
             };
-            tx.execute("INSERT INTO agents(id,bot_id,kind,parent_agent_id,depth,lifetime,state,name,instructions,conversation_id,folder_id,workspace_id,model_connection_id,model_id,slot_budget,daily_token_budget,budget_percent,created_at_ms,updated_at_ms,retired_at_ms,archived_at_ms,superseded_by,tools_json,tools_mode) VALUES(?1,NULL,?2,?3,?4,?5,?6,?7,?8,?9,?10,NULL,?11,?12,?13,?14,?15,?16,?17,NULL,?18,NULL,'[]',?19)",
-                params![agent_map[&a.id],a.kind,parent,depth,a.lifetime,state,a.name,a.instructions,conversation,folder,a.model_connection_id,a.model_id,a.slot_budget,a.daily_token_budget,a.budget_percent,a.created_at_ms,now,(state=="archived").then_some(now),a.tools_mode])?;
+            tx.execute("INSERT INTO agents(id,bot_id,kind,parent_agent_id,depth,lifetime,state,name,instructions,conversation_id,folder_id,workspace_id,model_connection_id,model_id,slot_budget,daily_token_budget,budget_percent,created_at_ms,updated_at_ms,retired_at_ms,archived_at_ms,superseded_by,tools_json,tools_mode,workspace_mode) VALUES(?1,NULL,?2,?3,?4,?5,?6,?7,?8,?9,?10,NULL,?11,?12,?13,?14,?15,?16,?17,NULL,?18,NULL,'[]',?19,?20)",
+                params![agent_map[&a.id],a.kind,parent,depth,a.lifetime,state,a.name,a.instructions,conversation,folder,a.model_connection_id,a.model_id,a.slot_budget,a.daily_token_budget,a.budget_percent,a.created_at_ms,now,(state=="archived").then_some(now),a.tools_mode,a.workspace_mode])?;
             agent_depth.insert(a.id.clone(), depth);
             inserted.insert(a.id.clone());
         }

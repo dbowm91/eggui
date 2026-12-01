@@ -379,10 +379,19 @@ pub(crate) async fn list_agent_activity(
 }
 
 #[derive(Serialize)]
+struct AgentWorkspaceDetail {
+    mode: String,
+    id: Option<String>,
+    title: Option<String>,
+    state: Option<String>,
+}
+
+#[derive(Serialize)]
 struct AgentDetail {
     agent: eggui_store::AgentTreeNode,
     groups: Vec<eggui_store::TaskGroupRecord>,
     tool_policy: serde_json::Value,
+    workspace: AgentWorkspaceDetail,
 }
 pub(crate) async fn get_agent(
     State(state): State<AppState>,
@@ -413,6 +422,34 @@ pub(crate) async fn get_agent(
             eggui_store::AGENT_UNKNOWN,
         );
     };
+    let workspace = if let Some(workspace_id) = agent.agent.workspace_id.as_deref() {
+        match state
+            .store
+            .get_coding_workspace(workspace_id.to_owned())
+            .await
+        {
+            Ok(Some(workspace)) if workspace.deleted_at_ms.is_none() => AgentWorkspaceDetail {
+                mode: agent.agent.workspace_mode.clone(),
+                id: Some(workspace.id),
+                title: Some(workspace.title),
+                state: Some(workspace.state),
+            },
+            Ok(_) => AgentWorkspaceDetail {
+                mode: agent.agent.workspace_mode.clone(),
+                id: None,
+                title: None,
+                state: None,
+            },
+            Err(error) => return agent_error(error),
+        }
+    } else {
+        AgentWorkspaceDetail {
+            mode: agent.agent.workspace_mode.clone(),
+            id: None,
+            title: None,
+            state: None,
+        }
+    };
     let groups = match state.store.list_task_groups(Some(id), None).await {
         Ok(v) => v,
         Err(e) => return agent_error(e),
@@ -434,6 +471,7 @@ pub(crate) async fn get_agent(
         agent,
         groups,
         tool_policy,
+        workspace,
     })
     .into_response()
 }
@@ -2115,12 +2153,28 @@ pub(crate) async fn maintain(state: &AppState) {
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(7)
         .clamp(1, 365);
-    if let Err(error) = state
+    let workspaces = match state
         .store
         .prune_ephemeral_agent_transcripts(super::now_ms(), days)
         .await
     {
-        tracing::warn!(%error,"Agent transcript pruning failed.");
+        Ok(workspaces) => workspaces,
+        Err(error) => {
+            tracing::warn!(%error,"Agent transcript pruning failed.");
+            return;
+        }
+    };
+    for workspace_id in &workspaces {
+        if let Err(error) = state.coding_workspaces.delete(workspace_id).await {
+            tracing::warn!(
+                ?error,
+                workspace_id,
+                "Expired agent workspace cleanup failed."
+            );
+        }
+    }
+    if !workspaces.is_empty() {
+        state.workspace_notify.notify_waiters();
     }
 }
 
@@ -2503,7 +2557,7 @@ pub(crate) fn manage_agent_definition() -> eggui_integrations::openai::ToolDefin
     agent_tool_definition(
         "manage_agent",
         "The root agent manages agents anywhere in its team. Give a short reason. Deletion, archiving, repurposing and superseding never grant a capability.",
-        serde_json::json!({"type":"object","properties":{"agent_id":{"type":"string"},"action":{"type":"string","enum":["pause","resume","activate","archive","delete","repurpose","supersede","move","budget","tools"]},"reason":{"type":"string","minLength":1,"maxLength":2000},"new_goal":{"type":"string","maxLength":8000},"budget":{"type":"integer","minimum":0},"budget_percent":{"type":"integer","minimum":1,"maximum":100},"slot_budget":{"type":"integer","minimum":0,"maximum":500},"new_parent_agent_id":{"type":"string"},"new_group_id":{"type":"string"},"tools_mode":{"type":"string","enum":["inherit","restricted"]},"tools":{"type":"array","items":{"type":"string"},"maxItems":128}},"required":["agent_id","action","reason"],"additionalProperties":false}),
+        serde_json::json!({"type":"object","properties":{"agent_id":{"type":"string"},"action":{"type":"string","enum":["pause","resume","activate","archive","delete","repurpose","supersede","move","budget","tools","workspace"]},"reason":{"type":"string","minLength":1,"maxLength":2000},"new_goal":{"type":"string","maxLength":8000},"budget":{"type":"integer","minimum":0},"budget_percent":{"type":"integer","minimum":1,"maximum":100},"slot_budget":{"type":"integer","minimum":0,"maximum":500},"new_parent_agent_id":{"type":"string"},"new_group_id":{"type":"string"},"tools_mode":{"type":"string","enum":["inherit","restricted"]},"workspace_mode":{"type":"string","enum":["own","share","none"]},"tools":{"type":"array","items":{"type":"string"},"maxItems":128}},"required":["agent_id","action","reason"],"additionalProperties":false}),
     )
 }
 
@@ -2511,7 +2565,7 @@ pub(crate) fn manage_subagent_definition() -> eggui_integrations::openai::ToolDe
     agent_tool_definition(
         "manage_subagent",
         "A lead manages only its own descendants: pause, activate, retire, reassign or move them. Give a short reason.",
-        serde_json::json!({"type":"object","properties":{"agent_id":{"type":"string"},"action":{"type":"string","enum":["pause","activate","retire","reassign","move","budget","tools"]},"reason":{"type":"string","minLength":1,"maxLength":2000},"budget":{"type":"integer","minimum":0},"budget_percent":{"type":"integer","minimum":1,"maximum":100},"slot_budget":{"type":"integer","minimum":0,"maximum":500},"new_parent_agent_id":{"type":"string"},"new_group_id":{"type":"string"},"tools_mode":{"type":"string","enum":["inherit","restricted"]},"tools":{"type":"array","items":{"type":"string"},"maxItems":128}},"required":["agent_id","action","reason"],"additionalProperties":false}),
+        serde_json::json!({"type":"object","properties":{"agent_id":{"type":"string"},"action":{"type":"string","enum":["pause","activate","retire","reassign","move","budget","tools","workspace"]},"reason":{"type":"string","minLength":1,"maxLength":2000},"budget":{"type":"integer","minimum":0},"budget_percent":{"type":"integer","minimum":1,"maximum":100},"slot_budget":{"type":"integer","minimum":0,"maximum":500},"new_parent_agent_id":{"type":"string"},"new_group_id":{"type":"string"},"tools_mode":{"type":"string","enum":["inherit","restricted"]},"workspace_mode":{"type":"string","enum":["own","share","none"]},"tools":{"type":"array","items":{"type":"string"},"maxItems":128}},"required":["agent_id","action","reason"],"additionalProperties":false}),
     )
 }
 
@@ -2573,6 +2627,8 @@ struct DelegateToolInput {
     tools: Option<Vec<String>>,
     #[serde(default)]
     tools_mode: Option<String>,
+    #[serde(default)]
+    workspace_mode: Option<String>,
     slot_budget: i64,
     #[serde(default)]
     budget_tokens: Option<i64>,
@@ -2594,6 +2650,8 @@ struct ManageAgentInput {
     reason: String,
     #[serde(default)]
     tools_mode: Option<String>,
+    #[serde(default)]
+    workspace_mode: Option<String>,
     #[serde(default)]
     tools: Option<Vec<String>>,
     #[serde(default)]
@@ -2617,6 +2675,8 @@ struct ManageSubagentInput {
     reason: String,
     #[serde(default)]
     tools_mode: Option<String>,
+    #[serde(default)]
+    workspace_mode: Option<String>,
     #[serde(default)]
     tools: Option<Vec<String>>,
     #[serde(default)]
@@ -2904,6 +2964,28 @@ async fn handle_delegate_agent(
             "A child tool set cannot exceed the parent's effective tool set.",
         );
     }
+    let workspace_mode = input.workspace_mode.clone().unwrap_or_else(|| "own".into());
+    if !matches!(workspace_mode.as_str(), "own" | "share" | "none") {
+        return super::tool_message(call, "workspace_mode must be own, share or none.");
+    }
+    let workspace = if workspace_mode == "own" {
+        match state
+            .coding_workspaces
+            .prepare_agent_workspace(&input.title)
+            .await
+        {
+            Ok(workspace) => Some(workspace),
+            Err(error) => {
+                return super::tool_message(
+                    call,
+                    format!("Workspace allocation refused: {}", error.message()),
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let prepared_workspace_id = workspace.as_ref().map(|workspace| workspace.id.clone());
     let request = eggui_store::DelegateAgent {
         kind: input.kind,
         lifetime: input.lifetime,
@@ -2912,6 +2994,8 @@ async fn handle_delegate_agent(
         acceptance: input.acceptance,
         tools: requested,
         tools_mode: input.tools_mode,
+        workspace_mode: Some(workspace_mode.clone()),
+        workspace,
         slot_budget: input.slot_budget,
         budget_tokens: input.budget_tokens,
         budget_percent: input.budget_percent,
@@ -2933,9 +3017,40 @@ async fn handle_delegate_agent(
     {
         Ok(result) => {
             state.workspace_notify.notify_waiters();
-            super::tool_message(call,serde_json::json!({"agent_id":result.agent_id,"item_id":result.item_id,"state":result.state,"budget_tokens":result.budget_tokens,"budget_percent":result.budget_percent,"effective_tool_count":result.effective_tool_count,"removed_tools":result.removed_tools}).to_string())
+            let agent = state
+                .store
+                .get_agent(result.agent_id.clone())
+                .await
+                .ok()
+                .flatten();
+            if let Some(prepared_id) = prepared_workspace_id.as_deref()
+                && agent
+                    .as_ref()
+                    .is_some_and(|agent| agent.workspace_id.as_deref() != Some(prepared_id))
+            {
+                let _ = state.coding_workspaces.discard_agent_workspace(prepared_id);
+            }
+            let workspace_id = agent.as_ref().and_then(|agent| agent.workspace_id.clone());
+            let resolved_mode = agent
+                .as_ref()
+                .map(|agent| agent.workspace_mode.as_str())
+                .unwrap_or(workspace_mode.as_str());
+            let workspace_resolution = match resolved_mode {
+                "own" => "allocated",
+                "share" => "shared",
+                _ => "withheld",
+            };
+            super::tool_message(
+                call,
+                serde_json::json!({"agent_id":result.agent_id,"item_id":result.item_id,"state":result.state,"budget_tokens":result.budget_tokens,"budget_percent":result.budget_percent,"effective_tool_count":result.effective_tool_count,"removed_tools":result.removed_tools,"workspace_mode":resolved_mode,"workspace_id":workspace_id,"workspace_resolution":workspace_resolution}).to_string(),
+            )
         }
-        Err(error) => super::tool_message(call, format!("Delegation refused: {}", error.0)),
+        Err(error) => {
+            if let Some(prepared_id) = prepared_workspace_id.as_deref() {
+                let _ = state.coding_workspaces.discard_agent_workspace(prepared_id);
+            }
+            super::tool_message(call, format!("Delegation refused: {}", error.0))
+        }
     }
 }
 
@@ -4134,6 +4249,87 @@ async fn handle_memory_remember(
     }
 }
 
+async fn set_agent_workspace_mode(
+    state: &AppState,
+    agent_id: &str,
+    workspace_mode: &str,
+) -> Result<serde_json::Value, StoreError> {
+    if !matches!(workspace_mode, "own" | "share" | "none") {
+        return Err(StoreError(eggui_store::AGENT_INVALID.into()));
+    }
+    let target = state
+        .store
+        .get_agent(agent_id.to_owned())
+        .await?
+        .ok_or_else(|| StoreError(eggui_store::AGENT_UNKNOWN.into()))?;
+    let has_live_own_workspace = if workspace_mode == "own" && target.workspace_mode == "own" {
+        if let Some(workspace_id) = target.workspace_id.as_deref() {
+            state
+                .store
+                .get_coding_workspace(workspace_id.to_owned())
+                .await?
+                .is_some_and(|workspace| {
+                    workspace.deleted_at_ms.is_none()
+                        && workspace.state != "deleting"
+                        && workspace.conversation_id == target.conversation_id
+                })
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let descriptor = if workspace_mode == "own" && !has_live_own_workspace {
+        Some(
+            state
+                .coding_workspaces
+                .prepare_agent_workspace(&target.name)
+                .await
+                .map_err(|error| StoreError(error.message()))?,
+        )
+    } else {
+        None
+    };
+    let prepared_id = descriptor.as_ref().map(|workspace| workspace.id.clone());
+    let rebound = match state
+        .store
+        .rebind_agent_workspace(agent_id.to_owned(), workspace_mode.to_owned(), descriptor)
+        .await
+    {
+        Ok(Some(rebound)) => rebound,
+        Ok(None) => {
+            if let Some(id) = prepared_id.as_deref() {
+                let _ = state.coding_workspaces.discard_agent_workspace(id);
+            }
+            return Err(StoreError(eggui_store::AGENT_UNKNOWN.into()));
+        }
+        Err(error) => {
+            if let Some(id) = prepared_id.as_deref() {
+                let _ = state.coding_workspaces.discard_agent_workspace(id);
+            }
+            return Err(error);
+        }
+    };
+    let (agent, workspace_to_delete) = rebound;
+    if let Some(prepared_id) = prepared_id.as_deref()
+        && agent.workspace_id.as_deref() != Some(prepared_id)
+    {
+        let _ = state.coding_workspaces.discard_agent_workspace(prepared_id);
+    }
+    let workspace_release_pending = if let Some(workspace_id) = workspace_to_delete {
+        state.coding_workspaces.delete(&workspace_id).await.is_err()
+    } else {
+        false
+    };
+    state.workspace_notify.notify_waiters();
+    Ok(serde_json::json!({
+        "agent": agent,
+        "workspace_mode": agent.workspace_mode,
+        "workspace_id": agent.workspace_id,
+        "workspace_release_pending": workspace_release_pending
+    }))
+}
+
 async fn handle_manage_agent(
     state: &AppState,
     run: &eggui_core::RunRecord,
@@ -4159,6 +4355,17 @@ async fn handle_manage_agent(
             call,
             "manage_agent may target only agents in the root's team.",
         );
+    }
+    if input.action == "workspace" {
+        let Some(mode) = input.workspace_mode.as_deref() else {
+            return super::tool_message(call, "The workspace action needs workspace_mode.");
+        };
+        return match set_agent_workspace_mode(state, &input.agent_id, mode).await {
+            Ok(result) => super::tool_message(call, result.to_string()),
+            Err(error) => {
+                super::tool_message(call, format!("Workspace change refused: {}", error.0))
+            }
+        };
     }
     if input.action == "budget" {
         return match state
@@ -4296,6 +4503,17 @@ async fn handle_manage_subagent(
             call,
             "A lead may not move an agent outside its own subtree.",
         );
+    }
+    if input.action == "workspace" {
+        let Some(mode) = input.workspace_mode.as_deref() else {
+            return super::tool_message(call, "The workspace action needs workspace_mode.");
+        };
+        return match set_agent_workspace_mode(state, &input.agent_id, mode).await {
+            Ok(result) => super::tool_message(call, result.to_string()),
+            Err(error) => {
+                super::tool_message(call, format!("Workspace change refused: {}", error.0))
+            }
+        };
     }
     if input.action == "tools" {
         if input.tools.is_none() && input.tools_mode.is_none() {
@@ -5866,6 +6084,8 @@ mod tests {
                     deadline_ms: None,
                     group_id: None,
                     item_id: None,
+                    workspace_mode: Some("share".into()),
+                    workspace: None,
                     idempotency_key: "context-budget-lead".into(),
                 },
                 Vec::new(),

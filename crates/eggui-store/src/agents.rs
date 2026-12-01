@@ -11,6 +11,7 @@ pub const GROUP_UNKNOWN: &str = "That task group was not found.";
 pub const ITEM_UNKNOWN: &str = "That work item was not found.";
 pub const STATE_INVALID: &str = "That state transition is not valid.";
 pub const AGENT_INVALID: &str = "The agent details are invalid.";
+pub const AGENT_WORKSPACE_DESCRIPTOR_REQUIRED: &str = "agent_workspace_descriptor_required";
 pub const GROUP_INVALID: &str = "The task group details are invalid.";
 pub const ITEM_INVALID: &str = "The work item details are invalid.";
 pub const AGENT_TOKEN_BUDGET_EXCEEDED: &str =
@@ -76,6 +77,7 @@ pub struct AgentRecord {
     pub conversation_id: Option<String>,
     pub folder_id: Option<String>,
     pub workspace_id: Option<String>,
+    pub workspace_mode: String,
     pub model_connection_id: Option<String>,
     pub model_id: Option<String>,
     pub slot_budget: i64,
@@ -132,6 +134,10 @@ pub struct DelegateAgent {
     pub tools: Option<Vec<String>>,
     #[serde(default)]
     pub tools_mode: Option<String>,
+    #[serde(default)]
+    pub workspace_mode: Option<String>,
+    #[serde(skip)]
+    pub workspace: Option<NewCodingWorkspace>,
     pub slot_budget: i64,
     #[serde(default)]
     pub budget_tokens: Option<i64>,
@@ -383,9 +389,10 @@ fn row_agent(row: &Row<'_>) -> rusqlite::Result<AgentRecord> {
         superseded_by: row.get(21)?,
         tools: serde_json::from_str(&row.get::<_, String>(22)?).unwrap_or_default(),
         tools_mode: row.get(23)?,
+        workspace_mode: row.get(24)?,
     })
 }
-const AGENT_COLUMNS: &str = "id,bot_id,kind,parent_agent_id,depth,lifetime,state,name,instructions,conversation_id,folder_id,workspace_id,model_connection_id,model_id,slot_budget,daily_token_budget,budget_percent,created_at_ms,updated_at_ms,retired_at_ms,archived_at_ms,superseded_by,tools_json,tools_mode";
+const AGENT_COLUMNS: &str = "id,bot_id,kind,parent_agent_id,depth,lifetime,state,name,instructions,conversation_id,folder_id,workspace_id,model_connection_id,model_id,slot_budget,daily_token_budget,budget_percent,created_at_ms,updated_at_ms,retired_at_ms,archived_at_ms,superseded_by,tools_json,tools_mode,workspace_mode";
 
 fn is_owner_facing_tool(id: &str) -> bool {
     matches!(id, "ask_question" | "notify_owner" | "memory_manage") || id.starts_with("set_bot_")
@@ -744,7 +751,7 @@ impl Store {
             let conv=Uuid::new_v4().to_string();
             let branch=Uuid::new_v4().to_string();
             let folder=if input.lifetime=="persistent" {Some(Uuid::new_v4().to_string())} else {None};
-            let workspace:Option<String>=tx.query_row("SELECT workspace_id FROM agents WHERE id=?1",[&root],|r|r.get(0))?;
+            let workspace = parent.workspace_id.clone();
             let depth=parent.depth+1;
             let name=input.name.trim().to_owned();
             tx.execute("INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search,model_plugins,title_is_manual) VALUES(?1,?2,?3,?3,?4,0,0,NULL,1,1,1)",params![conv,name,now,branch])?;
@@ -754,7 +761,7 @@ impl Store {
                 tx.execute("INSERT INTO folders(id,name,created_at_ms,memory_mode,pinned,icon,color,instructions) VALUES(?1,?2,?3,'project_only',0,'folder','slate',NULL)",params![folder_id,folder_name,now])?;
                 tx.execute("INSERT INTO conversation_folders(conversation_id,folder_id) VALUES(?1,?2)",params![conv,folder_id])?;
             }
-            tx.execute(&format!("INSERT INTO agents({AGENT_COLUMNS}) VALUES(?1,NULL,?2,?3,?4,?5,'active',?6,?7,?8,?9,?10,?11,?12,?13,?14,NULL,?15,?15,NULL,NULL,NULL,'[]','restricted')"),params![id,input.kind,input.parent_agent_id,depth,input.lifetime,name,input.instructions,conv,folder,workspace,input.model_connection_id,input.model_id,input.slot_budget,input.daily_token_budget,now])?;
+            tx.execute(&format!("INSERT INTO agents({AGENT_COLUMNS}) VALUES(?1,NULL,?2,?3,?4,?5,'active',?6,?7,?8,?9,?10,?11,?12,?13,?14,NULL,?15,?15,NULL,NULL,NULL,'[]','restricted','share')"),params![id,input.kind,input.parent_agent_id,depth,input.lifetime,name,input.instructions,conv,folder,workspace,input.model_connection_id,input.model_id,input.slot_budget,input.daily_token_budget,now])?;
             validate_slot_tree(&tx)?;
             validate_token_tree(&tx)?;
             let agent=tx.query_row(&format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1"),[&id],row_agent)?;
@@ -790,6 +797,10 @@ impl Store {
                 .tools_mode
                 .as_deref()
                 .is_some_and(|mode| !matches!(mode, "inherit" | "restricted"))
+            || input
+                .workspace_mode
+                .as_deref()
+                .is_some_and(|mode| !matches!(mode, "own" | "share" | "none"))
             || input.tools.as_ref().is_some_and(|tools| tools.len() > 128)
             || input
                 .tools
@@ -805,6 +816,14 @@ impl Store {
         {
             return Err(StoreError(AGENT_INVALID.into()));
         }
+        let workspace_mode = input.workspace_mode.as_deref().unwrap_or("own");
+        if workspace_mode == "own" && input.workspace.is_none() {
+            return Err(StoreError(AGENT_WORKSPACE_DESCRIPTOR_REQUIRED.into()));
+        }
+        if workspace_mode != "own" && input.workspace.is_some() {
+            return Err(StoreError(AGENT_INVALID.into()));
+        }
+        let workspace_mode = workspace_mode.to_owned();
         let tools_mode = if input.tools.is_some() {
             "restricted".to_owned()
         } else {
@@ -904,7 +923,6 @@ impl Store {
             let item_id = input.item_id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
             let now = now_ms();
             let name = input.title.trim().to_owned();
-            let workspace: Option<String> = tx.query_row("SELECT workspace_id FROM agents WHERE id=?1", [&root], |row| row.get(0))?;
             tx.execute("INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search,model_plugins,title_is_manual) VALUES(?1,?2,?3,?3,?4,0,0,NULL,1,1,1)", params![conversation_id, name, now, branch_id])?;
             tx.execute("INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES(?1,?2,'Main',NULL,?3)", params![branch_id, conversation_id, now])?;
             if let Some(folder_id) = folder_id.as_deref() {
@@ -912,8 +930,36 @@ impl Store {
                 tx.execute("INSERT INTO folders(id,name,created_at_ms,memory_mode,pinned,icon,color,instructions) VALUES(?1,?2,?3,'project_only',0,'folder','slate',NULL)", params![folder_id, folder_name, now])?;
                 tx.execute("INSERT INTO conversation_folders(conversation_id,folder_id) VALUES(?1,?2)", params![conversation_id, folder_id])?;
             }
+            let workspace: Option<String> = match workspace_mode.as_str() {
+                "own" => {
+                    let mut descriptor = input
+                        .workspace
+                        .clone()
+                        .ok_or_else(|| StoreError(AGENT_WORKSPACE_DESCRIPTOR_REQUIRED.into()))?;
+                    if descriptor
+                        .conversation_id
+                        .as_deref()
+                        .is_some_and(|id| id != conversation_id)
+                    {
+                        return Err(StoreError(AGENT_INVALID.into()));
+                    }
+                    descriptor.conversation_id = Some(conversation_id.clone());
+                    Some(
+                        super::insert_coding_workspace_row(
+                            &tx,
+                            &descriptor,
+                            super::CODING_WORKSPACE_KIND,
+                            "stopped",
+                        )?
+                        .id,
+                    )
+                }
+                "share" => parent.workspace_id.clone(),
+                "none" => None,
+                _ => return Err(StoreError(AGENT_INVALID.into())),
+            };
             let depth = parent.depth + 1;
-            tx.execute(&format!("INSERT INTO agents({AGENT_COLUMNS}) VALUES(?1,NULL,?2,?3,?4,?5,'active',?6,NULL,?7,?8,?9,?10,?11,?12,?13,?14,?15,?15,NULL,NULL,NULL,'[]',?16)"), params![id, input.kind, parent_id, depth, input.lifetime, name, conversation_id, folder_id, workspace, parent.model_connection_id, parent.model_id, input.slot_budget, budget_tokens, budget_percent, now, tools_mode])?;
+            tx.execute(&format!("INSERT INTO agents({AGENT_COLUMNS}) VALUES(?1,NULL,?2,?3,?4,?5,'active',?6,NULL,?7,?8,?9,?10,?11,?12,?13,?14,?15,?15,NULL,NULL,NULL,'[]',?16,?17)"), params![id, input.kind, parent_id, depth, input.lifetime, name, conversation_id, folder_id, workspace, parent.model_connection_id, parent.model_id, input.slot_budget, budget_tokens, budget_percent, now, tools_mode, workspace_mode])?;
             let requested_tools = serde_json::to_string(input.tools.as_deref().unwrap_or_default()).map_err(|_| rusqlite::Error::InvalidQuery)?;
             tx.execute("UPDATE agents SET delegation_key=?2,tools_json=?3 WHERE id=?1", params![id, input.idempotency_key, requested_tools])?;
             if input.group_id.is_none() {
@@ -1513,18 +1559,44 @@ impl Store {
         &self,
         now: i64,
         retention_days: i64,
-    ) -> Result<i64, StoreError> {
+    ) -> Result<Vec<String>, StoreError> {
         let retention_ms = retention_days
             .clamp(1, 365)
             .saturating_mul(24 * 60 * 60 * 1000);
         self.call(move |connection| {
             let tx=connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let expired={let mut stmt=tx.prepare("SELECT id,conversation_id FROM agents WHERE lifetime='ephemeral' AND state='archived' AND conversation_id IS NOT NULL AND archived_at_ms<=?1")?;stmt.query_map([now.saturating_sub(retention_ms)],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))?.collect::<Result<Vec<_>,_>>()?};
-            for (agent_id,conversation_id) in &expired {
+            let expired = {
+                let mut stmt = tx.prepare(
+                    "SELECT id,conversation_id,workspace_id,workspace_mode FROM agents
+                     WHERE lifetime='ephemeral' AND state='archived' AND archived_at_ms<=?1
+                       AND (conversation_id IS NOT NULL OR (workspace_mode='own' AND workspace_id IS NOT NULL
+                         AND EXISTS (SELECT 1 FROM coding_workspaces w WHERE w.id=agents.workspace_id
+                           AND w.kind='coding' AND w.deleted_at_ms IS NULL)))",
+                )?;
+                stmt.query_map([now.saturating_sub(retention_ms)], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+            };
+            let mut workspaces = Vec::new();
+            for (agent_id, conversation_id, workspace_id, workspace_mode) in &expired {
+                if workspace_mode == "own"
+                    && let Some(workspace_id) = workspace_id
+                    && tx.execute("UPDATE coding_workspaces SET state='deleting',last_error=NULL WHERE id=?1 AND kind='coding' AND deleted_at_ms IS NULL",[workspace_id])? == 1
+                {
+                    workspaces.push(workspace_id.clone());
+                }
                 tx.execute("DELETE FROM agent_messages WHERE from_agent_id=?1 OR to_agent_id=?1",[agent_id])?;
-                tx.execute("DELETE FROM conversations WHERE id=?1",[conversation_id])?;
+                if let Some(conversation_id) = conversation_id {
+                    tx.execute("DELETE FROM conversations WHERE id=?1",[conversation_id])?;
+                }
             }
-            tx.commit()?;Ok(expired.len() as i64)
+            tx.commit()?;Ok(workspaces)
         }).await
     }
 
@@ -1809,6 +1881,107 @@ impl Store {
             tx.commit()?;
             Ok(changed == 1)
         }).await
+    }
+
+    pub async fn rebind_agent_workspace(
+        &self,
+        id: String,
+        workspace_mode: String,
+        workspace: Option<NewCodingWorkspace>,
+    ) -> Result<Option<(AgentRecord, Option<String>)>, StoreError> {
+        if !matches!(workspace_mode.as_str(), "own" | "share" | "none")
+            || (workspace_mode != "own" && workspace.is_some())
+        {
+            return Err(StoreError(AGENT_INVALID.into()));
+        }
+        self.call(move |connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some(agent) = tx
+                .query_row(&format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1"), [&id], row_agent)
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let parent_id = agent
+                .parent_agent_id
+                .as_deref()
+                .ok_or_else(|| StoreError(AGENT_INVALID.into()))?;
+            let parent = tx
+                .query_row(&format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1"), [parent_id], row_agent)
+                .optional()?
+                .ok_or_else(|| StoreError(AGENT_UNKNOWN.into()))?;
+            let now = now_ms();
+            let new_workspace_id = match workspace_mode.as_str() {
+                "share" => parent.workspace_id.clone(),
+                "none" => None,
+                "own" => {
+                    let existing = match (agent.workspace_mode.as_str(), agent.workspace_id.as_deref(), agent.conversation_id.as_deref()) {
+                        ("own", Some(workspace_id), Some(conversation_id)) => tx
+                            .query_row(
+                                "SELECT id FROM coding_workspaces WHERE id=?1 AND conversation_id=?2 AND kind='coding' AND deleted_at_ms IS NULL AND state<>'deleting'",
+                                params![workspace_id, conversation_id],
+                                |row| row.get::<_, String>(0),
+                            )
+                            .optional()?,
+                        _ => None,
+                    };
+                    if let Some(workspace_id) = existing {
+                        Some(workspace_id)
+                    } else {
+                        let Some(mut descriptor) = workspace.clone() else {
+                            return Err(StoreError(AGENT_WORKSPACE_DESCRIPTOR_REQUIRED.into()));
+                        };
+                        let conversation_id = agent
+                            .conversation_id
+                            .as_deref()
+                            .ok_or_else(|| StoreError(AGENT_INVALID.into()))?;
+                        if descriptor
+                            .conversation_id
+                            .as_deref()
+                            .is_some_and(|value| value != conversation_id)
+                        {
+                            return Err(StoreError(AGENT_INVALID.into()));
+                        }
+                        descriptor.conversation_id = Some(conversation_id.to_owned());
+                        Some(
+                            super::insert_coding_workspace_row(
+                                &tx,
+                                &descriptor,
+                                super::CODING_WORKSPACE_KIND,
+                                "stopped",
+                            )?
+                            .id,
+                        )
+                    }
+                }
+                _ => unreachable!(),
+            };
+            let workspace_to_delete = if agent.workspace_mode == "own"
+                && agent.workspace_id != new_workspace_id
+            {
+                agent.workspace_id.clone()
+            } else {
+                None
+            };
+            if let Some(workspace_id) = workspace_to_delete.as_deref() {
+                tx.execute(
+                    "UPDATE coding_workspaces SET state='deleting',last_error=NULL WHERE id=?1 AND deleted_at_ms IS NULL",
+                    [workspace_id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE agents SET workspace_id=?2,workspace_mode=?3,updated_at_ms=?4 WHERE id=?1",
+                params![id, new_workspace_id, workspace_mode, now],
+            )?;
+            let updated = tx.query_row(
+                &format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id=?1"),
+                [&id],
+                row_agent,
+            )?;
+            tx.commit()?;
+            Ok(Some((updated, workspace_to_delete)))
+        })
+        .await
     }
 
     pub async fn update_agent(
@@ -2313,6 +2486,8 @@ mod tests {
             deadline_ms: None,
             group_id: None,
             item_id: None,
+            workspace_mode: Some("share".into()),
+            workspace: None,
             idempotency_key: idempotency_key.into(),
         }
     }
@@ -2900,6 +3075,8 @@ mod tests {
             deadline_ms: None,
             group_id: None,
             item_id: None,
+            workspace_mode: Some("share".into()),
+            workspace: None,
             idempotency_key: "root-key-1".into(),
         };
         let lead = store
@@ -2937,6 +3114,8 @@ mod tests {
                     deadline_ms: None,
                     group_id: None,
                     item_id: None,
+                    workspace_mode: Some("share".into()),
+                    workspace: None,
                     idempotency_key: "lead-key-1".into(),
                 },
                 vec!["web_search".into()],
@@ -2974,6 +3153,8 @@ mod tests {
                         deadline_ms: None,
                         group_id: None,
                         item_id: None,
+                        workspace_mode: Some("share".into()),
+                        workspace: None,
                         idempotency_key: "budget-refusal".into(),
                     },
                     vec![]
@@ -3002,6 +3183,8 @@ mod tests {
                         deadline_ms: None,
                         group_id: None,
                         item_id: None,
+                        workspace_mode: Some("share".into()),
+                        workspace: None,
                         idempotency_key: "remaining-budget-refusal".into(),
                     },
                     vec![]
@@ -3030,6 +3213,8 @@ mod tests {
                         deadline_ms: None,
                         group_id: None,
                         item_id: None,
+                        workspace_mode: Some("share".into()),
+                        workspace: None,
                         idempotency_key: "slot-refusal".into(),
                     },
                     vec![]
@@ -3843,6 +4028,17 @@ mod tests {
             )
             .await
             .unwrap();
+        let workspace = store
+            .create_coding_workspace(NewCodingWorkspace {
+                id: "migration-workspace".into(),
+                title: "Historical shared workspace".into(),
+                conversation_id: Some(bot.conversation_id.clone()),
+                root_path: "/workspace/migration-root".into(),
+                home_path: "/workspace/migration-home".into(),
+                runtime_version: None,
+            })
+            .await
+            .unwrap();
         let child = store
             .delegate_agent(
                 root.id.clone(),
@@ -3905,6 +4101,17 @@ mod tests {
             .unwrap();
         assert_eq!(restored.daily_token_budget, 350_000);
         assert_eq!(restored.budget_percent, None);
+        assert_eq!(restored.workspace_mode, "share");
+        assert_eq!(
+            restored.workspace_id.as_deref(),
+            Some(workspace.id.as_str())
+        );
+        let historical_root = upgraded.get_agent(root.id).await.unwrap().unwrap();
+        assert_eq!(historical_root.workspace_mode, "share");
+        assert_eq!(
+            historical_root.workspace_id.as_deref(),
+            Some(workspace.id.as_str())
+        );
         let item = upgraded
             .task_item_for_agent(child.agent_id)
             .await
@@ -4040,6 +4247,8 @@ mod tests {
                     deadline_ms: None,
                     group_id: None,
                     item_id: None,
+                    workspace_mode: Some("share".into()),
+                    workspace: None,
                     idempotency_key: "usage-child".into(),
                 },
                 vec![],
@@ -4149,6 +4358,8 @@ mod tests {
                     deadline_ms: None,
                     group_id: None,
                     item_id: None,
+                    workspace_mode: Some("share".into()),
+                    workspace: None,
                     idempotency_key: "cancel-lead".into(),
                 },
                 vec![],
@@ -4173,6 +4384,8 @@ mod tests {
                     deadline_ms: None,
                     group_id: None,
                     item_id: None,
+                    workspace_mode: Some("share".into()),
+                    workspace: None,
                     idempotency_key: "cancel-child".into(),
                 },
                 vec![],
@@ -4283,6 +4496,8 @@ mod tests {
                     deadline_ms: None,
                     group_id: None,
                     item_id: None,
+                    workspace_mode: Some("share".into()),
+                    workspace: None,
                     idempotency_key: "group-cancel-lead".into(),
                 },
                 vec![],
@@ -4341,6 +4556,8 @@ mod tests {
                     deadline_ms: None,
                     group_id: Some(group_id.clone()),
                     item_id: Some(item.id.clone()),
+                    workspace_mode: Some("share".into()),
+                    workspace: None,
                     idempotency_key: "group-cancel-child".into(),
                 },
                 vec![],
@@ -4473,6 +4690,8 @@ mod tests {
                     deadline_ms: None,
                     group_id: None,
                     item_id: None,
+                    workspace_mode: Some("share".into()),
+                    workspace: None,
                     idempotency_key: "message-lead".into(),
                 },
                 vec![],
@@ -4497,6 +4716,8 @@ mod tests {
                     deadline_ms: None,
                     group_id: None,
                     item_id: None,
+                    workspace_mode: Some("share".into()),
+                    workspace: None,
                     idempotency_key: "message-child".into(),
                 },
                 vec![],
@@ -5774,10 +5995,10 @@ impl Store {
             if active {check_slot_room(&tx,&new_parent_agent_id,Some(&agent_id),old.slot_budget+1)?;}
             let new_root=root_id(&tx,&new_parent_agent_id)?.ok_or_else(||StoreError(AGENT_CYCLE.into()))?;
             let new_root_depth:i64=tx.query_row("SELECT depth FROM agents WHERE id=?1",[&new_parent_agent_id],|row|row.get::<_,i64>(0))?+1;
-            let workspace:Option<String>=tx.query_row("SELECT workspace_id FROM agents WHERE id=?1",[&new_root],|row|row.get(0))?;
+            let new_parent_workspace = new_parent.workspace_id.clone();
             let now=now_ms();
             tx.execute("UPDATE agents SET parent_agent_id=?2 WHERE id=?1",params![agent_id,new_parent_agent_id])?;
-            tx.execute("WITH RECURSIVE tree(id,depth) AS (SELECT id,?2 FROM agents WHERE id=?1 UNION ALL SELECT a.id,t.depth+1 FROM agents a JOIN tree t ON a.parent_agent_id=t.id) UPDATE agents SET depth=(SELECT depth FROM tree WHERE tree.id=agents.id),workspace_id=?3,updated_at_ms=?4 WHERE id IN (SELECT id FROM tree)",params![agent_id,new_root_depth,workspace,now])?;
+            tx.execute("WITH RECURSIVE tree(id,depth,resolved_workspace_id) AS (SELECT a.id,?2,CASE a.workspace_mode WHEN 'own' THEN a.workspace_id WHEN 'share' THEN ?3 ELSE NULL END FROM agents a WHERE a.id=?1 UNION ALL SELECT child.id,tree.depth+1,CASE child.workspace_mode WHEN 'own' THEN child.workspace_id WHEN 'share' THEN tree.resolved_workspace_id ELSE NULL END FROM agents child JOIN tree ON child.parent_agent_id=tree.id) UPDATE agents SET depth=(SELECT depth FROM tree WHERE tree.id=agents.id),workspace_id=(SELECT resolved_workspace_id FROM tree WHERE tree.id=agents.id),updated_at_ms=?4 WHERE id IN (SELECT id FROM tree)",params![agent_id,new_root_depth,new_parent_workspace,now])?;
             let count:i64=tx.query_row("WITH RECURSIVE tree(id) AS (SELECT id FROM agents WHERE id=?1 UNION ALL SELECT a.id FROM agents a JOIN tree t ON a.parent_agent_id=t.id) SELECT count(*) FROM tree",[&new_root],|row|row.get(0))?;
             if count>MAX_AGENTS_PER_ROOT {return Err(StoreError(AGENT_LIMIT_REACHED.into()));}
             validate_slot_tree(&tx)?;
@@ -6110,6 +6331,7 @@ impl Store {
 #[cfg(test)]
 mod a004_tests {
     use super::*;
+    use crate::NewCodingWorkspace;
     use tempfile::tempdir;
 
     async fn setup() -> (tempfile::TempDir, Store) {
@@ -6168,6 +6390,69 @@ mod a004_tests {
             })
             .await
             .unwrap()
+    }
+
+    async fn a011_root(store: &Store, name: &str) -> (AgentRecord, String) {
+        let bot = store.create_bot(Some(name.into())).await.unwrap();
+        let root = store
+            .list_agents(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|node| node.agent)
+            .find(|agent| agent.bot_id.as_deref() == Some(bot.id.as_str()))
+            .unwrap();
+        let root = store
+            .update_agent(
+                root.id.clone(),
+                AgentPatch {
+                    slot_budget: Some(20),
+                    daily_token_budget: Some(2_000_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        (root, bot.conversation_id)
+    }
+
+    fn a011_workspace(id: &str, conversation_id: Option<String>) -> NewCodingWorkspace {
+        NewCodingWorkspace {
+            id: id.into(),
+            title: format!("Workspace {id}"),
+            conversation_id,
+            root_path: format!("/workspace/{id}"),
+            home_path: format!("/workspace/{id}/home"),
+            runtime_version: None,
+        }
+    }
+
+    fn a011_delegation(
+        title: &str,
+        idempotency_key: &str,
+        workspace_mode: Option<&str>,
+        workspace: Option<NewCodingWorkspace>,
+        budget_tokens: i64,
+    ) -> DelegateAgent {
+        DelegateAgent {
+            kind: "subagent".into(),
+            lifetime: "ephemeral".into(),
+            title: title.into(),
+            goal: "Perform a bounded workspace task".into(),
+            acceptance: "Return a bounded result".into(),
+            tools: Some(Vec::new()),
+            tools_mode: None,
+            slot_budget: 0,
+            budget_tokens: Some(budget_tokens),
+            budget_percent: None,
+            deadline_ms: None,
+            group_id: None,
+            item_id: None,
+            workspace_mode: workspace_mode.map(str::to_owned),
+            workspace,
+            idempotency_key: idempotency_key.into(),
+        }
     }
 
     async fn make_group(
@@ -6479,6 +6764,384 @@ mod a004_tests {
         assert_eq!(
             store.move_agent(other.id, full.id).await.unwrap_err().0,
             SLOT_BUDGET_EXCEEDED
+        );
+    }
+
+    #[tokio::test]
+    async fn delegation_allocates_own_shares_or_withholds_and_requires_a_descriptor() {
+        let (_dir, store) = setup().await;
+        let (root, root_conversation) = a011_root(&store, "A011 allocation").await;
+        let root_workspace = store
+            .create_coding_workspace(a011_workspace("a011-shared-root", Some(root_conversation)))
+            .await
+            .unwrap();
+        let root = store.get_agent(root.id.clone()).await.unwrap().unwrap();
+
+        assert_eq!(
+            store
+                .delegate_agent(
+                    root.id.clone(),
+                    a011_delegation("Own default", "a011-own-default", None, None, 250_000),
+                    vec![],
+                )
+                .await
+                .unwrap_err()
+                .0,
+            AGENT_WORKSPACE_DESCRIPTOR_REQUIRED
+        );
+        let own_result = store
+            .delegate_agent(
+                root.id.clone(),
+                a011_delegation(
+                    "Own default",
+                    "a011-own-default",
+                    None,
+                    Some(a011_workspace("a011-own-child", None)),
+                    250_000,
+                ),
+                vec![],
+            )
+            .await
+            .unwrap();
+        let own = store.get_agent(own_result.agent_id).await.unwrap().unwrap();
+        assert_eq!(own.workspace_mode, "own");
+        let own_workspace = store
+            .live_coding_workspace_for_conversation(own.conversation_id.clone().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(own.workspace_id.as_deref(), Some(own_workspace.id.as_str()));
+        assert_eq!(own_workspace.state, "stopped");
+        assert_eq!(own_workspace.conversation_id, own.conversation_id);
+
+        let share_result = store
+            .delegate_agent(
+                root.id.clone(),
+                a011_delegation("Share", "a011-share", Some("share"), None, 250_000),
+                vec![],
+            )
+            .await
+            .unwrap();
+        let share = store
+            .get_agent(share_result.agent_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(share.workspace_mode, "share");
+        assert_eq!(
+            share.workspace_id.as_deref(),
+            Some(root_workspace.id.as_str())
+        );
+        assert!(
+            store
+                .live_coding_workspace_for_conversation(share.conversation_id.unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let none_result = store
+            .delegate_agent(
+                root.id,
+                a011_delegation("None", "a011-none", Some("none"), None, 250_000),
+                vec![],
+            )
+            .await
+            .unwrap();
+        let none = store
+            .get_agent(none_result.agent_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(none.workspace_mode, "none");
+        assert!(none.workspace_id.is_none());
+        assert!(
+            store
+                .live_coding_workspace_for_conversation(none.conversation_id.unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        assert!(
+            store
+                .create_coding_workspace(a011_workspace(
+                    "a011-root-duplicate",
+                    root_workspace.conversation_id,
+                ))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_override_rebinds_own_share_none_without_duplicate_rows() {
+        let (_dir, store) = setup().await;
+        let (root, root_conversation) = a011_root(&store, "A011 override").await;
+        let root_workspace = store
+            .create_coding_workspace(a011_workspace(
+                "a011-override-root",
+                Some(root_conversation),
+            ))
+            .await
+            .unwrap();
+        let own_result = store
+            .delegate_agent(
+                root.id.clone(),
+                a011_delegation(
+                    "Override child",
+                    "a011-override-child",
+                    Some("own"),
+                    Some(a011_workspace("a011-override-own", None)),
+                    250_000,
+                ),
+                vec![],
+            )
+            .await
+            .unwrap();
+        let own = store
+            .get_agent(own_result.agent_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let own_workspace_id = own.workspace_id.clone().unwrap();
+        let (shared, retiring_workspace) = store
+            .rebind_agent_workspace(own.id.clone(), "share".into(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(shared.workspace_mode, "share");
+        assert_eq!(
+            shared.workspace_id.as_deref(),
+            Some(root_workspace.id.as_str())
+        );
+        assert_eq!(
+            retiring_workspace.as_deref(),
+            Some(own_workspace_id.as_str())
+        );
+        assert_eq!(
+            store
+                .get_coding_workspace(own_workspace_id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "deleting"
+        );
+        store
+            .soft_delete_coding_workspace(own_workspace_id.clone(), now_ms())
+            .await
+            .unwrap();
+
+        let (withheld, retiring_workspace) = store
+            .rebind_agent_workspace(own.id.clone(), "none".into(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(withheld.workspace_mode, "none");
+        assert!(withheld.workspace_id.is_none());
+        assert!(retiring_workspace.is_none());
+        assert!(
+            store
+                .get_coding_workspace(root_workspace.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .deleted_at_ms
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .list_coding_workspaces(false)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|workspace| workspace.conversation_id.as_deref()
+                    == own.conversation_id.as_deref())
+                .count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn moving_agents_preserves_own_bindings_and_reinherits_share_bindings() {
+        let (_dir, store) = setup().await;
+        let (root_a, conversation_a) = a011_root(&store, "A011 source root").await;
+        let (root_b, conversation_b) = a011_root(&store, "A011 destination root").await;
+        let workspace_a = store
+            .create_coding_workspace(a011_workspace("a011-move-a", Some(conversation_a)))
+            .await
+            .unwrap();
+        let workspace_b = store
+            .create_coding_workspace(a011_workspace("a011-move-b", Some(conversation_b)))
+            .await
+            .unwrap();
+        let moving = store
+            .delegate_agent(
+                root_a.id.clone(),
+                a011_delegation("Moving share", "a011-moving", Some("share"), None, 500_000),
+                vec![],
+            )
+            .await
+            .unwrap();
+        let moving = store
+            .update_agent(
+                moving.agent_id,
+                AgentPatch {
+                    slot_budget: Some(3),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let own_result = store
+            .delegate_agent(
+                moving.id.clone(),
+                a011_delegation(
+                    "Nested own",
+                    "a011-nested-own",
+                    Some("own"),
+                    Some(a011_workspace("a011-move-own", None)),
+                    250_000,
+                ),
+                vec![],
+            )
+            .await
+            .unwrap();
+        let own = store
+            .update_agent(
+                own_result.agent_id,
+                AgentPatch {
+                    slot_budget: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let own_share = make_agent(&store, &own, "subagent", "Own share", 0, 0).await;
+        let moving_share =
+            make_agent(&store, &moving, "subagent", "Moving share child", 0, 0).await;
+        let own_workspace_id = own.workspace_id.clone().unwrap();
+
+        let moved = store
+            .move_agent(moving.id, root_b.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.workspace_id.as_deref(), Some(workspace_b.id.as_str()));
+        assert_eq!(
+            store
+                .get_agent(moving_share.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .workspace_id
+                .as_deref(),
+            Some(workspace_b.id.as_str())
+        );
+        assert_eq!(
+            store
+                .get_agent(own.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .workspace_id
+                .as_deref(),
+            Some(own_workspace_id.as_str())
+        );
+        assert_eq!(
+            store
+                .get_agent(own_share.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .workspace_id
+                .as_deref(),
+            Some(own_workspace_id.as_str())
+        );
+        assert_eq!(workspace_a.deleted_at_ms, None);
+    }
+
+    #[tokio::test]
+    async fn expired_own_workspace_cleanup_is_retryable_after_conversation_removal() {
+        let (_dir, store) = setup().await;
+        let (root, _conversation) = a011_root(&store, "A011 retention").await;
+        let result = store
+            .delegate_agent(
+                root.id,
+                a011_delegation(
+                    "Retained own workspace",
+                    "a011-retention-child",
+                    Some("own"),
+                    Some(a011_workspace("a011-retention-workspace", None)),
+                    250_000,
+                ),
+                vec![],
+            )
+            .await
+            .unwrap();
+        let child = store.get_agent(result.agent_id).await.unwrap().unwrap();
+        let workspace_id = child.workspace_id.clone().unwrap();
+        let archived = store
+            .archive_agent(child.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let expired_at = archived.archived_at_ms.unwrap() + 7 * 24 * 60 * 60 * 1000;
+        assert!(
+            store
+                .prune_ephemeral_agent_transcripts(expired_at - 1, 7)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .prune_ephemeral_agent_transcripts(expired_at, 7)
+                .await
+                .unwrap(),
+            vec![workspace_id.clone()]
+        );
+        assert_eq!(
+            store
+                .get_coding_workspace(workspace_id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "deleting"
+        );
+        assert!(
+            store
+                .get_agent(child.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .conversation_id
+                .is_none()
+        );
+
+        store
+            .call({
+                let id = workspace_id.clone();
+                move |connection| {
+                    connection.execute(
+                        "UPDATE coding_workspaces SET state='error' WHERE id=?1",
+                        [id],
+                    )?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .prune_ephemeral_agent_transcripts(expired_at + 1, 7)
+                .await
+                .unwrap(),
+            vec![workspace_id]
         );
     }
 

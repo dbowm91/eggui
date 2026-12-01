@@ -565,6 +565,61 @@ impl WorkspaceSupervisor {
         WorkspaceLayout::new(&self.inner.workspaces_dir, id)
     }
 
+    /// Allocate the host paths for a delegated agent without creating a VM or
+    /// workspace row. The store inserts the returned descriptor atomically with
+    /// the delegation record.
+    pub async fn prepare_agent_workspace(
+        &self,
+        title: &str,
+    ) -> Result<NewCodingWorkspace, WorkspaceError> {
+        let _create = self.inner.create_lock.lock().await;
+        let title = title.trim().chars().take(120).collect::<String>();
+        let title = validate_title(if title.is_empty() {
+            DEFAULT_TITLE
+        } else {
+            &title
+        })?;
+        let live = self
+            .inner
+            .store
+            .list_coding_workspaces(false)
+            .await
+            .map_err(|_| internal())?;
+        let max = self
+            .inner
+            .store
+            .coding_max_workspaces()
+            .await
+            .map_err(|_| internal())?;
+        if live.len() as u64 >= max {
+            return Err(WorkspaceError::Limit);
+        }
+        let id = Uuid::new_v4().to_string();
+        let layout = self.layout(&id);
+        layout.create().map_err(|_| {
+            WorkspaceError::Runtime("The workspace directory could not be created.".to_owned())
+        })?;
+        let runtime_version = self.inner.runtime.status().await.current;
+        Ok(NewCodingWorkspace {
+            id,
+            title,
+            conversation_id: None,
+            root_path: layout.root().display().to_string(),
+            home_path: layout.home().display().to_string(),
+            runtime_version,
+        })
+    }
+
+    /// Remove host paths allocated before a store transaction that did not
+    /// commit (or when an idempotent delegation already owned another row).
+    pub fn discard_agent_workspace(&self, id: &str) -> Result<(), WorkspaceError> {
+        self.layout(id).remove().map_err(|_| {
+            WorkspaceError::Runtime(
+                "The uncommitted workspace directory could not be removed.".to_owned(),
+            )
+        })
+    }
+
     // ---- create / start / stop -------------------------------------------
 
     pub async fn create(
