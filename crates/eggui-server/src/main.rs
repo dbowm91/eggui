@@ -18311,7 +18311,7 @@ mod tests {
             "color": "slate",
             "conversation_id": bot.conversation_id,
             "folder_id": bot.folder_id,
-            "instructions": null,
+            "instructions": bot.instructions,
             "onboarding": "pending",
             "state": "active",
             "pause_reason": null,
@@ -18389,7 +18389,7 @@ mod tests {
                 "lifetime": "persistent",
                 "state": "active",
                 "name": "Client API fixture",
-                "instructions": null,
+                "instructions": agent.agent.instructions,
                 "conversation_id": null,
                 "folder_id": null,
                 "workspace_id": null,
@@ -35883,7 +35883,7 @@ mod tests {
         assert_eq!(payload["memory_items"].as_array().unwrap().len(), 1);
         assert_eq!(payload["memory_items"][0]["title"], "PREVIEW-MEMORY");
         let sections = payload["sections"].as_array().unwrap();
-        assert_eq!(sections.len(), 5);
+        assert_eq!(sections.len(), 6);
         assert_eq!(
             sections
                 .iter()
@@ -35892,18 +35892,19 @@ mod tests {
             vec![
                 "summary",
                 "continuity",
+                "team",
                 "bot_memory",
                 "harness_development",
                 "tail"
             ]
         );
         assert_eq!(
-            sections[4]["cap_bytes"].as_f64().unwrap(),
+            sections[5]["cap_bytes"].as_f64().unwrap(),
             bots::context::CHAT_TAIL_MAX_BYTES as f64
         );
         assert!(sections[0]["detail"].as_str().unwrap().contains("v1"));
         assert!(
-            sections[2]["detail"]
+            sections[3]["detail"]
                 .as_str()
                 .unwrap()
                 .contains("1 bot item included")
