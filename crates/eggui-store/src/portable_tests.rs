@@ -51,6 +51,7 @@ async fn fixture() -> Fixture {
             c.execute("INSERT INTO folders(id,name,created_at_ms,memory_mode) VALUES(?1,'Portable lead memory',?2,'project_only')",params![lead_folder_id,now])?;
             c.execute("INSERT INTO agents(id,bot_id,kind,parent_agent_id,depth,lifetime,state,name,instructions,conversation_id,folder_id,workspace_id,model_connection_id,model_id,slot_budget,daily_token_budget,created_at_ms,updated_at_ms) VALUES(?1,NULL,'lead',?2,1,'persistent','active','Portable lead',NULL,NULL,?3,NULL,NULL,NULL,1,1000,?4,?4)",params![lead_id,root_id,lead_folder_id,now])?;
             c.execute("INSERT INTO agents(id,bot_id,kind,parent_agent_id,depth,lifetime,state,name,instructions,conversation_id,folder_id,workspace_id,model_connection_id,model_id,slot_budget,daily_token_budget,created_at_ms,updated_at_ms) VALUES(?1,NULL,'subagent',?2,2,'ephemeral','active','Portable child',NULL,NULL,NULL,NULL,NULL,NULL,0,500,?3,?3)",params![child_id,lead_id,now])?;
+            c.execute("UPDATE agents SET workspace_mode='own' WHERE id=?1",[&child_id])?;
             c.execute("UPDATE agents SET tools_mode='inherit' WHERE id=?1",[&lead_id])?;
             c.execute("INSERT INTO task_groups(id,lead_agent_id,parent_group_id,title,goal,state,priority,budget_tokens,spent_tokens,deadline_ms,created_at_ms,updated_at_ms) VALUES(?1,?2,NULL,'Portable group','Preserve durable work','active',3,500,25,NULL,?3,?3)",params![group_id,lead_id,now])?;
             c.execute("INSERT INTO task_items(id,group_id,parent_item_id,title,goal,acceptance,state,assignee_agent_id,budget_tokens,spent_tokens,result_json,verification,verified_by_agent_id,attempts,created_at_ms,updated_at_ms,verified_at_ms,waived_by_owner) VALUES(?1,?2,NULL,'Portable item','Keep result','Verified result survives','done',?3,200,20,'{\"result\":\"kept\"}','verified',?3,1,?4,?4,?4,0)",params![item_id,group_id,lead_id,now])?;
@@ -150,6 +151,16 @@ async fn portable_round_trip_keeps_durable_sections_but_restores_agents_inert() 
             .tools_mode,
         "restricted"
     );
+    assert_eq!(
+        f.bundle
+            .data
+            .agents
+            .iter()
+            .find(|agent| agent.id == f.child_id)
+            .unwrap()
+            .workspace_mode,
+        "own"
+    );
     assert_eq!(f.bundle.data.task_groups.len(), 1);
     assert_eq!(
         f.bundle.data.task_items[0].result_json.as_deref(),
@@ -187,6 +198,21 @@ async fn portable_round_trip_keeps_durable_sections_but_restores_agents_inert() 
     );
     assert_eq!(preview.archived_ephemeral, 1);
     assert_eq!(preview.archived_overflow, 0);
+    let imported_workspace: (String, Option<String>) = destination
+        .call({
+            let child = f.child_id.clone();
+            move |c| {
+                c.query_row(
+                    "SELECT workspace_mode,workspace_id FROM agents WHERE id=?1",
+                    [child],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(Into::into)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(imported_workspace, ("own".into(), None));
     let states: (String, String, String) = destination
         .call({
             let bot = f.bot_id.clone();

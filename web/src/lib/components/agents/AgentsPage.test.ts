@@ -8,6 +8,7 @@ vi.mock('../../api', async importOriginal => {
 
 import * as api from '../../api';
 import { agentsState } from '../../agents-state.svelte';
+import { app } from '../../app-state.svelte';
 import AgentsPage from './AgentsPage.svelte';
 import type { AgentTreeNode } from '../../api';
 
@@ -26,6 +27,8 @@ function node(id: string, name: string, depth: number, children: AgentTreeNode[]
 
 beforeEach(() => {
   agentsState.reset();
+  app.codingWorkspaceManagerOpen = false;
+  app.codingWorkspaceFocusId = '';
   vi.mocked(api.agentTree).mockReset().mockResolvedValue([]);
   vi.mocked(api.listAgentTeams).mockReset().mockResolvedValue({ teams: [] });
   vi.mocked(api.getAgentActivity).mockReset().mockResolvedValue({ agent_id: '', entries: [] });
@@ -44,7 +47,7 @@ beforeEach(() => {
   vi.mocked(api.ownerQueue).mockReset().mockResolvedValue([]);
   vi.mocked(api.manageAgentLifecycle).mockReset().mockResolvedValue({});
 });
-afterEach(() => { cleanup(); agentsState.reset(); });
+afterEach(() => { cleanup(); agentsState.reset(); app.codingWorkspaceManagerOpen = false; app.codingWorkspaceFocusId = ''; });
 
 describe('AgentsPage', () => {
   it('renders a three-level tree, slot usage, token budget and active group', async () => {
@@ -118,11 +121,18 @@ describe('AgentsPage', () => {
     const agent = node('lead', 'Lead detail', 1);
     vi.mocked(api.getAgent).mockResolvedValue({
       agent,
-      groups: [{ id: 'g1', lead_agent_id: 'lead', parent_group_id: null, title: 'Active group', goal: 'Ship it', state: 'active', priority: 2, budget_tokens: 0, spent_tokens: 0, deadline_ms: null, repurposed_from_group_id: null, created_at_ms: 1, updated_at_ms: 2 }]
+      groups: [{ id: 'g1', lead_agent_id: 'lead', parent_group_id: null, title: 'Active group', goal: 'Ship it', state: 'active', priority: 2, budget_tokens: 0, spent_tokens: 0, deadline_ms: null, repurposed_from_group_id: null, created_at_ms: 1, updated_at_ms: 2 }],
+      workspace: { mode: 'own', id: 'workspace-1', title: 'Release tree', state: 'stopped' }
     });
     render(AgentsPage, { props: { agentId: 'lead' } });
     expect(await screen.findByRole('heading', { name: 'Lead detail' })).toBeTruthy();
     expect(screen.getAllByText('Active group').length).toBeGreaterThan(0);
+    expect(screen.getByText('own')).toBeTruthy();
+    expect(screen.getByText('Release tree')).toBeTruthy();
+    expect(screen.getByText('stopped')).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: 'Manage workspace' }));
+    expect(app.codingWorkspaceFocusId).toBe('workspace-1');
+    expect(app.codingWorkspaceManagerOpen).toBe(true);
     expect(screen.getByRole('link', { name: 'All agents' })).toBeTruthy();
     expect(await screen.findByRole('heading', { name: 'Agent memory' })).toBeTruthy();
     expect(await screen.findByText('Build preference')).toBeTruthy();

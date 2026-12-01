@@ -11,7 +11,7 @@ use eggui_core::{
     MessageRecord, ResearchBundle, ResearchPaperArtifact, RunRecord, RunStatus,
 };
 use rusqlite::functions::FunctionFlags;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -38,13 +38,14 @@ pub use agent_grants::{
 pub use agent_memory::{AgentMemoryBundle, AgentMemoryEpisode, AgentMemorySummaryNode};
 pub use agents::{
     AGENT_BUDGET_RAISE_REFUSED, AGENT_CYCLE, AGENT_INVALID, AGENT_LIMIT_REACHED,
-    AGENT_RESTORE_REFUSED, AGENT_TOKEN_BUDGET_EXCEEDED, AGENT_UNKNOWN, ActiveGroupSummary,
-    AgentLifecycleEvent, AgentMessageRecord, AgentNoteRecord, AgentPatch, AgentRecord,
-    AgentTreeNode, AgentUsageRollup, AgentWakeRecord, BlackboardEntryRecord, DelegateAgent,
-    DelegationResult, FinishAgentWakeRequest, GROUP_INVALID, GROUP_UNKNOWN, ITEM_INVALID,
-    ITEM_UNKNOWN, NewAgent, NewTaskGroup, NewTaskItem, OwnerQueueItem, SLOT_BUDGET_EXCEEDED,
-    STATE_INVALID, TaskEvent, TaskGroupDetail, TaskGroupPatch, TaskGroupRecord, TaskGroupRollup,
-    TaskItemPatch, TaskItemRecord, UpdateBlackboardEntryInput,
+    AGENT_RESTORE_REFUSED, AGENT_TOKEN_BUDGET_EXCEEDED, AGENT_UNKNOWN,
+    AGENT_WORKSPACE_DESCRIPTOR_REQUIRED, ActiveGroupSummary, AgentLifecycleEvent,
+    AgentMessageRecord, AgentNoteRecord, AgentPatch, AgentRecord, AgentTreeNode, AgentUsageRollup,
+    AgentWakeRecord, BlackboardEntryRecord, DelegateAgent, DelegationResult,
+    FinishAgentWakeRequest, GROUP_INVALID, GROUP_UNKNOWN, ITEM_INVALID, ITEM_UNKNOWN, NewAgent,
+    NewTaskGroup, NewTaskItem, OwnerQueueItem, SLOT_BUDGET_EXCEEDED, STATE_INVALID, TaskEvent,
+    TaskGroupDetail, TaskGroupPatch, TaskGroupRecord, TaskGroupRollup, TaskItemPatch,
+    TaskItemRecord, UpdateBlackboardEntryInput,
 };
 pub use bot_mcp::{
     BOT_MCP_ACTION_BUDGET, BOT_MCP_ACTIONS_PER_LOCAL_DAY, BOT_MCP_APPROVAL_INVALID,
@@ -578,7 +579,7 @@ pub fn coding_workspace_transition_allowed(from: &str, to: &str) -> bool {
 /// host paths; the store validates and inserts the row. The same input serves
 /// an owner coding workspace (`create_coding_workspace`, kind `coding`) and a
 /// bot's dedicated check workspace (`create_check_workspace`, kind `check`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewCodingWorkspace {
     pub id: String,
     pub title: String,
@@ -586,6 +587,70 @@ pub struct NewCodingWorkspace {
     pub root_path: String,
     pub home_path: String,
     pub runtime_version: Option<String>,
+}
+
+pub(crate) fn insert_coding_workspace_row(
+    transaction: &Transaction<'_>,
+    input: &NewCodingWorkspace,
+    kind: &'static str,
+    state: &'static str,
+) -> Result<CodingWorkspace, StoreError> {
+    if !CODING_WORKSPACE_KINDS.contains(&kind)
+        || !matches!(state, "creating" | "stopped")
+        || input.id.trim().is_empty()
+        || input.root_path.is_empty()
+        || input.home_path.is_empty()
+    {
+        return Err(StoreError("Invalid coding workspace.".into()));
+    }
+    let title = validate_coding_workspace_title(&input.title)?;
+    if kind == CHECK_WORKSPACE_KIND && input.conversation_id.is_some() {
+        return Err(StoreError(
+            "A check workspace cannot belong to a conversation.".into(),
+        ));
+    }
+    if let Some(conversation_id) = input.conversation_id.as_deref() {
+        let exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversations WHERE id=?1)",
+            [conversation_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(StoreError("Conversation was not found.".into()));
+        }
+        let live: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM coding_workspaces WHERE conversation_id=?1 AND deleted_at_ms IS NULL)",
+            [conversation_id],
+            |row| row.get(0),
+        )?;
+        if live {
+            return Err(StoreError(
+                "This conversation already has a coding workspace.".into(),
+            ));
+        }
+    }
+    let now = now_ms();
+    transaction.execute(
+        "INSERT INTO coding_workspaces(id,conversation_id,title,backend,state,root_path,home_path,runtime_version,bytes_used,bytes_measured_at_ms,created_at_ms,last_used_at_ms,deleted_at_ms,last_error,kind) VALUES(?1,?2,?3,'eggui_vm',?4,?5,?6,?7,0,NULL,?8,?8,NULL,NULL,?9)",
+        params![
+            input.id,
+            input.conversation_id,
+            title,
+            state,
+            input.root_path,
+            input.home_path,
+            input.runtime_version,
+            now,
+            kind,
+        ],
+    )?;
+    transaction
+        .query_row(
+            &format!("SELECT {CODING_WORKSPACE_COLUMNS} FROM coding_workspaces WHERE id=?1"),
+            [&input.id],
+            row_coding_workspace,
+        )
+        .map_err(Into::into)
 }
 
 /// Aggregate workspace bytes and counts for the manager header.
@@ -2896,56 +2961,10 @@ impl Store {
         if !CODING_WORKSPACE_KINDS.contains(&kind) {
             return Err(StoreError("Unsupported coding workspace kind.".into()));
         }
-        let title = validate_coding_workspace_title(&input.title)?;
-        if input.id.trim().is_empty() || input.root_path.is_empty() || input.home_path.is_empty() {
-            return Err(StoreError("Invalid coding workspace.".into()));
-        }
-        if kind == CHECK_WORKSPACE_KIND && input.conversation_id.is_some() {
-            return Err(StoreError(
-                "A check workspace cannot belong to a conversation.".into(),
-            ));
-        }
         self.call(move |connection| {
-            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if let Some(conversation_id) = input.conversation_id.as_deref() {
-                let exists: bool = transaction.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM conversations WHERE id=?1)",
-                    [conversation_id],
-                    |row| row.get(0),
-                )?;
-                if !exists {
-                    return Err(StoreError("Conversation was not found.".into()));
-                }
-                let live: bool = transaction.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM coding_workspaces WHERE conversation_id=?1 AND deleted_at_ms IS NULL)",
-                    [conversation_id],
-                    |row| row.get(0),
-                )?;
-                if live {
-                    return Err(StoreError(
-                        "This conversation already has a coding workspace.".into(),
-                    ));
-                }
-            }
-            let now = now_ms();
-            transaction.execute(
-                "INSERT INTO coding_workspaces(id,conversation_id,title,backend,state,root_path,home_path,runtime_version,bytes_used,bytes_measured_at_ms,created_at_ms,last_used_at_ms,deleted_at_ms,last_error,kind) VALUES(?1,?2,?3,'eggui_vm','creating',?4,?5,?6,0,NULL,?7,?7,NULL,NULL,?8)",
-                params![
-                    input.id,
-                    input.conversation_id,
-                    title,
-                    input.root_path,
-                    input.home_path,
-                    input.runtime_version,
-                    now,
-                    kind,
-                ],
-            )?;
-            let workspace = transaction.query_row(
-                &format!("SELECT {CODING_WORKSPACE_COLUMNS} FROM coding_workspaces WHERE id=?1"),
-                [&input.id],
-                row_coding_workspace,
-            )?;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let workspace = insert_coding_workspace_row(&transaction, &input, kind, "creating")?;
             transaction.commit()?;
             Ok(workspace)
         })

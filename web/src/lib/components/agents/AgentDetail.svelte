@@ -2,6 +2,7 @@
   import type { AgentDetail as AgentDetailRecord, AgentTreeNode, OwnerLifecycleRequest } from '../../api';
   import { agentsState } from '../../agents-state.svelte';
   import { formatAbsoluteTimestamp } from '../../format';
+  import { app } from '../../app-state.svelte';
   import { formatTokenCount } from '../../bots-state.svelte';
   import AgentBudget from './AgentBudget.svelte';
   import AgentGrants from './AgentGrants.svelte';
@@ -12,7 +13,22 @@
 
   let { detail, tree, viewerAgentId, autonomous }: { detail: AgentDetailRecord; tree: AgentTreeNode[]; viewerAgentId: string; autonomous?: boolean } = $props();
   const agent = $derived(detail.agent);
+  type AgentWorkspaceSummary = { mode: string; id: string | null; title: string | null; state: string | null };
+  const workspace = $derived(
+    (detail as AgentDetailRecord & { workspace?: AgentWorkspaceSummary }).workspace ?? {
+      mode: String((agent as AgentTreeNode & { workspace_mode?: string }).workspace_mode ?? 'share'),
+      id: agent.workspace_id,
+      title: null,
+      state: null
+    }
+  );
   const toolPolicy = $derived((detail as AgentDetailRecord & { tool_policy?: { tools: string[]; removed: { id: string; reason: string }[] } }).tool_policy ?? { tools: [], removed: [] });
+
+  function openWorkspace(event: MouseEvent): void {
+    const trigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+    if (workspace.id) app.openCodingWorkspace(workspace.id, trigger);
+    else app.openCodingWorkspaceManager(trigger);
+  }
 
   function act(input: OwnerLifecycleRequest): Promise<void> {
     if (input.action === 'pause') return agentsState.transitionAgent(agent.id, 'pause');
@@ -40,6 +56,16 @@
     <div><dt>Daily token budget</dt><dd>{formatTokenCount(agent.daily_token_budget)}</dd></div>
   </dl>
 
+  <section class="agent-workspace" aria-labelledby="agent-workspace-heading">
+    <h3 id="agent-workspace-heading">Workspace</h3>
+    <dl>
+      <div><dt>Mode</dt><dd>{workspace.mode}</dd></div>
+      <div><dt>Tree</dt><dd>{workspace.title ?? 'No workspace assigned'}</dd></div>
+      <div><dt>State</dt><dd>{workspace.state ?? (workspace.mode === 'none' ? 'Unavailable' : 'Not allocated')}</dd></div>
+    </dl>
+    <button type="button" onclick={openWorkspace}>{workspace.id ? 'Manage workspace' : 'Open workspace manager'}</button>
+  </section>
+
   <AgentLifecycle {agent} {tree} pending={agentsState.actionPending} onaction={act} />
   <AgentBudget {agent} onchanged={refresh} />
   <AgentTools {agent} policy={toolPolicy} onchanged={refresh} />
@@ -59,4 +85,11 @@
   .agent-metrics div { min-width: 0; }
   .agent-metrics dt { color: var(--muted); font-size: .8rem; }
   .agent-metrics dd { margin: .15rem 0 0; overflow-wrap: anywhere; }
+  .agent-workspace { margin: .9rem 0; padding: .75rem; border: 1px solid var(--border, #d5d5d5); border-radius: .5rem; }
+  .agent-workspace h3 { margin: 0 0 .5rem; font-size: 1rem; }
+  .agent-workspace dl { display: flex; flex-wrap: wrap; gap: .5rem 1.25rem; margin: 0 0 .65rem; }
+  .agent-workspace dl div { min-width: 8rem; }
+  .agent-workspace dt { color: var(--muted); font-size: .8rem; }
+  .agent-workspace dd { margin: .1rem 0 0; }
+  .agent-workspace button { min-height: 2rem; }
 </style>

@@ -194,7 +194,49 @@ struct CodingRunState {
 struct WorkspaceToolState {
     allowed: bool,
     workspace_id: Option<String>,
+    workspace_origin: Option<&'static str>,
     budget: coding::tools::WorkspaceToolBudget,
+}
+
+async fn resolve_workspace_tools_workspace(
+    store: &eggui_store::Store,
+    conversation_id: String,
+    agent_workspace_mode: Option<&str>,
+    agent_workspace_id: Option<&str>,
+    deep_requested: bool,
+    coding_enabled: bool,
+) -> (Option<eggui_store::CodingWorkspace>, Option<&'static str>) {
+    if deep_requested || !coding_enabled || agent_workspace_mode == Some("none") {
+        return (None, None);
+    }
+
+    if let Some(workspace_id) = agent_workspace_id {
+        let workspace = store
+            .get_coding_workspace(workspace_id.to_owned())
+            .await
+            .ok()
+            .flatten()
+            .filter(|workspace| {
+                workspace.kind == eggui_store::CODING_WORKSPACE_KIND
+                    && workspace.deleted_at_ms.is_none()
+                    && workspace.state != "deleting"
+            });
+        let origin = workspace.as_ref().map(|_| "agent");
+        return (workspace, origin);
+    }
+
+    let workspace = store
+        .live_coding_workspace_for_conversation(conversation_id)
+        .await
+        .ok()
+        .flatten()
+        .filter(|workspace| {
+            workspace.kind == eggui_store::CODING_WORKSPACE_KIND
+                && workspace.deleted_at_ms.is_none()
+                && workspace.state != "deleting"
+        });
+    let origin = workspace.as_ref().map(|_| "conversation");
+    (workspace, origin)
 }
 
 /// Coding M003: the bounded, in-memory map from a run id to the one-line coding
@@ -12616,6 +12658,12 @@ async fn handle_workspace_tool(
         return None;
     }
     let label = coding::tools::activity_label(&call.name, &call.arguments);
+    tracing::debug!(
+        run_id = %run.id,
+        workspace_id = %workspace_id,
+        workspace_origin = ?tools.workspace_tools.workspace_origin,
+        "dispatching workspace tool"
+    );
     let _ = append_activity(state, &run.id, "workspace", &label).await;
     match coding::tools::dispatch(
         state,
@@ -15148,25 +15196,19 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
         coding_enabled,
         state.coding.status().await.setup_state,
     );
-    // Coding M009: the tools exist only inside a workspace that already belongs
-    // to this conversation. `build_software` allocates it; a conversation that
-    // never used coding sees an unchanged tool list. The runtime is not part of
-    // this decision: the five file tools work on a stopped workspace, and
-    // `exec` reports `workspace_unavailable` when it has no runtime.
-    let workspace_tools_workspace = if deep_requested || !coding_enabled {
-        None
-    } else {
-        state
-            .store
-            .live_coding_workspace_for_conversation(run.conversation_id.clone())
-            .await
-            .ok()
-            .flatten()
-            .filter(|workspace| {
-                workspace.kind == eggui_store::CODING_WORKSPACE_KIND
-                    && workspace.state != "deleting"
-            })
-    };
+    // Coding M009/A011: an agent binding takes precedence. Ordinary chats keep
+    // the existing conversation lookup, while `none` explicitly withholds tools.
+    let (workspace_tools_workspace, workspace_origin) = resolve_workspace_tools_workspace(
+        &state.store,
+        run.conversation_id.clone(),
+        agent.as_ref().map(|agent| agent.workspace_mode.as_str()),
+        agent
+            .as_ref()
+            .and_then(|agent| agent.workspace_id.as_deref()),
+        deep_requested,
+        coding_enabled,
+    )
+    .await;
     let workspace_present = workspace_tools_workspace.is_some();
     let coding_max_calls = state
         .store
@@ -15394,6 +15436,7 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
         workspace_tools: WorkspaceToolState {
             allowed: workspace_present,
             workspace_id: workspace_tools_workspace.map(|workspace| workspace.id),
+            workspace_origin,
             budget: coding::tools::WorkspaceToolBudget::default(),
         },
         mcp: mcp_run_state,
@@ -18161,6 +18204,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_resolution_prefers_agent_binding_and_preserves_chat_fallback() {
+        let (_directory, state) = test_state().await;
+        let chat = state.store.create_conversation().await.unwrap();
+        let agent_conversation = state.store.create_conversation().await.unwrap();
+        let fallback = state
+            .store
+            .create_coding_workspace(eggui_store::NewCodingWorkspace {
+                id: "a011-chat-workspace".into(),
+                title: "Chat workspace".into(),
+                conversation_id: Some(chat.id.clone()),
+                root_path: "/workspace/chat".into(),
+                home_path: "/workspace/chat/home".into(),
+                runtime_version: None,
+            })
+            .await
+            .unwrap();
+        let agent_workspace = state
+            .store
+            .create_coding_workspace(eggui_store::NewCodingWorkspace {
+                id: "a011-agent-workspace".into(),
+                title: "Agent workspace".into(),
+                conversation_id: Some(agent_conversation.id),
+                root_path: "/workspace/agent".into(),
+                home_path: "/workspace/agent/home".into(),
+                runtime_version: None,
+            })
+            .await
+            .unwrap();
+
+        let (resolved, origin) = resolve_workspace_tools_workspace(
+            &state.store,
+            chat.id.clone(),
+            Some("own"),
+            Some(&agent_workspace.id),
+            false,
+            true,
+        )
+        .await;
+        assert_eq!(resolved.unwrap().id, agent_workspace.id);
+        assert_eq!(origin, Some("agent"));
+
+        let (resolved, origin) = resolve_workspace_tools_workspace(
+            &state.store,
+            chat.id.clone(),
+            None,
+            None,
+            false,
+            true,
+        )
+        .await;
+        assert_eq!(resolved.unwrap().id, fallback.id);
+        assert_eq!(origin, Some("conversation"));
+
+        let (resolved, origin) = resolve_workspace_tools_workspace(
+            &state.store,
+            chat.id,
+            Some("none"),
+            Some(&agent_workspace.id),
+            false,
+            true,
+        )
+        .await;
+        assert!(resolved.is_none());
+        assert_eq!(origin, None);
+    }
+
+    #[tokio::test]
     async fn oversized_owner_send_is_refused_before_inserting_a_message() {
         let (_directory, state) = test_state().await;
         let conversation = state.store.create_conversation().await.unwrap();
@@ -18393,6 +18503,7 @@ mod tests {
                 "conversation_id": null,
                 "folder_id": null,
                 "workspace_id": null,
+                "workspace_mode": "share",
                 "model_connection_id": null,
                 "model_id": null,
                 "slot_budget": 20,
@@ -30642,6 +30753,7 @@ mod tests {
         state.workspace_tools = WorkspaceToolState {
             allowed,
             workspace_id: workspace_id.map(str::to_owned),
+            workspace_origin: allowed.then_some("conversation"),
             budget: coding::tools::WorkspaceToolBudget::default(),
         };
         state
@@ -36809,6 +36921,8 @@ mod tests {
                     deadline_ms: None,
                     group_id: None,
                     item_id: None,
+                    workspace_mode: Some("none".into()),
+                    workspace: None,
                     idempotency_key: "dispatch-budget-exhausted".into(),
                 },
                 Vec::new(),

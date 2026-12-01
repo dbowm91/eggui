@@ -2333,6 +2333,7 @@ pub struct AgentTreeNode {
     #[serde(default)]
     #[schemars(required)]
     pub workspace_id: Option<String>,
+    pub workspace_mode: String,
     #[serde(default)]
     #[schemars(required)]
     pub model_connection_id: Option<String>,
@@ -2368,9 +2369,24 @@ pub struct AgentTreeNode {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentWorkspaceDetail {
+    pub mode: String,
+    #[serde(default)]
+    #[schemars(required)]
+    pub id: Option<String>,
+    #[serde(default)]
+    #[schemars(required)]
+    pub title: Option<String>,
+    #[serde(default)]
+    #[schemars(required)]
+    pub state: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentDetail {
     pub agent: AgentTreeNode,
     pub groups: Vec<TaskGroupRecord>,
+    pub workspace: AgentWorkspaceDetail,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
