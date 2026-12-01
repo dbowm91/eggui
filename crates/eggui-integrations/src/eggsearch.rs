@@ -23,7 +23,8 @@ const MAX_REPO_PATH_CHARS: usize = 500;
 const REPO_FETCH_MIN_CHARS: usize = 500;
 const REPO_FETCH_MAX_CHARS: usize = 12_000;
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-03-26", "2025-06-18"];
-const REQUIRED_TOOLS: &[&str] = &["web_search", "web_fetch"];
+const MAX_KNOWLEDGE_BRIEF_ITEMS: usize = 8;
+const MAX_KNOWLEDGE_BRIEF_CHARS: usize = 6_000;
 const ALLOWED_DESIRED_SOURCE_TYPES: &[&str] = &[
     "official_docs",
     "reference_implementations",
@@ -37,6 +38,85 @@ const ALLOWED_DESIRED_SOURCE_TYPES: &[&str] = &[
     "recent_news",
     "community_discussion",
 ];
+
+/// The capability set resolved from the advertised tool names (ADR-0037).
+///
+/// Readiness is a capability question, never a version question and never a
+/// single-name question. Eggsearch 0.4.4 and 0.4.5 advertise different names
+/// for the same reads, and a tool preset hides a tool without disabling it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EggsearchCapabilities {
+    /// The canonical `fetch` tool is advertised.
+    pub fetch: bool,
+    /// The legacy `web_fetch` tool is advertised.
+    pub web_fetch: bool,
+    /// `web_search` is advertised.
+    pub web_search: bool,
+    /// A batch read path exists: the canonical `fetch` or legacy `batch_fetch`.
+    pub batch_fetch: bool,
+    /// `repo_map` is advertised.
+    pub repo_map: bool,
+    /// A repository read path exists: the canonical `fetch` or legacy `repo_fetch`.
+    pub repo_fetch: bool,
+    /// `research_search` is advertised.
+    pub research_search: bool,
+    /// `security_search` is advertised.
+    pub security_search: bool,
+    /// `provider_status` is advertised.
+    pub provider_status: bool,
+    /// `build_evidence_bundle` is advertised.
+    pub build_evidence_bundle: bool,
+    /// `knowledge_brief` is advertised.
+    pub knowledge_brief: bool,
+}
+
+impl EggsearchCapabilities {
+    /// A server is usable when it can search and can read one document. The
+    /// legacy `web_fetch` name still satisfies the read half, so a 0.4.4
+    /// server stays ready.
+    pub fn required(self) -> bool {
+        self.web_search && (self.fetch || self.web_fetch)
+    }
+
+    /// Deep research needs multi-source research and a batch read. The batch
+    /// read is the canonical `fetch` or the legacy `batch_fetch`.
+    pub fn deep_research(self) -> bool {
+        self.research_search && self.batch_fetch
+    }
+}
+
+/// Resolves the capability set from the advertised tool names. A name that is
+/// not advertised is a preference signal, never proof that the tool is gone:
+/// a preset hides a tool without disabling it.
+pub fn resolve_capabilities(tools: &[String]) -> EggsearchCapabilities {
+    let has = |name: &str| tools.iter().any(|tool| tool == name);
+    let fetch = has("fetch");
+    EggsearchCapabilities {
+        fetch,
+        web_fetch: has("web_fetch"),
+        web_search: has("web_search"),
+        batch_fetch: fetch || has("batch_fetch"),
+        repo_map: has("repo_map"),
+        repo_fetch: fetch || has("repo_fetch"),
+        research_search: has("research_search"),
+        security_search: has("security_search"),
+        provider_status: has("provider_status"),
+        build_evidence_bundle: has("build_evidence_bundle"),
+        knowledge_brief: has("knowledge_brief"),
+    }
+}
+
+/// The readiness check names the missing capability, never a tool name, so a
+/// 0.4.5 server is never reported as broken because it renamed a tool.
+fn require_capabilities(capabilities: EggsearchCapabilities) -> Result<(), String> {
+    if !capabilities.web_search {
+        return Err("Eggsearch MCP does not provide web search.".into());
+    }
+    if !capabilities.fetch && !capabilities.web_fetch {
+        return Err("Eggsearch MCP does not provide a document fetch capability.".into());
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Evidence {
@@ -128,6 +208,53 @@ pub struct EggsearchInfo {
     pub server_version: String,
     pub protocol: String,
     pub tools: Vec<String>,
+    pub capabilities: EggsearchCapabilities,
+}
+
+/// One dated candidate development returned by `knowledge_brief`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnowledgeDelta {
+    pub id: String,
+    pub url: Option<String>,
+    pub excerpt: String,
+    pub trust: Option<String>,
+    pub date_basis: Option<String>,
+    pub precision: Option<String>,
+    pub temporal_relationship: Option<String>,
+}
+
+/// The bounded result of one `knowledge_brief` call. It reports a temporal
+/// relationship between dated evidence and a published cutoff; it never
+/// synthesizes an answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KnowledgeBrief {
+    pub topic: String,
+    pub deltas: Vec<KnowledgeDelta>,
+    pub empty_state_reason: Option<String>,
+    pub model_status: Option<String>,
+    pub model_id: Option<String>,
+    pub cutoff_date: Option<String>,
+    pub timestamp_capable_providers: Vec<String>,
+    pub selected_providers: Vec<String>,
+    pub dated: u64,
+    pub undated: u64,
+    pub warnings: Vec<String>,
+    pub truncated: bool,
+    pub budget_exhausted: bool,
+}
+
+impl KnowledgeBrief {
+    /// True when the server could not resolve a cutoff for the run's model.
+    /// This is a typed outcome, never an empty success.
+    pub fn has_no_cutoff(&self) -> bool {
+        self.empty_state_reason.as_deref() == Some("no_cutoff_resolved")
+    }
+
+    /// True when no provider advertises `result_timestamps`, so no date basis
+    /// is verified.
+    pub fn has_no_timestamp_providers(&self) -> bool {
+        self.timestamp_capable_providers.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -201,6 +328,7 @@ struct Session {
     server_name: String,
     server_version: String,
     tools: Vec<String>,
+    capabilities: EggsearchCapabilities,
 }
 
 #[derive(Debug, Clone)]
@@ -280,15 +408,18 @@ impl EggsearchClient {
             let session = self.ensure_session().await?;
             match self.list_tools(&session).await {
                 Ok(tools) => {
-                    require_tools(&tools)?;
+                    let capabilities = resolve_capabilities(&tools);
+                    require_capabilities(capabilities)?;
                     if let Some(cached) = self.session.lock().await.as_mut() {
                         cached.tools = tools.clone();
+                        cached.capabilities = capabilities;
                     }
                     return Ok(EggsearchInfo {
                         server_name: session.server_name,
                         server_version: session.server_version,
                         protocol: session.protocol,
                         tools,
+                        capabilities,
                     });
                 }
                 Err(_error) if attempt == 0 => {
@@ -460,9 +591,17 @@ impl EggsearchClient {
             return Ok(Vec::new());
         }
         let item_count = items.len();
+        let capabilities = self.capabilities().await?;
+        // 0.4.5 renamed the batch read to the canonical fetch; the payload is
+        // the same, so only the tool name changes.
+        let tool_name = if capabilities.fetch {
+            "fetch"
+        } else {
+            "batch_fetch"
+        };
         let value = self
             .call_tool(
-                "batch_fetch",
+                tool_name,
                 json!({
                     "items": items,
                     "max_items": item_count,
@@ -480,22 +619,49 @@ impl EggsearchClient {
         if !valid_source_url(url) {
             return Err("Selected evidence URL is invalid.".into());
         }
-        let value = self
-            .call_tool(
-                "web_fetch",
-                json!({"url":url,"max_chars":MAX_SNAPSHOT_CHARS,"extract_mode":"markdown","include_links":false,"response_detail":"compact"}),
+        let capabilities = self.capabilities().await?;
+        // 0.4.5 reads one document through the canonical fetch envelope, which
+        // nests the document under results[0].response. The legacy web_fetch
+        // name keeps the document at the top level.
+        let (value, canonical) = if capabilities.fetch {
+            (
+                self.call_tool(
+                    "fetch",
+                    json!({
+                        "items": {
+                            "type": "web",
+                            "url": url,
+                            "extract_mode": "markdown",
+                            "max_chars": MAX_SNAPSHOT_CHARS
+                        },
+                        "response_detail": "compact"
+                    }),
+                )
+                .await?,
+                true,
             )
-            .await?;
-        if value.get("fetched").and_then(Value::as_bool) == Some(false) {
+        } else {
+            (
+                self.call_tool(
+                    "web_fetch",
+                    json!({"url":url,"max_chars":MAX_SNAPSHOT_CHARS,"extract_mode":"markdown","include_links":false,"response_detail":"compact"}),
+                )
+                .await?,
+                false,
+            )
+        };
+        let document = fetch_document(&value, canonical)
+            .ok_or("Eggsearch returned no extracted source text.")?;
+        if document.get("fetched").and_then(Value::as_bool) == Some(false) {
             return Err("Eggsearch returned no extracted source text.".into());
         }
-        let raw = find_snapshot(&value).ok_or("Eggsearch returned no extracted source text.")?;
-        let framed_id = value
+        let raw = find_snapshot(document).ok_or("Eggsearch returned no extracted source text.")?;
+        let framed_id = document
             .get("final_url")
-            .or_else(|| value.get("url"))
+            .or_else(|| document.get("url"))
             .and_then(Value::as_str)
             .unwrap_or(url);
-        let framed = value
+        let framed = document
             .pointer("/trust_markers/text_framed")
             .and_then(Value::as_bool)
             == Some(true);
@@ -529,10 +695,75 @@ impl EggsearchClient {
             return Err("Repository file path is invalid.".into());
         }
         let max_chars = repo_fetch_limit(max_chars);
+        let capabilities = self.capabilities().await?;
+        // 0.4.5 reads a repository file through the canonical fetch envelope
+        // with a tagged repo item; the legacy repo_fetch name keeps its own
+        // locator fields.
+        let (value, canonical) = if capabilities.fetch {
+            (
+                self.call_tool(
+                    "fetch",
+                    json!({
+                        "items": [{
+                            "type": "repo",
+                            "host": locator.host.as_str(),
+                            "owner": locator.owner.as_str(),
+                            "repo": locator.repo.as_str(),
+                            "path": path,
+                            "max_chars": max_chars
+                        }],
+                        "max_items": 1,
+                        "max_chars_per_item": max_chars,
+                        "max_total_chars": max_chars,
+                        "continue_on_error": true,
+                        "response_detail": "compact"
+                    }),
+                )
+                .await?,
+                true,
+            )
+        } else {
+            (
+                self.call_tool("repo_fetch", repo_fetch_arguments(locator, path, max_chars))
+                    .await?,
+                false,
+            )
+        };
+        let document = fetch_document(&value, canonical)
+            .ok_or("Eggsearch returned no repository file text.")?;
+        parse_repo_file(document, path, max_chars)
+    }
+
+    /// One cutoff-aware discovery call (ADR-0037).
+    ///
+    /// The cutoff inputs belong to the server: the run's provider model id is
+    /// sent as model_id, and the model can never set cutoff_override,
+    /// refresh or retain. The call is read-only and writes nothing into the
+    /// Eggsearch index.
+    pub async fn knowledge_brief(
+        &self,
+        topic: &str,
+        model_id: &str,
+        max_items: usize,
+    ) -> Result<KnowledgeBrief, String> {
+        let topic = topic.trim();
+        if topic.is_empty() {
+            return Err("Knowledge brief requires a non-empty topic.".into());
+        }
         let value = self
-            .call_tool("repo_fetch", repo_fetch_arguments(locator, path, max_chars))
+            .call_tool(
+                "knowledge_brief",
+                json!({
+                    "topic": topic,
+                    "model_id": model_id,
+                    "max_items": max_items.clamp(1, MAX_KNOWLEDGE_BRIEF_ITEMS),
+                    "max_chars": MAX_KNOWLEDGE_BRIEF_CHARS,
+                    "refresh": "live",
+                    "retain": false
+                }),
+            )
             .await?;
-        parse_repo_file(&value, path, max_chars)
+        parse_knowledge_brief(&value)
     }
 
     async fn ensure_session(&self) -> Result<Session, String> {
@@ -579,6 +810,7 @@ impl EggsearchClient {
             server_name,
             server_version,
             tools: Vec::new(),
+            capabilities: EggsearchCapabilities::default(),
         };
         let _ = self
             .post_rpc(
@@ -588,9 +820,16 @@ impl EggsearchClient {
             )
             .await;
         session.tools = self.list_tools(&session).await?;
-        require_tools(&session.tools)?;
+        session.capabilities = resolve_capabilities(&session.tools);
+        require_capabilities(session.capabilities)?;
         *guard = Some(session.clone());
         Ok(session)
+    }
+
+    /// The capability set of the live session. The session lock is released
+    /// before any tool call, so a capability lookup never blocks a call.
+    async fn capabilities(&self) -> Result<EggsearchCapabilities, String> {
+        Ok(self.ensure_session().await?.capabilities)
     }
 
     async fn list_tools(&self, session: &Session) -> Result<Vec<String>, String> {
@@ -1328,6 +1567,96 @@ fn parse_batch_fetch(value: &Value) -> Vec<FetchedDocument> {
     documents
 }
 
+/// Parses one knowledge brief response into its bounded parts.
+fn parse_knowledge_brief(value: &Value) -> Result<KnowledgeBrief, String> {
+    let coverage = value.get("coverage");
+    let count = |name: &str| {
+        coverage
+            .and_then(|coverage| coverage.get(name))
+            .and_then(Value::as_u64)
+            .unwrap_or_default()
+    };
+    let text = |value: Option<&Value>, limit: usize| {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.chars().take(limit).collect::<String>())
+    };
+    Ok(KnowledgeBrief {
+        topic: text(value.get("topic"), 500).unwrap_or_default(),
+        deltas: value
+            .get("deltas")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(parse_knowledge_delta)
+            .take(MAX_KNOWLEDGE_BRIEF_ITEMS)
+            .collect(),
+        empty_state_reason: text(
+            coverage.and_then(|coverage| coverage.get("empty_state_reason")),
+            80,
+        ),
+        model_status: text(value.pointer("/model_resolution/status"), 40),
+        model_id: text(value.pointer("/model_resolution/model_id"), 120),
+        cutoff_date: text(value.pointer("/model_resolution/cutoff_date"), 40),
+        timestamp_capable_providers: string_list(
+            coverage.and_then(|coverage| coverage.get("timestamp_capable_providers")),
+            16,
+        ),
+        selected_providers: string_list(
+            coverage.and_then(|coverage| coverage.get("selected_providers")),
+            16,
+        ),
+        dated: count("dated"),
+        undated: count("undated"),
+        warnings: search_warnings(value),
+        truncated: value.get("truncated").and_then(Value::as_bool) == Some(true),
+        budget_exhausted: value.get("budget_exhausted").and_then(Value::as_bool) == Some(true),
+    })
+}
+
+/// Parses one emitted delta. A delta without a usable id is dropped; a delta
+/// without a valid URL is kept here and skipped when it is mapped to
+/// evidence, so no URL is ever invented.
+fn parse_knowledge_delta(delta: &Value) -> Option<KnowledgeDelta> {
+    let id = delta.get("id").and_then(Value::as_str)?.trim();
+    if !valid_evidence_id(id) {
+        return None;
+    }
+    let text = |value: Option<&Value>, limit: usize| {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.chars().take(limit).collect::<String>())
+    };
+    let url = delta
+        .get("urls")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|url| valid_source_url(url))
+        .map(|url| url.chars().take(2048).collect::<String>());
+    Some(KnowledgeDelta {
+        id: id.chars().take(128).collect(),
+        url,
+        excerpt: delta
+            .get("excerpt")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .chars()
+            .take(2_000)
+            .collect(),
+        trust: text(delta.get("trust"), 40),
+        date_basis: text(delta.get("date_basis"), 40),
+        precision: text(delta.get("precision"), 40),
+        temporal_relationship: text(delta.get("temporal_relationship"), 60),
+    })
+}
+
 fn focused_text(value: &Value) -> Option<String> {
     let chunks = value.pointer("/focus/chunks")?.as_array()?;
     let text = chunks
@@ -1347,17 +1676,6 @@ fn string_list(value: Option<&Value>, limit: usize) -> Vec<String> {
         .take(limit)
         .map(|item| item.chars().take(256).collect())
         .collect()
-}
-
-fn require_tools(tools: &[String]) -> Result<(), String> {
-    for required in REQUIRED_TOOLS {
-        if !tools.iter().any(|name| name == required) {
-            return Err(format!(
-                "Eggsearch MCP is missing the required `{required}` tool."
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn retrieval_failed(value: &Value) -> bool {
@@ -1438,6 +1756,21 @@ fn valid_evidence_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
+/// The document object of one fetch response. The canonical fetch
+/// envelope nests the document under results[0].response; the legacy
+/// web_fetch shape keeps it at the top level. Both paths share this one
+/// extraction so a rename can never silently return an empty document.
+fn fetch_document(value: &Value, canonical: bool) -> Option<&Value> {
+    if !canonical {
+        return Some(value);
+    }
+    let item = value.get("results").and_then(Value::as_array)?.first()?;
+    if item.get("ok").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    item.get("response")
+}
+
 fn find_snapshot(value: &Value) -> Option<&str> {
     ["content", "text", "extracted_text", "markdown", "snapshot"]
         .iter()
@@ -1453,6 +1786,7 @@ fn find_snapshot(value: &Value) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::response::IntoResponse;
 
     #[test]
     fn endpoint_and_source_urls_are_restricted() {
@@ -1844,5 +2178,455 @@ mod tests {
         assert_eq!(nested.text, "nested");
         assert!(parse_repo_file(&json!({"fetched": false}), "README.md", 500).is_err());
         assert!(parse_repo_file(&json!({"text": "   "}), "README.md", 500).is_err());
+    }
+
+    /// A recording MCP fixture: it answers initialize, tools/list and
+    /// tools/call, and records every tool call it received so a test can
+    /// assert the exact wire payload (Integration M016, ADR-0037).
+    async fn recording_mcp(
+        tools: Vec<&'static str>,
+        responses: Vec<(&'static str, Value)>,
+    ) -> (String, Arc<tokio::sync::Mutex<Vec<(String, Value)>>>) {
+        #[derive(Clone)]
+        struct Fixture {
+            tools: Vec<&'static str>,
+            responses: Vec<(&'static str, Value)>,
+            calls: Arc<tokio::sync::Mutex<Vec<(String, Value)>>>,
+        }
+
+        async fn handle(
+            axum::extract::State(fixture): axum::extract::State<Fixture>,
+            axum::Json(rpc): axum::Json<Value>,
+        ) -> axum::response::Response {
+            let method = rpc
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let id = rpc.get("id").cloned().unwrap_or(Value::Null);
+            let body = match method {
+                "initialize" => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "eggsearch-fixture", "version": "0.4.5"}
+                    }
+                }),
+                "tools/list" => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "tools": fixture
+                            .tools
+                            .iter()
+                            .map(|name| json!({"name": name}))
+                            .collect::<Vec<_>>()
+                    }
+                }),
+                "tools/call" => {
+                    let name = rpc
+                        .pointer("/params/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let arguments = rpc
+                        .pointer("/params/arguments")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    fixture.calls.lock().await.push((name.clone(), arguments));
+                    let result = fixture
+                        .responses
+                        .iter()
+                        .find(|(tool, _)| *tool == name)
+                        .map(|(_, value)| value.clone())
+                        .unwrap_or_else(|| {
+                            json!({
+                                "isError": true,
+                                "content": [{"type": "text", "text": "fixture has no such tool"}]
+                            })
+                        });
+                    json!({"jsonrpc": "2.0", "id": id, "result": result})
+                }
+                _ => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+            };
+            axum::Json(body).into_response()
+        }
+
+        let calls = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let fixture = Fixture {
+            tools,
+            responses,
+            calls: calls.clone(),
+        };
+        let app = axum::Router::new()
+            .route("/mcp", axum::routing::post(handle))
+            .with_state(fixture);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{address}/mcp"), calls)
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn capabilities_resolve_from_the_advertised_names() {
+        // Eggsearch 0.4.4 advertises the legacy names.
+        let legacy = resolve_capabilities(&names(&[
+            "web_search",
+            "web_fetch",
+            "research_search",
+            "batch_fetch",
+            "repo_fetch",
+            "repo_map",
+            "provider_status",
+        ]));
+        assert!(legacy.required());
+        assert!(legacy.web_fetch);
+        assert!(!legacy.fetch);
+        assert!(legacy.batch_fetch);
+        assert!(legacy.repo_fetch);
+        assert!(legacy.deep_research());
+        assert!(!legacy.knowledge_brief);
+
+        // Eggsearch 0.4.5 advertises the canonical names.
+        let canonical = resolve_capabilities(&names(&[
+            "build_evidence_bundle",
+            "fetch",
+            "knowledge_brief",
+            "provider_status",
+            "repo_map",
+            "repo_search",
+            "research_search",
+            "security_search",
+            "web_search",
+        ]));
+        assert!(canonical.required());
+        assert!(canonical.fetch);
+        assert!(!canonical.web_fetch);
+        assert!(canonical.batch_fetch);
+        assert!(canonical.repo_fetch);
+        assert!(canonical.deep_research());
+        assert!(canonical.knowledge_brief);
+    }
+
+    #[test]
+    fn a_preset_hidden_tool_is_not_a_missing_capability() {
+        // The 0.4.5 `code` preset hides research_search and knowledge_brief.
+        let code = resolve_capabilities(&names(&[
+            "build_evidence_bundle",
+            "fetch",
+            "provider_status",
+            "repo_map",
+            "repo_search",
+            "web_search",
+        ]));
+        assert!(code.required());
+        assert!(!code.deep_research());
+        assert!(!code.knowledge_brief);
+
+        // The 0.4.5 `minimal` preset keeps search and fetch only.
+        let minimal =
+            resolve_capabilities(&names(&["build_evidence_bundle", "fetch", "web_search"]));
+        assert!(minimal.required());
+        assert!(!minimal.deep_research());
+        assert!(!minimal.knowledge_brief);
+    }
+
+    #[test]
+    fn readiness_names_the_missing_capability_not_a_tool_name() {
+        let no_search = resolve_capabilities(&names(&["web_fetch"]));
+        let error = require_capabilities(no_search).unwrap_err();
+        assert!(error.contains("web search"), "{error}");
+        assert!(!error.contains("tool"), "{error}");
+
+        let no_fetch = resolve_capabilities(&names(&["web_search"]));
+        let error = require_capabilities(no_fetch).unwrap_err();
+        assert!(error.contains("fetch"), "{error}");
+        assert!(!error.contains("tool"), "{error}");
+
+        assert!(
+            require_capabilities(resolve_capabilities(&names(&["web_search", "fetch"]))).is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_canonical_fetch_reads_the_document_from_the_results_envelope() {
+        let (endpoint, calls) = recording_mcp(
+            vec!["web_search", "fetch"],
+            vec![(
+                "fetch",
+                json!({"structuredContent": {"results": [{
+                    "ok": true,
+                    "label": "https://example.com/docs",
+                    "response": {
+                        "fetched": true,
+                        "final_url": "https://example.com/docs",
+                        "text": "canonical body",
+                        "trust_markers": {"text_framed": false}
+                    }
+                }]}}),
+            )],
+        )
+        .await;
+        let client = EggsearchClient::new(&endpoint).unwrap();
+        let (text, hash) = client.fetch("https://example.com/docs", "").await.unwrap();
+        assert_eq!(text, "canonical body");
+        assert_eq!(hash.len(), 64);
+
+        let recorded = calls.lock().await.clone();
+        let (name, arguments) = recorded.last().unwrap();
+        assert_eq!(name, "fetch");
+        assert_eq!(arguments["items"]["type"], "web");
+        assert_eq!(arguments["items"]["url"], "https://example.com/docs");
+        assert_eq!(arguments["items"]["extract_mode"], "markdown");
+        assert_eq!(arguments["items"]["max_chars"], 12_000);
+        assert!(arguments.get("focus").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_legacy_web_fetch_still_reads_a_top_level_document() {
+        let (endpoint, calls) = recording_mcp(
+            vec!["web_search", "web_fetch"],
+            vec![(
+                "web_fetch",
+                json!({"structuredContent": {
+                    "fetched": true,
+                    "final_url": "https://example.com/docs",
+                    "text": "legacy body"
+                }}),
+            )],
+        )
+        .await;
+        let client = EggsearchClient::new(&endpoint).unwrap();
+        let (text, _) = client.fetch("https://example.com/docs", "").await.unwrap();
+        assert_eq!(text, "legacy body");
+
+        let recorded = calls.lock().await.clone();
+        let (name, arguments) = recorded.last().unwrap();
+        assert_eq!(name, "web_fetch");
+        assert_eq!(arguments["url"], "https://example.com/docs");
+        assert!(arguments.get("items").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failed_canonical_fetch_is_an_error_not_an_empty_document() {
+        let (endpoint, _calls) = recording_mcp(
+            vec!["web_search", "fetch"],
+            vec![(
+                "fetch",
+                json!({"structuredContent": {"results": [{
+                    "ok": false,
+                    "label": "https://example.com/docs",
+                    "error": "fixture fetch failed"
+                }]}}),
+            )],
+        )
+        .await;
+        let client = EggsearchClient::new(&endpoint).unwrap();
+        let error = client
+            .fetch("https://example.com/docs", "")
+            .await
+            .unwrap_err();
+        assert!(error.contains("no extracted source text"), "{error}");
+
+        let (endpoint, _calls) = recording_mcp(
+            vec!["web_search", "fetch"],
+            vec![(
+                "fetch",
+                json!({"structuredContent": {"results": [{
+                    "ok": true,
+                    "response": {"fetched": true, "text": "   "}
+                }]}}),
+            )],
+        )
+        .await;
+        let client = EggsearchClient::new(&endpoint).unwrap();
+        let error = client
+            .fetch("https://example.com/docs", "")
+            .await
+            .unwrap_err();
+        assert!(error.contains("no extracted source text"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_batch_read_uses_the_canonical_name_when_it_is_advertised() {
+        let (endpoint, calls) = recording_mcp(
+            vec!["web_search", "fetch"],
+            vec![(
+                "fetch",
+                json!({"structuredContent": {"results": [{
+                    "ok": true,
+                    "label": "https://example.com/docs",
+                    "response": {"fetched": true, "text": "batched body"}
+                }]}}),
+            )],
+        )
+        .await;
+        let client = EggsearchClient::new(&endpoint).unwrap();
+        let documents = client
+            .batch_fetch(&["https://example.com/docs".into()], "focus")
+            .await
+            .unwrap();
+        assert_eq!(documents.len(), 1);
+        assert_eq!(documents[0].text, "batched body");
+
+        let recorded = calls.lock().await.clone();
+        let (name, arguments) = recorded.last().unwrap();
+        assert_eq!(name, "fetch");
+        assert_eq!(arguments["items"][0]["type"], "web");
+        assert_eq!(arguments["max_items"], 1);
+        assert_eq!(arguments["continue_on_error"], true);
+    }
+
+    #[tokio::test]
+    async fn the_legacy_batch_name_is_used_when_the_canonical_one_is_absent() {
+        // A 0.4.4 server advertises web_fetch as well, so it stays ready.
+        let (endpoint, calls) = recording_mcp(
+            vec!["web_search", "web_fetch", "batch_fetch"],
+            vec![(
+                "batch_fetch",
+                json!({"structuredContent": {"results": [{
+                    "ok": true,
+                    "label": "https://example.com/docs",
+                    "response": {"fetched": true, "text": "batched body"}
+                }]}}),
+            )],
+        )
+        .await;
+        let client = EggsearchClient::new(&endpoint).unwrap();
+        client
+            .batch_fetch(&["https://example.com/docs".into()], "focus")
+            .await
+            .unwrap();
+        let recorded = calls.lock().await.clone();
+        let (name, _) = recorded.last().unwrap();
+        assert_eq!(name, "batch_fetch");
+    }
+
+    #[tokio::test]
+    async fn the_repository_read_uses_the_canonical_tagged_item() {
+        let (endpoint, calls) = recording_mcp(
+            vec!["web_search", "fetch"],
+            vec![(
+                "fetch",
+                json!({"structuredContent": {"results": [{
+                    "ok": true,
+                    "response": {"fetched": true, "text": "repository body"}
+                }]}}),
+            )],
+        )
+        .await;
+        let client = EggsearchClient::new(&endpoint).unwrap();
+        let locator = RepoLocator::new("gh", "owner", "repo").unwrap();
+        let file = client
+            .repo_fetch(&locator, "README.md", 4_000)
+            .await
+            .unwrap();
+        assert_eq!(file.text, "repository body");
+
+        let recorded = calls.lock().await.clone();
+        let (name, arguments) = recorded.last().unwrap();
+        assert_eq!(name, "fetch");
+        assert_eq!(arguments["items"][0]["type"], "repo");
+        assert_eq!(arguments["items"][0]["owner"], "owner");
+        assert_eq!(arguments["items"][0]["repo"], "repo");
+        assert_eq!(arguments["items"][0]["path"], "README.md");
+    }
+
+    #[tokio::test]
+    async fn the_knowledge_brief_request_is_server_authored() {
+        let (endpoint, calls) = recording_mcp(
+            vec!["web_search", "fetch", "knowledge_brief"],
+            vec![(
+                "knowledge_brief",
+                json!({"structuredContent": {
+                    "topic": "rust async runtimes",
+                    "deltas": [],
+                    "coverage": {
+                        "empty_state_reason": "no_cutoff_resolved",
+                        "timestamp_capable_providers": [],
+                        "selected_providers": ["duckduckgo"]
+                    },
+                    "model_resolution": {"status": "unknown", "model_id": "deepseek-v4-pro"}
+                }}),
+            )],
+        )
+        .await;
+        let client = EggsearchClient::new(&endpoint).unwrap();
+        let brief = client
+            .knowledge_brief("rust async runtimes", "deepseek-v4-pro", 4)
+            .await
+            .unwrap();
+        assert!(brief.has_no_cutoff());
+        assert!(brief.has_no_timestamp_providers());
+        assert_eq!(brief.model_id.as_deref(), Some("deepseek-v4-pro"));
+        assert_eq!(brief.selected_providers, vec!["duckduckgo".to_owned()]);
+
+        let recorded = calls.lock().await.clone();
+        let (name, arguments) = recorded.last().unwrap();
+        assert_eq!(name, "knowledge_brief");
+        assert_eq!(arguments["topic"], "rust async runtimes");
+        assert_eq!(arguments["model_id"], "deepseek-v4-pro");
+        assert_eq!(arguments["refresh"], "live");
+        assert_eq!(arguments["retain"], false);
+        assert_eq!(arguments["max_items"], 4);
+        assert_eq!(arguments["max_chars"], 6_000);
+        // The model can never author the cutoff or the write flag.
+        assert!(arguments.get("cutoff_override").is_none());
+        assert!(arguments.get("cutoff").is_none());
+        assert!(arguments.get("cutoff_date").is_none());
+        assert!(arguments.get("related_topics").is_none());
+        assert!(arguments.get("language").is_none());
+    }
+
+    #[test]
+    fn knowledge_brief_deltas_keep_their_ids_and_drop_an_unusable_one() {
+        let value = json!({
+            "topic": "rust",
+            "deltas": [{
+                "id": "kdelta_1",
+                "excerpt": "A dated development.",
+                "urls": ["https://example.com/one", "not-a-url"],
+                "date_basis": "provider_timestamp",
+                "precision": "day",
+                "temporal_relationship": "after_cutoff",
+                "trust": "external_untrusted"
+            }, {
+                "id": "not a valid id",
+                "excerpt": "Dropped: the id is not citable."
+            }],
+            "coverage": {
+                "empty_state_reason": "deltas_emitted",
+                "dated": 1,
+                "undated": 0,
+                "timestamp_capable_providers": ["hn_algolia"],
+                "selected_providers": ["hn_algolia"]
+            },
+            "warnings": ["a bounded warning"]
+        });
+        let brief = parse_knowledge_brief(&value).unwrap();
+        assert_eq!(brief.deltas.len(), 1);
+        let delta = &brief.deltas[0];
+        assert_eq!(delta.id, "kdelta_1");
+        assert_eq!(delta.url.as_deref(), Some("https://example.com/one"));
+        assert_eq!(delta.excerpt, "A dated development.");
+        assert_eq!(delta.date_basis.as_deref(), Some("provider_timestamp"));
+        assert_eq!(delta.precision.as_deref(), Some("day"));
+        assert_eq!(delta.temporal_relationship.as_deref(), Some("after_cutoff"));
+        assert_eq!(brief.dated, 1);
+        assert_eq!(
+            brief.timestamp_capable_providers,
+            vec!["hn_algolia".to_owned()]
+        );
+        assert_eq!(brief.warnings, vec!["a bounded warning".to_owned()]);
+        assert!(!brief.has_no_cutoff());
+        assert!(!brief.has_no_timestamp_providers());
+        assert!(valid_evidence_id(&delta.id));
     }
 }

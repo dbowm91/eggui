@@ -314,6 +314,7 @@ mod tests {
     fn full_chat() -> ToolAvailability {
         ToolAvailability {
             eggsearch_ready: true,
+            knowledge_brief_ready: true,
             subagent_enabled: true,
             memory_allowed: true,
             schedule_task_allowed: true,
@@ -335,6 +336,7 @@ mod tests {
             vec![
                 "web_search",
                 "web_fetch",
+                "knowledge_brief",
                 "research",
                 "memory_search",
                 "memory_manage",
@@ -387,6 +389,7 @@ mod tests {
             vec![
                 "web_search",
                 "web_fetch",
+                "knowledge_brief",
                 "research",
                 "memory_search",
                 "notify_owner",

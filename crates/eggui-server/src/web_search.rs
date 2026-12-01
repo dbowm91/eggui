@@ -11,7 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eggui_integrations::eggsearch::{EggsearchClient, EggsearchInfo, Evidence, SearchOptions};
+use eggui_integrations::eggsearch::{
+    EggsearchCapabilities, EggsearchClient, EggsearchInfo, Evidence, SearchOptions,
+};
 use sha2::{Digest, Sha256};
 use url::Url;
 
@@ -50,6 +52,9 @@ pub const READINESS_CACHE_TTL_MS: i64 = 10 * 60 * 1000;
 #[derive(Debug, Clone, Default)]
 pub struct EggsearchReadiness {
     pub tools: Vec<String>,
+    /// The capability set resolved from the advertised names (ADR-0037). It is
+    /// rebuilt on every successful probe and kept through a failed one.
+    pub capabilities: EggsearchCapabilities,
     pub server_name: Option<String>,
     pub server_version: Option<String>,
     pub protocol: Option<String>,
@@ -82,6 +87,7 @@ impl Default for SearchRunStatus {
 impl EggsearchReadiness {
     pub fn record_success(&mut self, info: EggsearchInfo, now_ms: i64) {
         self.tools = info.tools;
+        self.capabilities = info.capabilities;
         self.server_name = Some(info.server_name);
         self.server_version = Some(info.server_version);
         self.protocol = Some(info.protocol);
@@ -1705,6 +1711,7 @@ async fn resolve_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eggui_integrations::eggsearch::resolve_capabilities;
 
     #[allow(clippy::too_many_arguments)]
     fn card(
@@ -1751,9 +1758,20 @@ mod tests {
         cache.record_success(
             EggsearchInfo {
                 server_name: "eggsearch".into(),
-                server_version: "0.4.4".into(),
+                server_version: "0.4.5".into(),
                 protocol: "2025-03-26".into(),
-                tools: vec!["web_search".into(), "web_fetch".into()],
+                tools: vec![
+                    "web_search".into(),
+                    "fetch".into(),
+                    "research_search".into(),
+                    "knowledge_brief".into(),
+                ],
+                capabilities: resolve_capabilities(&[
+                    "web_search".into(),
+                    "fetch".into(),
+                    "research_search".into(),
+                    "knowledge_brief".into(),
+                ]),
             },
             1_000,
         );
@@ -1769,9 +1787,12 @@ mod tests {
         assert!(!cache.is_ready(READINESS_CACHE_TTL_MS + 1_001));
         assert_eq!(
             cache.tools.len(),
-            2,
+            4,
             "a failed probe never clears last success"
         );
+        assert!(cache.capabilities.required());
+        assert!(cache.capabilities.knowledge_brief);
+        assert!(cache.capabilities.deep_research());
     }
 
     #[test]

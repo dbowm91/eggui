@@ -300,7 +300,7 @@
         <div class="settings-row">
           <div class="settings-row-label">
             <h3>Web search in chats</h3>
-            <p>On by default. Models receive Eggsearch's <code>web_search</code> and <code>web_fetch</code> tools when Eggsearch is ready. Turn this off to withdraw those tools from every chat; the Sources panel still offers explicit search and fetch.</p>
+            <p>On by default. Models receive Eggsearch's <code>web_search</code> and <code>web_fetch</code> tools when Eggsearch is ready, plus <code>knowledge_brief</code> on Eggsearch 0.4.5 and later. Turn this off to withdraw those tools from every chat; the Sources panel still offers explicit search and fetch.</p>
           </div>
           <label class="check-row">
             <input

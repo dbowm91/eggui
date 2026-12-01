@@ -40,7 +40,7 @@ export default defineConfig({
       env: {
         EGGUI_CONFIG_DIR: process.env.EGGUI_E2E_CONFIG_DIR ?? 'target/e2e-config',
         EGGUI_DATA_DIR: process.env.EGGUI_E2E_DATA_DIR ?? 'target/e2e-data',
-        EGGUI_EGGSEARCH_URL: `http://127.0.0.1:${mockPort}/mcp`,
+        EGGUI_EGGSEARCH_URL: process.env.EGGUI_EGGSEARCH_URL ?? `http://127.0.0.1:${mockPort}/mcp`,
         EGGUI_WIDGET_PORT: widgetPort,
         // Test-fixtures-only deep deadline override (5-120s); not a Settings value.
         EGGUI_TEST_DEEP_DEADLINE_SECONDS: process.env.EGGUI_TEST_DEEP_DEADLINE_SECONDS ?? '30',

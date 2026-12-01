@@ -99,6 +99,9 @@ pub enum Requirement {
     SearchReady,
     /// The bounded `research` worker is enabled.
     ResearchSubagent,
+    /// The Eggsearch server advertised `knowledge_brief` (Integration M017).
+    /// A 0.4.4 server and a preset that hides the tool both fail here.
+    KnowledgeBriefReady,
     /// The run's memory policy allows memory operations.
     MemoryPolicy,
     /// This is a direct owner chat, not a bot, agent, scheduled, or deep run.
@@ -139,6 +142,7 @@ impl Requirement {
         match self {
             Self::SearchReady => "search_unavailable",
             Self::ResearchSubagent => "research_unavailable",
+            Self::KnowledgeBriefReady => "knowledge_brief_unavailable",
             Self::MemoryPolicy => "memory_unavailable",
             Self::OwnerChat => "owner_chat_unavailable",
             Self::ScheduleCreation => "schedule_unavailable",
@@ -160,6 +164,9 @@ impl Requirement {
         match self {
             Self::SearchReady => "Web search is not available for this run.",
             Self::ResearchSubagent => "The research worker is not enabled for this run.",
+            Self::KnowledgeBriefReady => {
+                "The knowledge brief needs Eggsearch 0.4.5 or later with the \"full\" or \"research\" tool preset."
+            }
             Self::MemoryPolicy => "Memory is not available for this chat.",
             Self::OwnerChat => "Memory changes are available only in direct owner chats.",
             Self::ScheduleCreation => "This run cannot create a scheduled task.",
@@ -186,6 +193,7 @@ impl Requirement {
         match self {
             Self::SearchReady => facts.eggsearch_ready,
             Self::ResearchSubagent => facts.subagent_enabled,
+            Self::KnowledgeBriefReady => facts.knowledge_brief_ready,
             Self::MemoryPolicy => facts.memory_allowed,
             Self::OwnerChat => {
                 !facts.bot_identity
@@ -216,6 +224,10 @@ impl Requirement {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ToolAvailability {
     pub eggsearch_ready: bool,
+    /// Integration M017: the Eggsearch client is present, web search is on
+    /// and the last probe advertised `knowledge_brief`. It is a hard fact,
+    /// never an owner toggle.
+    pub knowledge_brief_ready: bool,
     pub deep_requested: bool,
     pub subagent_enabled: bool,
     pub memory_allowed: bool,
@@ -274,6 +286,9 @@ impl ToolAvailability {
     pub fn page_preview() -> Self {
         Self {
             eggsearch_ready: true,
+            // The preview never probes, so the brief's own capability is not
+            // claimed here; the route reads the cached probe instead.
+            knowledge_brief_ready: false,
             subagent_enabled: true,
             memory_allowed: true,
             schedule_task_allowed: true,
@@ -383,6 +398,18 @@ pub const CATALOG: &[ToolSpec] = &[
         surfaces: SurfaceMask::ALL,
         default_enabled: true,
         requirements: &[Requirement::SearchReady],
+        managed_by: Some("web_search_enabled"),
+        family_prefix: None,
+    },
+    ToolSpec {
+        id: "knowledge_brief",
+        name: "Knowledge brief",
+        description: "Find dated developments after the model's knowledge cutoff and return them as cited source links.",
+        category: ToolCategory::Search,
+        capability: CapabilityClass::Network,
+        surfaces: CHAT_OR_LATER,
+        default_enabled: true,
+        requirements: &[Requirement::SearchReady, Requirement::KnowledgeBriefReady],
         managed_by: Some("web_search_enabled"),
         family_prefix: None,
     },

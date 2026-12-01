@@ -6,6 +6,7 @@
   import type { Attachment } from '../../api';
   import { formatBytes } from '../../format';
   import { composerTools, filterTools, mentionAt, toolMention, type ComposerTool } from '../../tools';
+  import { deepResearchAvailable } from '../../eggsearch-capabilities';
   import Button from '../ui/Button.svelte';
   import ModelPicker from './ModelPicker.svelte';
   import AddFromLibraryDialog from './AddFromLibraryDialog.svelte';
@@ -108,7 +109,7 @@
       if (app.isGenerating) return { available: false, reason: 'Wait for the current response.' };
       if (!app.webSearchEnabled) return { available: false, reason: 'Web search is turned off in Settings.' };
       if (!app.eggsearchEnabled) return { available: false, reason: app.eggsearchMessage || 'Eggsearch is unavailable.' };
-      if (!app.eggsearchTools.includes('research_search') || !app.eggsearchTools.includes('batch_fetch')) {
+      if (!deepResearchAvailable(app.eggsearchTools)) {
         return { available: false, reason: 'This Eggsearch version does not expose multi-source research tools.' };
       }
       if (app.conversationDetail && !app.conversationDetail.conversation.model_web_search) {

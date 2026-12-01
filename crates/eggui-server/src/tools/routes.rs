@@ -47,6 +47,17 @@ async fn preview_facts(state: &AppState) -> ToolAvailability {
         state.mcp.available() && state.mcp.kill_switch() && state.mcp.has_approved_tools().await;
     ToolAvailability {
         eggsearch_ready: state.eggsearch.is_some() && web_search_enabled,
+        // Integration M017: the cached probe decides. The preview never
+        // contacts the server, so an unprobed server reports the brief as
+        // unavailable rather than guessing.
+        knowledge_brief_ready: state.eggsearch.is_some()
+            && web_search_enabled
+            && state
+                .eggsearch_readiness
+                .lock()
+                .await
+                .capabilities
+                .knowledge_brief,
         subagent_enabled: web_search_enabled && subagent_enabled,
         memory_allowed: memory_enabled,
         schedule_task_allowed: scheduling_enabled,

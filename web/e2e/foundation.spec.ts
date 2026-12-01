@@ -1200,7 +1200,9 @@ test('model web search runs through the framed MCP contract and keeps one clean 
   const advertisedTools = (lastRequest.tools ?? [])
     .map(tool => tool.function.name)
     .filter(name => !name.startsWith('plugin__'));
-  expect(advertisedTools).toEqual(['web_search', 'web_fetch', 'research', 'memory_search', 'schedule_task', 'ask_question', 'write_document', 'edit_document']);
+  // Integration M017: the knowledge brief is a model tool on the chat
+  // surface, right after the two search tools it complements.
+  expect(advertisedTools).toEqual(['web_search', 'web_fetch', 'knowledge_brief', 'research', 'memory_search', 'memory_manage', 'schedule_task', 'ask_question', 'write_document', 'edit_document']);
   const toolMessages = lastRequest.messages.filter(message => message.role === 'tool');
   expect(toolMessages).toHaveLength(2);
   const serialized = JSON.stringify(lastRequest.messages);
@@ -1249,9 +1251,9 @@ test('unavailable web search reports the endpoint and recovers without reload', 
         configuration_error: null,
         endpoint: 'http://127.0.0.1:11320/mcp',
         server_name: ready ? 'eggsearch' : null,
-        server_version: ready ? '0.4.4' : null,
+        server_version: ready ? '0.4.5' : null,
         protocol: ready ? '2025-03-26' : null,
-        tools: ready ? ['web_search', 'web_fetch'] : []
+        tools: ready ? ['build_evidence_bundle', 'fetch', 'knowledge_brief', 'provider_status', 'repo_map', 'repo_search', 'research_search', 'security_search', 'web_search'] : []
       })
     });
   });

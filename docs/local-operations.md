@@ -57,13 +57,51 @@ A connection can use a local endpoint or a remote HTTPS endpoint. Requests to a 
 
 ## Optional web search
 
-EggUI can use Eggsearch 0.4.4 or later when it is running locally. EggUI does not install, bundle, or start Eggsearch.
+EggUI can use Eggsearch 0.4.4 or 0.4.5 when it is running locally. EggUI does not install, bundle, or start Eggsearch.
 
 ```sh
 eggsearch mcp serve --bind 127.0.0.1:11320 --path /mcp
 ```
 
 EggUI detects `http://127.0.0.1:11320/mcp` automatically. Set `EGGUI_EGGSEARCH_URL` before starting EggUI to use another endpoint, or set it to `off` to disable Eggsearch. Model web search is enabled by default when Eggsearch is available. You can opt out for one conversation in the composer or disable it in **Settings > Tools**.
+
+EggUI asks the running server what it can do rather than checking its version number, so both releases work. The 0.4.5 release renames its read tools to a single canonical `fetch` and adds the `knowledge_brief` tool; EggUI prefers the canonical names and falls back to the 0.4.4 names automatically.
+
+### Make the knowledge brief useful
+
+The `knowledge_brief` tool lets the model find what changed since its knowledge cutoff. It needs two things from the local Eggsearch setup, and reports plainly when either is missing.
+
+1. A published cutoff for the model the run uses. Add one to the Eggsearch configuration:
+
+   ```toml
+   [knowledge_delta.cutoffs.deepseek-v4-pro]
+   date = "2025-06-01"
+   precision = "day"
+   source = "operator"
+   reason = "the release this build was cut from"
+   ```
+
+   `source` must not claim to be provider-official. Without a cutoff the tool answers that no cutoff is configured and points the model at `web_search` instead of claiming nothing changed.
+
+2. At least one provider that advertises `result_timestamps`, such as `brave_api`, `exa`, `kagi`, `openalex`, `arxiv`, `pubmed`, `hn_algolia`, `wikipedia`, or a GitHub, GitLab or Gitea issue, release or repository provider. The default provider set advertises none, so dates stay unverified until you enable one.
+
+Enable it in the provider set:
+
+   ``toml
+   [search.providers]
+   hn_algolia = true
+   wikipedia = true
+   `@
+
+Check what the running server reports with the `provider_status` tool in **Settings > Tools**, or from the Eggsearch status endpoint. A dated brief needs both a cutoff and a timestamp-capable provider; with either missing the tool answers with the reason instead of with developments.
+
+The repository keeps an opt-in live gate for this tool. Point it at a running Eggsearch and it drives a real brief end to end, with a cutoff and without one:
+
+`@sh
+cd web
+EGGUI_EGGSEARCH_URL=http://127.0.0.1:11320/mcp npx playwright test live-eggsearch.spec.ts
+EGGUI_EGGSEARCH_URL=http://127.0.0.1:11320/mcp EGGUI_LIVE_GATE_EXPECT=nocutoff npx playwright test live-eggsearch.spec.ts
+`@
 
 ## Scheduled tasks and bots
 
