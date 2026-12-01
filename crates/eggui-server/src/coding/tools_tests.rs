@@ -1096,3 +1096,184 @@ async fn live_measure(
     println!("{label}: {elapsed} ms");
     elapsed
 }
+
+// ---- A011 live qualification (ignored by default) ------------------------
+
+/// A011 acceptance: a delegated child allocated `own` gets its own workspace,
+/// boots nothing at delegation time, and the first exec boots exactly one
+/// helper whose guest write lands in the child's own host tree.
+///
+/// This is the only test that boots a real VM on the delegation path. It needs
+/// the installed `eggui-vm` runtime and the pinned coding image:
+///
+/// ```text
+/// EGGUI_LIVE_RUNTIME_DIR=$HOME/.local/share/eggui/coding/runtime \
+///   cargo test -p eggui-server --bin eggui \
+///   coding::tools_tests::live_delegated_child_execs_in_its_own_tree \
+///   -- --ignored --nocapture --test-threads=1
+/// ```
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a real VM; needs the installed runtime and image store"]
+async fn live_delegated_child_execs_in_its_own_tree() {
+    let runtime_root = std::env::var_os("EGGUI_LIVE_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                .join(".local/share/eggui/coding/runtime")
+        });
+    assert!(
+        runtime_root.join("current").is_file(),
+        "no runtime at {}",
+        runtime_root.display()
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let data_dir = directory.path().to_path_buf();
+    let store = Store::open(data_dir.join("eggui.sqlite3")).await.unwrap();
+    let supervisor = WorkspaceSupervisor::new(
+        &data_dir,
+        store.clone(),
+        RuntimeManager::for_tests(runtime_root),
+    )
+    .with_boot_timeout(Duration::from_secs(120));
+
+    let bot = store
+        .create_bot(Some("A011 live boot".into()))
+        .await
+        .unwrap();
+    let root = store
+        .get_agent_for_conversation(bot.conversation_id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Allocate the descriptor exactly as handle_delegate_agent does.
+    let descriptor = supervisor
+        .prepare_agent_workspace("Live child tree")
+        .await
+        .expect("the child workspace is allocated");
+    let allocated_id = descriptor.id.clone();
+
+    let delegated = store
+        .delegate_agent(
+            root.id.clone(),
+            eggui_store::DelegateAgent {
+                kind: "subagent".into(),
+                lifetime: "ephemeral".into(),
+                title: "Live child".into(),
+                goal: "Prove the child owns its tree".into(),
+                acceptance: "a guest write lands in the child host tree".into(),
+                tools: None,
+                tools_mode: None,
+                workspace_mode: Some("own".into()),
+                workspace: Some(descriptor),
+                slot_budget: 1,
+                budget_tokens: Some(250_000),
+                budget_percent: None,
+                deadline_ms: None,
+                group_id: None,
+                item_id: None,
+                idempotency_key: "a011-live-boot".into(),
+            },
+            Vec::new(),
+        )
+        .await
+        .expect("the delegation commits with its own workspace");
+
+    let child = store
+        .get_agent(delegated.agent_id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(child.workspace_mode, "own");
+    assert_eq!(child.workspace_id.as_deref(), Some(allocated_id.as_str()));
+    let allocated = store
+        .get_coding_workspace(allocated_id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        allocated.state, "stopped",
+        "allocation leaves the row stopped"
+    );
+    assert_eq!(
+        allocated.conversation_id, child.conversation_id,
+        "the workspace is bound to the child conversation"
+    );
+    assert_eq!(
+        supervisor.running_count().await,
+        0,
+        "a delegation with own boots no VM"
+    );
+
+    // WP5: the first workspace_exec is what boots the VM. `start` is not used
+    // because a persistent helper and a one-shot exec are mutually exclusive on
+    // one workspace by design (run_command_once refuses while a helper is live).
+    // Each one-shot exec spawns its own helper and stops it before returning, so
+    // both calls below pay a full boot; the figures are a boot cost, not a
+    // warm-path cost.
+    let (_cancel_tx, cancel) = tokio::sync::watch::channel(false);
+    let first_started = std::time::Instant::now();
+    let output = supervisor
+        .run_command_once(
+            &allocated_id,
+            &[
+                "/bin/sh".into(),
+                "-lc".into(),
+                "printf a011-live > /workspace/a011-live.txt && cat /workspace/a011-live.txt"
+                    .into(),
+            ],
+            "",
+            Duration::from_secs(300),
+            &cancel,
+        )
+        .await
+        .expect("the guest command runs");
+    let first_ms = first_started.elapsed().as_millis() as u64;
+    assert_eq!(output.exit_code, 0, "{:?}", output.stderr);
+    assert_eq!(output.stdout.trim(), "a011-live");
+    assert_eq!(
+        supervisor.running_count().await,
+        0,
+        "the one-shot exec releases its helper"
+    );
+
+    let second_started = std::time::Instant::now();
+    let second = supervisor
+        .run_command_once(
+            &allocated_id,
+            &[
+                "/bin/sh".into(),
+                "-lc".into(),
+                "uname -a; cat /workspace/a011-live.txt".into(),
+            ],
+            "",
+            Duration::from_secs(300),
+            &cancel,
+        )
+        .await
+        .expect("the second guest command runs");
+    let second_ms = second_started.elapsed().as_millis() as u64;
+    assert_eq!(second.exit_code, 0, "{:?}", second.stderr);
+    let uname = second.stdout.lines().next().unwrap_or_default().to_owned();
+    assert!(
+        uname.contains("Linux"),
+        "the command must run in the guest kernel, not the host: {uname}"
+    );
+    assert!(second.stdout.contains("a011-live"));
+    println!("guest {uname}");
+
+    let layout = super::workspace::WorkspaceLayout::new(supervisor.workspaces_dir(), &allocated_id);
+    let written = layout.root().join("a011-live.txt");
+    assert_eq!(
+        std::fs::read_to_string(&written)
+            .unwrap_or_else(|error| panic!("no host file at {}: {error}", written.display()))
+            .trim(),
+        "a011-live",
+        "the guest write landed in the child's own host tree"
+    );
+    println!(
+        "first exec incl. boot {first_ms} ms; second exec incl. boot {second_ms} ms; child {id} tree {}",
+        layout.root().display(),
+        id = allocated_id
+    );
+}

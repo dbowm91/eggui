@@ -1,6 +1,7 @@
 # A011 — closure record
 
-Status: **closed**, with the real VM boot stated plainly below as not run.
+Status: **closed**, with the real VM boot run on 2026-12-01 and its latencies recorded
+below.
 
 Implementation commit `e3e05cd`, merged into `dbba8ab`, preceded by `c2912d2` which
 repaired the client contract A009 had hand-edited, and followed by `d2ee0a0` which
@@ -25,7 +26,7 @@ accepted 2026-11-30 by owner direction.
 - Delegation resolves the mode from its input: `own` requires the server-built
   descriptor (typed error `AGENT_WORKSPACE_DESCRIPTOR_REQUIRED`), forces the child
   conversation id, inserts the workspace row through the shared
-  `insert_coding_workspace_row` (`crates/eggui-store/src/lib.rs:592`) and stores it
+  `insert_coding_workspace_row` (`crates/eggui-store/src/lib.rs:594`) and stores it
   `stopped`; `share` copies the parent `workspace_id`; `none` stores null. A
   delegation that names no mode now defaults to `own`. The descriptor is
   `#[serde(skip)]`, so a model cannot inject a workspace through tool input.
@@ -34,7 +35,7 @@ accepted 2026-11-30 by owner direction.
   duplicate, and releases the previous own workspace when the mode moves away from
   `own`.
 - Dispatch runs through `resolve_workspace_tools_workspace`
-  (`crates/eggui-server/src/main.rs:202`). It withholds a workspace on
+  (`crates/eggui-server/src/main.rs:201`). It withholds a workspace on
   `deep_requested || !coding_enabled || mode == "none"`, otherwise prefers
   `agents.workspace_id` with origin `"agent"` and falls back to the conversation
   lookup with origin `"conversation"`. An ordinary coding chat therefore behaves as
@@ -61,12 +62,12 @@ accepted 2026-11-30 by owner direction.
 |---|---|---|---|
 | 1 | A delegation with no workspace argument allocates a live workspace bound to the child conversation. | `delegation_allocates_own_shares_or_withholds_and_requires_a_descriptor` (`crates/eggui-store/src/agents.rs`) delegates with `own` and asserts one live workspace whose conversation is the child conversation. | Pass |
 | 2 | `share` binds the child to the parent tree and creates no row. | Same test: the child's `workspace_id` equals the parent's and the workspace count is unchanged. | Pass |
-| 3 | `none` creates no row and makes the workspace tools report unavailable without failing the run. | Same test asserts no row and a null binding; `resolve_workspace_tools_workspace` returns `(None, None)` for `mode == "none"`, which is the existing `workspace_present == false` path. | Pass at the resolver and row level; the tool call itself was not exercised in a live run — see measured limits. |
+| 3 | `none` creates no row and makes the workspace tools report unavailable without failing the run. | Same test asserts no row and a null binding; `resolve_workspace_tools_workspace` returns `(None, None)` for `mode == "none"`, which is the existing `workspace_present == false` path. | Pass at the resolver and row level; the unavailable branch is not re-exercised in the live run below, which uses `own`. |
 | 4 | A parent override moves a child between the three modes and never leaves two live rows. | `workspace_override_rebinds_own_share_none_without_duplicate_rows`, plus `moving_agents_preserves_own_bindings_and_reinherits_share_bindings`. | Pass |
 | 5 | Dispatch resolves the agent workspace before the conversation workspace and still serves an ordinary chat. | `workspace_resolution_prefers_agent_binding_and_preserves_chat_fallback` (`crates/eggui-server/src/main.rs`). | Pass |
-| 6 | A child that never uses a workspace tool boots no VM. | Allocation writes the row `stopped` and leaves the runtime fields to the supervisor, and the delegation test asserts no boot. | Code path and row state proven; not proven against a real supervisor — see measured limits. |
-| 7 | Archiving the agent releases the workspace through the existing retention path. | `expired_own_workspace_cleanup_is_retryable_after_conversation_removal` and the `workspace_mode='own'` branch of the existing expiry query (`crates/eggui-store/src/agents.rs:1570`); no new deletion path was added. | Pass |
-| 8 | The full gate set is green, migration 59 leaves every historical row at `share`, and one real VM boot succeeded. | Gates below; migration rehearsal below. | **Gates and migration pass; the real VM boot was not run.** |
+| 6 | A child that never uses a workspace tool boots no VM. | The delegation test asserts the row is `stopped`; the live qualification run below asserts `running_count() == 0` immediately after delegating and only then runs the first exec, which is the boot. | Pass, including the live run. |
+| 7 | Archiving the agent releases the workspace through the existing retention path. | `expired_own_workspace_cleanup_is_retryable_after_conversation_removal` and the `workspace_mode='own'` branch of the existing expiry query (`crates/eggui-store/src/agents.rs:1572`); no new deletion path was added. | Pass |
+| 8 | The full gate set is green, migration 59 leaves every historical row at `share`, and one real VM boot succeeded. | Gates below; migration rehearsal below; live run below (`live_delegated_child_execs_in_its_own_tree`). | Pass |
 
 ## Gates
 
@@ -79,13 +80,20 @@ ignored, and web 1,060 across 105 files; `cargo test -p eggui-core` was red at 2
 passed and 1 failed until `c2912d2`, so its 23 is a repair rather than a pass this
 plan inherited.
 
+The server row was then re-run on the tree that adds this plan's own ignored live
+test (`live_delegated_child_execs_in_its_own_tree`), which is why it now reports six
+ignored rather than five — 986 compiled tests rather than 984. The extra test is
+the live qualification below; it is `#[ignore]`d because it needs the installed
+runtime and boots a real VM, so the ordinary gate skips it and the row below records
+its separate run.
+
 | Command | Result |
 |---|---|
 | `cargo fmt --all -- --check` | Clean, 0 files would change. |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Clean. |
 | `cargo test -p eggui-store --lib -- --test-threads=1` | 327 passed, 0 failed (baseline 323; this plan adds four). |
 | `cargo test -p eggui-core --lib -- --test-threads=1` | 23 passed, 0 failed. |
-| `cargo test -p eggui-server -- --test-threads=1` | 980 passed, 5 ignored, 0 failed (baseline 979 + 5 ignored). |
+| `cargo test -p eggui-server -- --test-threads=1` | 980 passed, 6 ignored, 0 failed, 269.48 s (baseline 979 passed / 5 ignored, plus this plan's ignored live test). |
 | `npm --prefix web run test` (Node 22) | 105 files, 1,061 tests passed (baseline 1,060). |
 | `npm --prefix web run check` | 0 errors, 0 warnings. |
 
@@ -96,6 +104,64 @@ Rust wire types. It was red on this line before `c2912d2` — see the deviations
 Node 22 is required for the web suite on this machine: `jsdom@30` pulls `undici@8`,
 which fails to load under the default Node 20 with `Cannot read properties of undefined
 (reading 'bind')`. Pre-existing environment fault, not a change from this plan.
+
+## Live VM boot and exec latencies
+
+Section 12 asks for one live delegation that reaches `workspace_exec` in its own tree
+with the boot and exec latencies recorded. That is now
+`coding::tools_tests::live_delegated_child_execs_in_its_own_tree`
+(`crates/eggui-server/src/coding/tools_tests.rs`), marked `#[ignore]` because it needs
+the installed runtime and boots a real VM:
+
+```sh
+EGGUI_LIVE_RUNTIME_DIR=$HOME/.local/share/eggui/coding/runtime \
+  cargo test -p eggui-server --bin eggui \
+  coding::tools_tests::live_delegated_child_execs_in_its_own_tree \
+  -- --ignored --nocapture --test-threads=1
+```
+
+The test points `RuntimeManager::for_tests` at the installed runtime,
+`Store::delegate_agent`s an `own` child with the same `prepare_agent_workspace`
+descriptor `handle_delegate_agent` builds, then execs through the supervisor's
+one-shot `run_command_once` — the call `workspace_exec` makes.
+
+What it asserts:
+
+- The child row reads `workspace_mode = own` and binds the allocated id, the allocated
+  row is `stopped`, its `conversation_id` is the child conversation, and
+  `running_count() == 0` immediately after the delegation — acceptance item 6, a
+  delegation with `own` boots nothing.
+- The first exec runs `printf a011-live > /workspace/a011-live.txt` in the guest and
+  reads it back, exiting 0.
+- The second exec reads the same file back **and** `uname -a`, and the recorded line
+  must contain `Linux`, which is what separates a guest run from a host fallback.
+  The kernel observed was
+  `Linux eggui 6.18.56 #1 SMP Fri Oct 16 18:39:36 UTC 2026 aarch64 GNU/Linux`.
+- `running_count() == 0` again after the exec, so the one-shot helper does not outlive
+  the call.
+- The guest write is present at
+  `<data-dir>/coding/workspaces/<child-workspace-id>/root/a011-live.txt` on the host,
+  read through `WorkspaceLayout`, proving the write landed in the child's own tree and
+  not the shared root tree.
+
+Latencies, three consecutive runs of the same test on this machine (Apple silicon,
+Node 22 guest image `docker.io/library/node:22-bookworm-slim`):
+
+| Run | First exec incl. boot | Second exec incl. boot |
+|---|---|---|
+| 1 | 592 ms | 439 ms |
+| 2 | 505 ms | 533 ms |
+| 3 | 613 ms | 436 ms |
+
+Both columns are around half a second, and that is the point rather than an artefact:
+`run_command_once` calls `runtime.run(spec)` for every call and stops the VM before it
+returns (`crates/eggui-server/src/coding/supervisor.rs:1841`, in `execute_exec`), so a one-shot exec never
+inherits a warm helper — each one pays a full boot. The two columns are labelled first
+and second rather than cold and warm for that reason. A warm path only exists for a
+persistent helper started with `start`, which is mutually exclusive with
+`run_command_once` on the same workspace by design (`supervisor.rs:1718` returns
+`Busy`), and that is the reason this run drives the one-shot path: it is the path
+`workspace_exec` takes.
 
 ## Migration rehearsal on real data
 
@@ -139,14 +205,13 @@ rewrites no row and rebinds no agent, which is what section 10 claims.
 
 ## Measured limits
 
-- **The real VM boot was not run.** Section 12 and acceptance item 8 ask for one live
-  delegation that reaches `workspace_exec` in its own tree, with boot and exec
-  latencies recorded. The dev instance and the live database were left untouched, so
-  that row is unrun rather than waived. Acceptance items 3 and 6 are consequently proven
-  at the resolver and row level — the withholding branch returns `None`, the allocation
-  writes a `stopped` row and boots nothing — and not against a booted supervisor. The
-  plan's own WP5 verification ("the first `workspace_exec` boots exactly one") is the
-  part that remains unproven.
+- **What the live run does not cover is a model-driven child turn.** The run above
+  proves the tool path against a real guest, but the child in it never decides on its
+  own to call `workspace_exec` — the test calls the same supervisor entry point
+  directly. Whether a model picks the tool, and whether its arguments survive
+  validation, is covered by the tool-catalogue tests rather than by this run. The run
+  also used a throwaway data directory with the installed runtime, so the live database
+  and the running dev server were never involved and no owner-visible state changed.
 - A root agent reads `workspace_mode = share`, which is accurate (a root owns no
   separate tree) but reads oddly in the detail block next to the workspace title. Not
   changed here.
@@ -156,9 +221,9 @@ rewrites no row and rebinds no agent, which is what section 10 claims.
 
 ## Recommendation
 
-`closed`. Seven of the eight acceptance items have executable evidence, migration 59
-was rehearsed on a copy of real data with every binding preserved, and the gate set is
-green on the merged tree. Acceptance item 8's live VM boot is the one unrun gate, and it
-is stated plainly rather than waived.
+`closed`. All eight acceptance items have evidence. Migration 59 was rehearsed on a
+copy of real data with every binding preserved, the gate set is green on the merged
+tree, and a delegated child's own workspace booted a real `aarch64` Linux guest and ran
+a command inside it with a host-visible write. No acceptance item is left unrun.
 
 
