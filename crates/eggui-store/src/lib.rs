@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio::task;
 use uuid::Uuid;
 
+mod agent_delegation_events;
 mod agent_grants;
 mod agent_memory;
 mod agents;
@@ -30,6 +31,7 @@ pub mod memory_harness_config;
 mod memory_harness_development;
 mod memory_playbooks;
 mod portable;
+pub use agent_delegation_events::AgentDelegationRefusal;
 pub use agent_grants::{
     AGENT_CAPABILITY_DENIED, AGENT_GRANT_DENIED, AGENT_GRANT_INVALID, AgentAuditEntry, AgentGrant,
     AgentGrantRequest, BotCapabilityDenial, MEMORY_EVIDENCE_INVALID, QuarantineMemoryRequest,
@@ -4842,6 +4844,7 @@ impl Store {
             Some(raw) => Some(validate_bot_name(&raw)?),
             None => None,
         };
+        const DEFAULT_BOT_INSTRUCTIONS: &str = "Delegate multi-step work to the available agents by default, while doing genuinely one-step tasks inline. The bot remains the owner's only point of contact: explain what was handed off and to whom. Keep one stored work item per task, supervise from stored state, and do not pause or cancel an existing line when a new task arrives. Never claim work is running unless a live stored item says so. Request a larger budget with request_budget or ask upward for needed tool access rather than abandoning work.";
         self.call(move |connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -4882,13 +4885,14 @@ impl Store {
             // The column default in migration 0028 stays 48 for the upgrade
             // path; a new bot gets the tokens-first ceiling here.
             transaction.execute(
-                "INSERT INTO bots(id,name,icon,color,conversation_id,instructions,onboarding,state,pause_reason,created_at_ms,updated_at_ms,retired_at_ms,wake_cap_per_day,daily_token_budget) VALUES(?1,?2,?3,?4,?5,NULL,'pending','active',NULL,?6,?6,NULL,?7,?8)",
+                "INSERT INTO bots(id,name,icon,color,conversation_id,instructions,onboarding,state,pause_reason,created_at_ms,updated_at_ms,retired_at_ms,wake_cap_per_day,daily_token_budget) VALUES(?1,?2,?3,?4,?5,?6,'pending','active',NULL,?7,?7,NULL,?8,?9)",
                 params![
                     bot_id,
                     name,
                     DEFAULT_BOT_ICON,
                     DEFAULT_BOT_COLOR,
                     conversation_id,
+                    DEFAULT_BOT_INSTRUCTIONS,
                     now,
                     DEFAULT_BOT_WAKE_CAP_PER_DAY,
                     DEFAULT_BOT_DAILY_TOKEN_BUDGET
