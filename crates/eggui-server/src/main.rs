@@ -9318,6 +9318,20 @@ fn knowledge_brief_payload(
         brief.model_id.as_deref().unwrap_or("unknown"),
         brief.empty_state_reason.as_deref().unwrap_or("deltas_emitted"),
     ));
+    // A budget-shortened list is disclosed, never presented as complete. The
+    // upstream server sets `budget_exhausted` whenever more candidates matched
+    // than max_items or max_chars allowed, and it warns only when the emitted
+    // list is empty, so this is the only place the omission reaches the model.
+    if brief.budget_exhausted {
+        payload.push_str(
+            "Note: more matching developments were found than this call returned; the item or character budget omitted the rest. Raise max_items (up to 8) or narrow the topic to see more.\n",
+        );
+    }
+    if brief.truncated {
+        payload.push_str(
+            "Note: one or more excerpts below were clipped by the upstream character budget; use web_fetch on a URL for the full text.\n",
+        );
+    }
     for row in rows {
         payload.push_str(&format!(
             "[source:{}] {}\nURL: {}\ndate_basis={} precision={} temporal_relationship={}\n{}\n\n",
@@ -14151,10 +14165,17 @@ async fn execute_tool_calls(
                 continue;
             }
             if brief.deltas.is_empty() {
-                let reason = brief
-                    .empty_state_reason
-                    .as_deref()
-                    .unwrap_or("no_deltas_emitted");
+                // The upstream empty state is computed from the candidate
+                // count, so it still reports `deltas_emitted` when the budget
+                // omitted every candidate. Exhaustion is the truthful code.
+                let reason = if brief.budget_exhausted {
+                    "budget_exhausted"
+                } else {
+                    brief
+                        .empty_state_reason
+                        .as_deref()
+                        .unwrap_or("no_deltas_emitted")
+                };
                 let mut payload = format!("knowledge_brief_empty: {reason}\n");
                 if !brief.warnings.is_empty() {
                     payload.push_str(&format!(
@@ -39986,6 +40007,21 @@ mod tests {
         unverified.timestamp_capable_providers = Vec::new();
         let payload = knowledge_brief_payload(&unverified, &rows, 0);
         assert!(payload.contains("result_timestamps"));
+
+        // A list the upstream budget shortened is disclosed too, so four
+        // developments are never read as all of them.
+        assert!(!payload.contains("more matching developments"));
+        let mut shortened = brief.clone();
+        shortened.budget_exhausted = true;
+        let payload = knowledge_brief_payload(&shortened, &rows, 0);
+        assert!(payload.contains("more matching developments"), "{payload}");
+        assert!(payload.contains("max_items"), "{payload}");
+
+        // A clipped excerpt is disclosed rather than quoted as complete.
+        let mut clipped = brief.clone();
+        clipped.truncated = true;
+        let payload = knowledge_brief_payload(&clipped, &rows, 0);
+        assert!(payload.contains("clipped"), "{payload}");
     }
 
     #[tokio::test]
@@ -40094,6 +40130,53 @@ mod tests {
         assert_eq!(arguments["refresh"], "live");
         assert_eq!(arguments["retain"], false);
         assert!(arguments.get("cutoff_override").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_budget_shortened_brief_is_never_reported_as_deltas_emitted() {
+        // Upstream computes the empty state from the candidate count, so an
+        // all-candidates-omitted brief still says `deltas_emitted`. The typed
+        // code must name the budget instead of contradicting an empty list.
+        let (endpoint, _calls) = recording_eggsearch(
+            vec!["web_search", "fetch", "knowledge_brief"],
+            vec![(
+                "knowledge_brief",
+                serde_json::json!({"structuredContent": {
+                    "topic": "rust",
+                    "deltas": [],
+                    "budget_exhausted": true,
+                    "truncated": false,
+                    "coverage": {
+                        "empty_state_reason": "deltas_emitted",
+                        "timestamp_capable_providers": ["hn_algolia"],
+                        "selected_providers": ["hn_algolia"]
+                    },
+                    "warnings": ["knowledge_brief_deltas_emitted: matching delta candidates were omitted because the caller output budget was exhausted"]
+                }}),
+            )],
+        )
+        .await;
+        let (_directory, mut state) = test_state().await;
+        state.eggsearch = Some(EggsearchClient::new(&endpoint).unwrap());
+        let run = m004_run(&state, vec![]).await;
+        let mut tools =
+            worker_tool_state(ResearchBudget::standard(Duration::from_secs(180)), false);
+        let payload = knowledge_brief_call(
+            &state,
+            &run,
+            &mut tools,
+            serde_json::json!({"topic": "rust"}),
+        )
+        .await;
+        assert!(
+            payload.contains("knowledge_brief_empty: budget_exhausted"),
+            "{payload}"
+        );
+        assert!(
+            payload.contains("not a claim that nothing changed"),
+            "{payload}"
+        );
+        assert!(tools.search_hits.is_empty());
     }
 
     #[tokio::test]
