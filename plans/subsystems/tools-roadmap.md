@@ -3,6 +3,14 @@
 Status: new subsystem, 2026-11-16. [ADR-0024](../adrs/ADR-0024-owner-tool-catalog.md)
 is accepted and authorizes [M001](../implementation/tools/001-tool-catalog-and-settings.md),
 which is closed with its [closure record](../closure/tools/001-status.md). No schema.
+The 2026-12-01 audit
+([note](../research/2026-12-01-bot-memory-delegation-and-tool-use-audit.md)) adds two
+ready plans, neither implemented:
+[M002](../implementation/tools/002-tool-result-integrity.md) makes every shortened
+tool payload disclose the cut, and
+[M003](../implementation/tools/003-concurrent-tool-execution.md) runs independent
+read-only calls concurrently behind a fixed bound and extracts dispatch into one
+handler table. M003 is hard-blocked on M002. Neither needs a schema or a new ADR.
 
 Refs: `plans/000-long-term-specification.md`, `plans/001-terminology-and-domain-model.md`,
 [ADR-0002](../adrs/ADR-0002-narrow-eggsearch-tool-loop.md),
@@ -24,7 +32,10 @@ search, browser and MCP — and register here.
 
 This subsystem does not own execution. It owns the catalog, the resolution from
 surface plus settings to an effective tool set, the Settings page, and the MCP
-server manager surface. A tool that is not in the catalog is not advertised.
+server manager surface. A tool that is not in the catalog is not advertised. It
+also owns the catalog's execution and budget class and the ordering strategy built
+on them ([M003](../implementation/tools/003-concurrent-tool-execution.md)); a tool's
+own handler and its effects stay in the owning subsystem.
 
 Invariants:
 
@@ -54,6 +65,24 @@ restriction is refused with `tool_unavailable` and its reason. The catalog is th
 only path to a provider definition, and the completeness test fails when a
 definition and its entry disagree. See [the M001 plan](../implementation/tools/001-tool-catalog-and-settings.md)
 and [the closure record](../closure/tools/001-status.md).
+
+**M002 — Tool result integrity and disclosure** (corrective; **ready**; no schema).
+A tool result is never silently shortened. When a payload does not fit its bound,
+the model receives the visible part plus one line naming what was omitted and how
+to get the rest, cut on a line boundary so a citation or a code fence is not left
+half-open. The rule covers `web_search`, `knowledge_brief`, `memory_search` and
+`web_fetch`, which is the one handler that already discloses. A complete-looking
+result that is not complete is the defect; a disclosed short one is acceptable.
+See [the M002 plan](../implementation/tools/002-tool-result-integrity.md).
+
+**M003 — Concurrent read-only tool execution** (performance/maintainability;
+**ready**; no schema; hard on M002). Independent read-only calls emitted in one
+assistant turn run under a small fixed bound, with results and counter effects
+applied in the model's call order; a mutating call stays a barrier. The same pass
+replaces the name-matching dispatch with one handler table, so a tool's execution
+class and budget class are declared once and a completeness test proves every
+catalog entry has a handler. No budget outcome changes. See
+[the M003 plan](../implementation/tools/003-concurrent-tool-execution.md).
 
 **Future (not authorized).** Per-conversation tool policy, per-tool approval
 prompts for high-impact tools, tool usage analytics, user-defined static tools,
