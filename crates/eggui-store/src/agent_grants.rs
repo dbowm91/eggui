@@ -233,7 +233,7 @@ fn bot_denied_capabilities(
     Ok(denied)
 }
 
-fn bot_denies_capability(
+pub(super) fn bot_denies_capability(
     connection: &Connection,
     bot_id: Option<&str>,
     capability: &str,
@@ -430,6 +430,96 @@ impl Store {
             )?;
             tx.commit()?;
             Ok(row)
+        }).await
+    }
+
+    /// Atomically grant a tool to a requester and its immediate parent. A direct
+    /// parent may grant only when it already has a direct grant; higher ancestors
+    /// can establish both rows while resolving an escalated request.
+    pub async fn grant_agent_tool_pair(
+        &self,
+        requester_agent_id: String,
+        grantor_agent_id: String,
+        capability: String,
+        now: i64,
+    ) -> Result<Vec<AgentGrant>, StoreError> {
+        let Some(tool_id) = capability.strip_prefix("tool:").map(str::to_owned) else {
+            return Err(StoreError(AGENT_GRANT_INVALID.into()));
+        };
+        if tool_id.is_empty() || tool_id.contains(':') || tool_id.len() > 64 {
+            return Err(StoreError(AGENT_GRANT_INVALID.into()));
+        }
+        self.call(move |connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let parent_id: Option<String> = tx
+                .query_row(
+                    "SELECT parent_agent_id FROM agents WHERE id=?1",
+                    [&requester_agent_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            let Some(parent_id) = parent_id else {
+                return Err(StoreError(AGENT_GRANT_DENIED.into()));
+            };
+            let requester_chain = chain_to_root(&tx, &requester_agent_id)?;
+            if !requester_chain.iter().skip(1).any(|id| id == &grantor_agent_id) {
+                return Err(StoreError(AGENT_GRANT_DENIED.into()));
+            }
+            let root_id = requester_chain.last().cloned().unwrap_or_default();
+            let bot_id = agent_bot_id(&tx, &root_id)?;
+            if bot_denies_capability(&tx, bot_id.as_deref(), &capability)? {
+                return Err(StoreError(AGENT_CAPABILITY_DENIED.into()));
+            }
+            let mut rows = Vec::new();
+            for recipient in [requester_agent_id.clone(), parent_id.clone()] {
+                let existing = tx
+                    .query_row(
+                        "SELECT id,agent_id,capability,scope_json,granted_by_agent_id,granted_at_ms,expires_at_ms,revoked_at_ms FROM agent_grants WHERE agent_id=?1 AND capability=?2 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?3) ORDER BY granted_at_ms DESC,id LIMIT 1",
+                        params![recipient, capability, now],
+                        row_grant,
+                    )
+                    .optional()?;
+                if let Some(grant) = existing {
+                    rows.push(grant);
+                    continue;
+                }
+                if recipient == grantor_agent_id {
+                    return Err(StoreError(
+                        "The root must first approve its own tool grant before restoring this tool for the child."
+                            .into(),
+                    ));
+                }
+                let recipient_chain = chain_to_root(&tx, &recipient)?;
+                if !recipient_chain.iter().skip(1).any(|id| id == &grantor_agent_id) {
+                    return Err(StoreError(AGENT_GRANT_DENIED.into()));
+                }
+                let id = Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO agent_grants(id,agent_id,capability,scope_json,granted_by_agent_id,granted_at_ms,expires_at_ms,revoked_at_ms) VALUES(?1,?2,?3,'{}',?4,?5,NULL,NULL)",
+                    params![id, recipient, capability, grantor_agent_id, now],
+                )?;
+                audit_tx(&tx, &AgentAuditEntry {
+                    id: Uuid::new_v4().to_string(),
+                    agent_id: Some(recipient.clone()),
+                    group_id: None,
+                    run_id: None,
+                    kind: "grant".into(),
+                    capability: Some(capability.clone()),
+                    server_id: None,
+                    tool_id: Some(tool_id.clone()),
+                    outcome: "granted".into(),
+                    detail_json: json!({"grant_id":id,"requester_agent_id":requester_agent_id}).to_string(),
+                    created_at_ms: now,
+                })?;
+                rows.push(tx.query_row(
+                    "SELECT id,agent_id,capability,scope_json,granted_by_agent_id,granted_at_ms,expires_at_ms,revoked_at_ms FROM agent_grants WHERE id=?1",
+                    [&id],
+                    row_grant,
+                )?);
+            }
+            tx.commit()?;
+            Ok(rows)
         }).await
     }
 

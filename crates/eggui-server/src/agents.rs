@@ -382,6 +382,7 @@ pub(crate) async fn list_agent_activity(
 struct AgentDetail {
     agent: eggui_store::AgentTreeNode,
     groups: Vec<eggui_store::TaskGroupRecord>,
+    tool_policy: serde_json::Value,
 }
 pub(crate) async fn get_agent(
     State(state): State<AppState>,
@@ -416,7 +417,25 @@ pub(crate) async fn get_agent(
         Ok(v) => v,
         Err(e) => return agent_error(e),
     };
-    Json(AgentDetail { agent, groups }).into_response()
+    let catalog = crate::tools::ToolSet::open()
+        .enabled_ids()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let tool_policy = match state
+        .store
+        .effective_agent_tools(agent.agent.id.clone(), catalog)
+        .await
+    {
+        Ok(policy) => serde_json::json!({"tools": policy.tools, "removed": policy.removed}),
+        Err(error) => return agent_error(error),
+    };
+    Json(AgentDetail {
+        agent,
+        groups,
+        tool_policy,
+    })
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -1012,6 +1031,10 @@ pub(crate) struct AgentPatchRequest {
     model_connection_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
     model_id: Option<Option<String>>,
+    #[serde(default)]
+    tools_mode: Option<String>,
+    #[serde(default)]
+    tools: Option<Vec<String>>,
 }
 pub(crate) async fn patch_agent(
     State(state): State<AppState>,
@@ -1025,6 +1048,8 @@ pub(crate) async fn patch_agent(
         daily_token_budget: input.daily_token_budget,
         model_connection_id: input.model_connection_id,
         model_id: input.model_id,
+        tools_mode: input.tools_mode,
+        tools: input.tools,
     };
     match state.store.update_agent(id, patch).await {
         Ok(Some(agent)) => Json(agent).into_response(),
@@ -2196,6 +2221,7 @@ pub(crate) async fn build_agent_context(
     state: &AppState,
     agent: &eggui_store::AgentRecord,
     memory_write_mode: MemoryWriteMode,
+    resolved_catalog: Vec<String>,
 ) -> String {
     let mut sections = Vec::new();
     sections.push(format!(
@@ -2333,18 +2359,42 @@ pub(crate) async fn build_agent_context(
     {
         sections.push(format!("Instructions: {instructions}"));
     }
+    let tool_policy = state
+        .store
+        .effective_agent_tools(agent.id.clone(), resolved_catalog)
+        .await
+        .ok();
+    let effective_tools = tool_policy
+        .as_ref()
+        .map(|policy| policy.tools.as_slice())
+        .unwrap_or(&[]);
+    let tool_text = format!(
+        "Effective tools ({}; catalog policy, with runtime surface/readiness still applied): {}.",
+        effective_tools.len(),
+        effective_tools.join(", ")
+    );
+    let removal_text = tool_policy
+        .as_ref()
+        .filter(|policy| !policy.removed.is_empty())
+        .map(|policy| {
+            format!(
+                "Tool removals: {}.",
+                policy
+                    .removed
+                    .iter()
+                    .map(|removal| format!("{} ({})", removal.id, removal.reason))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        });
     sections.push(format!(
-        "Daily token budget: {} tokens. Spent today: {} tokens. Remaining: {} tokens. Budget increases must be requested upward with request_budget; the root budget is controlled by its owner. Delegation slots: {}. Allowed tools: {}.",
+        "Daily token budget: {} tokens. Spent today: {} tokens. Remaining: {} tokens. Budget increases must be requested upward with request_budget; the root budget is controlled by its owner. Delegation slots: {}. {}{}",
         agent.daily_token_budget,
         state.store.agent_spent_today(agent.id.clone()).await.unwrap_or(0),
         agent.daily_token_budget.saturating_sub(state.store.agent_spent_today(agent.id.clone()).await.unwrap_or(0)).max(0),
         agent.slot_budget,
-        state
-            .store
-            .agent_tools(agent.id.clone())
-            .await
-            .unwrap_or_default()
-            .join(", ")
+        tool_text,
+        removal_text.map(|text| format!(" {text}")).unwrap_or_default()
     ));
     sections.push(memory_write_mode.agent_instruction().into());
     let messages = state
@@ -2382,7 +2432,7 @@ pub(crate) fn delegate_agent_definition() -> eggui_integrations::openai::ToolDef
     agent_tool_definition(
         "delegate_agent",
         "Delegate one bounded work item to a child agent. Choose a task, bounded tools, slot budget and optional deadline. State the budget as an absolute token count or as a percent of your remaining allowance; the server resolves and validates it.",
-        serde_json::json!({"type":"object","properties":{"kind":{"type":"string","enum":["lead","subagent"]},"lifetime":{"type":"string","enum":["persistent","ephemeral"]},"title":{"type":"string","minLength":1,"maxLength":160},"goal":{"type":"string","minLength":1,"maxLength":8000},"acceptance":{"type":"string","minLength":1,"maxLength":4000},"tools":{"type":"array","items":{"type":"string"},"maxItems":128},"slot_budget":{"type":"integer","minimum":0,"maximum":500},"budget_tokens":{"type":"integer","minimum":0},"budget_percent":{"type":"integer","minimum":1,"maximum":100},"deadline_ms":{"type":["integer","null"]},"group_id":{"type":["string","null"]},"item_id":{"type":["string","null"]},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["kind","lifetime","title","goal","acceptance","tools","slot_budget","idempotency_key"],"additionalProperties":false}),
+        serde_json::json!({"type":"object","properties":{"kind":{"type":"string","enum":["lead","subagent"]},"lifetime":{"type":"string","enum":["persistent","ephemeral"]},"title":{"type":"string","minLength":1,"maxLength":160},"goal":{"type":"string","minLength":1,"maxLength":8000},"acceptance":{"type":"string","minLength":1,"maxLength":4000},"tools":{"type":"array","items":{"type":"string"},"maxItems":128},"tools_mode":{"type":"string","enum":["inherit","restricted"]},"slot_budget":{"type":"integer","minimum":0,"maximum":500},"budget_tokens":{"type":"integer","minimum":0},"budget_percent":{"type":"integer","minimum":1,"maximum":100},"deadline_ms":{"type":["integer","null"]},"group_id":{"type":["string","null"]},"item_id":{"type":["string","null"]},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["kind","lifetime","title","goal","acceptance","slot_budget","idempotency_key"],"additionalProperties":false}),
     )
 }
 
@@ -2453,7 +2503,7 @@ pub(crate) fn manage_agent_definition() -> eggui_integrations::openai::ToolDefin
     agent_tool_definition(
         "manage_agent",
         "The root agent manages agents anywhere in its team. Give a short reason. Deletion, archiving, repurposing and superseding never grant a capability.",
-        serde_json::json!({"type":"object","properties":{"agent_id":{"type":"string"},"action":{"type":"string","enum":["pause","resume","activate","archive","delete","repurpose","supersede","move","budget"]},"reason":{"type":"string","minLength":1,"maxLength":2000},"new_goal":{"type":"string","maxLength":8000},"budget":{"type":"integer","minimum":0},"budget_percent":{"type":"integer","minimum":1,"maximum":100},"slot_budget":{"type":"integer","minimum":0,"maximum":500},"new_parent_agent_id":{"type":"string"},"new_group_id":{"type":"string"}},"required":["agent_id","action","reason"],"additionalProperties":false}),
+        serde_json::json!({"type":"object","properties":{"agent_id":{"type":"string"},"action":{"type":"string","enum":["pause","resume","activate","archive","delete","repurpose","supersede","move","budget","tools"]},"reason":{"type":"string","minLength":1,"maxLength":2000},"new_goal":{"type":"string","maxLength":8000},"budget":{"type":"integer","minimum":0},"budget_percent":{"type":"integer","minimum":1,"maximum":100},"slot_budget":{"type":"integer","minimum":0,"maximum":500},"new_parent_agent_id":{"type":"string"},"new_group_id":{"type":"string"},"tools_mode":{"type":"string","enum":["inherit","restricted"]},"tools":{"type":"array","items":{"type":"string"},"maxItems":128}},"required":["agent_id","action","reason"],"additionalProperties":false}),
     )
 }
 
@@ -2461,7 +2511,7 @@ pub(crate) fn manage_subagent_definition() -> eggui_integrations::openai::ToolDe
     agent_tool_definition(
         "manage_subagent",
         "A lead manages only its own descendants: pause, activate, retire, reassign or move them. Give a short reason.",
-        serde_json::json!({"type":"object","properties":{"agent_id":{"type":"string"},"action":{"type":"string","enum":["pause","activate","retire","reassign","move","budget"]},"reason":{"type":"string","minLength":1,"maxLength":2000},"budget":{"type":"integer","minimum":0},"budget_percent":{"type":"integer","minimum":1,"maximum":100},"slot_budget":{"type":"integer","minimum":0,"maximum":500},"new_parent_agent_id":{"type":"string"},"new_group_id":{"type":"string"}},"required":["agent_id","action","reason"],"additionalProperties":false}),
+        serde_json::json!({"type":"object","properties":{"agent_id":{"type":"string"},"action":{"type":"string","enum":["pause","activate","retire","reassign","move","budget","tools"]},"reason":{"type":"string","minLength":1,"maxLength":2000},"budget":{"type":"integer","minimum":0},"budget_percent":{"type":"integer","minimum":1,"maximum":100},"slot_budget":{"type":"integer","minimum":0,"maximum":500},"new_parent_agent_id":{"type":"string"},"new_group_id":{"type":"string"},"tools_mode":{"type":"string","enum":["inherit","restricted"]},"tools":{"type":"array","items":{"type":"string"},"maxItems":128}},"required":["agent_id","action","reason"],"additionalProperties":false}),
     )
 }
 
@@ -2520,7 +2570,9 @@ struct DelegateToolInput {
     goal: String,
     acceptance: String,
     #[serde(default)]
-    tools: Vec<String>,
+    tools: Option<Vec<String>>,
+    #[serde(default)]
+    tools_mode: Option<String>,
     slot_budget: i64,
     #[serde(default)]
     budget_tokens: Option<i64>,
@@ -2541,6 +2593,10 @@ struct ManageAgentInput {
     action: String,
     reason: String,
     #[serde(default)]
+    tools_mode: Option<String>,
+    #[serde(default)]
+    tools: Option<Vec<String>>,
+    #[serde(default)]
     new_goal: Option<String>,
     #[serde(default)]
     budget: Option<i64>,
@@ -2559,6 +2615,10 @@ struct ManageSubagentInput {
     agent_id: String,
     action: String,
     reason: String,
+    #[serde(default)]
+    tools_mode: Option<String>,
+    #[serde(default)]
+    tools: Option<Vec<String>>,
     #[serde(default)]
     budget: Option<i64>,
     #[serde(default)]
@@ -2674,6 +2734,31 @@ fn wake_reason(kind: &str, message: &eggui_store::AgentMessageRecord) -> String 
     .collect()
 }
 
+async fn effective_tool_summary(
+    state: &AppState,
+    agent_id: String,
+    tools: &super::ToolRunState,
+) -> Result<(usize, Vec<String>), eggui_store::StoreError> {
+    let resolved_catalog = tools
+        .tool_set
+        .enabled_ids()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let policy = state
+        .store
+        .effective_agent_tools(agent_id, resolved_catalog)
+        .await?;
+    Ok((
+        policy.tools.len(),
+        policy
+            .removed
+            .into_iter()
+            .map(|removal| removal.id)
+            .collect(),
+    ))
+}
+
 pub(crate) async fn handle_agent_tool(
     state: &AppState,
     run: &eggui_core::RunRecord,
@@ -2689,17 +2774,17 @@ pub(crate) async fn handle_agent_tool(
         "request_capability" | "request_budget" | "request_slots" => {
             Some(handle_agent_request(state, run, call).await)
         }
-        "grant_capability" => Some(handle_grant_capability(state, run, call).await),
+        "grant_capability" => Some(handle_grant_capability(state, run, call, tools).await),
         "revoke_capability" => Some(handle_revoke_capability(state, run, call).await),
         "resolve_capability_request" => {
-            Some(handle_resolve_capability_request(state, run, call).await)
+            Some(handle_resolve_capability_request(state, run, call, tools).await)
         }
         "memory_remember" => {
             Some(handle_memory_remember(state, run, call, tools.memory_write_mode).await)
         }
         "memory_harness_log" => Some(handle_memory_harness_log(state, run, call).await),
-        "manage_agent" => Some(handle_manage_agent(state, run, call).await),
-        "manage_subagent" => Some(handle_manage_subagent(state, run, call).await),
+        "manage_agent" => Some(handle_manage_agent(state, run, call, tools).await),
+        "manage_subagent" => Some(handle_manage_subagent(state, run, call, tools).await),
         "task_verify" => Some(handle_task_verify(state, run, call).await),
         _ => None,
     }
@@ -2801,24 +2886,19 @@ async fn handle_delegate_agent(
     let Ok(input) = serde_json::from_value::<DelegateToolInput>(value) else {
         return super::tool_message(call, "Invalid delegate_agent arguments.");
     };
-    let mut requested = input.tools.clone();
-    for protocol in [
-        "delegate_agent",
-        "ask_parent",
-        "answer_agent",
-        "report_parent",
-        "request_capability",
-        "request_budget",
-        "request_slots",
-    ] {
-        if tools.tool_set.contains(protocol) && !requested.iter().any(|tool| tool == protocol) {
-            requested.push(protocol.into());
-        }
-    }
-    if input.lifetime == "ephemeral" && requested.iter().any(|tool| tool == "memory_search") {
+    let requested = input.tools.clone();
+    if input.lifetime == "ephemeral"
+        && requested
+            .as_ref()
+            .is_some_and(|tools| tools.iter().any(|tool| tool == "memory_search"))
+    {
         return super::tool_message(call, "An ephemeral child cannot receive memory_search.");
     }
-    if requested.iter().any(|tool| !tools.tool_set.contains(tool)) {
+    if requested.as_ref().is_some_and(|requested_tools| {
+        requested_tools
+            .iter()
+            .any(|tool| !tools.tool_set.contains(tool))
+    }) {
         return super::tool_message(
             call,
             "A child tool set cannot exceed the parent's effective tool set.",
@@ -2831,6 +2911,7 @@ async fn handle_delegate_agent(
         goal: input.goal,
         acceptance: input.acceptance,
         tools: requested,
+        tools_mode: input.tools_mode,
         slot_budget: input.slot_budget,
         budget_tokens: input.budget_tokens,
         budget_percent: input.budget_percent,
@@ -2852,7 +2933,7 @@ async fn handle_delegate_agent(
     {
         Ok(result) => {
             state.workspace_notify.notify_waiters();
-            super::tool_message(call,serde_json::json!({"agent_id":result.agent_id,"item_id":result.item_id,"state":result.state,"budget_tokens":result.budget_tokens,"budget_percent":result.budget_percent}).to_string())
+            super::tool_message(call,serde_json::json!({"agent_id":result.agent_id,"item_id":result.item_id,"state":result.state,"budget_tokens":result.budget_tokens,"budget_percent":result.budget_percent,"effective_tool_count":result.effective_tool_count,"removed_tools":result.removed_tools}).to_string())
         }
         Err(error) => super::tool_message(call, format!("Delegation refused: {}", error.0)),
     }
@@ -3322,6 +3403,7 @@ async fn handle_grant_capability(
     state: &AppState,
     run: &eggui_core::RunRecord,
     call: &eggui_core::ToolCallReady,
+    tools: &super::ToolRunState,
 ) -> eggui_integrations::openai::ChatMessage {
     let Some(actor) = run_agent(state, run).await else {
         return super::tool_message(call, "grant_capability requires an agent identity.");
@@ -3395,8 +3477,26 @@ async fn handle_grant_capability(
         .await
     {
         Ok(grant) => {
+            let (effective_tool_count, removed_tools) = match effective_tool_summary(
+                state,
+                target.to_owned(),
+                tools,
+            )
+            .await
+            {
+                Ok(summary) => summary,
+                Err(error) => {
+                    return super::tool_message(
+                        call,
+                        format!(
+                            "The capability was granted but effective tools could not be resolved: {}",
+                            error.0
+                        ),
+                    );
+                }
+            };
             state.workspace_notify.notify_waiters();
-            super::tool_message(call, serde_json::json!({"granted":true,"grant_id":grant.id,"agent_id":grant.agent_id,"capability":grant.capability,"expires_at_ms":grant.expires_at_ms}).to_string())
+            super::tool_message(call, serde_json::json!({"granted":true,"grant_id":grant.id,"agent_id":grant.agent_id,"capability":grant.capability,"expires_at_ms":grant.expires_at_ms,"effective_tool_count":effective_tool_count,"removed_tools":removed_tools}).to_string())
         }
         Err(error) => super::tool_message(call, format!("Capability grant refused: {}", error.0)),
     }
@@ -3439,6 +3539,7 @@ async fn handle_resolve_capability_request(
     state: &AppState,
     run: &eggui_core::RunRecord,
     call: &eggui_core::ToolCallReady,
+    tools: &super::ToolRunState,
 ) -> eggui_integrations::openai::ChatMessage {
     let Some(actor) = run_agent(state, run).await else {
         return super::tool_message(
@@ -3484,6 +3585,18 @@ async fn handle_resolve_capability_request(
         .and_then(serde_json::Value::as_str)
         .unwrap_or(&message.from_agent_id)
         .to_owned();
+    if decision == "escalate"
+        && body
+            .get("escalation_depth")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+            >= 5
+    {
+        return super::tool_message(
+            call,
+            "Capability escalation reached its maximum depth of 5; the root must decide or refuse.",
+        );
+    }
     match decision {
         "escalate" => {
             let Some(parent_id) = actor.parent_agent_id.clone() else {
@@ -3503,22 +3616,69 @@ async fn handle_resolve_capability_request(
                         .get("scope")
                         .cloned()
                         .unwrap_or_else(|| serde_json::json!({}));
+                    let now = super::now_ms();
+                    if let Some(tool_id) = capability.strip_prefix("tool:")
+                        && !tools.tool_set.is_enabled(tool_id)
+                    {
+                        return super::tool_message(
+                            call,
+                            format!(
+                                "The root does not hold tool:{tool_id}; the request cannot be granted."
+                            ),
+                        );
+                    }
                     let granted = state
                         .store
                         .grant_autonomous_capability(
-                            root_id,
+                            root_id.clone(),
                             capability.clone(),
                             scope,
-                            super::now_ms(),
+                            now,
                         )
                         .await;
-                    let _ = state
-                        .store
-                        .close_agent_message(message.id.clone(), "closed".into())
-                        .await;
+                    let granted = match granted {
+                        Ok(grant) if capability.starts_with("tool:") => {
+                            match state
+                                .store
+                                .grant_agent_tool_pair(
+                                    requester.clone(),
+                                    root_id.clone(),
+                                    capability.clone(),
+                                    now,
+                                )
+                                .await
+                            {
+                                Ok(pair) => Ok((
+                                    grant,
+                                    pair.iter().map(|row| row.id.clone()).collect::<Vec<_>>(),
+                                )),
+                                Err(error) => Err(error),
+                            }
+                        }
+                        Ok(grant) => Ok((grant, Vec::new())),
+                        Err(error) => Err(error),
+                    };
                     state.workspace_notify.notify_waiters();
                     return match granted {
-                        Ok(grant) => {
+                        Ok((grant, tool_grant_ids)) => {
+                            let (effective_tool_count, removed_tools) =
+                                match effective_tool_summary(state, requester.clone(), tools).await
+                                {
+                                    Ok(summary) => summary,
+                                    Err(error) => {
+                                        return super::tool_message(
+                                            call,
+                                            format!(
+                                                "The grant was saved but effective tools could not be resolved: {}",
+                                                error.0
+                                            ),
+                                        );
+                                    }
+                                };
+                            let _ = state
+                                .store
+                                .close_agent_message(message.id.clone(), "closed".into())
+                                .await;
                             let _ = state
                                 .store
                                 .create_agent_message(
@@ -3527,7 +3687,7 @@ async fn handle_resolve_capability_request(
                                     message.group_id,
                                     message.item_id,
                                     "decision".into(),
-                                    serde_json::json!({"decision":"grant","message_id":message.id,"autonomous":true}).to_string(),
+                                    serde_json::json!({"decision":"grant","message_id":message.id,"autonomous":true,"tool_grant_ids":tool_grant_ids,"effective_tool_count":effective_tool_count,"removed_tools":removed_tools}).to_string(),
                                 )
                                 .await;
                             let _ = state
@@ -3536,12 +3696,12 @@ async fn handle_resolve_capability_request(
                                     requester,
                                     "request".into(),
                                     "Your capability request was granted by the main agent.".into(),
-                                    super::now_ms(),
+                                    now,
                                 )
                                 .await;
                             super::tool_message(
                                 call,
-                                serde_json::json!({"granted":true,"grant_id":grant.id,"capability":capability,"autonomous":true}).to_string(),
+                                serde_json::json!({"granted":true,"grant_id":grant.id,"tool_grant_ids":tool_grant_ids,"capability":capability,"autonomous":true,"effective_tool_count":effective_tool_count,"removed_tools":removed_tools}).to_string(),
                             )
                         }
                         Err(error) => super::tool_message(
@@ -3556,11 +3716,17 @@ async fn handle_resolve_capability_request(
                     "The request is in the root owner queue for review.",
                 );
             };
+            let escalation_depth = body
+                .get("escalation_depth")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+                + 1;
             let forwarded = serde_json::json!({
                 "request_type":"request_capability",
                 "request":body.get("request").cloned().unwrap_or_else(||serde_json::json!({})),
                 "requester_agent_id":requester,
                 "escalated_from":actor.id,
+                "escalation_depth":escalation_depth,
             })
             .to_string();
             match state
@@ -3643,6 +3809,123 @@ async fn handle_resolve_capability_request(
                 .get("scope")
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!({}));
+            if let Some(tool_id) = capability.strip_prefix("tool:") {
+                if !tools.tool_set.is_enabled(tool_id) {
+                    let next_grantor = actor.parent_agent_id.as_deref().unwrap_or("the owner");
+                    return super::tool_message(
+                        call,
+                        format!(
+                            "The immediate parent {} does not hold tool:{tool_id}; escalate to {next_grantor}, the next level that can grant it.",
+                            actor.name
+                        ),
+                    );
+                }
+                if actor.kind == "main" {
+                    if autonomous_root_agent(state, &actor).await.is_none() {
+                        return super::tool_message(
+                            call,
+                            "This root is not autonomous; the tool request remains subject to owner review.",
+                        );
+                    }
+                    if let Err(error) = state
+                        .store
+                        .grant_autonomous_capability(
+                            actor.id.clone(),
+                            capability.to_owned(),
+                            serde_json::json!({}),
+                            super::now_ms(),
+                        )
+                        .await
+                    {
+                        return super::tool_message(
+                            call,
+                            format!("Tool grant refused: {}", error.0),
+                        );
+                    }
+                } else {
+                    let grants = state
+                        .store
+                        .list_agent_grants(actor.id.clone())
+                        .await
+                        .unwrap_or_default();
+                    let has_direct_grant = grants.iter().any(|grant| {
+                        grant.capability == capability
+                            && grant.revoked_at_ms.is_none()
+                            && grant
+                                .expires_at_ms
+                                .is_none_or(|expires| expires > super::now_ms())
+                    });
+                    if !has_direct_grant {
+                        let next_grantor = actor.parent_agent_id.as_deref().unwrap_or("the root");
+                        return super::tool_message(
+                            call,
+                            format!(
+                                "The immediate parent {} has the tool by inheritance but lacks a direct tool grant; escalate to {next_grantor} to establish the requester/parent grants.",
+                                actor.name
+                            ),
+                        );
+                    }
+                }
+                let grants = match state
+                    .store
+                    .grant_agent_tool_pair(
+                        requester.clone(),
+                        actor.id.clone(),
+                        capability.to_owned(),
+                        super::now_ms(),
+                    )
+                    .await
+                {
+                    Ok(grants) => grants,
+                    Err(error) => {
+                        return super::tool_message(
+                            call,
+                            format!("Tool grant refused: {}", error.0),
+                        );
+                    }
+                };
+                let grant_ids = grants
+                    .iter()
+                    .map(|grant| grant.id.clone())
+                    .collect::<Vec<_>>();
+                let _ = state
+                    .store
+                    .close_agent_message(message.id.clone(), "closed".into())
+                    .await;
+                let _ = state.store.create_agent_message(
+                    actor.id.clone(), requester.clone(), message.group_id, message.item_id,
+                    "decision".into(), serde_json::json!({"decision":"grant","grant_ids":grant_ids,"capability":capability}).to_string()
+                ).await;
+                let _ = state
+                    .store
+                    .enqueue_agent_wake(
+                        requester.clone(),
+                        "request".into(),
+                        "Your parent granted the requested tool.".into(),
+                        super::now_ms(),
+                    )
+                    .await;
+                state.workspace_notify.notify_waiters();
+                let (effective_tool_count, removed_tools) = match effective_tool_summary(
+                    state,
+                    requester.clone(),
+                    tools,
+                )
+                .await
+                {
+                    Ok(summary) => summary,
+                    Err(error) => {
+                        return super::tool_message(
+                            call,
+                            format!(
+                                "Tool grants were saved but the effective policy could not be resolved: {}",
+                                error.0
+                            ),
+                        );
+                    }
+                };
+                return super::tool_message(call, serde_json::json!({"granted":true,"grant_ids":grant_ids,"capability":capability,"effective_tool_count":effective_tool_count,"removed_tools":removed_tools}).to_string());
+            }
             let is_mcp =
                 capability.starts_with("mcp_server:") || capability.starts_with("mcp_tool:");
             let owner_configured =
@@ -3855,6 +4138,7 @@ async fn handle_manage_agent(
     state: &AppState,
     run: &eggui_core::RunRecord,
     call: &eggui_core::ToolCallReady,
+    tools: &super::ToolRunState,
 ) -> eggui_integrations::openai::ChatMessage {
     let Some(actor) = run_agent(state, run).await else {
         return super::tool_message(call, "manage_agent requires the root agent identity.");
@@ -3898,6 +4182,44 @@ async fn handle_manage_agent(
             Err(error) => super::tool_message(call, format!("Budget change refused: {}", error.0)),
         };
     }
+    if input.action == "tools" {
+        if input.tools.is_none() && input.tools_mode.is_none() {
+            return super::tool_message(call, "The tools action needs tools or tools_mode.");
+        }
+        let patch = eggui_store::AgentPatch {
+            tools_mode: input.tools_mode,
+            tools: input.tools,
+            ..Default::default()
+        };
+        return match state.store.update_agent(input.agent_id, patch).await {
+            Ok(Some(agent)) => {
+                state.workspace_notify.notify_waiters();
+                let (effective_tool_count, removed_tools) = match effective_tool_summary(
+                    state,
+                    agent.id.clone(),
+                    tools,
+                )
+                .await
+                {
+                    Ok(summary) => summary,
+                    Err(error) => {
+                        return super::tool_message(
+                            call,
+                            format!(
+                                "Tool policy was updated but its effective set could not be resolved: {}",
+                                error.0
+                            ),
+                        );
+                    }
+                };
+                super::tool_message(call, serde_json::json!({"updated":true,"agent":agent,"effective_tool_count":effective_tool_count,"removed_tools":removed_tools}).to_string())
+            }
+            Ok(None) => super::tool_message(call, eggui_store::AGENT_UNKNOWN),
+            Err(error) => {
+                super::tool_message(call, format!("Tool policy update refused: {}", error.0))
+            }
+        };
+    }
     match apply_agent_lifecycle(
         state,
         &input.agent_id,
@@ -3926,6 +4248,7 @@ async fn handle_manage_subagent(
     state: &AppState,
     run: &eggui_core::RunRecord,
     call: &eggui_core::ToolCallReady,
+    tools: &super::ToolRunState,
 ) -> eggui_integrations::openai::ChatMessage {
     let Some(actor) = run_agent(state, run).await else {
         return super::tool_message(call, "manage_subagent requires a lead identity.");
@@ -3973,6 +4296,44 @@ async fn handle_manage_subagent(
             call,
             "A lead may not move an agent outside its own subtree.",
         );
+    }
+    if input.action == "tools" {
+        if input.tools.is_none() && input.tools_mode.is_none() {
+            return super::tool_message(call, "The tools action needs tools or tools_mode.");
+        }
+        let patch = eggui_store::AgentPatch {
+            tools_mode: input.tools_mode,
+            tools: input.tools,
+            ..Default::default()
+        };
+        return match state.store.update_agent(input.agent_id, patch).await {
+            Ok(Some(agent)) => {
+                state.workspace_notify.notify_waiters();
+                let (effective_tool_count, removed_tools) = match effective_tool_summary(
+                    state,
+                    agent.id.clone(),
+                    tools,
+                )
+                .await
+                {
+                    Ok(summary) => summary,
+                    Err(error) => {
+                        return super::tool_message(
+                            call,
+                            format!(
+                                "Tool policy was updated but its effective set could not be resolved: {}",
+                                error.0
+                            ),
+                        );
+                    }
+                };
+                super::tool_message(call, serde_json::json!({"updated":true,"agent":agent,"effective_tool_count":effective_tool_count,"removed_tools":removed_tools}).to_string())
+            }
+            Ok(None) => super::tool_message(call, eggui_store::AGENT_UNKNOWN),
+            Err(error) => {
+                super::tool_message(call, format!("Tool policy update refused: {}", error.0))
+            }
+        };
     }
     match apply_agent_lifecycle(
         state,
@@ -5358,10 +5719,29 @@ mod tests {
         .await
         .unwrap();
         let state = super::super::AppState::new("127.0.0.1:1", providers, store.clone());
-        let context = build_agent_context(&state, &lead, MemoryWriteMode::None).await;
+        let context = build_agent_context(
+            &state,
+            &lead,
+            MemoryWriteMode::None,
+            crate::tools::ToolSet::open()
+                .enabled_ids()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        )
+        .await;
         assert!(context.contains(&note_title));
-        let ephemeral_context =
-            build_agent_context(&state, &ephemeral, MemoryWriteMode::None).await;
+        let ephemeral_context = build_agent_context(
+            &state,
+            &ephemeral,
+            MemoryWriteMode::None,
+            crate::tools::ToolSet::open()
+                .enabled_ids()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        )
+        .await;
         assert!(!ephemeral_context.contains("AGENT MEMORY"));
         assert!(!ephemeral_context.contains(&note_title));
         let bundle = store
@@ -5415,8 +5795,17 @@ mod tests {
             })
             .await
             .unwrap();
-        let context_with_quarantine =
-            build_agent_context(&state, &lead, MemoryWriteMode::None).await;
+        let context_with_quarantine = build_agent_context(
+            &state,
+            &lead,
+            MemoryWriteMode::None,
+            crate::tools::ToolSet::open()
+                .enabled_ids()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        )
+        .await;
         let memory_block = context_with_quarantine
             .split("<<<AGENT MEMORY>>>")
             .nth(1)
@@ -5469,7 +5858,8 @@ mod tests {
                     title: "Context lead".into(),
                     goal: "Read its own budget line".into(),
                     acceptance: "The line states the three facts".into(),
-                    tools: vec![],
+                    tools: Some(vec![]),
+                    tools_mode: Some("restricted".into()),
                     slot_budget: 1,
                     budget_tokens: Some(300_000),
                     budget_percent: None,
@@ -5526,7 +5916,17 @@ mod tests {
         ];
         for (agent, spent) in cases {
             let budget = agent.daily_token_budget;
-            let context = build_agent_context(&state, &agent, MemoryWriteMode::None).await;
+            let context = build_agent_context(
+                &state,
+                &agent,
+                MemoryWriteMode::None,
+                crate::tools::ToolSet::open()
+                    .enabled_ids()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            )
+            .await;
             assert!(
                 context.contains(&format!("Daily token budget: {budget} tokens")),
                 "{} states its own budget: {context}",

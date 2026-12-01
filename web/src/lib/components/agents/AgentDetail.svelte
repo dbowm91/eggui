@@ -5,12 +5,14 @@
   import { formatTokenCount } from '../../bots-state.svelte';
   import AgentBudget from './AgentBudget.svelte';
   import AgentGrants from './AgentGrants.svelte';
+  import AgentTools from './AgentTools.svelte';
   import AgentLifecycle from './AgentLifecycle.svelte';
   import AgentMessages from './AgentMessages.svelte';
   import AgentNotes from './AgentNotes.svelte';
 
   let { detail, tree, viewerAgentId, autonomous }: { detail: AgentDetailRecord; tree: AgentTreeNode[]; viewerAgentId: string; autonomous?: boolean } = $props();
   const agent = $derived(detail.agent);
+  const toolPolicy = $derived((detail as AgentDetailRecord & { tool_policy?: { tools: string[]; removed: { id: string; reason: string }[] } }).tool_policy ?? { tools: [], removed: [] });
 
   function act(input: OwnerLifecycleRequest): Promise<void> {
     if (input.action === 'pause') return agentsState.transitionAgent(agent.id, 'pause');
@@ -40,6 +42,7 @@
 
   <AgentLifecycle {agent} {tree} pending={agentsState.actionPending} onaction={act} />
   <AgentBudget {agent} onchanged={refresh} />
+  <AgentTools {agent} policy={toolPolicy} onchanged={refresh} />
   <AgentGrants agentId={agent.id} />
   <AgentMessages agentId={agent.id} {viewerAgentId} />
   <AgentNotes {agent} {viewerAgentId} />

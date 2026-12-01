@@ -466,7 +466,9 @@ pub const CATALOG: &[ToolSpec] = &[
         description: "List the documents attached to this conversation branch.",
         category: ToolCategory::Attachments,
         capability: CapabilityClass::Read,
-        surfaces: SurfaceMask::CHAT,
+        surfaces: SurfaceMask::CHAT
+            .union(SurfaceMask::BOT)
+            .union(SurfaceMask::AGENT),
         default_enabled: true,
         requirements: &[Requirement::AttachmentsListable],
         managed_by: Some("attachment_tools_enabled"),
@@ -478,7 +480,9 @@ pub const CATALOG: &[ToolSpec] = &[
         description: "Search the extracted text of this branch's documents.",
         category: ToolCategory::Attachments,
         capability: CapabilityClass::Read,
-        surfaces: SurfaceMask::CHAT,
+        surfaces: SurfaceMask::CHAT
+            .union(SurfaceMask::BOT)
+            .union(SurfaceMask::AGENT),
         default_enabled: true,
         requirements: &[Requirement::AttachmentsReadable],
         managed_by: Some("attachment_tools_enabled"),
@@ -490,7 +494,9 @@ pub const CATALOG: &[ToolSpec] = &[
         description: "Read a bounded page range from one extracted document.",
         category: ToolCategory::Attachments,
         capability: CapabilityClass::Read,
-        surfaces: SurfaceMask::CHAT,
+        surfaces: SurfaceMask::CHAT
+            .union(SurfaceMask::BOT)
+            .union(SurfaceMask::AGENT),
         default_enabled: true,
         requirements: &[Requirement::AttachmentsReadable],
         managed_by: Some("attachment_tools_enabled"),
@@ -863,8 +869,10 @@ pub const CATALOG: &[ToolSpec] = &[
         category: ToolCategory::Browser,
         capability: CapabilityClass::Network,
         // Ordinary chat only: never deep research, a scheduled run or a bot.
-        surfaces: SurfaceMask::CHAT,
-        default_enabled: false,
+        surfaces: SurfaceMask::CHAT
+            .union(SurfaceMask::BOT)
+            .union(SurfaceMask::AGENT),
+        default_enabled: true,
         requirements: &[Requirement::BrowserReady],
         managed_by: None,
         family_prefix: None,
@@ -875,8 +883,10 @@ pub const CATALOG: &[ToolSpec] = &[
         description: "Return the browser to the previous history entry.",
         category: ToolCategory::Browser,
         capability: CapabilityClass::Network,
-        surfaces: SurfaceMask::CHAT,
-        default_enabled: false,
+        surfaces: SurfaceMask::CHAT
+            .union(SurfaceMask::BOT)
+            .union(SurfaceMask::AGENT),
+        default_enabled: true,
         requirements: &[Requirement::BrowserReady],
         managed_by: None,
         family_prefix: None,
@@ -887,8 +897,10 @@ pub const CATALOG: &[ToolSpec] = &[
         description: "Read the current page as a bounded accessibility tree with element refs.",
         category: ToolCategory::Browser,
         capability: CapabilityClass::Read,
-        surfaces: SurfaceMask::CHAT,
-        default_enabled: false,
+        surfaces: SurfaceMask::CHAT
+            .union(SurfaceMask::BOT)
+            .union(SurfaceMask::AGENT),
+        default_enabled: true,
         requirements: &[Requirement::BrowserReady],
         managed_by: None,
         family_prefix: None,
@@ -899,8 +911,10 @@ pub const CATALOG: &[ToolSpec] = &[
         description: "Click one element from the current snapshot by its ref.",
         category: ToolCategory::Browser,
         capability: CapabilityClass::Write,
-        surfaces: SurfaceMask::CHAT,
-        default_enabled: false,
+        surfaces: SurfaceMask::CHAT
+            .union(SurfaceMask::BOT)
+            .union(SurfaceMask::AGENT),
+        default_enabled: true,
         requirements: &[Requirement::BrowserReady],
         managed_by: None,
         family_prefix: None,
@@ -911,8 +925,10 @@ pub const CATALOG: &[ToolSpec] = &[
         description: "Type text into one non-password field and optionally submit.",
         category: ToolCategory::Browser,
         capability: CapabilityClass::Write,
-        surfaces: SurfaceMask::CHAT,
-        default_enabled: false,
+        surfaces: SurfaceMask::CHAT
+            .union(SurfaceMask::BOT)
+            .union(SurfaceMask::AGENT),
+        default_enabled: true,
         requirements: &[Requirement::BrowserReady],
         managed_by: None,
         family_prefix: None,
@@ -923,8 +939,10 @@ pub const CATALOG: &[ToolSpec] = &[
         description: "Press one keyboard key, optionally after focusing an element ref.",
         category: ToolCategory::Browser,
         capability: CapabilityClass::Write,
-        surfaces: SurfaceMask::CHAT,
-        default_enabled: false,
+        surfaces: SurfaceMask::CHAT
+            .union(SurfaceMask::BOT)
+            .union(SurfaceMask::AGENT),
+        default_enabled: true,
         requirements: &[Requirement::BrowserReady],
         managed_by: None,
         family_prefix: None,
@@ -935,8 +953,10 @@ pub const CATALOG: &[ToolSpec] = &[
         description: "Wait for a load, a selector or literal text, up to the timeout.",
         category: ToolCategory::Browser,
         capability: CapabilityClass::Read,
-        surfaces: SurfaceMask::CHAT,
-        default_enabled: false,
+        surfaces: SurfaceMask::CHAT
+            .union(SurfaceMask::BOT)
+            .union(SurfaceMask::AGENT),
+        default_enabled: true,
         requirements: &[Requirement::BrowserReady],
         managed_by: None,
         family_prefix: None,
@@ -947,8 +967,10 @@ pub const CATALOG: &[ToolSpec] = &[
         description: "Capture the page as a PNG attachment and Library asset.",
         category: ToolCategory::Browser,
         capability: CapabilityClass::Network,
-        surfaces: SurfaceMask::CHAT,
-        default_enabled: false,
+        surfaces: SurfaceMask::CHAT
+            .union(SurfaceMask::BOT)
+            .union(SurfaceMask::AGENT),
+        default_enabled: true,
         requirements: &[Requirement::BrowserReady],
         managed_by: None,
         family_prefix: None,
@@ -959,8 +981,10 @@ pub const CATALOG: &[ToolSpec] = &[
         description: "Attach one existing conversation attachment to a file input.",
         category: ToolCategory::Browser,
         capability: CapabilityClass::Write,
-        surfaces: SurfaceMask::CHAT,
-        default_enabled: false,
+        surfaces: SurfaceMask::CHAT
+            .union(SurfaceMask::BOT)
+            .union(SurfaceMask::AGENT),
+        default_enabled: true,
         requirements: &[Requirement::BrowserReady],
         managed_by: None,
         family_prefix: None,
