@@ -14,7 +14,7 @@ function node(id: string, name: string, depth: number, children: AgentTreeNode[]
     id, bot_id: depth === 0 ? 'bot-root' : null, kind: depth === 0 ? 'main' : 'lead',
     parent_agent_id: depth ? 'parent' : null, depth, lifetime: 'persistent', state: 'active',
     name, instructions: null, conversation_id: null, folder_id: null, workspace_id: null,
-    model_connection_id: null, model_id: null, slot_budget: 4, daily_token_budget: 900,
+    model_connection_id: null, model_id: null, slot_budget: 4, daily_token_budget: 900, budget_percent: null,
     created_at_ms: 1, updated_at_ms: 3, retired_at_ms: null, archived_at_ms: null,
     superseded_by: null, slots_used: 2, slots_available: 2,
     active_group: { id: 'g1', title: 'Prepare release', state: 'active' },
@@ -70,7 +70,7 @@ describe('agentsState', () => {
     const lead = node('lead', 'Lead', 1);
     const root = node('root', 'Root', 0, [lead]);
     const group = { id: 'g1', lead_agent_id: 'lead', parent_group_id: null, title: 'Group', goal: 'Goal', state: 'active' as const, priority: 1, budget_tokens: 100, spent_tokens: 0, deadline_ms: null, repurposed_from_group_id: null, created_at_ms: 1, updated_at_ms: 2 };
-    const item = { id: 'item-1', group_id: 'g1', parent_item_id: null, title: 'Review result', goal: 'Goal', acceptance: 'Pass', state: 'review' as const, assignee_agent_id: 'producer', budget_tokens: 0, spent_tokens: 0, deadline_ms: null, result_json: null, verification: 'rejected' as const, verified_by_agent_id: null, blocked_reason: 'Retry required', attempts: 1, created_at_ms: 1, updated_at_ms: 2, verified_at_ms: null, waived_by_owner: false };
+    const item = { id: 'item-1', group_id: 'g1', parent_item_id: null, title: 'Review result', goal: 'Goal', acceptance: 'Pass', state: 'review' as const, assignee_agent_id: 'producer', budget_tokens: 0, budget_percent: null, spent_tokens: 0, deadline_ms: null, result_json: null, verification: 'rejected' as const, verified_by_agent_id: null, blocked_reason: 'Retry required', attempts: 1, created_at_ms: 1, updated_at_ms: 2, verified_at_ms: null, waived_by_owner: false };
     const groupDetail: TaskGroupDetail = { group, items: [item], events: [], rollup: { total_items: 1, done_items: 0, blocked_items: 0, active_items: 0, spent_tokens: 0, budget_tokens: 100 } };
     const row: OwnerQueueItem = { id: 'item-1', kind: 'work_review', group_id: 'g1', group_title: 'Group', item_id: 'item-1', agent_id: 'producer', reason: 'Retry required', created_at_ms: 2 };
     vi.mocked(agentTree).mockResolvedValue([root]);

@@ -1742,6 +1742,9 @@ pub struct AgentRecord {
     pub model_id: Option<String>,
     pub slot_budget: f64,
     pub daily_token_budget: f64,
+    #[serde(default)]
+    #[schemars(required)]
+    pub budget_percent: Option<f64>,
     pub created_at_ms: f64,
     pub updated_at_ms: f64,
     #[serde(default)]
@@ -2341,6 +2344,9 @@ pub struct AgentTreeNode {
     pub model_id: Option<String>,
     pub slot_budget: f64,
     pub daily_token_budget: f64,
+    #[serde(default)]
+    #[schemars(required)]
+    pub budget_percent: Option<f64>,
     pub created_at_ms: f64,
     pub updated_at_ms: f64,
     #[serde(default)]
@@ -2656,6 +2662,9 @@ pub struct TaskItemRecord {
     #[schemars(required)]
     pub assignee_agent_id: Option<String>,
     pub budget_tokens: f64,
+    #[serde(default)]
+    #[schemars(required)]
+    pub budget_percent: Option<f64>,
     pub spent_tokens: f64,
     #[serde(default)]
     #[schemars(required)]
@@ -2889,6 +2898,8 @@ pub struct OwnerLifecycleRequest {
     pub new_goal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_percent: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot_budget: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

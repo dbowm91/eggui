@@ -952,11 +952,11 @@ export interface AgentTreeNode {
   archived_at_ms: number | null;
   blockers?: string[] | null;
   bot_id: string | null;
+  budget_percent: number | null;
   children: AgentTreeNode[];
   conversation_id: string | null;
   created_at_ms: number;
   daily_token_budget: number;
-  budget_percent?: number | null;
   depth: number;
   folder_id: string | null;
   id: string;
@@ -1037,10 +1037,10 @@ export interface AgentRecord {
   archived_at_ms: number | null;
   blockers?: string[] | null;
   bot_id: string | null;
+  budget_percent: number | null;
   conversation_id: string | null;
   created_at_ms: number;
   daily_token_budget: number;
-  budget_percent?: number | null;
   depth: number;
   folder_id: string | null;
   id: string;
@@ -1070,8 +1070,8 @@ export interface TaskItemRecord {
   assignee_agent_id: string | null;
   attempts: number;
   blocked_reason: string | null;
+  budget_percent: number | null;
   budget_tokens: number;
-  budget_percent?: number | null;
   created_at_ms: number;
   deadline_ms: number | null;
   goal: string;

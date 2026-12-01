@@ -752,6 +752,14 @@
             "null"
           ]
         },
+        "budget_percent": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "conversation_id": {
           "default": null,
           "type": [
@@ -766,14 +774,6 @@
         "daily_token_budget": {
           "format": "double",
           "type": "number"
-        },
-        "budget_percent": {
-          "default": null,
-          "format": "double",
-          "type": [
-            "number",
-            "null"
-          ]
         },
         "depth": {
           "format": "double",
@@ -891,6 +891,7 @@
         "model_id",
         "slot_budget",
         "daily_token_budget",
+        "budget_percent",
         "created_at_ms",
         "updated_at_ms",
         "retired_at_ms",
@@ -1223,6 +1224,14 @@
             "null"
           ]
         },
+        "budget_percent": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "children": {
           "items": {
             "$ref": "#/$defs/AgentTreeNode"
@@ -1243,14 +1252,6 @@
         "daily_token_budget": {
           "format": "double",
           "type": "number"
-        },
-        "budget_percent": {
-          "default": null,
-          "format": "double",
-          "type": [
-            "number",
-            "null"
-          ]
         },
         "depth": {
           "format": "double",
@@ -1380,6 +1381,7 @@
         "model_id",
         "slot_budget",
         "daily_token_budget",
+        "budget_percent",
         "created_at_ms",
         "updated_at_ms",
         "retired_at_ms",
@@ -13198,10 +13200,6 @@
             "null"
           ]
         },
-        "budget_tokens": {
-          "format": "double",
-          "type": "number"
-        },
         "budget_percent": {
           "default": null,
           "format": "double",
@@ -13209,6 +13207,10 @@
             "number",
             "null"
           ]
+        },
+        "budget_tokens": {
+          "format": "double",
+          "type": "number"
         },
         "created_at_ms": {
           "format": "double",
@@ -13291,6 +13293,7 @@
         "state",
         "assignee_agent_id",
         "budget_tokens",
+        "budget_percent",
         "spent_tokens",
         "deadline_ms",
         "result_json",
