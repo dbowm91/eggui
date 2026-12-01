@@ -392,6 +392,7 @@ struct AgentDetail {
     groups: Vec<eggui_store::TaskGroupRecord>,
     tool_policy: serde_json::Value,
     workspace: AgentWorkspaceDetail,
+    delegation_refusals: Vec<eggui_store::AgentDelegationRefusal>,
 }
 pub(crate) async fn get_agent(
     State(state): State<AppState>,
@@ -467,11 +468,20 @@ pub(crate) async fn get_agent(
         Ok(policy) => serde_json::json!({"tools": policy.tools, "removed": policy.removed}),
         Err(error) => return agent_error(error),
     };
+    let delegation_refusals = match state
+        .store
+        .recent_agent_delegation_refusals(agent.agent.id.clone(), 3)
+        .await
+    {
+        Ok(refusals) => refusals,
+        Err(error) => return agent_error(error),
+    };
     Json(AgentDetail {
         agent,
         groups,
         tool_policy,
         workspace,
+        delegation_refusals,
     })
     .into_response()
 }

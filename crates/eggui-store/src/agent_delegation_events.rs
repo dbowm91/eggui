@@ -5,7 +5,7 @@ use rusqlite::params;
 use super::{Store, StoreError};
 
 /// A budget refusal written by the delegation transaction.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AgentDelegationRefusal {
     pub requested_title: String,
     pub reason_code: String,

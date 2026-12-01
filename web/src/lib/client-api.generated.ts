@@ -935,7 +935,9 @@ export interface AgentAuditEntry {
  */
 export interface AgentDetail {
   agent: AgentTreeNode;
+  delegation_refusals: AgentDelegationRefusalRecord[];
   groups: TaskGroupRecord[];
+  tool_policy: AgentToolPolicy;
   workspace: AgentWorkspaceDetail;
   [k: string]: unknown;
 }
@@ -976,10 +978,23 @@ export interface AgentTreeNode {
   spent_tokens_today?: number | null;
   state: AgentState;
   superseded_by: string | null;
+  tools: string[];
+  tools_mode: string;
   unread_count?: number | null;
   updated_at_ms: number;
   workspace_id: string | null;
   workspace_mode: string;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "AgentDelegationRefusalRecord".
+ */
+export interface AgentDelegationRefusalRecord {
+  created_at_ms: number;
+  detail: string;
+  reason_code: string;
+  requested_title: string;
   [k: string]: unknown;
 }
 /**
@@ -1000,6 +1015,24 @@ export interface TaskGroupRecord {
   state: TaskGroupState;
   title: string;
   updated_at_ms: number;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "AgentToolPolicy".
+ */
+export interface AgentToolPolicy {
+  removed: AgentToolRemoval[];
+  tools: string[];
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "AgentToolRemoval".
+ */
+export interface AgentToolRemoval {
+  id: string;
+  reason: string;
   [k: string]: unknown;
 }
 /**
@@ -1069,9 +1102,12 @@ export interface AgentRecord {
   spent_tokens_today?: number | null;
   state: AgentState;
   superseded_by: string | null;
+  tools: string[];
+  tools_mode: string;
   unread_count?: number | null;
   updated_at_ms: number;
   workspace_id: string | null;
+  workspace_mode: string;
   [k: string]: unknown;
 }
 /**

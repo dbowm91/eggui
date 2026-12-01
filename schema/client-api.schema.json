@@ -138,16 +138,49 @@
       ],
       "type": "object"
     },
+    "AgentDelegationRefusalRecord": {
+      "properties": {
+        "created_at_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "reason_code": {
+          "type": "string"
+        },
+        "requested_title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "requested_title",
+        "reason_code",
+        "detail",
+        "created_at_ms"
+      ],
+      "type": "object"
+    },
     "AgentDetail": {
       "properties": {
         "agent": {
           "$ref": "#/$defs/AgentTreeNode"
+        },
+        "delegation_refusals": {
+          "items": {
+            "$ref": "#/$defs/AgentDelegationRefusalRecord"
+          },
+          "type": "array"
         },
         "groups": {
           "items": {
             "$ref": "#/$defs/TaskGroupRecord"
           },
           "type": "array"
+        },
+        "tool_policy": {
+          "$ref": "#/$defs/AgentToolPolicy"
         },
         "workspace": {
           "$ref": "#/$defs/AgentWorkspaceDetail"
@@ -156,7 +189,9 @@
       "required": [
         "agent",
         "groups",
-        "workspace"
+        "workspace",
+        "tool_policy",
+        "delegation_refusals"
       ],
       "type": "object"
     },
@@ -859,6 +894,15 @@
             "null"
           ]
         },
+        "tools": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tools_mode": {
+          "type": "string"
+        },
         "unread_count": {
           "format": "double",
           "type": [
@@ -876,6 +920,9 @@
             "string",
             "null"
           ]
+        },
+        "workspace_mode": {
+          "type": "string"
         }
       },
       "required": [
@@ -900,7 +947,10 @@
         "updated_at_ms",
         "retired_at_ms",
         "archived_at_ms",
-        "superseded_by"
+        "superseded_by",
+        "workspace_mode",
+        "tools",
+        "tools_mode"
       ],
       "type": "object"
     },
@@ -1179,6 +1229,42 @@
       ],
       "type": "object"
     },
+    "AgentToolPolicy": {
+      "properties": {
+        "removed": {
+          "items": {
+            "$ref": "#/$defs/AgentToolRemoval"
+          },
+          "type": "array"
+        },
+        "tools": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "tools",
+        "removed"
+      ],
+      "type": "object"
+    },
+    "AgentToolRemoval": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "reason"
+      ],
+      "type": "object"
+    },
     "AgentTreeNode": {
       "properties": {
         "active_group": {
@@ -1349,6 +1435,15 @@
             "null"
           ]
         },
+        "tools": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tools_mode": {
+          "type": "string"
+        },
         "unread_count": {
           "format": "double",
           "type": [
@@ -1399,7 +1494,9 @@
         "slots_available",
         "active_group",
         "last_activity_at_ms",
-        "children"
+        "children",
+        "tools",
+        "tools_mode"
       ],
       "type": "object"
     },

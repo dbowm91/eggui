@@ -12,7 +12,7 @@ import GroupBoard from './GroupBoard.svelte';
 const lead: AgentTreeNode = {
   id: 'lead', bot_id: null, kind: 'lead', parent_agent_id: 'root', depth: 1, lifetime: 'persistent', state: 'active',
   name: 'Lead', instructions: null, conversation_id: null, folder_id: null, workspace_id: null,
-  model_connection_id: null, model_id: null, slot_budget: 2, daily_token_budget: 1000, budget_percent: null, workspace_mode: 'share', created_at_ms: 1, updated_at_ms: 1,
+  model_connection_id: null, model_id: null, slot_budget: 2, daily_token_budget: 1000, budget_percent: null, workspace_mode: 'share', tools: [], tools_mode: 'restricted', created_at_ms: 1, updated_at_ms: 1,
   retired_at_ms: null, archived_at_ms: null, superseded_by: null, slots_used: 0, slots_available: 2,
   active_group: { id: 'group-1', title: 'Audit the tree', state: 'active' }, last_activity_at_ms: 1, children: []
 };

@@ -14,7 +14,7 @@
   let { detail, tree, viewerAgentId, autonomous }: { detail: AgentDetailRecord; tree: AgentTreeNode[]; viewerAgentId: string; autonomous?: boolean } = $props();
   const agent = $derived(detail.agent);
   const workspace = $derived(detail.workspace);
-  const toolPolicy = $derived((detail as AgentDetailRecord & { tool_policy?: { tools: string[]; removed: { id: string; reason: string }[] } }).tool_policy ?? { tools: [], removed: [] });
+  const toolPolicy = $derived(detail.tool_policy);
 
   function openWorkspace(event: MouseEvent): void {
     const trigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
@@ -57,6 +57,22 @@
     </dl>
     <button type="button" onclick={openWorkspace}>{workspace.id ? 'Manage workspace' : 'Open workspace manager'}</button>
   </section>
+
+  {#if detail.delegation_refusals.length > 0}
+    <section class="agent-refusals" aria-labelledby="agent-refusals-heading">
+      <h3 id="agent-refusals-heading">Recent delegation refusals</h3>
+      <p class="agent-refusals-note">A refusal is not a dead end. Retry with a larger share, or escalate to the level that can fund it, rather than dropping the item.</p>
+      <ol>
+        {#each detail.delegation_refusals as refusal}
+          <li>
+            <span class="refusal-title">{refusal.requested_title}</span>
+            <span class="refusal-reason">{refusal.reason_code}</span>
+            <span class="refusal-detail">{refusal.detail}</span>
+          </li>
+        {/each}
+      </ol>
+    </section>
+  {/if}
 
   <AgentLifecycle {agent} {tree} pending={agentsState.actionPending} onaction={act} />
   <AgentBudget {agent} onchanged={refresh} />

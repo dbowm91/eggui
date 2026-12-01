@@ -1762,6 +1762,9 @@ pub struct AgentRecord {
     pub spent_tokens_today: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blockers: Option<Vec<String>>,
+    pub workspace_mode: String,
+    pub tools: Vec<String>,
+    pub tools_mode: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2372,6 +2375,28 @@ pub struct AgentTreeNode {
     pub active_group: Option<ActiveAgentGroup>,
     pub last_activity_at_ms: f64,
     pub children: Vec<AgentTreeNode>,
+    pub tools: Vec<String>,
+    pub tools_mode: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentToolRemoval {
+    pub id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentToolPolicy {
+    pub tools: Vec<String>,
+    pub removed: Vec<AgentToolRemoval>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentDelegationRefusalRecord {
+    pub requested_title: String,
+    pub reason_code: String,
+    pub detail: String,
+    pub created_at_ms: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2393,6 +2418,8 @@ pub struct AgentDetail {
     pub agent: AgentTreeNode,
     pub groups: Vec<TaskGroupRecord>,
     pub workspace: AgentWorkspaceDetail,
+    pub tool_policy: AgentToolPolicy,
+    pub delegation_refusals: Vec<AgentDelegationRefusalRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

@@ -17,7 +17,7 @@ function node(id: string, name: string, depth: number, children: AgentTreeNode[]
     id, bot_id: depth === 0 ? 'bot-root' : null, kind: depth === 0 ? 'main' : 'lead',
     parent_agent_id: depth ? 'parent' : null, depth, lifetime: 'persistent', state: 'active',
     name, instructions: null, conversation_id: null, folder_id: null, workspace_id: null,
-    model_connection_id: null, model_id: null, slot_budget: 3, daily_token_budget: 1200, budget_percent: null, workspace_mode: 'share',
+    model_connection_id: null, model_id: null, slot_budget: 3, daily_token_budget: 1200, budget_percent: null, workspace_mode: 'share', tools: [], tools_mode: 'restricted',
     created_at_ms: 1, updated_at_ms: 10, retired_at_ms: null, archived_at_ms: null,
     superseded_by: null, slots_used: depth ? 0 : 2, slots_available: depth ? 1 : 1,
     active_group: { id: 'g1', title: 'Prepare release', state: 'active' },
@@ -122,7 +122,8 @@ describe('AgentsPage', () => {
     vi.mocked(api.getAgent).mockResolvedValue({
       agent,
       groups: [{ id: 'g1', lead_agent_id: 'lead', parent_group_id: null, title: 'Active group', goal: 'Ship it', state: 'active', priority: 2, budget_tokens: 0, spent_tokens: 0, deadline_ms: null, repurposed_from_group_id: null, created_at_ms: 1, updated_at_ms: 2 }],
-      workspace: { mode: 'own', id: 'workspace-1', title: 'Release tree', state: 'stopped' }
+      workspace: { mode: 'own', id: 'workspace-1', title: 'Release tree', state: 'stopped' },
+      tool_policy: { tools: [], removed: [] }, delegation_refusals: [],
     });
     render(AgentsPage, { props: { agentId: 'lead' } });
     expect(await screen.findByRole('heading', { name: 'Lead detail' })).toBeTruthy();
@@ -139,6 +140,29 @@ describe('AgentsPage', () => {
     expect(screen.getByText('First task')).toBeTruthy();
     expect(screen.getByText('Conversation summary')).toBeTruthy();
     expect(api.getAgentMemory).toHaveBeenCalledWith('lead', 'lead');
+  });
+
+  it('shows recent delegation refusals with their reason code and shortfall', async () => {
+    const agent = node('lead', 'Lead detail', 1);
+    vi.mocked(api.getAgent).mockResolvedValue({
+      agent,
+      groups: [],
+      workspace: { mode: 'own', id: 'workspace-1', title: 'Release tree', state: 'stopped' },
+      tool_policy: { tools: [], removed: [] },
+      delegation_refusals: [
+        { requested_title: 'Migrate the schema', reason_code: 'budget_over_allowance', detail: 'The request needs 400000 tokens; the remaining allowance is 250000.', created_at_ms: 3 },
+        { requested_title: 'Audit the tree', reason_code: 'budget_floor', detail: 'A child budget must clear the 250000 floor.', created_at_ms: 2 }
+      ]
+    });
+    render(AgentsPage, { props: { agentId: 'lead' } });
+    const heading = await screen.findByRole('heading', { name: 'Recent delegation refusals' });
+    const items = heading.closest('section')?.querySelectorAll('li') ?? [];
+    expect(items).toHaveLength(2);
+    expect(items[0].textContent).toContain('Migrate the schema');
+    expect(items[0].textContent).toContain('budget_over_allowance');
+    expect(items[0].textContent).toContain('remaining allowance is 250000');
+    expect(items[1].textContent).toContain('Audit the tree');
+    expect(items[1].textContent).toContain('budget_floor');
   });
 
   it('lists a retired bot once and restores it from the agents tab', async () => {
