@@ -45,7 +45,7 @@ const OUTCOME_REASON_CHARS: usize = 120;
 /// It makes no claim about a write path: the run's final tool set is only
 /// known at dispatch, so a provisional brief must not name a tool that may
 /// not be present, and must not deny one that may be.
-const BASE_RULE: &str = "Do only what is due now. Then call bot_schedule_wake to schedule the next wake, or stop if there is nothing left to do.";
+const BASE_RULE: &str = "Do only what is due now. Then call bot_schedule_wake to schedule the next wake, or stop if there is nothing left to do. Delegate multi-step tasks by default and do a genuinely one-step task inline. You are the only owner-facing agent: tell the owner what you handed off and to whom. Supervise from live stored task state, and never claim work is running without a live item. Ask upward for a larger budget or needed tool access; retry a budget refusal with a larger share or escalate rather than dropping the line.";
 
 /// The closing rule for a resolved mode. It names only the write tool this
 /// run actually holds.
@@ -469,6 +469,54 @@ mod tests {
         assert!(brief.contains("The nightly task finished."));
         assert!(brief.contains("Remaining token budget today: 123456 tokens."));
         assert!(brief.contains("Do only what is due now."));
+        assert!(brief.contains("Delegate multi-step tasks by default"));
+        assert!(brief.contains("You are the only owner-facing agent"));
+        assert!(brief.contains("Supervise from live stored task state"));
+        assert!(brief.contains("Ask upward for a larger budget or needed tool access"));
+    }
+
+    #[tokio::test]
+    async fn wake_brief_shows_recent_budget_refusal_and_shortfall() {
+        let (_directory, state) = test_state().await;
+        let bot = state
+            .store
+            .create_bot(Some("Refusal brief".into()))
+            .await
+            .unwrap();
+        let root = state
+            .store
+            .get_agent_for_conversation(bot.conversation_id.clone())
+            .await
+            .unwrap()
+            .expect("bot root agent");
+        let connection = rusqlite::Connection::open(state.store.path()).unwrap();
+        connection
+            .execute(
+                "INSERT INTO agent_delegation_events(id,parent_agent_id,requested_kind,requested_title,budget_percent,resolved_budget,reason_code,detail,created_at_ms) VALUES('refusal-brief',?1,'lead','Second release task',NULL,100000,'budget_floor','resolved budget 100000 has a shortfall of 150000 tokens below the 250000-token floor; parent allowance is 500000 tokens; request_key=private-key',1)",
+                rusqlite::params![root.id],
+            )
+            .unwrap();
+        drop(connection);
+
+        let current = wake(
+            "wake-refusal",
+            "queued",
+            "standing",
+            "Continue the release.",
+        );
+        let (brief, _) = build_bot_brief(
+            &state,
+            &bot,
+            &current,
+            500_000,
+            std::slice::from_ref(&current),
+        )
+        .await;
+        assert!(brief.contains("## Recent delegation refusals"));
+        assert!(brief.contains("Second release task"));
+        assert!(brief.contains("budget_floor"));
+        assert!(brief.contains("shortfall of 150000 tokens"));
+        assert!(!brief.contains("private-key"));
     }
 
     #[tokio::test]
