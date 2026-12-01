@@ -3,7 +3,7 @@
 Status: **accepted direction**, 2026-11-19, revision 3.
 [ADR-0025](../adrs/ADR-0025-agent-hierarchy-slot-budgets-and-delegated-work.md)
 through [ADR-0028](../adrs/ADR-0028-portable-export-format-8.md) are accepted.
-A001–A008 are implemented and carry their own closure records under `plans/closure/autonomy/`; the autonomy line is implemented end to end. Each closure record states plainly what is proven and what is not — A004 now proves the full model-driven verification cycle in a browser and still leaves the cut flow unproven, A005 defers the dense channel behind the M004 gate, A006/A007 note the live and browser gates they did not run, and A008 descopes three acceptance items because schema 44 cannot persist an ownerless subtree or a conversation-level group link; an imported tree is faithful or refused.
+A001–A008 are implemented and carry their own closure records under `plans/closure/autonomy/`; the autonomy line is implemented end to end. A009, A010 and A011 followed under ADR-0036 and are implemented and **closed** at schema 57–59, so the 2026-11-30 delegation line is complete as well. Each closure record states plainly what is proven and what is not — A004 now proves the full model-driven verification cycle in a browser and still leaves the cut flow unproven, A005 defers the dense channel behind the M004 gate, A006/A007 note the live and browser gates they did not run, and A008 descopes three acceptance items because schema 44 cannot persist an ownerless subtree or a conversation-level group link; an imported tree is faithful or refused.
 
 ## Final line gates
 
@@ -431,27 +431,30 @@ schema). [Closure](../closure/autonomy/008-status.md). Agents at any
 depth, groups, items, events, messages, notes, blackboard and memory travel;
 imported agents restore paused; grants and usage stay local.
 
-**A009 — Delegation budgets** (ready; metering; schema 57). **Ready** under
+**A009 — Delegation budgets** (implemented; metering; schema 57). **Closed** under
 [ADR-0036](../adrs/ADR-0036-delegated-agent-budgets-tools-and-workspaces.md),
 accepted on 2026-11-30 by owner direction. A delegated budget becomes a share of the
 parent remaining allowance with a floor, so a parent states a share of what it has
 instead of guessing an absolute. Every agent context states budget, spent and remaining, a child asks
 upward and the nearest ancestor able to fund it answers, and exhaustion blocks an
-item instead of failing it. See [the A009 plan](../implementation/autonomy/009-delegation-budgets.md).
+item instead of failing it. See [the A009 plan](../implementation/autonomy/009-delegation-budgets.md) and its
+[closure record](../closure/autonomy/009-status.md).
 
-**A010 — Tool access and capability escalation** (blocked; tools; schema 58).
-**Blocked on A009.** Tool access inherits from the parent by default;
+**A010 — Tool access and capability escalation** (implemented; tools; schema 58).
+**Closed**; A009 landed first. Tool access inherits from the parent by default;
 an explicit list still restricts; `tool:` grants become effective at dispatch; and
 the attachment reads and browser tools join the bot and agent surfaces, while
 `ask_question`, `notify_owner`, `memory_manage` and `set_bot_*` stay root-only. See
-[the A010 plan](../implementation/autonomy/010-tool-access-and-capability-escalation.md).
+[the A010 plan](../implementation/autonomy/010-tool-access-and-capability-escalation.md)
+and its [closure record](../closure/autonomy/010-status.md).
 
-**A011 — Agent workspaces** (proposed; coding; schema 59). **Blocked on A009 and
-A010.** A delegated agent gets its own conversation-bound workspace by
+**A011 — Agent workspaces** (implemented; coding; schema 59). **Closed**; A009 and
+A010 landed first. A delegated agent gets its own conversation-bound workspace by
 default, allocated by the harness rather than by a model tool call, with `own`,
 `share` and `none` for the parent to override and a dispatch preference for the
 agent binding over the conversation lookup. See
-[the A011 plan](../implementation/autonomy/011-agent-workspaces.md).
+[the A011 plan](../implementation/autonomy/011-agent-workspaces.md) and its
+[closure record](../closure/autonomy/011-status.md).
 
 The three are the corrective to the 2026-11-30 delegation review: 84% of the tree
 token spend happened in the root that was supposed to be managing, six of eight
