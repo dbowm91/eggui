@@ -18407,7 +18407,9 @@ mod tests {
                 "slots_available": 20,
                 "active_group": null,
                 "last_activity_at_ms": agent.last_activity_at_ms,
-                "children": []
+                "children": [],
+                "tools": [],
+                "tools_mode": "restricted"
             }]),
             "agent tree JSON"
         );

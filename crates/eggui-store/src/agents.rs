@@ -1398,11 +1398,15 @@ impl Store {
                 if policy.lifetime == "ephemeral" && effective.remove("memory_search") {
                     removed.insert("memory_search".into(), "ephemeral agents cannot search persistent memory".into());
                 }
+                // ADR-0036 D5: restoring a withheld tool needs the grant on this
+                // agent and on its immediate parent, written together when the
+                // parent approves. Requiring a row on every ancestor would demand
+                // a grant for a tool each of them already holds by inheritance,
+                // which is exactly what the decision records as unimplementable.
                 for tool in &resolved_catalog {
-                    let granted_by_entire_chain = chain[..=index]
-                        .iter()
-                        .all(|ancestor| ancestor.grants.contains(tool));
-                    if granted_by_entire_chain
+                    let granted_here_and_by_parent =
+                        policy.grants.contains(tool) && chain[index - 1].grants.contains(tool);
+                    if granted_here_and_by_parent
                         && !is_owner_facing_tool(tool)
                         && !(policy.lifetime == "ephemeral" && tool == "memory_search")
                     {
@@ -3183,7 +3187,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tool_grants_restore_restricted_access_only_across_the_full_chain() {
+    async fn tool_grants_restore_a_tool_for_the_agent_and_its_immediate_parent() {
         let (_dir, store) = setup().await;
         let bot = store
             .create_bot(Some("Tool grant root".into()))
@@ -3205,9 +3209,9 @@ mod tests {
         let mut withheld = delegation_request(
             "lead",
             "Withheld lead",
-            Some(1_000_000),
+            Some(2_000_000),
             None,
-            1,
+            2,
             "tool-grant-lead",
         );
         withheld.tools = Some(Vec::new());
@@ -3239,42 +3243,66 @@ mod tests {
                 .is_empty()
         );
 
+        let sibling = store
+            .delegate_agent(
+                lead.agent_id.clone(),
+                delegation_request(
+                    "subagent",
+                    "Sibling child",
+                    Some(500_000),
+                    None,
+                    0,
+                    "tool-grant-sibling",
+                ),
+                catalog.clone(),
+            )
+            .await
+            .unwrap();
+
         let capability = "tool:workspace_exec".to_owned();
         let grants = store
             .grant_agent_tool_pair(
                 child.agent_id.clone(),
                 root.id.clone(),
-                capability.clone(),
+                capability,
                 1_900_000_000_000,
             )
             .await
             .unwrap();
-        assert_eq!(grants.len(), 2);
-        assert!(
+        assert_eq!(
+            grants.len(),
+            2,
+            "one row for the requester and one for its immediate parent"
+        );
+        // ADR-0036 D5: the pair is sufficient. The ancestor rows D5 rejects are
+        // what would make escalation unimplementable, because a root holds a tool
+        // by inheritance and would never carry a grant row for it.
+        assert_eq!(
             store
                 .effective_agent_tools(child.agent_id.clone(), catalog.clone())
                 .await
                 .unwrap()
-                .tools
-                .is_empty(),
-            "lead and child grants cannot bypass the missing root grant"
+                .tools,
+            ["workspace_exec"],
+            "a grant on the agent and its immediate parent restores the tool"
         );
-        store
-            .grant_autonomous_capability(
-                root.id,
-                capability,
-                serde_json::json!({}),
-                1_900_000_000_001,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
+        assert!(
             store
-                .effective_agent_tools(child.agent_id, catalog)
+                .effective_agent_tools(sibling.agent_id, catalog.clone())
                 .await
                 .unwrap()
-                .tools,
-            ["workspace_exec"]
+                .tools
+                .is_empty(),
+            "the grant restores one agent, not the whole subtree"
+        );
+        assert!(
+            store
+                .effective_agent_tools(lead.agent_id, catalog)
+                .await
+                .unwrap()
+                .tools
+                .is_empty(),
+            "the restricted lead keeps its own empty set; its row exists only to pass the tool down"
         );
     }
 
