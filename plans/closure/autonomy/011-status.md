@@ -1,7 +1,7 @@
 # A011 — closure record
 
 Status: **closed**, with the real VM boot run on 2026-12-01 and its latencies recorded
-below.
+below, and the live database migrated from schema 56 to 60 the same day.
 
 Implementation commit `e3e05cd`, merged into `dbba8ab`, preceded by `c2912d2` which
 repaired the client contract A009 had hand-edited, and followed by `d2ee0a0` which
@@ -166,13 +166,32 @@ persistent helper started with `start`, which is mutually exclusive with
 ## Migration rehearsal on real data
 
 A copy of the live database was taken to `/tmp/a011-rehearsal/eggui.sqlite3`; the live
-file was never opened for writing, and it still reports `user_version = 56` with its 10
-agents after the rehearsal. Before: schema 56, 10 agents, all 10 bound to the single
+file was not opened for writing during the rehearsal and still reported
+`user_version = 56` with its 10 agents at that point. It was migrated separately
+afterwards — see the end of this section. Before: schema 56, 10 agents, all 10 bound to the single
 shared workspace id `181ce5df-b250-4137-854a-5cdb937bcb5f`. Migrations 0057-0060 were
 applied in order. After: `user_version = 60`, `PRAGMA integrity_check` = `ok`, all 10
 agents at `workspace_mode = share`, 10 still bound, and the per-agent
 `id:workspace_id` listing is byte-identical to the before state. Migration 59 therefore
 rewrites no row and rebinds no agent, which is what section 10 claims.
+
+**The real database was then migrated, with owner authorization, on 2026-12-01.** The
+live file had stayed at 56 while the closed code expected 60, and a stale server built
+before this plan held it open, so the sequence was: build the current binary, take an
+archive with `eggui backup` (the online-backup API, consistent while the server is
+running), record the pre-state, stop the server, and start the rebuilt one — whose
+`Store::open` runs `initialize` (`crates/eggui-store/src/lib.rs:14050`) before it binds.
+
+The result matched the rehearsal exactly. `user_version` 60, `PRAGMA integrity_check`
+`ok`, and 10 agents, 1 bot, 379 messages and 19 coding workspaces all still present;
+all 10 agents at `workspace_mode = share`; the `id:workspace_id` listing byte-identical
+to the pre-migration file. The four migrations added exactly what they declare —
+`budget_percent` on `agents` and `task_items` and the `agent_delegation_events` table
+with its index (0057), `agents.tools_mode` (0058), `agents.workspace_mode` (0059) and
+three `bots.wake_*` columns (0060) — and `/api/v1/agents` now serves
+`workspace_mode: "share"`, `tools: []`, `tools_mode: "restricted"` and
+`budget_percent: null` for the root agent. The pre-migration archive is at
+`/tmp/eggui-migrate/pre-migration-20261201-0515.tar.gz`.
 
 ## Deviations recorded
 
@@ -210,8 +229,9 @@ rewrites no row and rebinds no agent, which is what section 10 claims.
   own to call `workspace_exec` — the test calls the same supervisor entry point
   directly. Whether a model picks the tool, and whether its arguments survive
   validation, is covered by the tool-catalogue tests rather than by this run. The run
-  also used a throwaway data directory with the installed runtime, so the live database
-  and the running dev server were never involved and no owner-visible state changed.
+  also used a throwaway data directory with the installed runtime, so that run did not
+touch the live database and no owner-visible state changed; migrating the real database
+was a separate, authorized action recorded under the migration section.
 - A root agent reads `workspace_mode = share`, which is accurate (a root owns no
   separate tree) but reads oddly in the detail block next to the workspace title. Not
   changed here.
