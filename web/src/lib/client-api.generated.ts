@@ -936,6 +936,7 @@ export interface AgentAuditEntry {
 export interface AgentDetail {
   agent: AgentTreeNode;
   groups: TaskGroupRecord[];
+  workspace: AgentWorkspaceDetail;
   [k: string]: unknown;
 }
 /**
@@ -978,6 +979,7 @@ export interface AgentTreeNode {
   unread_count?: number | null;
   updated_at_ms: number;
   workspace_id: string | null;
+  workspace_mode: string;
   [k: string]: unknown;
 }
 /**
@@ -998,6 +1000,17 @@ export interface TaskGroupRecord {
   state: TaskGroupState;
   title: string;
   updated_at_ms: number;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "AgentWorkspaceDetail".
+ */
+export interface AgentWorkspaceDetail {
+  id: string | null;
+  mode: string;
+  state: string | null;
+  title: string | null;
   [k: string]: unknown;
 }
 /**

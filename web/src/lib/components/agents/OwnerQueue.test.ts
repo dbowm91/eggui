@@ -13,7 +13,7 @@ import OwnerQueue from './OwnerQueue.svelte';
 const root: AgentTreeNode = {
   id: 'root', bot_id: 'bot', kind: 'main', parent_agent_id: null, depth: 0, lifetime: 'persistent', state: 'active',
   name: 'Root', instructions: null, conversation_id: 'conversation', folder_id: null, workspace_id: null,
-  model_connection_id: null, model_id: null, slot_budget: 2, daily_token_budget: 1000, budget_percent: null, created_at_ms: 1, updated_at_ms: 1,
+  model_connection_id: null, model_id: null, slot_budget: 2, daily_token_budget: 1000, budget_percent: null, workspace_mode: 'share', created_at_ms: 1, updated_at_ms: 1,
   retired_at_ms: null, archived_at_ms: null, superseded_by: null, slots_used: 0, slots_available: 2,
   active_group: null, last_activity_at_ms: 1, children: []
 };

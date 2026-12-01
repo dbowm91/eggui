@@ -8,7 +8,7 @@ vi.mock('../../api', async importOriginal => {
 import MoveAgentDialog from './MoveAgentDialog.svelte';
 
 function node(id: string, name: string, parent: string | null, children: AgentTreeNode[] = [], available = 3): AgentTreeNode {
-  return { id, bot_id: parent ? null : 'bot', kind: parent ? 'lead' : 'main', parent_agent_id: parent, depth: parent ? 1 : 0, lifetime: 'persistent', state: 'active', name, instructions: null, conversation_id: null, folder_id: null, workspace_id: null, model_connection_id: null, model_id: null, slot_budget: 0, daily_token_budget: 0, budget_percent: null, created_at_ms: 1, updated_at_ms: 1, retired_at_ms: null, archived_at_ms: null, superseded_by: null, slots_used: 0, slots_available: available, active_group: null, last_activity_at_ms: 0, children };
+  return { id, bot_id: parent ? null : 'bot', kind: parent ? 'lead' : 'main', parent_agent_id: parent, depth: parent ? 1 : 0, lifetime: 'persistent', state: 'active', name, instructions: null, conversation_id: null, folder_id: null, workspace_id: null, model_connection_id: null, model_id: null, slot_budget: 0, daily_token_budget: 0, budget_percent: null, workspace_mode: 'share', created_at_ms: 1, updated_at_ms: 1, retired_at_ms: null, archived_at_ms: null, superseded_by: null, slots_used: 0, slots_available: available, active_group: null, last_activity_at_ms: 0, children };
 }
 
 afterEach(() => cleanup());

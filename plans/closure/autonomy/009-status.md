@@ -122,6 +122,25 @@ the code `Store::open` runs. A separate test,
   three `wake_*` columns widened the bot DTO and its focused gate could not see the
   golden outside the `bots::` module. It is fixed in this record's merged numbers,
   and no part of it is A009's.
+- **`549b479` hand-edited both generated client artifacts, and that is A009's.**
+  It added `budget_percent` to `schema/client-api.schema.json` in four
+  definitions and to `web/src/lib/client-api.generated.ts` in four interfaces
+  without adding the field to the Rust wire types those files are generated from.
+  The shape it wrote cannot be produced by the generator: `fix_serialized_null_fields`
+  (`crates/eggui-core/src/client_api.rs:291`) appends every property carrying
+  `"default": null` to `required`, so a checked-in `budget_percent` with a null
+  default and no `required` entry is a state only a text editor reaches. The field
+  itself is real — the store records, `task_items` and
+  `crates/eggui-server/src/agents.rs:4917` all carry it, and the `/api/v1/agents`
+  golden asserts `budget_percent: null` — so the contract was wrong rather than the
+  artifacts. `cargo test -p eggui-core` was consequently red from `549b479` onward,
+  including through this record's own merged-tree numbers. It went unseen because no
+  plan in the chain lists that crate in its verification commands, and the
+  `-p eggui-store -p eggui-server` Clippy line above does not build it either.
+  Commit `c2912d2` adds the field to `AgentRecord`, `AgentTreeNode`,
+  `TaskItemRecord` and `OwnerLifecycleRequest`, regenerates both artifacts with
+  their own tools, and completes the nine web fixtures the tightened contract made
+  incomplete. The corrected gate set includes `cargo test -p eggui-core`: 23 passed.
 
 ## Measured limits
 

@@ -148,11 +148,15 @@
             "$ref": "#/$defs/TaskGroupRecord"
           },
           "type": "array"
+        },
+        "workspace": {
+          "$ref": "#/$defs/AgentWorkspaceDetail"
         }
       },
       "required": [
         "agent",
-        "groups"
+        "groups",
+        "workspace"
       ],
       "type": "object"
     },
@@ -1362,6 +1366,9 @@
             "string",
             "null"
           ]
+        },
+        "workspace_mode": {
+          "type": "string"
         }
       },
       "required": [
@@ -1377,6 +1384,7 @@
         "conversation_id",
         "folder_id",
         "workspace_id",
+        "workspace_mode",
         "model_connection_id",
         "model_id",
         "slot_budget",
@@ -1427,6 +1435,41 @@
         "output_tokens",
         "cached_tokens",
         "calls"
+      ],
+      "type": "object"
+    },
+    "AgentWorkspaceDetail": {
+      "properties": {
+        "id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "type": "string"
+        },
+        "state": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "mode",
+        "id",
+        "title",
+        "state"
       ],
       "type": "object"
     },

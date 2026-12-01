@@ -13,15 +13,7 @@
 
   let { detail, tree, viewerAgentId, autonomous }: { detail: AgentDetailRecord; tree: AgentTreeNode[]; viewerAgentId: string; autonomous?: boolean } = $props();
   const agent = $derived(detail.agent);
-  type AgentWorkspaceSummary = { mode: string; id: string | null; title: string | null; state: string | null };
-  const workspace = $derived(
-    (detail as AgentDetailRecord & { workspace?: AgentWorkspaceSummary }).workspace ?? {
-      mode: String((agent as AgentTreeNode & { workspace_mode?: string }).workspace_mode ?? 'share'),
-      id: agent.workspace_id,
-      title: null,
-      state: null
-    }
-  );
+  const workspace = $derived(detail.workspace);
   const toolPolicy = $derived((detail as AgentDetailRecord & { tool_policy?: { tools: string[]; removed: { id: string; reason: string }[] } }).tool_policy ?? { tools: [], removed: [] });
 
   function openWorkspace(event: MouseEvent): void {

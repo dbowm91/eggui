@@ -15,7 +15,7 @@ function agent(id: string, parent: string | null, budget: number): AgentTreeNode
     id, bot_id: parent ? null : 'bot-root', kind: parent ? 'lead' : 'main', parent_agent_id: parent,
     depth: parent ? 1 : 0, lifetime: 'persistent', state: 'active', name: id, instructions: null,
     conversation_id: null, folder_id: null, workspace_id: null, model_connection_id: null, model_id: null,
-    slot_budget: 2, daily_token_budget: budget, budget_percent: null, created_at_ms: 1, updated_at_ms: 1, retired_at_ms: null,
+    slot_budget: 2, daily_token_budget: budget, budget_percent: null, workspace_mode: 'share', created_at_ms: 1, updated_at_ms: 1, retired_at_ms: null,
     archived_at_ms: null, superseded_by: null, slots_used: 0, slots_available: 2, active_group: null,
     last_activity_at_ms: 0, children: []
   };

@@ -17,7 +17,7 @@ function node(id: string, name: string, depth: number, children: AgentTreeNode[]
     id, bot_id: depth === 0 ? 'bot-root' : null, kind: depth === 0 ? 'main' : 'lead',
     parent_agent_id: depth ? 'parent' : null, depth, lifetime: 'persistent', state: 'active',
     name, instructions: null, conversation_id: null, folder_id: null, workspace_id: null,
-    model_connection_id: null, model_id: null, slot_budget: 3, daily_token_budget: 1200, budget_percent: null,
+    model_connection_id: null, model_id: null, slot_budget: 3, daily_token_budget: 1200, budget_percent: null, workspace_mode: 'share',
     created_at_ms: 1, updated_at_ms: 10, retired_at_ms: null, archived_at_ms: null,
     superseded_by: null, slots_used: depth ? 0 : 2, slots_available: depth ? 1 : 1,
     active_group: { id: 'g1', title: 'Prepare release', state: 'active' },
