@@ -10,8 +10,9 @@ i think we can remove the websearch icon. websearch should always be on anyway. 
 value in having the icon there. lets change the send message button to be smaller, as an up
 arrow."*
 
-All five asks are implemented as written. No schema, no API, no event, no export change.
-Repository baseline `242aaba`, branch `feat/reconcile-agent-web-memory-20261122`, schema 61.
+All five asks are implemented as written, in implementation commit `f1f9e32` (base
+`242aaba`), branch `feat/reconcile-agent-web-memory-20261122`, schema 61. No schema,
+no API, no event, no export change.
 
 Primary class: polish and layout. One owner request, five defects, all in the chat
 workspace's own CSS and markup.

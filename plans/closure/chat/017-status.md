@@ -5,14 +5,13 @@ button underneath it, the composer spends 78 pixels of layout instead of 101, th
 context dial speaks tokens instead of KiB, the composer no longer carries a web-search
 icon, and the send button is a 32-pixel up arrow.
 
-Implemented in the uncommitted working tree on 2026-12-02; commit pending. No schema,
-no API, no event, no export change.
+Implemented and committed on 2026-12-02 at `f1f9e32`. No schema, no API, no event,
+no export change.
 
 Plan: [Chat M017](../../implementation/chat/017-chat-workspace-density-and-token-dial.md).
 
-No implementation commit is cited because the tree is uncommitted by the owner's
-direction: branch `feat/reconcile-agent-web-memory-20261122`, base `242aaba`,
-schema 61.
+Implementation commit: `f1f9e32`, on branch `feat/reconcile-agent-web-memory-20261122`,
+base `242aaba`, schema 61. The branch has no upstream, so nothing was pushed.
 
 ## Implementation scope
 
@@ -224,9 +223,9 @@ aggregate.
 
 ## Handoff
 
-- Working tree, uncommitted by the owner's direction. The owner asked for the earlier
-  commit and the instance restart to be done; **this** milestone's changes are **not**
-  committed and await the owner's call.
+- Committed at `f1f9e32` on the owner's instruction. The branch has no upstream, so
+  nothing was pushed. The owner also asked for the instance to be reinstalled and
+  restarted; that is done and recorded under [Restart evidence](#restart-evidence).
 - The owner's dev instance runs the new UI on <http://127.0.0.1:4173> (PID 54073).
 - `web/e2e/chat-m017.spec.ts` is the gate to re-run after any future change to the
   band, the composer or the dial. It writes its own measurements, so a regression
