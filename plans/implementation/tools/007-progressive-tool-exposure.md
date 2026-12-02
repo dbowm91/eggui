@@ -1,7 +1,7 @@
 # Tools M007 — Progressive tool exposure behind a discovery tool
 
 Status: **blocked** (2026-12-02) on [Tools M006](006-consolidate-tool-families.md) closing and on
-an ADR that is **not written**; planning only, nothing here is implemented. No schema, no
+an ADR that is **not written**; planning only, nothing here is implemented. No database schema, no
 migration, no export change. Repository baseline `db51f89` (schema 61). Preserve it.
 
 Companion plans: [Tools M005](005-tool-surface-budget-and-legible-validation.md) (the budget this
@@ -234,7 +234,7 @@ the rest.
 
 ## 8. Migration and compatibility
 
-- **No schema, no migration, no export change.** No stored row records an advertised set, so
+- **No database schema, no migration, no export change.** No stored row records an advertised set, so
   nothing to backfill.
 - **Provider-facing:** round 1 carries fewer definitions and one more (the discovery tool). A
   provider that never sees the rest is not missing them — the model is told they exist.

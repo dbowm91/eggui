@@ -37,7 +37,7 @@ measurable and makes its failures legible.
 
 - **Hard:** none.
 - **Interface:** `validate_chat_request` and `ProviderError`
-  (`crates/eggui-integrations/src/openai.rs:1009`, `:146`), the definition builder
+  (`crates/eggui-integrations/src/openai.rs:1009`, `:145`), the definition builder
   (`crates/eggui-server/src/main.rs:6434`), the plugin and MCP append
   (`:17084`, `:17093`), the wake retry table
   (`crates/eggui-store/src/bot_wake_retry.rs:12`), the newest-wake query
@@ -66,8 +66,8 @@ measurable and makes its failures legible.
   (`crates/eggui-server/src/mcp/config.rs:34`, refused above that at
   `mcp/mod.rs:485`). The per-source caps do not bound their sum.
 - The one error surface: `ProviderError::InvalidProfile`
-  (`openai.rs:146`) -> `invalid_connection` (`:161`) -> "Check the connection URL
-  and settings." (`:176`); mapped to HTTP 400 at `main.rs:18865`. The wake policy
+  (`openai.rs:145`) -> `invalid_connection` (`:159`) -> "Check the connection URL
+  and settings." (`:174`); mapped to HTTP 400 at `main.rs:18865`. The wake policy
   retries it (`bot_wake_retry.rs:12`, `:55`) and the sidebar's newest-wake query
   does not consider it (`crates/eggui-store/src/lib.rs:7047`, called from
   `crates/eggui-server/src/bots/mod.rs:233`).
@@ -148,7 +148,7 @@ wake schedule.
 
 ### Storage, protocol, security
 
-No schema, no migration, no export change. New error codes are free strings
+No database schema, no migration, no export change. New error codes are free strings
 (`ApiError.code: String`, `crates/eggui-core/src/lib.rs:16`), and neither
 `schema/client-api.schema.json` nor `web/src/lib/client-api.generated.ts` enumerates
 them, so the codes alone change no contract. The Tools page's measurement does:
