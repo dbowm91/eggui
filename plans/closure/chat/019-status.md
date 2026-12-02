@@ -1,9 +1,8 @@
 # Chat M019 — Settings on a phone: the selected tab, the digest, and the jammed label
 
-Status: **implemented and closed** (2026-12-02). The implementation lands on
-`feat/reconcile-agent-web-memory-20261122` (base `31a4501`, schema 61) in this
-milestone's own commit, together with the Chat M018 work; the commit hash is cited by
-the follow-up citation commit. No schema, no API, no event, no export change.
+Status: **implemented and closed** (2026-12-02). The implementation is committed at
+`03650e1` on `feat/reconcile-agent-web-memory-20261122` (base `31a4501`, schema 61),
+together with the Chat M018 work. No schema, no API, no event, no export change.
 
 The owner's instruction on 2026-12-02: *"work on optimizing this for mobile viewing."*
 The owner then chose the scope the same day: the **Settings defects only** — the two
@@ -11,6 +10,9 @@ measured breaks and the jammed label text, with 390-pixel browser coverage.
 
 Plan: [the M019 plan](../../implementation/chat/019-settings-mobile-viewing.md).
 Audit: [the 2026-12-02 viewport audit](../../research/2026-12-02-mobile-viewport-audit.md).
+
+Implementation commit: `03650e1`, on branch `feat/reconcile-agent-web-memory-20261122`,
+base `31a4501`, schema 61. The branch has no upstream, so nothing was pushed.
 
 ## What was actually wrong
 
@@ -426,10 +428,10 @@ MCP file's later tests are re-run and the pre-existing failures are addressed.
 
 ## Handoff
 
-- The implementation is **committed** with this milestone, on the owner's instruction.
-  The Chat M018 work, this milestone's work and the re-captured closure screenshots
-  from the browser runs all land in one implementation commit; a follow-up citation
-  commit records its hash. The branch has no upstream, so nothing was pushed.
+- The implementation is **committed** at `03650e1`, on the owner's instruction. The
+  Chat M018 work, this milestone's work and the re-captured closure screenshots from
+  the browser runs all land in that one implementation commit. The branch has no
+  upstream, so nothing was pushed.
 - The next milestone must not claim a green aggregate browser suite. It should run
   `mcp.spec.ts` on its own first: the serial group skipped that file's last three
   tests after the failure in it, so its later assertions were never exercised in the

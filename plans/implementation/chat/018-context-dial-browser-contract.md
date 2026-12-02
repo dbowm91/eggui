@@ -2,8 +2,7 @@
 
 Status: **implemented and closed** (2026-12-02, [closure record](../../closure/chat/018-status.md)).
 Chat M017's closure record is amended by this milestone. The spec change is committed
-with this milestone, on the owner's instruction; the commit hash is cited by the
-follow-up citation commit.
+at `03650e1`, on the owner's instruction.
 
 The owner's instruction on 2026-12-02: *"Run the full browser suite and resolve the
 failing foundation.spec.ts context-dial assertion."*

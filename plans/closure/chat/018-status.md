@@ -11,9 +11,9 @@ Plan: [Chat M018](../../implementation/chat/018-context-dial-browser-contract.md
 
 **No product file changed.** No schema, no API, no event, no export change, no
 migration. The deliverable is `web/e2e/foundation.spec.ts` plus these records. The
-branch is `feat/reconcile-agent-web-memory-20261122` at `31a4501`; it has no
-upstream, so nothing was pushed. The spec change is **committed** with this milestone,
-on the owner's instruction; the commit hash is cited by the follow-up citation commit.
+branch is `feat/reconcile-agent-web-memory-20261122`; it has no upstream, so nothing
+was pushed. The spec change is **committed** at `03650e1`, together with the Chat
+M019 work.
 
 ## What was actually wrong
 
@@ -299,10 +299,10 @@ aggregate until they are addressed.
 
 ## Handoff
 
-- The change is **committed** on the owner's instruction, together with the Chat M019
-  work. It is four edits to `web/e2e/foundation.spec.ts`, one new plan, one new
-  closure record, the amended M017 closure record, and the roadmap and registry
-  entries. The commit hash is cited by the follow-up citation commit.
+- The change is **committed** at `03650e1`, on the owner's instruction, together with
+  the Chat M019 work. It is four edits to `web/e2e/foundation.spec.ts`, one new plan,
+  one new closure record, the amended M017 closure record, and the roadmap and
+  registry entries. The branch has no upstream, so nothing was pushed.
 - The branch `feat/reconcile-agent-web-memory-20261122` has no upstream, so nothing
   was pushed.
 - The browser suite's web server overwrites `target/debug/eggui` with a

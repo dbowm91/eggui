@@ -1,10 +1,9 @@
 # Chat M019 — Settings on a phone: the selected tab, the digest, and the jammed label
 
 Status: **implemented and closed** (2026-12-02,
-[closure record](../../closure/chat/019-status.md)). The implementation lands on
-`feat/reconcile-agent-web-memory-20261122` (base `31a4501`, schema 61) in this
-milestone's own commit, together with the Chat M018 work; the commit hash is cited by
-the follow-up citation commit. No schema, no API, no event, no export change.
+[closure record](../../closure/chat/019-status.md)). The implementation is committed at
+`03650e1` on `feat/reconcile-agent-web-memory-20261122` (base `31a4501`, schema 61),
+together with the Chat M018 work. No schema, no API, no event, no export change.
 Repository baseline: the Chat M018 working tree, which this milestone preserves and
 commits beside its own.
 
@@ -348,8 +347,8 @@ audit covered Chromium only, the tab strip still scrolls rather than wrapping, a
 hint is separated by CSS rather than by markup, so a screen reader still announces the
 label and its hint as one string — are recorded in the closure record.
 
-**Handoff.** The implementation is **committed** with this milestone, on the owner's
+**Handoff.** The implementation is **committed** at `03650e1`, on the owner's
 instruction: Chat M018's work, this milestone's work and the re-captured closure
-screenshots all land in one implementation commit, and a follow-up citation commit
-records its hash. The branch has no upstream, so nothing was pushed.
+screenshots all land in that one implementation commit. The branch has no upstream, so
+nothing was pushed.
 
