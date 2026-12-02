@@ -38,10 +38,9 @@ tool result that does not say what it left out.
   corrects both.
 - **Interface:** the `bounded_tool_payload` / `truncate_payload` helpers M002
   introduced (`crates/eggui-server/src/main.rs:8215`, `:8260`).
-- **Operational:** the tree is uncommitted. `plans/003-planning-process.md` §5 wants
+- **Operational:** the tree is committed. `plans/003-planning-process.md` §5 wants
   implementation commits in a closure record, so the implementer commits the tree
-  before the record is written, or the record says "commit pending" as its seven
-  siblings do.
+  before the record is written and cites that commit in it.
 
 ## 3. Inspected current-state evidence
 

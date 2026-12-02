@@ -1,6 +1,6 @@
 # Provider Connectivity Roadmap
 
-Status: M001 closed. M002 is conditionally closed pending a live OpenCode Go smoke. M003 closed. M004 is conditionally closed (thinking-level capability and effort control; gates pass, commit pending). Further protocol families still require separate planning.
+Status: M001 closed. M002 is conditionally closed pending a live OpenCode Go smoke. M003 closed. M004 is conditionally closed (thinking-level capability and effort control; gates pass, committed at `27171ee`). Further protocol families still require separate planning.
 Refs: `plans/000-long-term-specification.md`, `plans/001-terminology-and-domain-model.md`, ADR-0001, ADR-0002.
 
 ## Purpose / owner

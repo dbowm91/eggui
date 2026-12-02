@@ -1,6 +1,6 @@
 # Provider Milestone 004 — Thinking-level capability and effort control
 
-Status: **conditionally closed** — every gate passes; the working tree is uncommitted.
+Status: **conditionally closed** — every gate passes; committed at `27171ee`.
 See [closure record](../../closure/provider/004-status.md). Owner scope decision 2026-11-18:
 OpenCode Go catalog metadata plus the `reasoning_effort` wire field only. No static model
 fallback, no other provider adapters, no toggle or token-budget controls.

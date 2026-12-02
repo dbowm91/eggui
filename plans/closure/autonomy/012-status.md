@@ -3,7 +3,7 @@
 Status: **closed**, with the browser gate and the full result-read authorization
 matrix not run and stated below.
 
-Implemented in the uncommitted working tree on 2026-12-02; commit pending. No schema.
+Implemented on 2026-12-02 and committed at `242aaba`. No schema.
 
 Plan: [Autonomy A012](../../implementation/autonomy/012-delegated-handoff-legibility.md).
 Decisions: ADR-0025, ADR-0036, ADR-0027 and ADR-0019, as cited by the plan.
@@ -100,7 +100,7 @@ the final counts include the later M024 and M028 work.
   test, not reported as a measured fixture size.
 - No "before" capture of the report wake line is recorded; only the after-shape is
   asserted.
-- The work is uncommitted; no commit hash exists.
+- The work is committed at `242aaba`.
 
 ## Recommendation
 

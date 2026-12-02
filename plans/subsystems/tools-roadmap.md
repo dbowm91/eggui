@@ -5,7 +5,7 @@ is accepted and authorizes [M001](../implementation/tools/001-tool-catalog-and-s
 which is closed with its [closure record](../closure/tools/001-status.md). No schema.
 The 2026-12-01 audit
 ([note](../research/2026-12-01-bot-memory-delegation-and-tool-use-audit.md)) adds two
-plans, both closed and implemented in the uncommitted working tree on 2026-12-02:
+plans, both closed and implemented on 2026-12-02, committed at `242aaba`:
 [M002](../implementation/tools/002-tool-result-integrity.md) makes every shortened
 tool payload disclose the cut, and
 [M003](../implementation/tools/003-concurrent-tool-execution.md) runs independent

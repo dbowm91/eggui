@@ -7,8 +7,8 @@ against the 2,400-pixel ceiling. The three extension blocks that carried M014's
 are now behind one list with live summaries, and every control of all three is still
 attached to the DOM.
 
-Implemented in the uncommitted working tree on 2026-12-04; commit pending. No schema,
-no API, no event, no export change.
+Implemented on 2026-12-04 and committed at `242aaba`. No schema, no API, no event, no
+export change.
 
 Plan: [Chat M016](../../implementation/chat/016-tools-tab-extension-blocks.md).
 Predecessor: [Chat M014](../../implementation/chat/014-tools-extensions-tab-presentation.md)
@@ -16,9 +16,8 @@ and its [closure record](../../closure/chat/014-status.md);
 [Chat M012](../../implementation/chat/012-settings-as-tabbed-sections.md) and its
 [closure record](../../closure/chat/012-status.md).
 
-No implementation commit is cited because the tree is uncommitted by the owner's
-direction: branch `feat/reconcile-agent-web-memory-20261122`, base `56e0bab`,
-schema 61.
+Implementation commit: `242aaba`, on branch `feat/reconcile-agent-web-memory-20261122`,
+base `56e0bab`, schema 61.
 
 ## Implementation scope
 

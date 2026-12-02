@@ -60,6 +60,18 @@ Browser and Plugins live in Tools & extensions, read-only status stays inline in
 that owns its subsystem, `#/settings` is always General, and the strip scrolls
 horizontally at 390px instead of becoming a select. No schema, no API and no data change.
 
+**Record-citation debt (2026-12-02).** The commit sweep corrected the records whose
+own status line still said "implemented in the uncommitted working tree" for
+milestones that are committed: Chat M011, M012, M014 and M016, Tools M002 and M003,
+Bots M024, Autonomy A012 and Memory M028, all at `242aaba`; Provider M004 at
+`27171ee`; and Memory M005–M008 at `d1eae2b`. Older records that describe their
+**own baseline** — the Coding, Attachments, Integration, Library, Agents, Autonomy
+and Bots lines, which name base commits such as `f1b0ffa`, `87c3c58` and
+`ed12785` — still say "uncommitted" or "no commit was made". Those are statements
+about the tree at that milestone's own close, and each one needs the commit that
+landed it before it can be corrected. That attribution is not done, and this line is
+where it is tracked.
+
 Corrective line (2026-12-03, planning only): an implementation review of the
 seven-milestone 2026-12-01 audit line and of the two chat milestones found eighteen
 items — ten code defects, seven record or evidence defects, and one untriaged risk —
@@ -152,7 +164,7 @@ A 2026-11-30 review of the delegation path, prompted by a live bot that delegate
 |---|---|---|
 | Foundation | [foundation](subsystems/foundation-roadmap.md) | M001 closed |
 | Client API | [client API](subsystems/client-api-roadmap.md) | ADR-0029 accepted (2026-11-21); M001 and M002 closed; schema frozen at the documented final snapshot; formatting/strict Clippy pass |
-| Provider connectivity | [provider](subsystems/provider-roadmap.md) | M001 closed; M002 conditionally closed; M003 closed; M004 conditionally closed (commit pending) |
+| Provider connectivity | [provider](subsystems/provider-roadmap.md) | M001 closed; M002 conditionally closed; M003 closed; M004 conditionally closed (committed at `27171ee`) |
 | Persistence | [persistence](subsystems/persistence-roadmap.md) | M001 and M002 closed |
 | Chat UX | [chat](subsystems/chat-roadmap.md) | M001–M009 closed; M006/M007 at `41deeb3`, M008 at `ea69ca1`, M009 at `e06d697`; M010 closed (ordinary-conversation continuity; summary-aware assembly and bounded prompts at schema 56); M011 conditionally closed (workspace chrome and page-layout corrections; no schema); M012 closed (Settings as tabbed sections; seven routed tabs preserving all 38 control rows; the Tools & extensions tab now fits the three-viewport panel ceiling; no schema); M014 closed (filter-first Tools-tab presentation chosen on 2026-12-03 and implemented on 2026-12-04; the residual it recorded was closed by M016; no schema); M016 closed (2026-12-04 corrective: the Browser, Plugins and MCP blocks moved behind one extensions list with live summaries, the Tools & extensions tab measured 644 pixels against the 2,400 ceiling, and every control stayed attached; no schema); M013 and M015 ready (2026-12-03 corrective line: a measured height gate, and sidebar row-menu focus and portal parity; no schema); M017 closed (2026-12-02 owner-requested screen-real-estate pass: one-row new-chat band with 0 pixels of overlap, a 78-pixel composer, a token context dial, no composer web-search icon, and a 32-pixel up-arrow send button; no schema) |
 | Attachments | [attachments](subsystems/attachments-roadmap.md) | M001–M005 closed; M005 document authoring and editing at schema 36 (no schema) |

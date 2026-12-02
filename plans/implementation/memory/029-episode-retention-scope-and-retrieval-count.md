@@ -45,8 +45,9 @@ was introduced or exposed by M028 itself:
   (`crates/eggui-store/migrations/0048_bot_wake_episodes_and_retention.sql:22-23`);
   the episode FTS table and its triggers (migration 0061); the existing
   `search_episodes` store function.
-- **Operational:** the tree is uncommitted, so a closure record needs the same
-  "commit pending" wording its siblings use until the implementer commits it.
+- **Operational:** the tree is committed. `plans/003-planning-process.md` §5 wants
+  implementation commits in a closure record, so this milestone's implementer commits
+  the tree and cites that commit in the record.
 
 ## 3. Inspected current-state evidence
 

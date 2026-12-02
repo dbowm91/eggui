@@ -1,6 +1,6 @@
 # Memory M028 — Episode retrieval for bots and persistent agents
 
-Status: **closed** (2026-12-02), implemented in the uncommitted working tree; commit pending; closure record at [plans/closure/memory/028-status.md](../../closure/memory/028-status.md). Migration
+Status: **closed** (2026-12-02), implemented and committed at `242aaba`; closure record at [plans/closure/memory/028-status.md](../../closure/memory/028-status.md). Migration
 `0061_memory_episode_fts.sql` (schema 61), additive. Repository baseline `e11d6f7`,
 schema 60. Companion research:
 [2026-12-01 audit](../../research/2026-12-01-bot-memory-delegation-and-tool-use-audit.md) (F6).

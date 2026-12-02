@@ -2,13 +2,14 @@
 
 Status: **closed** (2026-12-04, [closure record](../../closure/chat/014-status.md)).
 The owner chose the **filter-first presentation** (option C) on 2026-12-03, and that
-choice is recorded in §5; it is implemented in the uncommitted working tree. At this
+choice is recorded in §5; it is implemented and committed at `242aaba`. At this
 milestone's close the Tools & extensions tab measured 2,514 pixels against the 2,400
 ceiling, and the residual was closed by the corrective
 [Chat M016](016-tools-tab-extension-blocks.md), which deferred the Browser, Plugins and
 MCP blocks behind one list: the tab now measures **644 pixels**. No schema, no API, no
-event, no export change. Repository baseline `56e0bab` plus the uncommitted
-Chat M011/M012 working tree (schema 61). Preserve all of it.
+event, no export change. Repository baseline `56e0bab` plus the Chat M011/M012
+working tree (schema 61), which landed with this milestone at `242aaba`. Preserve all
+of it.
 
 Companion plans: [Chat M012](012-settings-as-tabbed-sections.md) (the split whose
 Tools tab this re-plans), [Chat M013](013-settings-tab-correctness.md) (the height gate

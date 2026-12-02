@@ -2,8 +2,8 @@
 
 Status: **conditionally closed.** Acceptance 5 and 8 are partial; both are recorded below.
 
-Implemented in the uncommitted working tree on 2026-12-02; commit pending. No schema,
-API, event, export or data change.
+Implemented on 2026-12-02 and committed at `242aaba`. No schema, API, event, export or
+data change.
 
 Plan: [Chat M011](../../implementation/chat/011-workspace-chrome-and-page-layout.md).
 Research: [web chrome and page-layout defects](../../research/2026-12-01-web-chrome-and-page-layout-defects.md).

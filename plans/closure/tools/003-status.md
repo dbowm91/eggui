@@ -2,8 +2,7 @@
 
 Status: **closed**, with the live three-fetch timing comparison not run and the
 plan's §11 execution-class section absent from `architecture/tools.md`; both are
-stated below. Implemented in the uncommitted working tree on 2026-12-02; commit
-pending. No schema.
+stated below. Implemented on 2026-12-02 and committed at `242aaba`. No schema.
 
 Plan: [003-concurrent-tool-execution](../../implementation/tools/003-concurrent-tool-execution.md).
 Source roadmap: [tools-roadmap](../../subsystems/tools-roadmap.md).
@@ -14,10 +13,9 @@ and [ADR-0022](../../adrs/ADR-0022-browser-automation-boundary.md) (MCP and brow
 handlers stay exclusive).
 
 Baseline: the plan records `e11d6f7`, schema 60. The work sits on branch
-`feat/reconcile-agent-web-memory-20261122` in the uncommitted working tree; no
-commit hash exists for it yet. M003 adds no migration; the untracked
-`0061_memory_episode_fts.sql` in the same tree belongs to the concurrent memory
-work, not to this milestone.
+`feat/reconcile-agent-web-memory-20261122` and committed at `242aaba`. M003 adds no
+migration; the `0061_memory_episode_fts.sql` in the same commit belongs to the
+concurrent memory work, not to this milestone.
 
 ## Implementation scope
 
@@ -86,8 +84,7 @@ Plan §12, all seven items.
 
 ## Gates
 
-Run by the parent on the final tree. The tree is uncommitted, so there is no
-commit to name.
+Run by the parent on the final tree. The tree was committed at `242aaba`.
 
 | Command | Result |
 |---|---|

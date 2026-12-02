@@ -10,8 +10,9 @@ residual and plan a follow-up** rather than reshape the tab inside M014. This pl
 is that follow-up: it re-plans the three extension blocks M012 placed on the Tools &
 extensions tab — the MCP server manager (285 pixels), the Browser card (909) and the
 Plugins card (790) — so the tab reaches the 2,400-pixel ceiling. No schema, no API,
-no event, no export change. Repository baseline `56e0bab` plus the uncommitted Chat
-M011/M012/M014 working tree (schema 61). Preserve all of it.
+no event, no export change. Repository baseline `56e0bab` plus the Chat
+M011/M012/M014 working tree (schema 61), which landed with this milestone at
+`242aaba`. Preserve all of it.
 
 Companion plans: [Chat M012](012-settings-as-tabbed-sections.md) (the split whose
 Tools tab this re-plans), [Chat M014](014-tools-extensions-tab-presentation.md) (the

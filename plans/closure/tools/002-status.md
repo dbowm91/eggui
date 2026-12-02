@@ -1,8 +1,7 @@
 # Tools M002 — Tool result integrity and disclosure: closure record
 
 Status: **closed**, with the live Eggsearch check from the plan's §10 not run and
-stated below. Implemented in the uncommitted working tree on 2026-12-02; commit
-pending. No schema.
+stated below. Implemented on 2026-12-02 and committed at `242aaba`. No schema.
 
 Plan: [002-tool-result-integrity](../../implementation/tools/002-tool-result-integrity.md).
 Source roadmap: [tools-roadmap](../../subsystems/tools-roadmap.md).
@@ -12,10 +11,10 @@ catalog this repairs), [ADR-0037](../../adrs/ADR-0037-eggsearch-0-4-5-canonical-
 (the brief whose upstream flags were already disclosed).
 
 Baseline: the plan records `e11d6f7`, schema 60. The work sits on branch
-`feat/reconcile-agent-web-memory-20261122` in the uncommitted working tree; no
-commit hash exists for it yet. The tree also carries unrelated milestones,
-including an untracked `crates/eggui-store/migrations/0061_memory_episode_fts.sql`;
-M002 itself adds no migration.
+`feat/reconcile-agent-web-memory-20261122` and committed at `242aaba`. The same commit
+carries the unrelated milestones of that tree, including
+`crates/eggui-store/migrations/0061_memory_episode_fts.sql`; M002 itself adds no
+migration.
 
 ## Implementation scope
 
@@ -68,8 +67,7 @@ Plan §12, all six items.
 
 ## Gates
 
-Run by the parent on the final tree. The tree is uncommitted, so there is no
-commit to name.
+Run by the parent on the final tree. The tree was committed at `242aaba`.
 
 | Command | Result |
 |---|---|
@@ -119,7 +117,7 @@ tests, the branch-registry test, the citation-safety test and
 
 ## Handoff
 
-[Tools M003](003-concurrent-tool-execution.md) extracts the handlers that call
+[Tools M003](../../implementation/tools/003-concurrent-tool-execution.md) extracts the handlers that call
 `bounded_tool_payload`; the branch-registry test keeps the same four branches
 registered after that extraction. No follow-up is required for M002.
 Recommendation: **closed** for code, tests and gates, with the live check listed

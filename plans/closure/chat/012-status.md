@@ -7,8 +7,8 @@ plan a follow-up, [Chat M016](../../implementation/chat/016-tools-tab-extension-
 whose shape the owner approved the same day; M016 has landed and the panel now
 fits. See [M016's closure record](016-status.md).
 
-Implemented in the uncommitted working tree on 2026-12-02; commit pending. No schema,
-API, event, export or data change.
+Implemented on 2026-12-02 and committed at `242aaba`. No schema, API, event, export or
+data change.
 
 Plan: [Chat M012](../../implementation/chat/012-settings-as-tabbed-sections.md).
 Research: [settings page audit](../../research/2026-12-01-settings-page-audit.md).

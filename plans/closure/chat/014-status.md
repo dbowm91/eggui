@@ -10,8 +10,8 @@ the three extension blocks that carried the residual and **has landed**: the pan
 now measures **644 pixels**, 1,756 under the ceiling. Acceptance 2 is met by
 M016's measurement, recorded in [M016's closure record](016-status.md).
 
-Implemented in the uncommitted working tree on 2026-12-04; commit pending. No
-schema, no API, no event, no export change.
+Implemented on 2026-12-04 and committed at `242aaba`. No schema, no API, no event, no
+export change.
 
 Plan: [Chat M014](../../implementation/chat/014-tools-extensions-tab-presentation.md).
 Predecessor: [Chat M012](../../implementation/chat/012-settings-as-tabbed-sections.md)

@@ -4,8 +4,8 @@ Status: [ADR-0019](../adrs/ADR-0019-owner-bots-autonomous-wakes-and-budgets.md) 
 ([note](../research/2026-12-01-bot-memory-delegation-and-tool-use-audit.md)) adds
 M024 (surface run budgets for bot wakes and agent runs; closed; no schema), which
 gives those two surfaces the existing Thorough profile and leaves an ordinary chat
-on Standard. It authorizes nothing new in the budget model. It is implemented in the
-uncommitted working tree with its [closure record](../closure/bots/024-status.md).
+on Standard. It authorizes nothing new in the budget model. It is implemented and committed at `242aaba`
+with its [closure record](../closure/bots/024-status.md).
 A 2026-12-02 implementation review left one item untriaged rather than defective: the
 browser suite's `pets.spec.ts:400` failure has never been attributed, so
 [M025](../implementation/bots/025-pets-spec-base-triage.md) (**ready**) states the

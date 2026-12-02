@@ -2,8 +2,8 @@
 
 Status: **closed**, with the §12.7 live citation not run and stated below.
 
-Implemented in the uncommitted working tree on 2026-12-02; commit pending. Migration 0061
-(schema 61) is additive.
+Implemented on 2026-12-02 and committed at `242aaba`. Migration 0061 (schema 61) is
+additive.
 
 Plan: [Memory M028](../../implementation/memory/028-episode-retrieval.md).
 Decisions: ADR-0008, ADR-0011, ADR-0027 and ADR-0031, as cited by the plan.
@@ -94,7 +94,7 @@ re-checked and remains at `user_version = 60`; it was never opened read-write.
   directory has no attachment files. Database integrity itself was `ok`; the errors are a
   property of the copy, not of migration 0061.
 - No browser change is required, and no browser run was made.
-- The work is uncommitted; no commit hash exists.
+- The work is committed at `242aaba`.
 
 ## Recommendation
 

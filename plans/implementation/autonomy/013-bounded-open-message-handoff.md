@@ -45,8 +45,9 @@ followed from that and need correcting:
 - **Interface:** the section machinery A012 built — `assemble_agent_context`
   (`crates/eggui-server/src/agents.rs:2333`), `shorten_optional_agent_section`
   (`:2310-2331`) and the required/optional table in A012's §5.1.
-- **Operational:** the tree is uncommitted, so the closure record needs the same
-  "commit pending" wording its siblings use until it is committed.
+- **Operational:** the tree is committed. `plans/003-planning-process.md` §5 wants
+  implementation commits in a closure record, so this milestone's implementer commits
+  the tree and cites that commit in the record.
 
 ## 3. Inspected current-state evidence
 

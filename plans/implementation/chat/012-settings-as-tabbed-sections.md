@@ -1,8 +1,8 @@
 # Chat M012 — Settings as tabbed sections
 
 Status: **closed** (2026-12-02, [closure record](../../closure/chat/012-status.md)).
-Implemented in the uncommitted working tree on `feat/reconcile-agent-web-memory-20261122`
-(base `56e0bab`), so this plan cites no implementation commit. No schema, no API, no
+Implemented on `feat/reconcile-agent-web-memory-20261122` and committed at `242aaba`
+(base `56e0bab`). No schema, no API, no
 event, no export change. Repository baseline `3d5a87b`, schema 60. The 2026-12-02
 implementation review of this milestone found four defects, one of them in the
 local-operations doc; [Chat M013](013-settings-tab-correctness.md) plans the

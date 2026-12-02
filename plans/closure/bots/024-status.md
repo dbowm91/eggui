@@ -2,8 +2,8 @@
 
 Status: **closed**, with the plan's live wake check not run and stated below.
 
-Implemented in the uncommitted working tree on 2026-12-02; commit pending. No schema, no
-new setting and no new event.
+Implemented on 2026-12-02 and committed at `242aaba`. No schema, no new setting and no
+new event.
 
 Plan: [Bots M024](../../implementation/bots/024-surface-run-budgets.md).
 Decision: ADR-0009 is unamended; ADR-0019, ADR-0025 and ADR-0036 apply as cited.
@@ -87,7 +87,7 @@ The table is asserted by `run_budget_matrix_respects_surface_max_tier_and_deadli
   and integration tests, not by an observed wake against a live provider.
 - No before/after run records exist for a wake or a chat, because the live check was not
   run.
-- The work is uncommitted; no commit hash exists.
+- The work is committed at `242aaba`.
 
 ## Recommendation
 

@@ -41,8 +41,9 @@ row is not clipped. Four things are still wrong around it:
 - **Interface:** the portalled chat-row menu pattern
   (`web/src/lib/components/layout/SidebarContent.svelte:200-259`) is the reference
   the project and bot rows adopt.
-- **Operational:** the tree is uncommitted, so the closure record needs the same
-  "commit pending" wording its siblings use until it is committed.
+- **Operational:** the tree is committed. `plans/003-planning-process.md` §5 wants
+  implementation commits in a closure record, so this milestone's implementer commits
+  the tree and cites that commit in the record.
 
 ## 3. Inspected current-state evidence
 
