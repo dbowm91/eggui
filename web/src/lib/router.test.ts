@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { parseHash, routePath } from './routes';
+import { settingsTabs } from './settings-tabs';
 
 describe('hash router', () => {
   it('normalizes the root and unknown routes to empty chat', () => {
@@ -13,7 +14,26 @@ describe('hash router', () => {
     expect(parseHash('#/connections')).toEqual({ name: 'connections' });
     expect(parseHash('#/settings')).toEqual({ name: 'settings', section: null });
     expect(parseHash('#/settings/tools')).toEqual({ name: 'settings', section: 'tools' });
+    expect(parseHash('#/settings/memory')).toEqual({ name: 'settings', section: 'memory' });
+    expect(parseHash('#/settings/data')).toEqual({ name: 'settings', section: 'data' });
     expect(parseHash('#/settings/unknown')).toEqual({ name: 'settings', section: 'unknown' });
+  });
+
+  it('round-trips all seven Settings tabs through the path helper', () => {
+    const routes = settingsTabs.map(({ id }) => ({
+      name: 'settings' as const,
+      section: id === 'general' ? null : id
+    }));
+    expect(routes.map(routePath)).toEqual([
+      '/settings',
+      '/settings/search',
+      '/settings/tools',
+      '/settings/memory',
+      '/settings/bots',
+      '/settings/coding',
+      '/settings/data'
+    ]);
+    for (const route of routes) expect(parseHash(`#${routePath(route)}`)).toEqual(route);
   });
 
   it('round-trips conversation ids through the path helper', () => {

@@ -2,9 +2,8 @@
   import { onMount } from 'svelte';
   import { RotateCcw, Search } from '@lucide/svelte';
   import Button from '../ui/Button.svelte';
-  import type { ToolRow } from '../../api';
+  import type { ToolCategoryName, ToolRow } from '../../api';
   import { ToolsState, toolsState } from '../../tools-state.svelte';
-  import McpServersSection from './McpServersSection.svelte';
   import {
     capabilityLabel,
     filterTools,
@@ -20,7 +19,27 @@
 
   let query = $state('');
 
+  // Chat M014: the filter-first presentation. The catalog opens closed and
+  // the category list is the way in — a chosen group shows its rows, and a
+  // typed query shows every group the query matched.
+  let selectedGroup = $state<ToolCategoryName | null>(null);
+
   const groups = $derived(groupTools(filterTools(store.tools, query)));
+  const searching = $derived(query.trim().length > 0);
+  // A chosen group that the current filter has emptied falls back to the
+  // filter's own result, so the panel never shows a stale selection.
+  const openGroup = $derived(
+    selectedGroup && groups.some(group => group.category === selectedGroup) ? selectedGroup : null
+  );
+  // The groups whose rows are shown. Every other group keeps its rows in the
+  // DOM, hidden: a deferred control is deferred, not removed.
+  const shownGroups = $derived(
+    openGroup
+      ? groups.filter(group => group.category === openGroup)
+      : searching
+        ? groups
+        : []
+  );
 
   onMount(() => {
     void store.load();
@@ -33,6 +52,15 @@
 
   function toggle(tool: ToolRow, event: Event) {
     void store.toggle(tool, (event.currentTarget as HTMLInputElement).checked);
+  }
+
+  /** One interaction opens a group; the same control closes it again. */
+  function selectGroup(category: ToolCategoryName) {
+    selectedGroup = selectedGroup === category ? null : category;
+  }
+
+  function isShown(category: ToolCategoryName): boolean {
+    return shownGroups.some(group => group.category === category);
   }
 </script>
 
@@ -77,9 +105,43 @@
     <p class="hint">Loading tools…</p>
   {/if}
 
+  {#if groups.length > 0}
+    <section class="tools-groups" aria-labelledby="tools-groups-title">
+      <h3 class="tools-groups-title" id="tools-groups-title">Tool categories</h3>
+      <p class="hint tools-groups-hint">
+        The catalog is closed by default. Choose a category to see its tools, or search by name,
+        id or category.
+      </p>
+      <ul class="tools-groups-list">
+        {#each groups as group (group.category)}
+          <li>
+            <button
+              type="button"
+              class="btn btn--secondary tools-group-button"
+              data-group={group.category}
+              aria-expanded={openGroup === group.category}
+              aria-controls={`tools-group-${group.category}`}
+              onclick={() => selectGroup(group.category)}
+            >
+              <span class="tools-group-name">{group.label + ' '}</span>
+              <span class="tools-group-count">({group.tools.length} {group.tools.length === 1 ? 'tool' : 'tools'})</span>
+            </button>
+          </li>
+        {/each}
+      </ul>
+    </section>
+  {/if}
+
   {#each groups as group (group.category)}
-    <section class="tools-group" aria-labelledby={`tools-group-${group.category}`}>
-      <h3 id={`tools-group-${group.category}`}>{group.label}</h3>
+    <!-- "Browser tools", not "Browser": the browser and plugins settings blocks
+         are regions of their own, and two landmarks may not share a name. -->
+    <section
+      class="tools-group"
+      id={`tools-group-${group.category}`}
+      aria-label={`${group.label} tools`}
+      hidden={!isShown(group.category)}
+    >
+      <h3>{group.label}</h3>
       <ul class="tools-list">
         {#each group.tools as tool (tool.id)}
           {@const rowState = toolRowState(tool)}
@@ -123,23 +185,14 @@
   {/each}
 
   {#if store.loaded && groups.length === 0}
-    <p class="hint">No tool matches “{query}”.</p>
+    <p class="hint">
+      {#if searching}
+        No tool matches “{query}”.
+      {:else}
+        No tools are available.
+      {/if}
+    </p>
   {/if}
-
-  <section class="tools-group tools-mcp" aria-labelledby="tools-mcp-title">
-    <h3 id="tools-mcp-title">MCP servers</h3>
-    {#if store.mcpAvailable}
-      <!-- Integration M015: the section is self-contained. The catalog toggle
-           above can only hide an approved server's tools; it can never expose
-           an unapproved one. -->
-      <McpServersSection />
-    {:else}
-      <p class="hint">
-        MCP servers are not available in this build. The catalog toggle above can only hide an
-        approved server's tools; it can never expose an unapproved one.
-      </p>
-    {/if}
-  </section>
 </div>
 
 <style>
@@ -180,8 +233,68 @@
     line-height: 1.5;
   }
 
+  .tools-groups {
+    margin: 0 0 4px;
+    padding: 12px 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface-raised);
+  }
+
+  .tools-groups-title {
+    margin: 0 0 2px;
+    font-size: 13px;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .tools-groups-hint {
+    margin: 0 0 10px;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+
+  .tools-groups-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    gap: 6px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .tools-group-button {
+    width: 100%;
+    min-height: 34px;
+    padding: 0 12px;
+    justify-content: space-between;
+    font-weight: 600;
+  }
+
+  .tools-group-button[aria-expanded='true'] {
+    border-color: color-mix(in srgb, var(--accent) 36%, var(--border));
+    background: var(--accent-weak);
+    color: var(--accent-text);
+  }
+
+  .tools-group-count {
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  .tools-group-button[aria-expanded='true'] .tools-group-count {
+    color: inherit;
+  }
+
   .tools-group {
     margin-top: 18px;
+  }
+
+  .tools-group[hidden] {
+    display: none;
   }
 
   .tools-group h3 {
@@ -270,10 +383,5 @@
     font-size: 13px;
     font-weight: 600;
     text-underline-offset: 2px;
-  }
-
-  .tools-mcp {
-    padding-top: 12px;
-    border-top: 1px solid var(--border);
   }
 </style>

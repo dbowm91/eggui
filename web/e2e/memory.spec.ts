@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import { mockProviderOrigin, mockProviderUrl } from './test-config';
+import { gotoSettings } from './settings-nav';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
@@ -101,7 +102,7 @@ test('scoped memory can be taught, used, edited, and deleted', async ({ page, re
   });
   expect(projectMemory.status()).toBe(201);
 
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'memory');
   await expect(page.getByRole('heading', { name: 'Memory', exact: true })).toBeVisible();
   const addMemory = page.getByRole('button', { name: 'Add memory' }).first();
   await addMemory.focus();
@@ -153,7 +154,7 @@ test('scoped memory can be taught, used, edited, and deleted', async ({ page, re
   await expect(globalDisclosure).not.toContainText('Project browser database');
 
   // Edit and delete the global item from Settings.
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'memory');
   await expect(globalItem).toBeVisible();
   await globalItem.getByRole('button', { name: 'Edit' }).click();
   const editDialog = page.getByRole('dialog');
@@ -190,7 +191,7 @@ test('memory settings survive a mobile viewport and expose project policy', asyn
     data: { name: `Mobile project ${Date.now()}` }
   })).json() as { id: string; name: string };
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'memory');
   await expect(page.getByRole('heading', { name: 'Memory', exact: true })).toBeVisible();
   const row = page.locator('.memory-project-item').filter({ hasText: folder.name });
   await expect(row).toBeVisible();

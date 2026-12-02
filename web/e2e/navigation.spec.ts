@@ -105,6 +105,47 @@ test('New chat does not add a chat until the first message is sent', async ({ pa
   expect(await userConversations(request)).toHaveLength(1);
 });
 
+test('chat header drops the subtitle and switches branches from mobile conversation actions', async ({ page, request }) => {
+  await clearWorkspace(request);
+  const connection = await createConnection(request, `Header branches ${Date.now()}`);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto('/');
+  await page.locator('.sidebar-primary').getByRole('button', { name: 'New chat', exact: true }).click();
+  await chooseModel(page, connection.name, 'fixture-model');
+  const original = 'original branch stays readable';
+  await page.locator('#message-draft').fill(original);
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 20_000 });
+
+  const userMessage = page.locator('.message--user').first();
+  await userMessage.hover();
+  await userMessage.getByRole('button', { name: 'Edit message' }).click();
+  const edited = 'edited branch is independently selectable';
+  await page.locator('#message-draft').fill(edited);
+  await page.getByRole('button', { name: 'Save edit and generate' }).click();
+  await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 20_000 });
+  await expect(page.locator('.chat-subtitle')).toHaveCount(0);
+  await expect(page.locator('.chat-header')).not.toContainText('fixture-model');
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  const actions = page.getByRole('button', { name: 'Conversation actions' });
+  await actions.click();
+  let branches = page.getByRole('menuitemradio');
+  await expect(branches).toHaveCount(2);
+  expect(await branches.evaluateAll(items => items.filter(item => item.getAttribute('aria-checked') === 'true').length)).toBe(1);
+  await page.getByRole('menuitemradio', { name: 'Main' }).click();
+  await expect(page.locator('.message-list')).toContainText(original);
+  await expect(page.locator('.message-list')).not.toContainText(edited);
+
+  await actions.click();
+  branches = page.getByRole('menuitemradio');
+  await expect(branches).toHaveCount(2);
+  expect(await page.getByRole('menuitemradio', { name: 'Main' }).getAttribute('aria-checked')).toBe('true');
+  await page.getByRole('menuitemradio', { name: 'Edit 1' }).click();
+  await expect(page.locator('.message-list')).toContainText(edited);
+  await expect(page.locator('.message-list')).not.toContainText(original);
+});
+
 test('recents list only unfiled chats and one line per chat', async ({ page, request }) => {
   await mkdir(evidence, { recursive: true });
   await clearWorkspace(request);

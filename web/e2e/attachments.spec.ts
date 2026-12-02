@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { mockProviderUrl } from './test-config';
+import { gotoSettings } from './settings-nav';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
@@ -201,7 +202,7 @@ test('blocked provider metadata and owner overrides change the image option with
   await expect(page.locator('.toast', { hasText: 'does not accept images' })).toBeVisible();
   await expect(page.locator('.attachment-chip')).toHaveCount(0);
 
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'data');
   const row = page.locator('.settings-row')
     .filter({ hasText: connection.name })
     .filter({ hasText: 'text-meta-model' })
@@ -243,7 +244,7 @@ test('storage panel reports usage and a sent file survives its conversation dele
   await page.getByRole('button', { name: 'Send message' }).click();
   await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 15_000 });
 
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'data');
   const storage = page.locator('section[aria-labelledby="storage-title"]');
   await expect(storage).toContainText('Attachment objects');
   await expect(storage).toContainText('objects');

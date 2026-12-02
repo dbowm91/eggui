@@ -3811,11 +3811,6 @@ class AppState {
     }
   }
 
-  async changeBranch(event: Event) {
-    const branchId = (event.currentTarget as HTMLSelectElement).value;
-    await this.activateBranch(branchId);
-  }
-
   async activateBranch(branchId: string) {
     if (!this.selectedConversationId) return;
     try {

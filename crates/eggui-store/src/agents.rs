@@ -1195,6 +1195,23 @@ impl Store {
         self.call(move |connection| connection.query_row(&format!("SELECT {ITEM_COLUMNS} FROM task_items WHERE assignee_agent_id=?1 AND state IN ('queued','running') ORDER BY updated_at_ms DESC,id LIMIT 1"), [agent_id], row_item).optional().map_err(Into::into)).await
     }
 
+    pub async fn get_task_item(
+        &self,
+        item_id: String,
+    ) -> Result<Option<TaskItemRecord>, StoreError> {
+        self.call(move |connection| {
+            connection
+                .query_row(
+                    &format!("SELECT {ITEM_COLUMNS} FROM task_items WHERE id=?1"),
+                    [item_id],
+                    row_item,
+                )
+                .optional()
+                .map_err(Into::into)
+        })
+        .await
+    }
+
     /// Account a durable provider Usage event once and charge its work item.
     pub async fn charge_agent_usage(
         &self,

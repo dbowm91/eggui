@@ -40,6 +40,36 @@ pub struct AgentMemoryEpisode {
     pub created_at_ms: i64,
 }
 
+/// Memory M028: the episode rows a bot or persistent agent may search.
+///
+/// The folder is the boundary and the agent id is a second fence, so two
+/// agents that share a folder still cannot read each other's episodes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpisodeScope {
+    pub folder_id: String,
+    pub agent_id: String,
+}
+
+/// One ranked episode. The score is derived from BM25 and the retention class;
+/// it is returned to the caller and stored in no snapshot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EpisodeScore {
+    pub episode: AgentMemoryEpisode,
+    pub retention_class: String,
+    pub score: f64,
+}
+
+/// Archive is deliberately absent: it is out of model retrieval exactly as it
+/// is out of the prompt tail.
+const EPISODE_SEARCHABLE_CLASSES: &str = "'hot','warm','cold'";
+/// Positional over memory_episode_fts(id UNINDEXED, title, summary).
+const EPISODE_BM25_COLUMNS: &str = "0.0, 3.0, 1.0";
+const EPISODE_CANDIDATE_MULTIPLIER: usize = 4;
+const EPISODE_CANDIDATE_LIMIT: usize = 40;
+const EPISODE_SEARCH_MAX_RESULTS: usize = 20;
+const EPISODE_HOT_BOOST: f64 = 0.6;
+const EPISODE_WARM_BOOST: f64 = 0.3;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentMemorySummaryNode {
     pub id: String,
@@ -337,6 +367,122 @@ impl Store {
         .await
     }
 
+    /// Memory M028: the episode scope a conversation's actor may search.
+    ///
+    /// A bot reads its own folder and the episodes of its main root agent, so
+    /// a lead or sibling agent's episodes stay out even when they share the
+    /// folder. A persistent agent reads its own folder and its own agent id.
+    /// An ephemeral agent, a plain chat and any other conversation have no
+    /// episode scope at all.
+    pub async fn episode_scope_for_conversation(
+        &self,
+        conversation_id: String,
+    ) -> Result<Option<EpisodeScope>, StoreError> {
+        self.call(move |connection| {
+            let conversation = conversation_id.as_str();
+            let bot_scope = connection
+                .query_row(
+                    "SELECT f.id,a.id FROM bots b JOIN folders f ON f.bot_id=b.id
+                     JOIN agents a ON a.bot_id=b.id
+                     WHERE b.conversation_id=?1 AND a.kind='main' AND a.parent_agent_id IS NULL
+                       AND a.lifetime='persistent' AND a.state='active'
+                       AND a.superseded_by IS NULL
+                     ORDER BY a.created_at_ms,a.id LIMIT 1",
+                    [conversation],
+                    |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
+                )
+                .optional()?;
+            if let Some((Some(folder_id), agent_id)) = bot_scope {
+                return Ok(Some(EpisodeScope {
+                    folder_id,
+                    agent_id,
+                }));
+            }
+            let agent_scope = connection
+                .query_row(
+                    "SELECT a.id,COALESCE(a.folder_id,bf.id)
+                     FROM agents a LEFT JOIN bots b ON b.id=a.bot_id
+                     LEFT JOIN folders bf ON bf.id=b.id
+                     WHERE a.conversation_id=?1 AND a.lifetime='persistent'
+                       AND a.state='active' AND a.superseded_by IS NULL
+                     ORDER BY a.created_at_ms,a.id LIMIT 1",
+                    [conversation],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .optional()?;
+            Ok(agent_scope.and_then(|(agent_id, folder_id)| {
+                folder_id.map(|folder_id| EpisodeScope {
+                    folder_id,
+                    agent_id,
+                })
+            }))
+        })
+        .await
+    }
+
+    /// Memory M028: ranked full-text search over one actor's own episodes.
+    ///
+    /// Hot, warm and cold are searchable; archive is out of model retrieval
+    /// exactly as it is out of the prompt tail. BM25 supplies the match
+    /// strength, a retention boost orders hot above warm above cold when match
+    /// strength is close, and ended_at_ms breaks remaining ties so the same
+    /// store and query always return the same order. A read never changes a
+    /// retention class.
+    pub async fn search_episodes(
+        &self,
+        scope: EpisodeScope,
+        query: String,
+        limit: usize,
+    ) -> Result<Vec<EpisodeScore>, StoreError> {
+        let limit = limit.clamp(1, EPISODE_SEARCH_MAX_RESULTS);
+        let terms = memory_terms_parts(&query, &[]);
+        let Some(fts) = memory_fts_query(&terms) else {
+            return Ok(Vec::new());
+        };
+        self.call(move |connection| {
+            let candidates = limit
+                .saturating_mul(EPISODE_CANDIDATE_MULTIPLIER)
+                .clamp(limit, EPISODE_CANDIDATE_LIMIT) as i64;
+            let mut statement = connection.prepare(&format!(
+                "SELECT e.id,e.agent_id,e.scope,e.folder_id,e.conversation_id,e.group_id,
+                        e.title,e.summary,e.source,e.started_at_ms,e.ended_at_ms,
+                        e.through_message_id,e.created_at_ms,e.retention_class,
+                        bm25(memory_episode_fts, {EPISODE_BM25_COLUMNS})
+                 FROM memory_episode_fts f JOIN memory_episodes e ON e.rowid=f.rowid
+                 WHERE memory_episode_fts MATCH ?1
+                   AND e.agent_id=?2 AND e.folder_id=?3
+                   AND e.retention_class IN ({EPISODE_SEARCHABLE_CLASSES})
+                 ORDER BY bm25(memory_episode_fts, {EPISODE_BM25_COLUMNS}) ASC,
+                          e.ended_at_ms DESC,e.id ASC
+                 LIMIT ?4"
+            ))?;
+            let mut scored = statement
+                .query_map(
+                    params![fts, scope.agent_id, scope.folder_id, candidates],
+                    |row| {
+                        let retention_class: String = row.get(13)?;
+                        let rank: f64 = row.get(14)?;
+                        Ok(EpisodeScore {
+                            episode: row_episode(row)?,
+                            score: -rank + episode_retention_boost(&retention_class),
+                            retention_class,
+                        })
+                    },
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            scored.sort_by(|left, right| {
+                right
+                    .score
+                    .total_cmp(&left.score)
+                    .then_with(|| right.episode.ended_at_ms.cmp(&left.episode.ended_at_ms))
+                    .then_with(|| left.episode.id.cmp(&right.episode.id))
+            });
+            scored.truncate(limit);
+            Ok(scored)
+        })
+        .await
+    }
+
     /// The prompt-facing read for a persistent agent. It ranks the agent's own
     /// folder against the current work instead of taking the most recently
     /// updated rows, and keeps at most one relevant episode and the highest
@@ -414,6 +560,16 @@ impl Store {
         bundle.episodes = episode.into_iter().collect();
         bundle.nodes = node.into_iter().collect();
         Ok(Some(bundle))
+    }
+}
+
+/// Hot outranks warm, warm outranks cold. BM25 stays the primary signal; the
+/// boost only decides close calls.
+fn episode_retention_boost(retention_class: &str) -> f64 {
+    match retention_class {
+        "hot" => EPISODE_HOT_BOOST,
+        "warm" => EPISODE_WARM_BOOST,
+        _ => 0.0,
     }
 }
 
@@ -1018,6 +1174,315 @@ mod tests {
             .await
             .unwrap();
         (directory, store, root, lead, ephemeral)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_episode(
+        store: &Store,
+        agent_id: &str,
+        folder_id: &str,
+        id: &str,
+        title: &str,
+        summary: &str,
+        retention_class: &str,
+        ended_at_ms: i64,
+    ) {
+        let agent_id = agent_id.to_owned();
+        let folder_id = folder_id.to_owned();
+        let id = id.to_owned();
+        let title = title.to_owned();
+        let summary = summary.to_owned();
+        let retention_class = retention_class.to_owned();
+        store
+            .call(move |connection| {
+                connection.execute(
+                    "INSERT INTO memory_episodes(id,agent_id,scope,folder_id,conversation_id,group_id,title,summary,source,started_at_ms,ended_at_ms,through_message_id,created_at_ms,retention_class) VALUES(?1,?2,'project',?3,NULL,NULL,?4,?5,'wake',?6,?7,NULL,?7,?8)",
+                    params![id, agent_id, folder_id, title, summary, ended_at_ms - 1_000, ended_at_ms, retention_class],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn bot_scope(store: &Store, name: &str) -> (BotRecord, EpisodeScope) {
+        let bot = store.create_bot(Some(name.into())).await.unwrap();
+        let scope = store
+            .episode_scope_for_conversation(bot.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        (bot, scope)
+    }
+
+    #[tokio::test]
+    async fn episode_scope_is_the_bot_root_the_persistent_agent_and_nothing_else() {
+        let (_directory, store, root, lead, ephemeral) = agents().await;
+        let bot = store
+            .get_bot(root.bot_id.clone().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let scope = store
+            .episode_scope_for_conversation(bot.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(scope.folder_id, bot.folder_id);
+        assert_eq!(scope.agent_id, root.id, "a bot reads its main root agent");
+
+        let lead_scope = store
+            .episode_scope_for_conversation(lead.conversation_id.clone().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lead_scope.folder_id, lead.folder_id.clone().unwrap());
+        assert_eq!(lead_scope.agent_id, lead.id, "an agent reads its own id");
+
+        assert!(
+            store
+                .episode_scope_for_conversation(ephemeral.conversation_id.clone().unwrap())
+                .await
+                .unwrap()
+                .is_none(),
+            "an ephemeral agent has no episode scope"
+        );
+        let plain = store.create_conversation().await.unwrap();
+        assert!(
+            store
+                .episode_scope_for_conversation(plain.id)
+                .await
+                .unwrap()
+                .is_none(),
+            "a plain chat has no episode scope"
+        );
+    }
+
+    #[tokio::test]
+    async fn episode_search_never_crosses_the_agent_or_folder_fence() {
+        let (_directory, store, root, lead, _ephemeral) = agents().await;
+        let bot = store
+            .get_bot(root.bot_id.clone().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let own = store
+            .episode_scope_for_conversation(bot.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let (_sibling_bot, sibling) = bot_scope(&store, "Sibling").await;
+        insert_episode(
+            &store,
+            &own.agent_id,
+            &own.folder_id,
+            "episode:own",
+            "Regatta checklist",
+            "The regatta checklist lives in this bot's own folder.",
+            "warm",
+            5_000,
+        )
+        .await;
+        // Same folder, different agent: the agent id is a second fence.
+        insert_episode(
+            &store,
+            &lead.id,
+            &own.folder_id,
+            "episode:same-folder-sibling",
+            "Regatta sibling",
+            "A sibling agent shares this folder.",
+            "warm",
+            4_000,
+        )
+        .await;
+        insert_episode(
+            &store,
+            &sibling.agent_id,
+            &sibling.folder_id,
+            "episode:sibling",
+            "Regatta elsewhere",
+            "Another bot owns this regatta.",
+            "warm",
+            3_000,
+        )
+        .await;
+
+        let own_hits = store
+            .search_episodes(own.clone(), "regatta".into(), 8)
+            .await
+            .unwrap();
+        assert_eq!(own_hits.len(), 1, "same-folder sibling is excluded");
+        assert_eq!(own_hits[0].episode.id, "episode:own");
+
+        let sibling_hits = store
+            .search_episodes(sibling, "regatta".into(), 8)
+            .await
+            .unwrap();
+        assert_eq!(sibling_hits.len(), 1);
+        assert_eq!(sibling_hits[0].episode.id, "episode:sibling");
+
+        let lead_scope = store
+            .episode_scope_for_conversation(lead.conversation_id.clone().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            store
+                .search_episodes(lead_scope, "regatta checklist".into(), 8)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a parent reads none of the bot folder"
+        );
+    }
+
+    #[tokio::test]
+    async fn episode_search_reads_hot_warm_cold_excludes_archive_and_changes_no_class() {
+        let (_directory, store, _root, _lead, _ephemeral) = agents().await;
+        let (_bot, scope) = bot_scope(&store, "Retention").await;
+        let scoped = [
+            ("episode:hot", "Saffron harbour", "hot"),
+            ("episode:warm", "Marigold harbour", "warm"),
+            ("episode:cold", "Cobalt harbour", "cold"),
+            ("episode:archive", "Obsidian harbour", "archive"),
+        ];
+        for (index, (id, title, retention)) in scoped.iter().enumerate() {
+            insert_episode(
+                &store,
+                &scope.agent_id,
+                &scope.folder_id,
+                id,
+                title,
+                "A retained episode in the bot's own folder.",
+                retention,
+                10_000 - index as i64,
+            )
+            .await;
+        }
+        for (term, id, retention) in [
+            ("saffron", "episode:hot", "hot"),
+            ("marigold", "episode:warm", "warm"),
+            ("cobalt", "episode:cold", "cold"),
+        ] {
+            let hits = store
+                .search_episodes(scope.clone(), term.into(), 8)
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1, "{retention} is searchable");
+            assert_eq!(hits[0].episode.id, id);
+            assert_eq!(hits[0].retention_class, retention);
+        }
+        assert!(
+            store
+                .search_episodes(scope.clone(), "obsidian".into(), 8)
+                .await
+                .unwrap()
+                .is_empty(),
+            "archive is out of model retrieval"
+        );
+        let classes: Vec<String> = store
+            .call(move |connection| {
+                let mut statement = connection
+                    .prepare("SELECT retention_class FROM memory_episodes ORDER BY id")?;
+                Ok(statement
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(classes, vec!["archive", "cold", "hot", "warm"]);
+    }
+
+    #[tokio::test]
+    async fn episode_search_ranks_hot_above_warm_above_cold_deterministically() {
+        let (_directory, store, _root, _lead, _ephemeral) = agents().await;
+        let (_bot, scope) = bot_scope(&store, "Ranking").await;
+        for (index, (id, retention)) in [
+            ("episode:hot", "hot"),
+            ("episode:warm", "warm"),
+            ("episode:cold", "cold"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            insert_episode(
+                &store,
+                &scope.agent_id,
+                &scope.folder_id,
+                id,
+                "Lighthouse deployment review",
+                "The lighthouse deployment review text is identical for every class.",
+                retention,
+                9_000 - index as i64,
+            )
+            .await;
+        }
+        // Same class: the newer ended_at wins the tie-break.
+        insert_episode(
+            &store,
+            &scope.agent_id,
+            &scope.folder_id,
+            "episode:beacon-old",
+            "Beacon ledger",
+            "The beacon ledger text is identical.",
+            "cold",
+            1_000,
+        )
+        .await;
+        insert_episode(
+            &store,
+            &scope.agent_id,
+            &scope.folder_id,
+            "episode:beacon-new",
+            "Beacon ledger",
+            "The beacon ledger text is identical.",
+            "cold",
+            2_000,
+        )
+        .await;
+
+        let first = store
+            .search_episodes(scope.clone(), "lighthouse".into(), 8)
+            .await
+            .unwrap();
+        let ids = first
+            .iter()
+            .map(|hit| hit.episode.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            vec!["episode:hot", "episode:warm", "episode:cold"],
+            "the retention boost orders hot above warm above cold"
+        );
+        assert!(first[0].score > first[1].score);
+        assert!(first[1].score > first[2].score);
+
+        let again = store
+            .search_episodes(scope.clone(), "lighthouse".into(), 8)
+            .await
+            .unwrap();
+        assert_eq!(
+            first.iter().map(|hit| &hit.episode.id).collect::<Vec<_>>(),
+            again.iter().map(|hit| &hit.episode.id).collect::<Vec<_>>(),
+            "the same store and query return the same order"
+        );
+        assert_eq!(
+            first.iter().map(|hit| hit.score).collect::<Vec<_>>(),
+            again.iter().map(|hit| hit.score).collect::<Vec<_>>()
+        );
+
+        let beacons = store
+            .search_episodes(scope, "beacon".into(), 8)
+            .await
+            .unwrap();
+        assert_eq!(
+            beacons
+                .iter()
+                .map(|hit| hit.episode.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["episode:beacon-new", "episode:beacon-old"],
+            "ended_at_ms breaks a same-class tie"
+        );
     }
 
     /// Bots M021: the conversation summary node mirrors the compaction's

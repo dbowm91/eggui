@@ -1,4 +1,5 @@
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import { gotoSettings } from './settings-nav';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
@@ -120,7 +121,7 @@ test('creates, starts, stops and deletes a workspace from the manager', async ({
 });
 
 test('saves the workspace TTL and rejects an out-of-range value inline', async ({ page, request }) => {
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'coding');
   const section = page.locator('section[aria-labelledby="coding-title"]');
   await expect(section).toBeVisible({ timeout: 30_000 });
   await expect(section).toContainText('Coding runs in a local Linux VM.');

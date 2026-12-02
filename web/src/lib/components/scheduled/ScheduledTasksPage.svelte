@@ -127,7 +127,8 @@
 </script>
 
 <div class="scheduled-page">
-  <header class="scheduled-header">
+  <!-- A header here would be a second banner landmark beside the top bar. -->
+  <div class="scheduled-header">
     <div>
       <h1>Scheduled</h1>
       <p class="scheduled-subtitle">Tasks run in this local server, even when no browser is open. The results wait for you here.</p>
@@ -135,14 +136,14 @@
     <button type="button" class="btn btn--primary" onclick={openNew} disabled={disabled}>
       <Plus class="icon-sm" aria-hidden="true" /> New task
     </button>
-  </header>
+  </div>
 
   {#if disabled}
     <div class="scheduled-banner" role="status">
       <CalendarClock class="icon" aria-hidden="true" />
       <div>
         <strong>Scheduled tasks are turned off</strong>
-        <p>Existing tasks stay visible, editable and deletable, but nothing new starts. Turn them back on in <a href="#/settings">Settings</a>.</p>
+        <p>Existing tasks stay visible, editable and deletable, but nothing new starts. Turn them back on in <a href="#/settings/data">Settings</a>.</p>
       </div>
     </div>
   {/if}
@@ -337,6 +338,7 @@
     margin: 0 auto;
     padding: 24px 20px 60px;
     display: grid;
+    align-content: start;
     gap: 18px;
   }
 
@@ -380,6 +382,7 @@
 
   .scheduled-filters {
     display: flex;
+    align-items: center;
     gap: 6px;
     flex-wrap: wrap;
   }

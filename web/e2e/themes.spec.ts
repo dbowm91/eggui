@@ -1,6 +1,7 @@
 import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
+import { gotoSettings } from './settings-nav';
 import AxeBuilder from '@axe-core/playwright';
 
 const themes = [
@@ -109,7 +110,8 @@ async function selectTheme(page: Page, id: string, label: string, color: string,
 }
 
 async function ensurePage(page: Page, route: 'settings' | 'chat') {
-  await page.goto(route === 'settings' ? '/#/settings' : '/#/chat');
+  if (route === 'settings') await gotoSettings(page, 'general');
+  else await page.goto('/#/chat');
   if (route === 'settings') await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible();
   else await expect(page.getByRole('region', { name: 'Chat workspace' })).toBeVisible();
 }
@@ -163,6 +165,9 @@ test('Chat M009 themes meet contrast, focus and axe gates and retain visual evid
   for (const item of themes) {
     await ensurePage(page, 'settings');
     await selectTheme(page, item.id, item.label, item.color, item.bg, item.accent);
+    const tabStripBackground = await page.locator('.settings-tabs').evaluate(element => getComputedStyle(element).backgroundColor);
+    expect(tabStripBackground).not.toBe('transparent');
+    expect(tabStripBackground).not.toBe('rgba(0, 0, 0, 0)');
     await page.reload();
     await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible();
     await expect.poll(() => page.evaluate(() => (window as Window & { __m009FirstTheme?: { theme: string; color: string | null } }).__m009FirstTheme))

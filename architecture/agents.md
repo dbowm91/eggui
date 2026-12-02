@@ -201,3 +201,33 @@ against stored, verified outcomes before retrieval. The current check measures
 step coverage in stored task evidence; it does not execute steps or run a
 candidate-versus-baseline replay. Superseded and retired versions remain
 readable, and promotion creates an explicit proposal rather than copying data.
+
+## Agent run envelope (Bots M024)
+
+A lead or subagent run uses the existing Thorough profile by default: up to 60
+provider requests, 50 tool calls, 20 searches and 30 fetches, with the existing
+web_search_thorough_deadline_seconds setting. web_search_max_tier = standard
+keeps agent runs on Standard. Per-item and root daily token budgets remain the
+cost authority and can stop a run before its profile is exhausted; the profile
+only bounds work attempted in one run. The root retains the bot-wake envelope.
+See [Bots M024](../plans/implementation/bots/024-surface-run-budgets.md).
+
+## Delegated context and result handoff (A012)
+
+A lead or subagent context is assembled by named sections: required identity (512 B),
+parent and parent instructions (1 KiB), current item (24 KiB), child instructions (4 KiB),
+effective tools/removals/daily budget/memory-write mode (2 KiB), and newest-first open
+messages (6 KiB). Required sections total at most 24 KiB. Optional agent memory (4 KiB),
+group blackboard (2 KiB), candidate notes (1 KiB) and playbooks (1 KiB) use the remaining
+budget in that order. The complete context is at most 32 KiB. Optional cuts name the
+section and omitted bytes; an over-cap required section is refused as
+`agent_context_too_large`, never silently cut. The refusal happens before a provider call.
+
+`read_task_result` returns only the structured result projection (summary, claims,
+artifacts, evidence, open questions, item state and verification state) within 12 KiB.
+It is available to agent identities, including the bot-surface root, and permits only the
+assignee or an ancestor reading an item in `review`, `done` or `failed` with a stored
+result. It does not read a transcript, change verification or mark anything read. A
+non-minimal report wake keeps its bounded summary, adds the result counts and item-specific
+`read_task_result` direction within 2,000 characters, and then closes the report message as
+before.

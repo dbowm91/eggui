@@ -1,14 +1,12 @@
 <script lang="ts">
   import { DropdownMenu } from 'bits-ui';
-  import { Archive, ArchiveRestore, BookOpen, EyeOff, Globe2, Info, Layers, MoreHorizontal, Pencil, Pin, PinOff, Trash2 } from '@lucide/svelte';
+  import { Archive, ArchiveRestore, BookOpen, Check, EyeOff, Globe2, Info, Layers, MoreHorizontal, Pencil, Pin, PinOff, Trash2 } from '@lucide/svelte';
   import { app } from '../../app-state.svelte';
-  import { memoryModeExplanations, memoryModeLabels } from '../../memory';
   import Button from '../ui/Button.svelte';
   import Composer from './Composer.svelte';
   import ContextPanel from './ContextPanel.svelte';
   import MessageList from './MessageList.svelte';
 
-  const projectFolder = $derived(app.currentFolder);
   // Bots M008: the Context inspector exists only for a bot's one conversation.
   const botConversation = $derived(app.botForConversation(app.selectedConversationId));
 
@@ -24,8 +22,6 @@
             : ''
   );
 
-  const messageCount = $derived(app.visibleMessages.length);
-  const branchCount = $derived(app.conversationDetail?.branches.length ?? 0);
   const conversationMemoryOn = $derived(app.currentConversation?.memory_enabled !== false);
   let dragDepth = $state(0);
   const dropActive = $derived(dragDepth > 0);
@@ -137,39 +133,33 @@
                           <Trash2 class="icon-sm" aria-hidden="true" /> Delete
                         </DropdownMenu.Item>
                       {/if}
+                      {#if app.conversationDetail && app.conversationDetail.branches.length > 1}
+                        <DropdownMenu.Separator class="menu-separator" />
+                        <DropdownMenu.Group>
+                          <DropdownMenu.GroupHeading class="menu-label">Version</DropdownMenu.GroupHeading>
+                          <DropdownMenu.RadioGroup
+                            aria-label="Version"
+                            value={app.conversationDetail.conversation.selected_branch_id}
+                            onValueChange={(branchId) => void app.activateBranch(branchId)}
+                          >
+                            {#each app.conversationDetail.branches as branch (branch.id)}
+                              <DropdownMenu.RadioItem class="menu-item" value={branch.id}>
+                                {#if branch.id === app.conversationDetail.conversation.selected_branch_id}
+                                  <Check class="icon-sm" aria-hidden="true" />
+                                {:else}
+                                  <span class="icon-sm" aria-hidden="true"></span>
+                                {/if}
+                                {branch.name}
+                              </DropdownMenu.RadioItem>
+                            {/each}
+                          </DropdownMenu.RadioGroup>
+                        </DropdownMenu.Group>
+                      {/if}
                     </DropdownMenu.Content>
                   </DropdownMenu.Portal>
                 </DropdownMenu.Root>
               </div>
             {/if}
-            <div class="chat-subtitle">
-              <span>{messageCount} message{messageCount === 1 ? '' : 's'}</span>
-              {#if app.selectedConnection?.name}<span>·</span><span>{app.selectedConnection.name}</span>{/if}
-              {#if app.selectedModelId}<span>·</span><span>{app.selectedModelId}</span>{/if}
-              {#if projectFolder}
-                <span>·</span>
-                <span class="memory-mode-indicator">
-                  <span class="badge" title={memoryModeExplanations[projectFolder.memory_mode]}>
-                    Memory: {memoryModeLabels[projectFolder.memory_mode]}
-                  </span>
-                </span>
-              {/if}
-              {#if branchCount > 1}
-                <label class="branch-select">
-                  <span>Version</span>
-                  <select
-                    class="select"
-                    aria-label="Conversation version"
-                    value={app.conversationDetail?.conversation.selected_branch_id}
-                    onchange={(event) => void app.changeBranch(event)}
-                  >
-                    {#each app.conversationDetail?.branches ?? [] as branch (branch.id)}
-                      <option value={branch.id}>{branch.name}</option>
-                    {/each}
-                  </select>
-                </label>
-              {/if}
-            </div>
           </div>
           <div class="chat-actions">
             <button

@@ -2,6 +2,7 @@ import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { mockProviderOrigin, mockProviderUrl } from './test-config';
+import { gotoSettings } from './settings-nav';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = 'http://127.0.0.1:' + port;
@@ -59,7 +60,7 @@ test('Settings exposes Eggsearch health and persists the recovery controls', asy
   };
   expect(initial).toMatchObject({ web_search_degraded_fallback: true, web_search_allow_unlisted_fetch: true });
 
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'search');
   await expect(page.getByRole('heading', { name: 'Eggsearch health' })).toBeVisible();
   await expect(page.getByText('Readiness: ready')).toBeVisible();
   await expect(page.getByText(/Last probe:/)).toBeVisible();

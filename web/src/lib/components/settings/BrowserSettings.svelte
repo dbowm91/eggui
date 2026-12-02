@@ -60,7 +60,7 @@
 </script>
 
 <div class="browser-settings">
-  <div class="settings-row">
+  <div class="settings-row" id="settings-row-browser-tools">
     <div class="settings-row-label">
       <h3>Browser tools</h3>
       <p>
@@ -86,7 +86,7 @@
     </label>
   </div>
 
-  <div class="settings-row">
+  <div class="settings-row" id="settings-row-browser-visible-window">
     <div class="settings-row-label">
       <h3>Visible window</h3>
       <p>
@@ -106,7 +106,7 @@
     </label>
   </div>
 
-  <div class="settings-row">
+  <div class="settings-row" id="settings-row-browser-attach">
     <div class="settings-row-label">
       <h3>Attach to a running browser</h3>
       <p>
@@ -128,7 +128,7 @@
   </div>
 
   <form class="settings-subsection" aria-labelledby="browser-hosts-title" onsubmit={saveHosts}>
-    <div class="settings-row">
+    <div class="settings-row" id="settings-row-browser-hosts">
       <div class="settings-row-label">
         <h3 id="browser-hosts-title">Allowed hosts</h3>
         <p>
@@ -153,7 +153,7 @@
     {/if}
   </form>
 
-  <div class="settings-row">
+  <div class="settings-row" id="settings-row-browser-profile">
     <div class="settings-row-label">
       <h3>Browser profile</h3>
       <p>

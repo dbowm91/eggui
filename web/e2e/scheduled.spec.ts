@@ -191,6 +191,47 @@ test('a task is created from chat, runs now, notifies, edits, pauses, resumes an
   expect(conversations[0].title.startsWith('Check https://example.com/status')).toBe(true);
 });
 
+test('filter pills keep their height at both shell sizes and long lists scroll inside the page', async ({ page, request }) => {
+  const connection = await createConnection(request);
+  // The server refuses an eleventh active task, so the longest list a page can
+  // hold is the ten-task cap itself.
+  for (let index = 0; index < 10; index += 1) {
+    const created = await request.post('/api/v1/scheduled-tasks', {
+      headers,
+      data: {
+        title: `Layout task ${index + 1}`,
+        instructions: 'Keep the scheduled list scrollable.',
+        schedule_kind: 'once',
+        once_at_ms: Date.now() + 3_600_000,
+        timezone: 'UTC',
+        model_connection_id: connection.id,
+        model_id: 'task-model'
+      }
+    });
+    expect(created.status(), await created.text()).toBe(201);
+  }
+
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await page.goto('/#/scheduled');
+  await expect(page.locator('.scheduled-row')).toHaveCount(10);
+  const pills = page.locator('.scheduled-filter');
+  const shortHeights = await pills.evaluateAll(items => items.map(item => item.getBoundingClientRect().height));
+  expect(shortHeights).toHaveLength(5);
+  expect(Math.max(...shortHeights) - Math.min(...shortHeights)).toBeLessThanOrEqual(1);
+  const shortPageScrolls = await page.locator('.scheduled-page').evaluate(element => element.scrollHeight > element.clientHeight);
+  expect(shortPageScrolls).toBe(true);
+
+  await page.setViewportSize({ width: 1440, height: 1200 });
+  const tallHeights = await pills.evaluateAll(items => items.map(item => item.getBoundingClientRect().height));
+  expect(tallHeights).toHaveLength(5);
+  expect(Math.max(...tallHeights) - Math.min(...tallHeights)).toBeLessThanOrEqual(1);
+  expect(Math.abs(tallHeights[0] - shortHeights[0])).toBeLessThanOrEqual(2);
+  const scheduledPage = page.locator('.scheduled-page');
+  expect(await scheduledPage.evaluate(element => element.scrollHeight > element.clientHeight)).toBe(true);
+  await scheduledPage.evaluate(element => { element.scrollTop = element.scrollHeight; });
+  expect(await scheduledPage.evaluate(element => element.scrollTop)).toBeGreaterThan(0);
+});
+
 test('manual creation validates the form, stops a run, and the mobile drawer reaches Scheduled', async ({ page, request }) => {
   await mkdir(evidence, { recursive: true });
   await page.goto('/');

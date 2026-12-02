@@ -37,7 +37,9 @@ pub use agent_grants::{
     AgentGrantRequest, BotCapabilityDenial, MEMORY_EVIDENCE_INVALID, QuarantineMemoryRequest,
     QuarantinedMemory,
 };
-pub use agent_memory::{AgentMemoryBundle, AgentMemoryEpisode, AgentMemorySummaryNode};
+pub use agent_memory::{
+    AgentMemoryBundle, AgentMemoryEpisode, AgentMemorySummaryNode, EpisodeScope, EpisodeScore,
+};
 pub use agents::{
     AGENT_BUDGET_RAISE_REFUSED, AGENT_CYCLE, AGENT_INVALID, AGENT_LIMIT_REACHED,
     AGENT_RESTORE_REFUSED, AGENT_TOKEN_BUDGET_EXCEEDED, AGENT_UNKNOWN,
@@ -74,7 +76,7 @@ pub use portable::{
     PortableTaskItem, TaskGroupArchive,
 };
 
-pub const SCHEMA_VERSION: i64 = 60;
+pub const SCHEMA_VERSION: i64 = 61;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -4544,7 +4546,7 @@ impl Store {
         self.call(|connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            rebuild_memory_fts(&transaction)?;
+            rebuild_memory_indexes(&transaction)?;
             transaction.commit()?;
             Ok(())
         })
@@ -10647,7 +10649,7 @@ impl Store {
                     params![message_id, snapshot.widget_id, snapshot.spec_sha256, columns_json, rows_json, snapshot.row_count, i64::from(snapshot.truncated), snapshot.computed_at_ms],
                 )?;
             }
-            rebuild_memory_fts(&transaction)?;
+            rebuild_memory_indexes(&transaction)?;
             transaction.commit()?;
             Ok(preview)
         }).await
@@ -14348,6 +14350,10 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
                 .execute_batch(include_str!("../migrations/0060_bot_wake_supervision.sql"))?;
             migrated = 60;
         }
+        if migrated == 60 {
+            transaction.execute_batch(include_str!("../migrations/0061_memory_episode_fts.sql"))?;
+            migrated = 61;
+        }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
                 "No migration path exists for this database schema.".into(),
@@ -16830,6 +16836,17 @@ fn insert_memory_entities(
 fn rebuild_memory_fts(connection: &Connection) -> Result<(), StoreError> {
     connection.execute("DELETE FROM memory_fts", [])?;
     connection.execute("INSERT INTO memory_fts(memory_id,title,content,retrieval_keys,entities) SELECT m.id,m.title,m.content,m.retrieval_keys,coalesce((SELECT group_concat(entity,' ') FROM memory_entities WHERE memory_id=m.id),'') FROM memories m", [])?;
+    Ok(())
+}
+
+/// Memory M028: both memory indexes are derived from canonical rows and are
+/// rebuilt together after an import or from the owner's rebuild action.
+fn rebuild_memory_indexes(connection: &Connection) -> Result<(), StoreError> {
+    rebuild_memory_fts(connection)?;
+    connection.execute(
+        "INSERT INTO memory_episode_fts(memory_episode_fts) VALUES('rebuild')",
+        [],
+    )?;
     Ok(())
 }
 
@@ -32650,7 +32667,348 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(version, 60);
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[tokio::test]
+    async fn migration_0061_indexes_existing_episodes_and_keeps_the_index_in_sync() {
+        let (directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Episodes".into())).await.unwrap();
+        let scope = store
+            .episode_scope_for_conversation(bot.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let episode_id = "episode:fixture:m028";
+        {
+            let agent_id = scope.agent_id.clone();
+            let folder_id = scope.folder_id.clone();
+            store
+                .call(move |connection| {
+                    connection.execute(
+                        "INSERT INTO memory_episodes(id,agent_id,scope,folder_id,conversation_id,group_id,title,summary,source,started_at_ms,ended_at_ms,through_message_id,created_at_ms,retention_class) VALUES(?1,?2,'project',?3,NULL,NULL,?4,?5,'wake',?6,?7,NULL,?7,'warm')",
+                        params![episode_id, agent_id, folder_id, "Deployment regatta", "The owner reviews the deployment regatta every Tuesday.", 1_000_i64, 2_000_i64],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        // A schema-60 database has the canonical episodes and no index.
+        store
+            .call(|connection| {
+                connection.execute_batch(
+                    "DROP TRIGGER memory_episodes_fts_insert;
+                     DROP TRIGGER memory_episodes_fts_update;
+                     DROP TRIGGER memory_episodes_fts_delete;
+                     DROP TABLE memory_episode_fts;
+                     PRAGMA user_version=60;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(store);
+        let store = Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let version: i64 = store
+            .call(|connection| {
+                Ok(connection.pragma_query_value(None, "user_version", |row| row.get(0))?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(version, 61);
+        let canonical: (String, String) = store
+            .call(move |connection| {
+                Ok(connection.query_row(
+                    "SELECT title,summary FROM memory_episodes WHERE id=?1",
+                    [episode_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(canonical.0, "Deployment regatta", "no row is rewritten");
+        assert_eq!(
+            canonical.1,
+            "The owner reviews the deployment regatta every Tuesday."
+        );
+        assert_eq!(
+            store
+                .call(|connection| {
+                    Ok(connection.query_row(
+                        "SELECT count(*) FROM memory_episode_fts WHERE memory_episode_fts MATCH 'regatta'",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )?)
+                })
+                .await
+                .unwrap(),
+            1,
+            "the migration rebuild indexes existing episodes"
+        );
+        store
+            .call(move |connection| {
+                connection.execute(
+                    "UPDATE memory_episodes SET title='Harbour ledger',summary='A quiet ledger entry without the old word.' WHERE id=?1",
+                    [episode_id],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (old_text, new_text): (i64, i64) = store
+            .call(|connection| {
+                Ok((
+                    connection.query_row(
+                        "SELECT count(*) FROM memory_episode_fts WHERE memory_episode_fts MATCH 'regatta'",
+                        [],
+                        |row| row.get(0),
+                    )?,
+                    connection.query_row(
+                        "SELECT count(*) FROM memory_episode_fts WHERE memory_episode_fts MATCH 'harbour'",
+                        [],
+                        |row| row.get(0),
+                    )?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(old_text, 0, "an update removes the old text");
+        assert_eq!(new_text, 1, "an update indexes the new text");
+        store
+            .call(move |connection| {
+                connection.execute("DELETE FROM memory_episodes WHERE id=?1", [episode_id])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .call(|connection| {
+                    Ok(connection.query_row(
+                        "SELECT count(*) FROM memory_episode_fts WHERE memory_episode_fts MATCH 'ledger'",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )?)
+                })
+                .await
+                .unwrap(),
+            0,
+            "a delete removes its index row"
+        );
+        // A rolled-back settlement leaves neither the episode nor its index row.
+        {
+            let agent_id = scope.agent_id.clone();
+            let folder_id = scope.folder_id.clone();
+            store
+                .call(move |connection| {
+                    let transaction = connection.transaction()?;
+                    transaction.execute(
+                        "INSERT INTO memory_episodes(id,agent_id,scope,folder_id,conversation_id,group_id,title,summary,source,started_at_ms,ended_at_ms,through_message_id,created_at_ms,retention_class) VALUES('episode:rollback',?1,'project',?2,NULL,NULL,'Rollback marker','A rolled-back wake writes nothing.','wake',1,2,NULL,2,'warm')",
+                        params![agent_id, folder_id],
+                    )?;
+                    transaction.rollback()?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        assert!(
+            store
+                .search_episodes(scope.clone(), "rollback".into(), 5)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a rollback leaves no searchable episode"
+        );
+        let (episodes, indexed): (i64, i64) = store
+            .call(|connection| {
+                Ok((
+                    connection
+                        .query_row("SELECT count(*) FROM memory_episodes", [], |row| row.get(0))?,
+                    connection.query_row("SELECT count(*) FROM memory_episode_fts", [], |row| {
+                        row.get(0)
+                    })?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(episodes, 0);
+        assert_eq!(indexed, 0);
+    }
+
+    #[tokio::test]
+    async fn rebuild_memory_index_restores_the_memory_and_episode_indexes() {
+        let (_directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Rebuild".into())).await.unwrap();
+        let scope = store
+            .episode_scope_for_conversation(bot.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let memory = store
+            .create_memory(memory_input(
+                "project",
+                Some(&bot.folder_id),
+                "fact",
+                "Rebuild checklist",
+                "The rebuild checklist is short.",
+                false,
+            ))
+            .await
+            .unwrap();
+        {
+            let agent_id = scope.agent_id.clone();
+            let folder_id = scope.folder_id.clone();
+            store
+                .call(move |connection| {
+                    connection.execute(
+                        "INSERT INTO memory_episodes(id,agent_id,scope,folder_id,conversation_id,group_id,title,summary,source,started_at_ms,ended_at_ms,through_message_id,created_at_ms,retention_class) VALUES('episode:rebuild',?1,'project',?2,NULL,NULL,'Regatta rebuild','The regatta rebuild episode is short.','wake',1,2,NULL,2,'warm')",
+                        params![agent_id, folder_id],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        // Remove one row from each derived index without touching a canonical row.
+        {
+            let memory = memory.clone();
+            store
+                .call(move |connection| {
+                    connection.execute("DELETE FROM memory_fts WHERE memory_id=?1", [&memory.id])?;
+                    let (rowid, id, title, summary): (i64, String, String, String) = connection
+                        .query_row(
+                            "SELECT rowid,id,title,summary FROM memory_episodes WHERE id='episode:rebuild'",
+                            [],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                        )?;
+                    connection.execute(
+                        "INSERT INTO memory_episode_fts(memory_episode_fts,rowid,id,title,summary) VALUES('delete',?1,?2,?3,?4)",
+                        params![rowid, id, title, summary],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        assert!(
+            store
+                .search_episodes(scope.clone(), "regatta".into(), 5)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the test removed the episode index row"
+        );
+        store.rebuild_memory_index().await.unwrap();
+        assert!(
+            store
+                .search_episodes(scope, "regatta".into(), 5)
+                .await
+                .unwrap()
+                .len()
+                == 1,
+            "a rebuild restores the episode index"
+        );
+        let (memories, episodes): (i64, i64) = store
+            .call(|connection| {
+                Ok((
+                    connection.query_row(
+                        "SELECT count(*) FROM memory_fts WHERE memory_fts MATCH 'rebuild'",
+                        [],
+                        |row| row.get(0),
+                    )?,
+                    connection.query_row("SELECT count(*) FROM memory_episode_fts", [], |row| {
+                        row.get(0)
+                    })?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(memories, 1, "the memory index is rebuilt too");
+        assert_eq!(episodes, 1);
+    }
+
+    #[tokio::test]
+    async fn episode_search_survives_portable_export_and_import_without_exporting_the_index() {
+        let (_directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Portable".into())).await.unwrap();
+        let scope = store
+            .episode_scope_for_conversation(bot.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        {
+            let agent_id = scope.agent_id.clone();
+            let folder_id = scope.folder_id.clone();
+            store
+                .call(move |connection| {
+                    connection.execute(
+                        "INSERT INTO memory_episodes(id,agent_id,scope,folder_id,conversation_id,group_id,title,summary,source,started_at_ms,ended_at_ms,through_message_id,created_at_ms,retention_class) VALUES('episode:portable',?1,'project',?2,NULL,NULL,'Portable regatta','The portable regatta episode travels with the bundle.','wake',1,2,NULL,2,'warm')",
+                        params![agent_id, folder_id],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        let bundle = store.export_bundle().await.unwrap();
+        assert_eq!(bundle.data.episodes.len(), 1);
+        let encoded = serde_json::to_string(&bundle).unwrap();
+        assert!(
+            !encoded.contains("memory_episode_fts"),
+            "the derived index is not part of the portable bundle"
+        );
+
+        let (_second_directory, second) = new_store().await;
+        second
+            .import_bundle(bundle, ImportMode::Merge, false)
+            .await
+            .unwrap();
+        // A portable import pauses each root bot, so resolve the imported
+        // folder and main agent directly instead of through the active-only
+        // conversation scope.
+        let imported_bot = second
+            .bot_for_conversation(bot.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let imported_agent: String = second
+            .call({
+                let bot_id = imported_bot.id.clone();
+                move |connection| {
+                    Ok(connection.query_row(
+                        "SELECT id FROM agents WHERE bot_id=?1 AND kind='main'",
+                        [bot_id],
+                        |row| row.get(0),
+                    )?)
+                }
+            })
+            .await
+            .unwrap();
+        let imported_scope = EpisodeScope {
+            folder_id: imported_bot.folder_id,
+            agent_id: imported_agent,
+        };
+        let hits = second
+            .search_episodes(imported_scope, "regatta".into(), 5)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "the import rebuilds the episode index");
+        assert_eq!(hits[0].episode.id, "episode:portable");
+        let indexed: i64 = second
+            .call(|connection| {
+                Ok(
+                    connection.query_row("SELECT count(*) FROM memory_episode_fts", [], |row| {
+                        row.get(0)
+                    })?,
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(indexed, 1);
     }
 
     fn wake_day() -> (i64, i64) {

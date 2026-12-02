@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import { mockProviderUrl } from './test-config';
+import { gotoSettings } from './settings-nav';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
@@ -10,6 +11,15 @@ const pluginOrigin = process.env.EGGUI_E2E_PLUGIN_ORIGIN ?? 'http://127.0.0.1:41
 const mockProvider = mockProviderUrl;
 const headers = { Origin: origin, 'Content-Type': 'application/json' };
 const evidence = resolve(process.cwd(), '../plans/closure/ui/004/screenshots');
+
+/**
+ * Chat M016: the extension blocks are closed by default, so the plugin
+ * settings are one interaction away from their content.
+ */
+async function openExtension(page: Page, id: string) {
+  await page.locator('.tools-extension-button[data-extension="' + id + '"]').click();
+  await expect(page.locator('#tools-extension-' + id)).toBeVisible();
+}
 
 async function clearConversations(request: APIRequestContext) {
   const prior = await (await request.get('/api/v1/conversations?include_archived=true&limit=100&offset=0')).json() as Array<{ id: string }>;
@@ -232,7 +242,8 @@ test('settings add, test, enable, disable, and remove a loopback plugin', async 
   test.setTimeout(120_000);
   await mkdir(evidence, { recursive: true });
   await clearPlugins(request);
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'tools');
+  await openExtension(page, 'plugins');
 
   await page.getByPlaceholder('Local weather').fill('Settings fixture');
   await page.getByPlaceholder('http://127.0.0.1:8765/mcp').fill(`${pluginOrigin}/mcp`);

@@ -1,6 +1,6 @@
 # Tools M003 — Concurrent read-only tool execution
 
-Status: **ready** (2026-12-01), planning only; nothing here is implemented. No schema.
+Status: **closed** (2026-12-02): implemented in the uncommitted working tree on 2026-12-02; commit pending. See [closure record](../../closure/tools/003-status.md). No schema.
 Repository baseline `e11d6f7`, schema 60. Companion research:
 [2026-12-01 audit](../../research/2026-12-01-bot-memory-delegation-and-tool-use-audit.md) (F5, F7).
 Primary class: performance, maintainability.

@@ -4,6 +4,8 @@ import { deflateSync } from 'node:zlib';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import { mockProviderOrigin, mockProviderUrl } from './test-config';
+import { gotoSettings } from './settings-nav';
+import { settingsTabs } from '../src/lib/settings-tabs';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
@@ -493,13 +495,14 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await page.getByRole('button', { name: 'Save edit and generate' }).click();
   await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 15_000 });
   await expect(page.locator('.message-list')).toContainText('edited ancestor prompt');
-  await expect(page.getByLabel('Conversation version')).toBeVisible();
-  const version = page.getByLabel('Conversation version');
-  await expect(version.locator('option')).toHaveCount(2);
-  await version.selectOption({ label: 'Main' });
+  const conversationActions = page.getByRole('button', { name: 'Conversation actions' });
+  await conversationActions.click();
+  await expect(page.getByRole('menuitemradio')).toHaveCount(2);
+  await page.getByRole('menuitemradio', { name: 'Main' }).click();
   await expect(page.locator('.message-list')).toContainText(seedPrompt);
   await expect(page.locator('.message-list')).not.toContainText('edited ancestor prompt');
-  await version.selectOption({ label: 'Edit 1' });
+  await conversationActions.click();
+  await page.getByRole('menuitemradio', { name: 'Edit 1' }).click();
   await expect(page.locator('.message-list')).toContainText('edited ancestor prompt');
 
   await chooseCustomModel(page, connection.name, 'markdown-model');
@@ -665,11 +668,13 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await page.getByRole('button', { name: 'Send message' }).click();
   await expect(page.getByRole('button', { name: 'Stop response' })).toBeVisible({ timeout: 15_000 });
   await expect(page.locator('.message-list')).toContainText('slow-', { timeout: 15_000 });
-  const slowVersion = page.getByLabel('Conversation version');
-  await slowVersion.selectOption({ label: 'Main' });
+  const slowConversationActions = page.getByRole('button', { name: 'Conversation actions' });
+  await slowConversationActions.click();
+  await page.getByRole('menuitemradio', { name: 'Main' }).click();
   await expect(page.locator('.message-list')).not.toContainText('slow-');
   await expect(page.getByRole('button', { name: 'Stop response' })).toHaveCount(0);
-  await slowVersion.selectOption({ label: 'Edit 1' });
+  await slowConversationActions.click();
+  await page.getByRole('menuitemradio', { name: 'Edit 1' }).click();
   await expect(page.locator('.message-list')).toContainText('slow-');
   await expect(page.getByRole('button', { name: 'Stop response' })).toBeVisible({ timeout: 15_000 });
   await page.reload();
@@ -1026,9 +1031,7 @@ test('deep research finalizes a partial draft at the writing boundary with a vis
 });
 
 test('deep research deadline is configured in minutes from 10 to 60', async ({ page, request }) => {
-  await page.goto('/');
-  await openProfileMenu(page);
-  await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
+  await gotoSettings(page, 'search');
   await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible();
   const input = page.locator('input[aria-describedby="deep-research-deadline-help"]');
   await input.scrollIntoViewIfNeeded();
@@ -1300,6 +1303,96 @@ test('standard search allows six focused searches before the run budget stops fu
   }
 });
 
+test('settings tabs are routed panels with browser history and keyboard selection', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  for (const tab of settingsTabs) {
+    await gotoSettings(page, tab.id);
+    await expect(page.getByRole('tabpanel')).toHaveCount(1);
+    await expect(page.locator('[role="tab"][aria-selected="true"]')).toHaveCount(1);
+  }
+
+  await page.goto('/#/settings/unknown');
+  await expect(page.getByRole('tabpanel')).toHaveCount(1);
+  await expect(page.locator('[role="tab"][data-tab="general"]')).toHaveAttribute('aria-selected', 'true');
+
+  await gotoSettings(page, 'general');
+  await page.getByRole('tab', { name: 'General' }).focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(page).toHaveURL(/#\/settings\/search$/);
+  await expect(page.locator('[role="tab"][data-tab="search"]')).toHaveAttribute('aria-selected', 'true');
+  await page.keyboard.press('Tab');
+  await expect(page.locator('#settings-panel')).toBeFocused();
+
+  await gotoSettings(page, 'search');
+  await page.getByRole('tab', { name: 'Coding' }).click();
+  await expect(page).toHaveURL(/#\/settings\/coding$/);
+  await page.goBack();
+  await expect(page.locator('[role="tab"][data-tab="search"]')).toHaveAttribute('aria-selected', 'true');
+  await page.goForward();
+  await expect(page.locator('[role="tab"][data-tab="coding"]')).toHaveAttribute('aria-selected', 'true');
+});
+
+test('settings rows match the seven-tab authored inventory and IDs are unique per owner', async ({ page }) => {
+  const authored = { general: 2, search: 6, tools: 6, memory: 10, bots: 2, coding: 5, data: 7 };
+  expect(Object.values(authored).reduce((sum, count) => sum + count, 0)).toBe(38);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const idOwners = new Map<string, string>();
+
+  for (const tab of settingsTabs) {
+    await gotoSettings(page, tab.id);
+    const panel = page.locator('#settings-panel');
+    const rowCount = await panel.locator('.settings-row').count();
+    const providerRows = await panel.locator('[id^="settings-row-search-provider-"]').count();
+    const capabilityRows = await panel.locator('[id^="settings-row-attachment-capability-"]').count();
+    const storageRows = await panel.locator('#settings-row-attachment-storage').count();
+    const retiredBotRows = await panel.locator('#settings-row-bots-retired').count();
+    const runtimeRows = await panel.locator('#settings-row-coding-runtime').count();
+    const expected = tab.id === 'general' ? 2
+      : tab.id === 'search' ? 5 + providerRows
+      : tab.id === 'tools' ? 6
+      : tab.id === 'memory' ? 10
+      : tab.id === 'bots' ? 1 + retiredBotRows
+      : tab.id === 'coding' ? 4 + runtimeRows
+      : 5 + capabilityRows + storageRows;
+    expect(rowCount, tab.id + ' row count').toBe(expected);
+
+    const height = await panel.evaluate(element => element.scrollHeight);
+    expect(height, tab.id + ' panel height').toBeGreaterThan(0);
+    if (tab.id !== 'memory') expect(height, tab.id + ' panel height').toBeLessThanOrEqual(2400);
+
+    const ids = await panel.locator('[id]').evaluateAll(elements => elements.map(element => (element as HTMLElement).id).filter(id => id !== 'settings-panel'));
+    expect(new Set(ids).size, tab.id + ' unique IDs').toBe(ids.length);
+    for (const id of ids) {
+      expect(idOwners.has(id), id + ' belongs to only one tab').toBe(false);
+      idOwners.set(id, tab.id);
+    }
+  }
+});
+
+test('a failed settings write is announced on its owning tab', async ({ page }) => {
+  await gotoSettings(page, 'coding');
+  let releasePatch!: () => void;
+  const patchGate = new Promise<void>(resolve => { releasePatch = resolve; });
+  await page.route('**/api/v1/settings', async route => {
+    if (route.request().method() !== 'PATCH') return route.continue();
+    await patchGate;
+    await route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"injected settings failure"}' });
+  });
+
+  const codingEnabled = page.getByRole('checkbox', { name: 'Allow coding in chat' });
+  await codingEnabled.setChecked(!(await codingEnabled.isChecked()));
+  await page.getByRole('tab', { name: 'General' }).click();
+  releasePatch();
+  // The page's write-error alert, not the toast that also carries role="alert".
+  await expect(page.locator('.settings-write-error')).toContainText('Coding');
+  await expect(page.getByRole('tab', { name: 'Coding, has an error' })).toBeVisible();
+
+  await page.getByRole('tab', { name: 'Coding, has an error' }).click();
+  await codingEnabled.setChecked(!(await codingEnabled.isChecked()));
+  await expect(page.getByRole('tab', { name: 'Coding, has an error' })).toHaveCount(0);
+  await page.unroute('**/api/v1/settings');
+});
+
 test('web search is on for new chats and can be disabled globally in Settings', async ({ page, request }) => {
   test.setTimeout(90_000);
   await request.patch('/api/v1/settings', { headers, data: { web_search_enabled: true } });
@@ -1312,7 +1405,7 @@ test('web search is on for new chats and can be disabled globally in Settings', 
     await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { Origin: origin } });
     conversationId = '';
 
-    await page.goto('/#/settings');
+    await gotoSettings(page, 'search');
     const setting = page.getByRole('checkbox', { name: 'Web search in chats' });
     await expect(setting).toBeChecked();
     await setting.uncheck();
@@ -1360,8 +1453,10 @@ test('primary routes have no critical or serious accessibility violations', asyn
   await page.waitForTimeout(300);
   await scanAccessibility(page, 'connection editor');
   await page.keyboard.press('Escape');
-  await page.goto('/#/settings');
-  await scanAccessibility(page, 'settings');
+  for (const tab of settingsTabs) {
+    await gotoSettings(page, tab.id);
+    await scanAccessibility(page, 'settings ' + tab.id);
+  }
   await page.goto(`/#/chat/${conversation.id}`);
   await expect(page.getByRole('heading', { name: 'New conversation' })).toBeVisible();
   await scanAccessibility(page, 'conversation');
@@ -1383,7 +1478,7 @@ test('primary routes have no critical or serious accessibility violations', asyn
   await scanAccessibility(page, 'command palette');
   await page.screenshot({ path: resolve(milestoneEvidence, 'command-palette-desktop.png'), fullPage: true });
   await page.keyboard.press('Escape');
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'general');
   await page.screenshot({ path: resolve(milestoneEvidence, 'settings-desktop.png'), fullPage: true });
   await page.getByRole('button', { name: 'Light' }).click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
@@ -1402,6 +1497,8 @@ test('primary routes have no critical or serious accessibility violations', asyn
   await expect(page.getByRole('button', { name: 'Dark' })).toHaveAttribute('aria-pressed', 'true');
   await scanAccessibility(page, 'settings dark after reload');
   await page.setViewportSize({ width: 390, height: 844 });
+  await gotoSettings(page, 'general');
+  await scanAccessibility(page, 'settings at 390px');
   await page.getByRole('button', { name: 'Open navigation' }).click();
   await page.waitForTimeout(300);
   await scanAccessibility(page, 'mobile drawer');

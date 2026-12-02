@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { mockProviderUrl } from './test-config';
+import { gotoSettings } from './settings-nav';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
@@ -18,6 +19,15 @@ test.describe.configure({ timeout: 150_000, mode: 'serial' });
 
 async function waitForShell(page: Page) {
   await expect(page.getByRole('region', { name: 'Chat workspace' })).toBeVisible({ timeout: 30_000 });
+}
+
+/**
+ * Chat M016: the extension blocks are closed by default, so the MCP server
+ * manager is one interaction away from its content.
+ */
+async function openExtension(page: Page, id: string) {
+  await page.locator('.tools-extension-button[data-extension="' + id + '"]').click();
+  await expect(page.locator('#tools-extension-' + id)).toBeVisible();
 }
 
 async function createConnection(request: APIRequestContext) {
@@ -175,7 +185,8 @@ test('new owner chats default MCP consent on and retain a creation-time opt-out'
 test('the server manager approves two tools, calls one, quarantines a change and deletes', async ({ page, request }) => {
   await request.post(`${mockRoot}/__test/reset`);
   const connection = await createConnection(request);
-  await page.goto('/#/settings/tools');
+  await gotoSettings(page, 'tools');
+  await openExtension(page, 'mcp');
   await expect(page.getByRole('heading', { name: 'MCP server manager' })).toBeVisible();
 
   // Add the stdio fixture from the page, not from the API: this is the gate.
@@ -237,7 +248,8 @@ test('the server manager approves two tools, calls one, quarantines a change and
     data: { env: { EGGUI_MCP_FIXTURE_VARIANT: 'v2' } }
   });
   expect(patched.status()).toBe(200);
-  await page.goto('/#/settings/tools');
+  await gotoSettings(page, 'tools');
+  await openExtension(page, 'mcp');
   await page.getByRole('button', { name: 'Review tools of Fixture MCP' }).click();
   await expect(page.getByText('Needs review — metadata changed')).toBeVisible({ timeout: 30_000 });
   await expect(
@@ -263,7 +275,8 @@ test('the server manager approves two tools, calls one, quarantines a change and
   });
 
   // Delete: the server and its tools disappear.
-  await page.goto('/#/settings/tools');
+  await gotoSettings(page, 'tools');
+  await openExtension(page, 'mcp');
   const deleteRow = page.getByTestId(`mcp-server-${serverId}`);
   await expect(deleteRow).toBeVisible({ timeout: 20_000 });
   await deleteRow.getByRole('button', { name: 'Delete', exact: true }).click();

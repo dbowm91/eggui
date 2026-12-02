@@ -18,6 +18,7 @@ vi.mock('../../api', async importOriginal => {
 import SettingsPage from '../settings/SettingsPage.svelte';
 import * as api from '../../api';
 import { app } from '../../app-state.svelte';
+import { router } from '../../router.svelte';
 import { botsState } from '../../bots-state.svelte';
 import { confirmDialog } from '../../confirm.svelte';
 import { formatAbsoluteTimestamp, formatDayDivider } from '../../format';
@@ -72,6 +73,7 @@ function wake(overrides: Partial<BotWakeRecord> = {}): BotWakeRecord {
 }
 
 beforeEach(() => {
+  router.route = { name: 'settings', section: 'bots' };
   vi.mocked(api.bots).mockResolvedValue([]);
   vi.mocked(api.botChecks).mockResolvedValue([]);
   vi.mocked(api.botWakes).mockResolvedValue([]);
@@ -98,6 +100,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  router.route = { name: 'chat', conversationId: null };
   confirmDialog.cancel();
   vi.restoreAllMocks();
   botsState.bots = [];

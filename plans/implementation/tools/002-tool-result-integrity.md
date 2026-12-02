@@ -1,6 +1,6 @@
 # Tools M002 — Tool result integrity and disclosure
 
-Status: **ready** (2026-12-01), planning only; nothing here is implemented. No schema.
+Status: **closed** (2026-12-02): implemented in the uncommitted working tree on 2026-12-02; commit pending. See [closure record](../../closure/tools/002-status.md). No schema.
 Repository baseline `e11d6f7`, schema 60. Companion research:
 [2026-12-01 audit](../../research/2026-12-01-bot-memory-delegation-and-tool-use-audit.md) (F3).
 Primary class: correctness, trust.

@@ -44,7 +44,7 @@
 </script>
 
 <div class="bots-settings">
-  <div class="settings-row">
+  <div class="settings-row" id="settings-row-bots-active">
     <div class="settings-row-label">
       <h3>Active and paused</h3>
       <p>
@@ -145,7 +145,7 @@
 
   {#if app.retiredBots.length}
     <div class="settings-subsection bots-retired">
-      <div class="settings-row">
+      <div class="settings-row" id="settings-row-bots-retired">
         <div class="settings-row-label">
           <h3>Retired</h3>
           <p>Retired bots leave the sidebar. Re-enlisting restores the bot; deleting is permanent.</p>

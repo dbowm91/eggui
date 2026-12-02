@@ -2,6 +2,7 @@ import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { mockProviderUrl } from './test-config';
+import { gotoSettings } from './settings-nav';
 
 // Bots M001–M004 browser gates: create and onboard a bot, rename it from chat,
 // pause/resume, retire/re-enlist/delete, spend the token budget and recover it
@@ -108,7 +109,7 @@ test('a bot is created, onboarded, renamed in chat, paused, retired, re-enlisted
   await mkdir(evidence, { recursive: true });
   const connection = await createConnection(request);
 
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'bots');
   await page.getByRole('button', { name: 'New bot', exact: true }).click();
   await expect(page).toHaveURL(/#\/chat\//, { timeout: 20_000 });
   const conversationId = page.url().split('#/chat/')[1] ?? '';
@@ -156,7 +157,7 @@ test('a bot is created, onboarded, renamed in chat, paused, retired, re-enlisted
   await retireDialog.getByRole('button', { name: 'Retire', exact: true }).click();
   await expect(botRow(page, bots[0].id)).toHaveCount(0, { timeout: 20_000 });
 
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'bots');
   await expect(page.locator('#bots-title')).toBeVisible();
   const retiredList = page.locator('.bots-settings');
   await expect(retiredList).toContainText('Ada');
@@ -169,7 +170,7 @@ test('a bot is created, onboarded, renamed in chat, paused, retired, re-enlisted
   await expect(botRow(page, bots[0].id)).toBeVisible({ timeout: 20_000 });
 
   // Delete permanently removes the conversation and the bot.
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'bots');
   await page.getByRole('button', { name: 'Retire Ada' }).click();
   await page.getByRole('alertdialog').getByRole('button', { name: 'Retire', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Delete Ada permanently' })).toBeVisible({ timeout: 20_000 });
@@ -257,7 +258,7 @@ test('a spent budget pauses the bot, disables Start and a temporary increase ret
   await expect(row).not.toHaveClass(/is-paused/, { timeout: 20_000 });
 
   // Settings shows the same budget numbers and today's usage.
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'bots');
   const settingsRow = page.locator(`.bot-settings-row[data-bot-id="${bot.id}"]`);
   await expect(settingsRow).toBeVisible();
   await expect(settingsRow).toContainText('Active');
@@ -284,7 +285,7 @@ test('a bot wakes on demand, shows the working indicator, records the wake and s
   await expect(row.locator('[data-bot-working]')).toHaveCount(0, { timeout: 90_000 });
 
   // The wake run scheduled the next wake and the history records the outcome.
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'bots');
   const wakePanel = page.locator(`[data-bot-wake-panel="${bot.id}"]`);
   await expect(wakePanel).toBeVisible();
   // The manual wake ran and its successor (a queued timer wake) was created, so
@@ -306,7 +307,7 @@ test('a dream writes a bounded continuity note that Settings shows', async ({ pa
   const bot = await createBot(request, 'Dream bot');
   await bindModel(page, connection.name, bot.conversation_id);
 
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'bots');
   const memory = page.locator(`[data-bot-memory="${bot.id}"]`);
   await expect(memory).toBeVisible();
   await memory.getByRole('button', { name: `Show memory for ${bot.name}` }).click();
@@ -365,7 +366,7 @@ test('a provider that reports no usage is recorded as an unmetered call', async 
   const record = await (await request.get(`/api/v1/bots/${bot.id}`)).json() as BotPayload;
   const calls = record.unmetered_today ?? 0;
 
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'bots');
   const settingsRow = page.locator(`.bot-settings-row[data-bot-id="${bot.id}"]`);
   await expect(settingsRow).toBeVisible();
   const unmetered = settingsRow.locator('.bot-budget-unmetered');
@@ -435,7 +436,7 @@ test('a running wake shows its lease duration in the wake panel', async ({ page,
   await menu.getByRole('menuitem', { name: 'Wake now' }).click();
   await expect(row.locator('[data-bot-working]')).toBeVisible({ timeout: 45_000 });
 
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'bots');
   const wakePanel = page.locator(`[data-bot-wake-panel="${bot.id}"]`);
   await expect(wakePanel).toBeVisible();
   const running = wakePanel.locator('.bot-wake-running');
@@ -460,7 +461,7 @@ test('the model a wake will use is visible and changeable in Settings and Detail
   expect(await refused.json()).toMatchObject({ code: 'bot_conversation_locked' });
 
   // Settings shows the binding the first owner run wrote.
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'bots');
   const row = page.locator(`.bot-settings-row[data-bot-id="${bot.id}"]`);
   const model = row.locator(`[data-bot-model="${bot.id}"]`);
   await expect(model).toContainText('bot-model');
@@ -528,7 +529,7 @@ test('a check runs deterministically and wakes the bot only on a match', async (
     .toBe(true);
 
   // Settings shows the check, its last run, the excerpt and the script.
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'bots');
   const panel = page.locator(`[data-bot-checks="${bot.id}"]`);
   await expect(panel).toBeVisible();
   await expect(panel).toContainText('Feed');
@@ -621,7 +622,7 @@ test('a bot discloses the memory its prompt carried and charges its memory work'
     }, { timeout: 210_000, intervals: [2_000] })
     .toBeGreaterThan(0);
 
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'bots');
   const settingsRow = page.locator(`.bot-settings-row[data-bot-id="${bot.id}"]`);
   await expect(settingsRow).toBeVisible();
   const memoryWork = settingsRow.locator('.bot-budget-memory');
@@ -646,7 +647,7 @@ test('a continuity rewrite keeps the previous note and refuses a collapse', asyn
   const bot = await createBot(request, 'Rewrite bot');
   await bindModel(page, connection.name, bot.conversation_id);
 
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'bots');
   const memory = page.locator(`[data-bot-memory="${bot.id}"]`);
   await expect(memory).toBeVisible();
   await memory.getByRole('button', { name: `Show memory for ${bot.name}` }).click();
@@ -771,7 +772,7 @@ test('a dream proposes a memory change that the owner applies or rejects', async
     timeout: 30_000
   });
 
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'bots');
   const memory = page.locator(`[data-bot-memory="${bot.id}"]`);
   await expect(memory).toBeVisible();
   await memory.getByRole('button', { name: `Show memory for ${bot.name}` }).click();

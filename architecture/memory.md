@@ -170,7 +170,9 @@ Selected web evidence is inserted after the memory system message and before
 history. Deep-research runs receive no memory block and no memory-search tool.
 Normal chat additionally exposes the local read-only `memory_search` tool (four
 calls per run, 8 KiB per call) when memory is eligible. It searches only allowed
-scopes and returns title/content/validity/scope/source. Direct owner chats also
+scopes and returns title/content/validity/scope/source. A bot or persistent
+agent's call also searches that actor's own episodes and labels each hit
+`[ep:...]` as derived reference data. Direct owner chats also
 expose `memory_manage`: each add, update, or delete needs an exact excerpt from a
 user-authored message in the current branch; update/delete additionally require
 an ID returned by `memory_search` in that run and are restricted to the active
@@ -572,6 +574,31 @@ stops when nothing demotable remains. Hot rows and an episode cited by an
 active playbook are protected. It never deletes, re-scopes or rewrites a row.
 `bot_memory_policy` supplies the quotas and windows; a bot with no row uses the
 bounded defaults.
+
+## Episode retrieval (Memory M028)
+
+`memory_search` reads the actor's own episodes beside memory. A bot reads its
+hidden folder through its main root agent; a persistent agent reads its own
+folder and its own agent id; an ephemeral agent and a plain chat have no episode
+scope. The one per-call policy gate runs before either source, so a paused
+setting, an incognito conversation or a project mode of `off` returns neither
+memories nor episodes.
+
+Search reads `hot`, `warm` and `cold` and never `archive`, ranks by BM25 with
+a retention boost (hot over warm over cold) and an `ended_at_ms` tie-break, and
+stores no score. Results keep the existing eight-item ceiling and 8 KiB bound:
+five memories and three episodes by default, with an empty source lending its
+share, and a cut disclosed by the shared truncation marker. Episode hits render
+as `[ep:ID] ended=<date> source=<task|wake|chat> retention=<class> | title`
+plus a bounded summary excerpt; the header states the untrusted, derived and
+possibly-stale framing once.
+
+Migration 0061 adds `memory_episode_fts`, an external-content FTS5 index over
+`memory_episodes` at the shared rowid. It stores no copy of the text, is kept
+in sync by insert/update/delete triggers inside the episode's own settlement
+transaction (so a rollback writes neither row), is excluded from the portable
+export and is rebuilt on import beside `memory_fts`. Dropping or rebuilding it
+loses no canonical row.
 
 ## Long-horizon bot evaluation (Memory M017)
 

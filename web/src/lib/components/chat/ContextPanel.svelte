@@ -119,7 +119,7 @@
           <span>Let the model search the web for this conversation</span>
         </label>
         {#if !app.webSearchEnabled}
-          <p class="hint">Model web search is turned off in <a href="#/settings">Settings</a>.</p>
+          <p class="hint">Model web search is turned off in <a href="#/settings/search">Settings</a>.</p>
         {:else if !app.eggsearchEnabled}
           <p class="hint">{app.eggsearchMessage}</p>
           {#if app.eggsearchConfigured && app.eggsearchEndpoint}
@@ -400,7 +400,7 @@
               {/each}
             </ul>
           {:else}
-            <p class="hint">No plugins are enabled. Add one in <a href="#/settings">Settings</a>.</p>
+            <p class="hint">No plugins are enabled. Add one in <a href="#/settings/tools">Settings</a>.</p>
           {/if}
           <p class="hint">Changes apply to future runs only.</p>
         </div>
@@ -489,7 +489,7 @@
         {#if app.conversationDetail && app.conversationDetail.branches.length > 1}
           <label class="field">
             <span>Version</span>
-            <select class="select" value={app.conversationDetail.conversation.selected_branch_id} onchange={(event) => void app.changeBranch(event)}>
+            <select class="select" value={app.conversationDetail.conversation.selected_branch_id} onchange={(event) => void app.activateBranch(event.currentTarget.value)}>
               {#each app.conversationDetail.branches as branch (branch.id)}
                 <option value={branch.id}>{branch.name}</option>
               {/each}

@@ -2,6 +2,7 @@ import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { mockProviderUrl } from './test-config';
+import { gotoSettings } from './settings-nav';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = 'http://127.0.0.1:' + port;
@@ -244,7 +245,7 @@ test('M019 Settings labels the recorded bot usage as background memory work', as
     return ((await response.json()) as BotRecord).memory_work_calls_today ?? 0;
   }, { timeout: 210_000, intervals: [1_000, 2_000] }).toBeGreaterThan(0);
 
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'bots');
   const settingsRow = page.locator('.bot-settings-row[data-bot-id="' + bot.id + '"]');
   await expect(settingsRow).toBeVisible();
   const memoryWork = settingsRow.locator('.bot-budget-memory');

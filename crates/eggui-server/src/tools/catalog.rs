@@ -319,6 +319,26 @@ impl BuildState {
     }
 }
 
+/// Whether calls to a tool may overlap within one assistant turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToolExecution {
+    /// The safe default: execute in model call order as a barrier.
+    #[default]
+    Exclusive,
+    /// An independent read whose effects are merged in model call order.
+    ConcurrentRead,
+}
+
+/// The per-run counter a concurrent tool must reserve before dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolBudgetClass {
+    Calls,
+    Searches,
+    Fetches,
+    MemorySearches,
+    None,
+}
+
 /// One catalog entry. `id` is the tool name, except for a family whose tools
 /// are discovered at run time (`plugin__*`, `mcp__*`). The nine browser tools
 /// are a closed surface, so each is its own entry.
@@ -336,6 +356,10 @@ pub struct ToolSpec {
     pub managed_by: Option<&'static str>,
     /// Set for a family entry: the tool-name prefix it governs.
     pub family_prefix: Option<&'static str>,
+    /// Whether independent calls to this tool may overlap.
+    pub execution: ToolExecution,
+    /// The per-run counter reserved before concurrent dispatch.
+    pub budget: ToolBudgetClass,
 }
 
 impl ToolSpec {
@@ -388,6 +412,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::SearchReady],
         managed_by: Some("web_search_enabled"),
         family_prefix: None,
+        execution: ToolExecution::ConcurrentRead,
+        budget: ToolBudgetClass::Searches,
     },
     ToolSpec {
         id: "web_fetch",
@@ -400,6 +426,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::SearchReady],
         managed_by: Some("web_search_enabled"),
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::Fetches,
     },
     ToolSpec {
         id: "knowledge_brief",
@@ -412,6 +440,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::SearchReady, Requirement::KnowledgeBriefReady],
         managed_by: Some("web_search_enabled"),
         family_prefix: None,
+        execution: ToolExecution::ConcurrentRead,
+        budget: ToolBudgetClass::Searches,
     },
     ToolSpec {
         id: "research",
@@ -424,6 +454,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::SearchReady, Requirement::ResearchSubagent],
         managed_by: Some("web_search_enabled"),
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "memory_search",
@@ -436,6 +468,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::MemoryPolicy],
         managed_by: Some("memory_enabled"),
         family_prefix: None,
+        execution: ToolExecution::ConcurrentRead,
+        budget: ToolBudgetClass::MemorySearches,
     },
     ToolSpec {
         id: "memory_manage",
@@ -448,6 +482,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::MemoryPolicy, Requirement::OwnerChat],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "schedule_task",
@@ -462,6 +498,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::ScheduleCreation],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "ask_question",
@@ -474,6 +512,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "notify_owner",
@@ -486,6 +526,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::Notifications],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "list_attachments",
@@ -500,6 +542,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::AttachmentsListable],
         managed_by: Some("attachment_tools_enabled"),
         family_prefix: None,
+        execution: ToolExecution::ConcurrentRead,
+        budget: ToolBudgetClass::Calls,
     },
     ToolSpec {
         id: "search_attachments",
@@ -514,6 +558,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::AttachmentsReadable],
         managed_by: Some("attachment_tools_enabled"),
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::Calls,
     },
     ToolSpec {
         id: "read_attachment",
@@ -528,6 +574,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::AttachmentsReadable],
         managed_by: Some("attachment_tools_enabled"),
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::Calls,
     },
     ToolSpec {
         id: "write_document",
@@ -540,6 +588,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::DocumentsCompiled],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "edit_document",
@@ -552,6 +602,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::DocumentsCompiled],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "build_software",
@@ -564,6 +616,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::CodingRuntime],
         managed_by: Some("coding_enabled"),
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "workspace_list",
@@ -576,6 +630,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::Workspace],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::Calls,
     },
     ToolSpec {
         id: "workspace_read",
@@ -588,6 +644,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::Workspace],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::Calls,
     },
     ToolSpec {
         id: "workspace_write",
@@ -600,6 +658,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::Workspace],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "workspace_edit",
@@ -612,6 +672,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::Workspace],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "workspace_search",
@@ -624,6 +686,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::Workspace],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::Calls,
     },
     ToolSpec {
         id: "workspace_exec",
@@ -636,6 +700,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::Workspace],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "set_bot_name",
@@ -648,6 +714,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::BotIdentity],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "bot_schedule_wake",
@@ -660,6 +728,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::BotIdentity],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "set_bot_continuity",
@@ -672,6 +742,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::BotIdentity],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "bot_check",
@@ -684,6 +756,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::BotIdentity],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "memory_propose",
@@ -696,6 +770,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::BotIdentity],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "memory_harness_log",
@@ -708,6 +784,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::AgentIdentity],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "delegate_agent",
@@ -720,6 +798,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::DelegationAllowed],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "ask_parent",
@@ -732,6 +812,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::AgentIdentity],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "answer_agent",
@@ -744,6 +826,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::AgentIdentity],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "report_parent",
@@ -756,6 +840,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::AgentIdentity],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "request_capability",
@@ -768,6 +854,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::AgentIdentity],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "grant_capability",
@@ -780,6 +868,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::AgentIdentity],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "revoke_capability",
@@ -792,6 +882,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::AgentIdentity],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "resolve_capability_request",
@@ -804,6 +896,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::AgentIdentity],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "memory_remember",
@@ -816,6 +910,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::AgentIdentity],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "request_budget",
@@ -828,6 +924,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::AgentIdentity],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "request_slots",
@@ -840,6 +938,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::AgentIdentity],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "manage_agent",
@@ -852,6 +952,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::AgentIdentity],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "manage_subagent",
@@ -864,6 +966,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::AgentIdentity],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "task_verify",
@@ -876,6 +980,22 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::AgentIdentity],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
+    },
+    ToolSpec {
+        id: "read_task_result",
+        name: "Read delegated result",
+        description: "Read a bounded structured result from an item in your subtree.",
+        category: ToolCategory::Bots,
+        capability: CapabilityClass::Read,
+        surfaces: SurfaceMask::BOT.union(SurfaceMask::AGENT),
+        default_enabled: true,
+        requirements: &[Requirement::AgentIdentity],
+        managed_by: None,
+        family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "plugin",
@@ -888,6 +1008,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::PluginsConsented],
         managed_by: None,
         family_prefix: Some("plugin__"),
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "browser_navigate",
@@ -903,6 +1025,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::BrowserReady],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "browser_back",
@@ -917,6 +1041,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::BrowserReady],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "browser_snapshot",
@@ -931,6 +1057,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::BrowserReady],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "browser_click",
@@ -945,6 +1073,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::BrowserReady],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "browser_type",
@@ -959,6 +1089,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::BrowserReady],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "browser_press",
@@ -973,6 +1105,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::BrowserReady],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "browser_wait",
@@ -987,6 +1121,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::BrowserReady],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "browser_screenshot",
@@ -1001,6 +1137,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::BrowserReady],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "browser_upload",
@@ -1015,6 +1153,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::BrowserReady],
         managed_by: None,
         family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
     ToolSpec {
         id: "mcp",
@@ -1031,6 +1171,8 @@ pub const CATALOG: &[ToolSpec] = &[
         requirements: &[Requirement::McpApproved],
         managed_by: None,
         family_prefix: Some("mcp__"),
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
     },
 ];
 
@@ -1074,6 +1216,51 @@ mod tests {
                 spec.surfaces != SurfaceMask::default(),
                 "{} has no surface",
                 spec.id
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_read_allowlist_is_closed_and_budgeted() {
+        let concurrent = CATALOG
+            .iter()
+            .filter(|spec| spec.execution == ToolExecution::ConcurrentRead)
+            .map(|spec| spec.id)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            concurrent,
+            [
+                "web_search",
+                "knowledge_brief",
+                "memory_search",
+                "list_attachments"
+            ]
+            .into_iter()
+            .collect()
+        );
+        for spec in CATALOG {
+            if spec.execution == ToolExecution::ConcurrentRead {
+                assert_ne!(
+                    spec.budget,
+                    ToolBudgetClass::None,
+                    "{} lacks a budget class",
+                    spec.id
+                );
+            }
+        }
+        for id in [
+            "web_fetch",
+            "search_attachments",
+            "read_attachment",
+            "workspace_list",
+            "workspace_read",
+            "workspace_search",
+            "bot_check",
+        ] {
+            assert_eq!(
+                entry(id).unwrap().execution,
+                ToolExecution::Exclusive,
+                "{id}"
             );
         }
     }

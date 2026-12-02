@@ -325,7 +325,8 @@ read-only `## Owner context` from global memory when
 `bots.owner_context_enabled` is 1 (the default). The owner channel is capped at
 2 KiB and six items and never displaces bot memory or the tail. A bot's
 `memory_search` searches its own folder only; owner context is injected, not
-searchable. Disabling the toggle omits the owner channel for future runs without
+searchable. That search also reaches the bot's own episodes (Memory M028), so
+the five-line episode tail is not the retrieval boundary. Disabling the toggle omits the owner channel for future runs without
 touching a memory row.
 
 A bot wake's provider context is composed, not accumulated: the installed rolling
@@ -1061,3 +1062,14 @@ See [ADR-0034](../plans/adrs/ADR-0034-summary-watermark-owns-the-archive-boundar
 [ADR-0035](../plans/adrs/ADR-0035-summary-writer-ownership.md),
 [Bots M020](../plans/implementation/bots/020-archive-boundary-ownership-and-repair.md)
 and [Bots M021](../plans/implementation/bots/021-summary-writer-ownership.md).
+
+## Wake run envelope (Bots M024)
+
+A bot wake starts with the existing Thorough run profile: up to 60 provider
+requests, 50 tool calls, 20 searches and 30 fetches, with the existing
+web_search_thorough_deadline_seconds setting (600 seconds by default, clamped
+to 300–1,200 seconds). Setting web_search_max_tier to standard keeps wakes on
+Standard. The profile only bounds work per run; the bot's daily token budget
+remains the cost authority and can stop a wake first. Owner chats in a bot
+conversation keep the ordinary chat profile, and deep research remains
+exhaustive. See [Bots M024](../plans/implementation/bots/024-surface-run-budgets.md).

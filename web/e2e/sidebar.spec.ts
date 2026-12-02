@@ -1,6 +1,7 @@
 import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import AxeBuilder from '@axe-core/playwright';
+import { expect, test, type APIRequestContext, type Locator, type Page } from '@playwright/test';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
@@ -37,6 +38,51 @@ async function sidebarWidth(page: Page) {
 async function waitForSidebar(page: Page) {
   await expect(page.getByRole('region', { name: 'Chat workspace' })).toBeVisible();
   await expect(page.locator('.app-sidebar')).toBeVisible();
+}
+
+async function openNavigation(page: Page) {
+  // The route effect in App.svelte calls onRouteChange once the app stops
+  // booting, and that call closes the drawer. Open it only after boot and the
+  // frame that follows, so the drawer is not closed by that single pass.
+  await expect(page.locator('.app-shell')).toHaveAttribute('aria-busy', 'false');
+  await page.evaluate(() => new Promise<void>((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+  }));
+  await page.getByRole('button', { name: 'Open navigation' }).click();
+  const drawer = page.locator('.drawer-content');
+  await expect(drawer).toBeVisible();
+  return drawer;
+}
+
+async function expectNewChatInside(sidebar: Locator) {
+  const body = sidebar.locator('.sidebar-body');
+  const bodyBox = await body.boundingBox();
+  const buttonBox = await sidebar.locator('.sidebar-primary-band').getByRole('button', { name: 'New chat', exact: true }).boundingBox();
+  expect(buttonBox!.y).toBeGreaterThanOrEqual(bodyBox!.y);
+  expect(buttonBox!.y + buttonBox!.height).toBeLessThanOrEqual(bodyBox!.y + bodyBox!.height + 1);
+}
+
+async function expectBandOpaque(sidebar: Locator) {
+  const covered = await sidebar.locator('.sidebar-primary-band').evaluate(element => {
+    const rect = element.getBoundingClientRect();
+    const hit = document.elementFromPoint(rect.left + 2, rect.top + rect.height / 2);
+    return Boolean(hit?.closest('.sidebar-primary-band'));
+  });
+  expect(covered).toBe(true);
+}
+
+async function expectMenuEscaped(menu: Locator, trigger: Locator, footer: Locator) {
+  const [menuBox, triggerBox, footerBox] = await Promise.all([menu.boundingBox(), trigger.boundingBox(), footer.boundingBox()]);
+  const menuBottom = menuBox!.y + menuBox!.height;
+  expect(menuBottom > footerBox!.y || menuBottom <= triggerBox!.y + 2).toBe(true);
+
+  const visibility = await menu.evaluate(element => ({
+    contentHeight: element.scrollHeight,
+    renderedHeight: element.clientHeight,
+    insideSidebarScrollport: element.closest('.sidebar-body') !== null
+  }));
+  expect(visibility.contentHeight).toBeLessThanOrEqual(visibility.renderedHeight + 1);
+  expect(visibility.insideSidebarScrollport).toBe(false);
 }
 
 async function dragHandle(page: Page, deltaX: number) {
@@ -301,6 +347,125 @@ test('row pin toggles without navigating and the menu item still works', async (
   await expect(page.locator('section[aria-label="Pinned conversations"]')).toHaveCount(0);
   expect(page.url()).toBe(before);
   await page.screenshot({ path: resolve(evidence, 'row-pin.png'), fullPage: true });
+});
+
+test('the primary band stays visible and the last row menu escapes the scrollport', async ({ page, request }) => {
+  await clearConversations(request);
+  await seedConversations(request, 16);
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto('/');
+  await waitForSidebar(page);
+  const desktop = page.locator('.app-sidebar');
+  await desktop.getByRole('button', { name: 'Show more' }).click();
+  const desktopBody = desktop.locator('.sidebar-body');
+  await expectNewChatInside(desktop);
+  await expectBandOpaque(desktop);
+  await desktopBody.evaluate(element => { element.scrollTop = element.scrollHeight; });
+  await expect.poll(() => desktopBody.evaluate(element => element.scrollTop)).toBeGreaterThan(0);
+  await expectNewChatInside(desktop);
+  await expectBandOpaque(desktop);
+
+  const desktopLastRow = desktop.locator('#sidebar-recents-list .conversation-row').last();
+  const desktopTrigger = desktopLastRow.getByRole('button', { name: /^Actions for / });
+  await desktopTrigger.click();
+  const menu = page.locator('.conversation-menu-content');
+  await expect(menu).toBeVisible();
+  expect(await menu.evaluate(element => element.closest('.conversation-row'))).toBeNull();
+  const desktopMenuBox = await menu.boundingBox();
+  expect(desktopMenuBox!.x).toBeGreaterThanOrEqual(0);
+  expect(desktopMenuBox!.y).toBeGreaterThanOrEqual(0);
+  expect(desktopMenuBox!.x + desktopMenuBox!.width).toBeLessThanOrEqual(1280);
+  expect(desktopMenuBox!.y + desktopMenuBox!.height).toBeLessThanOrEqual(800);
+  await expectMenuEscaped(menu, desktopTrigger, desktop.locator('.sidebar-footer'));
+  await page.keyboard.press('Escape');
+  await expect(menu).toHaveCount(0);
+  await desktopLastRow.getByRole('button', { name: /^Actions for / }).click();
+  await expect(menu).toBeVisible();
+  await page.mouse.click(1000, 100);
+  await expect(menu).toHaveCount(0);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/');
+  await expect(page.locator('.app-sidebar #sidebar-recents-list .conversation-row')).toHaveCount(8);
+  await expect(page.locator('.app-sidebar')).toBeHidden();
+  const drawer = await openNavigation(page);
+  await drawer.evaluate(async (element) => {
+    await Promise.all(element.getAnimations({ subtree: true }).map(animation => animation.finished));
+  });
+  await expect(drawer.locator('#drawer-recents-list .conversation-row')).toHaveCount(8);
+  await drawer.getByRole('button', { name: 'Show more' }).click();
+  const drawerBody = drawer.locator('.sidebar-body');
+  await expectNewChatInside(drawer);
+  await drawerBody.evaluate(element => { element.scrollTop = element.scrollHeight; });
+  await expect.poll(() => drawerBody.evaluate(element => element.scrollTop)).toBeGreaterThan(0);
+  await expectNewChatInside(drawer);
+  await expectBandOpaque(drawer);
+  const drawerLastRow = drawer.locator('#drawer-recents-list .conversation-row').last();
+  const drawerTrigger = drawerLastRow.getByRole('button', { name: /^Actions for / });
+  await drawerTrigger.click();
+  await expect(menu).toBeVisible();
+  const drawerMenuBox = await menu.boundingBox();
+  expect(drawerMenuBox!.x).toBeGreaterThanOrEqual(0);
+  expect(drawerMenuBox!.y).toBeGreaterThanOrEqual(0);
+  expect(drawerMenuBox!.x + drawerMenuBox!.width).toBeLessThanOrEqual(390);
+  expect(drawerMenuBox!.y + drawerMenuBox!.height).toBeLessThanOrEqual(844);
+  await expectMenuEscaped(menu, drawerTrigger, drawer.locator('.sidebar-footer'));
+  await page.keyboard.press('Escape');
+  await expect(menu).toHaveCount(0);
+});
+
+test('the row menu creates a project, moves the chat, and closes', async ({ page, request }) => {
+  await clearConversations(request);
+  const [seeded] = await seedConversations(request, 1);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto('/');
+  await waitForSidebar(page);
+
+  const trigger = page.getByRole('button', { name: `Actions for ${seeded.title}` });
+  await trigger.focus();
+  await page.keyboard.press('ArrowDown');
+  const input = page.getByRole('textbox', { name: 'New project name' });
+  await expect(input).toBeFocused();
+  await input.fill('Menu-created project');
+  await input.press('Enter');
+  await expect(page.locator('.conversation-menu-content')).toHaveCount(0);
+
+  const folders = await (await request.get('/api/v1/folders')).json() as Array<{ id: string; name: string }> ;
+  const project = folders.find(folder => folder.name === 'Menu-created project');
+  expect(project).toBeTruthy();
+  // The menu closes as soon as the project is asked for, so the move can land
+  // a moment later than the menu's removal.
+  await expect.poll(async () => {
+    const moved = await (await request.get(`/api/v1/conversations/${seeded.id}`)).json() as { conversation: { folder_id: string | null } };
+    return moved.conversation.folder_id;
+  }, { timeout: 10_000 }).toBe(project!.id);
+});
+
+test('chrome and scheduled surfaces pass axe checks', async ({ page, request }) => {
+  await clearConversations(request);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto('/');
+  await waitForSidebar(page);
+  for (const selector of ['.chat-panel', '.app-sidebar']) {
+    const result = await new AxeBuilder({ page }).include(selector).analyze();
+    expect(result.violations.map(violation => violation.id), selector).toEqual([]);
+  }
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/');
+  const drawer = await openNavigation(page);
+  await expect(page.getByRole('dialog', { name: 'Workspace navigation' })).toBeVisible();
+  await drawer.evaluate(async (element) => {
+    await Promise.all(element.getAnimations({ subtree: true }).map(animation => animation.finished));
+  });
+  const drawerAxe = await new AxeBuilder({ page }).include('.drawer-content').analyze();
+  expect(drawerAxe.violations.map(violation => violation.id), 'open drawer').toEqual([]);
+
+  await page.goto('/#/scheduled');
+  await expect(page.locator('.scheduled-page')).toBeVisible();
+  const scheduled = await new AxeBuilder({ page }).include('.scheduled-page').analyze();
+  expect(scheduled.violations.map(violation => violation.id), 'scheduled page').toEqual([]);
 });
 
 test.describe('touch layout', () => {

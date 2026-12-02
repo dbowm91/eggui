@@ -3,7 +3,11 @@
 Every function the model can be offered is one catalog entry with one owner
 switch. The catalog is code-defined in
 `crates/eggui-server/src/tools/catalog.rs`; it is not user-editable and it is not
-stored in SQLite. The per-tool on/off choice is a row in the existing
+stored in SQLite.
+
+Every model-facing tool result is bounded by its existing limit. If a payload is cut, the result carries one marker stating how many characters are shown out of the total and a tool-specific next step. Cuts prefer line boundaries and do not split `[source:ID]` citations or `URL:` lines. This changes no tool budgets or result behavior when the result fits.
+
+The per-tool on/off choice is a row in the existing
 `app_settings` key-value table under `tool.<id>.enabled`. The catalog owns no
 migration and no schema of its own.
 
@@ -68,6 +72,19 @@ A family entry covers dynamically discovered tools by name prefix
 (`plugin__<plugin>__<tool>`, `mcp__<server>__<tool>`, `browser__<action>`). One
 family toggle governs every tool in the family. A family entry never has a static
 definition, so the completeness test skips it but still asserts its prefix.
+
+## Execution classes
+
+Every catalog entry carries an execution class (`Exclusive` by default or
+`ConcurrentRead`) and a budget class. A call qualifies as `ConcurrentRead` only
+when it mutates no agent, bot, conversation, tool-set or schedule state, writes
+only an independent row keyed by that call’s own id, and holds no external
+session. The dispatcher runs maximal consecutive `ConcurrentRead` runs in
+batches bounded at four, reserves each call’s budget before dispatch, and merges
+messages, counters and activities in call order; a batched run is byte-equivalent
+to sequential execution. An `Exclusive` call is a barrier: it never overlaps a
+batch, and later calls observe its effect. This classification is closed and is
+asserted by `concurrent_read_allowlist_is_closed_and_budgeted` beside the catalog.
 
 ## Resolution order
 
@@ -226,8 +243,9 @@ Settings page. `#/settings` is unchanged.
 ## The agent surface
 
 A run that belongs to a lead or subagent resolves the `agent` surface instead of
-`chat`/`bot`; the root agent keeps the bot surface. Seven entries are structural
-to it, all write capability and all requiring agent identity:
+`chat`/`bot`; the root agent keeps the bot surface. Eight entries are structural
+to agent work: seven write-capability tools and one read-capability tool, all requiring
+agent identity:
 
 | Id | Requirements |
 |---|---|
@@ -235,6 +253,7 @@ to it, all write capability and all requiring agent identity:
 | `ask_parent` | agent identity |
 | `answer_agent` | agent identity |
 | `report_parent` | agent identity |
+| `read_task_result` | agent identity; assignee or ancestor only |
 | `request_capability` | agent identity |
 | `request_budget` | agent identity |
 | `request_slots` | agent identity |
@@ -242,8 +261,9 @@ to it, all write capability and all requiring agent identity:
 A child's tool set is attenuated subtractively from its parent's allowlist, so it
 never holds a tool the parent does not hold. `ask_question` stays on the chat and
 bot surfaces; a child asks its parent instead, and the owner never receives a
-child's question directly. Delegation and the question bridge are described in
-[agents.md](agents.md).
+child's question directly. `read_task_result` is the read-only exception: it exposes
+only a bounded stored result in the caller's subtree and does not change verification.
+Delegation and the question bridge are described in [agents.md](agents.md).
 
 ## MCP relationship
 

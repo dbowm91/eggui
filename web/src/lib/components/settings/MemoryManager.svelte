@@ -141,7 +141,7 @@
     Memories stay in the local data directory and may be included as reference context in eligible chats.
   </p>
 
-  <div class="settings-row">
+  <div class="settings-row" id="settings-row-memory-enabled">
     <div class="settings-row-label">
       <h3>Memory in chats</h3>
       <p>
@@ -174,7 +174,7 @@
   </p>
 
   <div class="settings-subsection" aria-labelledby="memory-capture-title">
-    <div class="settings-row">
+    <div class="settings-row" id="settings-row-memory-capture">
       <div class="settings-row-label">
         <h3 id="memory-capture-title">Automatic capture</h3>
         <p>{automaticCaptureDescription}</p>
@@ -205,7 +205,7 @@
       </p>
     {/if}
 
-    <div class="settings-row">
+    <div class="settings-row" id="settings-row-memory-sensitive-capture">
       <div class="settings-row-label">
         <h3>Sensitive-topic capture</h3>
         <p>
@@ -245,7 +245,7 @@
   </div>
 
   <div class="settings-subsection memory-status-panel" aria-labelledby="memory-status-title">
-    <div class="settings-row">
+    <div class="settings-row" id="settings-row-memory-extraction-status">
       <div class="settings-row-label">
         <h3 id="memory-status-title">Last extraction status</h3>
         <p>{jobSummary.headline}</p>
@@ -300,7 +300,7 @@
   </div>
 
   <div class="settings-subsection" aria-labelledby="memory-maintenance-heading">
-    <div class="settings-row">
+    <div class="settings-row" id="settings-row-memory-maintenance">
       <div class="settings-row-label">
         <h3 id="memory-maintenance-heading" tabindex="-1">Maintain memory</h3>
         <p>
@@ -378,7 +378,7 @@
   </div>
 
   <div class="settings-subsection" aria-labelledby="memory-summaries-heading">
-    <div class="settings-row">
+    <div class="settings-row" id="settings-row-memory-summaries">
       <div class="settings-row-label">
         <h3 id="memory-summaries-heading" tabindex="-1">Continuity summaries</h3>
         <p>
@@ -454,7 +454,7 @@
   </div>
 
   <div class="settings-subsection" aria-labelledby="memory-projects-heading">
-    <div class="settings-row">
+    <div class="settings-row" id="settings-row-memory-projects">
       <div class="settings-row-label">
         <h3 id="memory-projects-heading" tabindex="-1">Projects</h3>
         <p>
@@ -545,7 +545,7 @@
     {/if}
   </div>
 
-  <div class="settings-row">
+  <div class="settings-row" id="settings-row-memory-library">
     <div class="settings-row-label">
       <h3>Memory library</h3>
       <p>
@@ -743,7 +743,7 @@
     {/if}
   {/if}
 
-  <div class="settings-row">
+  <div class="settings-row" id="settings-row-memory-clear">
     <div class="settings-row-label">
       <h3>Clear memories</h3>
       <p>
@@ -766,7 +766,7 @@
     </div>
   </div>
 
-  <div class="settings-row">
+  <div class="settings-row" id="settings-row-memory-index">
     <div class="settings-row-label">
       <h3>Memory index</h3>
       <p>Rebuild the local memory search index if memory retrieval looks stale. Canonical memories are not changed.</p>

@@ -1,5 +1,6 @@
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { mockProviderUrl } from './test-config';
+import { gotoSettings } from './settings-nav';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
@@ -37,7 +38,7 @@ test('saves and reloads the coding model, agent, network, timeout and call limit
     );
   }, { connectionId: connection.id });
 
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'coding');
   const section = page.locator(codingSection);
   await expect(section).toBeVisible({ timeout: 30_000 });
   await expect(section.getByRole('heading', { name: 'Agent and network' })).toBeVisible();

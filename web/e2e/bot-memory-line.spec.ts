@@ -2,6 +2,7 @@ import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { mockProviderUrl } from './test-config';
+import { gotoSettings } from './settings-nav';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = 'http://127.0.0.1:' + port;
@@ -68,7 +69,7 @@ async function pauseBot(request: APIRequestContext, botId: string): Promise<void
 }
 
 async function openBotMemory(page: Page, bot: BotRecord) {
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'bots');
   const memory = page.locator('[data-bot-memory="' + bot.id + '"]');
   await expect(memory).toBeVisible();
   await memory.getByRole('button', { name: 'Show memory for ' + bot.name }).click();
@@ -366,7 +367,7 @@ test('M022 Harness records a passed, a reverted and an unmeasured canary row', a
     expect(result.canary_result).toBe(scenario.canary);
     expect(result.decision).toBe(scenario.decision);
 
-    await page.goto('/#/settings');
+    await gotoSettings(page, 'bots');
     const scenarioMemory = page.locator('[data-bot-memory="' + scenarioBot.id + '"]');
     await expect(scenarioMemory).toBeVisible();
     await scenarioMemory.getByRole('button', { name: 'Show memory for ' + scenarioBot.name }).click();

@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { mockProviderUrl } from './test-config';
+import { gotoSettings } from './settings-nav';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
@@ -288,8 +289,8 @@ test('disabling the setting removes file tools but keeps inline excerpts', async
   const conversationId = page.url().split('/').pop() as string;
 
   // The owner path: Settings -> Tools -> Attachment file tools.
-  await page.goto('/#/settings');
-  const toolsSection = page.locator('section[aria-labelledby="tools-title"]');
+  await gotoSettings(page, 'tools');
+  const toolsSection = page.locator('#settings-row-attachment-file-tools');
   const toggle = page.getByLabel('Attachment file tools');
   await expect(toggle).toBeChecked();
   await expect(toolsSection).toContainText('keeps the inline excerpts');

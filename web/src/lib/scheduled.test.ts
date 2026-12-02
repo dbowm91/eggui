@@ -189,11 +189,19 @@ describe('notification safety', () => {
     expect(triggerLabel('catch_up')).toBe('Catch-up');
   });
 
-  it('filters tasks by state', () => {
-    const tasks = [task(), task({ id: 't2', state: 'paused' }), task({ id: 't3', state: 'needs_attention' })];
-    expect(filterTasks(tasks, 'all')).toHaveLength(3);
-    expect(filterTasks(tasks, 'paused').map(item => item.id)).toEqual(['t2']);
-    expect(filterTasks(tasks, 'needs_attention').map(item => item.id)).toEqual(['t3']);
-    expect(filterTasks(tasks, 'completed')).toHaveLength(0);
+  it('filters tasks into the five displayed state sets', () => {
+    const tasks = [
+      task({ id: 'active', state: 'active' }),
+      task({ id: 'paused', state: 'paused' }),
+      task({ id: 'needs-attention', state: 'needs_attention' }),
+      task({ id: 'completed', state: 'completed' })
+    ];
+    expect(filterTasks(tasks, 'all').map(item => item.id)).toEqual([
+      'active', 'paused', 'needs-attention', 'completed'
+    ]);
+    expect(filterTasks(tasks, 'active').map(item => item.id)).toEqual(['active']);
+    expect(filterTasks(tasks, 'paused').map(item => item.id)).toEqual(['paused']);
+    expect(filterTasks(tasks, 'needs_attention').map(item => item.id)).toEqual(['needs-attention']);
+    expect(filterTasks(tasks, 'completed').map(item => item.id)).toEqual(['completed']);
   });
 });

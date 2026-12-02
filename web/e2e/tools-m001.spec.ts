@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { mockProviderUrl } from './test-config';
+import { gotoSettings } from './settings-nav';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
@@ -33,6 +34,13 @@ async function createConnection(request: APIRequestContext, name: string) {
   });
   expect(created.status()).toBe(201);
   return await created.json() as { id: string; name: string };
+}
+
+/** Chat M014: the catalog opens closed, so a category control is one
+ * interaction away from the rows it holds. */
+async function openCategory(page: Page, category: string) {
+  await page.locator('.tools-group-button[data-group="' + category + '"]').click();
+  await expect(page.locator('#tools-group-' + category)).toBeVisible();
 }
 
 async function openModelPicker(page: Page) {
@@ -92,8 +100,10 @@ test.afterAll(async ({ request }) => {
 
 test('the tools page disables a tool and the next run cannot call it', async ({ page, request }) => {
   await resetTools(request);
-  await page.goto('/#/settings/tools');
+  await gotoSettings(page, 'tools');
   await expect(page.getByRole('heading', { name: 'Tool catalog', exact: true })).toBeVisible();
+  // Chat M014: one interaction puts the Documents rows on screen.
+  await openCategory(page, 'documents');
   const summary = page.locator('.tools-summary strong');
   const before = await summary.innerText();
   const match = before.match(/(\d+) of (\d+) active for a new chat/);
@@ -125,6 +135,7 @@ test('the tools page disables a tool and the next run cannot call it', async ({ 
 
   // The setting survives a reload: the server is the source of truth.
   await page.reload();
+  await openCategory(page, 'documents');
   const reloaded = page.locator('.tools-row').filter({ hasText: 'Write a document' }).first();
   await expect(reloaded.getByLabel('Enable Write a document')).not.toBeChecked();
 
@@ -146,7 +157,8 @@ test('the tools page disables a tool and the next run cannot call it', async ({ 
   });
 
   // Re-enable and confirm the next run has it.
-  await page.goto('/#/settings/tools');
+  await gotoSettings(page, 'tools');
+  await openCategory(page, 'documents');
   const reenabledRow = page.locator('.tools-row').filter({ hasText: 'Write a document' }).first();
   await reenabledRow.getByLabel('Enable Write a document').click();
   await expect(reenabledRow.getByLabel('Enable Write a document')).toBeChecked();

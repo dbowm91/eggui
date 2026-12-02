@@ -1,7 +1,18 @@
 # Chat M012 — Settings as tabbed sections
 
-Status: **ready** (2026-12-01), planning only; nothing here is implemented. No schema, no
-API, no event, no export change. Repository baseline `3d5a87b`, schema 60.
+Status: **closed** (2026-12-02, [closure record](../../closure/chat/012-status.md)).
+Implemented in the uncommitted working tree on `feat/reconcile-agent-web-memory-20261122`
+(base `56e0bab`), so this plan cites no implementation commit. No schema, no API, no
+event, no export change. Repository baseline `3d5a87b`, schema 60. The 2026-12-02
+implementation review of this milestone found four defects, one of them in the
+local-operations doc; [Chat M013](013-settings-tab-correctness.md) plans the
+corrective work and is **ready**, unstarted. [Chat M014](014-tools-extensions-tab-presentation.md)
+re-planned the Tools & extensions tab, and its owner-approved shape — option C, a
+filter-first presentation, chosen 2026-12-03 — took the tab from 9,396 to 2,514
+pixels. The corrective [Chat M016](016-tools-tab-extension-blocks.md) closed the
+114-pixel residual by deferring the Browser, Plugins and MCP blocks behind one list.
+The Tools & extensions tab now measures **644 pixels** against the **2,400-pixel**
+ceiling, so acceptance item 4 is **MET**.
 Companion research: [2026-12-01 settings page audit](../../research/2026-12-01-settings-page-audit.md)
 (S1–S8, and the seven-tab proposal this plan implements).
 
@@ -350,7 +361,15 @@ with `touch crates/eggui-server/src/main.rs && cargo build -p eggui-server` afte
    the rendered count on each of the two `{#each}` tabs is `authored − 1 + items`; and every
    control id appears on exactly one tab.
 4. Every tab except Memory is at most three viewport heights at 1280×800; Memory's height is
-   measured and recorded.
+   measured and recorded. **NOT MET for Tools & extensions:** the owner chose option C, a
+   filter-first presentation, on 2026-12-03, and M014 implemented it. The tab now measures
+   **2,514 pixels** (was **9,396 pixels**) against the **2,400-pixel** ceiling, so it remains
+   **114 pixels over**. Catalog rows are deferred behind the visible category list; the
+   residual belongs to three blocks M012 placed on this tab: the Browser card (909 pixels),
+   Plugins card (790 pixels) and MCP server manager (285 pixels), which M014's chosen
+   shape does not touch. Compacting the
+   category list further could save at most 20–40 pixels. See
+   [M014's closure record](../../closure/chat/014-status.md).
 5. Keyboard: `ArrowLeft`/`ArrowRight`/`Home`/`End` move the selection and the URL;
    `Tab` reaches the panel; exactly one tab has `aria-selected="true"` at every moment.
 6. A settings `PATCH` that fails while another tab is open is announced by an alert naming

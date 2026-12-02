@@ -3,7 +3,13 @@
 Status: **accepted direction**, 2026-11-19, revision 3.
 [ADR-0025](../adrs/ADR-0025-agent-hierarchy-slot-budgets-and-delegated-work.md)
 through [ADR-0028](../adrs/ADR-0028-portable-export-format-8.md) are accepted.
-A001–A008 are implemented and carry their own closure records under `plans/closure/autonomy/`; the autonomy line is implemented end to end. A009, A010 and A011 followed under ADR-0036 and are implemented and **closed** at schema 57–59, so the 2026-11-30 delegation line is complete as well. Each closure record states plainly what is proven and what is not — A004 now proves the full model-driven verification cycle in a browser and still leaves the cut flow unproven, A005 defers the dense channel behind the M004 gate, A006/A007 note the live and browser gates they did not run, and A008 descopes three acceptance items because schema 44 cannot persist an ownerless subtree or a conversation-level group link; an imported tree is faithful or refused. A012 ([delegated handoff legibility](../implementation/autonomy/012-delegated-handoff-legibility.md)) is **ready** from the 2026-12-01 audit and is not implemented: it bounds each section of an assembled agent context separately instead of truncating the tail, and adds a bounded read of a child's structured result, correcting the handoff path A003 and Bots M017 left truncated.
+A001–A008 are implemented and carry their own closure records under `plans/closure/autonomy/`; the autonomy line is implemented end to end. A009, A010 and A011 followed under ADR-0036 and are implemented and **closed** at schema 57–59, so the 2026-11-30 delegation line is complete as well. Each closure record states plainly what is proven and what is not — A004 now proves the full model-driven verification cycle in a browser and still leaves the cut flow unproven, A005 defers the dense channel behind the M004 gate, A006/A007 note the live and browser gates they did not run, and A008 descopes three acceptance items because schema 44 cannot persist an ownerless subtree or a conversation-level group link; an imported tree is faithful or refused. A012 ([delegated handoff legibility](../implementation/autonomy/012-delegated-handoff-legibility.md)) came from the 2026-12-01 audit and is **closed**, implemented in the uncommitted working tree with its [closure record](../closure/autonomy/012-status.md): it bounds each section of an assembled agent context separately instead of truncating the tail, and adds a bounded read of a child's structured result, correcting the handoff path A003 and Bots M017 left truncated.
+A 2026-12-02 implementation review of that milestone found three defects and two
+record defects, and
+[A013](../implementation/autonomy/013-bounded-open-message-handoff.md) (**ready**)
+plans the corrective work: a bounded, shorten-and-name open-messages section, the
+refusal clause A012 §4 requires, and the missing "20 long messages" test. A013 does
+not reverse A012 §4.
 
 ## Final line gates
 
@@ -334,7 +340,7 @@ A001 ──▶ A002 ──▶ A003 ──▶ A004 ──▶ A006
 
 A003, A004 ──▶ A009 ──▶ A010 ──▶ A011   (ADR-0036; schema 57-59, closed)
 
-A003, A004 ──▶ A012   (no schema; ready 2026-12-01; corrects the handoff path)
+A003, A004 ──▶ A012   (no schema; closed 2026-12-02; closure: plans/closure/autonomy/012-status.md; corrects the handoff path)
 ```
 
 ## 9. Decisions settled by the ADRs
@@ -468,8 +474,8 @@ delegated with an empty tool list could search but not read a page, open
 attachment or build anything. Evidence:
 [research note](../research/2026-11-30-delegation-path-and-delegation-defaults.md).
 
-**A012 — Delegated handoff legibility** (corrective; ready; no schema).
-**Ready**; hard dependencies none; it corrects the handoff path A003 and Bots M017
+**A012 — Delegated handoff legibility** (corrective; closed; no schema).
+**Closed**; hard dependencies none; it corrects the handoff path A003 and Bots M017
 built. Two defects sit on that path. `build_agent_context` assembles its context and
 then truncates the **tail** at 16 KiB, so a child with a memory block, a blackboard
 and a goal loses its instructions, its budget line, its memory-write instruction and
@@ -484,7 +490,19 @@ plan gives every section its own bound inside a 32 KiB total (24 KiB required pl
 tree-scoped authorization. It keeps the immediate close: leaving a report message
 open would re-inject the same body on every parent run. It also removes the
 duplicate budget and wake-reason reads. See
-[the A012 plan](../implementation/autonomy/012-delegated-handoff-legibility.md).
+[the A012 plan](../implementation/autonomy/012-delegated-handoff-legibility.md)
+and its [closure record](../closure/autonomy/012-status.md).
+
+**A013 — A bounded open-message handoff and a refusal that leaves no run** (corrective;
+ready; no schema). A012's own closure record states that the "no run row" clause is
+unmet: when a required section exceeds its bound, the run is refused **before** the
+provider call, so no run row exists to show the refusal. The open-messages section is
+also unbounded, so a long parent thread can push the child's instructions out of the
+assembled context. A013 restores a bounded, shorten-and-name open-messages section,
+keeps the refusal clause A012 §4 requires, and adds the missing "20 long messages"
+test. It does not reverse A012 §4: an oversized required section is still refused. The
+wedge is bounded by the 30-minute `ask_parent` timeout rather than a deadlock. See
+[the A013 plan](../implementation/autonomy/013-bounded-open-message-handoff.md).
 
 ## 12. Invariants for the whole line
 

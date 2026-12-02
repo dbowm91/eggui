@@ -22,8 +22,8 @@ pub mod routes;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use catalog::{
-    CATALOG, CapabilityClass, Requirement, SurfaceMask, ToolAvailability, ToolCategory, entry,
-    family_for, valid_setting_id,
+    CATALOG, CapabilityClass, Requirement, SurfaceMask, ToolAvailability, ToolBudgetClass,
+    ToolCategory, ToolExecution, entry, family_for, valid_setting_id,
 };
 
 /// A per-tool override. An absent key means "use the catalog default".

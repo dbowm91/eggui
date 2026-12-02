@@ -1,7 +1,12 @@
 # Chat M011 — Workspace chrome and page-layout corrections
 
-Status: **ready** (2026-12-01), planning only; nothing here is implemented. No schema,
-no API, no event, no export change. Repository baseline `41a74f3`, schema 60.
+Status: **conditionally closed** (2026-12-02, [closure record](../../closure/chat/011-status.md)).
+Implemented in the uncommitted working tree on `feat/reconcile-agent-web-memory-20261122`
+(base `56e0bab`), so this plan cites no implementation commit. No schema, no API, no
+event, no export change. Repository baseline `41a74f3`, schema 60. The 2026-12-02
+implementation review of this milestone found three code defects and two evidence
+defects; [Chat M015](015-sidebar-row-menu-focus-and-portal-parity.md) plans the
+corrective work and is **ready**, unstarted.
 Companion research:
 [2026-12-01 chrome and layout defects](../../research/2026-12-01-web-chrome-and-page-layout-defects.md)
 (V1–V4).

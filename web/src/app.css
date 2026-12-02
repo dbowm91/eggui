@@ -945,10 +945,22 @@ body.sidebar-resizing::after {
 }
 
 .sidebar-body {
+  --sidebar-primary-band-height: 122px;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  scroll-padding-top: var(--sidebar-primary-band-height);
   padding: 12px 10px 10px;
+}
+
+.sidebar-primary-band {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  margin: -12px -10px 0;
+  padding: 12px 10px 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
 }
 
 .sidebar-primary {
@@ -1595,6 +1607,14 @@ body.sidebar-resizing::after {
   overflow-y: auto;
 }
 
+.conversation-menu-content {
+  width: 232px;
+  max-height: min(60vh, 420px);
+  overflow-y: auto;
+  /* Above the shared popup layer and the mobile drawer, both at 80. */
+  z-index: 81;
+}
+
 .menu-item {
   display: flex;
   align-items: center;
@@ -1765,7 +1785,11 @@ body.sidebar-resizing::after {
 }
 
 .drawer-content .sidebar-body {
-  padding-top: 52px;
+  scroll-padding-top: calc(var(--sidebar-primary-band-height) + 52px);
+}
+
+.drawer-content .sidebar-primary-band {
+  padding-top: 64px;
 }
 
 .drawer-content {
@@ -1956,12 +1980,14 @@ body.sidebar-resizing::after {
 
 .chat-header {
   flex: 0 0 auto;
-  min-height: 50px;
+  min-height: 40px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
-  padding: 6px var(--space-5);
+  /* 5.5px, not 6px: the 32px action row plus 11px of padding and the 1px rule
+     land the header on its 44px ceiling instead of 45px. */
+  padding: 5.5px var(--space-5);
   border-bottom: 1px solid var(--glass-border);
   background: color-mix(in srgb, var(--bg) 28%, transparent);
 }
@@ -1988,16 +2014,6 @@ body.sidebar-resizing::after {
   font-size: 17px;
   line-height: 1.25;
   letter-spacing: -0.02em;
-}
-
-.chat-subtitle {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  margin-top: 1px;
-  color: var(--muted);
-  font: 11px/1.4 var(--font-mono);
 }
 
 .chat-actions {
@@ -4690,6 +4706,54 @@ textarea.widget-input {
   flex: 0 0 auto;
 }
 
+.settings-tabs {
+  display: flex;
+  gap: 4px;
+  min-width: 0;
+  margin-bottom: 12px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  white-space: nowrap;
+}
+
+.settings-tabs [role='tab'] {
+  flex: 0 0 auto;
+  min-height: 40px;
+  padding: 8px 12px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.settings-tabs [role='tab'][aria-selected='true'] {
+  border-bottom-color: var(--accent);
+  background: var(--surface-raised);
+  color: var(--text);
+}
+
+.settings-tabs [role='tab']:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.settings-tab-error-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-left: 6px;
+  border-radius: 50%;
+  background: var(--danger);
+  vertical-align: middle;
+}
+
+.settings-panel {
+  min-width: 0;
+}
+
 .settings-grid {
   display: grid;
   gap: 12px;
@@ -4981,7 +5045,7 @@ textarea.widget-input {
   }
 
   .chat-header {
-    min-height: 46px;
+    min-height: 40px;
     gap: 6px;
     padding: 5px 12px;
   }
@@ -4990,10 +5054,6 @@ textarea.widget-input {
     gap: 0;
     justify-content: flex-end;
     flex-wrap: nowrap;
-  }
-
-  .chat-subtitle {
-    display: none;
   }
 
   .chat-title-row h1 {

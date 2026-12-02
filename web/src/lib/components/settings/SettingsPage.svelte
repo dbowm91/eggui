@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { Download, Globe2, Upload } from '@lucide/svelte';
-  import type { AttachmentCapabilityValue, CodingNetworkMode, WebSearchTier } from '../../api';
+  import { Download, Upload } from '@lucide/svelte';
+  import type { AttachmentCapabilityValue, CodingNetworkMode } from '../../api';
   import { app } from '../../app-state.svelte';
   import {
     codingDelegationRanges,
@@ -21,11 +21,14 @@
   import Button from '../ui/Button.svelte';
   import ThemeControl from '../ui/ThemeControl.svelte';
   import BotsSettings from '../bots/BotsSettings.svelte';
-  import BrowserSettings from './BrowserSettings.svelte';
   import MemoryManager from './MemoryManager.svelte';
-  import PluginSettings from './PluginSettings.svelte';
+  import ToolsExtensions from './ToolsExtensions.svelte';
   import ToolsSettings from './ToolsSettings.svelte';
+  import SearchSettings from './SearchSettings.svelte';
+  import SettingsTabs from './SettingsTabs.svelte';
   import { router } from '../../router.svelte';
+  import { settingsTabFor, settingsTabs, type SettingsTabId } from '../../settings-tabs';
+  import { toasts } from '../../toasts.svelte';
 
   let customCapabilityKey = $state('');
   let customCapabilityValue = $state<AttachmentCapabilityValue>('images_allowed');
@@ -52,12 +55,6 @@
     )
   );
 
-  function formatHealthTimestamp(value: number | null) {
-    if (value === null) return 'Not recorded';
-    const date = new Date(value);
-    return Number.isNaN(date.getTime()) ? 'Not recorded' : date.toLocaleString();
-  }
-
   function capabilityValue(event: Event, key: string) {
     const value = (event.currentTarget as HTMLSelectElement).value;
     void app.setAttachmentCapability(key, value === '' ? null : value as AttachmentCapabilityValue);
@@ -76,13 +73,8 @@
     void app.loadAttachmentStorage();
   });
 
-  let standardDeadline = $state<number | undefined>(app.webSearchStandardDeadline);
-  let thoroughDeadline = $state<number | undefined>(app.webSearchThoroughDeadline);
-  let deepDeadlineMinutes = $state<number | undefined>(app.deepResearchDeadlineMinutes);
-  let resolverDomains = $state(app.webSearchResolverDomains);
-  let subagentModel = $state(app.webSearchSubagentModel);
-  let subagentMaxGlobal = $state<number | undefined>(app.webSearchSubagentMaxGlobal);
-  let subagentMaxPerRun = $state<number | undefined>(app.webSearchSubagentMaxPerRun);
+
+
 
   // Coding M002: workspace limits. The draft mirrors the server values until the owner edits it.
   let workspaceTtlDays = $state<number | undefined>(app.codingWorkspaceTtlDays);
@@ -125,6 +117,62 @@
 
   const codingErrors = $derived(validateCodingDelegationSettings(codingDraft));
   const codingSaving = $derived(app.codingDelegationSettingsBusy !== '');
+
+  const tab = $derived(settingsTabFor(router.route.name === 'settings' ? router.route.section : null));
+  const settingsWriteErrors = $state<Partial<Record<SettingsTabId, string>>>({});
+  let pendingSettingsOwner: SettingsTabId | null = null;
+  let lastWriteToastId = toasts.items[toasts.items.length - 1]?.id ?? 0;
+  let lastActiveTab: SettingsTabId | null = null;
+
+  const tabErrors = $derived.by(() => {
+    const errors = { ...settingsWriteErrors };
+    const validationMessage = Object.values(workspaceErrors)[0] ?? Object.values(codingErrors)[0];
+    if (validationMessage) errors.coding ??= validationMessage;
+    return errors;
+  });
+  const firstSettingsError = $derived.by(() => {
+    const owner = settingsTabs.find(candidate => tabErrors[candidate.id]);
+    return owner ? { label: owner.label, message: tabErrors[owner.id] ?? '' } : null;
+  });
+
+  $effect(() => {
+    const active = tab;
+    if (lastActiveTab !== null && active !== lastActiveTab) clearSettingsWriteError(active);
+    lastActiveTab = active;
+  });
+
+  $effect(() => {
+    const latest = toasts.items[toasts.items.length - 1];
+    if (!latest || latest.id <= lastWriteToastId) return;
+    lastWriteToastId = latest.id;
+    if (!pendingSettingsOwner) return;
+    if (latest.kind === 'error') setSettingsWriteError(pendingSettingsOwner, latest.message);
+    else if (latest.kind === 'success') clearSettingsWriteError(pendingSettingsOwner);
+    pendingSettingsOwner = null;
+  });
+
+  function setSettingsWriteError(owner: SettingsTabId, message: string) {
+    settingsWriteErrors[owner] = message;
+  }
+
+  function clearSettingsWriteError(owner: SettingsTabId) {
+    const errors = { ...settingsWriteErrors };
+    delete errors[owner];
+    Object.assign(settingsWriteErrors, errors);
+    for (const tabId of settingsTabs.map(candidate => candidate.id)) {
+      if (!(tabId in errors)) delete settingsWriteErrors[tabId];
+    }
+  }
+
+  function rememberSettingsWrite(event: Event) {
+    if (event.target instanceof Element && event.target.closest('#settings-panel')) {
+      pendingSettingsOwner = tab;
+    }
+  }
+
+  function selectSettingsTab(next: SettingsTabId) {
+    router.navigate(next === 'general' ? '/settings' : '/settings/' + next);
+  }
   const codingModelChoices = $derived(
     codingModelGroups(app.connections, app.modelsByConnection, codingModel)
   );
@@ -158,65 +206,6 @@
     codingMaxCallsPerRun = app.codingMaxCallsPerRun;
   });
 
-  $effect(() => {
-    standardDeadline = app.webSearchStandardDeadline;
-  });
-
-  $effect(() => {
-    thoroughDeadline = app.webSearchThoroughDeadline;
-  });
-
-  $effect(() => {
-    deepDeadlineMinutes = app.deepResearchDeadlineMinutes;
-  });
-
-  $effect(() => {
-    resolverDomains = app.webSearchResolverDomains;
-  });
-
-  $effect(() => {
-    subagentModel = app.webSearchSubagentModel;
-  });
-
-  $effect(() => {
-    subagentMaxGlobal = app.webSearchSubagentMaxGlobal;
-  });
-
-  $effect(() => {
-    subagentMaxPerRun = app.webSearchSubagentMaxPerRun;
-  });
-
-  async function changeWebSearchTier(event: Event) {
-    const select = event.currentTarget as HTMLSelectElement;
-    await app.setWebSearchMaxTier(select.value as WebSearchTier);
-    select.value = app.webSearchMaxTier;
-  }
-
-  function saveWebSearchDeadlines(event: SubmitEvent) {
-    event.preventDefault();
-    void app.setWebSearchDeadlines(Number(standardDeadline), Number(thoroughDeadline));
-  }
-
-  function saveDeepResearchDeadline(event: SubmitEvent) {
-    event.preventDefault();
-    void app.setDeepResearchDeadline(Number(deepDeadlineMinutes));
-  }
-
-  function saveResolverDomains(event: SubmitEvent) {
-    event.preventDefault();
-    void app.setWebSearchResolverDomains(resolverDomains);
-  }
-
-  function saveSubagentModel(event: SubmitEvent) {
-    event.preventDefault();
-    void app.setWebSearchSubagentModel(subagentModel);
-  }
-
-  function saveSubagentConcurrency(event: SubmitEvent) {
-    event.preventDefault();
-    void app.setWebSearchConcurrency(Number(subagentMaxGlobal), Number(subagentMaxPerRun));
-  }
-
   async function saveCodingWorkspaceSettings(event: SubmitEvent) {
     event.preventDefault();
     if (workspaceSaving) return;
@@ -232,7 +221,9 @@
     };
     const patch = codingWorkspaceSettingsPatch(workspaceDraft, current);
     if (!Object.keys(patch).length) return;
-    await app.updateCodingWorkspaceSettings(patch, 'Workspace limits saved.');
+    const saved = await app.updateCodingWorkspaceSettings(patch, 'Workspace limits saved.');
+    if (saved) clearSettingsWriteError('coding');
+    else setSettingsWriteError('coding', 'Workspace limits could not be saved.');
   }
 
   async function saveCodingDelegationSettings(event: SubmitEvent) {
@@ -249,7 +240,9 @@
     };
     const patch = codingDelegationSettingsPatch(codingDraft, current);
     if (!Object.keys(patch).length) return;
-    await app.updateCodingDelegationSettings(patch, 'Coding settings saved.');
+    const saved = await app.updateCodingDelegationSettings(patch, 'Coding settings saved.');
+    if (saved) clearSettingsWriteError('coding');
+    else setSettingsWriteError('coding', 'Coding settings could not be saved.');
   }
 </script>
 
@@ -261,17 +254,15 @@
         <h1>Settings</h1>
         <p>Appearance, memory, local data, and keyboard shortcuts for this EggUI workspace.</p>
       </div>
-      <nav class="settings-links" aria-label="Settings sections">
-        {#if router.route.name === 'settings' && router.route.section === 'tools'}
-          <a href="#/settings">All settings</a>
-        {:else}
-          <a href="#/settings/tools">Tools</a>
-        {/if}
-      </nav>
     </header>
 
-    <div class="settings-grid">
-      {#if router.route.name === 'settings' && router.route.section === 'tools'}
+  {#if firstSettingsError}
+    <p class="alert alert--error settings-write-error" role="alert">{firstSettingsError.label}: {firstSettingsError.message}</p>
+  {/if}
+  <SettingsTabs tabs={settingsTabs} active={tab} onselect={selectSettingsTab} errors={tabErrors} />
+  <div id="settings-panel" class="settings-grid settings-panel" role="tabpanel" aria-labelledby={'settings-tab-' + tab} tabindex="0" onchange={rememberSettingsWrite} onsubmit={rememberSettingsWrite} onfocusin={rememberSettingsWrite} onpointerdown={rememberSettingsWrite}>
+
+      {#if tab === 'tools'}
         <section class="card settings-section" aria-labelledby="tool-catalog-title">
           <h2 id="tool-catalog-title">Tool catalog</h2>
           <p>
@@ -280,115 +271,7 @@
           </p>
           <ToolsSettings />
         </section>
-      {/if}
-
-      <section class="card settings-section" aria-labelledby="appearance-title">
-        <h2 id="appearance-title">Appearance</h2>
-        <p>Choose an appearance theme. Your selection is saved in this browser.</p>
-        <div class="settings-row">
-          <div class="settings-row-label">
-            <h3>Theme</h3>
-            <p>Saved locally in this browser. The current page is using {theme.label}.</p>
-          </div>
-          <ThemeControl />
-        </div>
-      </section>
-
-      <section class="card settings-section" aria-labelledby="tools-title">
-        <h2 id="tools-title">Tools</h2>
-        <p>Model capabilities available across conversations.</p>
-        <div class="settings-row">
-          <div class="settings-row-label">
-            <h3>Web search in chats</h3>
-            <p>On by default. Models receive Eggsearch's <code>web_search</code> and <code>web_fetch</code> tools when Eggsearch is ready, plus <code>knowledge_brief</code> on Eggsearch 0.4.5 and later. Turn this off to withdraw those tools from every chat; the Sources panel still offers explicit search and fetch.</p>
-          </div>
-          <label class="check-row">
-            <input
-              type="checkbox"
-              aria-label="Web search in chats"
-              checked={app.webSearchEnabled}
-              disabled={app.webSearchSettingBusy}
-              onchange={(event) => void app.setWebSearchEnabled(event)}
-            />
-            <span>{app.webSearchEnabled ? 'On' : 'Off'}</span>
-          </label>
-        </div>
-        <p class="hint"><Globe2 class="icon-sm" aria-hidden="true" /> {app.eggsearchMessage}</p>
-        {#if app.eggsearchConfigured && app.eggsearchEndpoint}
-          <p class="hint">Endpoint: <code>{app.eggsearchEndpoint}</code></p>
-          <Button variant="ghost" size="sm" onclick={() => void app.refreshEggsearchStatus()} disabled={app.eggsearchBusy}>
-            {app.eggsearchBusy ? 'Checking…' : 'Check again'}
-          </Button>
-        {/if}
-
-        <div class="settings-subsection" aria-labelledby="eggsearch-health-title">
-          <h3 id="eggsearch-health-title">Eggsearch health</h3>
-          <p class="hint">
-            Readiness: <strong>{app.eggsearchReadiness}</strong> · Last probe: {formatHealthTimestamp(app.eggsearchLastProbeMs)}
-            {#if app.eggsearchCacheAgeMs !== null} · Last success {Math.floor(app.eggsearchCacheAgeMs / 1000)} seconds ago{/if}
-          </p>
-          {#if app.eggsearchLastOkAtMs !== null}
-            <p class="hint">Last successful probe: {formatHealthTimestamp(app.eggsearchLastOkAtMs)}</p>
-          {/if}
-          {#if app.eggsearchLastError}
-            <p class="hint">Last readiness error: {app.eggsearchLastError}</p>
-          {/if}
-          {#if app.eggsearchProviderStatusError}
-            <p class="hint">Provider health: {app.eggsearchProviderStatusError}</p>
-          {:else if app.eggsearchProviders.length}
-            <div class="provider-health-list" aria-label="Eggsearch provider health">
-              {#each app.eggsearchProviders as provider (provider.id)}
-                <div class="settings-row">
-                  <div class="settings-row-label">
-                    <h4>{provider.id} · {provider.status}</h4>
-                    <p>{provider.consecutive_failures} consecutive failures</p>
-                    {#if provider.recent_failure_class || provider.recent_failure_message}
-                      <p>Recent failure: {provider.recent_failure_class ?? 'unknown'}{provider.recent_failure_message ? ` · ${provider.recent_failure_message}` : ''}</p>
-                    {/if}
-                  </div>
-                </div>
-              {/each}
-            </div>
-          {:else}
-            <p class="hint">No provider health rows were returned.</p>
-          {/if}
-        </div>
-
-        <div class="settings-row">
-          <div class="settings-row-label">
-            <h3>Weak evidence fallback</h3>
-            <p>When no stronger cards remain, include at most three blocklist-checked weak cards labelled with their quality. They are untrusted evidence; answers should be qualified, not presented as conclusive.</p>
-          </div>
-          <label class="check-row">
-            <input
-              type="checkbox"
-              aria-label="Weak evidence fallback"
-              checked={app.webSearchDegradedFallback}
-              disabled={app.webSearchRecoveryBusy !== ''}
-              onchange={(event) => void app.setWebSearchRecoverySetting('web_search_degraded_fallback', event)}
-            />
-            <span>{app.webSearchDegradedFallback ? 'On' : 'Off'}</span>
-          </label>
-        </div>
-
-        <div class="settings-row">
-          <div class="settings-row-label">
-            <h3>Bounded unlisted fetch</h3>
-            <p>Allow at most two public HTTP(S) URLs per run outside its search results. Scheme, host, private-address and redirect checks still apply.</p>
-          </div>
-          <label class="check-row">
-            <input
-              type="checkbox"
-              aria-label="Allow unlisted public fetch"
-              checked={app.webSearchAllowUnlistedFetch}
-              disabled={app.webSearchRecoveryBusy !== ''}
-              onchange={(event) => void app.setWebSearchRecoverySetting('web_search_allow_unlisted_fetch', event)}
-            />
-            <span>{app.webSearchAllowUnlistedFetch ? 'On' : 'Off'}</span>
-          </label>
-        </div>
-
-        <div class="settings-row">
+        <div class="settings-row" id="settings-row-attachment-file-tools">
           <div class="settings-row-label">
             <h3>Attachment file tools</h3>
             <p>On by default. Models can list, search and read documents attached to the current conversation with three read-only local tools. Turning this off keeps the inline excerpts but stops the model from browsing files. Deep research never reads attachments.</p>
@@ -404,242 +287,42 @@
             <span>{app.attachmentToolsEnabled ? 'On' : 'Off'}</span>
           </label>
         </div>
+      <!-- Chat M016: the browser, plugins and MCP blocks move into one
+           extensions list, so the tab fits its ceiling. The children are
+           moved whole; their headings and regions keep their names. -->
+      <ToolsExtensions />
 
-        <div class="settings-subsection" aria-labelledby="research-depth-title">
-          <div class="settings-row">
-            <div class="settings-row-label">
-              <h3 id="research-depth-title">Research depth</h3>
-              <p id="research-depth-help">
-                Regular chat search starts automatically and may extend itself to Thorough for multi-step questions.
-                Deep research remains a separate mode you start explicitly; there is no tier picker in the composer.
-              </p>
-            </div>
-            <label class="field research-depth-select">
-              <span>Maximum search tier</span>
-              <select
-                class="select"
-                value={app.webSearchMaxTier}
-                disabled={app.webSearchAdvancedBusy}
-                aria-describedby="research-depth-help"
-                onchange={(event) => void changeWebSearchTier(event)}
-              >
-                <option value="thorough">Thorough allowed</option>
-                <option value="standard">Standard only</option>
-              </select>
-            </label>
+
+      {/if}
+      {#if tab === 'general'}
+      <section class="card settings-section" aria-labelledby="appearance-title">
+        <h2 id="appearance-title">Appearance</h2>
+        <p>Choose an appearance theme. Your selection is saved in this browser.</p>
+        <div class="settings-row" id="settings-row-theme">
+          <div class="settings-row-label">
+            <h3>Theme</h3>
+            <p>Saved locally in this browser. The current page is using {theme.label}.</p>
           </div>
-
-          <form class="deadline-controls" onsubmit={saveWebSearchDeadlines}>
-            <label class="field">
-              <span>Standard deadline (seconds)</span>
-              <input
-                class="input"
-                type="number"
-                min="60"
-                max="600"
-                step="1"
-                inputmode="numeric"
-                bind:value={standardDeadline}
-                disabled={app.webSearchAdvancedBusy}
-                aria-describedby="research-deadline-help"
-              />
-            </label>
-            <label class="field">
-              <span>Thorough deadline (seconds)</span>
-              <input
-                class="input"
-                type="number"
-                min="300"
-                max="1200"
-                step="1"
-                inputmode="numeric"
-                bind:value={thoroughDeadline}
-                disabled={app.webSearchAdvancedBusy}
-                aria-describedby="research-deadline-help"
-              />
-            </label>
-            <Button variant="secondary" type="submit" disabled={app.webSearchAdvancedBusy}>
-              {app.webSearchAdvancedBusy ? 'Saving…' : 'Save deadlines'}
-            </Button>
-          </form>
-          <p class="hint research-depth-note" id="research-deadline-help">
-            Deadlines are wall-clock seconds for one regular-search run. Standard accepts 60–600; Thorough accepts
-            300–1200. Values must be whole seconds.
-          </p>
-
-          <form class="deadline-controls" onsubmit={saveDeepResearchDeadline}>
-            <label class="field">
-              <span>Deep research deadline (minutes)</span>
-              <input
-                class="input"
-                type="number"
-                min="10"
-                max="60"
-                step="1"
-                inputmode="numeric"
-                bind:value={deepDeadlineMinutes}
-                disabled={app.deepResearchDeadlineBusy}
-                aria-describedby="deep-research-deadline-help"
-              />
-            </label>
-            <Button variant="secondary" type="submit" disabled={app.deepResearchDeadlineBusy}>
-              {app.deepResearchDeadlineBusy ? 'Saving…' : 'Save deep deadline'}
-            </Button>
-          </form>
-          <p class="hint research-depth-note" id="deep-research-deadline-help">
-            The explicit deep-research wall clock accepts 10–60 minutes (default 20). A run stops discovery, writing,
-            and verification at its stage deadlines and delivers the report it has, marked draft when the audit fails.
-            Deep runs can take 10–20+ minutes.
-          </p>
-
-          <form class="deadline-controls" onsubmit={saveResolverDomains}>
-            <label class="field resolver-domains-field">
-              <span>Extra resolver domains (optional)</span>
-              <input
-                class="input"
-                type="text"
-                maxlength="4000"
-                placeholder="example.com, docs.example.com"
-                bind:value={resolverDomains}
-                disabled={app.webSearchAdvancedBusy}
-                aria-describedby="resolver-domains-help"
-              />
-            </label>
-            <Button variant="secondary" type="submit" disabled={app.webSearchAdvancedBusy}>
-              {app.webSearchAdvancedBusy ? 'Saving…' : 'Save domains'}
-            </Button>
-          </form>
-          <p class="hint research-depth-note" id="resolver-domains-help">
-            Comma-separated hostnames. The curated allowlist (GitHub, GitLab, Codeberg, crates.io, docs.rs, PyPI,
-            npm, Wikipedia, arXiv, DOI/Crossref) always applies; these hosts only extend which registry-derived
-            URLs can become resolver evidence. Maximum 32 hosts.
-          </p>
-
-          <div class="settings-subsection subagent-settings" aria-labelledby="search-subagent-title">
-            <div class="settings-row">
-              <div class="settings-row-label">
-                <h3 id="search-subagent-title">Search subagent</h3>
-                <p id="search-subagent-help">
-                  A bounded retrieval worker for multi-step questions. It returns a cited evidence bundle and
-                  cannot spawn other workers, run code, or touch this workspace. It uses this chat's model by
-                  default.
-                </p>
-              </div>
-              <label class="check-row">
-                <input
-                  type="checkbox"
-                  aria-label="Search subagent"
-                  checked={app.webSearchSubagentEnabled}
-                  disabled={app.webSearchSubagentBusy}
-                  onchange={(event) => void app.setWebSearchSubagentEnabled((event.currentTarget as HTMLInputElement).checked)}
-                />
-                <span>{app.webSearchSubagentEnabled ? 'On' : 'Off'}</span>
-              </label>
-            </div>
-
-            <form class="subagent-model-controls" onsubmit={saveSubagentModel}>
-              <label class="field">
-                <span>Subagent model (optional)</span>
-                <input
-                  class="input"
-                  type="text"
-                  maxlength="300"
-                  placeholder="same as this chat's model"
-                  bind:value={subagentModel}
-                  disabled={app.webSearchSubagentBusy}
-                  aria-describedby="search-subagent-help"
-                />
-              </label>
-              <Button variant="secondary" type="submit" disabled={app.webSearchSubagentBusy}>
-                {app.webSearchSubagentBusy ? 'Saving…' : 'Save'}
-              </Button>
-            </form>
-            <p class="hint subagent-note">
-              Leave the model blank to use this chat's model. A value may be a model ID, or
-              <code>connection:model</code> to use another configured connection.
-            </p>
-
-            <form class="subagent-concurrency-controls" onsubmit={saveSubagentConcurrency}>
-              <label class="field">
-                <span>Max workers globally</span>
-                <input
-                  class="input"
-                  type="number"
-                  min="1"
-                  max="20"
-                  step="1"
-                  inputmode="numeric"
-                  bind:value={subagentMaxGlobal}
-                  disabled={app.webSearchSubagentBusy}
-                  aria-describedby="search-concurrency-help"
-                />
-              </label>
-              <label class="field">
-                <span>Max workers per run</span>
-                <input
-                  class="input"
-                  type="number"
-                  min="1"
-                  max="5"
-                  step="1"
-                  inputmode="numeric"
-                  bind:value={subagentMaxPerRun}
-                  disabled={app.webSearchSubagentBusy}
-                  aria-describedby="search-concurrency-help"
-                />
-              </label>
-              <Button variant="secondary" type="submit" disabled={app.webSearchSubagentBusy}>
-                {app.webSearchSubagentBusy ? 'Saving…' : 'Save concurrency'}
-              </Button>
-            </form>
-            <p class="hint subagent-note" id="search-concurrency-help">
-              Currently {app.webSearchSubagentMaxGlobal} globally and {app.webSearchSubagentMaxPerRun} per run.
-              Bounds: 1–20 global, 1–5 per run; values must be whole numbers.
-              These limits bound parallel search workers. Regular chat still escalates automatically, and
-              deep research remains a separate mode.
-            </p>
-          </div>
+          <ThemeControl />
         </div>
       </section>
 
-      <section class="card settings-section" aria-labelledby="attachments-title">
-        <h2 id="attachments-title">Attachments</h2>
-        <p>Image sending is resolved per connection and model. Provider metadata and <code>EGGUI_VISION_MODELS</code> are used when present; an override here wins. Unknown blocks image attachment rather than failing after upload.</p>
-        {#each capabilityRows as row (row.key)}
-          <div class="settings-row">
-            <div class="settings-row-label">
-              <h3>{row.model}</h3>
-              <p>{row.connection} · detected: {row.detected} ({row.source})</p>
-            </div>
-            <label class="field">
-              <span>Image capability</span>
-              <select class="select" value={row.override} onchange={(event) => capabilityValue(event, row.key)}>
-                <option value="">Use detected ({row.detected})</option>
-                <option value="images_allowed">Allow images</option>
-                <option value="images_blocked">Block images</option>
-              </select>
-            </label>
-          </div>
-        {/each}
-        {#if !capabilityRows.length}
-          <p class="hint">Discover a connection's models to see their detected image capability. You can still add an override by ID.</p>
-        {/if}
-        <form class="import-controls" onsubmit={addCapabilityOverride}>
-          <label class="field">
-            <span>Connection:model override</span>
-            <input class="input" bind:value={customCapabilityKey} maxlength="300" placeholder="connection_id:model_id" />
-          </label>
-          <label class="field">
-            <span>Capability</span>
-            <select class="select" bind:value={customCapabilityValue}>
-              <option value="images_allowed">Allow images</option>
-              <option value="images_blocked">Block images</option>
-            </select>
-          </label>
-          <Button variant="secondary" type="submit" disabled={!customCapabilityKey.trim()}>Save override</Button>
-        </form>
-      </section>
 
+      {/if}
+      {#if tab === 'search'}
+      <SearchSettings />
+      {/if}
+      {#if tab === 'memory'}
+      <MemoryManager />
+      {/if}
+      {#if tab === 'bots'}
+      <section class="card settings-section" aria-labelledby="bots-title">
+        <h2 id="bots-title">Bots</h2>
+        <p>Bots are named assistants with their own conversation, memory and coding workspace. Up to three can be active at once; retiring keeps everything until you delete it.</p>
+        <BotsSettings />
+      </section>
+      {/if}
+      {#if tab === 'coding'}
       <section class="card settings-section" aria-labelledby="coding-title">
         <h2 id="coding-title">Coding</h2>
         <p>Coding runs in a local Linux VM on this Mac, started by EggUI's own runtime. Generated code can read files inside its own workspace VM; it cannot read the rest of your machine. Network access is allowed by default.</p>
@@ -654,7 +337,7 @@
         </label>
         {#if app.codingRuntime}
           {@const runtime = app.codingRuntime}
-          <div class="settings-row">
+          <div class="settings-row" id="settings-row-coding-runtime">
             <div class="settings-row-label">
               <h3>Runtime</h3>
               <p>
@@ -705,7 +388,7 @@
         {/if}
 
         <div class="settings-subsection coding-workspaces-settings" aria-labelledby="coding-workspaces-title">
-          <div class="settings-row">
+          <div class="settings-row" id="settings-row-coding-workspaces">
             <div class="settings-row-label">
               <h3 id="coding-workspaces-title">Workspaces</h3>
               <p>
@@ -861,7 +544,7 @@
         </div>
 
         <div class="settings-subsection coding-delegation-settings" aria-labelledby="coding-delegation-title">
-          <div class="settings-row">
+          <div class="settings-row" id="settings-row-coding-agent-network">
             <div class="settings-row-label">
               <h3 id="coding-delegation-title">Agent and network</h3>
               <p>
@@ -896,7 +579,7 @@
               </span>
             </label>
 
-            <div class="settings-row coding-network-row">
+            <div class="settings-row coding-network-row" id="settings-row-coding-network">
               <div class="settings-row-label">
                 <h3>Network</h3>
                 <p id="coding-network-help">{codingNetworkHint}</p>
@@ -995,7 +678,7 @@
                   </span>
                 </label>
 
-                <div class="settings-row coding-image-row">
+                <div class="settings-row coding-image-row" id="settings-row-coding-image">
                   <div class="settings-row-label">
                     <h4>Coding image</h4>
                     <p>
@@ -1028,21 +711,53 @@
         </div>
       </section>
 
-      <!-- Integration M014: ordinary chat only; every value defaults off. -->
-      <section class="card settings-section" aria-labelledby="browser-title">
-        <h2 id="browser-title">Browser</h2>
-        <p>
-          An accessibility-first browser for pages that need JavaScript, a click or a login. It is ordinary-chat only
-          and never a deep-research, scheduled or bot tool.
-        </p>
-        <BrowserSettings />
+
+      {/if}
+      {#if tab === 'data'}
+      <section class="card settings-section" aria-labelledby="attachments-title">
+        <h2 id="attachments-title">Attachments</h2>
+        <p>Image sending is resolved per connection and model. Provider metadata and <code>EGGUI_VISION_MODELS</code> are used when present; an override here wins. Unknown blocks image attachment rather than failing after upload.</p>
+        {#each capabilityRows as row (row.key)}
+          <div class="settings-row" id={'settings-row-attachment-capability-' + row.key}>
+            <div class="settings-row-label">
+              <h3>{row.model}</h3>
+              <p>{row.connection} · detected: {row.detected} ({row.source})</p>
+            </div>
+            <label class="field">
+              <span>Image capability</span>
+              <select class="select" value={row.override} onchange={(event) => capabilityValue(event, row.key)}>
+                <option value="">Use detected ({row.detected})</option>
+                <option value="images_allowed">Allow images</option>
+                <option value="images_blocked">Block images</option>
+              </select>
+            </label>
+          </div>
+        {/each}
+        {#if !capabilityRows.length}
+          <p class="hint">Discover a connection's models to see their detected image capability. You can still add an override by ID.</p>
+        {/if}
+        <form class="import-controls" onsubmit={addCapabilityOverride}>
+          <label class="field">
+            <span>Connection:model override</span>
+            <input class="input" bind:value={customCapabilityKey} maxlength="300" placeholder="connection_id:model_id" />
+          </label>
+          <label class="field">
+            <span>Capability</span>
+            <select class="select" bind:value={customCapabilityValue}>
+              <option value="images_allowed">Allow images</option>
+              <option value="images_blocked">Block images</option>
+            </select>
+          </label>
+          <Button variant="secondary" type="submit" disabled={!customCapabilityKey.trim()}>Save override</Button>
+        </form>
       </section>
+
 
       <section class="card settings-section" aria-labelledby="storage-title">
         <h2 id="storage-title">Storage</h2>
         <p>Files live outside the web root in the local data directory. A message can include eight files; each file is limited to 25 MiB.</p>
         {#if app.attachmentStorage}
-          <div class="settings-row">
+          <div class="settings-row" id="settings-row-attachment-storage">
             <div class="settings-row-label">
               <h3>Attachment objects</h3>
               <p>
@@ -1061,6 +776,61 @@
           </Button>
         {/if}
       </section>
+
+
+      <section class="card settings-section" aria-labelledby="data-title">
+        <h2 id="data-title">Local data</h2>
+        <p>Conversations, runs, drafts, and attachments live in the local EggUI data directory. Provider configuration is excluded from exports.</p>
+        <div class="settings-row" id="settings-row-local-data-export">
+          <div class="settings-row-label">
+            <h3>Export conversations</h3>
+            <p>Download a checksummed JSON archive of conversation and run history.</p>
+            <p>Newer bundles also carry the agent tree: root bots, leads and subagents with their budgets, task groups, work items, agent messages, notes, blackboard entries and memory. Capability grants, approvals, usage and wakes stay on this machine. Every imported agent is restored paused, so nothing runs until you resume it.</p>
+          </div>
+          <Button variant="secondary" onclick={() => void app.downloadExport()}>
+            <Download class="icon-sm" aria-hidden="true" /> Export JSON
+          </Button>
+        </div>
+
+        <form class="import-form" onsubmit={(event) => void app.preflightImport(event)}>
+          <div class="settings-row" id="settings-row-local-data-import">
+            <div class="settings-row-label">
+              <h3>Import conversations</h3>
+              <p>Validate an EggUI JSON archive before applying it. Replace mode removes existing conversations.</p>
+            </div>
+            <label class="btn btn--secondary btn--sm" for="import-file">
+              <Upload class="icon-sm" aria-hidden="true" /> Choose file
+            </label>
+            <input id="import-file" class="sr-only" type="file" accept="application/json,.json" onchange={(event) => app.selectImportFile(event)} />
+          </div>
+          <div class="import-controls">
+            <label class="field">
+              <span>Import mode</span>
+              <select class="select" bind:value={app.importMode}>
+                <option value="merge">Merge, keep existing</option>
+                <option value="replace">Replace local conversations</option>
+              </select>
+            </label>
+            <Button variant="secondary" type="submit" disabled={!app.importFile || app.importing}>Validate import</Button>
+            {#if app.importBundleDraft}
+              <Button variant="primary" type="button" onclick={() => void app.applyImport()} disabled={app.importing}>
+                {app.importing ? 'Importing…' : app.importMode === 'replace' ? 'Review and replace' : 'Apply merge import'}
+              </Button>
+            {/if}
+          </div>
+          {#if app.importFile}<p class="hint">Selected: {app.importFile.name}</p>{/if}
+          {#if app.importPreview}<p class="alert" role="status">{app.importPreview}</p>{/if}
+        </form>
+
+        <div class="settings-row" id="settings-row-local-data-index">
+          <div class="settings-row-label">
+            <h3>Local search index</h3>
+            <p>Rebuild the SQLite full-text index if local message search looks stale.</p>
+          </div>
+          <Button variant="secondary" onclick={() => void app.repairSearchIndex()}>Rebuild index</Button>
+        </div>
+      </section>
+
 
       <section class="card settings-section" aria-labelledby="scheduled-title">
         <h2 id="scheduled-title">Scheduled tasks</h2>
@@ -1101,7 +871,7 @@
           />
           <span>Task notifications<span class="hint">When off, scheduled runs cannot create notifications and are told so.</span></span>
         </label>
-        <div class="settings-row">
+        <div class="settings-row" id="settings-row-scheduled-timezone">
           <div class="settings-row-label">
             <h3>Default timezone</h3>
             <p>{app.taskTimezone || 'Not set yet — new tasks default to UTC until you choose.'}</p>
@@ -1112,7 +882,7 @@
             </Button>
           </div>
         </div>
-        <div class="settings-row">
+        <div class="settings-row" id="settings-row-scheduled-notifications">
           <div class="settings-row-label">
             <h3>Browser notifications</h3>
             <p>
@@ -1142,73 +912,9 @@
         <p class="hint">Browser notifications need a secure context (loopback counts) and an open page. EggUI does not register a service worker, push subscription, email or mobile push.</p>
       </section>
 
-      <section class="card settings-section" aria-labelledby="bots-title">
-        <h2 id="bots-title">Bots</h2>
-        <p>Bots are named assistants with their own conversation, memory and coding workspace. Up to three can be active at once; retiring keeps everything until you delete it.</p>
-        <BotsSettings />
-      </section>
 
-      <MemoryManager />
-
-      <section class="card settings-section" aria-labelledby="plugins-title">
-        <h2 id="plugins-title">Plugins</h2>
-        <p>Loopback MCP Apps servers can offer tools and sandboxed widgets inside chats. Plugins are opt-in per conversation.</p>
-        <PluginSettings />
-      </section>
-
-      <section class="card settings-section" aria-labelledby="data-title">
-        <h2 id="data-title">Local data</h2>
-        <p>Conversations, runs, drafts, and attachments live in the local EggUI data directory. Provider configuration is excluded from exports.</p>
-        <div class="settings-row">
-          <div class="settings-row-label">
-            <h3>Export conversations</h3>
-            <p>Download a checksummed JSON archive of conversation and run history.</p>
-            <p>Newer bundles also carry the agent tree: root bots, leads and subagents with their budgets, task groups, work items, agent messages, notes, blackboard entries and memory. Capability grants, approvals, usage and wakes stay on this machine. Every imported agent is restored paused, so nothing runs until you resume it.</p>
-          </div>
-          <Button variant="secondary" onclick={() => void app.downloadExport()}>
-            <Download class="icon-sm" aria-hidden="true" /> Export JSON
-          </Button>
-        </div>
-
-        <form class="import-form" onsubmit={(event) => void app.preflightImport(event)}>
-          <div class="settings-row">
-            <div class="settings-row-label">
-              <h3>Import conversations</h3>
-              <p>Validate an EggUI JSON archive before applying it. Replace mode removes existing conversations.</p>
-            </div>
-            <label class="btn btn--secondary btn--sm" for="import-file">
-              <Upload class="icon-sm" aria-hidden="true" /> Choose file
-            </label>
-            <input id="import-file" class="sr-only" type="file" accept="application/json,.json" onchange={(event) => app.selectImportFile(event)} />
-          </div>
-          <div class="import-controls">
-            <label class="field">
-              <span>Import mode</span>
-              <select class="select" bind:value={app.importMode}>
-                <option value="merge">Merge, keep existing</option>
-                <option value="replace">Replace local conversations</option>
-              </select>
-            </label>
-            <Button variant="secondary" type="submit" disabled={!app.importFile || app.importing}>Validate import</Button>
-            {#if app.importBundleDraft}
-              <Button variant="primary" type="button" onclick={() => void app.applyImport()} disabled={app.importing}>
-                {app.importing ? 'Importing…' : app.importMode === 'replace' ? 'Review and replace' : 'Apply merge import'}
-              </Button>
-            {/if}
-          </div>
-          {#if app.importFile}<p class="hint">Selected: {app.importFile.name}</p>{/if}
-          {#if app.importPreview}<p class="alert" role="status">{app.importPreview}</p>{/if}
-        </form>
-
-        <div class="settings-row">
-          <div class="settings-row-label">
-            <h3>Local search index</h3>
-            <p>Rebuild the SQLite full-text index if local message search looks stale.</p>
-          </div>
-          <Button variant="secondary" onclick={() => void app.repairSearchIndex()}>Rebuild index</Button>
-        </div>
-      </section>
-
+      {/if}
+            {#if tab === 'general'}
       <section class="card settings-section" aria-labelledby="shortcuts-title">
         <h2 id="shortcuts-title">Keyboard shortcuts</h2>
         <ul class="shortcut-list">
@@ -1219,11 +925,12 @@
         </ul>
       </section>
 
+
       <section class="card settings-section" aria-labelledby="about-title">
         <h2 id="about-title">About</h2>
         <p>EggUI is a local-first, single-owner chat workspace. The Rust server serves this compiled browser application on loopback; provider keys remain server-side.</p>
         <p><a href="/third-party-notices.txt" target="_blank" rel="noopener noreferrer">Third-party notices</a></p>
-        <div class="settings-row">
+        <div class="settings-row" id="settings-row-connection-status">
           <div class="settings-row-label">
             <h3>Connection status</h3>
             <p>{app.online ? 'The local server is reachable.' : 'The local server is not reachable.'}</p>
@@ -1231,31 +938,16 @@
           <span class="badge" class:badge--success={app.online} class:badge--danger={!app.online}>{app.online ? 'Online' : 'Offline'}</span>
         </div>
       </section>
-    </div>
+      {/if}
+  </div>
   </div>
 </div>
 
 <style>
-  .settings-links {
-    display: flex;
-    gap: 12px;
-    align-items: center;
-  }
-
-  .settings-links a {
-    color: var(--accent-text);
-    font-size: 13px;
-    font-weight: 600;
-  }
-
   .scheduled-settings-actions {
     display: flex;
     gap: 8px;
     flex-wrap: wrap;
-  }
-
-  .research-depth-select {
-    min-width: 210px;
   }
 
   .deadline-controls {
@@ -1269,41 +961,6 @@
   .deadline-controls .field {
     min-width: 190px;
     flex: 1;
-  }
-
-  .resolver-domains-field {
-    min-width: 320px;
-  }
-
-  .research-depth-note {
-    margin: 8px 0 0;
-  }
-
-  .subagent-settings {
-    margin-top: 18px;
-  }
-
-  .subagent-model-controls,
-  .subagent-concurrency-controls {
-    display: flex;
-    align-items: flex-end;
-    gap: 10px;
-    flex-wrap: wrap;
-    margin-top: 10px;
-  }
-
-  .subagent-model-controls .field {
-    flex: 1;
-    min-width: 240px;
-  }
-
-  .subagent-concurrency-controls .field {
-    min-width: 170px;
-    flex: 1;
-  }
-
-  .subagent-note {
-    margin: 8px 0 0;
   }
 
   .coding-workspaces-settings {

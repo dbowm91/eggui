@@ -53,6 +53,7 @@
   let conversationMenuId = $state<string | null>(null);
   let folderInputEl = $state<HTMLInputElement | null>(null);
   let renameEl = $state<HTMLInputElement | null>(null);
+  let newProjectNameEl = $state<HTMLInputElement | null>(null);
   let recentsExpanded = $state(false);
   let expandedFor: string | null = null;
   // The menu content is portaled, so the trigger is captured when it is clicked;
@@ -80,6 +81,27 @@
     requestAnimationFrame(() => {
       const row = document.querySelector<HTMLElement>(`[data-conversation-id="${id}"]`);
       row?.scrollIntoView({ block: 'nearest' });
+    });
+  });
+
+  // The portalled menu keeps focus on its trigger, so the content never sees
+  // the owner's Escape. Close on the window instead, which is the contract the
+  // row menu had before it moved to a portal.
+  function onWindowKeydown(event: KeyboardEvent) {
+    if (event.key !== 'Escape' || !conversationMenuId) return;
+    event.preventDefault();
+    conversationMenuId = null;
+  }
+
+  // A portal can mount after the menu-open callback. Wait for the open row and
+  // its input to render before moving keyboard focus into the project form.
+  $effect(() => {
+    const openMenuId = conversationMenuId;
+    if (!openMenuId) return;
+    void tick().then(() => {
+      requestAnimationFrame(() => {
+        if (conversationMenuId === openMenuId) newProjectNameEl?.focus();
+      });
     });
   });
 
@@ -129,6 +151,8 @@
 
 </script>
 
+<svelte:window onkeydowncapture={onWindowKeydown} />
+
 {#snippet conversationRow(item: Conversation)}
   {@const generating = app.selectedConversationId === item.id ? app.isGenerating : item.generating === true}
   <li>
@@ -172,7 +196,14 @@
         >
           <MoreHorizontal class="icon-sm" aria-hidden="true" />
         </DropdownMenu.Trigger>
-        <DropdownMenu.ContentStatic class="menu-content menu-content--static">
+        <DropdownMenu.Portal>
+          <DropdownMenu.Content
+            class="menu-content conversation-menu-content"
+            sideOffset={4}
+            align="end"
+            collisionPadding={10}
+            onOpenAutoFocus={(event) => event.preventDefault()}
+          >
           <DropdownMenu.Item class="menu-item" onclick={() => void app.beginRename(item.id, item.title)}>
             <Pencil class="icon-sm" aria-hidden="true" /> Rename
           </DropdownMenu.Item>
@@ -203,6 +234,7 @@
             <form class="menu-project-create" onsubmit={(event) => void createProjectAndMove(event, item.id)}>
               <input
                 class="input menu-project-create-input"
+                bind:this={newProjectNameEl}
                 bind:value={newProjectName}
                 maxlength="80"
                 placeholder="Project name"
@@ -224,7 +256,8 @@
           <DropdownMenu.Item class="menu-item menu-item--danger" onclick={() => void app.deleteConversation(item.id, item.title)}>
             <Trash2 class="icon-sm" aria-hidden="true" /> Delete
           </DropdownMenu.Item>
-        </DropdownMenu.ContentStatic>
+          </DropdownMenu.Content>
+        </DropdownMenu.Portal>
       </DropdownMenu.Root>
     </div>
   </li>
@@ -360,16 +393,18 @@
 
 <div class="sidebar-content">
   <div class="sidebar-body">
-    <div class="sidebar-primary">
-      <Button variant="primary" onclick={() => void app.newConversation()}>
-        <Plus class="icon" aria-hidden="true" /> New chat
-      </Button>
-    </div>
+    <div class="sidebar-primary-band">
+      <div class="sidebar-primary">
+        <Button variant="primary" onclick={() => void app.newConversation()}>
+          <Plus class="icon" aria-hidden="true" /> New chat
+        </Button>
+      </div>
 
-    <button class="btn sidebar-search" type="button" onclick={() => app.openSearchDialog()}>
-      <Search class="icon" aria-hidden="true" />
-      Search chats
-    </button>
+      <button class="btn sidebar-search" type="button" onclick={() => app.openSearchDialog()}>
+        <Search class="icon" aria-hidden="true" />
+        Search chats
+      </button>
+    </div>
 
     <div class="sidebar-nav">
       <button

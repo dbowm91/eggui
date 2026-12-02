@@ -56,9 +56,15 @@ Two preconditions decide whether the tool returns anything, and both are typed o
 - an unresolved cutoff returns `knowledge_brief_no_cutoff`, naming the run's model and pointing the model at `web_search` or `research`. Nothing is persisted;
 - an empty timestamp-provider set is disclosed in the payload header, because the deltas' date basis is then provider-declared or absent rather than verified.
 
-Each delta becomes an ordinary `WebEvidence` row under its `kdelta_` id, framed as `external_untrusted` and citable with the usual `[source:ID]` token. The upstream delta carries no title and no date value, so the card is host-labelled with the URL host and the date basis stays in the bounded payload. A delta with no usable URL is skipped rather than given an invented one. One call charges one search and one tool call from the run budget, and it records one search outcome, so a brief that reached the server is never read as a failed search. When Eggsearch's item or character budget omits matching developments, or clips an excerpt, the payload says so, so a short list is never presented as the complete set.
+Each delta becomes an ordinary `WebEvidence` row under its `kdelta_` id, framed as `external_untrusted` and citable with the usual `[source:ID]` token. The upstream delta carries no title and no date value, so the card is host-labelled with the URL host and the date basis stays in the bounded payload. A delta with no usable URL is skipped rather than given an invented one. One call charges one search and one tool call from the run budget, and it records one search outcome, so a brief that reached the server is never read as a failed search. When Eggsearch's item or character budget omits matching developments, or clips an excerpt, the payload says so, so a short list is never presented as the complete set. A transport-level cut follows the same in-payload disclosure rule; see [tools](tools.md).
 
 ### Budgets and escalation
+
+ADR-0009's budget scope is ordinary chat: chat keeps the Standard profile and
+its existing one-step escalation path. A bot wake or delegated agent run starts
+with the existing Thorough profile unless web_search_max_tier is set to standard;
+the existing Thorough deadline setting applies. Deep research remains
+exhaustive.
 
 Standard and Thorough budgets replace the old fixed four-search/six-fetch/eight-round profile:
 

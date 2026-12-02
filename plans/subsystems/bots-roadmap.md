@@ -2,9 +2,14 @@
 
 Status: [ADR-0019](../adrs/ADR-0019-owner-bots-autonomous-wakes-and-budgets.md) accepted 2026-11-13. M001–M004 are closed at schemas 26–29 with closure records, and the corrective line M007–M010 is closed at schemas 30–31 with closure records — complete metering, the endless bot chat with composed context, threshold dreaming with wake leases, and the identity/lifecycle corrections. M005 is authorized by [ADR-0020](../adrs/ADR-0020-owner-bot-capability-grants.md) (accepted 2026-11-14); its MCP-invocation slice is implemented at schema 39, while broader ADR capabilities remain open; M006 remains blocked on CodeGG work now that M003 and M004 are closed. M011 (deterministic bot checks) is closed at schema 33 with a closure record and is independent of both. The M005/M006 numbers are retained because ADR-0019 and the closure records reference them; the corrective plans are numbered after them by file convention, as Integration M013 corrected M008. A 2026-11-16 research pass on bot memory adds two post-line quality plans: M012 (continuity durability and wake recall; closed at schema 35) and M013 (dream memory proposals; closed at schema 36). M005's broader capability work remains open; the new numbers do not displace it. A 2026-11-22 review adds M014 (continuity drift guard; ready; no schema). It does not displace M005 or authorize a memory write from a dream. A 2026-11-23 research pass produced the long-running bot memory line M015–M021 under accepted [ADR-0031](../adrs/ADR-0031-long-running-bot-memory-and-bounded-harness-self-improvement.md); see the [bot-memory roadmap](bot-memory-roadmap.md). All seven are implemented at schema 51; their closure records are pending, and a 2026-11-24 gap review added the corrective plans M022–M027, now implemented at schema 52 with their own closure records. A 2026-12-01 audit of bot memory, delegated handoff and tool use
 ([note](../research/2026-12-01-bot-memory-delegation-and-tool-use-audit.md)) adds
-M024 (surface run budgets for bot wakes and agent runs; ready; no schema), which
+M024 (surface run budgets for bot wakes and agent runs; closed; no schema), which
 gives those two surfaces the existing Thorough profile and leaves an ordinary chat
-on Standard. It authorizes nothing new in the budget model.
+on Standard. It authorizes nothing new in the budget model. It is implemented in the
+uncommitted working tree with its [closure record](../closure/bots/024-status.md).
+A 2026-12-02 implementation review left one item untriaged rather than defective: the
+browser suite's `pets.spec.ts:400` failure has never been attributed, so
+[M025](../implementation/bots/025-pets-spec-base-triage.md) (**ready**) states the
+triage procedure against base `56e0bab` without claiming an outcome.
 
 Terminology: `bot` is defined by ADR-0019 as a first-class owner object, not a conversation flag; `plans/001-terminology-and-domain-model.md` now records bot, bot wake, bot budget, continuity note and bot chat.
 
@@ -76,8 +81,8 @@ detector for an active bot with live work and no open wake, and a re-arm for the
 work an owner message preempts. It records `invalid_connection` as a class rather
 than one cause. See [the M023 plan](../implementation/bots/023-wake-supervision-and-failure-legibility.md).
 
-**M024 — Surface run budgets for bot wakes and agent runs** (capability; ready; no
-schema). **Ready**; hard dependencies none. The 2026-12-01 audit found every
+**M024 — Surface run budgets for bot wakes and agent runs** (capability; closed; no
+schema). **Closed**; hard dependencies none. The 2026-12-01 audit found every
 non-deep run, bot wakes and agent runs included, receiving `ResearchBudget::standard`
 — 16 provider requests, 14 tool calls, 6 searches, 8 fetches, 180 seconds — because
 ADR-0009 states its scope as "regular web search in ordinary chat" and left the
@@ -89,7 +94,17 @@ exhaustive profile. The owner's `web_search_max_tier` cap still applies to every
 surface, so a Standard cap yields Standard everywhere. No new setting, no schema, no
 migration; the daily token budget stays the cost authority and the profile only
 bounds what one run may attempt before it must answer. See
-[the M024 plan](../implementation/bots/024-surface-run-budgets.md).
+[the M024 plan](../implementation/bots/024-surface-run-budgets.md) and
+[its closure record](../closure/bots/024-status.md).
+
+**M025 — Triage the pets spec failure against the base commit** (verification; ready;
+no schema). `web/e2e/pets.spec.ts:400` fails in the aggregate browser suite (172
+passed, 8 failed, 1 skipped) and has never been triaged against base `56e0bab`, so it
+is an untriaged risk rather than a defect — `resolve_run_surface` keeps an owner chat
+on the Chat profile, so it is not an M024 regression either. The plan states the
+triage procedure and the two hypotheses under test; it states no outcome, because the
+outcome requires running the suite at base. See
+[the M025 plan](../implementation/bots/025-pets-spec-base-triage.md).
 
 ### Corrective line (closed before M005)
 
