@@ -4,6 +4,20 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
+/**
+ * Token counts, the unit model contexts are actually billed and reasoned in.
+ * Four bytes per token is the same rough conversion the app state uses.
+ */
+export function formatTokens(tokens: number): string {
+  const value = Math.max(0, Math.round(tokens));
+  if (value < 1000) return `${value}`;
+  if (value < 1_000_000) {
+    const thousands = value / 1000;
+    return `${thousands < 10 ? thousands.toFixed(1) : Math.round(thousands)}k`;
+  }
+  return `${(value / 1_000_000).toFixed(1)}M`;
+}
+
 export function formatDuration(milliseconds: number): string {
   const totalSeconds = Math.max(0, Math.round(milliseconds / 1000));
   if (totalSeconds === 0) return '<1s';

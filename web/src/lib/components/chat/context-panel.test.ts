@@ -443,7 +443,7 @@ describe('Effective conversation context panel', () => {
     expect(app.contextLimitBytes).toBe(98_304);
 
     const { container } = render(ContextPanel);
-    expect(container.textContent).toContain('assembled · 42 KiB / 96 KiB');
+    expect(container.textContent).toContain('assembled · 11k / 25k tokens');
     expect(container.textContent).toContain('Summary v3 · through msg-12');
     expect(container.textContent).toContain('12 earlier turns summarized');
     expect(container.textContent).toContain('4 background messages');
@@ -465,6 +465,7 @@ describe('Effective conversation context panel', () => {
     expect(app.contextKnown).toBe(false);
     expect(container.textContent).not.toContain('Effective context');
     expect(container.textContent).not.toContain('0 B / 96 KiB');
+    expect(container.textContent).not.toContain('tokens');
   });
 });
 

@@ -1,10 +1,10 @@
 <script lang="ts">
   import { flushSync } from 'svelte';
   import { DropdownMenu, Popover, Tooltip } from 'bits-ui';
-  import { ChevronDown, CircleStop, Globe2, Image, LibraryBig, Paperclip, Plus, Send, Telescope, X } from '@lucide/svelte';
+  import { ArrowUp, ChevronDown, CircleStop, Image, LibraryBig, Paperclip, Plus, Telescope, X } from '@lucide/svelte';
   import { app } from '../../app-state.svelte';
   import type { Attachment } from '../../api';
-  import { formatBytes } from '../../format';
+  import { formatBytes, formatTokens } from '../../format';
   import { composerTools, filterTools, mentionAt, toolMention, type ComposerTool } from '../../tools';
   import { deepResearchAvailable } from '../../eggsearch-capabilities';
   import Button from '../ui/Button.svelte';
@@ -19,8 +19,9 @@
   let libraryOpen = $state(false);
   let mention = $state<{ start: number; query: string } | null>(null);
   let mentionIndex = $state(0);
-  const webSearchOn = $derived(Boolean(app.conversationDetail?.conversation.model_web_search));
   const mentionTools = $derived(mention ? filterTools(mention.query) : []);
+  const contextTokens = $derived(formatTokens(app.contextTokens));
+  const contextTokenLimit = $derived(formatTokens(app.contextTokenLimit));
   const documentAccept = 'text/plain,text/markdown,text/csv,text/tab-separated-values,application/json,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/octet-stream,.txt,.md,.markdown,.csv,.tsv,.json,.pdf,.docx,.xlsx,.pptx';
   const imageAccept = 'image/png,image/jpeg,image/gif,image/webp,.png,.jpg,.jpeg,.gif,.webp';
   const attachmentAccept = $derived(app.canAttachImages ? `${documentAccept},${imageAccept}` : documentAccept);
@@ -394,21 +395,6 @@
         </DropdownMenu.Item>
       </DropdownMenu.Content>
     </DropdownMenu.Root>
-    {#if app.eggsearchEnabled && app.webSearchEnabled && app.selectedConversationId}
-      <button
-        class="btn btn--ghost btn--sm web-toggle"
-        class:is-active={webSearchOn}
-        type="button"
-        aria-pressed={webSearchOn}
-        aria-label={webSearchOn ? 'Disable web search for this conversation' : 'Enable web search for this conversation'}
-        title={webSearchOn ? 'Web search is on for this conversation' : 'Let the model search the web for this conversation'}
-        disabled={app.isGenerating}
-        onclick={() => void app.toggleModelWebSearch(!webSearchOn)}
-      >
-        <Globe2 class="icon-sm" aria-hidden="true" />
-        <span class="web-toggle-label">Web search</span>
-      </button>
-    {/if}
     <ModelPicker />
     {#if app.selectedThinkingLevels.length}
       <div class="thinking-control">
@@ -467,7 +453,7 @@
           <Tooltip.Trigger
             class="context-orb {app.contextBytes > app.contextLimitBytes ? 'is-over' : ''}"
             type="button"
-            aria-label="{app.contextMeasure === 'composed' ? 'Composed' : 'Assembled'} context: {formatBytes(app.contextBytes)} / {formatBytes(app.contextLimitBytes)}"
+            aria-label="Context usage: {contextTokens} / {contextTokenLimit} tokens"
           >
             <svg class="context-orb-ring" viewBox="0 0 36 36" aria-hidden="true">
               <circle class="context-orb-track" cx="18" cy="18" r="15.5" pathLength="100" />
@@ -480,12 +466,12 @@
                 stroke-dasharray="{app.contextPercent} 100"
               />
             </svg>
-            <span class="context-orb-percent">{app.contextPercent}%</span>
+            <span class="context-orb-value">{contextTokens}</span>
           </Tooltip.Trigger>
           <Tooltip.Portal>
             <Tooltip.Content class="tooltip-content" role="tooltip" side="top" sideOffset={8}>
               <span class="tooltip-label">{app.contextMeasure === 'composed' ? 'Composed' : 'Assembled'} context</span>
-              <span>{formatBytes(app.contextBytes)} / {formatBytes(app.contextLimitBytes)}</span>
+              <span>{contextTokens} / {contextTokenLimit} tokens · {app.contextPercent}%</span>
             </Tooltip.Content>
           </Tooltip.Portal>
         </Tooltip.Root>
@@ -513,7 +499,7 @@
         class="send-button"
         disabled={!app.canSend}
       >
-        <Send class="icon" aria-hidden="true" />
+        <ArrowUp class="icon" aria-hidden="true" />
       </Button>
     {/if}
   </div>

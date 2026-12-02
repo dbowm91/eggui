@@ -1178,14 +1178,16 @@ test('model web search runs through the framed MCP contract and keeps one clean 
   await page.goto('/');
   const conversationId = await newChat(page);
   await chooseModel(page, connection.name, 'tool-loop-model');
-  const webToggle = page.getByRole('button', { name: 'Disable web search for this conversation' });
-  await expect(webToggle).toBeVisible({ timeout: 15_000 });
-  await expect(webToggle).toHaveAttribute('aria-pressed', 'true');
-  await webToggle.click();
-  const enableWeb = page.getByRole('button', { name: 'Enable web search for this conversation' });
-  await expect(enableWeb).toHaveAttribute('aria-pressed', 'false');
-  await enableWeb.click();
-  await expect(page.getByRole('button', { name: 'Disable web search for this conversation' })).toHaveAttribute('aria-pressed', 'true');
+  // Chat M017: the composer carries no web-search control. The per-chat
+  // switch lives in the Instructions panel and the global switch in Settings.
+  await expect(page.getByRole('button', { name: /web search for this conversation/ })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Instructions' }).click();
+  const webToggle = page.getByRole('checkbox', { name: /Let the model search the web/ });
+  await expect(webToggle).toBeChecked({ timeout: 15_000 });
+  await webToggle.uncheck();
+  await expect(webToggle).not.toBeChecked();
+  await webToggle.check();
+  await expect(webToggle).toBeChecked();
   await page.locator('#message-draft').fill('What does Tokio do?');
   await page.getByRole('button', { name: 'Send message' }).click();
   await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 20_000 });
@@ -1271,7 +1273,8 @@ test('unavailable web search reports the endpoint and recovers without reload', 
   await page.getByRole('button', { name: 'Check again' }).click();
   await expect(page.getByText(/Web search is ready/)).toBeVisible();
   await expect(toggle).toBeEnabled();
-  await expect(page.getByRole('button', { name: 'Disable web search for this conversation' })).toBeVisible();
+  await expect(toggle).toBeChecked();
+  await expect(page.getByRole('button', { name: /web search for this conversation/ })).toHaveCount(0);
   await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { origin } });
 });
 
@@ -1401,7 +1404,8 @@ test('web search is on for new chats and can be disabled globally in Settings', 
   try {
     await page.goto('/');
     conversationId = await newChat(page);
-    await expect(page.getByRole('button', { name: 'Disable web search for this conversation' })).toHaveAttribute('aria-pressed', 'true');
+    await page.getByRole('button', { name: 'Instructions' }).click();
+    await expect(page.getByRole('checkbox', { name: /Let the model search the web/ })).toBeChecked({ timeout: 15_000 });
     await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { Origin: origin } });
     conversationId = '';
 

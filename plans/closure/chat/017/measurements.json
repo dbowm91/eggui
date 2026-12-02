@@ -1,0 +1,35 @@
+{
+  "band": {
+    "height": 55,
+    "bottom": 67,
+    "firstRowTop": 67,
+    "overlapWithFirstRow": 0
+  },
+  "newChat": {
+    "width": 215,
+    "height": 32
+  },
+  "search": {
+    "width": 32,
+    "height": 32
+  },
+  "composer": {
+    "width": 920,
+    "height": 78
+  },
+  "textarea": {
+    "height": 30
+  },
+  "toolbar": {
+    "height": 34
+  },
+  "send": {
+    "width": 32,
+    "height": 32
+  },
+  "orb": {
+    "accessibleName": "Context usage: 829 / 230k tokens",
+    "visibleText": "829",
+    "tooltip": "Assembled context 829 / 230k tokens · 0%"
+  }
+}

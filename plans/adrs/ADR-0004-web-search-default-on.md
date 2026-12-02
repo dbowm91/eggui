@@ -1,6 +1,6 @@
 # ADR-0004 — Web search on by default with global opt-out
 
-Status: accepted (2026-11-07). This supersedes ADR-0002's "conversation flag defaults off" clause. It does not widen the two-function allowlist, URL policy, budgets, or trust boundary.
+Status: accepted (2026-11-07). This supersedes ADR-0002's "conversation flag defaults off" clause. It does not widen the two-function allowlist, URL policy, budgets, or trust boundary. One clause is superseded in the composer by [Chat M017](../implementation/chat/017-chat-workspace-density-and-token-dial.md) on 2026-12-02 — see the annotation on the composer toggle below. The rest of this ADR is unchanged.
 
 Related: `plans/000-long-term-specification.md`, ADR-0001, ADR-0002, Integration M004.
 
@@ -16,6 +16,7 @@ Eggsearch is locally available, deterministic, and bounded. Ordinary chat remain
 - A persisted `app_settings.web_search_enabled` value defaults to `1` and acts as the master switch for model web search.
 - A run advertises `web_search` and `web_fetch` only when all of these are true: the global setting is on, the conversation flag is on, and a live Eggsearch capability probe succeeds.
 - Settings exposes **Tools → Web search in chats** with the master switch. The composer exposes a per-conversation **Web search** toggle; the Instructions panel mirrors it.
+  - *(Superseded in the composer by Chat M017, 2026-12-02: the composer no longer carries the per-conversation toggle, because web search is on by default and the icon carried little value. The master switch, the Instructions-panel checkbox, the `model_web_search=1` default and the run's tool-advertisement rule are unchanged.)*
 - Turning the global setting off withdraws model tools from every chat. The explicit Sources search, fetch, and Include panel is unaffected because it remains a deliberate owner action.
 - The two-function allowlist, result/snapshot caps, exact fetch-URL allowlist, four-request cap, untrusted-content framing, cancellation, and persistence semantics remain unchanged.
 - A failed or unavailable Eggsearch probe silently omits tools for that run; chat still sends. No provider retry is attempted without tools after a provider rejects the tool schema.

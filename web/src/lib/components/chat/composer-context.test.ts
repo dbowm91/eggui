@@ -56,7 +56,22 @@ describe('Composer effective context notice', () => {
     expect((container.querySelector('.send-button[type="submit"]') as HTMLButtonElement | null)?.disabled).toBe(false);
     expect(container.textContent).not.toContain('230,400');
     expect(container.textContent).not.toContain('shorten or edit this branch');
-    expect(container.querySelector('.context-orb')?.getAttribute('aria-label')).toContain('Composed context: 107 KiB / 96 KiB');
+    expect(container.querySelector('.context-orb')?.getAttribute('aria-label')).toContain('Context usage: 28k / 25k tokens');
+  });
+
+  it('reports the context in tokens and keeps the web-search icon out of the composer', () => {
+    app.effectiveContext = context('last_run');
+    const { container } = render(Composer);
+
+    const orb = container.querySelector('.context-orb');
+    expect(orb?.getAttribute('aria-label')).toBe('Context usage: 28k / 25k tokens');
+    expect(orb?.textContent).toContain('28k');
+    expect(orb?.textContent).not.toContain('KiB');
+    // The visible token count has to be inside the accessible name, or the
+    // orb trips the label-content-name-mismatch rule.
+    expect(orb?.getAttribute('aria-label')).toContain(orb?.textContent ?? '');
+    expect(container.querySelector('.web-toggle')).toBeNull();
+    expect(container.querySelector('[aria-label*="web search for this conversation"]')).toBeNull();
   });
 
   it('hides context UI until the server has a measurement', () => {

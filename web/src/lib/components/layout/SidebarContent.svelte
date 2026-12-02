@@ -396,13 +396,18 @@
     <div class="sidebar-primary-band">
       <div class="sidebar-primary">
         <Button variant="primary" onclick={() => void app.newConversation()}>
-          <Plus class="icon" aria-hidden="true" /> New chat
+          <Plus class="icon-sm" aria-hidden="true" /> New chat
         </Button>
       </div>
 
-      <button class="btn sidebar-search" type="button" onclick={() => app.openSearchDialog()}>
-        <Search class="icon" aria-hidden="true" />
-        Search chats
+      <button
+        class="btn btn--ghost sidebar-search"
+        type="button"
+        aria-label="Search chats"
+        title="Search chats"
+        onclick={() => app.openSearchDialog()}
+      >
+        <Search class="icon-sm" aria-hidden="true" />
       </button>
     </div>
 

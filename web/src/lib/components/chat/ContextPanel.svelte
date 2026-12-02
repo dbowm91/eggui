@@ -6,7 +6,7 @@
   import { memoryModeExplanations, memoryModeLabels } from '../../memory';
   import { faviconUrl, sourceDomain } from '../../sources';
   import { botConnectionLabel, botModelBinding } from '../../bots-state.svelte';
-  import { formatBytes } from '../../format';
+  import { formatBytes, formatTokens } from '../../format';
   import type { BotContextSectionName } from '../../api';
   import Button from '../ui/Button.svelte';
 
@@ -453,7 +453,7 @@
           <div><dt>Connection</dt><dd>{app.selectedConnection?.name ?? 'Not selected'}</dd></div>
           <div><dt>Messages</dt><dd>{app.conversationDetail?.messages.length ?? 0}</dd></div>
           {#if app.contextKnown}
-            <div><dt>Effective context</dt><dd>{app.contextMeasure} · {formatBytes(app.contextBytes)} / {formatBytes(app.contextLimitBytes)}</dd></div>
+            <div><dt>Effective context</dt><dd>{app.contextMeasure} · {formatTokens(app.contextTokens)} / {formatTokens(app.contextTokenLimit)} tokens</dd></div>
           {/if}
           <div>
             <dt>Memory</dt>
