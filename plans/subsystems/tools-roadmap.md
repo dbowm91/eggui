@@ -108,10 +108,27 @@ contradicts: the `## Execution classes` section does exist at
 `architecture/tools.md:76-87`, and the two cut styles were not unified. See
 [the M004 plan](../implementation/tools/004-fetch-payload-disclosure-and-record-truth.md).
 
+**Planned, 2026-12-02 (plans written; implementation not authorized).** A review of the
+provider request guard ([note](../research/2026-12-02-tool-surface-budget-and-discovery.md)) found that the
+32-definition ceiling in `validate_chat_request` predates the catalog, that a bot's
+default surface (35 definitions) already exceeds it, and that plugin and MCP
+definitions are appended after resolution and never counted, so owner-added tools can
+reproduce the failure on any surface. It proposes three milestones: **M005**, a
+legible validation split with a definition budget instead of the count and a run-level
+recovery rule; **M006**, consolidation of the browser, workspace, bot and agent/team
+families behind action schemas; and **M007**, progressive exposure behind a discovery
+meta-tool, which needs an ADR. All three are written:
+[M005](../implementation/tools/005-tool-surface-budget-and-legible-validation.md) (**ready** —
+no hard dependency), [M006](../implementation/tools/006-consolidate-tool-families.md) (**blocked**
+on M005), and [M007](../implementation/tools/007-progressive-tool-exposure.md) (**blocked** on
+M006 and on the ADR, which is not written and is not an implementer work package).
+
 **Future (not authorized).** Per-conversation tool policy, per-tool approval
 prompts for high-impact tools, tool usage analytics, user-defined static tools,
 and a schema-cost budget per category. Each needs its own plan; a per-conversation
-policy would extend ADR-0024.
+policy would extend ADR-0024. The 2026-12-02 review elaborates the schema-cost budget
+as a run-level guard and adds consolidation and progressive exposure as the two ways
+to keep it small.
 
 ## Acceptance / risks
 

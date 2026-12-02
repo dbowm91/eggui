@@ -72,6 +72,22 @@ about the tree at that milestone's own close, and each one needs the commit that
 landed it before it can be corrected. That attribution is not done, and this line is
 where it is tracked.
 
+Tool-surface review (2026-12-02): the diagnosis of Eggbot's every-turn failure produced
+one [research note](research/2026-12-02-tool-surface-budget-and-discovery.md). The bot's
+resolved surface is 35 provider definitions and `validate_chat_request` refuses more
+than 32, so every bot run ended at sequence 1 and was recorded as
+`invalid_connection`; user-added plugin and MCP definitions are appended after
+resolution and never counted, so the same failure is reachable on any surface. The note
+measures nine browser definitions at 1,049 input tokens (~117 each, re-sent on every
+round) and proposes three milestones, all three now written: Tools M005 — a
+legible validation split with a definition budget instead of the count and a run-level
+recovery rule, no schema, [**ready**](implementation/tools/005-tool-surface-budget-and-legible-validation.md);
+M006 — consolidation of the browser, workspace, bot and agent/team families behind
+action schemas, [**blocked**](implementation/tools/006-consolidate-tool-families.md) on
+M005; and M007 — progressive exposure behind a discovery meta-tool,
+[**blocked**](implementation/tools/007-progressive-tool-exposure.md) on M006 and on an
+ADR that is not written. Writing them authorizes no implementation.
+
 Corrective line (2026-12-03, planning only): an implementation review of the
 seven-milestone 2026-12-01 audit line and of the two chat milestones found eighteen
 items — ten code defects, seven record or evidence defects, and one untriaged risk —
