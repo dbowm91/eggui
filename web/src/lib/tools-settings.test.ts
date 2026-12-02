@@ -5,6 +5,7 @@ import {
   capabilityLabel,
   effectiveCount,
   filterTools,
+  groupByWire,
   groupTools,
   managedByLabel,
   managedByLink,
@@ -28,9 +29,24 @@ function tool(overrides: Partial<ToolRow> = {}): ToolRow {
     effective: true,
     unavailable_reason: null,
     managed_by: null,
+    wire: overrides.id ?? 'write_document',
+    action: null,
     ...overrides
   };
 }
+
+describe('groupByWire', () => {
+  it('groups rows by the wire tool the provider sees, in row order', () => {
+    const wires = groupByWire([
+      tool({ id: 'browser_navigate', wire: 'browser', action: 'navigate' }),
+      tool({ id: 'browser_click', wire: 'browser', action: 'click' }),
+      tool({ id: 'web_search', wire: 'web_search', action: null })
+    ]);
+    expect(wires.map(wire => wire.wire)).toEqual(['browser', 'web_search']);
+    expect(wires[0].tools.map(row => row.action)).toEqual(['navigate', 'click']);
+    expect(wires[1].tools.map(row => row.action)).toEqual([null]);
+  });
+});
 
 const webSearch = tool({
   id: 'web_search',

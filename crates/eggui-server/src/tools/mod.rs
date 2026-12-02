@@ -18,12 +18,15 @@
 
 pub mod catalog;
 pub mod routes;
+pub mod wire;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use eggui_integrations::openai::ToolDefinition;
+
 pub use catalog::{
     CATALOG, CapabilityClass, Requirement, SurfaceMask, ToolAvailability, ToolBudgetClass,
-    ToolCategory, ToolExecution, entry, family_for, valid_setting_id,
+    ToolCategory, ToolExecution, ToolSpec, entry, family_for, valid_setting_id, wire_entries,
 };
 
 /// A per-tool override. An absent key means "use the catalog default".
@@ -81,11 +84,13 @@ impl ResolvedTool {
 /// A dispatch refusal. `disabled` distinguishes an owner choice from a hard
 /// restriction so the tool result carries `tool_disabled` or
 /// `tool_unavailable` respectively.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolBlock {
     pub disabled: bool,
     pub code: &'static str,
-    pub message: &'static str,
+    /// The refusal text. Owned because a merged wire names the action and the
+    /// actions still available, which is not a fixed string.
+    pub message: String,
 }
 
 /// The effective tool set of one run. Cheap to clone and immutable after
@@ -178,8 +183,47 @@ impl ToolSet {
         Some(ToolBlock {
             disabled,
             code,
-            message: resolved.reason.unwrap_or("This tool is turned off."),
+            message: resolved
+                .reason
+                .unwrap_or("This tool is turned off.")
+                .to_owned(),
         })
+    }
+
+    /// Tools M006: the refusal for one catalog entry, with the action named
+    /// when the entry is part of a merged wire.
+    ///
+    /// The code is unchanged — `tool_disabled` for an owner choice, the hard
+    /// code for a surface or requirement refusal — so a client sees exactly the
+    /// same vocabulary. Only the message carries the action and the actions that
+    /// are still available, because that is what the model needs to retry well.
+    pub fn block_call(&self, spec: &'static ToolSpec) -> Option<ToolBlock> {
+        let mut block = self.block(spec.id)?;
+        if spec.is_merged() {
+            let available = self.available_actions(spec.wire);
+            block.message = format!(
+                "The `{}` action of `{}` is not available for this run: {} Actions available now: {}.",
+                spec.action.unwrap_or_default(),
+                spec.wire,
+                block.message,
+                if available.is_empty() {
+                    "none".to_owned()
+                } else {
+                    available.join(", ")
+                }
+            );
+        }
+        Some(block)
+    }
+
+    /// The enabled actions of one wire, in catalog order. Used by a refusal
+    /// message and by the page, never to widen a grant.
+    pub fn available_actions(&self, wire: &str) -> Vec<&'static str> {
+        CATALOG
+            .iter()
+            .filter(|spec| spec.wire == wire && self.enabled.contains(spec.id))
+            .filter_map(|spec| spec.action)
+            .collect()
     }
 
     pub fn is_enabled(&self, id: &str) -> bool {
@@ -224,6 +268,8 @@ impl ToolSet {
                 let resolved = self.resolved.get(spec.id);
                 ToolRow {
                     id: spec.id,
+                    wire: spec.wire,
+                    action: spec.action,
                     name: spec.name,
                     description: spec.description,
                     category: spec.category,
@@ -239,6 +285,51 @@ impl ToolSet {
             })
             .collect()
     }
+}
+
+/// Tools M005: the soft tool-surface budget, in serialized bytes.
+///
+/// A goal, not a gate. A run whose provider-facing definitions exceed it still
+/// starts and records one `tool_activity` naming the size; the only hard stop is
+/// [`eggui_integrations::openai::MAX_TOOL_SURFACE_BYTES`].
+///
+/// Derived, never picked. On 2026-12-02 the maximum default surface — every
+/// hard fact true, no owner override, no plugin and no MCP definition — measured
+/// **50 definitions, 38,020 serialized bytes** before Tools M006 merged the
+/// wire tools and **27 definitions, 30,147 bytes** after it
+/// (`maximum_default_surface_fits_the_soft_budget` in `main.rs` prints it on
+/// every run). Twice that is 76,040 bytes; the budget
+/// is 96 KiB, the next 32 KiB boundary above it, so a catalog that grows has
+/// room before the goal itself has to move. That test fails when the surface
+/// outgrows the budget, so the constant follows the measurement rather than the
+/// other way round.
+pub const TOOL_SURFACE_SOFT_BUDGET_BYTES: usize = 96 * 1024;
+
+/// The serialized bytes of one round's tool definitions.
+///
+/// Measured the way the provider boundary measures it: the JSON array alone,
+/// not the whole request. Pure and lock-free, so a round may call it every time.
+pub fn serialized_definition_bytes(definitions: &[ToolDefinition]) -> usize {
+    serde_json::to_vec(definitions).map_or(0, |bytes| bytes.len())
+}
+
+/// The largest definitions, largest first, at most `limit`.
+///
+/// Used by the over-budget activity and the hard refusal so a message names the
+/// definitions that actually cost the bytes, not just a total.
+pub fn largest_definitions(definitions: &[ToolDefinition], limit: usize) -> Vec<(String, usize)> {
+    let mut measured = definitions
+        .iter()
+        .map(|definition| {
+            (
+                definition.function.name.clone(),
+                serde_json::to_vec(definition).map_or(0, |bytes| bytes.len()),
+            )
+        })
+        .collect::<Vec<_>>();
+    measured.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    measured.truncate(limit);
+    measured
 }
 
 fn reason_for(code: &'static str) -> &'static str {
@@ -281,6 +372,10 @@ impl Requirement {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ToolRow {
     pub id: &'static str,
+    /// Tools M006: the provider-facing tool this row is advertised under, and
+    /// the action name inside it. Both are the same for an unmerged entry.
+    pub wire: &'static str,
+    pub action: Option<&'static str>,
     pub name: &'static str,
     pub description: &'static str,
     pub category: ToolCategory,

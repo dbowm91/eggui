@@ -88,6 +88,7 @@ fn payload(
     rows: Vec<ToolRow>,
     settings: &ToolSettings,
     mcp: serde_json::Value,
+    surface: serde_json::Value,
 ) -> serde_json::Value {
     let effective = rows.iter().filter(|row| row.effective).count();
     json!({
@@ -95,6 +96,19 @@ fn payload(
         "effective": effective,
         "overrides": settings.len(),
         "mcp": mcp,
+        "surface": surface,
+    })
+}
+
+/// Tools M005: the preview surface, measured with the same builder and
+/// serializer a round uses, so the page reports the number a new chat would
+/// actually send rather than a separate estimate that could drift from it.
+fn preview_surface(set: &ToolSet) -> serde_json::Value {
+    let definitions = crate::run_tool_definitions_with(set).unwrap_or_default();
+    json!({
+        "definition_bytes": crate::tools::serialized_definition_bytes(&definitions),
+        "soft_bytes": crate::tools::TOOL_SURFACE_SOFT_BUDGET_BYTES,
+        "hard_bytes": eggui_integrations::openai::MAX_TOOL_SURFACE_BYTES,
     })
 }
 
@@ -102,7 +116,8 @@ async fn page_payload(state: &AppState) -> Response {
     let settings = stored_settings(state).await;
     let set = ToolSet::resolve(&preview_facts(state).await, &settings);
     let mcp = crate::mcp::routes::servers_payload(state).await;
-    Json(payload(set.rows(&settings), &settings, mcp)).into_response()
+    let surface = preview_surface(&set);
+    Json(payload(set.rows(&settings), &settings, mcp, surface)).into_response()
 }
 
 /// `GET /api/v1/tools`

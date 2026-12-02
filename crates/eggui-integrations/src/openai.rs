@@ -12,6 +12,13 @@ use crate::{
 };
 
 const MAX_CHAT_REQUEST_BYTES: usize = 1024 * 1024;
+/// Tools M005: the hard ceiling on the serialized `tools` array alone.
+///
+/// Derived from the request ceiling rather than invented: a request must still
+/// fit `MAX_CHAT_REQUEST_BYTES` for its model, messages and options, so the
+/// tool surface may not consume the whole budget. Half the request leaves room
+/// for the conversation the tools are meant to serve.
+pub const MAX_TOOL_SURFACE_BYTES: usize = MAX_CHAT_REQUEST_BYTES / 2;
 const EVENT_CHANNEL_CAPACITY: usize = 32;
 const MAX_STREAM_TOOL_CALLS: usize = 8;
 const MAX_TOOL_ARGUMENTS_BYTES: usize = 4096;
@@ -143,12 +150,43 @@ impl ChatRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderError {
+    /// The connection profile itself is unusable: a bad endpoint, a failed
+    /// `validate()`, or an unresolved URL. This is the only variant that may be
+    /// reported as a connection problem.
     InvalidProfile,
+    /// Tools M005: the request names no usable model.
+    InvalidModel,
+    /// Tools M005: the messages array is not a valid provider request.
+    InvalidMessages,
+    /// Tools M005: one tool definition is malformed. `name` is the offending
+    /// definition, empty when the name itself is the problem.
+    InvalidToolDefinition {
+        name: String,
+    },
+    /// Tools M005: the serialized `tools` array is over the hard ceiling.
+    ToolSurfaceTooLarge {
+        bytes: usize,
+        ceiling: usize,
+        /// The three largest definitions, largest first, for the message.
+        largest: Vec<(String, usize)>,
+    },
+    /// Tools M005: the whole request body is over `MAX_CHAT_REQUEST_BYTES`.
+    RequestTooLarge {
+        bytes: usize,
+        ceiling: usize,
+    },
+    /// Tools M005: a request option is out of range or absent. The detail is a
+    /// fixed, human-readable reason, so no provider value reaches the message.
+    InvalidRequestOptions {
+        detail: &'static str,
+    },
     MissingSecret,
     Unauthorized,
     Forbidden,
     RateLimited,
-    Upstream { status: u16 },
+    Upstream {
+        status: u16,
+    },
     Timeout,
     Transport,
     ResponseTooLarge,
@@ -159,6 +197,12 @@ impl ProviderError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidProfile => "invalid_connection",
+            Self::InvalidModel => "invalid_model",
+            Self::InvalidMessages => "invalid_messages",
+            Self::InvalidToolDefinition { .. } => "invalid_tool_definition",
+            Self::ToolSurfaceTooLarge { .. } => "tool_surface_too_large",
+            Self::RequestTooLarge { .. } => "request_too_large",
+            Self::InvalidRequestOptions { .. } => "invalid_request_options",
             Self::MissingSecret => "missing_secret",
             Self::Unauthorized => "provider_unauthorized",
             Self::Forbidden => "provider_forbidden",
@@ -174,6 +218,44 @@ impl ProviderError {
     pub fn user_message(&self) -> String {
         match self {
             Self::InvalidProfile => "Check the connection URL and settings.".into(),
+            Self::InvalidModel => {
+                "Choose a model for this connection before starting a run.".into()
+            }
+            Self::InvalidMessages => {
+                "The conversation could not be expressed as a valid provider request.".into()
+            }
+            Self::InvalidToolDefinition { name } => {
+                let shown: String = name.chars().take(64).collect();
+                if shown.trim().is_empty() {
+                    "A tool definition in this request is not valid.".into()
+                } else {
+                    format!("The tool definition `{shown}` is not valid for this provider.")
+                }
+            }
+            Self::ToolSurfaceTooLarge {
+                bytes,
+                ceiling,
+                largest,
+            } => {
+                let names = largest
+                    .iter()
+                    .map(|(name, size)| format!("{name} ({size} bytes)"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if names.is_empty() {
+                    format!(
+                        "This run offers {bytes} bytes of tool definitions and the provider accepts at most {ceiling}."
+                    )
+                } else {
+                    format!(
+                        "This run offers {bytes} bytes of tool definitions and the provider accepts at most {ceiling}. The largest definitions are {names}."
+                    )
+                }
+            }
+            Self::RequestTooLarge { bytes, ceiling } => {
+                format!("The request is {bytes} bytes and the limit is {ceiling}.")
+            }
+            Self::InvalidRequestOptions { detail } => (*detail).into(),
             Self::MissingSecret => {
                 "Save an API key for this connection or set its configured environment variable."
                     .into()
@@ -1007,57 +1089,103 @@ async fn read_bounded(
 }
 
 fn validate_chat_request(request: &ChatRequest) -> Result<(), ProviderError> {
-    if request.model.trim().is_empty()
-        || request.model.len() > 512
-        || request.messages.is_empty()
-        || request.messages.len() > 256
-    {
-        return Err(ProviderError::InvalidProfile);
+    if request.model.trim().is_empty() || request.model.len() > 512 {
+        return Err(ProviderError::InvalidModel);
+    }
+    if request.messages.is_empty() || request.messages.len() > 256 {
+        return Err(ProviderError::InvalidMessages);
     }
     if request
         .next_sequence
         .is_some_and(|value| value == 0 || value > u64::MAX - 10_000)
     {
-        return Err(ProviderError::InvalidProfile);
+        return Err(ProviderError::InvalidRequestOptions {
+            detail: "The request sequence number is out of range.",
+        });
     }
     if request
         .temperature
         .is_some_and(|value| !value.is_finite() || !(0.0..=2.0).contains(&value))
     {
-        return Err(ProviderError::InvalidProfile);
+        return Err(ProviderError::InvalidRequestOptions {
+            detail: "The sampling temperature is out of range.",
+        });
     }
     if request
         .reasoning_effort
         .as_deref()
         .is_some_and(|level| !is_canonical_thinking_level(level))
     {
-        return Err(ProviderError::InvalidProfile);
+        return Err(ProviderError::InvalidRequestOptions {
+            detail: "The requested thinking level is not supported.",
+        });
     }
     if let Some(tools) = &request.tools {
-        if tools.is_empty() || tools.len() > 32 {
-            return Err(ProviderError::InvalidProfile);
-        }
-        for tool in tools {
-            if tool.tool_type != "function" {
-                return Err(ProviderError::InvalidProfile);
-            }
-            if tool.function.name.trim().is_empty() || tool.function.name.len() > 128 {
-                return Err(ProviderError::InvalidProfile);
-            }
-            if tool.function.description.len() > 2048 {
-                return Err(ProviderError::InvalidProfile);
-            }
-            if !tool.function.parameters.is_object() {
-                return Err(ProviderError::InvalidProfile);
-            }
-        }
+        validate_tool_surface(tools)?;
     }
     for message in &request.messages {
         validate_chat_message(message)?;
     }
-    let bytes = serde_json::to_vec(request).map_err(|_| ProviderError::InvalidProfile)?;
+    let bytes = serde_json::to_vec(request).map_err(|_| ProviderError::InvalidRequestOptions {
+        detail: "The request could not be serialized.",
+    })?;
     if bytes.len() > MAX_CHAT_REQUEST_BYTES {
-        return Err(ProviderError::InvalidProfile);
+        return Err(ProviderError::RequestTooLarge {
+            bytes: bytes.len(),
+            ceiling: MAX_CHAT_REQUEST_BYTES,
+        });
+    }
+    Ok(())
+}
+
+/// Tools M005: the request-shaped checks on the tool surface.
+///
+/// The number of definitions is deliberately not checked: a catalog may grow
+/// and an owner may install plugin or MCP tools, and none of that makes a
+/// request malformed. What is checked is each definition's shape and the
+/// serialized size of the array, which is the thing a provider actually pays
+/// for and the thing this server can name when it is too large.
+fn validate_tool_surface(tools: &[ToolDefinition]) -> Result<(), ProviderError> {
+    if tools.is_empty() {
+        return Err(ProviderError::InvalidRequestOptions {
+            detail: "The request's tool list is empty.",
+        });
+    }
+    for tool in tools {
+        let name = tool.function.name.clone();
+        if tool.tool_type != "function" {
+            return Err(ProviderError::InvalidToolDefinition { name });
+        }
+        if tool.function.name.trim().is_empty() || tool.function.name.len() > 128 {
+            return Err(ProviderError::InvalidToolDefinition { name });
+        }
+        if tool.function.description.len() > 2048 {
+            return Err(ProviderError::InvalidToolDefinition { name });
+        }
+        if !tool.function.parameters.is_object() {
+            return Err(ProviderError::InvalidToolDefinition { name });
+        }
+    }
+    let bytes = serde_json::to_vec(tools).map_err(|_| ProviderError::InvalidRequestOptions {
+        detail: "The tool list could not be serialized.",
+    })?;
+    if bytes.len() > MAX_TOOL_SURFACE_BYTES {
+        let mut largest = tools
+            .iter()
+            .map(|tool| {
+                (
+                    tool.function.name.clone(),
+                    serde_json::to_vec(tool).map_or(0, |bytes| bytes.len()),
+                )
+            })
+            .collect::<Vec<_>>();
+        largest.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        largest.truncate(3);
+        return Err(ProviderError::ToolSurfaceTooLarge {
+            bytes: bytes.len(),
+            ceiling: MAX_TOOL_SURFACE_BYTES,
+            largest,
+        });
     }
     Ok(())
 }
@@ -1066,15 +1194,15 @@ fn validate_chat_message(message: &ChatMessage) -> Result<(), ProviderError> {
     match message.role.as_str() {
         "system" | "user" => {
             if message.tool_calls.is_some() || message.tool_call_id.is_some() {
-                return Err(ProviderError::InvalidProfile);
+                return Err(ProviderError::InvalidMessages);
             }
             if message.content.is_null() {
-                return Err(ProviderError::InvalidProfile);
+                return Err(ProviderError::InvalidMessages);
             }
         }
         "assistant" => {
             if message.tool_call_id.is_some() {
-                return Err(ProviderError::InvalidProfile);
+                return Err(ProviderError::InvalidMessages);
             }
             let has_calls = message
                 .tool_calls
@@ -1083,37 +1211,37 @@ fn validate_chat_message(message: &ChatMessage) -> Result<(), ProviderError> {
             if has_calls {
                 for call in message.tool_calls.as_ref().unwrap() {
                     if call.call_type != "function" {
-                        return Err(ProviderError::InvalidProfile);
+                        return Err(ProviderError::InvalidMessages);
                     }
                     if call.id.is_empty() || call.id.len() > 128 {
-                        return Err(ProviderError::InvalidProfile);
+                        return Err(ProviderError::InvalidMessages);
                     }
                     if call.function.name.is_empty() || call.function.name.len() > 128 {
-                        return Err(ProviderError::InvalidProfile);
+                        return Err(ProviderError::InvalidMessages);
                     }
                     if call.function.arguments.len() > 256 * 1024 {
-                        return Err(ProviderError::InvalidProfile);
+                        return Err(ProviderError::InvalidMessages);
                     }
                 }
             } else if message.content.is_null() {
-                return Err(ProviderError::InvalidProfile);
+                return Err(ProviderError::InvalidMessages);
             }
         }
         "tool" => {
             if message.tool_calls.is_some() {
-                return Err(ProviderError::InvalidProfile);
+                return Err(ProviderError::InvalidMessages);
             }
             let Some(id) = message.tool_call_id.as_deref() else {
-                return Err(ProviderError::InvalidProfile);
+                return Err(ProviderError::InvalidMessages);
             };
             if id.is_empty() || id.len() > 128 {
-                return Err(ProviderError::InvalidProfile);
+                return Err(ProviderError::InvalidMessages);
             }
             if !message.content.is_string() {
-                return Err(ProviderError::InvalidProfile);
+                return Err(ProviderError::InvalidMessages);
             }
         }
-        _ => return Err(ProviderError::InvalidProfile),
+        _ => return Err(ProviderError::InvalidMessages),
     }
     Ok(())
 }
@@ -1198,8 +1326,157 @@ mod tests {
         request.reasoning_effort = Some("ultra".into());
         assert_eq!(
             validate_chat_request(&request),
-            Err(ProviderError::InvalidProfile)
+            Err(ProviderError::InvalidRequestOptions {
+                detail: "The requested thinking level is not supported."
+            })
         );
+    }
+
+    fn tool_definition(name: &str) -> ToolDefinition {
+        ToolDefinition {
+            tool_type: "function".into(),
+            function: ToolFunctionDefinition {
+                name: name.into(),
+                description: "A test definition.".into(),
+                parameters: json!({"type": "object", "properties": {}}),
+            },
+        }
+    }
+
+    fn request_with(tools: Vec<ToolDefinition>) -> ChatRequest {
+        let mut request = ChatRequest::new(
+            "model".into(),
+            vec![ChatMessage {
+                role: "user".into(),
+                content: json!("hi"),
+                ..Default::default()
+            }],
+            None,
+        );
+        request.tools = Some(tools);
+        request
+    }
+
+    #[test]
+    fn a_tool_surface_is_bounded_by_size_not_by_count() {
+        // Tools M005: 35 definitions is the surface that broke Eggbot. The
+        // count is not a property of a valid request, so every one of these
+        // passes and only the serialized size can refuse one.
+        for count in [1usize, 33, 35, 64] {
+            let tools = (0..count)
+                .map(|index| tool_definition(&format!("tool_{index}")))
+                .collect();
+            assert_eq!(
+                validate_chat_request(&request_with(tools)),
+                Ok(()),
+                "{count} definitions"
+            );
+        }
+    }
+
+    #[test]
+    fn an_oversized_tool_surface_names_its_largest_definitions() {
+        let padding = "x".repeat(2048);
+        let tools = (0..300)
+            .map(|index| {
+                let mut tool = tool_definition(&format!("tool_{index:03}"));
+                tool.function.description = padding.clone();
+                tool
+            })
+            .collect();
+        match validate_chat_request(&request_with(tools)) {
+            Err(error) => {
+                let ProviderError::ToolSurfaceTooLarge {
+                    bytes,
+                    ceiling,
+                    largest,
+                } = &error
+                else {
+                    panic!("{error:?}");
+                };
+                assert!(*bytes > *ceiling);
+                assert_eq!(*ceiling, MAX_TOOL_SURFACE_BYTES);
+                assert_eq!(largest.len(), 3);
+                assert!(largest.iter().all(|(name, _)| name.starts_with("tool_")));
+                let message = error.user_message();
+                assert!(message.contains("tool_000"), "{message}");
+                assert_eq!(error.code(), "tool_surface_too_large");
+            }
+            Ok(()) => panic!("an oversized surface must be refused"),
+        }
+    }
+
+    #[test]
+    fn an_oversized_request_body_is_a_request_failure_not_a_connection_one() {
+        let request = ChatRequest::new(
+            "model".into(),
+            vec![ChatMessage {
+                role: "user".into(),
+                content: json!("hi".repeat(600_000)),
+                ..Default::default()
+            }],
+            None,
+        );
+        match validate_chat_request(&request) {
+            Err(error @ ProviderError::RequestTooLarge { bytes, ceiling }) => {
+                assert!(bytes > ceiling);
+                assert_eq!(error.code(), "request_too_large");
+                assert_ne!(error.code(), "invalid_connection");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_malformed_definition_names_the_tool() {
+        let mut tool = tool_definition("broken_tool");
+        tool.function.parameters = json!([]);
+        assert_eq!(
+            validate_chat_request(&request_with(vec![tool])),
+            Err(ProviderError::InvalidToolDefinition {
+                name: "broken_tool".into()
+            })
+        );
+        let mut oversized = tool_definition("long_description");
+        oversized.function.description = "x".repeat(2049);
+        assert_eq!(
+            validate_chat_request(&request_with(vec![oversized])),
+            Err(ProviderError::InvalidToolDefinition {
+                name: "long_description".into()
+            })
+        );
+    }
+
+    #[test]
+    fn every_request_shape_failure_has_its_own_code() {
+        let cases = [
+            ProviderError::InvalidProfile,
+            ProviderError::InvalidModel,
+            ProviderError::InvalidMessages,
+            ProviderError::InvalidToolDefinition {
+                name: "tool".into(),
+            },
+            ProviderError::ToolSurfaceTooLarge {
+                bytes: 1,
+                ceiling: 0,
+                largest: Vec::new(),
+            },
+            ProviderError::RequestTooLarge {
+                bytes: 1,
+                ceiling: 0,
+            },
+            ProviderError::InvalidRequestOptions { detail: "detail" },
+        ];
+        let codes = cases.iter().map(ProviderError::code).collect::<Vec<_>>();
+        let mut unique = codes.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), codes.len(), "{codes:?}");
+        assert_eq!(codes[0], "invalid_connection");
+        assert!(codes[1..].iter().all(|code| *code != "invalid_connection"));
+        for case in &cases {
+            assert!(!case.user_message().trim().is_empty());
+        }
     }
 
     #[test]

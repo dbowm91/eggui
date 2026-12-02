@@ -876,6 +876,7 @@ export interface EggUIClientAPISharedWireTypes {
   tool_category_name: ToolCategoryName;
   tool_list: ToolList;
   tool_row: ToolRow;
+  tool_surface_budget: ToolSurfaceBudget;
   tool_surface_name: ToolSurfaceName;
   update_agent_note: UpdateAgentNote;
   update_blackboard_entry: UpdateBlackboardEntry;
@@ -4854,7 +4855,22 @@ export interface ToolList {
   effective: number;
   mcp: McpPayload;
   overrides: number;
+  surface: ToolSurfaceBudget;
   tools: ToolRow[];
+  [k: string]: unknown;
+}
+/**
+ * Tools M005: the measured size of the tool surface a new chat would send,
+ * beside the budget it is a goal for. Byte counts cross the contract as
+ * numbers because that is how the rest of the payload reports counts.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "ToolSurfaceBudget".
+ */
+export interface ToolSurfaceBudget {
+  definition_bytes: number;
+  hard_bytes: number;
+  soft_bytes: number;
   [k: string]: unknown;
 }
 /**
@@ -4862,6 +4878,7 @@ export interface ToolList {
  * via the `definition` "ToolRow".
  */
 export interface ToolRow {
+  action: string | null;
   available: boolean;
   capability: ToolCapabilityName;
   category: ToolCategoryName;
@@ -4874,6 +4891,10 @@ export interface ToolRow {
   name: string;
   surfaces: ToolSurfaceName[];
   unavailable_reason: string | null;
+  /**
+   * Tools M006: the provider-facing tool and the action inside it.
+   */
+  wire: string;
   [k: string]: unknown;
 }
 /**

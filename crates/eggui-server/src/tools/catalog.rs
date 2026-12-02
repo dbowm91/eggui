@@ -345,6 +345,12 @@ pub enum ToolBudgetClass {
 #[derive(Debug)]
 pub struct ToolSpec {
     pub id: &'static str,
+    /// Tools M006: the provider-facing tool this entry is an action of. Equal
+    /// to `id` when the entry is its own tool.
+    pub wire: &'static str,
+    /// The action name inside `wire`, or `None` when the entry is its own
+    /// tool. The pair `(wire, action)` is unique across the catalog.
+    pub action: Option<&'static str>,
     pub name: &'static str,
     pub description: &'static str,
     pub category: ToolCategory,
@@ -365,6 +371,13 @@ pub struct ToolSpec {
 impl ToolSpec {
     pub const fn is_family(&self) -> bool {
         self.family_prefix.is_some()
+    }
+
+    /// True when this entry is one action of a shared wire tool, so its
+    /// provider-facing name is `wire` plus an `action` argument rather than
+    /// `id`.
+    pub const fn is_merged(&self) -> bool {
+        self.action.is_some()
     }
 
     /// Build state. Documents depend on the feature; every other built tool is
@@ -403,6 +416,8 @@ const CHAT_OR_LATER: SurfaceMask = SurfaceMask::CHAT
 pub const CATALOG: &[ToolSpec] = &[
     ToolSpec {
         id: "web_search",
+        wire: "web_search",
+        action: None,
         name: "Web search",
         description: "Search the web and return filtered, annotated source cards.",
         category: ToolCategory::Search,
@@ -417,6 +432,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "web_fetch",
+        wire: "web_fetch",
+        action: None,
         name: "Web fetch",
         description: "Read one to five URLs from this run's search results.",
         category: ToolCategory::Search,
@@ -431,6 +448,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "knowledge_brief",
+        wire: "knowledge_brief",
+        action: None,
         name: "Knowledge brief",
         description: "Find dated developments after the model's knowledge cutoff and return them as cited source links.",
         category: ToolCategory::Search,
@@ -445,6 +464,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "research",
+        wire: "research",
+        action: None,
         name: "Research worker",
         description: "Run bounded parallel retrieval workers and return cited evidence bundles.",
         category: ToolCategory::Search,
@@ -459,6 +480,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "memory_search",
+        wire: "memory_search",
+        action: None,
         name: "Memory search",
         description: "Search the project and global memory that applies to this chat.",
         category: ToolCategory::Memory,
@@ -473,6 +496,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "memory_manage",
+        wire: "memory_manage",
+        action: None,
         name: "Manage memory",
         description: "Add, update or delete owner memory using exact evidence from this chat.",
         category: ToolCategory::Memory,
@@ -487,6 +512,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "schedule_task",
+        wire: "schedule_task",
+        action: None,
         name: "Schedule a task",
         description: "Create one recurring or one-off scheduled task from this chat.",
         category: ToolCategory::Scheduling,
@@ -503,6 +530,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "ask_question",
+        wire: "ask_question",
+        action: None,
         name: "Ask the owner",
         description: "Ask the owner one or more structured questions and wait for the answers.",
         category: ToolCategory::Questions,
@@ -517,6 +546,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "notify_owner",
+        wire: "notify_owner",
+        action: None,
         name: "Notify the owner",
         description: "Queue one local notification from a scheduled or bot run.",
         category: ToolCategory::Scheduling,
@@ -531,6 +562,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "list_attachments",
+        wire: "list_attachments",
+        action: None,
         name: "List attachments",
         description: "List the documents attached to this conversation branch.",
         category: ToolCategory::Attachments,
@@ -547,6 +580,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "search_attachments",
+        wire: "search_attachments",
+        action: None,
         name: "Search attachments",
         description: "Search the extracted text of this branch's documents.",
         category: ToolCategory::Attachments,
@@ -563,6 +598,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "read_attachment",
+        wire: "read_attachment",
+        action: None,
         name: "Read an attachment",
         description: "Read a bounded page range from one extracted document.",
         category: ToolCategory::Attachments,
@@ -579,6 +616,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "write_document",
+        wire: "write_document",
+        action: None,
         name: "Write a document",
         description: "Create a DOCX, XLSX, PPTX or Markdown document as an attachment.",
         category: ToolCategory::Documents,
@@ -593,6 +632,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "edit_document",
+        wire: "edit_document",
+        action: None,
         name: "Edit a document",
         description: "Edit a DOCX or XLSX attachment and save a new copy.",
         category: ToolCategory::Documents,
@@ -607,6 +648,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "build_software",
+        wire: "build_software",
+        action: None,
         name: "Build software",
         description: "Delegate one coding turn to a Linux VM workspace.",
         category: ToolCategory::Coding,
@@ -621,6 +664,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "workspace_list",
+        wire: "workspace",
+        action: Some("list"),
         name: "List workspace files",
         description: "List files and directories in this conversation's workspace.",
         category: ToolCategory::Workspace,
@@ -635,6 +680,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "workspace_read",
+        wire: "workspace",
+        action: Some("read"),
         name: "Read a workspace file",
         description: "Read a bounded byte range from one workspace file.",
         category: ToolCategory::Workspace,
@@ -649,6 +696,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "workspace_write",
+        wire: "workspace",
+        action: Some("write"),
         name: "Write a workspace file",
         description: "Create or replace one workspace file atomically.",
         category: ToolCategory::Workspace,
@@ -663,6 +712,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "workspace_edit",
+        wire: "workspace",
+        action: Some("edit"),
         name: "Edit a workspace file",
         description: "Replace exactly one occurrence in a workspace file.",
         category: ToolCategory::Workspace,
@@ -677,6 +728,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "workspace_search",
+        wire: "workspace",
+        action: Some("search"),
         name: "Search workspace files",
         description: "Search workspace text for a literal string or bounded regular expression.",
         category: ToolCategory::Workspace,
@@ -691,6 +744,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "workspace_exec",
+        wire: "workspace",
+        action: Some("exec"),
         name: "Run a workspace command",
         description: "Run one bounded command inside the workspace VM.",
         category: ToolCategory::Workspace,
@@ -705,6 +760,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "set_bot_name",
+        wire: "bot",
+        action: Some("set_name"),
         name: "Set the bot name",
         description: "Rename the bot that owns this conversation.",
         category: ToolCategory::Bots,
@@ -719,6 +776,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "bot_schedule_wake",
+        wire: "bot",
+        action: Some("schedule_wake"),
         name: "Schedule a bot wake",
         description: "Schedule this bot's next autonomous wake.",
         category: ToolCategory::Bots,
@@ -733,6 +792,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "set_bot_continuity",
+        wire: "bot",
+        action: Some("set_continuity"),
         name: "Set bot continuity",
         description: "Refresh this bot's bounded continuity note.",
         category: ToolCategory::Bots,
@@ -747,6 +808,11 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "bot_check",
+        // M006: its `name` parameter is a check name, not a bot name, and the
+        // two schemas are incompatible, so the wire cannot carry both without
+        // oneOf. It stays its own tool.
+        wire: "bot_check",
+        action: None,
         name: "Manage bot checks",
         description: "Create and manage deterministic checks that wake this bot.",
         category: ToolCategory::Bots,
@@ -761,6 +827,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "memory_propose",
+        wire: "memory_propose",
+        action: None,
         name: "Propose a memory",
         description: "Propose one memory change for the owner to apply.",
         category: ToolCategory::Bots,
@@ -775,6 +843,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "memory_harness_log",
+        wire: "memory_harness_log",
+        action: None,
         name: "Memory harness decision log",
         description: "Read bounded, read-only decisions from this bot's memory harness development.",
         category: ToolCategory::Memory,
@@ -789,6 +859,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "delegate_agent",
+        wire: "agent_lifecycle",
+        action: Some("delegate"),
         name: "Delegate work",
         description: "Delegate one bounded work item to a child agent.",
         category: ToolCategory::Bots,
@@ -803,6 +875,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "ask_parent",
+        wire: "agent_messages",
+        action: Some("ask_parent"),
         name: "Ask parent agent",
         description: "Ask the parent agent a question and wait for its answer.",
         category: ToolCategory::Questions,
@@ -817,6 +891,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "answer_agent",
+        wire: "agent_messages",
+        action: Some("answer_agent"),
         name: "Answer an agent",
         description: "Answer an internal question from a child agent.",
         category: ToolCategory::Questions,
@@ -831,6 +907,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "report_parent",
+        wire: "agent_messages",
+        action: Some("report_parent"),
         name: "Report to parent",
         description: "Submit a structured result for parent review.",
         category: ToolCategory::Bots,
@@ -845,6 +923,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "request_capability",
+        wire: "agent_capabilities",
+        action: Some("request"),
         name: "Request a capability",
         description: "Request an additional capability from the parent agent.",
         category: ToolCategory::Bots,
@@ -859,6 +939,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "grant_capability",
+        wire: "agent_capabilities",
+        action: Some("grant"),
         name: "Grant an agent capability",
         description: "Grant a descendant only a capability in the current effective set.",
         category: ToolCategory::Bots,
@@ -873,6 +955,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "revoke_capability",
+        wire: "agent_capabilities",
+        action: Some("revoke"),
         name: "Revoke an agent capability",
         description: "Revoke a grant made by this agent or a descendant grant.",
         category: ToolCategory::Bots,
@@ -887,6 +971,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "resolve_capability_request",
+        wire: "agent_capabilities",
+        action: Some("resolve_request"),
         name: "Resolve a capability request",
         description: "Grant, deny or escalate a descendant capability request.",
         category: ToolCategory::Bots,
@@ -901,6 +987,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "memory_remember",
+        wire: "memory_remember",
+        action: None,
         name: "Remember task evidence",
         description: "Store one evidence-backed note in your own agent scope; it is active under bot autonomy and quarantined for review otherwise.",
         category: ToolCategory::Memory,
@@ -915,6 +1003,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "request_budget",
+        wire: "agent_budget",
+        action: Some("request_budget"),
         name: "Request a budget",
         description: "Request additional token budget from the parent agent.",
         category: ToolCategory::Bots,
@@ -929,6 +1019,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "request_slots",
+        wire: "agent_budget",
+        action: Some("request_slots"),
         name: "Request slots",
         description: "Request additional delegation slots from the parent agent.",
         category: ToolCategory::Bots,
@@ -943,6 +1035,11 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "manage_agent",
+        // M006: it already takes an `action` of its own (pause, archive, ...),
+        // which cannot share a wire with the discriminator. It stays its own
+        // tool; see the closure record's split list.
+        wire: "manage_agent",
+        action: None,
         name: "Manage an agent",
         description: "The root agent can pause, activate, archive, delete, repurpose, supersede or move agents.",
         category: ToolCategory::Bots,
@@ -957,6 +1054,9 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "manage_subagent",
+        // M006: same `action` collision as manage_agent.
+        wire: "manage_subagent",
+        action: None,
         name: "Manage a subagent",
         description: "A lead manages agents in its own subtree.",
         category: ToolCategory::Bots,
@@ -971,6 +1071,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "task_verify",
+        wire: "agent_lifecycle",
+        action: Some("task_verify"),
         name: "Verify delegated work",
         description: "Verify or reject another agent's completed work item.",
         category: ToolCategory::Bots,
@@ -985,6 +1087,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "read_task_result",
+        wire: "agent_lifecycle",
+        action: Some("read_task_result"),
         name: "Read delegated result",
         description: "Read a bounded structured result from an item in your subtree.",
         category: ToolCategory::Bots,
@@ -999,6 +1103,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "plugin",
+        wire: "plugin",
+        action: None,
         name: "Plugin tools",
         description: "Tools exposed by an enabled MCP Apps plugin (plugin__*).",
         category: ToolCategory::Plugins,
@@ -1013,6 +1119,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "browser_navigate",
+        wire: "browser",
+        action: Some("navigate"),
         name: "Open a page",
         description: "Navigate the dedicated browser to one http or https URL and read its accessibility tree.",
         category: ToolCategory::Browser,
@@ -1030,6 +1138,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "browser_back",
+        wire: "browser",
+        action: Some("back"),
         name: "Go back",
         description: "Return the browser to the previous history entry.",
         category: ToolCategory::Browser,
@@ -1046,6 +1156,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "browser_snapshot",
+        wire: "browser",
+        action: Some("snapshot"),
         name: "Read the page",
         description: "Read the current page as a bounded accessibility tree with element refs.",
         category: ToolCategory::Browser,
@@ -1062,6 +1174,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "browser_click",
+        wire: "browser",
+        action: Some("click"),
         name: "Click an element",
         description: "Click one element from the current snapshot by its ref.",
         category: ToolCategory::Browser,
@@ -1078,6 +1192,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "browser_type",
+        wire: "browser",
+        action: Some("type"),
         name: "Type into a field",
         description: "Type text into one non-password field and optionally submit.",
         category: ToolCategory::Browser,
@@ -1094,6 +1210,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "browser_press",
+        wire: "browser",
+        action: Some("press"),
         name: "Press a key",
         description: "Press one keyboard key, optionally after focusing an element ref.",
         category: ToolCategory::Browser,
@@ -1110,6 +1228,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "browser_wait",
+        wire: "browser",
+        action: Some("wait"),
         name: "Wait for the page",
         description: "Wait for a load, a selector or literal text, up to the timeout.",
         category: ToolCategory::Browser,
@@ -1126,6 +1246,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "browser_screenshot",
+        wire: "browser",
+        action: Some("screenshot"),
         name: "Screenshot the page",
         description: "Capture the page as a PNG attachment and Library asset.",
         category: ToolCategory::Browser,
@@ -1142,6 +1264,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "browser_upload",
+        wire: "browser",
+        action: Some("upload"),
         name: "Upload a file",
         description: "Attach one existing conversation attachment to a file input.",
         category: ToolCategory::Browser,
@@ -1158,6 +1282,8 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "mcp",
+        wire: "mcp",
+        action: None,
         name: "MCP tools",
         description: "Tools from owner-added MCP servers (mcp__*).",
         category: ToolCategory::Mcp,
@@ -1177,6 +1303,13 @@ pub const CATALOG: &[ToolSpec] = &[
 ];
 
 /// Lookup by exact id.
+/// Every catalog entry the provider-facing name `wire` governs, in catalog
+/// order. A name that is not a wire yields nothing, so this is also how a
+/// dispatch decides whether a call names a merged tool.
+pub fn wire_entries(wire: &str) -> impl Iterator<Item = &'static ToolSpec> + '_ {
+    CATALOG.iter().filter(move |spec| spec.wire == wire)
+}
+
 pub fn entry(id: &str) -> Option<&'static ToolSpec> {
     CATALOG.iter().find(|spec| spec.id == id)
 }
@@ -1218,6 +1351,90 @@ mod tests {
                 spec.id
             );
         }
+    }
+
+    /// Tools M006: the mapping is the invariant, not the spelling.
+    ///
+    /// Every entry names exactly one wire and one action; an entry that is its
+    /// own tool is its own wire; a merged wire has at least two actions; and the
+    /// entries of one wire agree on their surface and capability, because a
+    /// definition cannot promise two different authorization scopes.
+    #[test]
+    fn every_entry_maps_to_exactly_one_wire_and_action() {
+        let mut pairs = std::collections::BTreeSet::new();
+        for spec in CATALOG {
+            assert!(!spec.wire.is_empty(), "{} has no wire", spec.id);
+            assert!(
+                pairs.insert((spec.wire, spec.action)),
+                "{} duplicates a wire/action pair",
+                spec.id
+            );
+            if spec.action.is_none() {
+                assert_eq!(spec.wire, spec.id, "{} is not its own wire", spec.id);
+            } else {
+                assert_ne!(spec.wire, spec.id, "{} must not be its own wire", spec.id);
+            }
+            if spec.is_family() {
+                assert!(
+                    spec.action.is_none(),
+                    "{} is a family with an action",
+                    spec.id
+                );
+            }
+        }
+
+        let mut wires: std::collections::BTreeMap<&'static str, Vec<&'static ToolSpec>> =
+            std::collections::BTreeMap::new();
+        for spec in CATALOG {
+            wires.entry(spec.wire).or_default().push(spec);
+        }
+        for (wire, entries) in &wires {
+            let merged = entries.iter().any(|entry| entry.is_merged());
+            if merged {
+                assert!(entries.len() >= 2, "{wire} is merged with one entry");
+                assert!(
+                    entries.iter().all(|entry| entry.is_merged()),
+                    "{wire} mixes merged and unmerged entries"
+                );
+            }
+            // Surfaces are the authorization layer, so a wire that advertised
+            // two of them would be a capability change in disguise. Resolution
+            // still checks each entry's own mask, which is why a listed
+            // exception is safe: the pair names the wire and the entry that
+            // deliberately differs from its wire's first entry.
+            //
+            // Capability is not checked: it is a display label read only by
+            // `ToolRow` (no grant, guard or handler reads it), so two actions
+            // of one wire may honestly report Read and Network.
+            const SURFACE_EXCEPTIONS: &[(&str, &str)] = &[
+                ("agent_lifecycle", "manage_subagent"),
+                ("agent_messages", "answer_agent"),
+            ];
+            let surfaces = entries[0].surfaces;
+            for entry in entries {
+                if !SURFACE_EXCEPTIONS.contains(&(wire, entry.id)) {
+                    assert_eq!(
+                        entry.surfaces, surfaces,
+                        "{wire}/{} changes the surface",
+                        entry.id
+                    );
+                }
+            }
+        }
+
+        // The plan's claim, as a measurement rather than a name list: of the 33
+        // entries it counted, 30 merge into 7 wire tools; `manage_agent`,
+        // `manage_subagent` and `bot_check` stay their own tools for the
+        // conflicts the closure record lists. A name list here would be the M001
+        // snapshot over again; the counts are what a merge has to preserve.
+        let merged_entries = CATALOG.iter().filter(|spec| spec.is_merged()).count();
+        let merged_wires = wires
+            .values()
+            .filter(|entries| entries.iter().any(|entry| entry.is_merged()))
+            .count();
+        assert_eq!(merged_entries, 30);
+        assert_eq!(merged_wires, 7);
+        assert_eq!(merged_entries - merged_wires, 23);
     }
 
     #[test]

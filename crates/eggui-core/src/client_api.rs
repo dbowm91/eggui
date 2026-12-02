@@ -89,6 +89,7 @@ pub struct ClientApiTypeCatalog {
     pub mcp_review: crate::client_api_dtos::McpReview,
     pub mcp_server_input: crate::client_api_dtos::McpServerInput,
     pub mcp_server_patch: crate::client_api_dtos::McpServerPatch,
+    pub tool_surface_budget: crate::client_api_dtos::ToolSurfaceBudget,
     pub tool_list: crate::client_api_dtos::ToolList,
     pub app_settings: crate::client_api_dtos::AppSettings,
     pub scheduled_task_kind: crate::client_api_dtos::ScheduledTaskKind,

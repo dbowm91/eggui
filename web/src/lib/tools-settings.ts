@@ -72,6 +72,32 @@ export function groupTools(tools: ToolRow[]): ToolGroup[] {
   });
 }
 
+export type ToolWire = {
+  /** The provider-facing tool name, e.g. `browser`. */
+  wire: string;
+  tools: ToolRow[];
+};
+
+/**
+ * Tools M006: split one category's rows into the wire tools the provider is
+ * actually told about, preserving row order. One wire with several rows is one
+ * definition with several actions; one wire with one row is its own tool.
+ */
+export function groupByWire(tools: ToolRow[]): ToolWire[] {
+  const order: string[] = [];
+  const byWire = new Map<string, ToolRow[]>();
+  for (const tool of tools) {
+    const wire = tool.wire || tool.id;
+    const rows = byWire.get(wire);
+    if (rows) rows.push(tool);
+    else {
+      byWire.set(wire, [tool]);
+      order.push(wire);
+    }
+  }
+  return order.map(wire => ({ wire, tools: byWire.get(wire) ?? [] }));
+}
+
 /** Case-insensitive match over the id, name, description and category. */
 export function filterTools(tools: ToolRow[], query: string): ToolRow[] {
   const needle = query.trim().toLowerCase();

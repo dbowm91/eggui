@@ -4,9 +4,11 @@
   import Button from '../ui/Button.svelte';
   import type { ToolCategoryName, ToolRow } from '../../api';
   import { ToolsState, toolsState } from '../../tools-state.svelte';
+  import { formatBytes } from '../../format';
   import {
     capabilityLabel,
     filterTools,
+    groupByWire,
     groupTools,
     managedByLabel,
     managedByLink,
@@ -25,6 +27,12 @@
   let selectedGroup = $state<ToolCategoryName | null>(null);
 
   const groups = $derived(groupTools(filterTools(store.tools, query)));
+  // Tools M005: the page reports the measured cost of a new chat's tool
+  // definitions against the goal, so an owner can see a surface growing before
+  // a run has to report it.
+  const overBudget = $derived(
+    !!store.surface && store.surface.definition_bytes > store.surface.soft_bytes
+  );
   const searching = $derived(query.trim().length > 0);
   // A chosen group that the current filter has emptied falls back to the
   // filter's own result, so the panel never shows a stale selection.
@@ -82,6 +90,14 @@
         Changes apply to the next run. A run resolves its tool set once at start, so an answer
         already in progress keeps the set it began with.
       </p>
+      {#if store.surface}
+        <p class="hint tools-surface" class:is-over={overBudget}>
+          Tool definitions: {formatBytes(store.surface.definition_bytes)} of a {formatBytes(store.surface.soft_bytes)} goal
+          for a new chat. {overBudget
+            ? 'Over the goal, the run still starts and records a note.'
+            : 'A surface over the goal still runs.'}
+        </p>
+      {/if}
       {#if store.overrides > 0}
         <p class="hint">{store.overrides} {store.overrides === 1 ? 'tool is' : 'tools are'} changed from the defaults.</p>
       {/if}
@@ -143,7 +159,14 @@
     >
       <h3>{group.label}</h3>
       <ul class="tools-list">
-        {#each group.tools as tool (tool.id)}
+        {#each groupByWire(group.tools) as wire (wire.wire)}
+          {#if wire.tools.length > 1}
+            <li class="tools-wire">
+              <code>{wire.wire}</code>
+              <span>one tool · {wire.tools.length} actions, each switchable on its own</span>
+            </li>
+          {/if}
+        {#each wire.tools as tool (tool.id)}
           {@const rowState = toolRowState(tool)}
           <li class="tools-row" class:is-off={rowState === 'off'} class:is-pending={rowState === 'pending'}>
             <div class="tools-row-text">
@@ -153,6 +176,9 @@
               </p>
               <p>{tool.description}</p>
               <p class="tools-badges">
+                {#if tool.action}
+                  <span class="badge badge--accent">action: {tool.action}</span>
+                {/if}
                 <span class="badge">{capabilityLabel(tool.capability)}</span>
                 {#each tool.surfaces as surface (surface)}
                   <span class="badge badge--accent">{surfaceLabel(surface)}</span>
@@ -179,6 +205,7 @@
               </label>
             {/if}
           </li>
+        {/each}
         {/each}
       </ul>
     </section>
@@ -295,6 +322,26 @@
 
   .tools-group[hidden] {
     display: none;
+  }
+
+  .tools-wire {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding-top: 4px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+
+  .tools-wire code {
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .tools-surface.is-over {
+    color: var(--warning);
   }
 
   .tools-group h3 {

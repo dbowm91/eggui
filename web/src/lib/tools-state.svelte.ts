@@ -8,7 +8,8 @@ import {
   toolsList,
   updateTool,
   type ToolList,
-  type ToolRow
+  type ToolRow,
+  type ToolSurfaceBudget
 } from './api';
 import { toasts } from './toasts.svelte';
 
@@ -23,6 +24,8 @@ export class ToolsState {
   effective = $state(0);
   overrides = $state(0);
   mcpAvailable = $state(false);
+  /** Tools M005: the measured size of a new chat's definitions, and the goal. */
+  surface = $state<ToolSurfaceBudget | null>(null);
   loading = $state(false);
   loaded = $state(false);
   error = $state('');
@@ -86,6 +89,7 @@ export class ToolsState {
     this.effective = list.effective;
     this.overrides = list.overrides;
     this.mcpAvailable = list.mcp?.available ?? false;
+    this.surface = list.surface;
     this.recount();
   }
 

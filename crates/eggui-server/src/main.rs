@@ -85,7 +85,9 @@ mod worker_gate;
 
 use schedule::ScheduleRequest;
 use search_worker::worker_deadline_cap;
-use tools::{ToolAvailability, ToolBudgetClass, ToolExecution, ToolSet, ToolSettings, family_for};
+use tools::{
+    ToolAvailability, ToolBudgetClass, ToolExecution, ToolSet, ToolSettings, ToolSpec, family_for,
+};
 use web_search::{BudgetClock, ResearchBudget, SearchTier};
 use worker_gate::WorkerRegistry;
 
@@ -6428,18 +6430,61 @@ fn tool_definition_candidates(id: &str) -> Vec<ToolDefinition> {
         .collect()
 }
 
-/// The catalog-driven definition list. Only an entry in the resolved set can
-/// produce a definition, so the catalog is the single source of truth for what
-/// a provider is told exists.
+/// The catalog-driven definition list: one definition per **wire**, not one per
+/// entry. Only an entry in the resolved set contributes, so the catalog is still
+/// the single source of truth for what a provider is told exists.
+///
+/// Tools M006: a wire is emitted once, in catalog order, with an `action` enum
+/// built from exactly the actions this run has enabled. Disabling one action
+/// removes one enum member and nothing else.
 fn run_tool_definitions_with(enabled: &ToolSet) -> Option<Vec<ToolDefinition>> {
     let mut definitions = Vec::new();
+    let mut emitted: Vec<&'static str> = Vec::new();
     for spec in tools::CATALOG {
-        if spec.is_family() || !enabled.is_enabled(spec.id) {
+        if spec.is_family() || !enabled.is_enabled(spec.id) || emitted.contains(&spec.wire) {
             continue;
         }
-        definitions.extend(tool_definition_candidates(spec.id));
+        emitted.push(spec.wire);
+        let actions = tools::CATALOG
+            .iter()
+            .filter(|entry| {
+                entry.wire == spec.wire && !entry.is_family() && enabled.is_enabled(entry.id)
+            })
+            .filter_map(|entry| {
+                tool_definition_candidates(entry.id)
+                    .into_iter()
+                    .next()
+                    .map(|definition| (entry, definition))
+            })
+            .collect::<Vec<_>>();
+        definitions.push(tools::wire::wire_definition(spec.wire, &actions));
     }
     (!definitions.is_empty()).then_some(definitions)
+}
+
+/// Tools M005: the hard stop on one round's tool surface, named.
+///
+/// An over-budget surface is recorded and runs; only a surface that cannot fit
+/// the provider's array ceiling is refused, and it is refused here — before the
+/// provider request is built — so no partial stream and no orphan wake exist.
+/// `None` means the round may proceed.
+fn tool_surface_refusal(definitions: &[ToolDefinition]) -> Option<(usize, String)> {
+    let bytes = tools::serialized_definition_bytes(definitions);
+    let ceiling = eggui_integrations::openai::MAX_TOOL_SURFACE_BYTES;
+    if bytes <= ceiling {
+        return None;
+    }
+    let largest = tools::largest_definitions(definitions, 3)
+        .iter()
+        .map(|(name, size)| format!("{name} ({size} bytes)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some((
+        bytes,
+        format!(
+            "This run offers {bytes} bytes of tool definitions and the limit is {ceiling}. The largest definitions are {largest}."
+        ),
+    ))
 }
 
 /// M021: attenuate the resolved set to the one memory-write path selected for
@@ -8481,6 +8526,12 @@ fn is_retryable_provider_error(error: &ProviderError) -> bool {
         ProviderError::Timeout | ProviderError::RateLimited | ProviderError::Transport => true,
         ProviderError::Upstream { status } => *status >= 500,
         ProviderError::InvalidProfile
+        | ProviderError::InvalidModel
+        | ProviderError::InvalidMessages
+        | ProviderError::InvalidToolDefinition { .. }
+        | ProviderError::ToolSurfaceTooLarge { .. }
+        | ProviderError::RequestTooLarge { .. }
+        | ProviderError::InvalidRequestOptions { .. }
         | ProviderError::MissingSecret
         | ProviderError::Unauthorized
         | ProviderError::Forbidden
@@ -13867,6 +13918,95 @@ fn tool_handler_for(name: &str) -> Option<ToolHandler> {
         .find_map(|(id, handler)| (*id == catalog_id).then_some(*handler))
 }
 
+/// Tools M006: one provider-facing call resolved to the catalog entry that owns
+/// it.
+///
+/// An unmerged entry or a `plugin__`/`mcp__` family instance resolves directly.
+/// A merged wire resolves through its `action` argument to exactly one entry,
+/// and the call handed on carries that entry's id and only that action's
+/// parameters, so every handler, budget and guard below keeps operating on one
+/// catalog id — the thing that keeps the merge from being a capability change.
+#[derive(Debug)]
+struct ResolvedToolCall {
+    call: ToolCallReady,
+    spec: &'static ToolSpec,
+}
+
+#[derive(Debug)]
+enum ToolCallRefusal {
+    /// No catalog entry and no family prefix owns the name.
+    Unknown,
+    /// The name is a merged wire and the call does not select a declared action.
+    ActionUnknown {
+        wire: &'static str,
+        actions: Vec<&'static str>,
+    },
+}
+
+fn resolve_tool_call(call: &ToolCallReady) -> Result<ResolvedToolCall, ToolCallRefusal> {
+    let Some(first) = tools::wire_entries(&call.name).next() else {
+        return match tools::family_for(&call.name) {
+            Some(spec) => Ok(ResolvedToolCall {
+                call: call.clone(),
+                spec,
+            }),
+            None => Err(ToolCallRefusal::Unknown),
+        };
+    };
+    if !first.is_merged() {
+        return Ok(ResolvedToolCall {
+            call: call.clone(),
+            spec: first,
+        });
+    }
+    let parsed = serde_json::from_str::<serde_json::Value>(&call.arguments)
+        .ok()
+        .filter(serde_json::Value::is_object);
+    let action = parsed
+        .as_ref()
+        .and_then(|value| value.get("action"))
+        .and_then(serde_json::Value::as_str);
+    let declared = tools::wire_entries(&call.name)
+        .filter_map(|spec| spec.action)
+        .collect::<Vec<_>>();
+    let Some(action) = action else {
+        return Err(ToolCallRefusal::ActionUnknown {
+            wire: first.wire,
+            actions: declared,
+        });
+    };
+    let Some(spec) = tools::wire_entries(&call.name).find(|spec| spec.action == Some(action))
+    else {
+        return Err(ToolCallRefusal::ActionUnknown {
+            wire: first.wire,
+            actions: declared,
+        });
+    };
+    let arguments = match parsed {
+        Some(mut value) => {
+            if let Some(map) = value.as_object_mut() {
+                map.remove("action");
+            }
+            value.to_string()
+        }
+        None => call.arguments.clone(),
+    };
+    Ok(ResolvedToolCall {
+        call: ToolCallReady {
+            name: spec.id.to_owned(),
+            arguments,
+            ..call.clone()
+        },
+        spec,
+    })
+}
+
+/// True when the call's resolved entry may overlap with another read.
+fn concurrent_read_call(call: &ToolCallReady) -> bool {
+    resolve_tool_call(call)
+        .is_ok_and(|resolved| resolved.spec.execution == ToolExecution::ConcurrentRead)
+}
+
 async fn execute_tool_calls(
     state: &AppState,
     run: &eggui_core::RunRecord,
@@ -13878,8 +14018,7 @@ async fn execute_tool_calls(
     let mut calls = calls.into_iter().peekable();
     let mut out = Vec::new();
     while let Some(call) = calls.next() {
-        let concurrent = family_for(&call.name)
-            .is_some_and(|spec| spec.execution == ToolExecution::ConcurrentRead);
+        let concurrent = concurrent_read_call(&call);
         if !concurrent {
             out.extend(
                 execute_tool_calls_sequential(
@@ -13899,10 +14038,7 @@ async fn execute_tool_calls(
         }
 
         let mut batch = vec![call];
-        while calls.peek().is_some_and(|next| {
-            family_for(&next.name)
-                .is_some_and(|spec| spec.execution == ToolExecution::ConcurrentRead)
-        }) {
+        while calls.peek().is_some_and(concurrent_read_call) {
             batch.push(calls.next().expect("peeked concurrent call"));
         }
         if batch.len() == 1 {
@@ -13950,9 +14086,37 @@ async fn execute_tool_calls_sequential(
     let mut out = Vec::new();
     let now = current_time_ms();
 
-    for call in calls {
+    for incoming in calls {
+        // Tools M006: resolve a merged wire to the exact catalog entry before
+        // anything else looks at the call. A name the catalog does not own keeps
+        // the existing "Unsupported tool" path below.
+        let (call, spec, handler) = match resolve_tool_call(&incoming) {
+            Ok(resolved) => {
+                let handler = tool_handler_for(resolved.spec.id);
+                (resolved.call, Some(resolved.spec), handler)
+            }
+            Err(ToolCallRefusal::Unknown) => (incoming, None, None),
+            Err(ToolCallRefusal::ActionUnknown { wire, actions }) => {
+                let message = if actions.is_empty() {
+                    format!("`{wire}` has no actions available for this run.")
+                } else {
+                    format!("`{wire}` needs one `action`: {}.", actions.join(", "))
+                };
+                let _ = append_activity(state, &run_id, "error", &tool_label(&message)).await;
+                out.push(file_tool_message(
+                    &incoming,
+                    serde_json::json!({
+                        "untrusted": true,
+                        "tool": incoming.name,
+                        "error": "tool_action_unknown",
+                        "code": "tool_action_unknown",
+                        "message": message,
+                    }),
+                ));
+                continue;
+            }
+        };
         let name = call.name.as_str();
-        let handler = tool_handler_for(name);
         if clock.as_deref().is_some_and(|clock| clock.expired()) {
             out.push(tool_message(
                 &call,
@@ -13969,13 +14133,17 @@ async fn execute_tool_calls_sequential(
         // hallucinated call can never reach execution, and the refusal is a
         // tool result rather than a run failure. A name the catalog does not
         // know keeps the existing "Unsupported tool" path below.
-        if let Some(block) = tools.tool_set.block(name) {
+        let block = match spec {
+            Some(spec) => tools.tool_set.block_call(spec),
+            None => tools.tool_set.block(name),
+        };
+        if let Some(block) = block {
             let error = if block.disabled {
                 "tool_disabled"
             } else {
                 "tool_unavailable"
             };
-            let _ = append_activity(state, &run_id, "error", &tool_label(block.message)).await;
+            let _ = append_activity(state, &run_id, "error", &tool_label(&block.message)).await;
             out.push(file_tool_message(
                 &call,
                 serde_json::json!({
@@ -16730,6 +16898,8 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
     let mut provider_rounds: u32 = 0;
     let mut provider_requests_used: u32 = 0;
     let mut tool_calls_used: u32 = 0;
+    // Tools M005: the over-budget activity is once per run, not once per round.
+    let mut surface_budget_reported = false;
     let mut finalization_attempts: u8 = 0;
     let mut finalization_checked = false;
     let mut allow_tools = eggsearch_ready
@@ -17095,6 +17265,57 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
                 Some(definitions) => definitions.extend(mcp_definitions),
                 None => normal_definitions = Some(mcp_definitions),
             }
+        }
+        // Tools M005: measure the surface once per round, after every append, so
+        // the number includes plugin and MCP definitions. Over the soft budget
+        // is an event, not a failure; over the hard ceiling is a refusal before
+        // the provider request exists.
+        let surface_definitions = normal_definitions.as_deref().unwrap_or_default();
+        if let Some((_, message)) = tool_surface_refusal(surface_definitions) {
+            let run_row = run_refresh(&state, &run.id).await?;
+            let sequence = run_row.last_sequence.saturating_add(1);
+            append_run_event(
+                &state,
+                GenerationEvent {
+                    version: eggui_core::GENERATION_EVENT_VERSION,
+                    run_id: run.id.clone(),
+                    sequence,
+                    event: GenerationEventKind::Failed {
+                        code: "tool_surface_too_large".into(),
+                        message,
+                    },
+                },
+            )
+            .await?;
+            drop(removal);
+            return Ok(());
+        }
+        let surface_bytes = tools::serialized_definition_bytes(surface_definitions);
+        if surface_bytes > tools::TOOL_SURFACE_SOFT_BUDGET_BYTES && !surface_budget_reported {
+            let run_row = run_refresh(&state, &run.id).await?;
+            surface_budget_reported = true;
+            let sequence = run_row.last_sequence.saturating_add(1);
+            append_run_event(
+                &state,
+                GenerationEvent {
+                    version: eggui_core::GENERATION_EVENT_VERSION,
+                    run_id: run.id.clone(),
+                    sequence,
+                    event: GenerationEventKind::ToolActivity {
+                        phase: "tools".into(),
+                        label: format!(
+                            "{} tool definitions, {surface_bytes} bytes (soft budget {})",
+                            surface_definitions.len(),
+                            tools::TOOL_SURFACE_SOFT_BUDGET_BYTES
+                        ),
+                        evidence_id: None,
+                        aspect_id: None,
+                        memory_id: None,
+                        source_message_id: None,
+                    },
+                },
+            )
+            .await?;
         }
         let (tools, tool_choice) = if finalizing {
             if finalization_attempts == 0 {
@@ -18862,7 +19083,15 @@ fn store_error() -> Response {
 
 fn provider_error_response(error: ProviderError) -> Response {
     let status = match error {
-        ProviderError::InvalidProfile => StatusCode::BAD_REQUEST,
+        // Tools M005: a request-shape failure is the caller's to fix, never a
+        // connection fault and never an upstream 502.
+        ProviderError::InvalidProfile
+        | ProviderError::InvalidModel
+        | ProviderError::InvalidMessages
+        | ProviderError::InvalidToolDefinition { .. }
+        | ProviderError::ToolSurfaceTooLarge { .. }
+        | ProviderError::RequestTooLarge { .. }
+        | ProviderError::InvalidRequestOptions { .. } => StatusCode::BAD_REQUEST,
         ProviderError::MissingSecret => StatusCode::FAILED_DEPENDENCY,
         _ => StatusCode::BAD_GATEWAY,
     };
@@ -22043,37 +22272,30 @@ mod tests {
             })
             .unwrap(),
         ));
+        // Tools M006: the six entries are one `workspace` wire.
         let names = definitions
             .iter()
             .map(|definition| definition.function.name.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(
-            names,
-            vec![
-                "workspace_list",
-                "workspace_read",
-                "workspace_write",
-                "workspace_edit",
-                "workspace_search",
-                "workspace_exec",
-            ]
-        );
+        assert_eq!(names, vec!["workspace"]);
         for definition in &definitions {
             let parameters = &definition.function.parameters;
             assert_eq!(parameters["type"], "object");
             assert_eq!(parameters["additionalProperties"], false);
         }
-        // `workspace_exec` carries argv positionally and never a shell string.
-        let exec = definitions
-            .iter()
-            .find(|definition| definition.function.name == "workspace_exec")
-            .unwrap();
+        let workspace = &definitions[0];
         assert_eq!(
-            exec.function.parameters["required"],
-            serde_json::json!(["argv"])
+            workspace.function.parameters["properties"]["action"]["enum"],
+            serde_json::json!(["list", "read", "write", "edit", "search", "exec"])
+        );
+        // `exec` carries argv positionally and never a shell string; the bound
+        // survives the merge on the shared property.
+        assert_eq!(
+            workspace.function.parameters["required"],
+            serde_json::json!(["action"])
         );
         assert_eq!(
-            exec.function.parameters["properties"]["argv"]["maxItems"],
+            workspace.function.parameters["properties"]["argv"]["maxItems"],
             32
         );
 
@@ -22096,7 +22318,8 @@ mod tests {
             })
             .unwrap(),
         ));
-        assert_eq!(both.len(), 7);
+        // Build software plus one merged `workspace` wire (M006).
+        assert_eq!(both.len(), 2);
     }
 
     /// Coding M009: dispatch refuses without a workspace, without the flag and
@@ -34963,12 +35186,22 @@ mod tests {
         let mut bot = tool_availability(true, false, true, false, false, false);
         bot.bot_identity = true;
         let definitions = run_tool_definitions(bot).unwrap();
+        // Tools M006: one `bot` wire, one action per bot tool.
         let definition = definitions
             .iter()
-            .find(|definition| definition.function.name == "set_bot_name")
-            .expect("set_bot_name is advertised in a bot run");
+            .find(|definition| definition.function.name == "bot")
+            .expect("the bot wire is advertised in a bot run");
         assert_eq!(definition.tool_type, "function");
-        assert_eq!(definition.function.parameters["required"][0], "name");
+        assert!(
+            definition.function.parameters["properties"]["action"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("set_name"))
+        );
+        assert_eq!(
+            definition.function.parameters["properties"]["name"]["type"],
+            "string"
+        );
         assert_eq!(
             definition.function.parameters["additionalProperties"],
             false
@@ -34989,10 +35222,19 @@ mod tests {
         let definitions = run_tool_definitions(bot).unwrap();
         let definition = definitions
             .iter()
-            .find(|definition| definition.function.name == "set_bot_continuity")
-            .expect("set_bot_continuity is advertised in a bot run");
+            .find(|definition| definition.function.name == "bot")
+            .expect("the bot wire is advertised in a bot run");
         assert_eq!(definition.tool_type, "function");
-        assert_eq!(definition.function.parameters["required"][0], "text");
+        assert!(
+            definition.function.parameters["properties"]["action"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("set_continuity"))
+        );
+        assert_eq!(
+            definition.function.parameters["properties"]["text"]["type"],
+            "string"
+        );
         assert_eq!(
             definition.function.parameters["properties"]["text"]["maxLength"],
             8_192
@@ -36259,8 +36501,14 @@ mod tests {
         let definitions = run_tool_definitions(bot).unwrap();
         let definition = definitions
             .iter()
-            .find(|definition| definition.function.name == "bot_schedule_wake")
-            .expect("bot_schedule_wake is advertised in a bot run");
+            .find(|definition| definition.function.name == "bot")
+            .expect("the bot wire is advertised in a bot run");
+        assert!(
+            definition.function.parameters["properties"]["action"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("schedule_wake"))
+        );
         assert_eq!(
             definition.function.parameters["properties"]["in_minutes"]["minimum"],
             5
@@ -36269,7 +36517,10 @@ mod tests {
             definition.function.parameters["properties"]["in_minutes"]["maximum"],
             1440
         );
-        assert_eq!(definition.function.parameters["required"][0], "in_minutes");
+        assert_eq!(
+            definition.function.parameters["required"],
+            serde_json::json!(["action"])
+        );
         assert_eq!(
             definition.function.parameters["properties"]["trigger"]["enum"],
             serde_json::json!(["timer", "standing"])
@@ -39281,13 +39532,16 @@ mod tests {
     // Tools M001: catalog completeness, the dispatch guard and the routes.
     // -----------------------------------------------------------------
 
-    /// The catalog is the only path to a provider definition. Every non-family
-    /// entry must yield exactly one definition with the same name, and the list
-    /// is a snapshot: adding a definition without an entry (or the reverse)
-    /// fails here until both are updated.
+    /// Tools M006 replaces the M001 name snapshot with the mapping it was
+    /// standing in for: every non-family entry yields exactly one definition,
+    /// every entry is reachable from exactly one wire, and a name the catalog
+    /// does not know yields nothing.
+    ///
+    /// The names are deliberately not frozen here. The invariant is the
+    /// mapping, because a frozen list is how the count guard outlived the
+    /// catalog it was written for.
     #[test]
-    fn every_provider_facing_definition_has_exactly_one_catalog_entry() {
-        let mut names: Vec<String> = Vec::new();
+    fn every_catalog_entry_maps_to_exactly_one_provider_definition() {
         for spec in tools::CATALOG {
             if spec.is_family() {
                 assert!(spec.family_prefix.is_some(), "{} has no prefix", spec.id);
@@ -39301,68 +39555,260 @@ mod tests {
             let definitions = tool_definition_candidates(spec.id);
             assert_eq!(definitions.len(), 1, "{} has no definition", spec.id);
             assert_eq!(definitions[0].function.name, spec.id);
-            names.push(definitions[0].function.name.clone());
+            assert_eq!(
+                tools::wire_entries(spec.wire)
+                    .filter(|entry| entry.id == spec.id)
+                    .count(),
+                1,
+                "{} is not reachable from wire {}",
+                spec.id,
+                spec.wire
+            );
         }
-        assert_eq!(
-            names,
-            [
-                "web_search",
-                "web_fetch",
-                "knowledge_brief",
-                "research",
-                "memory_search",
-                "memory_manage",
-                "schedule_task",
-                "ask_question",
-                "notify_owner",
-                "list_attachments",
-                "search_attachments",
-                "read_attachment",
-                "write_document",
-                "edit_document",
-                "build_software",
-                "workspace_list",
-                "workspace_read",
-                "workspace_write",
-                "workspace_edit",
-                "workspace_search",
-                "workspace_exec",
-                "set_bot_name",
-                "bot_schedule_wake",
-                "set_bot_continuity",
-                "bot_check",
-                "memory_propose",
-                "memory_harness_log",
-                "delegate_agent",
-                "ask_parent",
-                "answer_agent",
-                "report_parent",
-                "request_capability",
-                "grant_capability",
-                "revoke_capability",
-                "resolve_capability_request",
-                "memory_remember",
-                "request_budget",
-                "request_slots",
-                "manage_agent",
-                "manage_subagent",
-                "task_verify",
-                "read_task_result",
-                "browser_navigate",
-                "browser_back",
-                "browser_snapshot",
-                "browser_click",
-                "browser_type",
-                "browser_press",
-                "browser_wait",
-                "browser_screenshot",
-                "browser_upload",
-            ]
-            .map(str::to_owned)
-            .to_vec()
-        );
         // A name the catalog does not know is not a provider-facing tool.
         assert!(tool_definition_candidates("made_up_tool").is_empty());
+    }
+
+    fn wire_call(name: &str, arguments: &str) -> ToolCallReady {
+        ToolCallReady {
+            id: "call-1".into(),
+            name: name.into(),
+            arguments: arguments.into(),
+        }
+    }
+
+    /// Tools M006: the wire's enum is exactly the run's enabled actions.
+    #[test]
+    fn a_wire_advertises_exactly_its_enabled_actions() {
+        let set = ToolSet::resolve(&maximum_default_availability(), &ToolSettings::default());
+        let definitions = run_tool_definitions_with(&set).unwrap();
+        let mut names = definitions
+            .iter()
+            .map(|definition| definition.function.name.as_str())
+            .collect::<Vec<_>>();
+        let count = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), count, "a wire is advertised twice");
+
+        let enabled_entries = tools::CATALOG
+            .iter()
+            .filter(|spec| !spec.is_family() && set.is_enabled(spec.id))
+            .count();
+        assert_eq!(
+            definitions.len(),
+            enabled_entries - 23,
+            "30 entries become 7 wires, so the surface loses exactly 23 definitions"
+        );
+
+        for definition in &definitions {
+            let entries = tools::wire_entries(&definition.function.name)
+                .filter(|spec| !spec.is_family())
+                .collect::<Vec<_>>();
+            assert!(
+                !entries.is_empty(),
+                "{} has no entries",
+                definition.function.name
+            );
+            if !entries[0].is_merged() {
+                continue;
+            }
+            let mut expected = entries
+                .iter()
+                .filter(|spec| set.is_enabled(spec.id))
+                .filter_map(|spec| spec.action)
+                .collect::<Vec<_>>();
+            let mut actual = definition.function.parameters["properties"]["action"]["enum"]
+                .as_array()
+                .expect("a merged wire declares its actions")
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>();
+            expected.sort_unstable();
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "{}", definition.function.name);
+            assert!(
+                definition.function.description.len() <= tools::wire::MAX_DESCRIPTION_BYTES,
+                "{} description is over the provider bound",
+                definition.function.name
+            );
+        }
+    }
+
+    #[test]
+    fn disabling_one_action_removes_exactly_one_enum_member() {
+        let settings = ToolSettings::from_pairs([("browser_click".to_owned(), false)]);
+        let set = ToolSet::resolve(&maximum_default_availability(), &settings);
+        let definitions = run_tool_definitions_with(&set).unwrap();
+        let browser = definitions
+            .iter()
+            .find(|definition| definition.function.name == "browser")
+            .expect("the browser wire stays advertised");
+        let actions = browser.function.parameters["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap();
+        assert_eq!(actions.len(), 8);
+        assert!(!actions.contains(&serde_json::json!("click")));
+        assert!(actions.contains(&serde_json::json!("navigate")));
+    }
+
+    #[test]
+    fn resolve_tool_call_rewrites_a_merged_call_to_its_action() {
+        let resolved = resolve_tool_call(&wire_call(
+            "browser",
+            r##"{"action":"click","ref":"#e12"}"##,
+        ))
+        .expect("a declared action resolves");
+        assert_eq!(resolved.spec.id, "browser_click");
+        assert_eq!(resolved.call.name, "browser_click");
+        assert_eq!(resolved.call.id, "call-1");
+        let arguments: serde_json::Value = serde_json::from_str(&resolved.call.arguments).unwrap();
+        assert_eq!(arguments, serde_json::json!({"ref": "#e12"}));
+        assert_eq!(
+            tool_handler_for(resolved.spec.id),
+            Some(ToolHandler::Browser)
+        );
+
+        // An unmerged entry and a family instance resolve directly, unchanged.
+        let direct = resolve_tool_call(&wire_call("web_search", r#"{"query":"x"}"#))
+            .ok()
+            .unwrap();
+        assert_eq!(direct.spec.id, "web_search");
+        assert_eq!(direct.call.name, "web_search");
+        let family = resolve_tool_call(&wire_call("mcp__notes__search", "{}"))
+            .ok()
+            .unwrap();
+        assert_eq!(family.spec.id, "mcp");
+        assert_eq!(family.call.name, "mcp__notes__search");
+        assert!(matches!(
+            resolve_tool_call(&wire_call("not_a_tool", "{}")),
+            Err(ToolCallRefusal::Unknown)
+        ));
+    }
+
+    #[test]
+    fn a_disabled_action_is_refused_with_its_name_and_the_available_ones() {
+        let settings = ToolSettings::from_pairs([("browser_click".to_owned(), false)]);
+        let set = ToolSet::resolve(&maximum_default_availability(), &settings);
+        let spec = tools::entry("browser_click").unwrap();
+        let block = set
+            .block_call(spec)
+            .expect("click is disabled for this run");
+        assert!(block.disabled);
+        assert_eq!(block.code, "tool_disabled");
+        assert!(block.message.contains("click"), "{}", block.message);
+        assert!(block.message.contains("navigate"), "{}", block.message);
+        assert!(!set.is_enabled("browser_click"));
+        assert!(!set.available_actions("browser").contains(&"click"));
+    }
+
+    #[test]
+    fn an_undeclared_action_is_refused_and_names_the_valid_ones() {
+        match resolve_tool_call(&wire_call("browser", r#"{"action":"teleport"}"#)) {
+            Err(ToolCallRefusal::ActionUnknown { wire, actions }) => {
+                assert_eq!(wire, "browser");
+                assert!(actions.contains(&"navigate"));
+                assert!(!actions.contains(&"teleport"));
+            }
+            other => panic!("{other:?}"),
+        }
+        match resolve_tool_call(&wire_call("browser", "{}")) {
+            Err(ToolCallRefusal::ActionUnknown { actions, .. }) => {
+                assert_eq!(actions.len(), 9, "every declared action is listed");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Tools M005: the largest provider surface the default matrix can produce.
+    ///
+    /// Every hard fact true, no owner override, no plugin and no MCP definition.
+    /// The bot and agent identities are layered on the chat surface because the
+    /// fixture must cover the union a run could see, not one surface's subset.
+    fn maximum_default_availability() -> ToolAvailability {
+        ToolAvailability {
+            eggsearch_ready: true,
+            knowledge_brief_ready: true,
+            deep_requested: false,
+            subagent_enabled: true,
+            memory_allowed: true,
+            schedule_task_allowed: true,
+            notify_owner_allowed: true,
+            attachments_listable: true,
+            attachments_readable: true,
+            coding_allowed: true,
+            workspace_present: true,
+            bot_identity: true,
+            scheduled: false,
+            plugins_allowed: true,
+            mcp_allowed: true,
+            browser_ready: true,
+            agent_identity: true,
+            agent_depth: 1,
+            delegation_allowed: true,
+        }
+    }
+
+    /// Tools M005 WP5: the regression test the old suite never had.
+    ///
+    /// The pre-M005 guard refused any request with more than 32 definitions, so
+    /// this fixture — which is deliberately larger than 32 — would have failed
+    /// there. It now has to fit the soft budget, which is the measured goal the
+    /// guard was standing in for.
+    #[test]
+    fn maximum_default_surface_fits_the_soft_budget() {
+        let set = ToolSet::resolve(&maximum_default_availability(), &ToolSettings::default());
+        let definitions = run_tool_definitions_with(&set).unwrap_or_default();
+        let bytes = tools::serialized_definition_bytes(&definitions);
+        println!(
+            "maximum default surface: {} definitions, {} bytes (soft budget {}, hard ceiling {})",
+            definitions.len(),
+            bytes,
+            tools::TOOL_SURFACE_SOFT_BUDGET_BYTES,
+            eggui_integrations::openai::MAX_TOOL_SURFACE_BYTES
+        );
+        // The fixture authorizes more entries than the old 32-definition guard
+        // allowed, which is what made this a regression test for it. M006 then
+        // collapses those entries into fewer wire definitions, which is the
+        // reduction its own measurement records.
+        let authorized = set.enabled_ids().len();
+        assert!(
+            authorized > 32,
+            "the fixture must exceed the count the old guard refused, got {authorized}"
+        );
+        assert!(
+            bytes <= tools::TOOL_SURFACE_SOFT_BUDGET_BYTES,
+            "the maximum default surface is {bytes} bytes, over the {} byte soft budget",
+            tools::TOOL_SURFACE_SOFT_BUDGET_BYTES
+        );
+        assert!(
+            bytes <= eggui_integrations::openai::MAX_TOOL_SURFACE_BYTES,
+            "the maximum default surface must also fit the hard ceiling"
+        );
+        // The soft budget is derived from this measurement, not picked: it must
+        // stay at least twice the surface it is a goal for.
+        assert!(
+            tools::TOOL_SURFACE_SOFT_BUDGET_BYTES >= bytes.saturating_mul(2),
+            "the soft budget must keep at least 2x headroom over {bytes} bytes"
+        );
+    }
+
+    #[test]
+    fn an_over_ceiling_surface_is_refused_with_its_largest_definitions() {
+        let definitions = (0..300)
+            .map(|index| ToolDefinition {
+                tool_type: "function".into(),
+                function: eggui_integrations::openai::ToolFunctionDefinition {
+                    name: format!("crowded_{index:03}"),
+                    description: "x".repeat(2048),
+                    parameters: serde_json::json!({"type": "object", "properties": {}}),
+                },
+            })
+            .collect::<Vec<_>>();
+        let (bytes, message) = tool_surface_refusal(&definitions).expect("over the ceiling");
+        assert!(bytes > eggui_integrations::openai::MAX_TOOL_SURFACE_BYTES);
+        assert!(message.contains("crowded_000"), "{message}");
+        assert!(message.contains("the limit is"), "{message}");
     }
 
     #[tokio::test]
@@ -39973,13 +40419,26 @@ mod tests {
             assert!(set.contains(name), "{name} missing from a ready bot run");
         }
         let definitions = run_tool_definitions_with(&set).unwrap();
-        let browser_names: Vec<&str> = definitions
+        // Tools M006: one `browser` wire whose enum is exactly the nine
+        // actions, in catalog order.
+        let browser = definitions
             .iter()
-            .map(|definition| definition.function.name.as_str())
-            .filter(|name| name.starts_with("browser_"))
-            .collect();
-        assert_eq!(browser_names.len(), 9);
-        assert_eq!(browser_names, browser::tools::TOOL_NAMES.to_vec());
+            .find(|definition| definition.function.name == "browser")
+            .expect("the browser wire is advertised in a ready bot run");
+        let actions = browser.function.parameters["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(actions.len(), 9);
+        assert_eq!(
+            actions,
+            browser::tools::TOOL_NAMES
+                .iter()
+                .map(|name| name.trim_start_matches("browser_"))
+                .collect::<Vec<_>>()
+        );
 
         // Deep research replaces chat, so even a per-tool enable cannot widen it.
         let deep = ToolAvailability {

@@ -28,6 +28,8 @@ function row(overrides: Partial<ToolRow> = {}): ToolRow {
     effective: true,
     unavailable_reason: null,
     managed_by: null,
+    wire: overrides.id ?? 'write_document',
+    action: null,
     ...overrides
   };
 }
@@ -37,7 +39,8 @@ function list(tools: ToolRow[]): ToolList {
     tools,
     effective: tools.filter(tool => tool.effective).length,
     overrides: tools.filter(tool => tool.enabled !== tool.default_enabled).length,
-    mcp: { available: false, enabled: false, servers: [] }
+    mcp: { available: false, enabled: false, servers: [] },
+    surface: { definition_bytes: 0, soft_bytes: 96 * 1024, hard_bytes: 512 * 1024 }
   };
 }
 

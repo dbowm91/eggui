@@ -13554,6 +13554,9 @@
           "format": "double",
           "type": "number"
         },
+        "surface": {
+          "$ref": "#/$defs/ToolSurfaceBudget"
+        },
         "tools": {
           "items": {
             "$ref": "#/$defs/ToolRow"
@@ -13565,12 +13568,20 @@
         "tools",
         "effective",
         "overrides",
-        "mcp"
+        "mcp",
+        "surface"
       ],
       "type": "object"
     },
     "ToolRow": {
       "properties": {
+        "action": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "available": {
           "type": "boolean"
         },
@@ -13617,10 +13628,16 @@
             "string",
             "null"
           ]
+        },
+        "wire": {
+          "description": "Tools M006: the provider-facing tool and the action inside it.",
+          "type": "string"
         }
       },
       "required": [
         "id",
+        "wire",
+        "action",
         "name",
         "description",
         "category",
@@ -13632,6 +13649,29 @@
         "effective",
         "unavailable_reason",
         "managed_by"
+      ],
+      "type": "object"
+    },
+    "ToolSurfaceBudget": {
+      "description": "Tools M005: the measured size of the tool surface a new chat would send,\nbeside the budget it is a goal for. Byte counts cross the contract as\nnumbers because that is how the rest of the payload reports counts.",
+      "properties": {
+        "definition_bytes": {
+          "format": "double",
+          "type": "number"
+        },
+        "hard_bytes": {
+          "format": "double",
+          "type": "number"
+        },
+        "soft_bytes": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "definition_bytes",
+        "soft_bytes",
+        "hard_bytes"
       ],
       "type": "object"
     },
@@ -14810,6 +14850,9 @@
     "tool_row": {
       "$ref": "#/$defs/ToolRow"
     },
+    "tool_surface_budget": {
+      "$ref": "#/$defs/ToolSurfaceBudget"
+    },
     "tool_surface_name": {
       "$ref": "#/$defs/ToolSurfaceName"
     },
@@ -14925,6 +14968,7 @@
     "mcp_review",
     "mcp_server_input",
     "mcp_server_patch",
+    "tool_surface_budget",
     "tool_list",
     "app_settings",
     "scheduled_task_kind",

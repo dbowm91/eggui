@@ -7049,7 +7049,7 @@ impl Store {
             let mut statement = connection.prepare(
                 "SELECT bot_id,error_code FROM bot_wakes
                  WHERE state='failed'
-                   AND error_code IN ('provider_unreachable','provider_timeout','provider_rate_limited','provider_error')
+                   AND error_code IN ('provider_unreachable','provider_timeout','provider_rate_limited','provider_error','tool_surface_too_large')
                    AND id=(SELECT n.id FROM bot_wakes n WHERE n.bot_id=bot_wakes.bot_id
                             ORDER BY n.created_at_ms DESC, n.id DESC LIMIT 1)",
             )?;
@@ -19717,6 +19717,90 @@ mod tests {
             )
             .unwrap();
         assert_eq!(index_count, 1);
+    }
+
+    /// Tools M005: the sidebar's provider-failure query has to see a surface
+    /// refusal — a bot whose binding cannot produce a valid request would
+    /// otherwise be retried into silence — and must still ignore an unrelated
+    /// newest failure code.
+    #[tokio::test]
+    async fn the_sidebar_reports_a_tool_surface_failure_and_ignores_an_unrelated_code() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("wake-failures.sqlite3");
+        let store = Store::open(path).await.unwrap();
+        let connection = open_connection(store.path()).unwrap();
+        // A conversation and its selected branch reference each other; the
+        // fixture inserts them in one order and does not exercise the foreign
+        // keys, which the migration tests already cover.
+        connection
+            .pragma_update(None, "foreign_keys", false)
+            .unwrap();
+        let now = now_ms();
+        connection
+            .execute(
+                "INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id)
+                 VALUES('conv-tools','tools chat',?1,?1,'branch-tools')",
+                [now],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms)
+                 VALUES('branch-tools','conv-tools','Main',NULL,?1)",
+                [now],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE conversations SET selected_branch_id='branch-tools' WHERE id='conv-tools'",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO bots(id,name,conversation_id,state,created_at_ms,updated_at_ms)
+                 VALUES('bot-tools','Tools','conv-tools','active',?1,?1)",
+                [now],
+            )
+            .unwrap();
+        for (id, code, created) in [
+            ("wake-failure", "tool_surface_too_large", now - 2_000),
+            ("wake-other", "budget_exhausted", now - 1_000),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO bot_wakes(id,bot_id,trigger,reason,state,scheduled_for_ms,
+                        finished_at_ms,error_code,created_at_ms)
+                     VALUES(?1,'bot-tools','timer','A wake.','failed',?2,?2,?3,?2)",
+                    params![id, created, code],
+                )
+                .unwrap();
+        }
+        assert!(
+            store
+                .bots_with_provider_failures()
+                .await
+                .unwrap()
+                .is_empty(),
+            "the newest wake failed for a non-provider reason, so the bot is not a connection problem"
+        );
+
+        // A surface refusal as the newest wake is a provider-facing failure the
+        // owner must be able to see.
+        connection
+            .execute(
+                "INSERT INTO bot_wakes(id,bot_id,trigger,reason,state,scheduled_for_ms,
+                    finished_at_ms,error_code,created_at_ms)
+                 VALUES('wake-surface','bot-tools','timer','A wake.','failed',?1,?1,
+                    'tool_surface_too_large',?1)",
+                [now],
+            )
+            .unwrap();
+        drop(connection);
+        assert_eq!(
+            store.bots_with_provider_failures().await.unwrap(),
+            vec![("bot-tools".to_owned(), "tool_surface_too_large".to_owned())]
+        );
     }
 
     #[tokio::test]

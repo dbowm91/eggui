@@ -975,6 +975,11 @@ pub enum ToolSurfaceName {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolRow {
     pub id: String,
+    /// Tools M006: the provider-facing tool and the action inside it.
+    pub wire: String,
+    #[serde(default)]
+    #[schemars(required)]
+    pub action: Option<String>,
     pub name: String,
     pub description: String,
     pub category: ToolCategoryName,
@@ -1127,12 +1132,23 @@ pub struct McpServerPatch {
     pub enabled: Option<bool>,
 }
 
+/// Tools M005: the measured size of the tool surface a new chat would send,
+/// beside the budget it is a goal for. Byte counts cross the contract as
+/// numbers because that is how the rest of the payload reports counts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ToolSurfaceBudget {
+    pub definition_bytes: f64,
+    pub soft_bytes: f64,
+    pub hard_bytes: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolList {
     pub tools: Vec<ToolRow>,
     pub effective: f64,
     pub overrides: f64,
     pub mcp: McpPayload,
+    pub surface: ToolSurfaceBudget,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

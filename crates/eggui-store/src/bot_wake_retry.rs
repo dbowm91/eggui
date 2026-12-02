@@ -23,7 +23,15 @@ pub fn retryable_wake_error(code: &str) -> Option<bool> {
         | "missing_secret"
         | "provider_unauthorized"
         | "provider_forbidden"
-        | "provider_response_too_large" => Some(false),
+        | "provider_response_too_large"
+        // Tools M005: a request-shape failure is terminal. Retrying a surface
+        // that cannot be expressed would spend the daily allowance proving it.
+        | "invalid_model"
+        | "invalid_messages"
+        | "invalid_tool_definition"
+        | "tool_surface_too_large"
+        | "request_too_large"
+        | "invalid_request_options" => Some(false),
         _ => None,
     }
 }
@@ -67,6 +75,12 @@ mod tests {
             ("provider_unauthorized", Some(false)),
             ("provider_forbidden", Some(false)),
             ("provider_response_too_large", Some(false)),
+            ("invalid_model", Some(false)),
+            ("invalid_messages", Some(false)),
+            ("invalid_tool_definition", Some(false)),
+            ("tool_surface_too_large", Some(false)),
+            ("request_too_large", Some(false)),
+            ("invalid_request_options", Some(false)),
         ];
         for (code, expected) in cases {
             assert_eq!(retryable_wake_error(code), expected, "{code}");
