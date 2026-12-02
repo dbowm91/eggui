@@ -73,6 +73,39 @@ A family entry covers dynamically discovered tools by name prefix
 family toggle governs every tool in the family. A family entry never has a static
 definition, so the completeness test skips it but still asserts its prefix.
 
+## Wire tools
+
+The provider-facing shape is a **wire tool**, not a catalog entry. Every entry
+carries `wire` (the name the provider sees) and `action` (its name inside that
+wire, empty when the entry is its own tool, in which case `wire` equals its id).
+A wire with two or more actions is advertised once: one definition whose parameters
+are `action` — a string enum of that run's enabled actions — plus the union of the
+actions' parameters, with `required: ["action"]` and
+`additionalProperties: false`.
+
+Seven wires carry the families that share a transport: `browser` (9 actions),
+`workspace` (6), `agent_capabilities` (4), `bot` (3), `agent_lifecycle` (3),
+`agent_messages` (3) and `agent_budget` (2). `manage_agent`, `manage_subagent`
+and `bot_check` stay their own tools: the first two already declare an `action`
+parameter of their own, and the third's `name` means a check name with its own
+bound.
+
+The merge is a change of spelling, never of capability. Every entry keeps its id,
+its `tool.<id>.enabled` key, its handler, execution class, budget class,
+requirements, surface mask and default. The merged schema is a **superset** of each
+action's parameters — type and enum unions, the loosest bound wins, a bound only
+one side declares is dropped — because the handler stays authoritative for that
+action's required fields and bounds. A missing or mistyped action field is
+therefore a tool result in the handler's vocabulary, not a run failure.
+
+Dispatch resolves `(wire, action)` back to one catalog id before the guard and
+before any handler, and strips `action` from the arguments. Two refusals follow:
+a disabled action keeps `tool_disabled` and names the action and the ones still
+available, and an action the wire does not declare — including a missing one — is
+`tool_action_unknown`, lists the valid actions, and reaches no handler. The
+invariant is the mapping, not the spelling: every catalog entry maps to exactly one
+`(wire, action)` pair, and every wire's enum is exactly its run's enabled actions.
+
 ## Execution classes
 
 Every catalog entry carries an execution class (`Exclusive` by default or
@@ -116,6 +149,36 @@ The page links to the coarse control instead of duplicating it.
 The resolved set is stored in the run's `ToolRunState` and is logged once at
 `debug` (ids only). No event is added. A settings change during a run cannot
 alter that run's schema; the next run resolves a new set.
+
+## The surface budget
+
+A definition is paid on every provider request, not once per run: the round rebuilds
+its tool array per round, so a twenty-round run pays for its whole surface twenty
+times. The surface is therefore measured, and a count is not a gate.
+
+- **Soft goal — `TOOL_SURFACE_SOFT_BUDGET_BYTES`, 96 KiB.** Derived from the
+  measurement, never picked: on 2026-12-02 the maximum default surface — every hard
+  fact true, no owner override, no plugin and no MCP definition — measured 27
+  definitions and 30,147 serialized bytes after the wire merge (50 and 38,020 before
+  it). Over the goal a run **still runs** and records one `tool_activity` for the
+  run, naming the count, the bytes and the budget. Nothing is trimmed, because a
+  trim is silent capability loss.
+- **Hard ceiling — `MAX_TOOL_SURFACE_BYTES`, 512 KiB**, derived as
+  `MAX_CHAT_REQUEST_BYTES / 2`. It is the only size stop, and it is applied before
+  the provider request is built, so an over-ceiling surface produces no partial
+  stream and no orphan wake. Its message names the measured bytes, the ceiling and
+  the three largest definitions.
+- **Exposure is never a connection failure.** `validate_chat_request` returns
+  `tool_surface_too_large`, `request_too_large`, `invalid_tool_definition` (with
+  the offending tool's name), `invalid_model`, `invalid_messages` or
+  `invalid_request_options`; `invalid_connection` is reserved for a connection
+  profile that cannot be used. The five exposure codes M005 added are terminal in
+  the wake retry table, and `tool_surface_too_large` is reported by the sidebar's
+  newest-wake query, so a misbinding cannot be retried into silence.
+- **The page reports it.** Settings → Tools shows the measured surface against the
+  goal for a new chat (`Tool definitions: <measured> of a <goal> goal`; this
+  install's default new chat reads 11 KiB) — with an over-goal state that says the
+  run still proceeds.
 
 ## Disabled and unavailable
 

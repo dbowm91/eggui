@@ -1,8 +1,11 @@
 # Tools M007 — Progressive tool exposure behind a discovery tool
 
-Status: **blocked** (2026-12-02) on [Tools M006](006-consolidate-tool-families.md) closing and on
-an ADR that is **not written**; planning only, nothing here is implemented. No database schema, no
-migration, no export change. Repository baseline `db51f89` (schema 61). Preserve it.
+Status: **blocked** (2026-12-02): [Tools M006](006-consolidate-tool-families.md) is
+closed, but the ADR §2 requires is written and **not accepted** — it is
+[ADR-0038](../../adrs/ADR-0038-progressive-tool-exposure.md), status proposed, awaiting the
+owner's decision. Planning only, nothing here is implemented, and §13's first stop
+condition applies until that acceptance. No database schema, no migration, no export
+change. Repository baseline `db51f89` (schema 61).
 
 Companion plans: [Tools M005](005-tool-surface-budget-and-legible-validation.md) (the budget this
 plan advertises inside), [Tools M006](006-consolidate-tool-families.md) (the wire names this plan

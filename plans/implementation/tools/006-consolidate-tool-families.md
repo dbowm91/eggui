@@ -1,8 +1,11 @@
 # Tools M006 — Consolidate the browser, workspace, bot and agent/team families behind action schemas
 
-Status: **blocked** (2026-12-02) on [Tools M005](005-tool-surface-budget-and-legible-validation.md)
-closing; planning only, nothing here is implemented. No database schema, no migration, no export
-change. Repository baseline `db51f89` (schema 61). Preserve it.
+Status: **closed** (2026-12-02): implemented and committed at `14bdef5`, with
+[Tools M005](005-tool-surface-budget-and-legible-validation.md) on the same commit. No
+database schema, no migration, no export change. Repository baseline `db51f89`
+(schema 61). Evidence: [closure record](../../closure/tools/006-status.md) — the
+delivered counts are 30 entries into 7 wires plus 3 standalone rather than 33 into 7,
+and the live A/B token comparison is `NOT MET` with its method stated.
 
 Companion plans: [Tools M005](005-tool-surface-budget-and-legible-validation.md) (hard on this
 plan), [Tools M007](007-progressive-tool-exposure.md) (hard on this plan and on an ADR).

@@ -164,6 +164,37 @@ All three are now written as plans in `plans/implementation/tools/`:
 an ADR that is not written. Writing a plan authorizes nothing: this note and those plans change
 no code.
 
+## Delivered (2026-12-02)
+
+The milestones this note proposed are planned, and two of them are implemented and
+committed at `14bdef5` (schema unchanged, no migration):
+
+| Milestone | Status | What landed |
+|---|---|---|
+| Tools M005 | closed | The `tools.len() > 32` guard is deleted. The serialized array is measured instead: a soft goal of 96 KiB that a run may exceed while recording one activity, and a hard ceiling of 512 KiB (`MAX_CHAT_REQUEST_BYTES / 2`) refused before the request is built. `ProviderError` splits into six request-shape codes beside `InvalidProfile`, so `invalid_connection` means a connection again. |
+| Tools M006 | closed | 30 of the 33 mergeable entries became 7 wire tools — `browser`, `workspace`, `agent_capabilities`, `bot`, `agent_lifecycle`, `agent_messages`, `agent_budget` — and `manage_agent`, `manage_subagent` and `bot_check` stayed standalone. |
+| Tools M007 | blocked | [ADR-0038](../adrs/ADR-0038-progressive-tool-exposure.md) is written and **proposed**, awaiting the owner's acceptance. |
+
+The measured maximum default surface (every hard fact true, no owner override, no
+plugin or MCP definition), with M005's instrumentation:
+
+| | Definitions | Serialized bytes |
+|---|---|---|
+| Before M006 | 50 | 38,020 |
+| After M006 | 27 | 30,147 |
+
+Option B's estimate ("could land near 25") was close for the catalog and wrong about
+the install: the merge removed 23 definitions from the catalog's surface, while
+owner-added plugin and MCP definitions remain unbounded in sum. That is why option C
+is still the only shape that scales to them.
+
+Two claims above are now historical and describe the tree before this work:
+measurement 6's guard (`openai.rs:1037`) no longer exists, and F4's single
+`InvalidProfile` code is now six. The token A/B that option B asked for was **not**
+run — it needs the owner's credentials — so model compliance with action enums
+remains unmeasured, and [M006's closure record](../closure/tools/006-status.md) says
+so.
+
 ## What this does not change
 
 The security model. Surface masks, hard requirements, capability grants, MCP approval

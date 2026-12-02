@@ -1,7 +1,10 @@
 # Tools M005 — A measured tool-surface budget, and validation that names its cause
 
-Status: **ready** (2026-12-02), planning only; nothing here is implemented. No schema,
-no migration, no export change. Repository baseline `db51f89` (schema 61). Preserve it.
+Status: **closed** (2026-12-02): implemented and committed at `14bdef5`, with
+[Tools M006](006-consolidate-tool-families.md) on the same commit because their files
+overlap. No schema, no migration, no export change. Repository baseline `db51f89`
+(schema 61). Evidence: [closure record](../../closure/tools/005-status.md), where
+acceptance 1's live half and acceptance 3's activity test are recorded as gaps.
 
 Companion plans: [Tools M006](006-consolidate-tool-families.md) (hard on this plan),
 [Tools M007](007-progressive-tool-exposure.md) (hard on M006 and an ADR).

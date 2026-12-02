@@ -57,7 +57,9 @@ Invariants:
 - A disabled tool is absent from the schema and refused at dispatch
   (`tool_disabled`).
 - A run resolves its tool set once at start; a settings change applies to the
-  next run.
+  next run. (M007's proposed [ADR-0038](../adrs/ADR-0038-progressive-tool-exposure.md)
+  would replace the first clause with "authorizes once, advertises progressively";
+  until that is accepted, this is the rule.)
 - Bot capability grants (ADR-0020) are evaluated before the catalog; the catalog
   can only subtract.
 - MCP tools resolve as "allowlist enables, catalog disables"; the two layers
@@ -108,20 +110,35 @@ contradicts: the `## Execution classes` section does exist at
 `architecture/tools.md:76-87`, and the two cut styles were not unified. See
 [the M004 plan](../implementation/tools/004-fetch-payload-disclosure-and-record-truth.md).
 
-**Planned, 2026-12-02 (plans written; implementation not authorized).** A review of the
-provider request guard ([note](../research/2026-12-02-tool-surface-budget-and-discovery.md)) found that the
-32-definition ceiling in `validate_chat_request` predates the catalog, that a bot's
-default surface (35 definitions) already exceeds it, and that plugin and MCP
-definitions are appended after resolution and never counted, so owner-added tools can
-reproduce the failure on any surface. It proposes three milestones: **M005**, a
-legible validation split with a definition budget instead of the count and a run-level
-recovery rule; **M006**, consolidation of the browser, workspace, bot and agent/team
-families behind action schemas; and **M007**, progressive exposure behind a discovery
-meta-tool, which needs an ADR. All three are written:
-[M005](../implementation/tools/005-tool-surface-budget-and-legible-validation.md) (**ready** —
-no hard dependency), [M006](../implementation/tools/006-consolidate-tool-families.md) (**blocked**
-on M005), and [M007](../implementation/tools/007-progressive-tool-exposure.md) (**blocked** on
-M006 and on the ADR, which is not written and is not an implementer work package).
+**M005 — A measured tool-surface budget and validation that names its cause**
+(corrective; **closed** 2026-12-02 at `14bdef5`; no schema). The 32-definition count
+guard in `validate_chat_request` is deleted — the guard that ended every Eggbot run at
+sequence 1 and reported it as `invalid_connection`. The surface is measured instead: a
+soft goal of 96 KiB, derived from the measurement rather than picked, which a run may
+exceed while recording one activity, and a hard array ceiling of 512 KiB derived from
+the existing request bound, refused before the provider request is built and naming the
+three largest definitions. `ProviderError` splits into six request-shape codes beside
+the untouched `InvalidProfile`, so an exposure failure is no longer reported, retried
+and hidden as a connection failure. See [the M005 plan](../implementation/tools/005-tool-surface-budget-and-legible-validation.md)
+and [the closure record](../closure/tools/005-status.md).
+
+**M006 — Consolidate the families behind action schemas** (capability; **closed**
+2026-12-02 at `14bdef5`; no schema). Thirty of the 33 entries that share a transport
+become seven wire tools — `browser`, `workspace`, `agent_capabilities`, `bot`,
+`agent_lifecycle`, `agent_messages`, `agent_budget`; `manage_agent`,
+`manage_subagent` and `bot_check` stay their own tools because their own
+`action`/`name` parameters collide with the discriminator. Every entry keeps its id,
+settings key, handler, execution class, budget class, requirements, surfaces and
+default, and the maximum default surface falls from 50 definitions and 38,020 bytes to
+27 and 30,147. See [the M006 plan](../implementation/tools/006-consolidate-tool-families.md)
+and [the closure record](../closure/tools/006-status.md).
+
+**M007 — Progressive exposure behind a discovery tool** (capability; **blocked**). A run
+authorizes once and advertises progressively: a core set plus `tool_search`, with any
+other authorized definition arriving after a discovery. It replaces the invariant
+ADR-0024 decision 5 records, so it cannot start before a superseding ADR is accepted;
+that ADR is written as [ADR-0038](../adrs/ADR-0038-progressive-tool-exposure.md) and is
+**proposed**, awaiting the owner's acceptance. See [the M007 plan](../implementation/tools/007-progressive-tool-exposure.md).
 
 **Future (not authorized).** Per-conversation tool policy, per-tool approval
 prompts for high-impact tools, tool usage analytics, user-defined static tools,
