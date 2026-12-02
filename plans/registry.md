@@ -9,7 +9,7 @@ Implementation note (2026-11-24, schema 54): Memory M015–M021 are implemented 
 Audit note (2026-12-01, schema 60; implemented 2026-12-02 at schema 61): a read-only
 audit of the bot memory system, delegated handoff and overall tool use produced one
 [research note](research/2026-12-01-bot-memory-delegation-and-tool-use-audit.md) and five
-plans, all now implemented in the uncommitted working tree with their closure records.
+plans, all now implemented and committed at `242aaba` with their closure records.
 [Tools M002](implementation/tools/002-tool-result-integrity.md) makes every shortened tool
 payload disclose the cut, including the deep-research result the plan's call-site list
 missed. [Tools M003](implementation/tools/003-concurrent-tool-execution.md) replaces the
@@ -31,7 +31,7 @@ synchronous delegation join was deliberately not planned because it needs an ADR
 Visual audit note (2026-12-01, schema 60): an owner-reported pass over the web chrome
 produced one [research
 note](research/2026-12-01-web-chrome-and-page-layout-defects.md) and one plan,
-implemented 2026-12-02 in the uncommitted working tree (commit pending).
+implemented 2026-12-02 and committed at `242aaba`.
 [Chat M011](implementation/chat/011-workspace-chrome-and-page-layout.md)
 removes the chat header's secondary line, which duplicates the composer's model picker
 and the project settings' memory mode and is the only host of the branch control — one
@@ -46,7 +46,7 @@ work.
 
 Settings tabs (2026-12-01, schema 60): an owner-reported pass over the crowded Settings
 page produced one [research note](research/2026-12-01-settings-page-audit.md) and one plan,
-implemented 2026-12-02 in the uncommitted working tree (commit pending).
+implemented 2026-12-02 and committed at `242aaba`.
 [Chat M012](implementation/chat/012-settings-as-tabbed-sections.md) splits the page — one
 1,401-line component rendering 13 sections, 38 control rows and 42 settings fields — into
 seven routed tabs with one panel in the DOM at a time: General, Search & research, Tools &
@@ -75,8 +75,9 @@ that pass: the plans are the deliverable, and a record defect is folded into the
 code-bearing plan of the same subsystem rather than given a plan of its own. Two
 items were the owner's. The Tools & extensions presentation shape (M014) was
 decided on 2026-12-03 — a filter-first presentation — and is recorded in that plan;
-the remaining owner item is whether the uncommitted working tree is committed, which
-`plans/003-planning-process.md` §5 requires for a reproducible closure.
+the remaining owner item was whether the working tree is committed, which
+`plans/003-planning-process.md` §5 requires for a reproducible closure. The owner
+authorised that commit on 2026-12-02, and it landed with Chat M018 and Chat M019.
 
 Since that planning pass, M014 has been implemented (2026-12-04): the filter-first
 catalog took the Tools & extensions tab from 9,396 to 2,514 pixels against the 2,400
@@ -97,6 +98,32 @@ instead of KiB, and no web-search icon in the composer (the Settings master swit
 the Instructions-panel checkbox stay). Committed at `f1f9e32`. No schema, no API,
 no event, no export change.
 See its [closure record](closure/chat/017-status.md).
+[Chat M018](implementation/chat/018-context-dial-browser-contract.md) is **closed**:
+the owner's 2026-12-02 instruction — run the full browser suite and resolve the
+failing `foundation.spec.ts` context-dial assertion — is met. The browser suite and
+the unit suite had two different contracts for the same control; the unit suite was
+right, and the browser test now asserts no dial before the server has measured the
+context and a token dial after it, with every original guard kept. The same test's
+stale Settings-tab locator, left behind by the M012 tab split, is corrected too. The
+full suite's real failure set is recorded and triaged in the closure record. No
+product file changed, no schema, no API, no event, no export change. The spec change
+is committed with this milestone.
+See its [closure record](closure/chat/018-status.md).
+[Chat M019](implementation/chat/019-settings-mobile-viewing.md) is **closed**: the
+owner's 2026-12-02 request to optimize for mobile viewing, scoped by the owner to the
+Settings defects only. A measured audit of every route at 390 pixels found the
+application sound apart from the Settings page, where the selected tab was off-screen
+on five of the seven deep links, the coding image's unbreakable digest was clipped
+mid-glyph by an `overflow: hidden` ancestor, and a check-row's hint ran into its label.
+All three are fixed with one `scrollIntoView` effect, `overflow-wrap: anywhere` on a
+settings row's `code`, and `display: block` on a check-row's hint. The new 390-pixel
+gate over all seven tabs is proven to fail without the fix, and the desktop layout is
+unchanged. The aggregate browser suite's real result is recorded and triaged — 195
+passed, 7 failed, 1 skipped and 3 did not run of 206 — and none of the failures is
+caused by this milestone. No schema, no API, no event, no export change. The
+implementation is committed with this milestone; the commit hash is cited by the
+follow-up citation commit.
+See its [closure record](closure/chat/019-status.md).
 
 Canonical direction: [spec](000-long-term-specification.md) · [terms](001-terminology-and-domain-model.md) · [roadmap](002-long-term-roadmap.md) · [process](003-planning-process.md). Architecture: [ADR-0001](adrs/ADR-0001-local-first-rust-server-and-compiled-web-ui.md), [ADR-0002](adrs/ADR-0002-narrow-eggsearch-tool-loop.md), [ADR-0003](adrs/ADR-0003-frontend-design-system-and-accessible-primitives.md), [ADR-0004](adrs/ADR-0004-web-search-default-on.md), [ADR-0005](adrs/ADR-0005-expanded-search-budget-and-deep-research.md), [ADR-0006](adrs/ADR-0006-perspective-fanout-and-evidence-cards-for-deep-research.md), [ADR-0007](adrs/ADR-0007-academic-deep-research-pdf-reports.md), [ADR-0008](adrs/ADR-0008-owner-controlled-scoped-memory-and-incognito.md), [ADR-0009](adrs/ADR-0009-adaptive-web-search-budgets-and-search-subagent.md), [ADR-0010](adrs/ADR-0010-in-chat-charts-widgets-and-plugins.md), [ADR-0011](adrs/ADR-0011-incognito-means-memory-off.md), [ADR-0012](adrs/ADR-0012-project-identity-and-project-instructions.md), [ADR-0013](adrs/ADR-0013-exhaustive-deep-research.md), [ADR-0014](adrs/ADR-0014-local-document-ingestion-and-file-tools.md), [ADR-0015](adrs/ADR-0015-owner-scheduled-tasks-and-notifications.md), [ADR-0016](adrs/ADR-0016-local-asset-library.md), [ADR-0017](adrs/ADR-0017-local-coding-workspaces-and-codegg-delegation.md), [ADR-0018](adrs/ADR-0018-own-vm-runtime-helper.md), [ADR-0019](adrs/ADR-0019-owner-bots-autonomous-wakes-and-budgets.md), [ADR-0020](adrs/ADR-0020-owner-bot-capability-grants.md) (accepted 2026-11-14), [ADR-0021](adrs/ADR-0021-granular-workspace-tools.md) (accepted 2026-11-16), [ADR-0022](adrs/ADR-0022-browser-automation-boundary.md) (accepted 2026-11-17), [ADR-0023](adrs/ADR-0023-general-mcp-client.md) (accepted 2026-11-16), [ADR-0024](adrs/ADR-0024-owner-tool-catalog.md) (accepted 2026-11-16), [ADR-0025](adrs/ADR-0025-agent-hierarchy-slot-budgets-and-delegated-work.md) (accepted 2026-11-19), [ADR-0026](adrs/ADR-0026-permissive-access-and-mcp-trust.md) (accepted 2026-11-19), [ADR-0027](adrs/ADR-0027-agent-memory-retention-and-autonomous-writes.md) (accepted 2026-11-19), [ADR-0028](adrs/ADR-0028-portable-export-format-8.md) (accepted 2026-11-19), [ADR-0029](adrs/ADR-0029-local-frontend-client-contract.md) (accepted 2026-11-21). Proposed, not accepted: [ADR-0030](adrs/ADR-0030-harness-local-embedding-runtime.md) (2026-11-22). It does not amend ADR-0027, does not authorize a dependency or a model download, and does not clear the M004 gate. [ADR-0032](adrs/ADR-0032-autonomous-context-continuity-and-background-dreams.md) is accepted on 2026-11-29 for autonomous context continuity and background dream isolation. [ADR-0033](adrs/ADR-0033-portable-export-format-11.md) is accepted on 2026-11-30 for portable format 11 (summaries and archived prefixes); it authorizes Local Ops M002. [ADR-0034](adrs/ADR-0034-summary-watermark-owns-the-archive-boundary.md) is **accepted** on 2026-11-30 by owner direction: the summary watermark owns the archive boundary and exactly one writer may move it. It authorizes [Bots M020](implementation/bots/020-archive-boundary-ownership-and-repair.md). [ADR-0035](adrs/ADR-0035-summary-writer-ownership.md) is **accepted** on 2026-11-30 by owner direction: the compaction owns the conversation summary row and the extraction seeds an unclaimed branch instead of overwriting it. It authorizes [Bots M021](implementation/bots/021-summary-writer-ownership.md), which follows Bots M020. [ADR-0036](adrs/ADR-0036-delegated-agent-budgets-tools-and-workspaces.md) is **accepted** on 2026-11-30 by owner direction: a delegated budget is a share of the parent remaining allowance with a floor, every agent knows its own budget and can ask upward, tool access inherits from the parent by default and escalates through `tool:` grants, and a delegated agent gets its own workspace, while the owner-facing tools stay root-only. It authorizes [A009](implementation/autonomy/009-delegation-budgets.md), [A010](implementation/autonomy/010-tool-access-and-capability-escalation.md), [A011](implementation/autonomy/011-agent-workspaces.md), [Bots M022](implementation/bots/022-orchestrator-steering.md) and [Bots M023](implementation/bots/023-wake-supervision-and-failure-legibility.md); all five are closed with their closure records. [ADR-0037](adrs/ADR-0037-eggsearch-0-4-5-canonical-fetch-and-model-facing-knowledge-brief.md) is **accepted** on 2026-12-01 by owner direction: Eggsearch 0.4.5 is supported by capability rather than tool name, `fetch` is the canonical read with a legacy-name fallback, and `knowledge_brief` becomes a model-facing tool on chat, scheduled, bot and agent surfaces while deep research keeps its two-function loop. It authorizes [Integration M016](implementation/integration/016-eggsearch-0-4-5-canonical-tool-surface.md) (closed) and [Integration M017](implementation/integration/017-model-facing-knowledge-brief.md) (closed), each with its closure record.
 
@@ -251,6 +278,9 @@ Memory M004/semantic retrieval is not authorized. Memory M007 measured the parap
 | [Library M001](implementation/library/001-asset-capture-and-library.md) | [closure record](closure/library/001-status.md); schema 20, capture/backfill/reference-safety/browser evidence |
 | [Scheduled Tasks M001](implementation/scheduled-tasks/001-schedules-background-runs-and-notifications.md) | [closure record](closure/scheduled-tasks/001-status.md); schema 19, scheduler/restart/tool/browser evidence |
 | [Attachments M002](implementation/attachments/002-attachment-upload-and-capabilities.md) | [closure record](closure/attachments/002-status.md); schema 18, 25 MiB envelope, capability precedence, storage/GC |
+| [Chat M019 — Settings on a phone](implementation/chat/019-settings-mobile-viewing.md) | [closure record](closure/chat/019-status.md); no schema, the selected tab is visible on all seven tabs at 390 pixels, the coding digest wraps instead of being clipped, a check-row's hint sits on its own line, the 390-pixel gate is proven to fail without the fix, the desktop layout is unchanged, the aggregate suite's failure set is recorded and triaged, and the implementation is committed with this milestone |
+| [Chat M018 — The context dial's browser contract](implementation/chat/018-context-dial-browser-contract.md) | [closure record](closure/chat/018-status.md); no schema and no product change, the browser test now asserts the contract `composer-context.test.ts` pins — no dial before a measurement, a token dial after one — the stale Settings-tab locator in the same test is corrected, the full browser suite's real failure set is recorded and triaged, and the spec change is committed with this milestone |
+| [Chat M017 — Chat workspace density and the token dial](implementation/chat/017-chat-workspace-density-and-token-dial.md) | [closure record](closure/chat/017-status.md); no schema, one 32-pixel band with 0 overlap, a 78-pixel composer with a 32-pixel up-arrow send button, a token dial, and no web-search icon in the composer; closed at `f1f9e32` |
 | [Chat M016 — The Tools & extensions tab's extension blocks](implementation/chat/016-tools-tab-extension-blocks.md) | [closure record](closure/chat/016-status.md); no schema, the Browser, Plugins and MCP blocks moved behind one extensions list with live summaries, the Tools & extensions tab measured 644 pixels against the 2,400 ceiling, every control stayed attached, and the three children's own internals were untouched. M014's acceptance item 2 and M012's acceptance item 4 are met |
 | [Chat M014 — The Tools & extensions tab presentation](implementation/chat/014-tools-extensions-tab-presentation.md) | [closure record](closure/chat/014-status.md); no schema, the filter-first catalog took the tab from 9,396 to 2,514 pixels and its residual was closed by M016 |
 | [Chat M012 — Settings as tabbed sections](implementation/chat/012-settings-as-tabbed-sections.md) | [closure record](closure/chat/012-status.md); no schema, seven routed tabs preserving all 38 control rows, and the Tools & extensions tab fits the three-viewport panel ceiling |

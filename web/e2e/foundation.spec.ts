@@ -376,6 +376,9 @@ test('conversation and run APIs persist empty history and stable cursor state', 
 });
 
 test('chat streams durable events, reports provider errors, and explicitly stops upstream work', async ({ page, request }) => {
+  // This test walks the whole chat journey: four provider runs, an export and
+  // import round trip, a project, an archive, a stopped response and a delete.
+  // It completes in roughly 20 seconds against the fixture provider.
   test.setTimeout(180_000);
   await request.post(`${mockProviderOrigin}/__test/reset`);
   await mkdir(milestoneEvidence, { recursive: true });
@@ -392,18 +395,29 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   const seedPrompt = `Please stream a response ${Date.now()} <img src=x onerror=alert(1)>`;
 
   await page.goto('/');
+  // The client fetches the conversation context when it selects the chat, and
+  // the dial only exists once the server has measured the context. The browser
+  // therefore has to wait for that fetch before it can claim the dial is
+  // absent, and it waits for this conversation's own fetch.
+  const contextRequests: string[] = [];
+  page.on('request', request => {
+    if (/\/api\/v1\/conversations\/[^/]+\/context/.test(request.url())) contextRequests.push(request.url());
+  });
   const conversationId = await newChat(page);
+  await expect.poll(() => contextRequests.filter(url => url.includes(conversationId)).length, { timeout: 15_000 }).toBeGreaterThan(0);
   await chooseModel(page, connection.name, 'fixture-model');
   const eggsearch = await (await request.get('/api/v1/integrations/eggsearch')).json();
   expect(eggsearch.enabled, eggsearch.configuration_error).toBe(true);
 
   await expect(page.locator('.composer-hint')).toHaveCount(0);
-  const contextOrb = page.getByRole('button', { name: /Context usage:/ });
-  await expect(contextOrb).toBeVisible();
-  await contextOrb.hover();
-  await expect(page.getByRole('tooltip')).toContainText(/tokens/);
-  await expect(page.getByRole('tooltip')).not.toContainText(/KiB/);
-  await page.mouse.move(0, 0);
+  // A brand-new chat has no measurement yet, so the server answers
+  // "unavailable" and the composer must show no dial at all. Waiting for the
+  // fetch and letting it settle keeps the absence from passing vacuously.
+  const conversationContext = await (await request.get(`/api/v1/conversations/${conversationId}/context`)).json() as { source: string };
+  expect(conversationContext.source).toBe('unavailable');
+  await expect(page.getByRole('button', { name: /Context usage:/ })).toHaveCount(0);
+  await page.waitForTimeout(500);
+  await expect(page.getByRole('button', { name: /Context usage:/ })).toHaveCount(0);
   const conversationTrigger = page.getByRole('button', { name: 'Conversation actions' });
   await conversationTrigger.click();
   await expectMenuAligned(page, conversationTrigger);
@@ -447,6 +461,21 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await expect(page.locator('.message img')).toHaveCount(0);
   await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 15_000 });
   await expect(page.locator('.message-list')).toContainText('streamed fixture', { timeout: 10_000 });
+  // The run measured the context, so the dial exists now, and it speaks tokens.
+  const contextOrb = page.getByRole('button', { name: /Context usage:/ });
+  await expect(contextOrb).toBeVisible({ timeout: 20_000 });
+  const contextName = (await contextOrb.getAttribute('aria-label')) ?? '';
+  expect(contextName).toMatch(/^Context usage: [0-9.]+[kM]? \/ [0-9.]+[kM]? tokens$/);
+  expect(contextName).not.toContain('KiB');
+  const contextVisible = ((await contextOrb.textContent()) ?? '').trim();
+  expect(contextVisible).not.toBe('');
+  expect(contextVisible).not.toContain('KiB');
+  expect(contextName).toContain(contextVisible);
+  await contextOrb.hover();
+  await expect(page.getByRole('tooltip')).toContainText(/tokens/);
+  await expect(page.getByRole('tooltip')).not.toContainText(/KiB/);
+  await page.mouse.move(0, 0);
+  await page.waitForTimeout(300);
   await page.screenshot({ path: resolve(milestoneEvidence, 'chat-desktop.png'), fullPage: true });
   await expect(page.locator('.attachment-link')).toContainText('private-note.txt');
   expect((await request.delete(`/api/v1/attachments/${pendingAttachment}`, { headers: { Origin: origin } })).status()).toBe(409);
@@ -540,7 +569,10 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await page.screenshot({ path: resolve(milestoneEvidence, 'rich-mobile.png'), fullPage: true });
   const jumpToLatest = page.getByRole('button', { name: 'Jump to latest' });
   if (await jumpToLatest.count()) {
-    await jumpToLatest.click();
+    // The affordance is re-mounted while the page settles after the full-page
+    // capture, so dispatch the click the way the model picker helper does
+    // rather than wait for a hit target that keeps moving.
+    await jumpToLatest.dispatchEvent('click');
     await expect(jumpToLatest).toHaveCount(0);
   } else {
     await page.locator('.message-list').evaluate(element => { element.scrollTop = element.scrollHeight; });
@@ -606,6 +638,11 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await openProfileMenu(page);
   await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible();
+  // The Settings page is split into routed tabs, and the export and import
+  // controls live on "Data & schedule". The old locator looked for them on
+  // the default General tab, where they are not in the DOM at all.
+  await page.getByRole('tab', { name: 'Data & schedule' }).click();
+  await expect(page.getByRole('tabpanel', { name: 'Data & schedule' })).toBeVisible();
   const [download] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: 'Export JSON' }).click()]);
   expect(download.suggestedFilename()).toMatch(/^eggui-export-.*\.json$/);
   await page.locator('#import-file').setInputFiles({ name: 'roundtrip.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(exported)) });

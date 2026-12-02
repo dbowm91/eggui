@@ -13,6 +13,16 @@
     errors?: Partial<Record<SettingsTabId, string>>;
   } = $props();
 
+  // Chat M019: the strip is a 766-pixel row of seven tabs in a 358-pixel
+  // window, so the selected tab can sit outside the viewport on a deep link.
+  // Bring it into the strip's visible range without moving the page itself:
+  // 'nearest' on the block axis keeps the page where the owner left it.
+  $effect(() => {
+    const selected = document.getElementById('settings-tab-' + active);
+    // The optional call matches LibraryPage: jsdom has no scrollIntoView.
+    selected?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  });
+
   function onTabKeydown(event: KeyboardEvent) {
     const current = (event.target as HTMLElement).dataset.tab as SettingsTabId | undefined;
     const index = tabs.findIndex(tab => tab.id === current);

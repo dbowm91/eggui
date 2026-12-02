@@ -798,6 +798,16 @@ body.sidebar-resizing::after {
   accent-color: var(--accent);
 }
 
+/* Chat M019: a check-row's hint is a nested inline span, so it runs into the
+   label's text with no space and no break ("Allow coding in chatThe model
+   builds..."). Putting it on its own line separates the two at every width.
+   This matches .dialog-option-help, which already does the same for the
+   confirm dialog's option help. */
+.check-row .hint {
+  display: block;
+  margin-top: 2px;
+}
+
 .inline-actions {
   display: flex;
   align-items: center;
@@ -4796,6 +4806,15 @@ textarea.widget-input {
   color: var(--muted);
   font-size: 13px;
   line-height: 1.5;
+}
+
+/* Chat M019: a long token such as the coding image's sha256 digest is one
+   unbreakable word. Left alone it sizes its grid track to its own width, the
+   card grows past a narrow viewport, and the overflow is clipped rather than
+   scrollable. 'anywhere' lets the token break, and unlike 'break-word' it
+   also shrinks the min-content width the track is sized from. */
+.settings-row code {
+  overflow-wrap: anywhere;
 }
 
 .segmented {

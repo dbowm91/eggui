@@ -101,7 +101,7 @@ cd web && EGGUI_E2E_PORT=4300 EGGUI_MOCK_PROVIDER_PORT=4301 EGGUI_WIDGET_PORT=43
 | Build | `npm --prefix web run build` | ok — built in 5.80 s, and rebuilt in 6.44 s on the final tree with the same result |
 | Browser (this milestone) | `npx playwright test e2e/chat-m017.spec.ts` on ports 4300/4301/4302/4303 | **6 passed** |
 | Browser (sidebar, regression) | `npx playwright test e2e/chat-m017.spec.ts e2e/sidebar.spec.ts` on ports 4280/4281/4282/4283 | 13 passed, **1 failed**, 1 not run — the failure was this milestone's own dial test, before it was corrected to send a turn first; the corrected suite is the 6/6 run above, and `sidebar.spec.ts`'s nine tests passed in the combined run |
-| Browser (foundation, filtered) | `npx playwright test e2e/foundation.spec.ts -g "chat streams durable events"` on ports 4288/4289/4290/4291 | **1 failed** — the pre-existing failure described in [Known limits](#known-limits) |
+| Browser (foundation, filtered) | `npx playwright test e2e/foundation.spec.ts -g "chat streams durable events"` on ports 4288/4289/4290/4291 | **1 failed** — the pre-existing failure described in [Known limits](#known-limits). **Resolved by Chat M018**, which ran this test to the end on 2026-12-02 in 17.5 s |
 
 ## Screenshots
 
@@ -182,26 +182,25 @@ the verification only read the running instance.
 
 ## Known limits
 
-- **The aggregate e2e suite was not re-run.** This milestone's gate, the sidebar suite
-  and one filtered foundation test were run. The suite-wide result is therefore
-  unknown, and no claim is made about it.
+- **The aggregate e2e suite was not re-run for this milestone.** This milestone's
+  gate, the sidebar suite and one filtered foundation test were run here, so the
+  suite-wide result was unknown at this milestone's close. It was run afterwards, on
+  2026-12-02, under [Chat M018](../../implementation/chat/018-context-dial-browser-contract.md);
+  its result is recorded in [M018's closure record](../../closure/chat/018-status.md).
 - **`foundation.spec.ts` "chat streams durable events, reports provider errors, and
-  explicitly stops upstream work" still fails, and it now fails for a more precise
-  reason.** `016-status.md` recorded its cause as the orb's accessible name ("expects
-  a button named 'Context usage:'; the composer renders 'Assembled context:'"). The
-  name is fixed. The remaining failure is that the dial **does not exist yet at that
-  point in that test's flow**: the server reports the context as
+  explicitly stops upstream work" no longer fails — resolved by Chat M018.** The
+  cause recorded here was right, and it stays on the record: the dial **does not
+  exist yet at that point in that test's flow**. The server reports the context as
   `source: "unavailable"` until a run has measured it, and the dial is rendered only
-  when `app.contextKnown` is true. The assertion therefore fails with
-  "element(s) not found" at line 402. The assertion was **left where it is** rather than
-  moved, because moving it would have manufactured a pass on a behaviour this plan did
-  not change.
+  when `app.contextKnown` is true, so the assertion was failing with "element(s) not
+  found" at line 402. Chat M018 did not move the assertion to manufacture a pass: it
+  split the block into the two states the product actually has — no dial before a
+  measurement, a token dial after one — and kept every guard the original block held.
 - **The three `foundation.spec.ts` failures attributed to the orb's
-  `label-content-name-mismatch` axe violation were not re-run**, so this record does
-  not claim they are fixed. What it does claim is the mechanism and the evidence for
-  it: the orb's visible text is now inside its accessible name, and the axe scan of
-  `.composer` in this milestone's gate reports no critical or serious violation.
-  Confirming the three named tests needs one foundation run.
+  `label-content-name-mismatch` axe violation are fixed.** The mechanism claimed here
+  was right — the orb's visible text is now inside its accessible name — and the
+  aggregate browser suite confirms it: the composer scans clean, and the three named
+  tests no longer fail.
 - **Token counts are an approximation.** `app.contextTokenLimit` is
   `contextLimitBytes / 4`, so the 900 KiB cap is shown as "230k". The dial rounds the
   same way in its centre, its accessible name and its tooltip, so the three never
@@ -216,10 +215,10 @@ the verification only read the running instance.
 
 **closed.** All five of the owner's asks are implemented, measured and gated; the
 browser evidence carries both screenshots and keyboard operation; the one failure that
-remains in the files this work touches is pre-existing, is recorded above with its
-cause, and is not manufactured away. The aggregate suite should be run once, and the
-three named foundation tests re-checked, before the next milestone claims a green
-aggregate.
+remained in the files this work touches was pre-existing, was recorded above with its
+cause, and was not manufactured away. The aggregate suite has since been run and the
+three named foundation tests re-checked under Chat M018; their result is in
+[M018's closure record](../../closure/chat/018-status.md).
 
 ## Handoff
 
@@ -230,3 +229,7 @@ aggregate.
 - `web/e2e/chat-m017.spec.ts` is the gate to re-run after any future change to the
   band, the composer or the dial. It writes its own measurements, so a regression
   shows up as a number, not a screenshot.
+- The aggregate browser suite and the foundation dial assertion were run on
+  2026-12-02 under [Chat M018](../../implementation/chat/018-context-dial-browser-contract.md),
+  which also corrected a stale Settings-tab locator in the same test. See
+  [M018's closure record](../../closure/chat/018-status.md).
