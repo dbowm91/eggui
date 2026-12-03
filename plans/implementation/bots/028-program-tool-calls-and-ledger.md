@@ -1,9 +1,9 @@
 # Bots M028 — Program tool calls and the call ledger
 
-Status: **blocked** (2026-12-03) on [Bots M027](027-networked-python-checks.md)
-(hard). ADR-0039 decisions 4–6 were accepted on 2026-12-03, so M027's runner and
-check surface are the only remaining blocker. Not yet implemented. Schema 63
-(additive). Repository baseline `cc0b7a4`, clean tree.
+Status: **active** (2026-12-03). M027's runner and check surface are implemented
+(conditionally closed pending real-VM evidence), so this plan is unblocked. The
+ledger and palette core are in progress on branch `m028-core`; the round loop is
+the next slice. Schema 63 (additive). Repository baseline `cc0b7a4`, clean tree.
 
 Source roadmap: [bots-roadmap](../subsystems/bots-roadmap.md).
 Applicable ADRs: ADR-0039 decisions 4–6;

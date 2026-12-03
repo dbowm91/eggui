@@ -1,8 +1,10 @@
 # Bots M027 — Networked Python checks
 
-Status: **ready** (2026-12-03). ADR-0039 decisions 2–3 were accepted on 2026-12-03;
-this plan is authorized and not yet implemented. Schema 62 (additive). Repository
-baseline `cc0b7a4`, clean tree.
+Status: **conditionally closed** (2026-12-03), implemented at `efb5ee6` and
+`74b2b52`; closure record at
+[plans/closure/bots/027-status.md](../../closure/bots/027-status.md). Schema 62
+(additive). The real-VM network qualification is the only outstanding item.
+Repository baseline `cc0b7a4`, clean tree.
 
 Source roadmap: [bots-roadmap](../subsystems/bots-roadmap.md).
 Applicable ADRs: ADR-0039 decisions 2–3;

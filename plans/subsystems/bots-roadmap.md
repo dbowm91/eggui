@@ -126,14 +126,15 @@ facade, removes the gate and updates the exposure wires and tests. See
 [the M026 plan](../implementation/bots/026-canonical-fetch-and-open-reads.md) and its
 [closure record](../closure/bots/026-status.md).
 
-**M027 — Networked Python checks** (capability; ready; schema 62). **Authorized by**
-ADR-0039 decisions 2–3 (accepted 2026-12-03). A check gains `language`
+**M027 — Networked Python checks** (capability; conditionally closed; schema 62).
+**Authorized by** ADR-0039 decisions 2–3 (accepted 2026-12-03). A check gains `language`
 (`sh`/`python`) and `network` (`none`/`nat`); new checks default to
 Python with egress, while existing rows migrate to `sh`/`none` so no stored
 script silently gains it. The coding image already ships Python 3, so the change is
 two columns, a spawn, and the launch mode. A watcher becomes ordinary Python that
 fetches, compares and wakes only on a change. See
-[the M027 plan](../implementation/bots/027-networked-python-checks.md).
+[the M027 plan](../implementation/bots/027-networked-python-checks.md) and its
+[closure record](../closure/bots/027-status.md).
 
 **M028 — Program tool calls and the call ledger** (capability; blocked; schema 63).
 **Blocked on** [Bots M027](../implementation/bots/027-networked-python-checks.md)
