@@ -3423,6 +3423,9 @@
           "format": "double",
           "type": "number"
         },
+        "language": {
+          "$ref": "#/$defs/BotCheckLanguage"
+        },
         "last_exit_code": {
           "default": null,
           "format": "double",
@@ -3535,6 +3538,9 @@
         "name": {
           "type": "string"
         },
+        "network": {
+          "$ref": "#/$defs/BotCheckNetwork"
+        },
         "next_run_at_ms": {
           "default": null,
           "format": "double",
@@ -3566,6 +3572,8 @@
         "bot_id",
         "name",
         "script_path",
+        "language",
+        "network",
         "interval_seconds",
         "condition",
         "state",
@@ -3586,6 +3594,20 @@
         "nonzero",
         "changed",
         "always"
+      ],
+      "type": "string"
+    },
+    "BotCheckLanguage": {
+      "enum": [
+        "sh",
+        "python"
+      ],
+      "type": "string"
+    },
+    "BotCheckNetwork": {
+      "enum": [
+        "none",
+        "nat"
       ],
       "type": "string"
     },

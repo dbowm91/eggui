@@ -147,6 +147,9 @@
           </div>
 
           <div class="bot-check-meta">
+            <span class="bot-check-runtime">
+              {check.language === 'python' ? 'Python' : 'sh'} · network {check.network === 'nat' ? 'on' : 'off'}
+            </span>
             <span class="bot-check-run">{lastRunLabel(check)}</span>
             <span class="bot-check-next">{nextRunLabel(check)}</span>
             {#if check.last_output_digest}

@@ -1613,6 +1613,22 @@ pub enum BotCheckState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+pub enum BotCheckLanguage {
+    #[serde(rename = "sh")]
+    Sh,
+    #[serde(rename = "python")]
+    Python,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+pub enum BotCheckNetwork {
+    #[serde(rename = "none")]
+    None,
+    #[serde(rename = "nat")]
+    Nat,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 pub enum BotCheckOutcome {
     #[serde(rename = "matched")]
     Matched,
@@ -1659,6 +1675,8 @@ pub struct BotCheck {
     pub bot_id: String,
     pub name: String,
     pub script_path: String,
+    pub language: BotCheckLanguage,
+    pub network: BotCheckNetwork,
     pub interval_seconds: f64,
     pub condition: BotCheckCondition,
     pub state: BotCheckState,

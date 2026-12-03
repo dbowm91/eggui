@@ -130,9 +130,19 @@ export type BlackboardEntryRecordStatus = "open" | "resolved" | "superseded";
 export type BotCheckCondition = "nonzero" | "changed" | "always";
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "BotCheckLanguage".
+ */
+export type BotCheckLanguage = "sh" | "python";
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "BotCheckOutcome".
  */
 export type BotCheckOutcome = "matched" | "quiet" | "failed" | "skipped";
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "BotCheckNetwork".
+ */
+export type BotCheckNetwork = "none" | "nat";
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "BotCheckState".
@@ -1685,6 +1695,7 @@ export interface BotCheck {
   created_at_ms: number;
   id: string;
   interval_seconds: number;
+  language: BotCheckLanguage;
   last_exit_code: number | null;
   last_output_digest: string | null;
   last_run: {
@@ -1703,6 +1714,7 @@ export interface BotCheck {
   } | null;
   last_run_at_ms: number | null;
   name: string;
+  network: BotCheckNetwork;
   next_run_at_ms: number | null;
   script: string | null;
   script_path: string;

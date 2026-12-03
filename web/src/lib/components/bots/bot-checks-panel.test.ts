@@ -73,6 +73,8 @@ function check(overrides: Partial<BotCheck> = {}): BotCheck {
     bot_id: 'b1',
     name: 'Nightly log',
     script_path: 'checks/c1.sh',
+    language: 'sh',
+    network: 'none',
     interval_seconds: 300,
     condition: 'changed',
     state: 'active',
@@ -153,7 +155,9 @@ describe('Settings bot checks panel', () => {
       check({
         id: 'c2',
         name: 'Weekly report',
-        script_path: 'checks/c2.sh',
+        script_path: 'checks/c2.py',
+        language: 'python',
+        network: 'nat',
         interval_seconds: 7200,
         condition: 'always',
         state: 'paused',
@@ -167,6 +171,7 @@ describe('Settings bot checks panel', () => {
     const first = rows[0];
     expect(within(first).getByText('Nightly log')).toBeTruthy();
     expect(within(first).getByText('Active')).toBeTruthy();
+    expect(within(first).getByText('sh · network off')).toBeTruthy();
     expect(within(first).getByText(/every 5 minutes · Output changed/)).toBeTruthy();
     expect(
       within(first).getByText(
@@ -181,6 +186,7 @@ describe('Settings bot checks panel', () => {
 
     const second = rows[1];
     expect(within(second).getByText('Paused')).toBeTruthy();
+    expect(within(second).getByText('Python · network on')).toBeTruthy();
     expect(within(second).getByText(/every 2 hours · Always/)).toBeTruthy();
     expect(within(second).getByText('No runs yet')).toBeTruthy();
     expect(second.getAttribute('data-check-state')).toBe('paused');

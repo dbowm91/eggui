@@ -6655,15 +6655,16 @@ fn bot_schedule_wake_definition() -> ToolDefinition {
 }
 
 /// Bots M011: the only check capability. A check is a deterministic script
-/// EggUI runs offline in the bot's check workspace on its interval; it makes no
-/// model call and wakes the bot only when the condition matches. The script
-/// path is server-derived, so the model never supplies one.
+/// EggUI runs in the bot's check workspace on its interval; it makes no model
+/// call and wakes the bot only when the condition matches. New checks default to
+/// Python with network access. The script path is server-derived, not
+/// model-supplied.
 fn bot_check_definition() -> ToolDefinition {
     ToolDefinition {
         tool_type: "function".into(),
         function: ToolFunctionDefinition {
             name: "bot_check".into(),
-            description: "Create and manage this bot's deterministic checks. A check is a shell script EggUI runs offline in the bot's check workspace on a schedule. It makes no model call. When its condition matches (nonzero exit, changed output, or always) it queues one notification wake carrying the check name, exit code and a short excerpt; when nothing matches the bot stays quiet. Use create with a name, the script text, interval_seconds and condition, then list or run_now to verify. The script path is chosen by the server.".into(),
+            description: "Create and manage this bot's deterministic checks. A check is a script in the bot's check workspace that EggUI runs on a schedule; new checks default to Python (`python3 -I`) with network access (`nat`). It makes no model call. When its condition matches (nonzero exit, changed output, or always) it queues one notification wake carrying the check name, exit code and a short excerpt; when nothing matches the bot stays quiet. Use create with a name, the script text, interval_seconds and condition, then list or run_now to verify. The script path is chosen by the server.".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -6685,7 +6686,19 @@ fn bot_check_definition() -> ToolDefinition {
                     "script": {
                         "type": "string",
                         "maxLength": 32768,
-                        "description": "The complete shell script text, at most 32 KiB. The server derives the path."
+                        "description": "The complete script text, at most 32 KiB. The server derives the path."
+                    },
+                    "language": {
+                        "type": "string",
+                        "enum": ["sh", "python"],
+                        "default": "python",
+                        "description": "Script language: python (default for new checks; runs with python3 -I) or sh."
+                    },
+                    "network": {
+                        "type": "string",
+                        "enum": ["none", "nat"],
+                        "default": "nat",
+                        "description": "Network mode: nat (default for new checks) enables network access; none is for a check that must not reach the network."
                     },
                     "interval_seconds": {
                         "type": "integer",

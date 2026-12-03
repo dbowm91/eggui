@@ -667,7 +667,10 @@ manual edit wrote is kept.
 
 A check is a deterministic script the bot owns. It is not a wake and makes no
 model call: EggUI runs it in the bot's check workspace VM on an interval and
-enqueues a wake only when the condition matches.
+enqueues one wake when the condition matches. Each check has a language (`sh` or
+`python`) and a network mode (`none` or `nat`). Existing checks stay `sh`/`none`;
+new checks default to `python`/`nat`, with Python launched as `python3 -I`. The
+`none` mode remains available for a check that must not reach the network.
 
 **Storage and workspace.** Schema 33 adds `bot_checks`, `bot_check_runs`,
 `bot_check_workspaces` and `coding_workspaces.kind`. One check workspace per bot
@@ -677,34 +680,38 @@ coding manager lists only `kind='coding'`. The workspace cap counts it, and a
 create without a free slot is refused rather than evicting a running coding
 workspace.
 
-**Security boundary.** The check VM runs with `NetworkMode::None`, no provider
-descriptor, no provider environment, and only the workspace root/home mounted.
-The script path is derived from the check id (`checks/<id>.sh`); the model never
-supplies a path. Output is bounded (2 KiB stored excerpt, 64 KiB capture) and
-digested. A check cannot reach the host, the network or a provider; its only
-effect is a wake. The script is owner-visible, and the `bot_check` tool is
-advertised only in bot runs.
+**Security boundary.** The check VM has only the workspace root/home mounted and
+no provider descriptor or credentials. Its network mode is stored per check:
+existing checks remain `none`, while new checks default to `nat`; `none` is for a
+check that must not reach the network. Even with network access, the VM cannot
+reach provider credentials, the host filesystem outside the workspace, or the
+server process. The script path is derived from the check id (`checks/<id>.sh` or
+`checks/<id>.py`); the model never supplies a path. Output is bounded (2 KiB
+stored excerpt, 64 KiB capture) and digested. The script is owner-visible, and
+the `bot_check` tool is advertised only in bot runs.
 
 **Runner.** The five-minute bot pass runs at most two due checks. A check is
 claimed by advancing `next_run_at_ms` before it starts, so a crash cannot
-double-run it. The one-shot VM runs `/bin/sh -lc` over the script with a wrapper
-that writes `$?`, stdout and stderr to `/workspace/.eggui-check/`; the helper
-passes guest exit codes through, so the host has both the status and the bounded
-output. A stopped workspace is started for the run and left to the idle policy.
+double-run it. The one-shot VM runs Python checks with `python3 -I` and shell
+checks with `/bin/sh -lc`; a wrapper writes the exit code, stdout and stderr to
+`/workspace/.eggui-check/`. The helper passes guest exit codes through, so the
+host has both the status and the bounded output. A stopped workspace is started
+for the run and left to the idle policy.
 An explicit "Run now" uses the same single-check path and runs immediately.
 
 **Conditions and wakes.** `nonzero` matches a non-zero exit; `changed` matches a
 digest different from the last run (the first run counts); `always` is a
-heartbeat. A match enqueues a wake through the existing `notification` trigger
-with the reason `Check "<name>" matched: exit <code> · <excerpt> · run <id>`; a
-quiet run enqueues nothing. A failed run wakes only on the first consecutive
+heartbeat. A matched check still enqueues one wake through the existing
+`notification` trigger with the reason
+`Check "<name>" matched: exit <code> · <excerpt> · run <id>`; a quiet run
+enqueues nothing. A failed run wakes only on the first consecutive
 failure, so a broken script does not storm the owner. The wake coalesces, counts
 against the daily ceiling and obeys the idle backoff like any other wake.
 
 **Lifecycle.** A paused or retired bot's checks do not run; an explicit owner
 "Run now" still does. Deleting the bot deletes its checks, runs, mapping and
-check workspace. The check itself charges no tokens; the wake it causes is
-charged normally.
+check workspace. The check still spends no tokens; the one wake from a matched
+check is charged normally.
 
 ## Corrective line (M007–M010, closed)
 
