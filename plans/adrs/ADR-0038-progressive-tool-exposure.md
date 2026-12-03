@@ -6,6 +6,14 @@ nothing else. It **supersedes decision 5 of** [ADR-0024](ADR-0024-owner-tool-cat
 and the roadmap invariant that repeats it; ADR-0024 itself is superseded, never
 rewritten ([planning process](../003-planning-process.md) §3).
 
+Annotation, 2026-12-03: implemented as Tools M007 at `960671f`. The implementation
+added one clause to decision 2 that decision 7 requires — a surface's own mechanism
+is core where that surface cannot afford a discovery round, which is why
+`web_search` and `web_fetch` are core on `DEEP`, `SCHEDULED`, `BOT` and `AGENT`
+while staying discoverable in an owner-steered chat. The decisions below are
+otherwise as accepted, and the divergence is recorded in the
+[M007 closure record](../closure/tools/007-status.md).
+
 Related: [ADR-0024](ADR-0024-owner-tool-catalog.md) (the catalog, per-tool control
 and the decision this replaces), [ADR-0009](ADR-0009-adaptive-web-search-budgets-and-search-subagent.md)
 (the run budgets that caps a discovery round), [ADR-0021](ADR-0021-granular-workspace-tools.md)

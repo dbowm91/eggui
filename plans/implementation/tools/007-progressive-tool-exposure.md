@@ -1,11 +1,14 @@
 # Tools M007 — Progressive tool exposure behind a discovery tool
 
-Status: **ready** (2026-12-03): [Tools M006](006-consolidate-tool-families.md) closed
-2026-12-02 at `14bdef5`, and
-[ADR-0038](../../adrs/ADR-0038-progressive-tool-exposure.md) is **accepted** 2026-12-03,
-so both hard dependencies hold and §13's first stop condition is discharged. No
+Status: **closed** (2026-12-03): implemented and committed at `960671f` under
+[ADR-0038](../../adrs/ADR-0038-progressive-tool-exposure.md), accepted the same day. No
 database schema, no migration, no export change. Repository baseline `db51f89`
-(schema 61); implementation baseline `6055150`.
+(schema 61); implementation baseline `6055150`. Evidence:
+[closure record](../../closure/tools/007-status.md) — the operational comparison is
+`NOT MET` with its method stated, and the core rule needed one clause ADR-0038
+decision 2 does not enumerate (a surface's own mechanism, because decision 7 requires
+the surfaces with no owner in the loop to reach retrieval without a discovery round),
+recorded there under `## Deviations`.
 
 Companion plans: [Tools M005](005-tool-surface-budget-and-legible-validation.md) (the budget this
 plan advertises inside), [Tools M006](006-consolidate-tool-families.md) (the wire names this plan

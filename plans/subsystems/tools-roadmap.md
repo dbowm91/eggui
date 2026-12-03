@@ -56,10 +56,17 @@ Invariants:
   owner can narrow, not widen.
 - A disabled tool is absent from the schema and refused at dispatch
   (`tool_disabled`).
-- A run resolves its tool set once at start; a settings change applies to the
-  next run. (M007's proposed [ADR-0038](../adrs/ADR-0038-progressive-tool-exposure.md)
-  would replace the first clause with "authorizes once, advertises progressively";
-  until that is accepted, this is the rule.)
+- A run authorizes its tool set once at start and advertises it progressively
+  within a budget; a settings change applies to the next run
+  ([ADR-0038](../adrs/ADR-0038-progressive-tool-exposure.md), which supersedes
+  ADR-0024 decision 5 and the invariant this bullet used to state). Discovery
+  returns definitions from the run's own resolved set and from nowhere else, so
+  it can never widen a surface, a grant or a setting.
+- Every catalog entry is `Core` or `Discoverable`, and the core rule is data:
+  an entry is core where the run's own protocol needs it, where it is the path
+  the run must take without asking, where it is the discovery tool, or where the
+  surface cannot afford a discovery round. The rule is a contract, not a tuning
+  knob, and the tests derive their expectation from it rather than from a list.
 - Bot capability grants (ADR-0020) are evaluated before the catalog; the catalog
   can only subtract.
 - MCP tools resolve as "allowlist enables, catalog disables"; the two layers
@@ -133,12 +140,23 @@ default, and the maximum default surface falls from 50 definitions and 38,020 by
 27 and 30,147. See [the M006 plan](../implementation/tools/006-consolidate-tool-families.md)
 and [the closure record](../closure/tools/006-status.md).
 
-**M007 — Progressive exposure behind a discovery tool** (capability; **blocked**). A run
-authorizes once and advertises progressively: a core set plus `tool_search`, with any
-other authorized definition arriving after a discovery. It replaces the invariant
-ADR-0024 decision 5 records, so it cannot start before a superseding ADR is accepted;
-that ADR is written as [ADR-0038](../adrs/ADR-0038-progressive-tool-exposure.md) and is
-**proposed**, awaiting the owner's acceptance. See [the M007 plan](../implementation/tools/007-progressive-tool-exposure.md).
+**M007 — Progressive exposure behind a discovery tool** (capability; **closed**
+2026-12-03 at `960671f`; no schema). A run authorizes once and advertises
+progressively: the core set plus `tool_search`, with any other authorized
+definition arriving after a discovery. Round 1 of a chat is two wire tools and
+1,687 bytes against 19,172 for the whole surface; the widest round 1 in the
+product is a bot wake at eight wire tools and 8,508 bytes. `tool_search` is
+`Exclusive`, charges no budget class and measures the round's own serialized
+array, so a discovery cannot build a surface the provider would refuse. An
+authorized but unadvertised call is refused `tool_not_advertised`, names the
+discovery tool and runs no handler, after the authorization guard so a disabled
+tool keeps `tool_disabled`. The per-run bound is 10 definitions, derived from the
+smaller of the measured surface ceiling (36) and payload ceiling (10). Web search
+and web fetch are core on `DEEP`, `SCHEDULED`, `BOT` and `AGENT` and discoverable
+in an owner-steered chat — decision 7 rather than decision 2 of the ADR, recorded
+as a divergence in the closure record. The operational comparison is `NOT MET`
+with its method stated. See [the M007 plan](../implementation/tools/007-progressive-tool-exposure.md)
+and [the closure record](../closure/tools/007-status.md).
 
 **Future (not authorized).** Per-conversation tool policy, per-tool approval
 prompts for high-impact tools, tool usage analytics, user-defined static tools,
