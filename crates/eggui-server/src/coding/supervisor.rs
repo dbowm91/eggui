@@ -29,8 +29,9 @@ use super::host::{CodingNetwork, network_env};
 use super::runtime_manager::{NetworkMode, RunSpec, RunningHelper, RuntimeError, RuntimeManager};
 use super::tools::{self, ExecError, WorkspaceToolError};
 use super::workspace::{
-    self, ARTIFACT_DIRECTORIES, PROBE_COMMAND, PROBE_FILE_NAME, PROBE_MARKER, WORKSPACE_COMMAND,
-    WORKSPACE_IMAGE, WorkspaceEntry, WorkspaceLayout, WorkspacePaths,
+    self, ARTIFACT_DIRECTORIES, CHECK_WORKSPACE_IMAGE, PROBE_COMMAND, PROBE_FILE_NAME,
+    PROBE_MARKER, WORKSPACE_COMMAND, WORKSPACE_IMAGE, WorkspaceEntry, WorkspaceLayout,
+    WorkspacePaths,
 };
 
 /// How long a fresh helper may take to print `eggui-vm: ready`.
@@ -2218,10 +2219,13 @@ fn validate_title(title: &str) -> Result<String, WorkspaceError> {
     Ok(trimmed.to_owned())
 }
 
-/// The one-shot check launch keeps the workspace image, workspace root/home,
-/// no seed directory, and an environment of exactly `HOME`, `PATH` and `LANG`.
+/// The one-shot check launch keeps the check image, workspace root/home, no
+/// seed directory, and an environment of exactly `HOME`, `PATH` and `LANG`.
 /// There is no provider descriptor or credential. Exposed to assert the
 /// security boundary without a VM.
+///
+/// The image is `CHECK_WORKSPACE_IMAGE`, not the coding workspace image: a
+/// check needs a shell and Python 3, and the coding image has no interpreter.
 pub(crate) fn check_run_spec(
     layout: &WorkspaceLayout,
     cpus: u32,
@@ -2232,7 +2236,7 @@ pub(crate) fn check_run_spec(
     network: NetworkMode,
 ) -> RunSpec {
     RunSpec {
-        image: WORKSPACE_IMAGE.to_owned(),
+        image: CHECK_WORKSPACE_IMAGE.to_owned(),
         image_digest: None,
         workspace_root: layout.root(),
         home: layout.home(),

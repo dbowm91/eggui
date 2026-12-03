@@ -35,6 +35,16 @@ pub const WORKSPACE_COMMAND: [&str; 3] = ["/bin/sh", "-lc", "sleep infinity"];
 /// M003 replaces it with the pinned coding image in one place.
 pub const WORKSPACE_IMAGE: &str = "docker.io/library/node:22-bookworm-slim";
 
+/// Bots M027: the image a check workspace runs in.
+///
+/// A check needs a shell and Python 3 and nothing else, so it gets its own
+/// image instead of borrowing the coding workspace image: the M001
+/// `node:22-bookworm-slim` image ships no interpreter, and a Python check in it
+/// exits 127 before its first line runs. Keeping the two references separate
+/// means a coding image change cannot silently take Python away from checks,
+/// and a check image cannot change what a coding workspace contains.
+pub const CHECK_WORKSPACE_IMAGE: &str = "docker.io/library/python:3.12-slim";
+
 /// The one-shot probe command. It writes the marker into `/workspace` and
 /// prints it, so both the guest and the host can verify the same file.
 pub const PROBE_COMMAND: [&str; 3] = [

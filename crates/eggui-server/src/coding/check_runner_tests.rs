@@ -17,7 +17,7 @@ use super::supervisor::{
     WorkspaceError, WorkspaceSupervisor, check_run_spec, check_workspace_title,
 };
 use super::test_support::{FakeBehavior, install_fake_runtime};
-use super::workspace::WorkspaceLayout;
+use super::workspace::{CHECK_WORKSPACE_IMAGE, WORKSPACE_IMAGE, WorkspaceLayout};
 
 type Fixture = (tempfile::TempDir, Store, WorkspaceSupervisor);
 
@@ -203,7 +203,11 @@ fn the_check_launch_keeps_isolation_and_selects_network_language() {
     assert!(matches!(offline.network, NetworkMode::None));
     assert!(offline.seed_dir.is_none(), "a check gets no seed directory");
     assert_eq!(offline.user, "root");
-    assert_eq!(offline.image, "docker.io/library/node:22-bookworm-slim");
+    assert_eq!(offline.image, CHECK_WORKSPACE_IMAGE);
+    assert_ne!(
+        offline.image, WORKSPACE_IMAGE,
+        "a check runs in its own image: the coding image has no python3"
+    );
     assert_eq!(
         offline.env,
         vec![
