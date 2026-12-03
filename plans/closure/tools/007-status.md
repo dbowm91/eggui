@@ -52,8 +52,11 @@ the **next** run, and a run's authorized set cannot change while it runs.
   core somewhere, 30 are discoverable.
 - **The round's core set is a `ToolSet` method.** `core_wires` (`mod.rs:230`)
   filters `is_core_on(self.surfaces) && !spec.is_family() && self.enabled.contains(spec.id)`
-  and maps to wire names, so it is a `BTreeSet<String>`: deterministic order by
-  construction. `ToolSet` carries the surfaces it was resolved for (`mod.rs:107`,
+  and maps to wire names, so it is a `BTreeSet<String>` — membership, and a
+  deterministic one. The order a round *sends* is not the set's:
+  `round_advertised_definitions` filters the surface array, which is in catalog
+  order, so round 1 is a subsequence of the catalog, which is decision 3's "in
+  catalog order". `ToolSet` carries the surfaces it was resolved for (`mod.rs:107`,
   set from `availability.surfaces()` in `resolve`, `ALL` in `open()`), which is
   what makes "core" a property of the run rather than of the catalog.
 - **One filter builds every round.** `round_advertised_definitions`
@@ -134,11 +137,13 @@ counts below:
 | chat | `ask_question`, `tool_search` | steering and discovery |
 | deep research | `web_search`, `web_fetch`, `tool_search` | the run's whole job is retrieval, and a deep run's rounds are the most expensive in the product |
 | scheduled | `web_search`, `web_fetch`, `notify_owner`, `tool_search` | a scheduled run must finish and report inside its own budget |
-| bot wake | `web_search`, `web_fetch`, `ask_question`, `bot`, `agent_lifecycle`, `agent_messages`, `memory_propose`, `tool_search` | chat plus the bot's identity, wake and delegation protocol |
+| bot wake | `web_search`, `web_fetch`, `ask_question`, `notify_owner`, `bot`, `agent_lifecycle`, `memory_propose`, `tool_search` | chat plus the bot's identity, wake, notification and delegation protocol. `agent_messages` is core on this surface as well, but its entries need `AgentIdentity`, so a bot wake does not carry it |
 | agent | `web_search`, `web_fetch`, `memory_remember`, `memory_harness_log`, `agent_lifecycle`, `agent_messages`, `agent_capabilities`, `agent_budget`, `tool_search` | a delegated child reports, blocks and asks through the protocol wires |
 
-The lists above are a reading of the rule at this commit, not the invariant; the
-tests derive their expectation from `is_core_on` and never assert a frozen list.
+The lists above were read back off the round each surface produces at this commit
+(`M007PROBE` in the measurement test's output), not inferred from the rule; they are
+what the rule means today, not the invariant, and the tests derive their expectation
+from `is_core_on` rather than asserting a frozen list.
 The agent row names both memory-write wires because the measurement resolves the
 set without `apply_memory_write_filter` (`main.rs:6571`, which drops
 `memory_remember` and `memory_propose` unless one is selected); a real agent run
