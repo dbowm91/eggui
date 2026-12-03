@@ -116,6 +116,36 @@ outcome requires running the suite at base. See
 
 **M010 — Model binding and identity corrections** (corrective; closed). The bot's model pair is visible and changeable in Settings, a rename supersedes the previous profile note instead of appending, and the generic conversation delete refuses a bot conversation so the bot delete route stays the only path that removes workspace files. See [the M010 plan](../implementation/bots/010-model-binding-and-identity-corrections.md) and its [closure record](../closure/bots/010-status.md).
 
+**M026 — Canonical `fetch` and open reads** (capability; ready; no
+schema). Authorized by [ADR-0039](../adrs/ADR-0039-networked-scripts-and-broker-mediated-tool-programs.md)
+decision 1 (accepted 2026-12-03). Eggsearch's canonical `fetch` becomes the one
+read tool: the search-hit rule, the two-unlisted-per-run counter and
+`unlisted_fetch_url_allowed` are deleted, leaving only scheme, credential, count,
+byte and time rules. The upstream call is already canonical; the plan renames the
+facade, removes the gate and updates the exposure wires and tests. See
+[the M026 plan](../implementation/bots/026-canonical-fetch-and-open-reads.md).
+
+**M027 — Networked Python checks** (capability; ready; schema 62). **Authorized by**
+ADR-0039 decisions 2–3 (accepted 2026-12-03). A check gains `language`
+(`sh`/`python`) and `network` (`none`/`nat`); new checks default to
+Python with egress, while existing rows migrate to `sh`/`none` so no stored
+script silently gains it. The coding image already ships Python 3, so the change is
+two columns, a spawn, and the launch mode. A watcher becomes ordinary Python that
+fetches, compares and wakes only on a change. See
+[the M027 plan](../implementation/bots/027-networked-python-checks.md).
+
+**M028 — Program tool calls and the call ledger** (capability; blocked; schema 63).
+**Blocked on** [Bots M027](../implementation/bots/027-networked-python-checks.md)
+(hard); ADR-0039 decisions 4–6 are accepted (2026-12-03). A check
+program calls a read-only palette (`fetch`, `memory_search`) through
+deterministic replay: the script re-executes from the top each round, completed
+calls replay from an append-only ledger, and the first uncached call ends the round
+for the harness to execute. No VM-to-host RPC, no writes in v1, and finite caps on
+rounds, calls, time and bytes. CodeGG's closed Tool Programs line is the reference
+for the ledger and recovery semantics. See
+[the M028 plan](../implementation/bots/028-program-tool-calls-and-ledger.md).
+
+
 ## Acceptance / risks
 
 The budget must be exact: the same run must not be charged twice across a restart, and a crash between the run's terminal event and the accounting write must not lose tokens. After M007 the ledger must also cover every subcall, with a visible unmetered count rather than a silent gap. The scheduler must never start a wake without remaining budget, never duplicate a wake, and never let one bot starve another. The bot brief must stay bounded after a year of wakes, and after M008 the owner's chat must stay bounded too. Onboarding must be skippable without leaving a half-created bot. Retire must not break the conversation, workspace or memory references. The capability ADR is the gate for anything that can change the owner's settings or install code.
