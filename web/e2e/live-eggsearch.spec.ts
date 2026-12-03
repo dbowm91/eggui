@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { mockProviderOrigin, mockProviderUrl } from './test-config';
+import { mockProviderOrigin, mockProviderUrl, toolResults } from './test-config';
 
 // The live gate for Integration M016/M017. It is opt-in: it needs a real
 // Eggsearch 0.4.5 server, so it only runs when EGGUI_LIVE_EGGSEARCH_URL names
@@ -69,7 +69,7 @@ test('the live Eggsearch 0.4.5 answers the model-facing knowledge brief', async 
   const last = await (await request.get(mockProviderOrigin + '/__test/last-request')).json() as {
     messages: Array<{ role: string; content?: string }>;
   };
-  const toolMessages = last.messages.filter(message => message.role === 'tool');
+  const toolMessages = toolResults(last.messages);
   const toolText = toolMessages.at(-1)?.content ?? '';
   console.log('LIVE_TOOL ' + toolText.slice(0, 1200));
 

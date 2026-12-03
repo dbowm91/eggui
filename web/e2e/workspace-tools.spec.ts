@@ -1,26 +1,19 @@
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
-import { mockProviderUrl } from './test-config';
+import { mockProviderUrl, toolResults } from './test-config';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
 const mockRoot = mockProviderUrl.replace(/\/v1$/, '');
 const headers = { Origin: origin, 'Content-Type': 'application/json' };
 
-// Coding M009: the six workspace tools are advertised only for a conversation
-// that owns a workspace, and their activity rows carry the `workspace` phase.
-// The browser gate covers list/write/read/search. `exec` needs a real VM, so it
-// is covered by the supervisor's fixture tests and the live latency measurement
-// rather than by this gate.
+// Coding M009: the workspace tools are available only for a conversation that
+// owns a workspace, and their activity rows carry the `workspace` phase. The six
+// catalog entries share one provider-facing `workspace` wire, so that is the name
+// a round advertises and a discovery loads. The browser gate covers
+// list/write/read/search. `exec` needs a real VM, so it is covered by the
+// supervisor's fixture tests and the live latency measurement rather than by this
+// gate.
 test.describe.configure({ timeout: 150_000 });
-
-const workspaceTools = [
-  'workspace_list',
-  'workspace_read',
-  'workspace_write',
-  'workspace_edit',
-  'workspace_search',
-  'workspace_exec'
-];
 
 async function waitForShell(page: Page) {
   await expect(page.getByRole('region', { name: 'Chat workspace' })).toBeVisible({ timeout: 30_000 });
@@ -125,11 +118,9 @@ test('workspace tools run inside a workspace and render the workspace phase', as
       messages: Array<{ role: string; content?: unknown }>;
     };
     const names = (body.tools ?? []).map(tool => String(tool.function?.name ?? ''));
-    for (const name of workspaceTools) {
-      expect(names).toContain(name);
-    }
-    const results = body.messages
-      .filter(message => message.role === 'tool')
+    // Tools M007: the merged wire is what the round carries, by discovery.
+    expect(names).toContain('workspace');
+    const results = toolResults(body.messages)
       .map(message => JSON.parse(String(message.content)) as Record<string, unknown>);
     expect(results).toHaveLength(4);
     for (const result of results) {
@@ -176,7 +167,5 @@ test('workspace tools are absent without a workspace and the model says so', asy
     tools?: Array<{ function?: { name?: string } }>;
   };
   const names = (body.tools ?? []).map(tool => String(tool.function?.name ?? ''));
-  for (const name of workspaceTools) {
-    expect(names).not.toContain(name);
-  }
+  expect(names).not.toContain('workspace');
 });

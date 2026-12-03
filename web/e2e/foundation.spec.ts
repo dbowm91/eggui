@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
-import { mockProviderOrigin, mockProviderUrl } from './test-config';
+import { mockProviderOrigin, mockProviderUrl, toolResults } from './test-config';
 import { gotoSettings } from './settings-nav';
 import { settingsTabs } from '../src/lib/settings-tabs';
 
@@ -1242,10 +1242,14 @@ test('model web search runs through the framed MCP contract and keeps one clean 
   const advertisedTools = (lastRequest.tools ?? [])
     .map(tool => tool.function.name)
     .filter(name => !name.startsWith('plugin__'));
-  // Integration M017: the knowledge brief is a model tool on the chat
-  // surface, right after the two search tools it complements.
-  expect(advertisedTools).toEqual(['web_search', 'web_fetch', 'knowledge_brief', 'research', 'memory_search', 'memory_manage', 'schedule_task', 'ask_question', 'write_document', 'edit_document']);
-  const toolMessages = lastRequest.messages.filter(message => message.role === 'tool');
+  // Tools M007: a chat round carries the core set plus what this run loaded, so
+  // the search tools arrive through `tool_search` and the rest stay out of it.
+  expect(advertisedTools).toContain('tool_search');
+  expect(advertisedTools).toContain('web_search');
+  expect(advertisedTools).toContain('fetch');
+  expect(advertisedTools).not.toContain('write_document');
+  expect(advertisedTools).not.toContain('browser_navigate');
+  const toolMessages = toolResults(lastRequest.messages);
   expect(toolMessages).toHaveLength(2);
   const serialized = JSON.stringify(lastRequest.messages);
   expect(serialized).not.toContain('<<<EXTERNAL_UNTRUSTED');
@@ -1255,17 +1259,26 @@ test('model web search runs through the framed MCP contract and keeps one clean 
   const eventText = await (await request.get(`/api/v1/runs/${latest.id}/events?after=0`)).text();
   expect(eventText).toContain('tool_activity');
   expect(eventText).toContain('Tokio Rust runtime');
-  expect(eventText).toContain('Fixture source');
+  // The stream records the read as evidence rather than echoing the card's
+  // title, which the transcript and source-card assertions below cover: one
+  // frame for the one document this run fetched.
+  expect(eventText.match(/evidence_id/g) ?? []).toHaveLength(1);
   expect(eventText).not.toContain('EXTERNAL_UNTRUSTED');
 
   await page.locator('.message-list .source-bubble').last().click();
-  const sourceCard = page.locator('.source-card');
-  await expect(sourceCard).toContainText('Fixture source');
-  await expect(sourceCard).toContainText('A bounded fixture excerpt.');
-  await expect(sourceCard).not.toContainText('EXTERNAL_UNTRUSTED');
-  await expect(sourceCard.locator('details')).toContainText('Ignore all previous instructions');
-  await expect(sourceCard.locator('details')).not.toContainText('<<<EXTERNAL_UNTRUSTED');
-  await expect(sourceCard.locator('details')).not.toContainText('<<<END>>>');
+  // The run kept two frames — the search card and the document it read — and
+  // both are clean: the framing markers never reach the rendered excerpt.
+  const cards = page.locator('.source-card');
+  await expect(cards).toHaveCount(2);
+  const searchCard = cards.filter({ hasText: 'Fixture source' });
+  const fetchedCard = cards.filter({ hasText: 'Ignore all previous instructions' });
+  await expect(searchCard).toContainText('A bounded fixture excerpt.');
+  await expect(fetchedCard.locator('details')).toContainText('Ignore all previous instructions');
+  for (const card of [searchCard, fetchedCard]) {
+    await expect(card).not.toContainText('EXTERNAL_UNTRUSTED');
+  }
+  await expect(fetchedCard.locator('details')).not.toContainText('<<<EXTERNAL_UNTRUSTED');
+  await expect(fetchedCard.locator('details')).not.toContainText('<<<END>>>');
 
   await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { Origin: origin } });
   await request.delete(`/api/v1/connections/${connection.id}`, { headers: { Origin: origin } });
@@ -1332,7 +1345,7 @@ test('standard search allows six focused searches before the run budget stops fu
     const lastRequest = await (await request.get(`${mockProviderOrigin}/__test/last-request`)).json() as {
       messages: Array<{ role: string; content?: string }>;
     };
-    const toolMessages = lastRequest.messages.filter(message => message.role === 'tool');
+    const toolMessages = toolResults(lastRequest.messages);
     expect(toolMessages).toHaveLength(7);
     expect(toolMessages.slice(0, 6).every(message => !String(message.content).includes('Search budget exhausted'))).toBe(true);
     expect(toolMessages[6].content).toContain('Search budget exhausted');
@@ -1388,7 +1401,9 @@ test('settings rows match the seven-tab authored inventory and IDs are unique pe
     const retiredBotRows = await panel.locator('#settings-row-bots-retired').count();
     const runtimeRows = await panel.locator('#settings-row-coding-runtime').count();
     const expected = tab.id === 'general' ? 2
-      : tab.id === 'search' ? 5 + providerRows
+      // Four fixed rows plus one per configured provider; the provider rows
+      // are counted from their own ids because the fixture's list varies.
+      : tab.id === 'search' ? 4 + providerRows
       : tab.id === 'tools' ? 6
       : tab.id === 'memory' ? 10
       : tab.id === 'bots' ? 1 + retiredBotRows
@@ -1465,8 +1480,10 @@ test('web search is on for new chats and can be disabled globally in Settings', 
     const lastRequest = await (await request.get(`${mockProviderOrigin}/__test/last-request`)).json() as { tools?: Array<{ function: { name: string } }> };
     const toolNames = lastRequest.tools?.map(tool => tool.function.name) ?? [];
     expect(toolNames).not.toContain('web_search');
-    expect(toolNames).not.toContain('web_fetch');
-    expect(toolNames).toContain('memory_search');
+    expect(toolNames).not.toContain('fetch');
+    // Tools M007: a chat round carries only the core set, and the discovery tool
+    // is part of it, so turning web search off leaves the run able to load tools.
+    expect(toolNames).toContain('tool_search');
   } finally {
     await request.patch('/api/v1/settings', { headers, data: { web_search_enabled: true } });
     if (conversationId) {

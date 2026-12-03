@@ -75,6 +75,123 @@ function fetchItems(args) {
   return [];
 }
 
+// Tools M007: a round advertises only the tools that are core on the run's
+// surface (ADR-0038), so everything else reaches a model through `tool_search`.
+// A fixture that needs a discoverable tool therefore asks for it first, exactly
+// as a real model does, instead of assuming the pre-M007 up-front surface.
+const DISCOVERY_TOOL = 'tool_search';
+
+// The tools each fixture calls, and how it asks for what round one withheld.
+//
+// `ids` names the tools it calls. `query` searches by purpose when the wire
+// name is the server's to choose (`mcp__<server>__<tool>`) or when the fixture
+// wants whichever tools match, and `family`/`wants` say what "found it" means.
+const FIXTURE_DISCOVERY = {
+  // The six workspace entries share one provider-facing wire, so a run has one
+  // tool to load and the fixture calls its actions by entry id.
+  'workspace-tool-model': { ids: ['workspace'] },
+  'file-tool-model': { ids: ['list_attachments', 'search_attachments', 'read_attachment'] },
+  'file-tool-budget-model': { ids: ['list_attachments', 'search_attachments', 'read_attachment'] },
+  'file-tool-scope-model': { ids: ['list_attachments', 'search_attachments', 'read_attachment'] },
+  // A disabled tool is not in the run's surface at all, so this searches by
+  // purpose: the enabled document tool loads and the disabled one stays out.
+  'document-model': { query: 'document', wants: ['write_document'] },
+  'knowledge-brief-model': { ids: ['knowledge_brief'] },
+  'knowledge-brief-empty-model': { ids: ['knowledge_brief'] },
+  'knowledge-brief-live-model': { ids: ['knowledge_brief'] },
+  'multi-search-model': { ids: ['web_search'] },
+  'search-degraded-model': { ids: ['web_search', 'fetch'] },
+  'search-empty-model': { ids: ['web_search'] },
+  'tool-loop-model': { ids: ['web_search', 'fetch'] },
+  // `schedule_task` is a chat tool; the scheduled run that follows calls
+  // `notify_owner`, which is core on the scheduled surface.
+  'task-model': {
+    ids: ['schedule_task'],
+    when: body => !body.messages.some(message => typeof message.content === 'string'
+      && message.content.includes('owner-created scheduled task run'))
+  },
+  'plugin-model': { ids: ['plugin__fixture__weather'] },
+  'plugin-hostile-model': { ids: ['plugin__hostile__weather'] },
+  'plugin-stream-model': { ids: ['plugin__fixture__weather'] },
+  'plugin-chrome-model': { ids: ['plugin__chrome__weather'] },
+  'plugin-unlisted-model': { ids: ['plugin__unlisted__weather'] },
+  'plugin-controls-model': { ids: ['plugin__controls__open_controls'] },
+  // The browser entries share one wire too.
+  'browser-model': { ids: ['browser'] },
+  'browser-credential-model': { ids: ['browser'] },
+  'browser-private-model': { ids: ['browser'] },
+  // The server names its own MCP tools, so the fixture asks by purpose and
+  // reads the concrete names back out of the discovery result.
+  'mcp-model': { query: 'mcp', family: 'mcp__' },
+  'mcp-orphan-model': { query: 'mcp', family: 'mcp__' },
+  'mcp-crash-model': { query: 'mcp', family: 'mcp__' },
+  'mcp-slow-model': { query: 'mcp', family: 'mcp__' },
+  'mcp-http-model': { query: 'mcp', family: 'mcp__' },
+  'agent-delegation-cycle-model': { query: 'mcp', family: 'mcp__' }
+};
+
+// The discovery results in one conversation, oldest first.
+function priorDiscoveries(body) {
+  return (Array.isArray(body.messages) ? body.messages : [])
+    .filter(message => message.role === 'assistant' && Array.isArray(message.tool_calls))
+    .flatMap(message => message.tool_calls)
+    .filter(call => call?.function?.name === DISCOVERY_TOOL)
+    .map(call => {
+      try {
+        return JSON.parse(String(call.function.arguments ?? '{}'));
+      } catch {
+        return {};
+      }
+    });
+}
+
+// A tool result is the work a fixture sequences on; a discovery result is not,
+// so every branch counts its own calls through this filter and its indexes keep
+// meaning what they meant before discovery existed.
+function isDiscoveryResult(message) {
+  if (message?.role !== 'tool') return false;
+  try {
+    const parsed = JSON.parse(String(message.content ?? ''));
+    return Boolean(parsed) && typeof parsed === 'object'
+      && Array.isArray(parsed.loaded) && Array.isArray(parsed.tools);
+  } catch {
+    return false;
+  }
+}
+
+function toolResults(body) {
+  return body.messages.filter(message => message.role === 'tool' && !isDiscoveryResult(message));
+}
+
+// Whether the round already offers what this fixture needs.
+function discoverySatisfied(discovery, advertised) {
+  if (discovery.family) return advertised.some(name => name.startsWith(discovery.family));
+  return (discovery.wants ?? discovery.ids ?? []).every(name => advertised.includes(name));
+}
+
+// Whether this conversation already asked the same thing, so a tool the run
+// cannot have costs one round rather than one round per turn.
+function discoveryAlreadyAsked(discovery, previous) {
+  return previous.some(asked => discovery.query
+    ? asked.query === discovery.query
+    : (asked.ids ?? []).some(id => (discovery.ids ?? []).includes(id)));
+}
+
+// Ask for the withheld tools and stop the turn, so the next round carries them.
+async function requestDiscovery(response, request, sequence) {
+  const call = {
+    id: `call_tool_search_${sequence}`,
+    type: 'function',
+    function: { name: DISCOVERY_TOOL, arguments: JSON.stringify(request) }
+  };
+  response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+  response.flushHeaders();
+  response.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, ...call }] } }] })}\n\n`);
+  await wait(20);
+  response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+  response.end('data: [DONE]\n\n');
+}
+
 // Integration M017: the knowledge brief fixture. A topic that asks for
 // deltas returns one dated development; anything else returns the typed
 // no-cutoff outcome.
@@ -577,6 +694,25 @@ const server = createServer(async (request, response) => {
   if (body.messages?.some(message => String(message.content ?? '').includes('Attachments in this branch'))) {
     lastAttachmentRequest = body;
   }
+  // Tools M007: load what this fixture needs before its branch runs. A discovery
+  // is a turn of its own, so the fixture stops here and the next request carries
+  // the tool the way a real model's next turn does.
+  const discovery = FIXTURE_DISCOVERY[body.model];
+  if (discovery
+    && (!discovery.when || discovery.when(body))
+    && advertisedToolNames.includes(DISCOVERY_TOOL)
+    && !discoverySatisfied(discovery, advertisedToolNames)) {
+    const previous = priorDiscoveries(body);
+    if (previous.length < 2 && !discoveryAlreadyAsked(discovery, previous)) {
+      const missing = (discovery.ids ?? []).filter(name => !advertisedToolNames.includes(name));
+      await requestDiscovery(
+        response,
+        discovery.query ? { query: discovery.query } : { ids: missing },
+        previous.length + 1
+      );
+      return;
+    }
+  }
   const plannerRequest = !body.tools && body.messages?.some(message => message.role === 'system' && String(message.content).includes('planning stage of a server-owned research fanout'));
   const verifierRequest = body.messages?.some(message => message.role === 'system' && String(message.content).includes('final verification editor for an academic research report'))
     || body.messages?.some(message => message.role === 'system' && String(message.content).includes('failed a deterministic citation audit'));
@@ -681,16 +817,10 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     return;
   }
   if (body.model === 'workspace-tool-model') {
-    const workspaceTools = [
-      'workspace_list',
-      'workspace_read',
-      'workspace_write',
-      'workspace_edit',
-      'workspace_search',
-      'workspace_exec'
-    ];
-    const advertised = workspaceTools.every(name => advertisedToolNames.includes(name));
-    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    // The six entries share the `workspace` wire, so that is the name the
+    // round advertises and the one an action call is resolved through.
+    const advertised = advertisedToolNames.includes('workspace');
+    const toolMessages = toolResults(body);
     response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
     response.flushHeaders();
     const answer = async text => {
@@ -757,7 +887,7 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     const crashName = mcpNames.find(name => name.endsWith('__crash_with_child'));
     const slowName = mcpNames.find(name => name.endsWith('__slow_with_child'));
     const lookupName = mcpNames.find(name => name.endsWith('__lookup'));
-    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    const toolMessages = toolResults(body);
     const parse = message => {
       try {
         return JSON.parse(String(message?.content ?? ''));
@@ -847,7 +977,7 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     const fileNames = ['list_attachments', 'search_attachments', 'read_attachment'];
     const anyFileAdvertised = fileNames.some(name => toolNames.includes(name));
     const allFilesAdvertised = fileNames.every(name => toolNames.includes(name));
-    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    const toolMessages = toolResults(body);
     const lastUser = [...body.messages].reverse().find(message =>
       message.role === 'user' && typeof message.content === 'string'
     );
@@ -946,7 +1076,7 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     const toolNames = Array.isArray(body.tools)
       ? body.tools.map(tool => tool.function?.name ?? tool.name)
       : [];
-    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    const toolMessages = toolResults(body);
     const lastUser = [...body.messages].reverse().find(message =>
       message.role === 'user' && typeof message.content === 'string'
     );
@@ -1026,7 +1156,7 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
       ? body.tools.map(tool => tool.function?.name ?? tool.name)
       : [];
     const advertised = toolNames.includes('knowledge_brief');
-    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    const toolMessages = toolResults(body);
     // The live-gate model briefs a real topic so a live Eggsearch 0.4.5
     // can answer it; the fixture models keep their fixture topics.
     const topic = body.model === 'knowledge-brief-empty-model' ? 'fixture empty topic'
@@ -1058,7 +1188,7 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
   }
 
   if (body.model === 'multi-search-model') {
-    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    const toolMessages = toolResults(body);
     response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
     response.flushHeaders();
     if (toolMessages.length < 7) {
@@ -1077,7 +1207,7 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
   }
   if (body.model === 'search-degraded-model' || body.model === 'search-empty-model') {
     const emptyResults = body.model === 'search-empty-model';
-    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    const toolMessages = toolResults(body);
     const call = toolMessages.length === 0
       ? { id: emptyResults ? 'call_a001_empty_search' : 'call_a001_search', type: 'function', function: { name: 'web_search', arguments: JSON.stringify({ query: emptyResults ? 'A001 empty results fixture' : 'A001 weak only fixture' }) } }
       : !emptyResults && toolMessages.length === 1
@@ -1103,7 +1233,7 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     const toolName = hostile ? 'plugin__hostile__weather' : 'plugin__fixture__weather';
     const advertised = Array.isArray(body.tools)
       && body.tools.some(tool => (tool.function?.name ?? tool.name) === toolName);
-    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    const toolMessages = toolResults(body);
     response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
     response.flushHeaders();
     if (!advertised) {
@@ -1131,10 +1261,8 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     // Integration M014: a deterministic nine-tool flow over the fixture site.
     // Refs are stable for the fixture: e1 the text field, e2 the submit
     // button, e3 the download link.
-    const toolMessages = body.messages.filter(message => message.role === 'tool');
-    const advertised = Array.isArray(body.tools)
-      && ['browser_navigate', 'browser_type', 'browser_click', 'browser_snapshot', 'browser_screenshot']
-        .every(name => body.tools.some(tool => (tool.function?.name ?? tool.name) === name));
+    const toolMessages = toolResults(body);
+    const advertised = advertisedToolNames.includes('browser');
     response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
     response.flushHeaders();
     if (!advertised) {
@@ -1179,7 +1307,7 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
   }
   if (body.model === 'browser-credential-model') {
     // Integration M014: a password field is refused before any input event.
-    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    const toolMessages = toolResults(body);
     response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
     response.flushHeaders();
     if (toolMessages.length === 0) {
@@ -1212,7 +1340,7 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
   if (body.model === 'browser-private-model') {
     // Integration M014: the URL policy refuses a link-local address before it
     // loads. The model reports what the tool result said.
-    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    const toolMessages = toolResults(body);
     response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
     response.flushHeaders();
     const urls = [
@@ -1278,7 +1406,7 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     }[body.model];
     const advertised = Array.isArray(body.tools)
       && body.tools.some(tool => (tool.function?.name ?? tool.name) === config.tool);
-    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    const toolMessages = toolResults(body);
     response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
     response.flushHeaders();
     if (!advertised) {
@@ -1307,7 +1435,7 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
   }
   if (body.model === 'question-model') {
     // Questions M001: ask two structured questions, then use the answers.
-    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    const toolMessages = toolResults(body);
     response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
     response.flushHeaders();
     if (toolMessages.length === 0) {
@@ -1349,7 +1477,7 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     const scheduledRun = body.messages.some(message =>
       message.role === 'system' && textOf(message).includes('owner-created scheduled task run')
     );
-    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    const toolMessages = toolResults(body);
     response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
     response.flushHeaders();
     if (!scheduledRun) {
@@ -1415,14 +1543,14 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     return;
   }
   if (body.model === 'tool-loop-model') {
-    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    const toolMessages = toolResults(body);
     const searchResult = typeof toolMessages[0]?.content === 'string' ? toolMessages[0].content : '';
     const url = searchResult.match(/^URL: (.+)$/m)?.[1] ?? 'https://example.com/fixture';
     const sourceId = [...searchResult.matchAll(/\[source:([A-Za-z0-9_-]+)\]/g)].map(match => match[1]).find(id => id !== 'ID') ?? 'src_fixture_1';
     const call = toolMessages.length === 0
       ? { id: 'call_fixture_search', type: 'function', function: { name: 'web_search', arguments: JSON.stringify({ query: 'Tokio Rust runtime' }) } }
       : toolMessages.length === 1
-        ? { id: 'call_fixture_fetch', type: 'function', function: { name: 'web_fetch', arguments: JSON.stringify({ url }) } }
+        ? { id: 'call_fixture_fetch', type: 'function', function: { name: 'fetch', arguments: JSON.stringify({ url }) } }
         : null;
     response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
     response.flushHeaders();
@@ -1924,7 +2052,7 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
         : '';
     const lastUser = [...body.messages].reverse().find(message => message.role === 'user');
     const userText = lastUser ? textOf(lastUser) : '';
-    const toolMessages = body.messages.filter(message => message.role === 'tool');
+    const toolMessages = toolResults(body);
     // Bots M007: this model never reports usage, so the bot's call is recorded
     // as an unmetered call instead of vanishing from the ledger.
     const unmetered = body.model === 'bot-unmetered-model';

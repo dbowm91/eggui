@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
-import { mockProviderUrl } from './test-config';
+import { mockProviderUrl, toolResults } from './test-config';
 import { gotoSettings } from './settings-nav';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
@@ -137,7 +137,7 @@ async function capturedWhen(
 }
 
 function toolMessages(body: CapturedRequest): CapturedMessage[] {
-  return body.messages.filter(message => message.role === 'tool');
+  return toolResults(body.messages);
 }
 
 function toolJson(body: CapturedRequest): Array<Record<string, unknown>> {

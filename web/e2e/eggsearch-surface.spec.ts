@@ -1,5 +1,5 @@
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
-import { mockProviderUrl } from './test-config';
+import { mockProviderUrl, toolResults } from './test-config';
 
 // Integration M016/M017: Eggsearch 0.4.5 advertises nine canonical tools and
 // 0.4.4 advertises ten legacy ones. The client resolves a capability set, so
@@ -117,9 +117,10 @@ test('the 0.4.5 surface is ready and search and fetch work through the canonical
   await expect(page.locator('.message-list')).toContainText('Tool loop complete.');
   await expect(page.locator('.message-list .citation[href="https://example.com/fixture"]').last()).toContainText('Fixture source');
 
-  // The client advertised the knowledge brief to the provider.
+  // Tools M007: the round carries the core set, so the tools this run used
+  // reached the provider through `tool_search`.
   const advertised = await (await request.get(`${mockRoot}/__test/advertised-tools`)).json() as string[];
-  expect(advertised).toContain('knowledge_brief');
+  expect(advertised).toContain('tool_search');
   expect(advertised).toContain('web_search');
   expect(advertised).toContain('fetch');
 
@@ -150,11 +151,14 @@ test('the model calls the knowledge brief and cites a dated development', async 
   const lastRequest = await (await request.get(`${mockRoot}/__test/last-request`)).json() as {
     messages: Array<{ role: string; content?: string }>;
   };
-  const toolMessages = lastRequest.messages.filter(message => message.role === 'tool');
+  const toolMessages = toolResults(lastRequest.messages);
   expect(toolMessages).toHaveLength(1);
   // The tool result carries the citable token itself.
   expect(toolMessages[0].content).toContain('[source:kdelta_fixture_1]');
   expect(toolMessages[0].content).toContain('date_basis=provider_timestamp');
+  // The brief is discoverable, so it reached the provider by being loaded.
+  const advertised = await (await request.get(`${mockRoot}/__test/advertised-tools`)).json() as string[];
+  expect(advertised).toContain('knowledge_brief');
 
   await request.delete(`/api/v1/conversations/${conversationId}`, { headers });
 });

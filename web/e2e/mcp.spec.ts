@@ -2,7 +2,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
-import { mockProviderUrl } from './test-config';
+import { mockProviderUrl, toolResults } from './test-config';
 import { gotoSettings } from './settings-nav';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
@@ -231,15 +231,14 @@ test('the server manager approves two tools, calls one, quarantines a change and
   const requestBody = await (await request.get(`${mockRoot}/__test/last-request`)).json() as {
     messages: Array<{ role: string; content?: unknown }>;
   };
-  const toolResults = requestBody.messages
-    .filter(message => message.role === 'tool')
+  const results = toolResults(requestBody.messages)
     .map(message => JSON.parse(String(message.content)) as Record<string, unknown>);
-  expect(toolResults).toHaveLength(1);
-  expect(toolResults[0].untrusted).toBe(true);
-  expect(toolResults[0].server).toBe(serverId);
-  expect(toolResults[0].tool).toBe('search_notes');
-  expect(String(toolResults[0].content_text)).toContain('Flaky test notes');
-  expect(toolResults[0].truncated).toBe(false);
+  expect(results).toHaveLength(1);
+  expect(results[0].untrusted).toBe(true);
+  expect(results[0].server).toBe(serverId);
+  expect(results[0].tool).toBe('search_notes');
+  expect(String(results[0].content_text)).toContain('Flaky test notes');
+  expect(results[0].truncated).toBe(false);
 
   // Change the fixture's description and review again: the tool is quarantined
   // before the model can see the new text.

@@ -2,7 +2,7 @@ import { execSync } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
-import { mockProviderUrl } from './test-config';
+import { mockProviderUrl, toolResults } from './test-config';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
@@ -157,20 +157,19 @@ test('the fixture flow runs through real Chrome and reaches the library', async 
   const last = await (await request.get(`${mockRoot}/__test/last-request`)).json() as {
     messages: Array<{ role: string; content?: unknown }>;
   };
-  const toolResults = last.messages
-    .filter(message => message.role === 'tool')
+  const results = toolResults(last.messages)
     .map(message => JSON.parse(String(message.content)) as Record<string, unknown>);
-  const navigate = toolResults.find(result => result.tool === 'browser_navigate');
-  expect(navigate, JSON.stringify(toolResults)).toBeTruthy();
+  const navigate = results.find(result => result.tool === 'browser_navigate');
+  expect(navigate, JSON.stringify(results)).toBeTruthy();
   expect(navigate!.untrusted).toBe(true);
   expect(String(navigate!.url)).toContain('/browser-fixture/');
   expect(String(navigate!.title)).toBe('Browser fixture');
-  const snapshotText = toolResults
+  const snapshotText = results
     .map(result => String((result.snapshot as Record<string, unknown> | undefined)?.text ?? ''))
     .join('\n');
   expect(snapshotText).toContain('Thank you widgets');
-  const screenshotResult = toolResults.find(result => result.tool === 'browser_screenshot');
-  expect(screenshotResult, JSON.stringify(toolResults)).toBeTruthy();
+  const screenshotResult = results.find(result => result.tool === 'browser_screenshot');
+  expect(screenshotResult, JSON.stringify(results)).toBeTruthy();
   expect(String(screenshotResult!.attachment_id)).not.toBe('');
 
   // The real side effects: a PNG screenshot and the downloaded text file are
@@ -224,11 +223,10 @@ test('a private address is refused before it loads', async ({ page, request }) =
   const last = await (await request.get(`${mockRoot}/__test/last-request`)).json() as {
     messages: Array<{ role: string; content?: unknown }>;
   };
-  const toolResults = last.messages
-    .filter(message => message.role === 'tool')
+  const results = toolResults(last.messages)
     .map(message => JSON.parse(String(message.content)) as Record<string, unknown>);
-  const refusals = toolResults.filter(result => result.tool === 'browser_navigate');
-  expect(refusals, JSON.stringify(toolResults)).toHaveLength(2);
+  const refusals = results.filter(result => result.tool === 'browser_navigate');
+  expect(refusals, JSON.stringify(results)).toHaveLength(2);
   for (const refusal of refusals) {
     expect(refusal.error).toBe('browser_url_blocked');
     expect(refusal.untrusted).toBe(true);
@@ -255,11 +253,10 @@ test('a password field is refused before any input event', async ({ page, reques
   const last = await (await request.get(`${mockRoot}/__test/last-request`)).json() as {
     messages: Array<{ role: string; content?: unknown }>;
   };
-  const toolResults = last.messages
-    .filter(message => message.role === 'tool')
+  const results = toolResults(last.messages)
     .map(message => JSON.parse(String(message.content)) as Record<string, unknown>);
-  const refusal = toolResults.find(result => result.tool === 'browser_type');
-  expect(refusal, JSON.stringify(toolResults)).toBeTruthy();
+  const refusal = results.find(result => result.tool === 'browser_type');
+  expect(refusal, JSON.stringify(results)).toBeTruthy();
   expect(refusal!.error).toBe('browser_credential_field');
   await page.screenshot({
     path: resolve(evidence, 'm014-credential-refused.png'),

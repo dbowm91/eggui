@@ -1,7 +1,7 @@
 import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
-import { mockProviderOrigin, mockProviderUrl } from './test-config';
+import { mockProviderOrigin, mockProviderUrl, toolResults } from './test-config';
 import { gotoSettings } from './settings-nav';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
@@ -116,7 +116,7 @@ test('weak-only search returns three labelled cards and an open fetch reads both
     const lastRequest = await (await request.get(mockProviderOrigin + '/__test/last-request')).json() as {
       messages: Array<{ role: string; content?: string }>;
     };
-    const toolMessages = lastRequest.messages.filter(message => message.role === 'tool');
+    const toolMessages = toolResults(lastRequest.messages);
     expect(toolMessages).toHaveLength(2);
     const weakResults = toolMessages[0].content ?? '';
     expect(weakResults).toContain('degraded_evidence');
@@ -180,7 +180,7 @@ test('empty search reports no relevant evidence and provider health', async ({ p
     const lastRequest = await (await request.get(mockProviderOrigin + '/__test/last-request')).json() as {
       messages: Array<{ role: string; content?: string }>
     };
-    const toolMessages = lastRequest.messages.filter(message => message.role === 'tool');
+    const toolMessages = toolResults(lastRequest.messages);
     expect(toolMessages).toHaveLength(1);
     expect(toolMessages[0].content).toContain('no_relevant_evidence');
     expect(toolMessages[0].content).toContain('Filter: total=0 kept=0');
