@@ -9,8 +9,8 @@ use sha2::{Digest as _, Sha256};
 
 use super::check_runner::{
     CHECK_EXIT_FILE, CHECK_MARKER_DIR, CHECK_STDERR_FILE, CHECK_STDOUT_FILE, CheckLanguage,
-    CheckRunError, MAX_STDOUT_BYTES, check_wrapper, fixture_output, fixture_selected_with,
-    read_check_output, validate_script_path,
+    CheckRunError, MAX_STDOUT_BYTES, check_wrapper, fixture_output, fixture_script_text,
+    fixture_selected_with, owner_script_of_driver, read_check_output, validate_script_path,
 };
 use super::runtime_manager::{NetworkMode, RuntimeManager};
 use super::supervisor::{
@@ -188,6 +188,54 @@ fn the_fixture_output_is_deterministic_and_reads_the_script() {
     assert_eq!(failing.exit_code, 1);
     assert_eq!(failing.stdout, "fixture: exit 1");
     assert_ne!(failing.digest, quiet.digest);
+}
+
+#[test]
+fn the_fixture_answers_for_the_owner_script_behind_a_generated_driver() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("checks")).unwrap();
+    std::fs::write(root.join("checks/check-1.py"), "exit 1\n").unwrap();
+    std::fs::write(root.join("checks/check-1.driver.py"), "import builtins\n").unwrap();
+
+    // The harness runs the driver; the fixture reports what the owner wrote.
+    assert_eq!(
+        fixture_script_text(root, "checks/check-1.driver.py"),
+        "exit 1\n"
+    );
+    assert_eq!(
+        fixture_output(&fixture_script_text(root, "checks/check-1.driver.py")).exit_code,
+        1
+    );
+    // The owner's own path is unchanged.
+    assert_eq!(fixture_script_text(root, "checks/check-1.py"), "exit 1\n");
+    // A driver with no owner script beside it answers with the driver text, and
+    // a missing file answers with its path, exactly as before.
+    std::fs::write(root.join("checks/orphan.driver.py"), "import builtins\n").unwrap();
+    assert_eq!(
+        fixture_script_text(root, "checks/orphan.driver.py"),
+        "import builtins\n"
+    );
+    assert_eq!(
+        fixture_script_text(root, "checks/missing.driver.py"),
+        "checks/missing.driver.py"
+    );
+}
+
+#[test]
+fn the_owner_script_of_a_driver_is_the_program_harness_pair() {
+    let stem = "0190a4c2-7d55-7c0a-9a3f-1b2c3d4e5f60";
+    let owner = format!("checks/{stem}.py");
+    // Pins the fixture's suffixes to the harness that writes the driver.
+    let driver = crate::bots::program::driver_path(&owner).unwrap();
+    assert_eq!(owner_script_of_driver(&driver), Some(owner.clone()));
+    assert_eq!(owner_script_of_driver(&owner), None);
+    assert_eq!(
+        owner_script_of_driver(&format!("checks/{stem}.driver.sh")),
+        None
+    );
+    assert_eq!(owner_script_of_driver("check-1.driver.py"), None);
+    assert_eq!(owner_script_of_driver("checks/.driver.py"), None);
 }
 
 #[test]

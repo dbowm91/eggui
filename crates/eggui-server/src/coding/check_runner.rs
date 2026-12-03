@@ -64,6 +64,12 @@ const MAX_FIXTURE_SCRIPT_BYTES: usize = 32 * 1024;
 const FIXTURE_ENV: &str = "EGGUI_TEST_CHECK_RUNNER";
 #[cfg(any(test, feature = "test-fixtures"))]
 const FIXTURE_VALUE: &str = "fixture";
+/// The generated program driver the harness runs (`bots::program::driver_path`)
+/// and the owner's script suffix beside it.
+#[cfg(any(test, feature = "test-fixtures"))]
+const FIXTURE_DRIVER_SUFFIX: &str = ".driver.py";
+#[cfg(any(test, feature = "test-fixtures"))]
+const FIXTURE_SCRIPT_SUFFIX: &str = ".py";
 
 /// Bounded result of one check run; it contains no host paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -276,7 +282,7 @@ async fn run_fixture(
     script_relative: &str,
     timeout: Duration,
 ) -> Result<CheckRunOutput, CheckRunError> {
-    let script = fixture_script_text(workspace, script_relative);
+    let script = fixture_script_text(Path::new(&workspace.root_path), script_relative);
     if script.contains("sleep") {
         tokio::time::sleep(Duration::from_secs(1).min(timeout)).await;
     }
@@ -304,13 +310,32 @@ pub(crate) fn fixture_output(script: &str) -> CheckRunOutput {
 }
 
 #[cfg(any(test, feature = "test-fixtures"))]
-fn fixture_script_text(workspace: &CodingWorkspace, script_relative: &str) -> String {
-    let script = read_bounded(
-        &Path::new(&workspace.root_path).join(script_relative),
-        MAX_FIXTURE_SCRIPT_BYTES,
-    );
+pub(crate) fn fixture_script_text(root: &Path, script_relative: &str) -> String {
+    // A Python check runs as a program, so the runner is handed the generated
+    // driver beside the owner's script. The fixture stands in for the script the
+    // owner wrote, never for the harness.
+    if let Some(owner) = owner_script_of_driver(script_relative) {
+        let owner_script = read_bounded(&root.join(&owner), MAX_FIXTURE_SCRIPT_BYTES);
+        if !owner_script.is_empty() {
+            return String::from_utf8_lossy(&owner_script).into_owned();
+        }
+    }
+    let script = read_bounded(&root.join(script_relative), MAX_FIXTURE_SCRIPT_BYTES);
     if script.is_empty() {
         return script_relative.to_owned();
     }
     String::from_utf8_lossy(&script).into_owned()
+}
+
+/// The owner's script behind a generated driver: `checks/<stem>.driver.py` →
+/// `checks/<stem>.py` (`bots::program::driver_path` names the driver). Any
+/// other shape, including the owner's own path, is `None`.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub(crate) fn owner_script_of_driver(script_relative: &str) -> Option<String> {
+    let (directory, name) = script_relative.split_once('/')?;
+    let stem = name.strip_suffix(FIXTURE_DRIVER_SUFFIX)?;
+    if directory.is_empty() || stem.is_empty() {
+        return None;
+    }
+    Some(format!("{directory}/{stem}{FIXTURE_SCRIPT_SUFFIX}"))
 }
