@@ -429,3 +429,155 @@ async fn a_missing_script_fails_before_any_vm_starts() {
     assert!(!message.contains(&directory.path().display().to_string()));
     assert_eq!(supervisor.running_count().await, 0);
 }
+
+// ---- M027 live qualification (ignored by default) ------------------------
+
+/// M027 acceptance on a real VM: the check workspace has Python 3, reaches a
+/// host-served URL under nat, and cannot reach it under none.
+///
+/// Ignored by default: it needs the installed eggui-vm runtime and the check
+/// image, which is pulled on first use.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a real VM; needs the installed runtime and image store"]
+async fn live_python_check_network_is_bounded_by_the_selected_mode() {
+    let runtime_root = live_runtime_root();
+    let server = live_host_server("live-marker");
+    let port = server.port;
+    let directory = tempfile::tempdir().unwrap();
+    let data_dir = directory.path().to_path_buf();
+    let store = Store::open(data_dir.join("eggui.sqlite3")).await.unwrap();
+    let supervisor = WorkspaceSupervisor::new(
+        &data_dir,
+        store.clone(),
+        RuntimeManager::for_tests(runtime_root),
+    )
+    .with_boot_timeout(Duration::from_secs(180));
+    let bot = store.create_bot(Some("Live network".into())).await.unwrap();
+    let workspace = supervisor
+        .ensure_check_workspace(&bot.id, "Live network")
+        .await
+        .unwrap();
+    let layout = WorkspaceLayout::new(supervisor.workspaces_dir(), &workspace.id);
+    std::fs::create_dir_all(layout.root().join("checks")).unwrap();
+    let script = format!(
+        r#"import sys
+import urllib.request
+print("PYTHON_OK " + sys.version.split()[0])
+try:
+    with urllib.request.urlopen("http://192.168.64.1:{port}/marker", timeout=15) as response:
+        body = response.read(200).decode("utf-8", "replace")
+    print("NAT_OK" if "live-marker" in body else "NAT_NO_MARKER " + body[:80])
+except Exception as error:
+    print("NAT_FAILED " + type(error).__name__ + " " + str(error)[:120])
+"#
+    );
+    std::fs::write(layout.root().join("checks/abc.py"), script).unwrap();
+
+    let networked = supervisor
+        .run_check_once(
+            &workspace,
+            "checks/abc.py",
+            CheckLanguage::Python,
+            NetworkMode::Nat,
+            Duration::from_secs(180),
+        )
+        .await
+        .expect("the networked check runs");
+    println!(
+        "nat: exit={} stdout={:?} stderr={:?}",
+        networked.exit_code, networked.stdout, networked.stderr
+    );
+    assert_eq!(networked.exit_code, 0, "{}", networked.stderr);
+    assert!(
+        networked.stdout.contains("PYTHON_OK"),
+        "{}",
+        networked.stdout
+    );
+    assert!(networked.stdout.contains("NAT_OK"), "{}", networked.stdout);
+
+    let offline = supervisor
+        .run_check_once(
+            &workspace,
+            "checks/abc.py",
+            CheckLanguage::Python,
+            NetworkMode::None,
+            Duration::from_secs(180),
+        )
+        .await
+        .expect("the offline check runs");
+    println!(
+        "none: exit={} stdout={:?} stderr={:?}",
+        offline.exit_code, offline.stdout, offline.stderr
+    );
+    assert_eq!(offline.exit_code, 0, "{}", offline.stderr);
+    assert!(offline.stdout.contains("PYTHON_OK"), "{}", offline.stdout);
+    assert!(offline.stdout.contains("NAT_FAILED"), "{}", offline.stdout);
+    assert!(!offline.stdout.contains("NAT_OK"), "{}", offline.stdout);
+}
+
+fn live_runtime_root() -> std::path::PathBuf {
+    let root = std::env::var_os("EGGUI_LIVE_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                .join(".local/share/eggui/coding/runtime")
+        });
+    assert!(
+        root.join("current").is_file(),
+        "no installed runtime at {}",
+        root.display()
+    );
+    root
+}
+
+/// A host HTTP server for the guest to reach through the NAT address.
+///
+/// The server is a child `python3 -m http.server`: an in-process listener in an
+/// unsigned test binary is refused by the macOS application firewall, while the
+/// system interpreter is already allowed to accept connections.
+struct LiveHostServer {
+    child: std::process::Child,
+    port: u16,
+    _directory: tempfile::TempDir,
+}
+
+impl Drop for LiveHostServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn live_host_server(body: &'static str) -> LiveHostServer {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("marker"), body).unwrap();
+    // Reserve a port, then hand it to the child; the gap is a local race only.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let child = std::process::Command::new("python3")
+        .args([
+            "-m",
+            "http.server",
+            &port.to_string(),
+            "--bind",
+            "0.0.0.0",
+            "--directory",
+            directory.path().to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("the host python3 serves the marker");
+    for _ in 0..50 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    LiveHostServer {
+        child,
+        port,
+        _directory: directory,
+    }
+}

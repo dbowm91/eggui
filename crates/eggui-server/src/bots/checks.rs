@@ -2706,4 +2706,157 @@ mod tests {
         );
         assert!(wakes[0].reason.contains("3 calls"), "{}", wakes[0].reason);
     }
+
+    // ---- M028 live qualification (ignored by default) --------------------
+
+    /// M028 acceptance on a real VM: a Python program asks for two palette
+    /// calls across rounds, both settle on the ledger, and its terminal payload
+    /// wakes the bot once.
+    ///
+    /// Ignored by default: it needs the installed eggui-vm runtime and the
+    /// check image, which is pulled on first use.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "boots a real VM; needs the installed runtime and image store"]
+    async fn live_program_calls_round_trip_on_the_vm() {
+        let _real = real_runner().await;
+        let runtime_root = live_runtime_root();
+        let (directory, mut state) = test_state().await;
+        // The palette's memory adapter is local; fetch would need a live
+        // Eggsearch and is not needed to qualify the round loop.
+        state.eggsearch = None;
+        state.coding_workspaces = crate::coding::WorkspaceSupervisor::new(
+            directory.path(),
+            state.store.clone(),
+            crate::coding::RuntimeManager::for_tests(runtime_root),
+        )
+        .with_boot_timeout(Duration::from_secs(180));
+        let bot = bot(&state, "Live program").await;
+        state
+            .store
+            .create_memory(memory(
+                "project",
+                Some(&bot.folder_id),
+                "Live scope",
+                "livemarker in this bot folder",
+            ))
+            .await
+            .unwrap();
+        let script = r#"first = tool("memory_search", query="livemarker")
+second = tool("memory_search", query="livemarker")
+seen = len(first["results"]) + len(second["results"])
+result({"outcome": "wake", "reason": "two calls saw %d memories" % seen})
+"#;
+        let check = create_check_with_modes(
+            &state,
+            &bot,
+            "Live program",
+            script,
+            600,
+            "nonzero",
+            CheckModes {
+                language: CheckLanguage::Python,
+                network: NetworkMode::None,
+            },
+        )
+        .await
+        .unwrap();
+        let started = std::time::Instant::now();
+        run_now(&state, &bot, &check.id)
+            .await
+            .expect("the program run completes");
+        let runs = state
+            .store
+            .list_bot_check_runs(check.id.clone(), 5)
+            .await
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        let run = &runs[0];
+        println!(
+            "run: outcome={} exit={:?} error={:?} excerpt={:?} elapsed={:?}",
+            run.outcome,
+            run.exit_code,
+            run.error_code,
+            run.output_excerpt,
+            started.elapsed()
+        );
+        assert_eq!(
+            run.outcome, "matched",
+            "error={:?} excerpt={:?}",
+            run.error_code, run.output_excerpt
+        );
+        let calls = state
+            .store
+            .list_bot_program_calls(run.id.clone())
+            .await
+            .unwrap();
+        println!(
+            "calls: {:?}",
+            calls
+                .iter()
+                .map(|call| (
+                    call.seq,
+                    call.tool.as_str(),
+                    call.state.as_str(),
+                    call.error_code.as_deref()
+                ))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(calls.len(), 2, "one broker call per round");
+        assert!(calls.iter().all(|call| call.state == "completed"));
+        assert!(calls.iter().all(|call| call.result_json.is_some()));
+        let wakes = state.store.list_bot_wakes(bot.id.clone(), 5).await.unwrap();
+        assert_eq!(wakes.len(), 1, "exactly one wake for the terminal payload");
+        assert!(wakes[0].reason.contains("2 calls"), "{}", wakes[0].reason);
+        assert!(
+            run.output_excerpt
+                .as_deref()
+                .unwrap_or_default()
+                .contains("two calls saw"),
+            "{:?}",
+            run.output_excerpt
+        );
+    }
+
+    fn live_runtime_root() -> std::path::PathBuf {
+        let root = std::env::var_os("EGGUI_LIVE_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                    .join(".local/share/eggui/coding/runtime")
+            });
+        assert!(
+            root.join("current").is_file(),
+            "no installed runtime at {}",
+            root.display()
+        );
+        root
+    }
+
+    fn memory(
+        scope: &str,
+        folder_id: Option<&str>,
+        title: &str,
+        content: &str,
+    ) -> eggui_store::NewMemory {
+        eggui_store::NewMemory {
+            scope: scope.into(),
+            folder_id: folder_id.map(str::to_owned),
+            kind: "fact".into(),
+            title: title.into(),
+            content: content.into(),
+            retrieval_keys: None,
+            confidence: Some(0.9),
+            importance: Some(4),
+            sensitivity: None,
+            pinned: Some(false),
+            origin: None,
+            entities: Vec::new(),
+            source_conversation_id: None,
+            source_message_id: None,
+            source_run_id: None,
+            source_label: None,
+            source_excerpt: None,
+            evidence_role: None,
+        }
+    }
 }
