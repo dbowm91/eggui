@@ -1,11 +1,10 @@
 # ADR-0038 — Progressive tool exposure
 
-Status: **proposed**, 2026-12-02 — awaiting the owner's acceptance. This ADR
-authorizes nothing until it is accepted, and [Tools M007](../implementation/tools/007-progressive-tool-exposure.md)
-stays blocked until then. It **supersedes decision 5 of**
-[ADR-0024](ADR-0024-owner-tool-catalog.md) and the roadmap invariant that repeats
-it; ADR-0024 itself is superseded, never rewritten
-([planning process](../003-planning-process.md) §3).
+Status: **accepted**, 2026-12-03 (owner direction, "Accept and build M007"). It
+authorizes [Tools M007](../implementation/tools/007-progressive-tool-exposure.md) and
+nothing else. It **supersedes decision 5 of** [ADR-0024](ADR-0024-owner-tool-catalog.md)
+and the roadmap invariant that repeats it; ADR-0024 itself is superseded, never
+rewritten ([planning process](../003-planning-process.md) §3).
 
 Related: [ADR-0024](ADR-0024-owner-tool-catalog.md) (the catalog, per-tool control
 and the decision this replaces), [ADR-0009](ADR-0009-adaptive-web-search-budgets-and-search-subagent.md)
@@ -224,7 +223,7 @@ applies to the next run.
 
 ## What this ADR does not authorize
 
-Implementation without an accepted version of this document. User-authored static
+Implementation beyond Tools M007. User-authored static
 tools. Changing M005's budget numbers or its hard ceiling. Changing M003's
 concurrency bound or execution classes. Any widening of authorization by
 discovery, in any path, including a child agent's. Semantic search over tool
