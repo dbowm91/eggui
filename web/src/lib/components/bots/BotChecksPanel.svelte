@@ -105,6 +105,7 @@
 
 <section class="bot-checks" aria-label="Checks for {bot.name}" data-bot-checks={bot.id}>
   <p class="bot-checks-heading">Checks</p>
+  <p class="hint">A Python check runs as a program: it can call fetch and memory_search through tool(), up to 8 rounds per run.</p>
 
   {#if loadError}
     <p class="error-text" role="alert">{loadError}</p>

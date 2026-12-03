@@ -18,6 +18,8 @@ use eggui_store::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::program;
+use super::program_run::{self, ProgramRun};
 use super::wakes;
 use crate::coding::NetworkMode;
 use crate::coding::WorkspaceError;
@@ -665,67 +667,205 @@ async fn execute_check(
             )
             .await;
     }
-    let result = check_runner::run(
-        state,
-        &workspace,
-        &check.script_path,
-        &check.language,
-        &check.network,
-        Duration::from_secs(CHECK_RUN_TIMEOUT_SECS),
-    )
-    .await;
-    match result {
-        Ok(output) if output.timed_out => {
-            record_failure(
-                state,
-                bot,
-                check,
-                &run.id,
-                "timeout",
-                "The check timed out.",
-                Some(i64::from(output.exit_code)),
-            )
-            .await;
-        }
-        Ok(output) => {
-            record_result(state, bot, check, &run.id, output).await;
-        }
-        Err(CheckRunError::Busy) => {
-            record_skipped(
-                state,
-                check,
-                now,
-                "workspace_busy",
-                "The check workspace is busy.",
-                Some(&run.id),
-            )
-            .await;
-            let _ = state
-                .store
-                .update_bot_check(
-                    check.id.clone(),
-                    BotCheckPatch {
-                        next_run_at_ms: Some(Some(now.saturating_add(BUSY_RETRY_MS))),
-                        ..Default::default()
+    if check.language == CheckLanguage::Python.as_stored() {
+        run_program_check(state, bot, check, &workspace, &run.id, now).await;
+    } else {
+        let result = check_runner::run(
+            state,
+            &workspace,
+            &check.script_path,
+            &check.language,
+            &check.network,
+            Duration::from_secs(CHECK_RUN_TIMEOUT_SECS),
+        )
+        .await;
+        match result {
+            Ok(output) if output.timed_out => {
+                record_failure(
+                    state,
+                    bot,
+                    check,
+                    &run.id,
+                    FailureDetail {
+                        code: "timeout",
+                        message: "The check timed out.",
+                        exit_code: Some(i64::from(output.exit_code)),
+                        excerpt: None,
                     },
                 )
                 .await;
-        }
-        Err(error) => {
-            record_failure(
-                state,
-                bot,
-                check,
-                &run.id,
-                error.code(),
-                &error.message(),
-                None,
-            )
-            .await;
+            }
+            Ok(output) => {
+                record_result(state, bot, check, &run.id, output).await;
+            }
+            Err(CheckRunError::Busy) => record_busy(state, check, now, &run.id).await,
+            Err(error) => {
+                let message = error.message();
+                record_failure(
+                    state,
+                    bot,
+                    check,
+                    &run.id,
+                    FailureDetail {
+                        code: error.code(),
+                        message: &message,
+                        exit_code: None,
+                        excerpt: None,
+                    },
+                )
+                .await;
+            }
         }
     }
     state.workspace_notify.notify_waiters();
     Ok(())
+}
+
+/// A deferred attempt: one skipped row, and the next due time moves out by the
+/// busy backoff. It never overwrites the last real result.
+async fn record_busy(state: &AppState, check: &BotCheck, now: i64, run_id: &str) {
+    record_skipped(
+        state,
+        check,
+        now,
+        "workspace_busy",
+        "The check workspace is busy.",
+        Some(run_id),
+    )
+    .await;
+    let _ = state
+        .store
+        .update_bot_check(
+            check.id.clone(),
+            BotCheckPatch {
+                next_run_at_ms: Some(Some(now.saturating_add(BUSY_RETRY_MS))),
+                ..Default::default()
+            },
+        )
+        .await;
+}
+
+/// A Python check is a program. Its rounds, ledger and terminal request belong
+/// to `program_run`; this function only maps the outcome onto the run row.
+///
+/// A refused call, a cap, a timeout or a protocol violation ends the run with
+/// its coded error and wakes nobody. Only a terminal payload with
+/// `outcome="wake"` enqueues a wake, and that wake is the run's one wake.
+async fn run_program_check(
+    state: &AppState,
+    bot: &BotRecord,
+    check: &BotCheck,
+    workspace: &CodingWorkspace,
+    run_id: &str,
+    now: i64,
+) {
+    match program_run::execute(state, bot, check, workspace, run_id, now).await {
+        ProgramRun::Busy => record_busy(state, check, now, run_id).await,
+        ProgramRun::Unavailable => {
+            record_failure(
+                state,
+                bot,
+                check,
+                run_id,
+                FailureDetail {
+                    code: "runtime_unavailable",
+                    message: "The coding runtime is not available.",
+                    exit_code: None,
+                    excerpt: None,
+                },
+            )
+            .await;
+        }
+        ProgramRun::Failure {
+            code,
+            message,
+            exit_code,
+            excerpt,
+        } => {
+            record_failure(
+                state,
+                bot,
+                check,
+                run_id,
+                FailureDetail {
+                    code: &code,
+                    message: &message,
+                    exit_code: exit_code.map(i64::from),
+                    excerpt,
+                },
+            )
+            .await;
+        }
+        ProgramRun::Completed {
+            output,
+            terminal,
+            calls,
+        } => match terminal {
+            Some(result) if result.outcome == "wake" => {
+                let reason = program::wake_reason(&check.name, calls, &result.payload, run_id);
+                let wake_id = wakes::enqueue_check_wake(state, &bot.id, reason)
+                    .await
+                    .map(|wake| wake.id);
+                finish_program_run(
+                    state,
+                    run_id,
+                    "matched",
+                    &output,
+                    wake_id,
+                    Some(payload_excerpt(&result.payload)),
+                )
+                .await;
+            }
+            Some(result) => {
+                finish_program_run(
+                    state,
+                    run_id,
+                    "quiet",
+                    &output,
+                    None,
+                    Some(payload_excerpt(&result.payload)),
+                )
+                .await;
+            }
+            // No terminal request: the script shape M027 already ran, so the
+            // check's condition still decides matched versus quiet.
+            None => record_result(state, bot, check, run_id, output).await,
+        },
+    }
+}
+
+/// Finish a program run whose terminal request decided the outcome. The
+/// excerpt is the script's own result payload, not a wrapper diagnostic.
+async fn finish_program_run(
+    state: &AppState,
+    run_id: &str,
+    outcome: &str,
+    output: &CheckRunOutput,
+    wake_id: Option<String>,
+    excerpt: Option<String>,
+) {
+    let excerpt = excerpt.unwrap_or_else(|| output_excerpt(output));
+    let _ = state
+        .store
+        .finish_bot_check_run(
+            run_id.to_owned(),
+            BotCheckRunFinish {
+                exit_code: Some(i64::from(output.exit_code)),
+                output_digest: Some(output.digest.clone()),
+                output_excerpt: Some(excerpt),
+                outcome: outcome.to_owned(),
+                wake_id,
+                error_code: None,
+                error_message: None,
+                finished_at_ms: now_ms(),
+            },
+        )
+        .await;
+}
+
+fn payload_excerpt(payload: &serde_json::Value) -> String {
+    let text = serde_json::to_string(payload).unwrap_or_default();
+    truncate_chars(&text, eggui_store::MAX_BOT_CHECK_EXCERPT_BYTES)
 }
 
 /// Apply the check's condition to a completed run, enqueue exactly one wake on
@@ -772,6 +912,15 @@ async fn record_result(
         .await;
 }
 
+/// The coded detail of one failed run.
+struct FailureDetail<'a> {
+    code: &'a str,
+    message: &'a str,
+    exit_code: Option<i64>,
+    /// The bounded output that explains the failure, when there is one.
+    excerpt: Option<String>,
+}
+
 /// Record a failed run. Only the first consecutive failure wakes, so a broken
 /// script cannot storm the queue; recovery resets the streak in the store.
 async fn record_failure(
@@ -779,10 +928,14 @@ async fn record_failure(
     bot: &BotRecord,
     check: &BotCheck,
     run_id: &str,
-    code: &str,
-    message: &str,
-    exit_code: Option<i64>,
+    detail: FailureDetail<'_>,
 ) {
+    let FailureDetail {
+        code,
+        message,
+        exit_code,
+        excerpt,
+    } = detail;
     let message: String = message.chars().take(MAX_ERROR_MESSAGE_CHARS).collect();
     let wake_id = if check.consecutive_failures == 0 {
         let reason = failed_reason(&check.name, &message, run_id);
@@ -799,7 +952,7 @@ async fn record_failure(
             BotCheckRunFinish {
                 exit_code,
                 output_digest: None,
-                output_excerpt: None,
+                output_excerpt: excerpt,
                 outcome: "failed".to_owned(),
                 wake_id,
                 error_code: Some(code.to_owned()),
@@ -861,7 +1014,7 @@ async fn record_skipped(
 
 /// The run row's excerpt: stdout, then stderr, trimmed and bounded at the
 /// store's 2 KiB. The wake reason takes a shorter, single-line slice.
-fn output_excerpt(output: &CheckRunOutput) -> String {
+pub(crate) fn output_excerpt(output: &CheckRunOutput) -> String {
     let mut text = output.stdout.trim_end().to_owned();
     let stderr = output.stderr.trim_end();
     if !stderr.is_empty() {
@@ -2422,5 +2575,135 @@ mod tests {
         let listed = state.coding_workspaces.list(false).await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, "owner-ws");
+    }
+
+    #[tokio::test]
+    async fn a_python_check_runs_as_a_program_and_keeps_the_condition_path() {
+        let _fixture = fixture_runner().await;
+        let (_directory, state) = test_state().await;
+        let bot = bot(&state, "Alpha").await;
+        let check = create_check_with_modes(
+            &state,
+            &bot,
+            "Program",
+            "print('ok')\n",
+            600,
+            "nonzero",
+            CheckModes {
+                language: CheckLanguage::Python,
+                network: NetworkMode::Nat,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(check.script_path.ends_with(".py"));
+        force_due(&state, &check.id).await;
+
+        run_due(&state).await;
+
+        let runs = state
+            .store
+            .list_bot_check_runs(check.id.clone(), 10)
+            .await
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        // No terminal result: the check's condition still decides, exactly as
+        // it did before the program path existed.
+        assert_eq!(runs[0].outcome, "quiet");
+        assert_eq!(runs[0].exit_code, Some(0));
+        assert!(
+            state
+                .store
+                .list_bot_program_calls(runs[0].id.clone())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // The harness wrote the prelude and round file, and removed its driver.
+        let workspace = check_workspace(&state, &bot.id).await;
+        let root = Path::new(&workspace.root_path);
+        assert!(root.join(".eggui-program/eggui_program.py").is_file());
+        assert!(root.join(".eggui-program/round.json").is_file());
+        assert!(
+            !root
+                .join(program::driver_path(&check.script_path).unwrap())
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_program_wake_is_one_notification_naming_the_program_and_call_count() {
+        let (_directory, state) = test_state().await;
+        let bot = bot(&state, "Alpha").await;
+        let check = create_check_with_modes(
+            &state,
+            &bot,
+            "Program wake",
+            "print('ok')\n",
+            600,
+            "nonzero",
+            CheckModes {
+                language: CheckLanguage::Python,
+                network: NetworkMode::None,
+            },
+        )
+        .await
+        .unwrap();
+        let run = state
+            .store
+            .insert_bot_check_run(NewBotCheckRun {
+                check_id: check.id.clone(),
+                started_at_ms: now_ms(),
+            })
+            .await
+            .unwrap();
+        let payload = serde_json::json!({"outcome": "wake", "reason": "the page changed"});
+        let reason = program::wake_reason(&check.name, 3, &payload, &run.id);
+        let wake_id = wakes::enqueue_check_wake(&state, &bot.id, reason)
+            .await
+            .map(|wake| wake.id);
+        let output = CheckRunOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+            digest: "digest".to_owned(),
+        };
+        finish_program_run(
+            &state,
+            &run.id,
+            "matched",
+            &output,
+            wake_id.clone(),
+            Some(payload_excerpt(&payload)),
+        )
+        .await;
+
+        let runs = state
+            .store
+            .list_bot_check_runs(check.id.clone(), 5)
+            .await
+            .unwrap();
+        assert_eq!(runs[0].outcome, "matched");
+        assert_eq!(runs[0].wake_id, wake_id);
+        assert!(
+            runs[0]
+                .output_excerpt
+                .as_deref()
+                .unwrap()
+                .contains("the page changed")
+        );
+        let wakes = state
+            .store
+            .list_bot_wakes(bot.id.clone(), 10)
+            .await
+            .unwrap();
+        assert_eq!(wakes.len(), 1, "exactly one wake per program result");
+        assert!(
+            wakes[0].reason.contains("Program \"Program wake\""),
+            "{}",
+            wakes[0].reason
+        );
+        assert!(wakes[0].reason.contains("3 calls"), "{}", wakes[0].reason);
     }
 }

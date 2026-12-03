@@ -1,11 +1,15 @@
-//! Deterministic policy and broker adapter for Bots M028 program calls.
+//! Deterministic policy, file protocol and broker adapter for Bots M028
+//! program calls.
 //!
-//! The round driver is intentionally a later slice. This module defines its
-//! bounded file protocol, palette validation, canonical argument digest and the
-//! two read-only host adapters.
+//! The harness owns every file here: the prelude, the driver, the round file
+//! and the request file. A check script only ever calls the four prelude
+//! helpers; it never writes the protocol files itself. Palette validation,
+//! canonical argument digests and the two read-only adapters live here; the
+//! round loop lives in `program_run`.
 
-use std::time::Duration;
+use std::{io::Read as _, path::Path, time::Duration};
 
+use eggui_store::BotProgramCall;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -80,6 +84,247 @@ def result(payload):
     _write_request({"kind": "result", "outcome": outcome, "payload": payload})
     raise SystemExit(0)
 "#;
+
+/// Workspace-relative directory the harness owns inside a check workspace.
+pub(crate) const PROGRAM_DIRECTORY: &str = ".eggui-program";
+pub(crate) const PROGRAM_PRELUDE_FILE: &str = "eggui_program.py";
+pub(crate) const PROGRAM_ROUND_FILE: &str = "round.json";
+pub(crate) const PROGRAM_REQUEST_FILE: &str = "request.json";
+/// The driver sits beside the owner's script so the one validated path shape,
+/// `checks/<name>.py`, covers it unchanged.
+pub(crate) const PROGRAM_DRIVER_SUFFIX: &str = ".driver.py";
+pub(crate) const PROGRAM_SCRIPT_SUFFIX: &str = ".py";
+/// Maximum bytes read from `request.json` before the request is refused.
+pub(crate) const PROGRAM_REQUEST_CAP: usize = 64 * 1024;
+
+/// The harness writes this source to `checks/<name>.driver.py`.
+///
+/// The prelude runs in its own globals and the owner's script runs in fresh
+/// globals that expose exactly `tool`, `now`, `log` and `result`, so a script
+/// variable can never corrupt the memo table. `python3 -I` keeps the script
+/// directory off `sys.path`, which is why the prelude is executed rather
+/// than imported.
+pub(crate) const DRIVER: &str = r#"import builtins
+from pathlib import Path
+
+_here = Path(__file__).resolve()
+if not _here.name.endswith(".driver.py"):
+    raise SystemExit("eggui: the program driver name is invalid")
+_stem = _here.name[: -len(".driver.py")]
+_script_name = "checks/" + _stem + ".py"
+_script = _here.with_name(_stem + ".py")
+_directory = _here.parent.parent / ".eggui-program"
+_prelude_file = _directory / "eggui_program.py"
+
+with _prelude_file.open("r", encoding="utf-8") as _file:
+    _prelude_source = _file.read()
+with _script.open("r", encoding="utf-8") as _file:
+    _script_source = _file.read()
+
+_prelude_globals = {
+    "__name__": "__eggui_program__",
+    "__file__": str(_prelude_file),
+    "__builtins__": builtins,
+}
+exec(compile(_prelude_source, str(_prelude_file), "exec"), _prelude_globals)
+
+_script_globals = {
+    "__name__": "__main__",
+    "__file__": _script_name,
+    "__builtins__": builtins,
+    "tool": _prelude_globals["tool"],
+    "now": _prelude_globals["now"],
+    "log": _prelude_globals["log"],
+    "result": _prelude_globals["result"],
+}
+exec(compile(_script_source, _script_name, "exec"), _script_globals)
+"#;
+
+/// `checks/<stem>.py` → `checks/<stem>.driver.py`. Any other shape is
+/// refused before a file is written.
+pub(crate) fn driver_path(script_relative: &str) -> Result<String, String> {
+    let (directory, name) = script_relative
+        .split_once('/')
+        .ok_or_else(|| "program_script_invalid".to_owned())?;
+    let stem = name
+        .strip_suffix(PROGRAM_SCRIPT_SUFFIX)
+        .ok_or_else(|| "program_script_invalid".to_owned())?;
+    let safe = stem
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.'));
+    if directory != "checks" || stem.is_empty() || !safe {
+        return Err("program_script_invalid".to_owned());
+    }
+    Ok(format!("checks/{stem}{PROGRAM_DRIVER_SUFFIX}"))
+}
+
+/// Write the prelude and the driver for one run. The script's own
+/// `state.json` survives: only harness-owned files are replaced.
+pub(crate) fn prepare_program_files(root: &Path, script_relative: &str) -> Result<(), String> {
+    let driver = driver_path(script_relative)?;
+    let directory = root.join(PROGRAM_DIRECTORY);
+    if directory.is_symlink() {
+        let _ = std::fs::remove_file(&directory);
+    }
+    std::fs::create_dir_all(&directory).map_err(|_| "program_setup_failed".to_owned())?;
+    // The driver sits beside the script; the directory itself is created by the
+    // check that wrote the script, and created here so a first run never races it.
+    std::fs::create_dir_all(root.join("checks")).map_err(|_| "program_setup_failed".to_owned())?;
+    write_owned_file(&directory.join(PROGRAM_PRELUDE_FILE), PRELUDE.as_bytes())?;
+    write_owned_file(&root.join(driver), DRIVER.as_bytes())?;
+    Ok(())
+}
+
+/// Replace one harness-owned file, never writing through a planted symlink.
+fn write_owned_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if path.is_symlink() {
+        let _ = std::fs::remove_file(path);
+    }
+    std::fs::write(path, bytes).map_err(|_| "program_setup_failed".to_owned())
+}
+
+/// Publish one round file. It is parsed back first so a malformed contract can
+/// never reach a script as a confusing traceback.
+pub(crate) fn write_program_round(root: &Path, round: &ProgramRound) -> Result<(), String> {
+    let text = serde_json::to_string(round).map_err(|_| "program_round_invalid".to_owned())?;
+    parse_program_round(&text)?;
+    let directory = root.join(PROGRAM_DIRECTORY);
+    std::fs::create_dir_all(&directory).map_err(|_| "program_setup_failed".to_owned())?;
+    std::fs::write(directory.join(PROGRAM_ROUND_FILE), text)
+        .map_err(|_| "program_setup_failed".to_owned())
+}
+
+/// Remove the previous round's request so a normal exit can never be read as a
+/// call from an earlier round.
+pub(crate) fn clear_program_request(root: &Path) -> Result<(), String> {
+    match std::fs::remove_file(root.join(PROGRAM_DIRECTORY).join(PROGRAM_REQUEST_FILE)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("program_setup_failed".to_owned()),
+    }
+}
+
+/// Read the script's request, bounded. `Ok(None)` means the script wrote none.
+pub(crate) fn read_program_request(root: &Path) -> Result<Option<String>, String> {
+    let path = root.join(PROGRAM_DIRECTORY).join(PROGRAM_REQUEST_FILE);
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("program_setup_failed".to_owned()),
+    };
+    let mut bytes = Vec::new();
+    file.take((PROGRAM_REQUEST_CAP + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "program_setup_failed".to_owned())?;
+    if bytes.len() > PROGRAM_REQUEST_CAP {
+        return Err("program_request_invalid".to_owned());
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| "program_request_invalid".to_owned())
+}
+
+/// Remove the driver after a run; the prelude stays for the next run and the
+/// script's own state file is untouched.
+pub(crate) fn remove_program_driver(root: &Path, script_relative: &str) {
+    if let Ok(driver) = driver_path(script_relative) {
+        let path = root.join(driver);
+        if path.is_file() || path.is_symlink() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Rebuild the round file's replay results from the durable ledger. A completed
+/// call replays its stored value; a failed or interrupted call replays a bounded
+/// error object so the script can continue deterministically.
+pub(crate) fn replay_results(calls: &[BotProgramCall]) -> Vec<ProgramReplayResult> {
+    calls
+        .iter()
+        .map(|call| {
+            let value = match call.state.as_str() {
+                "completed" => call
+                    .result_json
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str(text).ok())
+                    .unwrap_or(Value::Null),
+                _ => serde_json::json!({
+                    "error": call
+                        .error_code
+                        .clone()
+                        .unwrap_or_else(|| "program_call_failed".to_owned()),
+                }),
+            };
+            ProgramReplayResult {
+                seq: call.seq,
+                name: call.tool.clone(),
+                digest: call.arguments_digest.clone(),
+                value,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn text_digest(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+/// The one wake a program's terminal payload enqueues. It always names the
+/// program and the completed call count and never exceeds the store's reason
+/// bound.
+pub(crate) fn wake_reason(check_name: &str, calls: u32, payload: &Value, run_id: &str) -> String {
+    let name = one_line(check_name, 120);
+    let summary = payload_summary(payload);
+    let head = if summary.is_empty() {
+        format!("Program \"{name}\" woke")
+    } else {
+        format!("Program \"{name}\" woke: {summary}")
+    };
+    let tail = format!(
+        " · {calls} call{} · run {run_id}",
+        if calls == 1 { "" } else { "s" }
+    );
+    let budget = PROGRAM_WAKE_REASON_MAX
+        .min(eggui_store::MAX_BOT_WAKE_REASON_CHARS)
+        .saturating_sub(tail.chars().count());
+    let head: String = head.chars().take(budget).collect();
+    format!("{head}{tail}")
+}
+
+fn payload_summary(payload: &Value) -> String {
+    if let Some(object) = payload.as_object() {
+        for key in ["reason", "summary", "message", "title", "text"] {
+            if let Some(text) = object.get(key).and_then(Value::as_str) {
+                let text = one_line(text, 600);
+                if !text.is_empty() {
+                    return text;
+                }
+            }
+        }
+    }
+    let text = serde_json::to_string(payload).unwrap_or_else(|_| "null".to_owned());
+    one_line(&text, 600)
+}
+
+fn one_line(text: &str, cap: usize) -> String {
+    let mut out = String::new();
+    let mut space = false;
+    for character in text.chars() {
+        if out.chars().count() >= cap {
+            break;
+        }
+        if character.is_control() || character.is_whitespace() {
+            if !space && !out.is_empty() {
+                out.push(' ');
+                space = true;
+            }
+        } else {
+            out.push(character);
+            space = false;
+        }
+    }
+    out.trim_end().to_owned()
+}
 
 /// Data the harness makes available to each deterministic script replay.
 /// Results contain completed calls with the digest of their canonical arguments.
@@ -692,5 +937,286 @@ mod tests {
             .unwrap_err(),
             "program_tool_not_allowed"
         );
+        // The ledger cap: a seventeenth call is refused even in sequence.
+        assert_eq!(
+            parse_program_request(
+                r#"{"kind":"call","seq":16,"name":"fetch","arguments":{"url":"https://example.com"}}"#,
+                16,
+            )
+            .unwrap_err(),
+            "program_call_limit"
+        );
+    }
+
+    fn row(
+        seq: i64,
+        tool: &str,
+        digest: &str,
+        result_json: Option<&str>,
+        error_code: Option<&str>,
+    ) -> BotProgramCall {
+        BotProgramCall {
+            id: format!("call-{seq}"),
+            check_id: "check-1".to_owned(),
+            run_id: "run-1".to_owned(),
+            seq,
+            tool: tool.to_owned(),
+            arguments_json: "{}".to_owned(),
+            arguments_digest: digest.to_owned(),
+            state: if result_json.is_some() {
+                "completed".to_owned()
+            } else if error_code.is_some() {
+                "failed".to_owned()
+            } else {
+                "unknown".to_owned()
+            },
+            result_json: result_json.map(str::to_owned),
+            result_digest: None,
+            error_code: error_code.map(str::to_owned),
+            started_at_ms: 1,
+            finished_at_ms: Some(2),
+        }
+    }
+
+    #[test]
+    fn driver_path_maps_a_python_script_and_refuses_other_shapes() {
+        assert_eq!(
+            driver_path("checks/abc.py").unwrap(),
+            "checks/abc.driver.py"
+        );
+        for bad in [
+            "abc.py",
+            "checks/abc.sh",
+            "checks/abc",
+            "checks//abc.py",
+            "checks/../abc.py",
+            "checks/.py",
+            "other/abc.py",
+        ] {
+            assert!(driver_path(bad).is_err(), "{bad}");
+        }
+        // The runner's own validator accepts the driver shape unchanged.
+        assert!(
+            crate::coding::check_runner::validate_script_path(
+                "checks/abc.driver.py",
+                crate::coding::check_runner::CheckLanguage::Python,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn prepare_rewrites_harness_files_and_keeps_the_script_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::create_dir_all(root.join(PROGRAM_DIRECTORY)).unwrap();
+        std::fs::write(
+            root.join(PROGRAM_DIRECTORY).join("state.json"),
+            "{\"seen\":1}",
+        )
+        .unwrap();
+        prepare_program_files(root, "checks/one.py").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join(PROGRAM_DIRECTORY).join(PROGRAM_PRELUDE_FILE))
+                .unwrap(),
+            PRELUDE
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("checks/one.driver.py")).unwrap(),
+            DRIVER
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(PROGRAM_DIRECTORY).join("state.json")).unwrap(),
+            "{\"seen\":1}"
+        );
+        remove_program_driver(root, "checks/one.py");
+        assert!(!root.join("checks/one.driver.py").exists());
+    }
+
+    #[test]
+    fn a_request_larger_than_the_cap_is_refused_and_clear_is_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        prepare_program_files(root, "checks/one.py").unwrap();
+        assert!(read_program_request(root).unwrap().is_none());
+        clear_program_request(root).unwrap();
+        std::fs::write(
+            root.join(PROGRAM_DIRECTORY).join(PROGRAM_REQUEST_FILE),
+            "x".repeat(PROGRAM_REQUEST_CAP + 1),
+        )
+        .unwrap();
+        assert_eq!(
+            read_program_request(root).unwrap_err(),
+            "program_request_invalid"
+        );
+    }
+
+    #[test]
+    fn replay_maps_a_completed_row_and_a_failed_row() {
+        let calls = vec![
+            row(0, "fetch", "digest-a", Some(r#"{"url":"https://a"}"#), None),
+            row(1, "fetch", "digest-b", None, Some("program_fetch_failed")),
+            row(2, "fetch", "digest-c", None, None),
+        ];
+        let replay = replay_results(&calls);
+        assert_eq!(replay.len(), 3);
+        assert_eq!(replay[0].seq, 0);
+        assert_eq!(replay[0].digest, "digest-a");
+        assert_eq!(replay[0].value["url"], "https://a");
+        assert_eq!(replay[1].value["error"], "program_fetch_failed");
+        assert_eq!(replay[2].value["error"], "program_call_failed");
+    }
+
+    #[test]
+    fn the_wake_reason_names_the_program_and_the_call_count_and_is_bounded() {
+        let reason = wake_reason(
+            "Nightly",
+            3,
+            &serde_json::json!({"outcome": "wake", "reason": "the page changed"}),
+            "run-1",
+        );
+        assert!(reason.contains("Nightly"), "{reason}");
+        assert!(reason.contains("3 calls"), "{reason}");
+        assert!(reason.contains("the page changed"), "{reason}");
+        assert!(reason.chars().count() <= PROGRAM_WAKE_REASON_MAX);
+        let single = wake_reason("Nightly", 1, &serde_json::json!({}), "run-1");
+        assert!(single.contains("1 call"), "{single}");
+        let long = wake_reason(
+            &"n".repeat(5_000),
+            2,
+            &serde_json::json!({"reason": "r".repeat(5_000)}),
+            "run-2",
+        );
+        assert!(long.chars().count() <= PROGRAM_WAKE_REASON_MAX);
+    }
+
+    fn python_available() -> bool {
+        std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    }
+
+    fn run_driver(root: &Path, script: &str) -> std::process::Output {
+        let driver = driver_path(script).unwrap();
+        std::process::Command::new("python3")
+            .args(["-I", &driver])
+            .current_dir(root)
+            .output()
+            .unwrap()
+    }
+
+    fn round_file(round: u32, results: Vec<ProgramReplayResult>) -> ProgramRound {
+        ProgramRound {
+            program_id: "run-1".to_owned(),
+            round,
+            now_ms: 7,
+            results,
+        }
+    }
+
+    /// The prelude and driver contract, executed by a real interpreter. The
+    /// stored result must satisfy the second run's call without a request.
+    #[test]
+    fn the_driver_replays_a_stored_call_instead_of_requesting_it_again() {
+        if !python_available() {
+            eprintln!("skipping: python3 is not on PATH");
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let script = "checks/replay.py";
+        prepare_program_files(root, script).unwrap();
+        std::fs::write(
+            root.join(script),
+            "value = tool(\"memory_search\", query=\"m028 replay\")\n\
+             print(value[\"results\"][0][\"title\"])\n\
+             print(now())\n",
+        )
+        .unwrap();
+
+        write_program_round(root, &round_file(0, Vec::new())).unwrap();
+        clear_program_request(root).unwrap();
+        let first = run_driver(root, script);
+        assert_eq!(first.status.code(), Some(PROGRAM_CALL_EXIT_STATUS));
+        let request: Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join(PROGRAM_DIRECTORY).join(PROGRAM_REQUEST_FILE))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(request["kind"], "call");
+        assert_eq!(request["seq"], 0);
+        assert_eq!(request["name"], "memory_search");
+        let digest = arguments_digest(&request["arguments"]);
+
+        write_program_round(
+            root,
+            &round_file(
+                1,
+                vec![ProgramReplayResult {
+                    seq: 0,
+                    name: "memory_search".to_owned(),
+                    digest,
+                    value: serde_json::json!({"results": [{"title": "replayed"}]}),
+                }],
+            ),
+        )
+        .unwrap();
+        clear_program_request(root).unwrap();
+        let second = run_driver(root, script);
+        assert!(second.status.success(), "{second:?}");
+        let stdout = String::from_utf8_lossy(&second.stdout);
+        assert!(stdout.contains("replayed"), "{stdout}");
+        assert!(stdout.contains('7'), "now() is the run instant: {stdout}");
+        assert!(
+            !root
+                .join(PROGRAM_DIRECTORY)
+                .join(PROGRAM_REQUEST_FILE)
+                .exists(),
+            "a replayed call must not request again"
+        );
+    }
+
+    #[test]
+    fn an_uncaught_exception_stays_an_ordinary_run_and_a_result_is_terminal() {
+        if !python_available() {
+            eprintln!("skipping: python3 is not on PATH");
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let failing = "checks/failing.py";
+        prepare_program_files(root, failing).unwrap();
+        std::fs::write(root.join(failing), "raise SystemExit(1)\n").unwrap();
+        write_program_round(root, &round_file(0, Vec::new())).unwrap();
+        clear_program_request(root).unwrap();
+        let failed = run_driver(root, failing);
+        assert_eq!(failed.status.code(), Some(1));
+        assert!(
+            !root
+                .join(PROGRAM_DIRECTORY)
+                .join(PROGRAM_REQUEST_FILE)
+                .exists()
+        );
+
+        let terminating = "checks/terminating.py";
+        prepare_program_files(root, terminating).unwrap();
+        std::fs::write(
+            root.join(terminating),
+            "result({\"outcome\": \"wake\", \"reason\": \"changed\"})\n",
+        )
+        .unwrap();
+        clear_program_request(root).unwrap();
+        let done = run_driver(root, terminating);
+        assert!(done.status.success(), "{done:?}");
+        let request: Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join(PROGRAM_DIRECTORY).join(PROGRAM_REQUEST_FILE))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(request["kind"], "result");
+        assert_eq!(request["outcome"], "wake");
+        assert_eq!(request["payload"]["reason"], "changed");
     }
 }

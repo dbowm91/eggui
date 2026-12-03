@@ -167,6 +167,11 @@ describe('Settings bot checks panel', () => {
 
     const rows = within(panel).getAllByRole('listitem');
     expect(rows).toHaveLength(2);
+    expect(
+      within(panel).getByText(
+        'A Python check runs as a program: it can call fetch and memory_search through tool(), up to 8 rounds per run.'
+      )
+    ).toBeTruthy();
 
     const first = rows[0];
     expect(within(first).getByText('Nightly log')).toBeTruthy();

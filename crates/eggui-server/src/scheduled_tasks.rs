@@ -113,6 +113,9 @@ pub(crate) async fn tick(
 pub(crate) async fn recover(state: &AppState) -> Result<(), String> {
     reconcile_running(state).await;
     crate::bots::wakes::reconcile(state).await;
+    // Bots M028: a program that died between recording a call and settling it
+    // is marked unknown once and its run fails; nothing is retried.
+    crate::bots::program_run::recover(state).await;
     crate::agents::reconcile(state).await;
     let running: Vec<String> = state
         .store

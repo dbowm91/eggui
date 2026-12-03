@@ -713,6 +713,69 @@ against the daily ceiling and obeys the idle backoff like any other wake.
 check workspace. The check still spends no tokens; the one wake from a matched
 check is charged normally.
 
+## Programs
+
+A Python check is a program: one script runs in bounded rounds against a
+durable call ledger. A `sh` check keeps the one-shot path unchanged.
+`crates/eggui-server/src/bots/checks.rs` dispatches Python checks to
+`run_program_check`; the round loop is in
+`crates/eggui-server/src/bots/program_run.rs`.
+
+Before each round, the harness writes `.eggui-program/round.json` with
+`program_id` (the run id), the round number, the run's fixed start instant
+(`now_ms`) and replay results from the ledger. It clears
+`.eggui-program/request.json`, then runs `checks/<id>.driver.py` under
+`python3 -I`. The driver executes the harness-written
+`.eggui-program/eggui_program.py` in its own globals, then the owner's script in
+fresh globals exposing exactly `tool`, `now`, `log` and `result`
+(`crates/eggui-server/src/bots/program.rs`).
+
+Exit status 78 with a `kind: "call"` request runs that tool. A
+`kind: "result"` request is terminal. A normal exit with no request behaves
+like an M027 script: the check's condition still decides matched versus quiet.
+A failed tool call is replayed to the script as
+`{"error": "<code>"}` and does not end the run.
+
+Migration 0063 adds the append-only `bot_program_calls` ledger with unique
+`(run_id, seq)` rows
+(`crates/eggui-store/migrations/0063_bot_program_calls.sql`). A row is recorded
+before its call executes and settled once as `completed`, `failed` or `unknown`;
+it stores the canonical-arguments digest and a bounded result excerpt. Version 1
+is read-only: `fetch` takes one URL and `memory_search` returns at most eight
+results. Any other tool name is refused, recorded as a failed row, and ends the
+run with `program_tool_not_allowed`.
+
+The caps are 8 rounds, 16 calls in the ledger, 300 seconds total, 60 seconds
+per round, 64 KiB per tool result and 8 KiB per ledger excerpt. Each requested
+call consumes one round, so a program that always asks for more work completes
+at most seven calls before the round cap stops it.
+
+`result(payload)` is a quiet run unless the payload has `outcome="wake"`.
+That outcome enqueues exactly one `notification` wake naming the program and
+call count, bounded at 2,000 characters. A program spends no tokens and makes no
+model call.
+
+On startup, a pending row is marked `unknown` and its run fails with
+`program_interrupted`; the call is not retried and no wake is enqueued
+(`crates/eggui-server/src/bots/program_run.rs`). Program failures are
+`program_round_limit`, `program_call_limit`, `program_budget_exhausted`,
+`program_round_timeout`, `program_request_invalid`, `program_request_missing`,
+`program_call_out_of_order`, `program_call_sequence_invalid`,
+`program_tool_not_allowed`, `program_tool_arguments_invalid`,
+`program_result_outcome_invalid`, `program_request_kind_invalid`,
+`program_ledger_unavailable`, `program_setup_failed`, `program_script_invalid`
+and `program_interrupted`. The errors `program_fetch_failed`,
+`program_fetch_unavailable`, `program_memory_search_failed` and
+`program_call_timeout` are record-only tool errors: they settle a row but do not
+end the run.
+
+Version 1 deliberately excludes write, destructive, external-communication and
+approval-sensitive tools, VM-to-host RPC, parallel calls, retries of interrupted
+calls, and any program editor or new UI. See
+`crates/eggui-server/src/bots/program.rs`,
+`crates/eggui-server/src/bots/program_run.rs` and
+`crates/eggui-server/src/bots/checks.rs`.
+
 ## Corrective line (M007–M010, closed)
 
 The shipped line (M001–M004) had four known gaps; the corrective line closed each
