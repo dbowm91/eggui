@@ -1,0 +1,149 @@
+# Bots M028 — closure record
+
+Status: **conditionally closed**, with the real-VM program qualification not run
+and stated below.
+
+Implemented on 2026-12-03. Migration 0063 is additive. Code commits:
+`b45f86d` (ledger, palette and store) and `f3447e2` (round loop, driver injection
+and check integration).
+
+Plan: [Bots M028](../../implementation/bots/028-program-tool-calls-and-ledger.md).
+Decision: [ADR-0039](../../adrs/ADR-0039-networked-scripts-and-broker-mediated-tool-programs.md)
+decisions 4–6, accepted 2026-12-03. Capability grants are not needed because the
+palette is read-only ([ADR-0020](../../adrs/ADR-0020-owner-bot-capability-grants.md)).
+
+## Implementation scope
+
+- **Storage.** `crates/eggui-store/migrations/0063_bot_program_calls.sql` adds
+  `bot_program_calls` with unique `(run_id, seq)`; `SCHEMA_VERSION` is 63.
+  `insert_bot_program_call` refuses a sequence that is negative, already taken, or
+  whose run does not belong to the named check. `settle_bot_program_call` settles a
+  `pending` row exactly once as `completed`, `failed` or `unknown`.
+  `list_bot_program_calls` is sequence-ordered, and `sweep_pending_program_calls`
+  marks every in-flight row `unknown` with `program_interrupted`; both are
+  idempotent.
+- **Protocol and palette.** `bots/program.rs` owns the caps (8 rounds, 16 calls,
+  300 s total, 60 s per round, 64 KiB result, 8 KiB excerpt, 2,000-character wake
+  reason, exit status 78), the `PRELUDE`, the `DRIVER`, the four file-protocol
+  messages, palette validation for `fetch` and `memory_search`, the canonical
+  sorted-key argument JSON and its SHA-256 digest, the two read-only adapters, and
+  the bounded wake reason. `fetch` uses the Eggsearch client; `memory_search`
+  uses the bot's folder scope with `folder_memory_mode` and at most eight results.
+- **Round loop.** `bots/program_run.rs`: before each round it reads the ledger,
+  rebuilds `round.json` from it, clears `request.json`, and runs
+  `checks/<id>.driver.py` under `python3 -I` with a 60-second deadline. Exit 78
+  carries a call; the harness records the row, executes the adapter under a second
+  60-second bound and settles the row, then replays. A terminal `result` request
+  ends the run; a normal exit with no request falls through to M027's condition
+  logic. A refused name or bad argument shape is recorded as a failed row and ends
+  the run. Startup recovery (`scheduled_tasks::recover`) sweeps pending rows, fails
+  their runs with `program_interrupted` and wakes nobody.
+- **Check integration.** `bots/checks.rs` dispatches a `python` check to
+  `run_program_check` and leaves a `sh` check on the one-shot path. A terminal
+  wake becomes exactly one `notification` wake through
+  `wakes::enqueue_check_wake`; a terminal quiet result stores `quiet` with the
+  payload as the excerpt; a program failure stores its coded error and its bounded
+  output. `FailureDetail` carries that excerpt.
+- **Docs and client copy.** `architecture/bots.md` has a "Programs" section
+  covering the protocol, ledger, palette, caps, outcomes, failures, recovery and v1
+  exclusions. `BotChecksPanel.svelte` names the palette and the round bound.
+- **Tests.** Ledger append/settle/sweep and uniqueness in the store; palette,
+  digest, caps, file protocol, replay mapping, wake reason and a real-`python3`
+  prelude replay in `bots::program`; rounds, refusal, failed call, round cap, round
+  timeout, plain script, budget predicate, recovery and settled-run recovery in
+  `bots::program_run`; Python dispatch and the wake mapping in `bots::checks`.
+
+## Requirements matrix (plan §12)
+
+| # | Requirement | Evidence |
+|---|---|---|
+| 1 | A program makes three calls, completes, and wakes once with three completed rows | `three_calls_complete_in_four_rounds_and_the_wake_names_the_count` (three `memory_search` calls over the same broker path) and `a_program_wake_is_one_notification_naming_the_program_and_call_count` |
+| 2 | Replaying a run executes no tool twice | `the_driver_replays_a_stored_call_instead_of_requesting_it_again` runs the real prelude and driver under `python3 -I`: round 0 exits 78, round 1 prints the stored value and writes no request; `replay_maps_a_completed_row_and_a_failed_row` |
+| 3 | A kill between `pending` and `completed` leaves one `unknown` row, fails the run with `program_interrupted` and wakes nobody | `recovery_fails_the_run_and_marks_the_call_unknown_without_a_wake`; `a_settled_run_is_not_rewritten_by_a_later_recovery`; store ledger tests |
+| 4 | `notify_owner` or any non-palette name is refused and recorded | `a_refused_tool_is_recorded_and_ends_the_run`; `palette_accepts_fetch_and_memory_search_and_refuses_unknown_names` |
+| 5 | Each cap stops the run with a coded error | rounds: `the_round_limit_stops_a_program_that_never_finishes`; calls: `request_parser_rejects_malformed_unknown_negative_out_of_order_and_refused_calls` (seq 16 → `program_call_limit`); total: `the_total_budget_predicate_stops_at_three_hundred_seconds`; round time: `a_timed_out_round_ends_the_run_with_a_coded_failure`; result bytes: `fetch_result_is_bounded_to_program_result_cap` |
+| 6 | The wake reason names the program and the call count and is ≤ 2,000 characters | `the_wake_reason_names_the_program_and_the_call_count_and_is_bounded` |
+| 7 | No token is charged; the check stays outside the model budget | `bots/program.rs` and `bots/program_run.rs` reference no provider call, usage row or token field; the only adapters are the Eggsearch fetch and the store memory search |
+| 8 | Every §10 command passes | Commands below |
+
+## Commands and results
+
+    cargo fmt --all -- --check                                 passed
+    cargo clippy --workspace --all-targets -- -D warnings      passed
+    cargo test -p eggui-store -- --test-threads=1              341 passed, 0 failed
+    cargo test -p eggui-server bots::program -- --test-threads=1     15 passed
+    cargo test -p eggui-server bots::program_run -- --test-threads=1  9 passed
+    cargo test -p eggui-server bots::checks -- --test-threads=1      19 passed
+    cargo test -p eggui-integrations                           47 passed, 0 failed
+    cargo test -p eggui-server -- --test-threads=1             1079 passed, 0 failed, 6 ignored (285 s)
+    cargo run -q -p eggui-core --bin client-api-schema          exit 0; no diff (no client DTO changed)
+    npm --prefix web run check                                 0 errors, 0 warnings
+    npm --prefix web run test                                  1084 passed (109 files)
+
+## Real-VM qualification — not run
+
+The plan classifies the real-VM program run as operational, and this pass did not
+start a coding VM, exactly as M027 left its own qualification. Outstanding:
+
+1. A check workspace whose image reports `python3 --version`.
+2. A program that calls `fetch` on three host-served URLs through the round loop,
+   completes in four rounds with three completed ledger rows, and wakes once.
+3. The same program with `network = none` failing its fetch calls, settling three
+   failed rows, and still completing or failing deterministically.
+4. Round-to-round ledger state surviving a server restart between rounds.
+
+Item 2 is also the literal §12 item 1 shape: the loop test uses `memory_search`
+because a `fetch` needs a live Eggsearch client, which the test state does not
+have. Until these are recorded, this plan stays conditionally closed. M027's
+three real-VM cases remain outstanding for the same reason and can be recorded in
+the same session.
+
+## Divergences
+
+- **Python only.** A program is a `python` check. A `sh` check keeps the M027
+  one-shot path and cannot call the palette; the plan's script language was
+  Python.
+- **Driver location.** The driver is `checks/<id>.driver.py` rather than a new
+  `.eggui-program` supervisor entry point. It reuses the one validated path shape
+  and the existing one-shot launch unchanged; it is written before the run and
+  removed after it.
+- **Two outcome rules.** A terminal `result` decides the run's outcome, while a
+  script with no terminal request keeps M027's condition logic. The plan asks for
+  both (§5 step 4 and §8's "a check with no program calls behaves exactly as in
+  M027").
+- **The call cap is not reachable through rounds.** Each requested call costs one
+  round, so at most seven calls complete before the eight-round cap stops a
+  program. The ledger still refuses a seventeenth row, which is what
+  `program_call_limit` tests. The docs state the effective bound.
+- **A failed tool call is data, not a run failure.** It is settled `failed` and
+  replayed as `{"error": "<code>"}`; only protocol violations, caps and runner
+  errors end the run. The plan's palette acceptance does not require otherwise.
+- **The round file is parsed back before publication.** `write_program_round`
+  runs `parse_program_round` on its own serialization, so a field-name drift fails
+  as `program_round_invalid` instead of a script traceback.
+- **`record_failure` carries an optional excerpt.** Program failures keep their
+  bounded traceback; the two pre-existing failure call sites pass `None` and keep
+  their stored shape.
+- **The total budget is checked between rounds.** One slow call can overshoot the
+  300-second mark by at most the call's own 60-second bound. The call is bounded
+  even when the program is not.
+
+## Known risks
+
+- Every round boots the check VM and stops it afterwards, so a full program costs
+  up to eight VM boots inside the 300-second budget. Real-VM timing is unmeasured
+  (see above).
+- The prelude, driver, round and request files live in the workspace the script can
+  write. A script can tamper with them, but it can already write anywhere in its
+  workspace; the ledger and the caps are host-side and unaffected.
+- A crash leaves the driver behind. It is overwritten before the next run, and the
+  script's own `.eggui-program/state.json` is deliberately preserved.
+- Checks have no cancel surface in v1, so a workspace that stops between rounds
+  surfaces as a busy attempt rather than `program_interrupted`. `program_interrupted`
+  covers a process restart, which is the case the ledger guarantee is about.
+
+## Recommendation
+
+Conditionally closed. Storage, loop, palette, check integration, docs and every
+automated gate are complete; the real-VM program run above is the only outstanding
+evidence.

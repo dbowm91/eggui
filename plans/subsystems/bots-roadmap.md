@@ -136,16 +136,17 @@ fetches, compares and wakes only on a change. See
 [the M027 plan](../implementation/bots/027-networked-python-checks.md) and its
 [closure record](../closure/bots/027-status.md).
 
-**M028 — Program tool calls and the call ledger** (capability; blocked; schema 63).
-**Blocked on** [Bots M027](../implementation/bots/027-networked-python-checks.md)
-(hard); ADR-0039 decisions 4–6 are accepted (2026-12-03). A check
+**M028 — Program tool calls and the call ledger** (capability; conditionally
+closed; schema 63). **Authorized by** ADR-0039 decisions 4–6 (accepted
+2026-12-03). A check
 program calls a read-only palette (`fetch`, `memory_search`) through
 deterministic replay: the script re-executes from the top each round, completed
 calls replay from an append-only ledger, and the first uncached call ends the round
 for the harness to execute. No VM-to-host RPC, no writes in v1, and finite caps on
 rounds, calls, time and bytes. CodeGG's closed Tool Programs line is the reference
 for the ledger and recovery semantics. See
-[the M028 plan](../implementation/bots/028-program-tool-calls-and-ledger.md).
+[the M028 plan](../implementation/bots/028-program-tool-calls-and-ledger.md) and its
+[closure record](../closure/bots/028-status.md).
 
 
 ## Acceptance / risks

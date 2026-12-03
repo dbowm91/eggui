@@ -1,9 +1,10 @@
 # Bots M028 — Program tool calls and the call ledger
 
-Status: **active** (2026-12-03). M027's runner and check surface are implemented
-(conditionally closed pending real-VM evidence), so this plan is unblocked. The
-ledger and palette core are in progress on branch `m028-core`; the round loop is
-the next slice. Schema 63 (additive). Repository baseline `cc0b7a4`, clean tree.
+Status: **implemented, conditionally closed** (2026-12-03). The ledger, palette,
+round loop, driver injection and check integration are in place at schema 63
+(additive), and the automated gates pass. The real-VM program run in §9 is the one
+outstanding piece of evidence; see the [closure
+record](../closure/bots/028-status.md). Repository baseline `cc0b7a4`.
 
 Source roadmap: [bots-roadmap](../subsystems/bots-roadmap.md).
 Applicable ADRs: ADR-0039 decisions 4–6;
