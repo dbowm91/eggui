@@ -36,6 +36,192 @@ pub const MAX_IDS: usize = 8;
 /// grown catalog lowers the bound rather than the budget.
 pub const MAX_DISCOVERED_PER_CALL: usize = 10;
 
+/// The query words that carry no tool meaning.
+///
+/// A model writes prose, not keywords: "memory remember stored facts about the
+/// user" would otherwise match a definition on "the", "about" or "the user"
+/// alone and spend the whole bound on tools it did not ask for.
+const STOPWORDS: &[&str] = &[
+    // Two-letter function words first: the split drops one-letter words, so these
+    // are the shortest that can still flood a query.
+    "an",
+    "as",
+    "at",
+    "be",
+    "by",
+    "do",
+    "he",
+    "if",
+    "in",
+    "is",
+    "it",
+    "me",
+    "my",
+    "no",
+    "of",
+    "on",
+    "or",
+    "so",
+    "to",
+    "us",
+    "we",
+    "about",
+    "after",
+    "again",
+    "against",
+    "all",
+    "also",
+    "and",
+    "any",
+    "anything",
+    "are",
+    "back",
+    "been",
+    "before",
+    "being",
+    "both",
+    "but",
+    "can",
+    "could",
+    "does",
+    "doing",
+    "done",
+    "down",
+    "each",
+    "else",
+    "even",
+    "every",
+    "few",
+    "find",
+    "for",
+    "from",
+    "further",
+    "get",
+    "give",
+    "goes",
+    "going",
+    "got",
+    "had",
+    "has",
+    "have",
+    "here",
+    "hers",
+    "herself",
+    "him",
+    "himself",
+    "his",
+    "how",
+    "however",
+    "into",
+    "its",
+    "itself",
+    "just",
+    "let",
+    "like",
+    "load",
+    "loaded",
+    "make",
+    "many",
+    "may",
+    "might",
+    "more",
+    "most",
+    "much",
+    "must",
+    "myself",
+    "need",
+    "needs",
+    "neither",
+    "never",
+    "none",
+    "nor",
+    "not",
+    "now",
+    "off",
+    "once",
+    "one",
+    "only",
+    "other",
+    "others",
+    "our",
+    "ours",
+    "ourselves",
+    "out",
+    "over",
+    "own",
+    "please",
+    "put",
+    "rather",
+    "really",
+    "return",
+    "returns",
+    "same",
+    "say",
+    "see",
+    "she",
+    "should",
+    "show",
+    "since",
+    "some",
+    "something",
+    "still",
+    "such",
+    "take",
+    "tell",
+    "than",
+    "that",
+    "the",
+    "their",
+    "theirs",
+    "them",
+    "themselves",
+    "then",
+    "there",
+    "these",
+    "they",
+    "thing",
+    "things",
+    "this",
+    "those",
+    "through",
+    "too",
+    "tool",
+    "tools",
+    "under",
+    "until",
+    "up",
+    "upon",
+    "use",
+    "used",
+    "user",
+    "uses",
+    "using",
+    "very",
+    "want",
+    "was",
+    "way",
+    "well",
+    "were",
+    "what",
+    "when",
+    "where",
+    "whether",
+    "which",
+    "while",
+    "who",
+    "whom",
+    "why",
+    "will",
+    "with",
+    "within",
+    "without",
+    "would",
+    "you",
+    "your",
+    "yours",
+    "yourself",
+];
+
 /// The discovery tool's provider-facing definition.
 pub fn tool_search_definition() -> ToolDefinition {
     ToolDefinition {
@@ -133,24 +319,45 @@ impl DiscoveryRequest {
     }
 }
 
-/// True when a definition matches a free-text query over its name and purpose.
+/// Words a free-text query matches on: lowercase, split on any non-alphanumeric
+/// character, minus the words that carry no tool meaning.
 ///
-/// Case-insensitive and word-wise: every word of the query has to appear
-/// somewhere in the name or the description. That covers ADR-0038 decision 3's
-/// "wire name, action names and the entries' descriptions", because a merged
-/// wire's description is built from its actions' names (Tools M006's
-/// `guide` list, `tools/wire.rs`) and an unmerged entry's action is its own
-/// name. A keyword match is enough at this catalog size, and it needs no model
-/// or index (ADR-0038 alternative 6).
-pub fn matches(definition: &ToolDefinition, query: &str) -> bool {
-    let haystack = format!(
-        "{} {}",
-        definition.function.name, definition.function.description
-    )
-    .to_lowercase();
+/// Splitting on `_` and `-` as well as spaces means "workspace read" reaches
+/// `workspace_read`, and a query that names a URL still yields the words a
+/// description uses.
+pub fn query_words(query: &str) -> Vec<String> {
     query
-        .split_whitespace()
-        .all(|word| haystack.contains(&word.to_lowercase()))
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .filter(|word| word.len() > 1 && !STOPWORDS.contains(&word.as_str()))
+        .collect()
+}
+
+/// One definition's matchable text: its name with the separator opened up, so a
+/// single query word meets it, and its purpose.
+fn haystack(definition: &ToolDefinition) -> String {
+    format!(
+        "{} {}",
+        definition.function.name.to_lowercase().replace('_', " "),
+        definition.function.description.to_lowercase()
+    )
+}
+
+/// How many of the query's words this definition answers, counted once each.
+///
+/// The count is the order: a model that writes "web search fetch url" names
+/// `fetch` three times and `web_search` twice, and the tool it named most is
+/// offered first.
+pub fn match_score(definition: &ToolDefinition, words: &[String]) -> usize {
+    let haystack = haystack(definition);
+    let mut matched = words
+        .iter()
+        .filter(|word| haystack.contains(word.as_str()))
+        .collect::<Vec<_>>();
+    matched.sort();
+    matched.dedup();
+    matched.len()
 }
 
 /// One discovery's answer.
@@ -180,11 +387,23 @@ pub fn select<'a>(
 ) -> Discovery<'a> {
     let wanted: Vec<&'a ToolDefinition> = if request.ids.is_empty() {
         match request.query.as_deref() {
-            Some(query) => candidates
-                .iter()
-                .copied()
-                .filter(|definition| matches(definition, query))
-                .collect(),
+            Some(query) => {
+                let words = query_words(query);
+                let mut scored = candidates
+                    .iter()
+                    .copied()
+                    .filter_map(|definition| {
+                        let score = match_score(definition, &words);
+                        (score > 0).then_some((score, definition))
+                    })
+                    .collect::<Vec<_>>();
+                // Stable: definitions that score alike keep the catalog's order.
+                scored.sort_by(|left, right| right.0.cmp(&left.0));
+                scored
+                    .into_iter()
+                    .map(|(_, definition)| definition)
+                    .collect()
+            }
             None => candidates.to_vec(),
         }
     } else {
@@ -275,6 +494,13 @@ pub fn render(
 mod tests {
     use super::*;
 
+    /// The rule `select` applies to a query: one word is enough, and a query of
+    /// nothing but stopwords answers nothing.
+    fn matched(definition: &ToolDefinition, query: &str) -> bool {
+        let words = query_words(query);
+        !words.is_empty() && match_score(definition, &words) > 0
+    }
+
     fn definition(name: &str, description: &str) -> ToolDefinition {
         ToolDefinition {
             tool_type: "function".into(),
@@ -320,11 +546,56 @@ mod tests {
     }
 
     #[test]
-    fn a_query_matches_the_name_and_the_purpose_word_by_word() {
+    fn a_query_matches_any_word_of_the_name_or_the_purpose() {
         let tool = definition("browser", "Navigate the dedicated browser and read a page.");
-        assert!(matches(&tool, "browser"));
-        assert!(matches(&tool, "BROWSER page"));
-        assert!(!matches(&tool, "browser calendar"));
+        assert!(matched(&tool, "browser"));
+        assert!(matched(&tool, "BROWSER page"));
+        // Any word is enough: the all-word rule this replaced answered a prose
+        // query that named the tool it wanted with an empty inventory.
+        assert!(matched(&tool, "browser calendar"));
+        // Stopwords alone match nothing, so a vague query cannot flood the bound.
+        assert!(!matched(&tool, "the of and it"));
+        assert!(query_words("the of and it").is_empty());
+    }
+
+    #[test]
+    fn a_prose_query_finds_the_tools_it_names_and_offers_the_best_first() {
+        // The descriptions are the catalog's own and the query is the one a real
+        // model wrote, which the all-word rule answered with an empty inventory.
+        let web_search = definition(
+            "web_search",
+            "Search the web and return filtered, annotated source cards.",
+        );
+        let fetch = definition(
+            "fetch",
+            "Read one to five http or https URLs; the URL need not appear in this run's search results.",
+        );
+        let knowledge = definition("knowledge_brief", "Summarise recent developments.");
+        let candidates = vec![&knowledge, &fetch, &web_search];
+        let request = DiscoveryRequest {
+            ids: Vec::new(),
+            query: Some("web search fetch URL".to_owned()),
+        };
+        let discovery = select(&candidates, &[], &request, usize::MAX);
+        let names = discovery
+            .returned
+            .iter()
+            .map(|definition| definition.function.name.as_str())
+            .collect::<Vec<_>>();
+        // `fetch` answers three of the four words and `web_search` two, so the
+        // better match comes first; the entry that shares none is not offered.
+        assert_eq!(names, vec!["fetch", "web_search"]);
+    }
+
+    #[test]
+    fn a_query_word_meets_a_name_written_with_a_separator() {
+        let workspace = definition("workspace_read", "Read one file from the workspace.");
+        assert!(matched(&workspace, "workspace"));
+        assert!(matched(&workspace, "workspace read"));
+        assert_eq!(
+            query_words("workspace-read"),
+            vec!["workspace".to_owned(), "read".to_owned()]
+        );
     }
 
     #[test]
