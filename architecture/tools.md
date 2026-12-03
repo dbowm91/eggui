@@ -32,7 +32,7 @@ the prefix that dynamically discovered tools share.
 | Id | Category | Capability | Surfaces | Default | Requirements | Managed by |
 |---|---|---|---|---|---|---|
 | `web_search` | Search | Network | all | on | search ready | `web_search_enabled` |
-| `web_fetch` | Search | Network | all | on | search ready | `web_search_enabled` |
+| `fetch` | Search | Network | all | on | search ready | `web_search_enabled` |
 | `knowledge_brief` | Search | Network | chat, scheduled, bot, agent | on | search ready, knowledge brief ready | `web_search_enabled` |
 | `research` | Search | Network | chat, scheduled, bot | on | search ready, subagent | `web_search_enabled` |
 | `memory_search` | Memory | Read | chat, scheduled, bot | on | memory policy | `memory_enabled` |
@@ -181,7 +181,7 @@ in `core_reason`, which the catalog test enforces as a biconditional:
   advertised set is computed.
 - `Discovery` — `tool_search` itself, on every surface.
 - `SurfaceMechanism` — a surface with **no owner in the loop** keeps its own
-  retrieval. `web_search` and `web_fetch` are core on `deep_research`,
+  retrieval. `web_search` and `fetch` are core on `deep_research`,
   `scheduled`, `bot` and `agent` (`AUTONOMOUS`) and discoverable in an
   owner-steered chat, because a discovery round is the most expensive round those
   surfaces have (ADR-0038 decision 7).

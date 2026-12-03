@@ -469,7 +469,6 @@ class AppState {
   eggsearchConfigured = $state(false);
   webSearchEnabled = $state(true);
   webSearchDegradedFallback = $state(true);
-  webSearchAllowUnlistedFetch = $state(true);
   webSearchRecoveryBusy = $state('');
   webSearchSettingBusy = $state(false);
   webSearchMaxTier = $state<WebSearchTier>(defaultWebSearchMaxTier);
@@ -1186,7 +1185,6 @@ class AppState {
   applyAppSettings(settings: AppSettings) {
     this.webSearchEnabled = settings.web_search_enabled;
     this.webSearchDegradedFallback = settings.web_search_degraded_fallback ?? true;
-    this.webSearchAllowUnlistedFetch = settings.web_search_allow_unlisted_fetch ?? true;
     const coding = settings.coding;
     if (coding) {
       this.codingEnabled = coding.enabled;
@@ -1307,18 +1305,14 @@ class AppState {
   }
 
   async setWebSearchRecoverySetting(
-    key: 'web_search_degraded_fallback' | 'web_search_allow_unlisted_fetch',
+    key: 'web_search_degraded_fallback',
     event: Event
   ) {
     const enabled = (event.currentTarget as HTMLInputElement).checked;
     this.webSearchRecoveryBusy = key;
     try {
-      const patch: Partial<AppSettings> = key === 'web_search_degraded_fallback'
-        ? { web_search_degraded_fallback: enabled }
-        : { web_search_allow_unlisted_fetch: enabled };
-      this.applyAppSettings(await updateAppSettings(patch));
-      const label = key === 'web_search_degraded_fallback' ? 'Weak evidence fallback' : 'Unlisted public fetch';
-      toasts.success(`${label} ${enabled ? 'enabled' : 'disabled'}.`);
+      this.applyAppSettings(await updateAppSettings({ web_search_degraded_fallback: enabled }));
+      toasts.success(`Weak evidence fallback ${enabled ? 'enabled' : 'disabled'}.`);
     } catch (cause) {
       this.fail(cause);
     } finally {

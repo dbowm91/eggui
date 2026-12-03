@@ -73,26 +73,22 @@ test('Settings exposes Eggsearch health and persists the recovery controls', asy
   await page.screenshot({ path: resolve(evidence, 'settings-search-health.png'), fullPage: true });
 
   const fallback = page.getByRole('checkbox', { name: 'Weak evidence fallback' });
-  const unlisted = page.getByRole('checkbox', { name: 'Allow unlisted public fetch' });
   try {
     await fallback.uncheck();
     await expect(page.getByText('Weak evidence fallback disabled.')).toBeVisible();
-    await unlisted.uncheck();
-    await expect(page.getByText('Unlisted public fetch disabled.')).toBeVisible();
     const off = await (await request.get('/api/v1/settings')).json() as {
       web_search_degraded_fallback: boolean;
-      web_search_allow_unlisted_fetch: boolean;
     };
-    expect(off).toMatchObject({ web_search_degraded_fallback: false, web_search_allow_unlisted_fetch: false });
+    expect(off).toMatchObject({ web_search_degraded_fallback: false });
   } finally {
     await request.patch('/api/v1/settings', {
       headers,
-      data: { web_search_degraded_fallback: true, web_search_allow_unlisted_fetch: true }
+      data: { web_search_degraded_fallback: true }
     });
   }
 });
 
-test('weak-only search returns three labelled cards, recovers via unlisted fetch, and refuses a private URL', async ({ page, request }) => {
+test('weak-only search returns three labelled cards and an open fetch reads both URLs', async ({ page, request }) => {
   test.setTimeout(120_000);
   await request.post(mockProviderOrigin + '/__test/reset');
   const patched = await request.patch('/api/v1/settings', {
@@ -100,7 +96,6 @@ test('weak-only search returns three labelled cards, recovers via unlisted fetch
     data: {
       web_search_enabled: true,
       web_search_degraded_fallback: true,
-      web_search_allow_unlisted_fetch: true,
       web_search_max_tier: 'standard'
     }
   });
@@ -134,21 +129,26 @@ test('weak-only search returns three labelled cards, recovers via unlisted fetch
 
     const fetchResult = toolMessages[1].content ?? '';
     expect(fetchResult).toContain('https://unlisted.example.com/a001/recovery');
-    expect(fetchResult).toContain('Only public HTTP(S) URLs can be fetched outside search results.');
-    const fetchedUrls = await (await request.get(mockProviderOrigin + '/__test/web-fetch-urls')).json() as string[];
-    expect(fetchedUrls).toEqual(['https://unlisted.example.com/a001/recovery']);
+    expect(fetchResult).toContain('http://127.0.0.1:11320/private');
+    expect(fetchResult).not.toContain('Only public HTTP(S) URLs can be fetched outside search results.');
+    const batches = await (await request.get(mockProviderOrigin + '/__test/last-batch-fetch')).json() as Array<Array<{ url: string }>>;
+    expect(batches.flat().map(item => item.url)).toEqual([
+      'https://unlisted.example.com/a001/recovery',
+      'http://127.0.0.1:11320/private'
+    ]);
 
     const latest = await (await request.get('/api/v1/conversations/' + conversationId + '/latest-run')).json() as { id: string };
     const eventText = await (await request.get('/api/v1/runs/' + latest.id + '/events?after=0')).text();
     expect(eventText).toContain('search_degraded');
-    expect(eventText).toContain('fetch (unlisted)');
     const activityLabels = eventText
       .split('\n')
       .filter(line => line.startsWith('data: '))
       .map(line => JSON.parse(line.slice(6)) as { event: { type: string; label?: string } })
       .filter(item => item.event.type === 'tool_activity')
       .map(item => item.event.label ?? '');
-    expect(activityLabels.join('\n')).not.toContain('127.0.0.1:11320/private');
+    expect(activityLabels).toContain('unlisted.example.com');
+    expect(activityLabels).toContain('127.0.0.1');
+    expect(activityLabels.join('\n')).not.toContain('fetch (unlisted)');
   } finally {
     if (conversationId) await request.delete('/api/v1/conversations/' + conversationId, { headers: { Origin: origin } });
     await request.delete('/api/v1/connections/' + connection.id, { headers: { Origin: origin } });
@@ -162,7 +162,6 @@ test('empty search reports no relevant evidence and provider health', async ({ p
     data: {
       web_search_enabled: true,
       web_search_degraded_fallback: true,
-      web_search_allow_unlisted_fetch: true,
       web_search_max_tier: 'standard'
     }
   });

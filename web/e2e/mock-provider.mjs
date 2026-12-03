@@ -1081,7 +1081,7 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     const call = toolMessages.length === 0
       ? { id: emptyResults ? 'call_a001_empty_search' : 'call_a001_search', type: 'function', function: { name: 'web_search', arguments: JSON.stringify({ query: emptyResults ? 'A001 empty results fixture' : 'A001 weak only fixture' }) } }
       : !emptyResults && toolMessages.length === 1
-        ? { id: 'call_a001_unlisted_fetch', type: 'function', function: { name: 'web_fetch', arguments: JSON.stringify({ urls: ['https://unlisted.example.com/a001/recovery', 'http://127.0.0.1:11320/private'] }) } }
+        ? { id: 'call_a001_open_fetch', type: 'function', function: { name: 'fetch', arguments: JSON.stringify({ urls: ['https://unlisted.example.com/a001/recovery', 'http://127.0.0.1:11320/private'] }) } }
         : null;
     response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
     response.flushHeaders();
@@ -1092,7 +1092,7 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
       response.end('data: [DONE]\n\n');
       return;
     }
-    response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: emptyResults ? 'No relevant evidence is available; I will qualify this answer.' : 'The available search evidence was weak, so this answer is qualified. One bounded public fetch recovered additional context.' }, finish_reason: null }] })}\n\n`);
+    response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: emptyResults ? 'No relevant evidence is available; I will qualify this answer.' : 'The available search evidence was weak, so this answer is qualified. Open fetches recovered additional context.' }, finish_reason: null }] })}\n\n`);
     await wait(20);
     response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
     response.end('data: [DONE]\n\n');

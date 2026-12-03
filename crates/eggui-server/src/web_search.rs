@@ -7,7 +7,6 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     time::{Duration, Instant},
 };
 
@@ -68,8 +67,6 @@ pub struct SearchRunStatus {
     pub readiness: String,
     pub cache_age_ms: Option<i64>,
     pub degraded_fallback_enabled: bool,
-    pub allow_unlisted_fetch: bool,
-    pub unlisted_fetches: u32,
 }
 
 impl Default for SearchRunStatus {
@@ -78,8 +75,6 @@ impl Default for SearchRunStatus {
             readiness: "unavailable".into(),
             cache_age_ms: None,
             degraded_fallback_enabled: true,
-            allow_unlisted_fetch: true,
-            unlisted_fetches: 0,
         }
     }
 }
@@ -529,74 +524,6 @@ pub fn filter_evidence(items: Vec<Evidence>, target: Option<&str>, limit: usize)
         trace,
         exact_target,
     }
-}
-
-/// Rejects obvious non-public destinations before Eggsearch sees an unlisted URL.
-/// Eggsearch still owns DNS resolution and redirect checks for every hop.
-pub fn unlisted_fetch_url_allowed(value: &str) -> bool {
-    let Ok(url) = Url::parse(value) else {
-        return false;
-    };
-    if !matches!(url.scheme(), "http" | "https") || url.username() != "" || url.password().is_some()
-    {
-        return false;
-    }
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    if let Ok(address) = host.parse::<IpAddr>() {
-        return match address {
-            IpAddr::V4(address) => public_ipv4(address),
-            IpAddr::V6(address) => public_ipv6(address),
-        };
-    }
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    !host.is_empty()
-        && host.contains('.')
-        && ![
-            "localhost",
-            "local",
-            "internal",
-            "lan",
-            "home",
-            "test",
-            "invalid",
-            "example",
-        ]
-        .iter()
-        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
-}
-
-fn public_ipv4(address: Ipv4Addr) -> bool {
-    let [a, b, c, _] = address.octets();
-    !(a == 0
-        || a == 10
-        || a == 127
-        || a >= 224
-        || (a == 100 && (64..=127).contains(&b))
-        || (a == 169 && b == 254)
-        || (a == 172 && (16..=31).contains(&b))
-        || (a == 192 && (b == 0 || b == 168))
-        || (a == 192 && b == 88 && c == 99)
-        || (a == 198 && (b == 18 || b == 19 || b == 51 && c == 100))
-        || (a == 203 && b == 0 && c == 113))
-}
-
-fn public_ipv6(address: Ipv6Addr) -> bool {
-    let segments = address.segments();
-    if segments[..5] == [0, 0, 0, 0, 0] && segments[5] == 0xffff {
-        let mapped = Ipv4Addr::new(
-            (segments[6] >> 8) as u8,
-            segments[6] as u8,
-            (segments[7] >> 8) as u8,
-            segments[7] as u8,
-        );
-        return public_ipv4(mapped);
-    }
-    let first = segments[0];
-    (first & 0xe000) == 0x2000
-        && !(first == 0x2001 && segments[1] == 0x0db8)
-        && !(first == 0x2001 && segments[1] == 0x0002)
 }
 
 fn has_code_or_docs_signal(lower: &str) -> bool {
@@ -1793,18 +1720,6 @@ mod tests {
         assert!(cache.capabilities.required());
         assert!(cache.capabilities.knowledge_brief);
         assert!(cache.capabilities.deep_research());
-    }
-
-    #[test]
-    fn unlisted_fetch_accepts_public_urls_and_refuses_private_or_special_hosts() {
-        assert!(unlisted_fetch_url_allowed("https://example.com/public"));
-        assert!(!unlisted_fetch_url_allowed("file:///etc/passwd"));
-        assert!(!unlisted_fetch_url_allowed("http://127.0.0.1:8080/"));
-        assert!(!unlisted_fetch_url_allowed("http://10.0.0.2/"));
-        assert!(!unlisted_fetch_url_allowed("http://[::1]/"));
-        assert!(!unlisted_fetch_url_allowed("http://[fc00::1]/"));
-        assert!(!unlisted_fetch_url_allowed("http://service.local/"));
-        assert!(!unlisted_fetch_url_allowed("http://user:pass@example.com/"));
     }
 
     #[test]

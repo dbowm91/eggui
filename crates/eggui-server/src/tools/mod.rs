@@ -469,7 +469,7 @@ mod tests {
             names(&chat),
             vec![
                 "web_search",
-                "web_fetch",
+                "fetch",
                 "knowledge_brief",
                 "research",
                 "memory_search",
@@ -506,7 +506,7 @@ mod tests {
             names(&deep),
             vec![
                 "web_search",
-                "web_fetch",
+                "fetch",
                 "schedule_task",
                 "plugin",
                 "tool_search"
@@ -529,7 +529,7 @@ mod tests {
             names(&scheduled),
             vec![
                 "web_search",
-                "web_fetch",
+                "fetch",
                 "knowledge_brief",
                 "research",
                 "memory_search",

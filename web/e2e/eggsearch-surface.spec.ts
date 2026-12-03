@@ -121,7 +121,7 @@ test('the 0.4.5 surface is ready and search and fetch work through the canonical
   const advertised = await (await request.get(`${mockRoot}/__test/advertised-tools`)).json() as string[];
   expect(advertised).toContain('knowledge_brief');
   expect(advertised).toContain('web_search');
-  expect(advertised).toContain('web_fetch');
+  expect(advertised).toContain('fetch');
 
   await request.delete(`/api/v1/conversations/${conversationId}`, { headers });
 });

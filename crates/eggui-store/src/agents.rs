@@ -1478,7 +1478,7 @@ impl Store {
                 }
                 removed.retain(|tool, _| !effective.contains(tool));
             }
-            for ambient in ["web_search", "web_fetch", "research", "mcp"] {
+            for ambient in ["web_search", "fetch", "research", "mcp"] {
                 if resolved_set.contains(ambient) && !is_owner_facing_tool(ambient) {
                     effective.insert(ambient.to_owned());
                     removed.remove(ambient);

@@ -142,7 +142,7 @@ shutting down.
 A crashed browser makes the next call `browser_unavailable`; the session is torn
 down and the profile is left intact. A browser that fails to launch returns
 `browser_unavailable` with the expected browser named and never falls back to
-`web_fetch`.
+`fetch`.
 
 ## Settings
 

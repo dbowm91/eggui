@@ -480,7 +480,7 @@ const CHAT_OR_LATER: SurfaceMask = SurfaceMask::CHAT
 /// everywhere, and it costs the most here: a scheduled run and a bot wake are
 /// capped by [ADR-0009] budgets and the Thorough profile, and a child agent's
 /// parent is waiting. ADR-0038 decision 7 requires these to reach their own
-/// retrieval without a discovery, which is why `web_search` and `web_fetch` are
+/// retrieval without a discovery, which is why `web_search` and `fetch` are
 /// core on them and discoverable in an owner-steered chat.
 ///
 /// [ADR-0009]: ../../../plans/adrs/ADR-0009-adaptive-web-search-budgets-and-search-subagent.md
@@ -511,11 +511,11 @@ pub const CATALOG: &[ToolSpec] = &[
         core_on: AUTONOMOUS,
     },
     ToolSpec {
-        id: "web_fetch",
-        wire: "web_fetch",
+        id: "fetch",
+        wire: "fetch",
         action: None,
         name: "Web fetch",
-        description: "Read one to five URLs from this run's search results.",
+        description: "Read one to five http or https URLs; the URL need not appear in this run's search results.",
         category: ToolCategory::Search,
         capability: CapabilityClass::Network,
         surfaces: SurfaceMask::ALL,
@@ -1677,6 +1677,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn canonical_fetch_is_core_on_the_four_autonomous_surfaces() {
+        let fetch = entry("fetch").expect("canonical fetch catalog entry");
+        assert_eq!(fetch.wire, "fetch");
+        assert_eq!(fetch.tier, ToolTier::Discoverable);
+        assert_eq!(fetch.core_reason, Some(CoreReason::SurfaceMechanism));
+        assert!(
+            entry("web_fetch").is_none(),
+            "the old wire is not in the catalog"
+        );
+
+        let availabilities = [
+            ToolAvailability {
+                deep_requested: true,
+                eggsearch_ready: true,
+                ..Default::default()
+            },
+            ToolAvailability {
+                scheduled: true,
+                eggsearch_ready: true,
+                ..Default::default()
+            },
+            ToolAvailability {
+                bot_identity: true,
+                eggsearch_ready: true,
+                ..Default::default()
+            },
+            ToolAvailability {
+                agent_identity: true,
+                eggsearch_ready: true,
+                ..Default::default()
+            },
+        ];
+        for availability in availabilities {
+            let surface = availability.surfaces();
+            let core = ToolSet::resolve(&availability, &ToolSettings::default()).core_wires();
+            assert!(
+                core.contains("fetch"),
+                "fetch must be core on {:?}",
+                surface.names()
+            );
+        }
+    }
+
     /// Tools M007: the rule, applied to every surface, rather than a frozen list.
     #[test]
     fn the_core_set_covers_every_surface_and_stays_smaller_than_the_whole_set() {
@@ -1721,9 +1765,9 @@ mod tests {
                     let surface = availability.surfaces();
                     if surface.names() == vec!["chat"] {
                         assert!(!core.contains("web_search"), "a chat discovers search");
-                        assert!(!core.contains("web_fetch"), "a chat discovers fetch");
+                        assert!(!core.contains("fetch"), "a chat discovers fetch");
                     } else {
-                        for wire in ["web_search", "web_fetch"] {
+                        for wire in ["web_search", "fetch"] {
                             assert!(
                                 core.contains(wire),
                                 "{wire} must be core on {:?}",
@@ -1867,7 +1911,7 @@ mod tests {
             }
         }
         for id in [
-            "web_fetch",
+            "fetch",
             "search_attachments",
             "read_attachment",
             "workspace_list",

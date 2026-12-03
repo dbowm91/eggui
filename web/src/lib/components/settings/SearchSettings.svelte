@@ -86,7 +86,7 @@
         <div class="settings-row" id="settings-row-search-web-enabled">
           <div class="settings-row-label">
             <h3>Web search in chats</h3>
-            <p>On by default. Models receive Eggsearch's <code>web_search</code> and <code>web_fetch</code> tools when Eggsearch is ready, plus <code>knowledge_brief</code> on Eggsearch 0.4.5 and later. Turn this off to withdraw those tools from every chat; the Sources panel still offers explicit search and fetch.</p>
+            <p>On by default. Models receive Eggsearch's <code>web_search</code> and <code>fetch</code> tools when Eggsearch is ready, plus <code>knowledge_brief</code> on Eggsearch 0.4.5 and later. Turn this off to withdraw those tools from every chat; the Sources panel still offers explicit search and fetch.</p>
           </div>
           <label class="check-row">
             <input
@@ -183,22 +183,6 @@
           </label>
         </div>
 
-        <div class="settings-row" id="settings-row-search-unlisted-fetch">
-          <div class="settings-row-label">
-            <h3>Bounded unlisted fetch</h3>
-            <p>Allow at most two public HTTP(S) URLs per run outside its search results. Scheme, host, private-address and redirect checks still apply.</p>
-          </div>
-          <label class="check-row">
-            <input
-              type="checkbox"
-              aria-label="Allow unlisted public fetch"
-              checked={app.webSearchAllowUnlistedFetch}
-              disabled={app.webSearchRecoveryBusy !== ''}
-              onchange={(event) => void app.setWebSearchRecoverySetting('web_search_allow_unlisted_fetch', event)}
-            />
-            <span>{app.webSearchAllowUnlistedFetch ? 'On' : 'Off'}</span>
-          </label>
-        </div>
 
 <form class="deadline-controls" onsubmit={saveWebSearchDeadlines}>
             <label class="field">
