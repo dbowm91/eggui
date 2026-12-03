@@ -76,7 +76,7 @@ pub use portable::{
     PortableTaskItem, TaskGroupArchive,
 };
 
-pub const SCHEMA_VERSION: i64 = 62;
+pub const SCHEMA_VERSION: i64 = 63;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -1669,6 +1669,37 @@ pub struct BotCheckRunFinish {
     pub finished_at_ms: i64,
 }
 
+/// One durable broker-mediated call made while a program check run replays.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BotProgramCall {
+    pub id: String,
+    pub check_id: String,
+    pub run_id: String,
+    pub seq: i64,
+    pub tool: String,
+    pub arguments_json: String,
+    pub arguments_digest: String,
+    pub state: String,
+    pub result_json: Option<String>,
+    pub result_digest: Option<String>,
+    pub error_code: Option<String>,
+    pub started_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+}
+
+/// Input for one new, pending program call.
+#[derive(Debug, Clone)]
+pub struct NewBotProgramCall {
+    pub id: String,
+    pub check_id: String,
+    pub run_id: String,
+    pub seq: i64,
+    pub tool: String,
+    pub arguments_json: String,
+    pub arguments_digest: String,
+    pub started_at_ms: i64,
+}
+
 /// The bot's check-workspace mapping joined to the workspace row. The bot
 /// delete route reads the paths and state here before the bot row (and the
 /// mapping) are removed; the workspace row itself stays until the server has
@@ -1856,6 +1887,15 @@ pub const BOT_CHECK_RUN_NOT_FOUND: &str = "That check run was not found.";
 pub const BOT_CHECK_RUN_IN_FLIGHT: &str = "This check already has a run in flight.";
 pub const BOT_CHECK_RUN_OUTCOME_INVALID: &str =
     "A check run outcome must be matched, quiet, failed or skipped.";
+pub const BOT_PROGRAM_CALL_SEQUENCE_TAKEN: &str =
+    "A program call already exists for this run sequence.";
+pub const BOT_PROGRAM_CALL_SEQUENCE_INVALID: &str = "A program call sequence must be non-negative.";
+pub const BOT_PROGRAM_CALL_NOT_FOUND: &str = "That program call was not found.";
+pub const BOT_PROGRAM_CALL_NOT_PENDING: &str = "That program call is no longer pending.";
+pub const BOT_PROGRAM_CALL_STATE_INVALID: &str =
+    "A program call state must be completed, failed or unknown.";
+pub const BOT_PROGRAM_CALL_RUN_MISMATCH: &str =
+    "That program call does not belong to the specified check run.";
 pub const BOT_CHECK_WORKSPACE_INVALID: &str = "That workspace is not a check workspace.";
 
 // Bots M004 memory, context and dreaming. The bot's hidden folder stays its
@@ -8118,6 +8158,143 @@ impl Store {
                 [finished_at_ms],
             )?;
             Ok(recovered as u64)
+        })
+        .await
+    }
+
+    /// Insert one pending program call. A run sequence is unique and append-only.
+    pub async fn insert_bot_program_call(
+        &self,
+        input: NewBotProgramCall,
+    ) -> Result<BotProgramCall, StoreError> {
+        if input.seq < 0 {
+            return Err(StoreError(BOT_PROGRAM_CALL_SEQUENCE_INVALID.into()));
+        }
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let run_check_id: Option<String> = transaction
+                .query_row(
+                    "SELECT check_id FROM bot_check_runs WHERE id=?1",
+                    [&input.run_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(run_check_id) = run_check_id else {
+                return Err(StoreError(BOT_CHECK_RUN_NOT_FOUND.into()));
+            };
+            if run_check_id != input.check_id {
+                return Err(StoreError(BOT_PROGRAM_CALL_RUN_MISMATCH.into()));
+            }
+            let duplicate: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_program_calls WHERE run_id=?1 AND seq=?2)",
+                params![input.run_id, input.seq],
+                |row| row.get(0),
+            )?;
+            if duplicate {
+                return Err(StoreError(BOT_PROGRAM_CALL_SEQUENCE_TAKEN.into()));
+            }
+            transaction.execute(
+                "INSERT INTO bot_program_calls(id,check_id,run_id,seq,tool,arguments_json,arguments_digest,state,result_json,result_digest,error_code,started_at_ms,finished_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',NULL,NULL,NULL,?8,NULL)",
+                params![
+                    input.id,
+                    input.check_id,
+                    input.run_id,
+                    input.seq,
+                    input.tool,
+                    input.arguments_json,
+                    input.arguments_digest,
+                    input.started_at_ms,
+                ],
+            )?;
+            let call = transaction.query_row(
+                &format!("SELECT {BOT_PROGRAM_CALL_COLUMNS} FROM bot_program_calls WHERE id=?1"),
+                [&input.id],
+                row_bot_program_call,
+            )?;
+            transaction.commit()?;
+            Ok(call)
+        })
+        .await
+    }
+
+    /// Settle a pending call exactly once with one of its terminal states.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn settle_bot_program_call(
+        &self,
+        run_id: String,
+        seq: i64,
+        state: String,
+        result_json: Option<String>,
+        result_digest: Option<String>,
+        error_code: Option<String>,
+        finished_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        if !matches!(state.as_str(), "completed" | "failed" | "unknown") {
+            return Err(StoreError(BOT_PROGRAM_CALL_STATE_INVALID.into()));
+        }
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current: Option<String> = transaction
+                .query_row(
+                    "SELECT state FROM bot_program_calls WHERE run_id=?1 AND seq=?2",
+                    params![run_id, seq],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(current) = current else {
+                return Err(StoreError(BOT_PROGRAM_CALL_NOT_FOUND.into()));
+            };
+            if current != "pending" {
+                return Err(StoreError(BOT_PROGRAM_CALL_NOT_PENDING.into()));
+            }
+            transaction.execute(
+                "UPDATE bot_program_calls SET state=?3,result_json=?4,result_digest=?5,error_code=?6,finished_at_ms=?7 WHERE run_id=?1 AND seq=?2 AND state='pending'",
+                params![run_id, seq, state, result_json, result_digest, error_code, finished_at_ms],
+            )?;
+            transaction.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// List one run's call ledger in deterministic sequence order.
+    pub async fn list_bot_program_calls(
+        &self,
+        run_id: String,
+    ) -> Result<Vec<BotProgramCall>, StoreError> {
+        self.call(move |connection| {
+            let mut statement = connection.prepare(&format!(
+                "SELECT {BOT_PROGRAM_CALL_COLUMNS} FROM bot_program_calls WHERE run_id=?1 ORDER BY seq"
+            ))?;
+            statement
+                .query_map([run_id], row_bot_program_call)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Mark pending calls unknown after restart; a second sweep changes nothing.
+    pub async fn sweep_pending_program_calls(&self) -> Result<Vec<(String, i64)>, StoreError> {
+        let finished_at_ms = now_ms();
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let pending = {
+                let mut statement = transaction.prepare(
+                    "SELECT run_id,seq FROM bot_program_calls WHERE state='pending' ORDER BY run_id,seq",
+                )?;
+                statement
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<Vec<(String, i64)>, _>>()?
+            };
+            if !pending.is_empty() {
+                transaction.execute(
+                    "UPDATE bot_program_calls SET state='unknown',error_code='program_interrupted',finished_at_ms=?1 WHERE state='pending'",
+                    [finished_at_ms],
+                )?;
+            }
+            transaction.commit()?;
+            Ok(pending)
         })
         .await
     }
@@ -14397,6 +14574,10 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
             }
             migrated = 62;
         }
+        if migrated == 62 {
+            transaction.execute_batch(include_str!("../migrations/0063_bot_program_calls.sql"))?;
+            migrated = 63;
+        }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
                 "No migration path exists for this database schema.".into(),
@@ -18038,6 +18219,27 @@ fn row_bot_check_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotCheckRun> {
         wake_id: row.get(8)?,
         error_code: row.get(9)?,
         error_message: row.get(10)?,
+    })
+}
+
+/// The program-call payload columns, in the exact order row_bot_program_call reads them.
+const BOT_PROGRAM_CALL_COLUMNS: &str = "id,check_id,run_id,seq,tool,arguments_json,arguments_digest,state,result_json,result_digest,error_code,started_at_ms,finished_at_ms";
+
+fn row_bot_program_call(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotProgramCall> {
+    Ok(BotProgramCall {
+        id: row.get(0)?,
+        check_id: row.get(1)?,
+        run_id: row.get(2)?,
+        seq: row.get(3)?,
+        tool: row.get(4)?,
+        arguments_json: row.get(5)?,
+        arguments_digest: row.get(6)?,
+        state: row.get(7)?,
+        result_json: row.get(8)?,
+        result_digest: row.get(9)?,
+        error_code: row.get(10)?,
+        started_at_ms: row.get(11)?,
+        finished_at_ms: row.get(12)?,
     })
 }
 
@@ -34697,6 +34899,159 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "a paused bot's check cannot be claimed"
+        );
+    }
+
+    async fn program_call_run_fixture(store: &Store, suffix: &str) -> BotCheckRun {
+        let bot = store
+            .create_bot(Some(format!("Program {suffix}")))
+            .await
+            .unwrap();
+        let check_id = format!("check-program-{suffix}");
+        new_check(store, &bot.id, &check_id, "Program calls", now_ms()).await;
+        store
+            .insert_bot_check_run(NewBotCheckRun {
+                check_id,
+                started_at_ms: now_ms(),
+            })
+            .await
+            .unwrap()
+    }
+
+    fn new_program_call_fixture(run: &BotCheckRun, id: &str, seq: i64) -> NewBotProgramCall {
+        NewBotProgramCall {
+            id: id.into(),
+            check_id: run.check_id.clone(),
+            run_id: run.id.clone(),
+            seq,
+            tool: "fetch".into(),
+            arguments_json: r#"{"url":"https://example.com"}"#.into(),
+            arguments_digest: format!("digest-{seq}"),
+            started_at_ms: run.started_at_ms,
+        }
+    }
+
+    #[tokio::test]
+    async fn bot_program_call_duplicate_seq_is_refused() {
+        let (_directory, store) = new_store().await;
+        let run = program_call_run_fixture(&store, "duplicate").await;
+        store
+            .insert_bot_program_call(new_program_call_fixture(&run, "program-call-0", 0))
+            .await
+            .unwrap();
+
+        let duplicate = store
+            .insert_bot_program_call(new_program_call_fixture(&run, "program-call-0-again", 0))
+            .await
+            .unwrap_err();
+        assert_eq!(duplicate.0, BOT_PROGRAM_CALL_SEQUENCE_TAKEN);
+    }
+
+    #[tokio::test]
+    async fn bot_program_call_settle_only_transitions_from_pending() {
+        let (_directory, store) = new_store().await;
+        let run = program_call_run_fixture(&store, "settle").await;
+        let inserted = store
+            .insert_bot_program_call(new_program_call_fixture(&run, "program-call-settle", 0))
+            .await
+            .unwrap();
+        assert_eq!(inserted.state, "pending");
+
+        store
+            .settle_bot_program_call(
+                run.id.clone(),
+                0,
+                "completed".into(),
+                Some(r#"{"text":"ok"}"#.into()),
+                Some("result-digest".into()),
+                None,
+                run.started_at_ms + 1,
+            )
+            .await
+            .unwrap();
+        let settled_again = store
+            .settle_bot_program_call(
+                run.id.clone(),
+                0,
+                "failed".into(),
+                None,
+                None,
+                Some("retry".into()),
+                run.started_at_ms + 2,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(settled_again.0, BOT_PROGRAM_CALL_NOT_PENDING);
+
+        let invalid_state = store
+            .settle_bot_program_call(
+                run.id,
+                0,
+                "pending".into(),
+                None,
+                None,
+                None,
+                run.started_at_ms + 3,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(invalid_state.0, BOT_PROGRAM_CALL_STATE_INVALID);
+    }
+
+    #[tokio::test]
+    async fn bot_program_call_sweep_marks_unknown_and_is_idempotent() {
+        let (_directory, store) = new_store().await;
+        let run = program_call_run_fixture(&store, "sweep").await;
+        for seq in 0..2 {
+            store
+                .insert_bot_program_call(new_program_call_fixture(
+                    &run,
+                    &format!("program-call-sweep-{seq}"),
+                    seq,
+                ))
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            store.sweep_pending_program_calls().await.unwrap(),
+            vec![(run.id.clone(), 0), (run.id.clone(), 1)]
+        );
+        let swept = store.list_bot_program_calls(run.id.clone()).await.unwrap();
+        assert_eq!(swept.len(), 2);
+        assert!(swept.iter().all(|call| {
+            call.state == "unknown"
+                && call.error_code.as_deref() == Some("program_interrupted")
+                && call.finished_at_ms.is_some()
+        }));
+        assert!(
+            store
+                .sweep_pending_program_calls()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_program_call_list_is_ordered_by_sequence() {
+        let (_directory, store) = new_store().await;
+        let run = program_call_run_fixture(&store, "ordered").await;
+        for seq in [2, 0, 1] {
+            store
+                .insert_bot_program_call(new_program_call_fixture(
+                    &run,
+                    &format!("program-call-ordered-{seq}"),
+                    seq,
+                ))
+                .await
+                .unwrap();
+        }
+
+        let calls = store.list_bot_program_calls(run.id).await.unwrap();
+        assert_eq!(
+            calls.iter().map(|call| call.seq).collect::<Vec<_>>(),
+            vec![0, 1, 2]
         );
     }
 

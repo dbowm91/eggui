@@ -29,6 +29,9 @@ pub(crate) mod dream;
 pub(crate) mod mcp;
 pub(crate) mod memory_harness;
 pub(crate) mod memory_harness_development;
+// The round runner and prelude injection are intentionally wired in a later slice.
+#[allow(dead_code)]
+pub(crate) mod program;
 pub(crate) mod summary_model;
 pub(crate) mod wakes;
 
