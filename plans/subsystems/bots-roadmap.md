@@ -116,14 +116,15 @@ outcome requires running the suite at base. See
 
 **M010 — Model binding and identity corrections** (corrective; closed). The bot's model pair is visible and changeable in Settings, a rename supersedes the previous profile note instead of appending, and the generic conversation delete refuses a bot conversation so the bot delete route stays the only path that removes workspace files. See [the M010 plan](../implementation/bots/010-model-binding-and-identity-corrections.md) and its [closure record](../closure/bots/010-status.md).
 
-**M026 — Canonical `fetch` and open reads** (capability; ready; no
+**M026 — Canonical `fetch` and open reads** (capability; closed; no
 schema). Authorized by [ADR-0039](../adrs/ADR-0039-networked-scripts-and-broker-mediated-tool-programs.md)
 decision 1 (accepted 2026-12-03). Eggsearch's canonical `fetch` becomes the one
 read tool: the search-hit rule, the two-unlisted-per-run counter and
 `unlisted_fetch_url_allowed` are deleted, leaving only scheme, credential, count,
 byte and time rules. The upstream call is already canonical; the plan renames the
 facade, removes the gate and updates the exposure wires and tests. See
-[the M026 plan](../implementation/bots/026-canonical-fetch-and-open-reads.md).
+[the M026 plan](../implementation/bots/026-canonical-fetch-and-open-reads.md) and its
+[closure record](../closure/bots/026-status.md).
 
 **M027 — Networked Python checks** (capability; ready; schema 62). **Authorized by**
 ADR-0039 decisions 2–3 (accepted 2026-12-03). A check gains `language`

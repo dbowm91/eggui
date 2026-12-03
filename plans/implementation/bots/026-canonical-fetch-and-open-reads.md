@@ -1,8 +1,10 @@
 # Bots M026 — Canonical `fetch` and open reads
 
-Status: **ready** (2026-12-03). ADR-0039 decision 1 was accepted on 2026-12-03;
-this plan is authorized and not yet implemented. No schema, no client-API change.
-Repository baseline `cc0b7a4`, clean tree.
+Status: **closed** (2026-12-03), implemented and committed at `f2834de`; closure
+record at [plans/closure/bots/026-status.md](../../closure/bots/026-status.md).
+No schema and no client-API change; one recorded divergence (the inert Settings
+control was removed, the API field retained). Repository baseline `cc0b7a4`,
+clean tree.
 
 Source roadmap: [bots-roadmap](../subsystems/bots-roadmap.md).
 Applicable ADRs: ADR-0039 decision 1; [ADR-0037](../adrs/ADR-0037-canonical-tool-surface-and-knowledge-brief.md)
