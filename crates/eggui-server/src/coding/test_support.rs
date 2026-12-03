@@ -239,3 +239,92 @@ pub(crate) fn write_fake_host(directory: &Path) -> PathBuf {
     std::fs::write(&path, FAKE_HOST).unwrap();
     path
 }
+
+// ---------------------------------------------------------------------------
+// Live qualification helpers
+// ---------------------------------------------------------------------------
+
+/// The installed `eggui-vm` runtime a live (ignored) test drives.
+///
+/// `EGGUI_LIVE_RUNTIME_DIR` overrides the default installed location. The marker
+/// check makes a missing install fail with a sentence instead of booting nothing.
+pub(crate) fn live_runtime_root() -> PathBuf {
+    let root = std::env::var_os("EGGUI_LIVE_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                .join(".local/share/eggui/coding/runtime")
+        });
+    assert!(
+        root.join("current").is_file(),
+        "no installed runtime at {}",
+        root.display()
+    );
+    root
+}
+
+/// A host HTTP server the guest reaches through the VM's NAT address.
+///
+/// The server is a child `python3 -m http.server`: an in-process listener inside
+/// the unsigned test binary is refused by the macOS application firewall, while
+/// the system interpreter is already allowed to accept connections. `serve`
+/// rewrites a served file so a test can change what the guest reads between runs.
+pub(crate) struct LiveHostServer {
+    child: std::process::Child,
+    port: u16,
+    directory: tempfile::TempDir,
+}
+
+impl LiveHostServer {
+    /// The port the server listens on, for the guest's URL.
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Replace the body of `name` in the served directory.
+    pub(crate) fn serve(&self, name: &str, body: &str) {
+        std::fs::write(self.directory.path().join(name), body).unwrap();
+    }
+}
+
+impl Drop for LiveHostServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Serve a file named `marker` holding `body` on a free loopback port.
+pub(crate) fn live_host_server(body: &str) -> LiveHostServer {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("marker"), body).unwrap();
+    // Reserve a port, then hand it to the child; the gap is a local race only.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let child = std::process::Command::new("python3")
+        .args([
+            "-m",
+            "http.server",
+            &port.to_string(),
+            "--bind",
+            "0.0.0.0",
+            "--directory",
+            directory.path().to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("the host python3 serves the marker");
+    for _ in 0..50 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    LiveHostServer {
+        child,
+        port,
+        directory,
+    }
+}

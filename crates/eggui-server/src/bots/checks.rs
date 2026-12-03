@@ -1492,6 +1492,7 @@ mod tests {
 
     use super::*;
     use crate::app;
+    use crate::coding::test_support::{live_host_server, live_runtime_root};
 
     /// Bots M011: the fixture runner is selected by an environment variable, so
     /// every test that runs a check holds this lock and restores the variable.
@@ -2817,19 +2818,136 @@ result({"outcome": "wake", "reason": "two calls saw %d memories" % seen})
         );
     }
 
-    fn live_runtime_root() -> std::path::PathBuf {
-        let root = std::env::var_os("EGGUI_LIVE_RUNTIME_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-                    .join(".local/share/eggui/coding/runtime")
-            });
-        assert!(
-            root.join("current").is_file(),
-            "no installed runtime at {}",
-            root.display()
+    /// M027 acceptance on a real VM: a Python check with egress reads a page the
+    /// host serves, wakes on the first run and on a changed page, and stays quiet
+    /// when the page is unchanged.
+    ///
+    /// Ignored by default: it needs the installed eggui-vm runtime, the check
+    /// image and host egress on the NAT gateway.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "boots a real VM; needs the installed runtime and image store"]
+    async fn live_python_check_wakes_only_when_the_served_page_changes() {
+        let _real = real_runner().await;
+        let runtime_root = live_runtime_root();
+        let server = live_host_server("live-page v1");
+        let (directory, mut state) = test_state().await;
+        state.coding_workspaces = crate::coding::WorkspaceSupervisor::new(
+            directory.path(),
+            state.store.clone(),
+            crate::coding::RuntimeManager::for_tests(runtime_root),
+        )
+        .with_boot_timeout(Duration::from_secs(180));
+        let bot = bot(&state, "Live watcher").await;
+        // 192.168.64.1 is the VM's NAT gateway, which is this host; the guest has
+        // no other route.
+        let script = format!(
+            r#"import urllib.request
+with urllib.request.urlopen("http://192.168.64.1:{}/marker", timeout=15) as response:
+    print(response.read(400).decode("utf-8", "replace"))
+"#,
+            server.port()
         );
-        root
+        let check = create_check_with_modes(
+            &state,
+            &bot,
+            "Live watcher",
+            &script,
+            600,
+            "changed",
+            CheckModes {
+                language: CheckLanguage::Python,
+                network: NetworkMode::Nat,
+            },
+        )
+        .await
+        .unwrap();
+
+        run_now(&state, &bot, &check.id)
+            .await
+            .expect("the first live run completes");
+        let runs = state
+            .store
+            .list_bot_check_runs(check.id.clone(), 10)
+            .await
+            .unwrap();
+        println!(
+            "first: outcome={} exit={:?} excerpt={:?}",
+            runs[0].outcome, runs[0].exit_code, runs[0].output_excerpt
+        );
+        assert_eq!(
+            runs[0].outcome, "matched",
+            "a first run has no baseline: {:?}",
+            runs[0].output_excerpt
+        );
+        assert!(runs[0].wake_id.is_some(), "the first match wakes");
+        assert!(
+            runs[0]
+                .output_excerpt
+                .as_deref()
+                .unwrap_or_default()
+                .contains("live-page v1"),
+            "the guest read the served page: {:?}",
+            runs[0].output_excerpt
+        );
+        let first_digest = runs[0].output_digest.clone();
+
+        run_now(&state, &bot, &check.id)
+            .await
+            .expect("the second live run completes");
+        let runs = state
+            .store
+            .list_bot_check_runs(check.id.clone(), 10)
+            .await
+            .unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(
+            runs[0].outcome, "quiet",
+            "an unchanged page is quiet: {:?}",
+            runs[0].output_excerpt
+        );
+        assert!(runs[0].wake_id.is_none());
+        assert_eq!(runs[0].output_digest, first_digest);
+
+        server.serve("marker", "live-page v2");
+        run_now(&state, &bot, &check.id)
+            .await
+            .expect("the third live run completes");
+        let runs = state
+            .store
+            .list_bot_check_runs(check.id.clone(), 10)
+            .await
+            .unwrap();
+        assert_eq!(runs.len(), 3);
+        assert_eq!(
+            runs[0].outcome, "matched",
+            "a changed page matches: {:?}",
+            runs[0].output_excerpt
+        );
+        assert!(
+            runs[0]
+                .output_excerpt
+                .as_deref()
+                .unwrap_or_default()
+                .contains("live-page v2")
+        );
+        assert_ne!(runs[0].output_digest, first_digest);
+        // The first wake is still open, so the second match coalesces into it
+        // instead of opening a second one: the store's one-open-wake rule.
+        let wakes = state
+            .store
+            .list_bot_wakes(bot.id.clone(), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            wakes.len(),
+            1,
+            "the second match coalesces into the still-open wake"
+        );
+        assert_eq!(
+            runs[0].wake_id.as_deref(),
+            Some(wakes[0].id.as_str()),
+            "the changed page names the open wake"
+        );
     }
 
     fn memory(

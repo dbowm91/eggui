@@ -16,7 +16,9 @@ use super::runtime_manager::{NetworkMode, RuntimeManager};
 use super::supervisor::{
     WorkspaceError, WorkspaceSupervisor, check_run_spec, check_workspace_title,
 };
-use super::test_support::{FakeBehavior, install_fake_runtime};
+use super::test_support::{
+    FakeBehavior, install_fake_runtime, live_host_server, live_runtime_root,
+};
 use super::workspace::{CHECK_WORKSPACE_IMAGE, WORKSPACE_IMAGE, WorkspaceLayout};
 
 type Fixture = (tempfile::TempDir, Store, WorkspaceSupervisor);
@@ -442,7 +444,7 @@ async fn a_missing_script_fails_before_any_vm_starts() {
 async fn live_python_check_network_is_bounded_by_the_selected_mode() {
     let runtime_root = live_runtime_root();
     let server = live_host_server("live-marker");
-    let port = server.port;
+    let port = server.port();
     let directory = tempfile::tempdir().unwrap();
     let data_dir = directory.path().to_path_buf();
     let store = Store::open(data_dir.join("eggui.sqlite3")).await.unwrap();
@@ -513,71 +515,4 @@ except Exception as error:
     assert!(offline.stdout.contains("PYTHON_OK"), "{}", offline.stdout);
     assert!(offline.stdout.contains("NAT_FAILED"), "{}", offline.stdout);
     assert!(!offline.stdout.contains("NAT_OK"), "{}", offline.stdout);
-}
-
-fn live_runtime_root() -> std::path::PathBuf {
-    let root = std::env::var_os("EGGUI_LIVE_RUNTIME_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-                .join(".local/share/eggui/coding/runtime")
-        });
-    assert!(
-        root.join("current").is_file(),
-        "no installed runtime at {}",
-        root.display()
-    );
-    root
-}
-
-/// A host HTTP server for the guest to reach through the NAT address.
-///
-/// The server is a child `python3 -m http.server`: an in-process listener in an
-/// unsigned test binary is refused by the macOS application firewall, while the
-/// system interpreter is already allowed to accept connections.
-struct LiveHostServer {
-    child: std::process::Child,
-    port: u16,
-    _directory: tempfile::TempDir,
-}
-
-impl Drop for LiveHostServer {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn live_host_server(body: &'static str) -> LiveHostServer {
-    let directory = tempfile::tempdir().unwrap();
-    std::fs::write(directory.path().join("marker"), body).unwrap();
-    // Reserve a port, then hand it to the child; the gap is a local race only.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    let child = std::process::Command::new("python3")
-        .args([
-            "-m",
-            "http.server",
-            &port.to_string(),
-            "--bind",
-            "0.0.0.0",
-            "--directory",
-            directory.path().to_str().unwrap(),
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("the host python3 serves the marker");
-    for _ in 0..50 {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    LiveHostServer {
-        child,
-        port,
-        _directory: directory,
-    }
 }
