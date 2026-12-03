@@ -1,4 +1,4 @@
-//! Runs bot check scripts once in an offline coding VM.
+//! Runs bot check scripts once in an isolated coding VM.
 //!
 //! The runner validates workspace-relative paths and returns bounded,
 //! sanitized output without exposing host paths or provider credentials.
@@ -10,6 +10,8 @@ use std::{io::Read as _, path::Path, time::Duration};
 use eggui_store::CodingWorkspace;
 use sha2::{Digest as _, Sha256};
 
+use super::runtime_manager::NetworkMode;
+
 use crate::AppState;
 
 /// Workspace-relative directory where the wrapper stores its result.
@@ -20,6 +22,37 @@ pub(crate) const CHECK_EXIT_FILE: &str = "exit";
 
 pub(crate) const CHECK_SCRIPT_DIR: &str = "checks";
 pub(crate) const CHECK_SCRIPT_SUFFIX: &str = ".sh";
+pub(crate) const PYTHON_SCRIPT_SUFFIX: &str = ".py";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckLanguage {
+    Sh,
+    Python,
+}
+
+impl CheckLanguage {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "sh" => Some(Self::Sh),
+            "python" => Some(Self::Python),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn suffix(self) -> &'static str {
+        match self {
+            Self::Sh => CHECK_SCRIPT_SUFFIX,
+            Self::Python => PYTHON_SCRIPT_SUFFIX,
+        }
+    }
+
+    pub(crate) fn as_stored(self) -> &'static str {
+        match self {
+            Self::Sh => "sh",
+            Self::Python => "python",
+        }
+    }
+}
 
 /// Maximum bytes read from each output stream and the exit-status file.
 pub(crate) const MAX_STDOUT_BYTES: usize = 64 * 1024;
@@ -77,9 +110,13 @@ pub(crate) async fn run(
     state: &AppState,
     workspace: &CodingWorkspace,
     script_relative: &str,
+    language: &str,
+    network: &str,
     timeout: Duration,
 ) -> Result<CheckRunOutput, CheckRunError> {
-    validate_script_path(script_relative)?;
+    let language = CheckLanguage::parse(language).ok_or_else(invalid_script_language)?;
+    let network = parse_network_mode(network)?;
+    validate_script_path(script_relative, language)?;
     // Test builds may use a fixture; production always starts the VM.
     #[cfg(any(test, feature = "test-fixtures"))]
     if fixture_selected(std::env::var(FIXTURE_ENV).ok().as_deref()) {
@@ -87,7 +124,7 @@ pub(crate) async fn run(
     }
     state
         .coding_workspaces
-        .run_check_once(workspace, script_relative, timeout)
+        .run_check_once(workspace, script_relative, language, network, timeout)
         .await
 }
 
@@ -103,9 +140,12 @@ pub(crate) fn fixture_selected_with(fixtures_compiled: bool, value: Option<&str>
     fixtures_compiled && value.map(str::trim) == Some(FIXTURE_VALUE)
 }
 
-/// The one script path shape a check may use: `checks/<name>.sh`, one normal
-/// component below the workspace root, never absolute and never `..`.
-pub(crate) fn validate_script_path(script_relative: &str) -> Result<(), CheckRunError> {
+/// The one script path shape a check may use: `checks/<name>.<language suffix>`,
+/// one normal component below the workspace root, never absolute or `..`.
+pub(crate) fn validate_script_path(
+    script_relative: &str,
+    language: CheckLanguage,
+) -> Result<(), CheckRunError> {
     if script_relative.is_empty()
         || script_relative.chars().count() > MAX_SCRIPT_PATH_CHARS
         || script_relative.contains('\0')
@@ -123,7 +163,7 @@ pub(crate) fn validate_script_path(script_relative: &str) -> Result<(), CheckRun
     if dir != CHECK_SCRIPT_DIR || name.is_empty() || name == "." || name == ".." {
         return Err(invalid_script_path());
     }
-    let Some(stem) = name.strip_suffix(CHECK_SCRIPT_SUFFIX) else {
+    let Some(stem) = name.strip_suffix(language.suffix()) else {
         return Err(invalid_script_path());
     };
     if stem.is_empty() || stem == "." || stem == ".." {
@@ -142,10 +182,15 @@ pub(crate) fn validate_script_path(script_relative: &str) -> Result<(), CheckRun
 }
 
 /// Captures output and exit status under `/workspace` before the VM stops.
-pub(crate) fn check_wrapper(script_relative: &str) -> String {
+pub(crate) fn check_wrapper(script_relative: &str, language: CheckLanguage) -> String {
+    let runner = match language {
+        CheckLanguage::Sh => "/bin/sh -lc",
+        CheckLanguage::Python => "python3 -I",
+    };
     format!(
-        "mkdir -p /workspace/{dir} && cd /workspace && /bin/sh {script} > {dir}/{stdout} 2> {dir}/{stderr}; code=$?; printf '%s' \"$code\" > {dir}/{exit}; exit \"$code\"",
+        "mkdir -p /workspace/{dir} && cd /workspace && {runner} {script} > {dir}/{stdout} 2> {dir}/{stderr}; code=$?; printf '%s' \"$code\" > {dir}/{exit}; exit \"$code\"",
         dir = CHECK_MARKER_DIR,
+        runner = runner,
         script = script_relative,
         stdout = CHECK_STDOUT_FILE,
         stderr = CHECK_STDERR_FILE,
@@ -181,6 +226,20 @@ pub(crate) fn output_digest(stdout: &[u8], stderr: &[u8]) -> String {
     hasher.update([0u8]);
     hasher.update(stderr);
     format!("{:x}", hasher.finalize())
+}
+
+fn parse_network_mode(network: &str) -> Result<NetworkMode, CheckRunError> {
+    match network {
+        "none" => Ok(NetworkMode::None),
+        "nat" => Ok(NetworkMode::Nat),
+        _ => Err(CheckRunError::Failed(
+            "The check network mode is invalid.".to_owned(),
+        )),
+    }
+}
+
+fn invalid_script_language() -> CheckRunError {
+    CheckRunError::Failed("The check language is invalid.".to_owned())
 }
 
 fn invalid_script_path() -> CheckRunError {

@@ -19,8 +19,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::wakes;
+use crate::coding::NetworkMode;
 use crate::coding::WorkspaceError;
-use crate::coding::check_runner::{self, CheckRunError, CheckRunOutput};
+use crate::coding::check_runner::{self, CheckLanguage, CheckRunError, CheckRunOutput};
 use crate::{AppState, api_error, now_ms};
 
 /// Maximum VM runtime for one check.
@@ -40,6 +41,8 @@ pub(crate) struct BotCheckView {
     pub bot_id: String,
     pub name: String,
     pub script_path: String,
+    pub language: String,
+    pub network: String,
     pub interval_seconds: i64,
     pub condition: String,
     pub state: String,
@@ -165,6 +168,21 @@ fn validate_condition(condition: &str) -> Result<(), CheckError> {
     }
 }
 
+fn parse_network_mode(value: &str) -> Option<NetworkMode> {
+    match value {
+        "nat" => Some(NetworkMode::Nat),
+        "none" => Some(NetworkMode::None),
+        _ => None,
+    }
+}
+
+fn network_as_stored(network: NetworkMode) -> &'static str {
+    match network {
+        NetworkMode::Nat => "nat",
+        NetworkMode::None => "none",
+    }
+}
+
 fn validate_state(state: &str) -> Result<(), CheckError> {
     if eggui_store::BOT_CHECK_STATES.contains(&state) {
         Ok(())
@@ -210,7 +228,7 @@ async fn ensure_workspace(
 }
 
 /// Read at most 32 KiB of the check's script. The path is the store's derived
-/// `checks/<id>.sh`; a missing file reads as `None`, never an error.
+/// `checks/<id>.<language>`; a missing file reads as `None`, never an error.
 fn read_script(workspace: &CodingWorkspace, script_path: &str) -> Option<String> {
     let path = Path::new(&workspace.root_path).join(script_path);
     let file = std::fs::File::open(path).ok()?;
@@ -288,6 +306,8 @@ async fn view_from(
         bot_id: check.bot_id,
         name: check.name,
         script_path: check.script_path,
+        language: check.language,
+        network: check.network,
         interval_seconds: check.interval_seconds,
         condition: check.condition,
         state: check.state,
@@ -318,8 +338,14 @@ async fn build_view(state: &AppState, bot: &BotRecord, check: BotCheck) -> BotCh
 // Owner and bot operations
 // ---------------------------------------------------------------------------
 
+struct CheckModes {
+    language: CheckLanguage,
+    network: NetworkMode,
+}
+
 /// Create one check. Validation runs before the workspace so a bad request can
 /// never allocate a workspace or a row.
+#[cfg(test)]
 pub(crate) async fn create_check(
     state: &AppState,
     bot: &BotRecord,
@@ -328,13 +354,38 @@ pub(crate) async fn create_check(
     interval_seconds: i64,
     condition: &str,
 ) -> Result<BotCheckView, CheckError> {
+    create_check_with_modes(
+        state,
+        bot,
+        name,
+        script,
+        interval_seconds,
+        condition,
+        CheckModes {
+            language: CheckLanguage::Sh,
+            network: NetworkMode::None,
+        },
+    )
+    .await
+}
+
+async fn create_check_with_modes(
+    state: &AppState,
+    bot: &BotRecord,
+    name: &str,
+    script: &str,
+    interval_seconds: i64,
+    condition: &str,
+    modes: CheckModes,
+) -> Result<BotCheckView, CheckError> {
+    let CheckModes { language, network } = modes;
     let name = validate_name(name)?;
     validate_script(script)?;
     validate_interval(interval_seconds)?;
     validate_condition(condition)?;
     let workspace = ensure_workspace(state, bot).await?;
     let id = Uuid::new_v4().to_string();
-    let script_path = format!("checks/{id}.sh");
+    let script_path = format!("checks/{id}{}", language.suffix());
     write_script(&workspace, &script_path, script)?;
     let now = now_ms();
     let created = match state
@@ -347,12 +398,13 @@ pub(crate) async fn create_check(
             interval_seconds,
             condition: condition.to_owned(),
             next_run_at_ms: Some(now.saturating_add(interval_seconds.saturating_mul(1000))),
+            language: Some(language.as_stored().to_owned()),
+            network: Some(network_as_stored(network).to_owned()),
         })
         .await
     {
         Ok(check) => check,
         Err(error) => {
-            // A rejected row (a duplicate name) leaves no script behind.
             let _ = std::fs::remove_file(Path::new(&workspace.root_path).join(&script_path));
             return Err(CheckError::Store(error));
         }
@@ -373,9 +425,11 @@ pub(crate) async fn update_check(
         && patch.interval_seconds.is_none()
         && patch.condition.is_none()
         && patch.state.is_none()
+        && patch.language.is_none()
+        && patch.network.is_none()
     {
         return Err(CheckError::Invalid(
-            "Provide name, script, interval_seconds, condition or state to update.".to_owned(),
+            "Provide name, script, interval_seconds, condition, state, language or network to update.".to_owned(),
         ));
     }
     let current = find_check(state, bot, check_id).await?;
@@ -392,10 +446,37 @@ pub(crate) async fn update_check(
     if let Some(state_name) = patch.state.as_deref() {
         validate_state(state_name)?;
     }
+    let language = match patch.language.as_deref() {
+        Some(value) => CheckLanguage::parse(value).ok_or_else(|| {
+            CheckError::Invalid("The check language must be sh or python.".to_owned())
+        })?,
+        None => CheckLanguage::parse(&current.language).ok_or_else(|| {
+            CheckError::Invalid("The stored check language is invalid.".to_owned())
+        })?,
+    };
+    let network = match patch.network.as_deref() {
+        Some(value) => parse_network_mode(value).ok_or_else(|| {
+            CheckError::Invalid("The check network mode must be nat or none.".to_owned())
+        })?,
+        None => parse_network_mode(&current.network).ok_or_else(|| {
+            CheckError::Invalid("The stored check network mode is invalid.".to_owned())
+        })?,
+    };
+    let language_changed = language.as_stored() != current.language;
+    if language_changed && patch.script.is_none() {
+        return Err(CheckError::Invalid(
+            "Provide a script when changing the check language.".to_owned(),
+        ));
+    }
+    let script_path = if language_changed {
+        format!("checks/{}{}", current.id, language.suffix())
+    } else {
+        current.script_path.clone()
+    };
     if let Some(script) = patch.script.as_deref() {
         validate_script(script)?;
         let workspace = ensure_workspace(state, bot).await?;
-        write_script(&workspace, &current.script_path, script)?;
+        write_script(&workspace, &script_path, script)?;
     }
     let now = now_ms();
     let interval_seconds = patch.interval_seconds.unwrap_or(current.interval_seconds);
@@ -416,17 +497,22 @@ pub(crate) async fn update_check(
     let updated = state
         .store
         .update_bot_check(
-            current.id,
+            current.id.clone(),
             BotCheckPatch {
                 name,
-                script_path: None,
+                script_path: language_changed.then_some(script_path),
                 interval_seconds: patch.interval_seconds,
                 condition: patch.condition.clone(),
                 state: patch.state.clone(),
                 next_run_at_ms,
+                language: Some(language.as_stored().to_owned()),
+                network: Some(network_as_stored(network).to_owned()),
             },
         )
         .await?;
+    if language_changed && let Ok(workspace) = ensure_workspace(state, bot).await {
+        let _ = std::fs::remove_file(Path::new(&workspace.root_path).join(&current.script_path));
+    }
     Ok(build_view(state, bot, updated).await)
 }
 
@@ -583,6 +669,8 @@ async fn execute_check(
         state,
         &workspace,
         &check.script_path,
+        &check.language,
+        &check.network,
         Duration::from_secs(CHECK_RUN_TIMEOUT_SECS),
     )
     .await;
@@ -872,7 +960,31 @@ pub(crate) async fn tool_action(
             else {
                 return "bot_check create requires a condition.".to_owned();
             };
-            match create_check(state, bot, name, script, interval_seconds, condition).await {
+            let language = match arguments.get("language") {
+                None => CheckLanguage::Python,
+                Some(value) => match value.as_str().and_then(CheckLanguage::parse) {
+                    Some(language) => language,
+                    None => return "bot_check language must be sh or python.".to_owned(),
+                },
+            };
+            let network = match arguments.get("network") {
+                None => NetworkMode::Nat,
+                Some(value) => match value.as_str().and_then(parse_network_mode) {
+                    Some(network) => network,
+                    None => return "bot_check network must be nat or none.".to_owned(),
+                },
+            };
+            match create_check_with_modes(
+                state,
+                bot,
+                name,
+                script,
+                interval_seconds,
+                condition,
+                CheckModes { language, network },
+            )
+            .await
+            {
                 Ok(view) => compact_check(state, &view).await,
                 Err(error) => error.sentence(),
             }
@@ -892,6 +1004,8 @@ pub(crate) async fn tool_action(
                     .and_then(serde_json::Value::as_i64),
                 condition: string_field(arguments, "condition"),
                 state: None,
+                language: string_field(arguments, "language"),
+                network: string_field(arguments, "network"),
             };
             match update_check(state, bot, check_id, &patch).await {
                 Ok(view) => compact_check(state, &view).await,
@@ -974,6 +1088,8 @@ fn check_summary(view: &BotCheckView) -> serde_json::Value {
         "id": view.id,
         "name": view.name,
         "state": view.state,
+        "language": view.language,
+        "network": view.network,
         "interval_seconds": view.interval_seconds,
         "condition": view.condition,
         "next_run_at_ms": view.next_run_at_ms,
@@ -1020,6 +1136,10 @@ pub(crate) struct CreateCheckRequest {
     interval_seconds: Option<i64>,
     #[serde(default)]
     condition: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    network: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1034,6 +1154,10 @@ pub(crate) struct CheckPatchRequest {
     pub condition: Option<String>,
     #[serde(default)]
     pub state: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub network: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1097,7 +1221,37 @@ pub(crate) async fn create_check_route(
             "Send a JSON object with name, script, interval_seconds and condition.",
         );
     };
-    match create_check(&state, &bot, &name, &script, interval_seconds, &condition).await {
+    let language = match CheckLanguage::parse(input.language.as_deref().unwrap_or("python")) {
+        Some(language) => language,
+        None => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_bot_check",
+                "The check language must be sh or python.",
+            );
+        }
+    };
+    let network = match parse_network_mode(input.network.as_deref().unwrap_or("nat")) {
+        Some(network) => network,
+        None => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_bot_check",
+                "The check network mode must be nat or none.",
+            );
+        }
+    };
+    match create_check_with_modes(
+        &state,
+        &bot,
+        &name,
+        &script,
+        interval_seconds,
+        &condition,
+        CheckModes { language, network },
+    )
+    .await
+    {
         Ok(view) => (StatusCode::CREATED, Json(view)).into_response(),
         Err(error) => error.into_response(),
     }
@@ -1498,7 +1652,9 @@ mod tests {
         assert_eq!(created["bot_id"], bot.id);
         assert_eq!(created["name"], "Nightly");
         assert_eq!(created["script"], "echo ok\n");
-        assert_eq!(created["script_path"], format!("checks/{check_id}.sh"));
+        assert_eq!(created["language"], "python");
+        assert_eq!(created["network"], "nat");
+        assert_eq!(created["script_path"], format!("checks/{check_id}.py"));
         assert_eq!(created["interval_seconds"], 600);
         assert_eq!(created["condition"], "always");
         assert_eq!(created["state"], "active");
@@ -2057,6 +2213,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_tool_accepts_explicit_modes_and_rejects_unknown_values() {
+        let _fixture = fixture_runner().await;
+        let (_directory, state) = test_state().await;
+        let bot = bot(&state, "Alpha").await;
+        let base = serde_json::json!({
+            "action": "create",
+            "name": "Mode check",
+            "script": "echo ok\n",
+            "interval_seconds": 600,
+            "condition": "always"
+        });
+        let mut invalid_language = base.clone();
+        invalid_language["language"] = serde_json::json!("ruby");
+        assert!(
+            tool_action(&state, &bot, &invalid_language)
+                .await
+                .contains("language must be sh or python")
+        );
+        let mut invalid_network = base.clone();
+        invalid_network["network"] = serde_json::json!("public");
+        assert!(
+            tool_action(&state, &bot, &invalid_network)
+                .await
+                .contains("network must be nat or none")
+        );
+        assert!(
+            state
+                .store
+                .list_bot_checks(bot.id.clone())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut explicit = base;
+        explicit["language"] = serde_json::json!("sh");
+        explicit["network"] = serde_json::json!("none");
+        let created: serde_json::Value =
+            serde_json::from_str(&tool_action(&state, &bot, &explicit).await).unwrap();
+        assert_eq!(created["language"], "sh");
+        assert_eq!(created["network"], "none");
+    }
+
+    #[tokio::test]
     async fn the_tool_creates_lists_updates_runs_and_deletes() {
         let _fixture = fixture_runner().await;
         let (_directory, state) = test_state().await;
@@ -2079,6 +2279,8 @@ mod tests {
         assert_eq!(created["state"], "active");
         assert_eq!(created["interval_seconds"], 600);
         assert_eq!(created["condition"], "always");
+        assert_eq!(created["language"], "python");
+        assert_eq!(created["network"], "nat");
         assert!(created["next_run_at_ms"].is_i64());
         assert_eq!(created["runs"].as_array().unwrap().len(), 0);
 

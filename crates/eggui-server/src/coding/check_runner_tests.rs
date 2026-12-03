@@ -1,4 +1,4 @@
-//! Tests check-path validation, bounded output, offline launch settings and
+//! Tests check-path validation, bounded output, network-aware launch settings and
 //! workspace lifecycle using the real store and a fake runtime. VM boot and
 //! timeout behavior are qualified separately on Apple silicon.
 
@@ -8,9 +8,9 @@ use eggui_store::{NewCodingWorkspace, Store};
 use sha2::{Digest as _, Sha256};
 
 use super::check_runner::{
-    CHECK_EXIT_FILE, CHECK_MARKER_DIR, CHECK_STDERR_FILE, CHECK_STDOUT_FILE, CheckRunError,
-    MAX_STDOUT_BYTES, check_wrapper, fixture_output, fixture_selected_with, read_check_output,
-    validate_script_path,
+    CHECK_EXIT_FILE, CHECK_MARKER_DIR, CHECK_STDERR_FILE, CHECK_STDOUT_FILE, CheckLanguage,
+    CheckRunError, MAX_STDOUT_BYTES, check_wrapper, fixture_output, fixture_selected_with,
+    read_check_output, validate_script_path,
 };
 use super::runtime_manager::{NetworkMode, RuntimeManager};
 use super::supervisor::{
@@ -35,7 +35,22 @@ async fn fixture() -> Fixture {
 
 #[test]
 fn check_script_paths_are_confined_to_the_derived_directory() {
-    assert!(validate_script_path("checks/0190a4c2-7d55-7c0a-9a3f-1b2c3d4e5f60.sh").is_ok());
+    assert!(
+        validate_script_path(
+            "checks/0190a4c2-7d55-7c0a-9a3f-1b2c3d4e5f60.sh",
+            CheckLanguage::Sh
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_script_path(
+            "checks/0190a4c2-7d55-7c0a-9a3f-1b2c3d4e5f60.py",
+            CheckLanguage::Python
+        )
+        .is_ok()
+    );
+    assert!(validate_script_path("checks/abc.py", CheckLanguage::Sh).is_err());
+    assert!(validate_script_path("checks/abc.sh", CheckLanguage::Python).is_err());
     for bad in [
         "",
         "/checks/abc.sh",
@@ -54,7 +69,10 @@ fn check_script_paths_are_confined_to_the_derived_directory() {
         "checks/a$(id).sh",
     ] {
         assert!(
-            matches!(validate_script_path(bad), Err(CheckRunError::Failed(_))),
+            matches!(
+                validate_script_path(bad, CheckLanguage::Sh),
+                Err(CheckRunError::Failed(_))
+            ),
             "{bad:?} must be refused"
         );
     }
@@ -62,11 +80,11 @@ fn check_script_paths_are_confined_to_the_derived_directory() {
 
 #[test]
 fn the_wrapper_runs_the_relative_script_and_keeps_its_output() {
-    let wrapper = check_wrapper("checks/abc.sh");
+    let wrapper = check_wrapper("checks/abc.sh", CheckLanguage::Sh);
     for expected in [
         "mkdir -p /workspace/.eggui-check",
         "cd /workspace",
-        "/bin/sh checks/abc.sh",
+        "/bin/sh -lc checks/abc.sh",
         "> .eggui-check/stdout",
         "2> .eggui-check/stderr",
         "> .eggui-check/exit",
@@ -78,6 +96,8 @@ fn the_wrapper_runs_the_relative_script_and_keeps_its_output() {
         );
     }
     assert!(!wrapper.contains(".."), "no traversal in the wrapper");
+    let python = check_wrapper("checks/abc.py", CheckLanguage::Python);
+    assert!(python.contains("python3 -I checks/abc.py"));
 }
 
 #[test]
@@ -169,15 +189,23 @@ fn the_fixture_output_is_deterministic_and_reads_the_script() {
 }
 
 #[test]
-fn the_check_launch_is_offline_and_carries_no_secret() {
+fn the_check_launch_keeps_isolation_and_selects_network_language() {
     let layout = WorkspaceLayout::new(std::path::Path::new("/nowhere"), "ws-check");
-    let spec = check_run_spec(&layout, 2, 2_048, 4_096, "checks/abc.sh");
-    assert!(matches!(spec.network, NetworkMode::None));
-    assert!(spec.seed_dir.is_none(), "a check gets no seed directory");
-    assert_eq!(spec.user, "root");
-    assert_eq!(spec.image, "docker.io/library/node:22-bookworm-slim");
+    let offline = check_run_spec(
+        &layout,
+        2,
+        2_048,
+        4_096,
+        "checks/abc.sh",
+        CheckLanguage::Sh,
+        NetworkMode::None,
+    );
+    assert!(matches!(offline.network, NetworkMode::None));
+    assert!(offline.seed_dir.is_none(), "a check gets no seed directory");
+    assert_eq!(offline.user, "root");
+    assert_eq!(offline.image, "docker.io/library/node:22-bookworm-slim");
     assert_eq!(
-        spec.env,
+        offline.env,
         vec![
             ("HOME".to_owned(), "/workspace".to_owned()),
             (
@@ -188,12 +216,28 @@ fn the_check_launch_is_offline_and_carries_no_secret() {
         ],
         "exactly HOME, PATH and LANG: no provider or credential variable"
     );
-    assert_eq!(spec.command[0], "/bin/sh");
-    assert_eq!(spec.command[1], "-lc");
-    assert_eq!(spec.command[2], check_wrapper("checks/abc.sh"));
-    assert_eq!(spec.command.len(), 3);
-    assert_eq!(spec.workspace_root, layout.root());
-    assert_eq!(spec.home, layout.home());
+    assert_eq!(offline.command[0], "/bin/sh");
+    assert_eq!(offline.command[1], "-lc");
+    assert_eq!(
+        offline.command[2],
+        check_wrapper("checks/abc.sh", CheckLanguage::Sh)
+    );
+    assert_eq!(offline.command.len(), 3);
+    assert_eq!(offline.workspace_root, layout.root());
+    assert_eq!(offline.home, layout.home());
+
+    let networked = check_run_spec(
+        &layout,
+        2,
+        2_048,
+        4_096,
+        "checks/abc.py",
+        CheckLanguage::Python,
+        NetworkMode::Nat,
+    );
+    assert!(matches!(networked.network, NetworkMode::Nat));
+    assert!(networked.command[2].contains("python3 -I checks/abc.py"));
+    assert_eq!(networked.env, offline.env);
 }
 
 #[test]
@@ -224,7 +268,13 @@ async fn a_missing_runtime_is_reported_as_unavailable() {
     std::fs::create_dir_all(layout.root().join("checks")).unwrap();
     std::fs::write(layout.root().join("checks/abc.sh"), b"exit 0\n").unwrap();
     let error = supervisor
-        .run_check_once(&workspace, "checks/abc.sh", Duration::from_secs(5))
+        .run_check_once(
+            &workspace,
+            "checks/abc.sh",
+            CheckLanguage::Sh,
+            NetworkMode::None,
+            Duration::from_secs(5),
+        )
         .await
         .unwrap_err();
     assert_eq!(error, CheckRunError::RuntimeUnavailable);
@@ -312,7 +362,13 @@ async fn a_held_workspace_lock_defers_the_check_as_busy() {
         .unwrap();
     let held = supervisor.hold_lock_for_test(&workspace.id).await;
     let error = supervisor
-        .run_check_once(&workspace, "checks/abc.sh", Duration::from_secs(5))
+        .run_check_once(
+            &workspace,
+            "checks/abc.sh",
+            CheckLanguage::Sh,
+            NetworkMode::None,
+            Duration::from_secs(5),
+        )
         .await
         .unwrap_err();
     assert_eq!(error, CheckRunError::Busy);
@@ -330,7 +386,13 @@ async fn a_coding_workspace_is_never_run_as_a_check() {
         .unwrap()
         .unwrap();
     let error = supervisor
-        .run_check_once(&row, "checks/abc.sh", Duration::from_secs(5))
+        .run_check_once(
+            &row,
+            "checks/abc.sh",
+            CheckLanguage::Sh,
+            NetworkMode::None,
+            Duration::from_secs(5),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -352,6 +414,8 @@ async fn a_missing_script_fails_before_any_vm_starts() {
         .run_check_once(
             &workspace,
             "checks/does-not-exist.sh",
+            CheckLanguage::Sh,
+            NetworkMode::None,
             Duration::from_secs(5),
         )
         .await

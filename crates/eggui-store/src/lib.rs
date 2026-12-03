@@ -76,7 +76,7 @@ pub use portable::{
     PortableTaskItem, TaskGroupArchive,
 };
 
-pub const SCHEMA_VERSION: i64 = 61;
+pub const SCHEMA_VERSION: i64 = 62;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -1592,6 +1592,8 @@ pub struct BotCheck {
     pub consecutive_failures: i64,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    pub language: String,
+    pub network: String,
 }
 
 /// A new check. The server allocates `id` and derives `script_path` from it;
@@ -1607,6 +1609,8 @@ pub struct NewBotCheck {
     pub interval_seconds: i64,
     pub condition: String,
     pub next_run_at_ms: Option<i64>,
+    pub language: Option<String>,
+    pub network: Option<String>,
 }
 
 /// Owner/bot edits to one check. `next_run_at_ms` is a triple state: `None`
@@ -1619,6 +1623,8 @@ pub struct BotCheckPatch {
     pub condition: Option<String>,
     pub state: Option<String>,
     pub next_run_at_ms: Option<Option<i64>>,
+    pub language: Option<String>,
+    pub network: Option<String>,
 }
 
 /// One attempt to run a check. The row is inserted before the VM command
@@ -7687,14 +7693,16 @@ impl Store {
     // ---------------------------------------------------------------------
 
     /// Create one check. The name is unique per bot and the script path must
-    /// be the derived `checks/<id>.sh`, so a check can never address a path
+    /// be the derived `checks/<id>.<language>`, so a check can never address a path
     /// outside its workspace. A missing `next_run_at_ms` schedules the first
     /// run one interval out.
     pub async fn create_bot_check(&self, input: NewBotCheck) -> Result<BotCheck, StoreError> {
         let name = validate_bot_check_name(&input.name)?;
         validate_bot_check_interval(input.interval_seconds)?;
         validate_bot_check_condition(&input.condition)?;
-        let script_path = validate_bot_check_script_path(&input.id, &input.script_path)?;
+        let language = validate_bot_check_language(input.language.as_deref().unwrap_or("python"))?;
+        let network = validate_bot_check_network(input.network.as_deref().unwrap_or("nat"))?;
+        let script_path = validate_bot_check_script_path(&input.id, &input.script_path, &language)?;
         if input.id.trim().is_empty() || input.bot_id.trim().is_empty() {
             return Err(StoreError("Invalid check.".into()));
         }
@@ -7721,7 +7729,7 @@ impl Store {
                 now.saturating_add(input.interval_seconds.saturating_mul(1000))
             });
             transaction.execute(
-                "INSERT INTO bot_checks(id,bot_id,name,script_path,interval_seconds,condition,state,next_run_at_ms,last_run_at_ms,last_exit_code,last_output_digest,consecutive_failures,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'active',?7,NULL,NULL,NULL,0,?8,?8)",
+                "INSERT INTO bot_checks(id,bot_id,name,script_path,interval_seconds,condition,state,next_run_at_ms,last_run_at_ms,last_exit_code,last_output_digest,consecutive_failures,created_at_ms,updated_at_ms,language,network) VALUES(?1,?2,?3,?4,?5,?6,'active',?7,NULL,NULL,NULL,0,?8,?8,?9,?10)",
                 params![
                     input.id,
                     input.bot_id,
@@ -7731,6 +7739,8 @@ impl Store {
                     input.condition,
                     next_run_at_ms,
                     now,
+                    language,
+                    network,
                 ],
             )?;
             let check = transaction.query_row(
@@ -7785,10 +7795,16 @@ impl Store {
             Some(name) => Some(validate_bot_check_name(name)?),
             None => None,
         };
-        let script_path = match patch.script_path.as_deref() {
-            Some(path) => Some(validate_bot_check_script_path(&id, path)?),
-            None => None,
-        };
+        let language = patch
+            .language
+            .as_deref()
+            .map(validate_bot_check_language)
+            .transpose()?;
+        let network = patch
+            .network
+            .as_deref()
+            .map(validate_bot_check_network)
+            .transpose()?;
         if let Some(interval_seconds) = patch.interval_seconds {
             validate_bot_check_interval(interval_seconds)?;
         }
@@ -7819,7 +7835,15 @@ impl Store {
                     return Err(StoreError(BOT_CHECK_NAME_TAKEN.into()));
                 }
             }
-            let script_path = script_path.unwrap_or(current.script_path.clone());
+            let language = language.unwrap_or(current.language.clone());
+            let network = network.unwrap_or(current.network.clone());
+            let language = validate_bot_check_language(&language)?;
+            let network = validate_bot_check_network(&network)?;
+            let script_path = match patch.script_path.as_deref() {
+                Some(path) => validate_bot_check_script_path(&id, path, &language)?,
+                None if language != current.language => bot_check_script_path(&id, &language),
+                None => current.script_path.clone(),
+            };
             let interval_seconds = patch.interval_seconds.unwrap_or(current.interval_seconds);
             let condition = patch.condition.unwrap_or(current.condition.clone());
             let state = patch.state.unwrap_or(current.state.clone());
@@ -7828,7 +7852,7 @@ impl Store {
                 None => current.next_run_at_ms,
             };
             transaction.execute(
-                "UPDATE bot_checks SET name=?2,script_path=?3,interval_seconds=?4,condition=?5,state=?6,next_run_at_ms=?7,updated_at_ms=?8 WHERE id=?1",
+                "UPDATE bot_checks SET name=?2,script_path=?3,interval_seconds=?4,condition=?5,state=?6,next_run_at_ms=?7,updated_at_ms=?8,language=?9,network=?10 WHERE id=?1",
                 params![
                     id,
                     name,
@@ -7838,6 +7862,8 @@ impl Store {
                     state,
                     next_run_at_ms,
                     now_ms(),
+                    language,
+                    network,
                 ],
             )?;
             let check = transaction.query_row(
@@ -14354,6 +14380,23 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
             transaction.execute_batch(include_str!("../migrations/0061_memory_episode_fts.sql"))?;
             migrated = 61;
         }
+        if migrated == 61 {
+            // A restored database may have the columns while its version marker is stale.
+            let check_modes_exist: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bot_checks') WHERE name='language')
+                 AND EXISTS(SELECT 1 FROM pragma_table_info('bot_checks') WHERE name='network')",
+                [],
+                |row| row.get(0),
+            )?;
+            if check_modes_exist {
+                transaction.pragma_update(None, "user_version", 62)?;
+            } else {
+                transaction.execute_batch(include_str!(
+                    "../migrations/0062_bot_check_language_network.sql"
+                ))?;
+            }
+            migrated = 62;
+        }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
                 "No migration path exists for this database schema.".into(),
@@ -17955,7 +17998,7 @@ fn row_bot_wake(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotWakeRecord> {
 }
 
 /// The check payload columns, in the exact order `row_bot_check` reads them.
-const BOT_CHECK_COLUMNS: &str = "id,bot_id,name,script_path,interval_seconds,condition,state,next_run_at_ms,last_run_at_ms,last_exit_code,last_output_digest,consecutive_failures,created_at_ms,updated_at_ms";
+const BOT_CHECK_COLUMNS: &str = "id,bot_id,name,script_path,interval_seconds,condition,state,next_run_at_ms,last_run_at_ms,last_exit_code,last_output_digest,consecutive_failures,created_at_ms,updated_at_ms,language,network";
 
 fn row_bot_check(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotCheck> {
     Ok(BotCheck {
@@ -17973,6 +18016,8 @@ fn row_bot_check(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotCheck> {
         consecutive_failures: row.get(11)?,
         created_at_ms: row.get(12)?,
         updated_at_ms: row.get(13)?,
+        language: row.get(14)?,
+        network: row.get(15)?,
     })
 }
 
@@ -18071,14 +18116,39 @@ fn validate_bot_check_state(state: &str) -> Result<(), StoreError> {
     }
 }
 
-/// The one script path a check may use. It is derived from the check id, so a
-/// model-supplied path can never reach outside the workspace.
-fn bot_check_script_path(id: &str) -> String {
-    format!("checks/{id}.sh")
+/// The one script path a check may use. It is derived from the check id and
+/// language, so a model-supplied path can never reach outside the workspace.
+fn bot_check_script_path(id: &str, language: &str) -> String {
+    let suffix = match language {
+        "sh" => "sh",
+        "python" => "py",
+        _ => "invalid",
+    };
+    format!("checks/{id}.{suffix}")
 }
 
-fn validate_bot_check_script_path(id: &str, path: &str) -> Result<String, StoreError> {
-    let expected = bot_check_script_path(id);
+fn validate_bot_check_language(language: &str) -> Result<String, StoreError> {
+    if matches!(language, "sh" | "python") {
+        Ok(language.to_owned())
+    } else {
+        Err(StoreError("Invalid check language.".into()))
+    }
+}
+
+fn validate_bot_check_network(network: &str) -> Result<String, StoreError> {
+    if matches!(network, "none" | "nat") {
+        Ok(network.to_owned())
+    } else {
+        Err(StoreError("Invalid check network mode.".into()))
+    }
+}
+
+fn validate_bot_check_script_path(
+    id: &str,
+    path: &str,
+    language: &str,
+) -> Result<String, StoreError> {
+    let expected = bot_check_script_path(id, language);
     if path != expected
         || char_len(path) > MAX_BOT_CHECK_SCRIPT_PATH_CHARS
         || path.chars().any(|character| character.is_control())
@@ -32802,7 +32872,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(version, 61);
+        assert_eq!(version, SCHEMA_VERSION);
         let canonical: (String, String) = store
             .call(move |connection| {
                 Ok(connection.query_row(
@@ -34319,6 +34389,8 @@ mod tests {
             interval_seconds: 600,
             condition: "nonzero".into(),
             next_run_at_ms: Some(due_at_ms),
+            language: Some("sh".into()),
+            network: Some("none".into()),
         }
     }
 
@@ -34344,6 +34416,68 @@ mod tests {
             home_path: format!("/private/{id}/home.ext4"),
             runtime_version: Some("0.1.0".into()),
         }
+    }
+
+    #[test]
+    fn migration_0062_keeps_existing_checks_shell_and_offline() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch("CREATE TABLE bot_checks(id TEXT PRIMARY KEY); INSERT INTO bot_checks(id) VALUES('legacy'); PRAGMA user_version=61;")
+            .unwrap();
+        connection
+            .execute_batch(include_str!(
+                "../migrations/0062_bot_check_language_network.sql"
+            ))
+            .unwrap();
+        let legacy: (String, String) = connection
+            .query_row(
+                "SELECT language,network FROM bot_checks WHERE id='legacy'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(legacy, ("sh".into(), "none".into()));
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 62);
+    }
+
+    #[tokio::test]
+    async fn new_bot_checks_default_to_python_nat_and_derive_paths_by_language() {
+        let (_directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Alpha".into())).await.unwrap();
+        let check = store
+            .create_bot_check(NewBotCheck {
+                id: "check-defaults".into(),
+                bot_id: bot.id,
+                name: "Python watcher".into(),
+                script_path: "checks/check-defaults.py".into(),
+                interval_seconds: 600,
+                condition: "always".into(),
+                next_run_at_ms: None,
+                language: None,
+                network: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(check.language, "python");
+        assert_eq!(check.network, "nat");
+        assert_eq!(check.script_path, "checks/check-defaults.py");
+        let shell = store
+            .update_bot_check(
+                check.id.clone(),
+                BotCheckPatch {
+                    language: Some("sh".into()),
+                    network: Some("none".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(shell.language, "sh");
+        assert_eq!(shell.network, "none");
+        assert_eq!(shell.script_path, "checks/check-defaults.sh");
     }
 
     #[tokio::test]

@@ -24,7 +24,7 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use super::check_runner::{self, CheckRunError, CheckRunOutput};
+use super::check_runner::{self, CheckLanguage, CheckRunError, CheckRunOutput};
 use super::host::{CodingNetwork, network_env};
 use super::runtime_manager::{NetworkMode, RunSpec, RunningHelper, RuntimeError, RuntimeManager};
 use super::tools::{self, ExecError, WorkspaceToolError};
@@ -1178,14 +1178,16 @@ impl WorkspaceSupervisor {
     /// Run one check script once in its workspace and return a bounded result.
     ///
     /// The launch is deliberately narrower than a coding start: the workspace
-    /// image, the workspace root/home only, `NetworkMode::None`, no seed
+    /// image, the workspace root/home only, the selected network mode, no seed
     /// directory and an environment of exactly `HOME`, `PATH` and `LANG`.
-    /// There is no provider descriptor and no credential, and the script path
-    /// is the derived `checks/<id>.sh` re-validated here.
+    /// There is no provider descriptor and no credential, and the language-aware
+    /// derived script path is re-validated here.
     pub(crate) async fn run_check_once(
         &self,
         workspace: &CodingWorkspace,
         script_relative: &str,
+        language: CheckLanguage,
+        network: NetworkMode,
         timeout: Duration,
     ) -> Result<CheckRunOutput, CheckRunError> {
         if workspace.kind != CHECK_WORKSPACE_KIND {
@@ -1196,7 +1198,7 @@ impl WorkspaceSupervisor {
         if workspace.deleted_at_ms.is_some() || workspace.state == "deleting" {
             return Err(CheckRunError::Busy);
         }
-        check_runner::validate_script_path(script_relative)?;
+        check_runner::validate_script_path(script_relative, language)?;
         let lock = self.lock_for(&workspace.id);
         let Ok(_guard) = lock.try_lock() else {
             return Err(CheckRunError::Busy);
@@ -1234,6 +1236,8 @@ impl WorkspaceSupervisor {
             limits.memory_mb,
             limits.home_mb,
             script_relative,
+            language,
+            network,
         );
         let result = self
             .execute_check(&workspace.id, &layout, spec, timeout)
@@ -2214,17 +2218,18 @@ fn validate_title(title: &str) -> Result<String, WorkspaceError> {
     Ok(trimmed.to_owned())
 }
 
-/// The one-shot check launch. It is deliberately narrower than a coding start:
-/// the workspace image, the workspace root/home only, no seed directory, no
-/// network, and an environment of exactly `HOME`, `PATH` and `LANG`. There is
-/// no provider descriptor and no credential. Exposed so the security boundary
-/// is asserted without a VM.
+/// The one-shot check launch keeps the workspace image, workspace root/home,
+/// no seed directory, and an environment of exactly `HOME`, `PATH` and `LANG`.
+/// There is no provider descriptor or credential. Exposed to assert the
+/// security boundary without a VM.
 pub(crate) fn check_run_spec(
     layout: &WorkspaceLayout,
     cpus: u32,
     memory_mb: u64,
     home_mb: u64,
     script_relative: &str,
+    language: CheckLanguage,
+    network: NetworkMode,
 ) -> RunSpec {
     RunSpec {
         image: WORKSPACE_IMAGE.to_owned(),
@@ -2236,8 +2241,8 @@ pub(crate) fn check_run_spec(
         cpus,
         memory_mb,
         rootfs_size_mb: DEFAULT_ROOTFS_MB,
-        // A check never reaches the network, the host or a provider.
-        network: NetworkMode::None,
+        // Network access is limited to the selected guest mode.
+        network,
         user: "root".to_owned(),
         env: vec![
             ("HOME".to_owned(), "/workspace".to_owned()),
@@ -2250,7 +2255,7 @@ pub(crate) fn check_run_spec(
         command: vec![
             "/bin/sh".to_owned(),
             "-lc".to_owned(),
-            check_runner::check_wrapper(script_relative),
+            check_runner::check_wrapper(script_relative, language),
         ],
     }
 }
