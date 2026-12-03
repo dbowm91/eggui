@@ -621,6 +621,13 @@ export type WidgetSnapshotCell = string | number | boolean | null;
  * via the `definition` "ResearchPaperVerification2".
  */
 export type ResearchPaperVerification2 = "verified" | "draft";
+/**
+ * Tools M007: the advertisement tier of one catalog entry.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "ToolTierName".
+ */
+export type ToolTierName = "core" | "discoverable";
 
 /**
  * A type catalog keeps the schema generator rooted in the wire DTOs rather
@@ -4890,6 +4897,11 @@ export interface ToolRow {
   managed_by: string | null;
   name: string;
   surfaces: ToolSurfaceName[];
+  /**
+   * Tools M007: `core` is advertised in a new run's first round; everything
+   * else is loaded on request through `tool_search`.
+   */
+  tier: "core" | "discoverable";
   unavailable_reason: string | null;
   /**
    * Tools M006: the provider-facing tool and the action inside it.

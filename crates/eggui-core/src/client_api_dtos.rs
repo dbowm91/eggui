@@ -972,6 +972,14 @@ pub enum ToolSurfaceName {
     Agent,
 }
 
+/// Tools M007: the advertisement tier of one catalog entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolTierName {
+    Core,
+    Discoverable,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolRow {
     pub id: String,
@@ -985,6 +993,9 @@ pub struct ToolRow {
     pub category: ToolCategoryName,
     pub capability: ToolCapabilityName,
     pub surfaces: Vec<ToolSurfaceName>,
+    /// Tools M007: `core` is advertised in a new run's first round; everything
+    /// else is loaded on request through `tool_search`.
+    pub tier: ToolTierName,
     pub default_enabled: bool,
     pub enabled: bool,
     pub available: bool,

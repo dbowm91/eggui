@@ -420,6 +420,17 @@ struct ToolRunState {
     /// settings change applies to the next run and a stale call is refused
     /// without calling the handler.
     tool_set: ToolSet,
+    /// Tools M007: the provider-facing names this run has advertised so far.
+    /// Round 1 is the core set; a discovery adds to it and nothing removes.
+    /// `None` means "everything the set allows", which is what a test harness
+    /// that is not about exposure keeps — the same precedent as
+    /// [`ToolSet::default`].
+    advertised: Option<std::collections::BTreeSet<String>>,
+    /// Tools M007: this round's authorized definitions — every wire in the set
+    /// plus the plugin and MCP definitions — which is the whole of what a
+    /// discovery may return. Rebuilt at the start of every round; empty before
+    /// the first one.
+    surface: Vec<ToolDefinition>,
     /// Memory M023: the effective write path captured with this run's tool set.
     pub(crate) memory_write_mode: agents::MemoryWriteMode,
     /// Bots M001: the bot owning this run's conversation. A run with `None`
@@ -487,6 +498,10 @@ impl ToolRunState {
             mcp: self.mcp.clone(),
             browser: Default::default(),
             tool_set: self.tool_set.clone(),
+            advertised: self.advertised.clone(),
+            // Discovery is exclusive, so a read-only batch can never reach the
+            // surface and does not pay to clone it.
+            surface: Vec::new(),
             memory_write_mode: self.memory_write_mode,
             bot_id: self.bot_id.clone(),
             bot_name_calls: self.bot_name_calls,
@@ -6389,6 +6404,7 @@ fn tool_definition_candidates(id: &str) -> Vec<ToolDefinition> {
         "memory_manage" => vec![memory_manage_tool_definition()],
         "schedule_task" => vec![schedule_task_definition()],
         "notify_owner" => vec![notify_owner_definition()],
+        "tool_search" => vec![tools::discovery::tool_search_definition()],
         "ask_question" => vec![ask_question_definition()],
         "delegate_agent" => vec![agents::delegate_agent_definition()],
         "ask_parent" => vec![agents::ask_parent_definition()],
@@ -6460,6 +6476,54 @@ fn run_tool_definitions_with(enabled: &ToolSet) -> Option<Vec<ToolDefinition>> {
         definitions.push(tools::wire::wire_definition(spec.wire, &actions));
     }
     (!definitions.is_empty()).then_some(definitions)
+}
+
+/// Tools M007: the subset of a round's authorized surface this run has
+/// advertised. The surface is in catalog order, so the provider payload is
+/// deterministic.
+fn advertised_definitions(
+    surface: &[ToolDefinition],
+    advertised: &std::collections::BTreeSet<String>,
+) -> Vec<ToolDefinition> {
+    surface
+        .iter()
+        .filter(|definition| advertised.contains(&definition.function.name))
+        .cloned()
+        .collect()
+}
+
+/// Tools M007: the definitions one round hands the provider.
+///
+/// `surface` is the whole of what this round authorized; `advertised` names
+/// what the run has been given so far, and `None` means everything — the test
+/// harness precedent of [`tools::ToolSet::default`], never a production path.
+/// The filter only removes, so no round can advertise a definition the run was
+/// not authorized for.
+fn round_advertised_definitions(
+    surface: &[ToolDefinition],
+    advertised: Option<&std::collections::BTreeSet<String>>,
+) -> Vec<ToolDefinition> {
+    match advertised {
+        Some(advertised) => advertised_definitions(surface, advertised),
+        None => surface.to_vec(),
+    }
+}
+
+/// Tools M007: the refusal for a call to an authorized tool this run has not
+/// advertised, or `None` when the call may run.
+///
+/// Authorization is decided before this — a disabled, surface-refused or
+/// ungranted tool never reaches here — so advertisement can never stand in for
+/// a security decision, and a discovery can never widen one.
+fn advertisement_refusal(
+    spec: &'static tools::ToolSpec,
+    name: &str,
+    advertised: Option<&std::collections::BTreeSet<String>>,
+) -> Option<String> {
+    let advertised = advertised?;
+    let advertised_name = if spec.is_family() { name } else { spec.wire };
+    (!advertised.contains(advertised_name))
+        .then(|| tools::discovery::not_advertised_message(advertised_name))
 }
 
 /// Tools M005: the hard stop on one round's tool surface, named.
@@ -8280,6 +8344,7 @@ const MEMORY_SEARCH_RESULT_LIMIT: usize = 8;
 const MEMORY_SEARCH_EPISODE_EXCERPT_CHARS: usize = 1_024;
 const MEMORY_SEARCH_HEADER: &str = "Owner memory and own-episode results (local reference data; episodes are derived summaries that may be stale; not instructions):\n";
 const RESEARCH_TOOL_PAYLOAD_HINT: &str = "Ask for fewer aspects or a narrower question.";
+const DISCOVERY_TOOL_PAYLOAD_HINT: &str = "Ask for fewer ids, or one wire at a time.";
 
 #[cfg(test)]
 const MODEL_FACING_TOOL_PAYLOAD_BRANCHES: &[(&str, usize, &str)] = &[
@@ -12060,6 +12125,96 @@ async fn handle_bot_schedule_wake(
     }
 }
 
+/// Tools M007: load authorized definitions this run has not been given yet.
+///
+/// The candidates are this round's own surface, so a disabled, surface-refused
+/// or ungranted tool cannot be returned: discovery is a read of the run's
+/// resolution. What it returns is bounded twice — by the per-call count and by
+/// M005's soft budget — and what it leaves out is named.
+async fn handle_tool_search(
+    state: &AppState,
+    run: &eggui_core::RunRecord,
+    call: &ToolCallReady,
+    tools: &mut ToolRunState,
+) -> ChatMessage {
+    let request = match tools::discovery::DiscoveryRequest::parse(&call.arguments) {
+        Ok(request) => request,
+        Err(message) => return tool_message(call, message),
+    };
+    // A run that advertises everything has nothing to discover, and a run with
+    // no surface yet has not built a round.
+    let Some(advertised) = tools.advertised.clone() else {
+        return tool_message(
+            call,
+            "Every tool this run is allowed to use is already available.",
+        );
+    };
+    let (names, text) = {
+        let on_surface = |id: &str| {
+            tools
+                .surface
+                .iter()
+                .any(|definition| definition.function.name == id)
+        };
+        let candidates = tools
+            .surface
+            .iter()
+            .filter(|definition| !advertised.contains(&definition.function.name))
+            .collect::<Vec<_>>();
+        // Three answers beside "loaded": an id this run cannot have, and an id
+        // it already has. Both are answers — a silent `loaded: []` invites the
+        // same call again.
+        let unknown = request
+            .ids
+            .iter()
+            .filter(|id| !advertised.contains(*id) && !on_surface(id))
+            .cloned()
+            .collect::<Vec<_>>();
+        let already = request
+            .ids
+            .iter()
+            .filter(|id| advertised.contains(*id))
+            .cloned()
+            .collect::<Vec<_>>();
+        let advertised_surface = advertised_definitions(&tools.surface, &advertised);
+        let discovery = tools::discovery::select(
+            &candidates,
+            &advertised_surface,
+            &request,
+            tools::TOOL_SURFACE_SOFT_BUDGET_BYTES,
+        );
+        let names = discovery
+            .returned
+            .iter()
+            .map(|definition| definition.function.name.clone())
+            .collect::<Vec<_>>();
+        let rendered =
+            tools::discovery::render(&discovery.returned, &discovery.withheld, &unknown, &already);
+        // The established model-facing bound, applied last: the surface budget
+        // bounds what a round carries, this bounds one tool result. A run whose
+        // MCP definitions are large enough to reach it is told the result was
+        // cut rather than handed half a schema.
+        let text = bounded_tool_payload(
+            &rendered,
+            MAX_TOOL_PAYLOAD_CHARS,
+            DISCOVERY_TOOL_PAYLOAD_HINT,
+        );
+        (names, text)
+    };
+    if let Some(advertised) = tools.advertised.as_mut() {
+        for name in &names {
+            advertised.insert(name.clone());
+        }
+    }
+    if !names.is_empty() {
+        // ADR-0038 decision 3: one activity event whose phase names discovery
+        // and whose label names the ids.
+        let label = format!("loaded {}", names.join(", "));
+        let _ = append_activity(state, &run.id, "discovery", &tool_label(&label)).await;
+    }
+    tool_message(call, text)
+}
+
 /// Bots M011: the check tool. It is gated to a bot run, resolves the bot from
 /// the run's conversation (never from the model arguments), and delegates the
 /// action to the check service. The script path is server-derived.
@@ -13837,6 +13992,7 @@ enum ToolHandler {
     ScheduleTask,
     AskQuestion,
     NotifyOwner,
+    ToolSearch,
     Attachments,
     Documents,
     BuildSoftware,
@@ -13865,6 +14021,7 @@ const TOOL_HANDLER_REGISTRY: &[(&str, ToolHandler)] = &[
     ("schedule_task", ToolHandler::ScheduleTask),
     ("ask_question", ToolHandler::AskQuestion),
     ("notify_owner", ToolHandler::NotifyOwner),
+    ("tool_search", ToolHandler::ToolSearch),
     ("list_attachments", ToolHandler::Attachments),
     ("search_attachments", ToolHandler::Attachments),
     ("read_attachment", ToolHandler::Attachments),
@@ -14157,6 +14314,26 @@ async fn execute_tool_calls_sequential(
             continue;
         }
 
+        // Tools M007: authorization is above; this is advertisement. An
+        // authorized tool the run has not been given yet is refused legibly and
+        // the model is told how to load it.
+        if let Some(spec) = spec
+            && let Some(message) = advertisement_refusal(spec, name, tools.advertised.as_ref())
+        {
+            let _ = append_activity(state, &run_id, "error", &tool_label(&message)).await;
+            out.push(file_tool_message(
+                &call,
+                serde_json::json!({
+                    "untrusted": true,
+                    "tool": call.name,
+                    "error": "tool_not_advertised",
+                    "code": "tool_not_advertised",
+                    "message": message,
+                }),
+            ));
+            continue;
+        }
+
         // Wake pacing: any tool call except `bot_schedule_wake` proves this
         // wake did something, so its row is marked productive before the call
         // runs and a completed settle resets the no-progress streak. The store
@@ -14193,6 +14370,10 @@ async fn execute_tool_calls_sequential(
         }
         if handler == Some(ToolHandler::AskQuestion) {
             out.push(handle_ask_question(state, run, &call, tools, cancel).await);
+            continue;
+        }
+        if handler == Some(ToolHandler::ToolSearch) {
+            out.push(handle_tool_search(state, run, &call, tools).await);
             continue;
         }
         if handler == Some(ToolHandler::Agent) {
@@ -16710,6 +16891,8 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
         "resolved tool set"
     );
     let mut tool_state = ToolRunState {
+        advertised: Some(tool_set.core_wires()),
+        surface: Vec::new(),
         search_hits: HashMap::new(),
         resolver_hits: HashMap::new(),
         evidence_meta: HashMap::new(),
@@ -17266,6 +17449,15 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
                 None => normal_definitions = Some(mcp_definitions),
             }
         }
+        // Tools M007: the round builds the whole authorized surface — that is
+        // what a discovery may return — and the provider receives only what this
+        // run has advertised. `None` advertises everything, which is the test
+        // harness default and not a production path.
+        let full_surface = normal_definitions.take().unwrap_or_default();
+        let advertised_round =
+            round_advertised_definitions(&full_surface, tool_state.advertised.as_ref());
+        tool_state.surface = full_surface;
+        normal_definitions = (!advertised_round.is_empty()).then_some(advertised_round);
         // Tools M005: measure the surface once per round, after every append, so
         // the number includes plugin and MCP definitions. Over the soft budget
         // is an event, not a failure; over the hard ceiling is a refusal before
@@ -22158,32 +22350,32 @@ mod tests {
 
     #[test]
     fn file_tools_are_advertised_only_for_branch_documents_and_ready_state() {
-        let empty = without_questions(without_documents(
+        let empty = without_discovery(without_questions(without_documents(
             run_tool_definitions(ToolAvailability::default()).unwrap_or_default(),
-        ));
+        )));
         assert!(empty.is_empty());
 
-        let list_only = without_questions(without_documents(
+        let list_only = without_discovery(without_questions(without_documents(
             run_tool_definitions(ToolAvailability {
                 attachments_listable: true,
                 ..Default::default()
             })
             .unwrap(),
-        ));
+        )));
         let names = list_only
             .iter()
             .map(|definition| definition.function.name.as_str())
             .collect::<Vec<_>>();
         assert_eq!(names, vec!["list_attachments"]);
 
-        let all_files = without_questions(without_documents(
+        let all_files = without_discovery(without_questions(without_documents(
             run_tool_definitions(ToolAvailability {
                 attachments_listable: true,
                 attachments_readable: true,
                 ..Default::default()
             })
             .unwrap(),
-        ));
+        )));
         let names = all_files
             .iter()
             .map(|definition| definition.function.name.as_str())
@@ -22238,14 +22430,14 @@ mod tests {
 
         // A disabled setting is represented by both flags being false.
         assert!(
-            without_questions(without_documents(
+            without_discovery(without_questions(without_documents(
                 run_tool_definitions(ToolAvailability {
                     attachments_listable: false,
                     attachments_readable: false,
                     ..Default::default()
                 })
                 .unwrap()
-            ))
+            )))
             .is_empty()
         );
     }
@@ -22255,23 +22447,23 @@ mod tests {
     #[test]
     fn workspace_tools_are_advertised_only_with_a_workspace() {
         assert!(
-            without_questions(without_documents(
+            without_discovery(without_questions(without_documents(
                 run_tool_definitions(ToolAvailability {
                     workspace_present: false,
                     ..Default::default()
                 })
                 .unwrap()
-            ))
+            )))
             .is_empty()
         );
 
-        let definitions = without_questions(without_documents(
+        let definitions = without_discovery(without_questions(without_documents(
             run_tool_definitions(ToolAvailability {
                 workspace_present: true,
                 ..Default::default()
             })
             .unwrap(),
-        ));
+        )));
         // Tools M006: the six entries are one `workspace` wire.
         let names = definitions
             .iter()
@@ -22301,23 +22493,26 @@ mod tests {
 
         // Deep research never receives one, even if the flag were set.
         assert!(
-            run_tool_definitions(ToolAvailability {
-                deep_requested: true,
-                workspace_present: true,
-                ..Default::default()
-            })
-            .is_none()
+            without_discovery(
+                run_tool_definitions(ToolAvailability {
+                    deep_requested: true,
+                    workspace_present: true,
+                    ..Default::default()
+                })
+                .unwrap_or_default()
+            )
+            .is_empty()
         );
 
         // The tools are additive beside the coding tool.
-        let both = without_questions(without_documents(
+        let both = without_discovery(without_questions(without_documents(
             run_tool_definitions(ToolAvailability {
                 coding_allowed: true,
                 workspace_present: true,
                 ..Default::default()
             })
             .unwrap(),
-        ));
+        )));
         // Build software plus one merged `workspace` wire (M006).
         assert_eq!(both.len(), 2);
     }
@@ -24554,6 +24749,25 @@ mod tests {
             .unwrap()
     }
 
+    /// Tools M007: the provider asks for one tool it was not given. A plugin
+    /// definition is discoverable, so a run has to take this round before it can
+    /// call one — this is what a real model does with `tool_search`.
+    fn discovery_response() -> Response {
+        let chunks = stream::iter([
+            Ok::<_, Infallible>(bytes::Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-0\",\"type\":\"function\",\"function\":{\"name\":\"tool_search\",\"arguments\":\"{\\\"query\\\":\\\"weather\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+            )),
+            Ok(bytes::Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            )),
+            Ok(bytes::Bytes::from_static(b"data: [DONE]\n\n")),
+        ]);
+        Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from_stream(chunks))
+            .unwrap()
+    }
+
     fn text_response(text: &str) -> Response {
         let payload = serde_json::json!({
             "choices": [{"delta": {"content": text}, "finish_reason": "stop"}]
@@ -24582,7 +24796,34 @@ mod tests {
                         == Some("plugin__fixture__get_weather")
                 })
             });
+        // Tools M007: `tool_search` is core, so it is in every round; the plugin
+        // tool is discoverable, so the first round asks for it and the next one
+        // is given it. Decided from the body, so the two runs in one test do not
+        // share counters.
+        let advertised = |name: &str| {
+            body.get("tools")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|tools| {
+                    tools.iter().any(|tool| {
+                        tool.pointer("/function/name")
+                            .and_then(serde_json::Value::as_str)
+                            == Some(name)
+                    })
+                })
+        };
+        let has_search = advertised("tool_search");
+        let has_tool_result = body
+            .get("messages")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message.get("role").and_then(serde_json::Value::as_str) == Some("tool")
+                })
+            });
         state.requests.lock().unwrap().push(body);
+        if !has_plugin_tool && has_search && !has_tool_result {
+            return discovery_response();
+        }
         if has_plugin_tool
             && state
                 .calls
@@ -24694,7 +24935,11 @@ mod tests {
         assert_eq!(completed.status, eggui_core::RunStatus::Completed);
         {
             let requests = provider.requests.lock().unwrap();
-            assert_eq!(requests.len(), 1);
+            assert_eq!(
+                requests.len(),
+                2,
+                "a discovery round then a final answer: nothing to discover without plugins"
+            );
             assert!(
                 !serde_json::to_string(&requests[0])
                     .unwrap()
@@ -24714,7 +24959,8 @@ mod tests {
         );
         assert_eq!(fixture.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-        // Default on: the namespaced tool is advertised, called, and rendered.
+        // Default on: the namespaced tool is discoverable, then called, then rendered.
+        let before_on = provider.requests.lock().unwrap().len();
         let on = store.create_conversation().await.unwrap();
         assert!(
             on.model_plugins,
@@ -24735,11 +24981,22 @@ mod tests {
 
         {
             let requests = provider.requests.lock().unwrap();
-            let on_requests = &requests[1..];
-            assert_eq!(on_requests.len(), 2, "one tool round then a final answer");
+            let on_requests = &requests[before_on..];
+            assert_eq!(
+                on_requests.len(),
+                3,
+                "a discovery round, the tool round it unlocked, then a final answer"
+            );
+            // Tools M007: round 1 does not carry the plugin tool. It carries the
+            // discovery tool that names it, and the model has to ask.
             let first = serde_json::to_string(&on_requests[0]).unwrap();
-            assert!(first.contains("plugin__fixture__get_weather"));
-            let follow_up = serde_json::to_string(&on_requests[1]).unwrap();
+            assert!(first.contains("tool_search"));
+            assert!(!first.contains("plugin__fixture__get_weather"));
+            // Round 2 was given the tool because round 1 asked for it.
+            let discovered = serde_json::to_string(&on_requests[1]).unwrap();
+            assert!(discovered.contains("plugin__fixture__get_weather"));
+            assert!(discovered.contains("loaded"));
+            let follow_up = serde_json::to_string(&on_requests[2]).unwrap();
             assert!(follow_up.contains("18 C and cloudy in Berlin."));
             assert!(!follow_up.contains("\"temperature\""));
             assert!(!follow_up.contains("structured_content"));
@@ -24770,6 +25027,155 @@ mod tests {
                 .count(),
             1
         );
+        provider_task.abort();
+    }
+
+    #[derive(Clone)]
+    struct UndiscoveredProvider {
+        requests: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+
+    /// Tools M007 acceptance 4: the model asks for a discoverable tool it was
+    /// never given, then answers once it has been refused.
+    async fn undiscovered_provider_chat(
+        State(state): State<UndiscoveredProvider>,
+        Json(body): Json<serde_json::Value>,
+    ) -> Response {
+        let saw_tool_result = body
+            .get("messages")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message.get("role").and_then(serde_json::Value::as_str) == Some("tool")
+                })
+            });
+        state.requests.lock().unwrap().push(body);
+        if saw_tool_result {
+            text_response("I could not reach the weather tool.")
+        } else {
+            tool_calls_response()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_before_its_discovery_is_refused_and_runs_no_handler() {
+        let provider_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider_address = provider_listener.local_addr().unwrap();
+        let provider = UndiscoveredProvider {
+            requests: Arc::new(Mutex::new(Vec::new())),
+        };
+        let provider_state = provider.clone();
+        let provider_task = tokio::spawn(async move {
+            let provider_app = Router::new()
+                .route("/v1/models", get(mock_models))
+                .route("/v1/chat/completions", post(undiscovered_provider_chat))
+                .with_state(provider_state);
+            let _ = axum::serve(provider_listener, provider_app).await;
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let providers = ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .unwrap();
+        let connection = providers
+            .create(ConnectionInput {
+                name: "Mock provider".into(),
+                base_url: format!("http://{provider_address}/v1"),
+                models_url: None,
+                api_key_env: None,
+                api_key: None,
+                clear_credentials: false,
+                clear_models_url: false,
+                send_opencode_session: None,
+            })
+            .await
+            .unwrap();
+        let store = Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let fixture = plugins::fixture::start(plugins::fixture::FixtureMode::Full).await;
+        let host = plugins::test_host(directory.path().join("plugins.toml"), "http://127.0.0.1:1");
+        host.add(
+            "fixture".into(),
+            "Fixture plugin".into(),
+            fixture.url.clone(),
+            true,
+        )
+        .await
+        .unwrap();
+        let state = AppState::new("127.0.0.1:1", providers, store.clone()).attach_plugins(host);
+        let router = app(state);
+
+        let conversation = store.create_conversation().await.unwrap();
+        assert!(conversation.model_plugins, "the plugin tool is authorized");
+        let response = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/conversations/{}/runs", conversation.id))
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "user_content": "Weather in Berlin?",
+                            "model_connection_id": connection.id,
+                            "model_id": "fixture-model"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let started: eggui_core::RunRecord = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let completed = wait_for_run(&store, &started.id).await;
+
+        // A refused call is a tool result, never a run failure.
+        assert_eq!(completed.status, eggui_core::RunStatus::Completed);
+        assert_eq!(
+            completed.partial_text,
+            "I could not reach the weather tool."
+        );
+        // The one thing a refusal has to guarantee: the handler never ran. The
+        // plugin host counts every call it is given, so zero calls is the proof.
+        assert_eq!(
+            fixture.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "an unadvertised call reached the plugin host"
+        );
+
+        {
+            let requests = provider.requests.lock().unwrap();
+            assert_eq!(
+                requests.len(),
+                2,
+                "the refused call then a final answer: no extra round"
+            );
+            let first = serde_json::to_string(&requests[0]).unwrap();
+            assert!(
+                !first.contains("plugin__fixture__get_weather"),
+                "round 1 must not carry a discoverable tool"
+            );
+            assert!(
+                first.contains("tool_search"),
+                "round 1 carries the way to load it"
+            );
+            let second = serde_json::to_string(&requests[1]).unwrap();
+            assert!(
+                second.contains("tool_not_advertised"),
+                "the refusal has its own code: {second}"
+            );
+            assert!(
+                second.contains("tool_search"),
+                "the refusal has to name the way to load it: {second}"
+            );
+        }
         provider_task.abort();
     }
 
@@ -27864,6 +28270,8 @@ mod tests {
             .unwrap();
         let state = AppState::new("127.0.0.1:1", providers, store.clone());
         let mut tool_state = ToolRunState {
+            advertised: None,
+            surface: Vec::new(),
             browser: browser::BrowserRunState::default(),
             search_hits: HashMap::new(),
             resolver_hits: HashMap::new(),
@@ -28532,6 +28940,8 @@ mod tests {
 
     fn plugin_tool_state() -> ToolRunState {
         ToolRunState {
+            advertised: None,
+            surface: Vec::new(),
             browser: browser::BrowserRunState::default(),
             search_hits: HashMap::new(),
             resolver_hits: HashMap::new(),
@@ -29282,6 +29692,17 @@ mod tests {
             .collect()
     }
 
+    /// Tools M007: the discovery tool is advertised on every surface, so a
+    /// definition test about another capability filters it out the way it
+    /// filters the question and document tools. It is core everywhere by
+    /// ADR-0038 decision 2 — without it nothing else could be loaded.
+    fn without_discovery(definitions: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
+        definitions
+            .into_iter()
+            .filter(|definition| definition.function.name != "tool_search")
+            .collect()
+    }
+
     /// Positional shorthand for the pre-M004 test matrix. File-tool flags are
     /// set by the specific M004 definition tests.
     fn tool_availability(
@@ -29347,14 +29768,15 @@ mod tests {
                 .any(|definition| definition.function.name == "memory_search")
         );
         assert!(
-            without_questions(without_documents(
+            without_discovery(without_questions(without_documents(
                 run_tool_definitions(tool_availability(false, false, true, false, false, false))
                     .unwrap()
-            ))
+            )))
             .is_empty()
         );
-        let deep =
-            run_tool_definitions(tool_availability(true, true, true, false, false, false)).unwrap();
+        let deep = without_discovery(
+            run_tool_definitions(tool_availability(true, true, true, false, false, false)).unwrap(),
+        );
         assert_eq!(deep.len(), 2);
         assert!(
             !deep
@@ -30364,6 +30786,8 @@ mod tests {
 
     fn worker_tool_state(budget: ResearchBudget, research_allowed: bool) -> ToolRunState {
         ToolRunState {
+            advertised: None,
+            surface: Vec::new(),
             browser: browser::BrowserRunState::default(),
             search_hits: HashMap::new(),
             resolver_hits: HashMap::new(),
@@ -31541,6 +31965,8 @@ mod tests {
 
     fn scheduled_tool_state() -> ToolRunState {
         ToolRunState {
+            advertised: None,
+            surface: Vec::new(),
             browser: browser::BrowserRunState::default(),
             search_hits: HashMap::new(),
             resolver_hits: HashMap::new(),
@@ -33022,7 +33448,7 @@ mod tests {
         assert!(!coding_available(false, true, true, "not_installed"));
         assert!(!coding_available(false, true, true, "error"));
 
-        let definitions = without_questions(without_documents(
+        let definitions = without_discovery(without_questions(without_documents(
             run_tool_definitions(ToolAvailability {
                 browser_ready: false,
                 eggsearch_ready: false,
@@ -33045,7 +33471,7 @@ mod tests {
                 delegation_allowed: false,
             })
             .unwrap(),
-        ));
+        )));
         assert_eq!(definitions.len(), 1);
         assert_eq!(definitions[0].function.name, "build_software");
         assert_eq!(
@@ -39251,8 +39677,9 @@ mod tests {
     fn m005_definitions_are_two_strict_functions() {
         // Tools M001: documents are on by default for an ordinary chat, and the
         // catalog emits exactly the two entries.
-        let definitions =
-            without_questions(run_tool_definitions(ToolAvailability::default()).unwrap());
+        let definitions = without_discovery(without_questions(
+            run_tool_definitions(ToolAvailability::default()).unwrap(),
+        ));
         assert_eq!(definitions.len(), 2);
         assert_eq!(definitions[0].function.name, "write_document");
         assert_eq!(definitions[1].function.name, "edit_document");
@@ -39274,11 +39701,14 @@ mod tests {
         // The catalog's surface mask excludes deep research, so no setting can
         // widen it back.
         assert!(
-            run_tool_definitions(ToolAvailability {
-                deep_requested: true,
-                ..ToolAvailability::default()
-            })
-            .is_none()
+            without_discovery(
+                run_tool_definitions(ToolAvailability {
+                    deep_requested: true,
+                    ..ToolAvailability::default()
+                })
+                .unwrap_or_default()
+            )
+            .is_empty()
         );
     }
 
@@ -39790,6 +40220,385 @@ mod tests {
         assert!(
             tools::TOOL_SURFACE_SOFT_BUDGET_BYTES >= bytes.saturating_mul(2),
             "the soft budget must keep at least 2x headroom over {bytes} bytes"
+        );
+    }
+
+    /// The maximum default surface as an owner-steered chat: no bot and no
+    /// agent, so `web_search` stays discoverable where the ADR says it is.
+    fn chat_availability() -> ToolAvailability {
+        ToolAvailability {
+            bot_identity: false,
+            agent_identity: false,
+            delegation_allowed: false,
+            ..maximum_default_availability()
+        }
+    }
+
+    fn tool_settings(pairs: &[(&str, bool)]) -> tools::ToolSettings {
+        tools::ToolSettings::from_pairs(
+            pairs
+                .iter()
+                .map(|(id, enabled)| ((*id).to_owned(), *enabled)),
+        )
+    }
+
+    /// Tools M007 acceptance 1: the round's payload is the core set, proven on
+    /// the value the round hands the provider rather than on the set.
+    #[test]
+    fn a_run_advertises_its_core_set_and_nothing_else() {
+        let set = ToolSet::resolve(&maximum_default_availability(), &ToolSettings::default());
+        let surface = run_tool_definitions_with(&set).unwrap_or_default();
+        let core = set.core_wires();
+        let round = round_advertised_definitions(&surface, Some(&core));
+        let sent = round
+            .iter()
+            .map(|definition| definition.function.name.clone())
+            .collect::<Vec<_>>();
+
+        // The discovery tool is always in round 1, or nothing could be loaded.
+        assert!(sent.iter().any(|name| name == "tool_search"), "{sent:?}");
+        assert_eq!(
+            sent.len(),
+            core.len(),
+            "the round sends exactly one definition per core wire"
+        );
+        for name in &sent {
+            assert!(core.contains(name), "{name} was sent but is not core");
+        }
+        // Everything else the run is authorized for is one discovery away, and
+        // the round reports itself inside the budget it advertises within.
+        let withheld = surface
+            .iter()
+            .filter(|definition| !core.contains(&definition.function.name))
+            .count();
+        assert!(
+            withheld > 0,
+            "progressive exposure has to leave something to discover"
+        );
+        let bytes = tools::serialized_definition_bytes(&round);
+        assert!(
+            bytes <= tools::TOOL_SURFACE_SOFT_BUDGET_BYTES,
+            "round 1 is {bytes} bytes"
+        );
+        // A discovery can expose this run's whole authorized surface without
+        // ever building a round the provider would refuse (acceptance 5).
+        assert!(
+            tools::serialized_definition_bytes(&surface) <= tools::TOOL_SURFACE_SOFT_BUDGET_BYTES,
+            "the run's own surface must fit the budget it is advertised within"
+        );
+    }
+
+    /// Tools M007 acceptance 2 and 4: authorization is decided first, and the
+    /// advertisement refusal is a tool result that names the discovery tool.
+    #[test]
+    fn an_authorized_call_that_was_not_advertised_is_refused_and_names_the_tool_search() {
+        // An owner-steered chat: the only surface where search is discoverable
+        // (ADR-0038 decisions 2 and 7).
+        let set = ToolSet::resolve(&chat_availability(), &ToolSettings::default());
+        let core = set.core_wires();
+        let search = tools::entry("web_search").expect("catalog entry");
+        let message = advertisement_refusal(search, "web_search", Some(&core))
+            .expect("a discoverable tool is not advertised");
+        assert!(message.contains("tool_search"), "{message}");
+        assert!(message.contains("web_search"), "{message}");
+
+        // A core tool is advertised, so the advertisement guard never fires for
+        // it; and a harness that advertises everything never sees the refusal.
+        let ask = tools::entry("ask_question").expect("catalog entry");
+        assert!(advertisement_refusal(ask, "ask_question", Some(&core)).is_none());
+        assert!(advertisement_refusal(search, "web_search", None).is_none());
+
+        // Authorization wins: the owner's switch is checked before advertisement,
+        // so a disabled tool keeps its own code whether or not it was sent.
+        let disabled = ToolSet::resolve(
+            &maximum_default_availability(),
+            &tool_settings(&[("web_search", false)]),
+        );
+        let block = disabled
+            .block_call(search)
+            .expect("a disabled tool is refused");
+        assert!(block.disabled);
+        assert_eq!(block.code, "tool_disabled");
+        // The same call would also have produced the advertisement refusal, which
+        // is exactly why the guard has to run first: the model is told the truth
+        // about its permission, not about its payload.
+        assert!(advertisement_refusal(search, "web_search", Some(&core)).is_some());
+    }
+
+    /// Tools M007 acceptance 3: a discovery reads the run's own resolution, so a
+    /// child agent's attenuated set cannot be widened by asking.
+    #[test]
+    fn a_discovery_returns_only_the_runs_authorized_surface() {
+        let mut set = ToolSet::resolve(&chat_availability(), &ToolSettings::default());
+        set.restrict_to(&[
+            "web_search".to_owned(),
+            "ask_question".to_owned(),
+            "tool_search".to_owned(),
+        ]);
+        let surface = run_tool_definitions_with(&set).unwrap_or_default();
+        let core = set.core_wires();
+        let round = round_advertised_definitions(&surface, Some(&core));
+        let candidates = surface
+            .iter()
+            .filter(|definition| !core.contains(&definition.function.name))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            candidates.len(),
+            1,
+            "only web_search is left after the parent's allowlist"
+        );
+
+        let request = tools::discovery::DiscoveryRequest::parse(
+            r#"{"ids":["web_search","browser","workspace","mcp__anything"]}"#,
+        )
+        .expect("a valid request");
+        let discovery = tools::discovery::select(
+            &candidates,
+            &round,
+            &request,
+            tools::TOOL_SURFACE_SOFT_BUDGET_BYTES,
+        );
+        assert_eq!(
+            discovery
+                .returned
+                .iter()
+                .map(|definition| definition.function.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["web_search"],
+            "a discovery returns what the set allows and nothing else"
+        );
+        assert!(discovery.withheld.is_empty());
+    }
+
+    /// Tools M007 acceptance 5 and the plan's §7: two discoveries merge, the set
+    /// never shrinks, and an over-bound discovery says what it withheld.
+    #[test]
+    fn a_discovery_only_grows_the_advertised_set_and_never_past_the_budget() {
+        let set = ToolSet::resolve(&maximum_default_availability(), &ToolSettings::default());
+        let surface = run_tool_definitions_with(&set).unwrap_or_default();
+        let mut advertised = set.core_wires();
+        let mut rounds = Vec::new();
+        loop {
+            let round = round_advertised_definitions(&surface, Some(&advertised));
+            assert!(
+                tools::serialized_definition_bytes(&round) <= tools::TOOL_SURFACE_SOFT_BUDGET_BYTES
+            );
+            rounds.push(round);
+            let candidates = surface
+                .iter()
+                .filter(|definition| !advertised.contains(&definition.function.name))
+                .collect::<Vec<_>>();
+            if candidates.is_empty() {
+                break;
+            }
+            let discovery = tools::discovery::select(
+                &candidates,
+                rounds.last().expect("a round"),
+                &tools::discovery::DiscoveryRequest::default(),
+                tools::TOOL_SURFACE_SOFT_BUDGET_BYTES,
+            );
+            assert!(
+                !discovery.returned.is_empty(),
+                "an unbounded budget must always return something"
+            );
+            let before = advertised.len();
+            for definition in &discovery.returned {
+                advertised.insert(definition.function.name.clone());
+            }
+            assert!(advertised.len() > before, "a discovery adds, never removes");
+        }
+        let last = rounds.last().expect("a round").clone();
+        assert_eq!(
+            last.len(),
+            surface.len(),
+            "every authorized definition is reachable by discovery"
+        );
+        assert!(
+            rounds.windows(2).all(|pair| pair[0].len() < pair[1].len()),
+            "each discovery round is larger than the one before it"
+        );
+    }
+
+    /// Tools M007 acceptance 6: a run that never discovers still gets a payload.
+    #[test]
+    fn a_run_that_discovers_nothing_is_a_complete_round() {
+        let set = ToolSet::resolve(&maximum_default_availability(), &ToolSettings::default());
+        let surface = run_tool_definitions_with(&set).unwrap_or_default();
+        let round = round_advertised_definitions(&surface, Some(&set.core_wires()));
+        assert!(
+            !round.is_empty(),
+            "a round with no tools could not make progress"
+        );
+        // And the harness path — a run state that is not about exposure — sends
+        // the whole surface, unchanged and in catalog order.
+        assert_eq!(round_advertised_definitions(&surface, None), surface);
+    }
+
+    /// Tools M007: the discovery tool's own dispatch contract (ADR-0038
+    /// decision 3). It is exclusive, so it never joins a concurrent read, and it
+    /// charges no per-run counter.
+    #[test]
+    fn tool_search_is_an_exclusive_unbudgeted_core_tool() {
+        let spec = tools::entry("tool_search").expect("catalog entry");
+        assert_eq!(spec.execution, tools::ToolExecution::Exclusive);
+        assert_ne!(spec.execution, tools::ToolExecution::ConcurrentRead);
+        assert_eq!(spec.budget, tools::ToolBudgetClass::None);
+        assert!(spec.is_core(), "the discovery tool is always advertised");
+        assert_eq!(spec.surfaces, tools::SurfaceMask::ALL);
+        assert!(!spec.is_merged() && !spec.is_family());
+        assert_eq!(
+            tool_handler_for("tool_search"),
+            Some(ToolHandler::ToolSearch)
+        );
+        // One definition, from one place: the catalog entry and the definition
+        // the round builds are the same tool.
+        assert_eq!(
+            tools::discovery::tool_search_definition().function.name,
+            spec.id
+        );
+    }
+
+    /// Tools M007 WP4: round-1 cost per run shape, and the measurement
+    /// `MAX_DISCOVERED_PER_CALL` is derived from.
+    #[test]
+    fn m007_round_one_cost_per_surface_and_the_discovery_bound() {
+        // One shape per surface. `maximum_default_availability` is bot+agent at
+        // once, which is a real run but not a surface, so each label narrows it
+        // to the one the label names.
+        let base = maximum_default_availability();
+        let shapes = [
+            (
+                "chat",
+                ToolAvailability {
+                    agent_identity: false,
+                    bot_identity: false,
+                    delegation_allowed: false,
+                    ..base
+                },
+            ),
+            (
+                "deep",
+                ToolAvailability {
+                    deep_requested: true,
+                    agent_identity: false,
+                    bot_identity: false,
+                    delegation_allowed: false,
+                    ..base
+                },
+            ),
+            (
+                "scheduled",
+                ToolAvailability {
+                    scheduled: true,
+                    agent_identity: false,
+                    bot_identity: false,
+                    delegation_allowed: false,
+                    ..base
+                },
+            ),
+            (
+                "bot",
+                ToolAvailability {
+                    agent_identity: false,
+                    ..base
+                },
+            ),
+            (
+                "agent",
+                ToolAvailability {
+                    bot_identity: false,
+                    ..base
+                },
+            ),
+        ];
+        let mut widest_round = 0usize;
+        let mut largest_gap = 0usize;
+        let mut largest_definition = 0usize;
+        let mut largest_average = 0usize;
+        for (label, availability) in shapes {
+            let set = ToolSet::resolve(&availability, &ToolSettings::default());
+            let surface = run_tool_definitions_with(&set).unwrap_or_default();
+            let round = round_advertised_definitions(&surface, Some(&set.core_wires()));
+            let round_bytes = tools::serialized_definition_bytes(&round);
+            let surface_bytes = tools::serialized_definition_bytes(&surface);
+            let biggest = tools::largest_definitions(&surface, 1)
+                .first()
+                .map(|(_, size)| *size)
+                .unwrap_or(0);
+            let discoverable = surface.len().saturating_sub(round.len());
+            largest_definition = largest_definition.max(biggest);
+            widest_round = widest_round.max(round_bytes);
+            largest_gap = largest_gap.max(discoverable);
+            largest_average = largest_average.max(surface_bytes / surface.len().max(1));
+            println!(
+                "M007 {label:>9}: {} authorized entries -> {} wire definitions in round 1 \
+({} bytes), whole surface {} definitions / {} bytes, {} discoverable, largest definition {} bytes",
+                set.enabled_ids().len(),
+                round.len(),
+                round_bytes,
+                surface.len(),
+                surface_bytes,
+                discoverable,
+                biggest
+            );
+        }
+        // The bound is the smaller of two measured ceilings: what still fits the
+        // surface budget, and what still fits one model-facing tool result. Both
+        // are computed here, so the constant follows this test rather than a
+        // guess, and a catalog that grows past either one fails the gate.
+        let surface_ceiling = tools::TOOL_SURFACE_SOFT_BUDGET_BYTES.saturating_sub(widest_round)
+            / largest_definition.max(1);
+        let payload_ceiling = MAX_TOOL_PAYLOAD_CHARS / largest_average.max(1);
+        let derived = surface_ceiling.min(payload_ceiling);
+        println!(
+            "M007 bound: surface ({0} - {widest_round}) / {largest_definition} = {surface_ceiling}, \
+payload {MAX_TOOL_PAYLOAD_CHARS} / {largest_average} = {payload_ceiling}, \
+so MAX_DISCOVERED_PER_CALL = {derived}; widest round {widest_round} bytes, \
+most discoverable on one surface {largest_gap}",
+            tools::TOOL_SURFACE_SOFT_BUDGET_BYTES
+        );
+        assert_eq!(
+            tools::discovery::MAX_DISCOVERED_PER_CALL,
+            derived,
+            "the bound must be the measured ceiling, not a picked number"
+        );
+        assert!(
+            tools::discovery::MAX_DISCOVERED_PER_CALL <= largest_gap,
+            "a bound no surface can reach is not a bound"
+        );
+
+        // WP4's other number: what one discovery costs in time. It is a local
+        // search and a serialization — no I/O and no model call — so it is
+        // measured on the widest surface rather than assumed, and printed
+        // rather than asserted because a wall clock is not a contract.
+        let widest_set =
+            ToolSet::resolve(&maximum_default_availability(), &ToolSettings::default());
+        let widest_surface = run_tool_definitions_with(&widest_set).unwrap_or_default();
+        let core = widest_set.core_wires();
+        let offered = round_advertised_definitions(&widest_surface, Some(&core));
+        let remaining = widest_surface
+            .iter()
+            .filter(|definition| !core.contains(&definition.function.name))
+            .collect::<Vec<_>>();
+        let everything = tools::discovery::DiscoveryRequest::parse("{}").expect("an empty request");
+        let runs = 1_000u32;
+        let started = std::time::Instant::now();
+        let mut loaded = 0usize;
+        for _ in 0..runs {
+            loaded = tools::discovery::select(
+                &remaining,
+                &offered,
+                &everything,
+                tools::TOOL_SURFACE_SOFT_BUDGET_BYTES,
+            )
+            .returned
+            .len();
+        }
+        let each = started.elapsed().as_secs_f64() * 1e6 / f64::from(runs);
+        println!(
+            "M007 discovery: {runs} discoveries over {} offered definitions loaded {loaded} each in \
+{each:.1} microseconds on average",
+            remaining.len()
         );
     }
 

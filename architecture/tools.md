@@ -11,7 +11,10 @@ The per-tool on/off choice is a row in the existing
 `app_settings` key-value table under `tool.<id>.enabled`. The catalog owns no
 migration and no schema of its own.
 
-Authority: [ADR-0024](../plans/adrs/ADR-0024-owner-tool-catalog.md), with
+Authority: [ADR-0024](../plans/adrs/ADR-0024-owner-tool-catalog.md) — whose
+decision 5 is superseded by
+[ADR-0038](../plans/adrs/ADR-0038-progressive-tool-exposure.md), a run
+**authorizes once and advertises progressively** — with
 [ADR-0017](../plans/adrs/ADR-0017-local-coding-workspaces-and-codegg-delegation.md)
 (amended), [ADR-0020](../plans/adrs/ADR-0020-owner-bot-capability-grants.md),
 [ADR-0021](../plans/adrs/ADR-0021-granular-workspace-tools.md),
@@ -150,6 +153,78 @@ The resolved set is stored in the run's `ToolRunState` and is logged once at
 `debug` (ids only). No event is added. A settings change during a run cannot
 alter that run's schema; the next run resolves a new set.
 
+## Authorized and advertised
+
+Two different things, and the whole of Tools M007 is keeping them apart.
+
+- **One authorization, decided once.** The resolved `ToolSet` above is the run's
+  authority for its whole life: its enabled entries, its surfaces, requirements,
+  grants and per-tool settings. Nothing in a run can widen it.
+- **Many advertisements, one per round.** What the provider is *given* may grow.
+  Round 1 carries the run's **core** set plus `tool_search`; any other authorized
+  definition reaches the provider only after the model asks for it. The advertised
+  set is run state: it dies with the run, no row stores it, and a conversation's
+  next run starts from the core set again.
+
+**The core rule is structural, not a ranking.** An entry is `Core` when the run's
+own loop would dead-end without it, and each core entry names the clause it meets
+in `core_reason`, which the catalog test enforces as a biconditional:
+
+- `RunProtocol` — the harness itself calls it to report, block, hand off, wake or
+  govern: the delegation wires (`agent_lifecycle`, `agent_messages`,
+  `agent_capabilities`, `agent_budget`), a bot's own `bot` wire, and
+  `notify_owner`.
+- `TalkToOwner` — `ask_question`, because a run that cannot ask cannot be steered.
+- `MemoryWritePath` — the path Memory M021 selects. `memory_remember` and
+  `memory_propose` never share a surface, so a run resolves at most one;
+  `apply_memory_write_filter` narrows the set to the selected one before the
+  advertised set is computed.
+- `Discovery` — `tool_search` itself, on every surface.
+- `SurfaceMechanism` — a surface with **no owner in the loop** keeps its own
+  retrieval. `web_search` and `web_fetch` are core on `deep_research`,
+  `scheduled`, `bot` and `agent` (`AUTONOMOUS`) and discoverable in an
+  owner-steered chat, because a discovery round is the most expensive round those
+  surfaces have (ADR-0038 decision 7).
+
+Everything else is discoverable: search, fetch, knowledge brief, the research
+worker, browser, workspace, attachments, documents, coding, memory search and
+manage, plugin and MCP definitions. A family entry (`plugin__*`, `mcp__*`) can
+never be core: it has no single name to advertise.
+
+`ToolRow.tier` reports the tier on an owner-steered chat — what a new chat starts
+with — and is what the page shows.
+
+## The discovery tool
+
+`tool_search` is a catalog entry like any other (category Search, capability Read,
+every surface, `Exclusive`, `ToolBudgetClass::None`, core via `Discovery`), so it
+keeps exactly one definition, one handler and one row. Its input is an optional
+`query` (at most 200 bytes) and an optional `ids` array of at most 8 exact wire
+names, with `additionalProperties: false`; no arguments means "everything
+authorized that I have not been given yet".
+
+- **It reads the round's own resolution and can only narrow.** The candidates are
+  this round's already-built, already-authorized definition list, minus what the
+  run has advertised. A disabled, surface-refused or ungranted tool is not in that
+  list, so discovery cannot return it — including for a child agent, whose
+  attenuated set is the whole of its surface.
+- **The match is a keyword match** over the definition's name and description.
+  That covers action names: a merged wire's description is built from its actions'
+  (`tools/wire.rs`), and an unmerged entry's action is its own name.
+- **Two bounds, both measured.** A result carries at most
+  `MAX_DISCOVERED_PER_CALL` (10) definitions and never takes the advertised
+  surface past `TOOL_SURFACE_SOFT_BUDGET_BYTES`, measured on the same array with
+  the same serializer the round uses. What did not fit is **named** in
+  `withheld`; nothing is dropped silently. The established tool-result bound
+  applies last, so a result of unusually large MCP definitions is cut with the
+  standard disclosure marker.
+- **It answers four things:** `loaded` (with each wire's name, description and
+  parameter schema), `withheld`, `unknown` (not available to this run) and
+  `already_loaded`. A silent empty result would invite the same call again.
+- **The next round advertises the union.** A discovery cannot change the round in
+  flight, and the set only grows. Each loading emits one `tool_activity` whose
+  phase is `discovery` and whose label names the ids.
+
 ## The surface budget
 
 A definition is paid on every provider request, not once per run: the round rebuilds
@@ -160,9 +235,10 @@ times. The surface is therefore measured, and a count is not a gate.
   measurement, never picked: on 2026-12-02 the maximum default surface — every hard
   fact true, no owner override, no plugin and no MCP definition — measured 27
   definitions and 30,147 serialized bytes after the wire merge (50 and 38,020 before
-  it). Over the goal a run **still runs** and records one `tool_activity` for the
-  run, naming the count, the bytes and the budget. Nothing is trimmed, because a
-  trim is silent capability loss.
+  it); the discovery tool makes it 28 and 30,846. That is the **authorized**
+  surface, and it is no longer what a round pays. Over the goal a run **still runs**
+  and records one `tool_activity` for the run, naming the count, the bytes and the
+  budget. Nothing is trimmed, because a trim is silent capability loss.
 - **Hard ceiling — `MAX_TOOL_SURFACE_BYTES`, 512 KiB**, derived as
   `MAX_CHAT_REQUEST_BYTES / 2`. It is the only size stop, and it is applied before
   the provider request is built, so an over-ceiling surface produces no partial
@@ -175,10 +251,16 @@ times. The surface is therefore measured, and a count is not a gate.
   profile that cannot be used. The five exposure codes M005 added are terminal in
   the wake retry table, and `tool_surface_too_large` is reported by the sidebar's
   newest-wake query, so a misbinding cannot be retried into silence.
-- **The page reports it.** Settings → Tools shows the measured surface against the
-  goal for a new chat (`Tool definitions: <measured> of a <goal> goal`; this
-  install's default new chat reads 11 KiB) — with an over-goal state that says the
-  run still proceeds.
+- **Round 1 is the core set, and it is measured per run shape.** Tools M007
+  measured the five shapes on 2026-12-03: a chat round is 2 definitions and 1,687
+  bytes (against a 17-definition, 19,172-byte authorized surface), deep research 3
+  and 2,280 (4 / 4,459), a scheduled run 4 and 3,211 (11 / 11,484), a bot wake 8 and
+  8,508 (21 / 24,385) and an agent 9 and 8,015 (22 / 22,209). Every one is under a
+  fifth of the goal, which is why the goal has not moved.
+- **The page reports the round-1 number.** Settings → Tools shows the measured core
+  surface against the goal for a new chat (`Tool definitions: <measured> of a
+  <goal> goal`; this install's default new chat reads 2 KiB of a 96 KiB goal) —
+  with an over-goal state that says the run still proceeds.
 
 ## Disabled and unavailable
 
@@ -190,6 +272,13 @@ times. The surface is therefore measured, and a count is not a gate.
   call returns `error: "tool_unavailable"` with the specific `code`
   (`workspace_unavailable`, `coding_unavailable`, `file_tools_unavailable`,
   `documents_unavailable`, `mcp_unavailable`, …) and a plain message.
+- An **authorized but not yet advertised** tool is refused
+  `{untrusted, tool, error: "tool_not_advertised", code: "tool_not_advertised",
+  message}` and no handler runs. The message names the tool and says to call
+  `tool_search` with `{"ids":["<name>"]}`. Authorization is decided first: a
+  disabled tool keeps `tool_disabled` and an unavailable one keeps its hard code
+  whether or not it was ever advertised, so the model is told the truth about its
+  permission before its payload.
 - A name the catalog does not know keeps the existing `Unsupported tool: <name>`
   path. The guard never invents a policy for a tool it has no entry for.
 - A refusal is a tool result, not a run failure, and it does not mark a bot wake
@@ -290,7 +379,12 @@ the sidebar marks the bot while it waits.
 
 `#/settings/tools` renders the catalog. The page has a search filter, one group
 per category, and a row per entry with its name, id, description, capability
-badge, surface badges and a toggle. A row managed by a coarse switch shows a
+badge, surface badges and a toggle. Every row leads with its **tier** — `core`
+  with the success badge, or `on request` — and the summary says what a new chat
+  starts with and that everything else is loaded on request through `tool_search`.
+The tier is what a new chat gets; a scheduled run, a bot wake, a deep run and an
+agent add their own retrieval (`AUTONOMOUS`), and the page reports an ordinary
+chat's answer. A row managed by a coarse switch shows a
 "Managed by …" link to Settings instead of a toggle. A row that is not in this
 build shows its milestone and disables the toggle. A row that is on but excluded
 by a hard rule from a new chat says why. The summary states the effective count
@@ -343,7 +437,10 @@ approval path of its own; it hosts the section.
 
 ## Adding a tool
 
-1. Add a `ToolSpec` to `CATALOG` with its surfaces, requirements and default.
+1. Add a `ToolSpec` to `CATALOG` with its surfaces, requirements and default, and
+   declare `tier`/`core_on`/`core_reason`. Discoverable is the default shape; a
+   core entry has to name the clause it meets, and the catalog test fails until it
+   does.
 2. Add the id to `tool_definition_candidates` in `main.rs`.
 3. Run the tests: the completeness test asserts one entry per definition with the
    same name and a stable snapshot of the names, and an unused definition builder

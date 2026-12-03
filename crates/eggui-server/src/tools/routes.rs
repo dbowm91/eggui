@@ -104,7 +104,12 @@ fn payload(
 /// serializer a round uses, so the page reports the number a new chat would
 /// actually send rather than a separate estimate that could drift from it.
 fn preview_surface(set: &ToolSet) -> serde_json::Value {
-    let definitions = crate::run_tool_definitions_with(set).unwrap_or_default();
+    // Tools M007: a new chat sends its core set, so that is what the page
+    // measures — the same filter a round applies, not a separate estimate.
+    let definitions = crate::round_advertised_definitions(
+        &crate::run_tool_definitions_with(set).unwrap_or_default(),
+        Some(&set.core_wires()),
+    );
     json!({
         "definition_bytes": crate::tools::serialized_definition_bytes(&definitions),
         "soft_bytes": crate::tools::TOOL_SURFACE_SOFT_BUDGET_BYTES,

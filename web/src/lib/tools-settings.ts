@@ -114,6 +114,24 @@ export function effectiveCount(tools: ToolRow[]): number {
   return tools.filter(tool => tool.effective).length;
 }
 
+/**
+ * Tools M007: what a run starts with, in the page's own words. `core` is sent
+ * with the first round; everything else is loaded on request.
+ */
+export function tierLabel(tier: ToolRow['tier']): string {
+  return tier === 'core' ? 'core' : 'on request';
+}
+
+/**
+ * Tools M007: the rows a new chat is given without asking — core, enabled and
+ * effective on that surface. The page counts rows; the surface line beside it
+ * counts the definitions those rows build, which is smaller when actions share
+ * a wire.
+ */
+export function coreCount(tools: ToolRow[]): number {
+  return tools.filter(tool => tool.tier === 'core' && tool.effective).length;
+}
+
 /** How many rows the owner has changed away from their catalog default. */
 export function overrideCount(tools: ToolRow[]): number {
   return tools.filter(tool => tool.enabled !== tool.default_enabled).length;

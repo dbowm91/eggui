@@ -3,6 +3,7 @@ import type { ToolRow } from './api';
 import {
   TOOL_CATEGORY_ORDER,
   capabilityLabel,
+  coreCount,
   effectiveCount,
   filterTools,
   groupByWire,
@@ -11,6 +12,7 @@ import {
   managedByLink,
   overrideCount,
   surfaceLabel,
+  tierLabel,
   toolNote,
   toolRowState
 } from './tools-settings';
@@ -23,6 +25,7 @@ function tool(overrides: Partial<ToolRow> = {}): ToolRow {
     category: 'documents',
     capability: 'write',
     surfaces: ['chat', 'scheduled', 'bot'],
+    tier: 'discoverable',
     default_enabled: true,
     enabled: true,
     available: true,
@@ -116,6 +119,22 @@ describe('tool row presentation', () => {
     expect(managedByLabel('attachment_tools_enabled')).toBe('Attachment file tools');
     expect(managedByLabel('something_else')).toBe('something_else');
     expect(managedByLink('web_search_enabled')).toBe('#/settings');
+  });
+
+  it('says whether a new chat is given the tool or has to ask for it', () => {
+    // Tools M007: the tier is what the row reports, and the two words are the
+    // page's own — a run's first round carries every core tool and nothing else.
+    expect(tierLabel('core')).toBe('core');
+    expect(tierLabel('discoverable')).toBe('on request');
+    expect(
+      coreCount([
+        tool({ tier: 'core' }),
+        tool({ tier: 'core', id: 'ask_question' }),
+        tool({ tier: 'discoverable' }),
+        // A core tool the owner switched off is not given to the run.
+        tool({ tier: 'core', enabled: false, effective: false })
+      ])
+    ).toBe(2);
   });
 
   it('distinguishes active, off, inactive, pending and managed rows', () => {

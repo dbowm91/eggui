@@ -57,6 +57,8 @@ impl SurfaceMask {
     pub const BOT: Self = Self(1 << 2);
     pub const DEEP: Self = Self(1 << 3);
     pub const AGENT: Self = Self(1 << 4);
+    /// No surface. The value of "core on no extra surface".
+    pub const NONE: Self = Self(0);
     pub const ALL: Self = Self(0b1_1111);
 
     pub const fn union(self, other: Self) -> Self {
@@ -339,6 +341,39 @@ pub enum ToolBudgetClass {
     None,
 }
 
+/// Tools M007: whether a run is given this entry in its first round.
+///
+/// The tier is not a popularity or cost ranking. ADR-0038 decision 2 defines it
+/// structurally: an entry is `Core` only when the run's own loop would dead-end
+/// without it, and every core entry has to say which part of the rule it
+/// satisfies in [`CoreReason`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolTier {
+    /// Advertised in round 1 on every surface the entry can reach.
+    Core,
+    /// Advertised only after `tool_search` returns it.
+    Discoverable,
+}
+
+/// Why an entry is core, in ADR-0038 decision 2's own terms. This is the rule
+/// stated as data: a new entry declares the clause it meets, or it is
+/// discoverable by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreReason {
+    /// The harness loop itself calls it to report, block, hand off, wake or
+    /// govern a delegated run.
+    RunProtocol,
+    /// It is how the run talks to the owner.
+    TalkToOwner,
+    /// It is the memory-write path Memory M023 selected for this run.
+    MemoryWritePath,
+    /// It is the surface's own mechanism: a deep-research run's worker.
+    SurfaceMechanism,
+    /// It is the discovery tool itself.
+    Discovery,
+}
+
 /// One catalog entry. `id` is the tool name, except for a family whose tools
 /// are discovered at run time (`plugin__*`, `mcp__*`). The nine browser tools
 /// are a closed surface, so each is its own entry.
@@ -366,6 +401,22 @@ pub struct ToolSpec {
     pub execution: ToolExecution,
     /// The per-run counter reserved before concurrent dispatch.
     pub budget: ToolBudgetClass,
+    /// Tools M007: round-1 advertisement on an owner-steered chat, which is
+    /// what the Settings page reports (ADR-0038 decision 2).
+    pub tier: ToolTier,
+    /// Surfaces other than an owner-steered chat where this entry is core
+    /// anyway, because the run there has no owner to steer it and a discovery
+    /// round is the most expensive round it has (ADR-0038 decision 7).
+    pub core_on: SurfaceMask,
+    /// The core rule clause this entry satisfies; `Some` exactly when the entry
+    /// is core somewhere — `tier == Core` or a non-empty `core_on` — which the
+    /// catalog invariant test enforces.
+    ///
+    /// No run reads it: it is the rule written down as data, so that adding an
+    /// entry forces the author to say which clause it meets and the catalog test
+    /// can check that they did. That is the whole of its use, hence the allow.
+    #[allow(dead_code)]
+    pub core_reason: Option<CoreReason>,
 }
 
 impl ToolSpec {
@@ -378,6 +429,19 @@ impl ToolSpec {
     /// `id`.
     pub const fn is_merged(&self) -> bool {
         self.action.is_some()
+    }
+
+    /// Tools M007: true when this entry is advertised in the first round on
+    /// every surface it can reach.
+    pub const fn is_core(&self) -> bool {
+        matches!(self.tier, ToolTier::Core)
+    }
+
+    /// Tools M007: true when this entry is core on a run whose mask is
+    /// `surfaces`. A core entry is core everywhere it is available; a
+    /// surface-core entry adds the surfaces named in `core_on`.
+    pub const fn is_core_on(&self, surfaces: SurfaceMask) -> bool {
+        self.is_core() || self.core_on.intersects(surfaces)
     }
 
     /// Build state. Documents depend on the feature; every other built tool is
@@ -412,6 +476,19 @@ const CHAT_OR_LATER: SurfaceMask = SurfaceMask::CHAT
     .union(SurfaceMask::BOT)
     .union(SurfaceMask::AGENT);
 
+/// The surfaces with no owner in the loop. A discovery round costs a round
+/// everywhere, and it costs the most here: a scheduled run and a bot wake are
+/// capped by [ADR-0009] budgets and the Thorough profile, and a child agent's
+/// parent is waiting. ADR-0038 decision 7 requires these to reach their own
+/// retrieval without a discovery, which is why `web_search` and `web_fetch` are
+/// core on them and discoverable in an owner-steered chat.
+///
+/// [ADR-0009]: ../../../plans/adrs/ADR-0009-adaptive-web-search-budgets-and-search-subagent.md
+const AUTONOMOUS: SurfaceMask = SurfaceMask::DEEP
+    .union(SurfaceMask::SCHEDULED)
+    .union(SurfaceMask::BOT)
+    .union(SurfaceMask::AGENT);
+
 /// The catalog. Order is the definition order a provider sees.
 pub const CATALOG: &[ToolSpec] = &[
     ToolSpec {
@@ -429,6 +506,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::ConcurrentRead,
         budget: ToolBudgetClass::Searches,
+        tier: ToolTier::Discoverable,
+        core_reason: Some(CoreReason::SurfaceMechanism),
+        core_on: AUTONOMOUS,
     },
     ToolSpec {
         id: "web_fetch",
@@ -445,6 +525,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::Fetches,
+        tier: ToolTier::Discoverable,
+        core_reason: Some(CoreReason::SurfaceMechanism),
+        core_on: AUTONOMOUS,
     },
     ToolSpec {
         id: "knowledge_brief",
@@ -461,6 +544,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::ConcurrentRead,
         budget: ToolBudgetClass::Searches,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "research",
@@ -477,6 +563,14 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        // Discoverable: an owner-steered chat can search for itself and decide
+        // whether to fan out, so nothing in the loop dead-ends without it. The
+        // surface that IS a research worker is the deep surface, and it does not
+        // reach this entry at all — its own retrieval is core through
+        // `AUTONOMOUS` instead.
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "memory_search",
@@ -493,6 +587,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::ConcurrentRead,
         budget: ToolBudgetClass::MemorySearches,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "memory_manage",
@@ -509,6 +606,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "schedule_task",
@@ -527,6 +627,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "ask_question",
@@ -543,6 +646,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Core,
+        core_reason: Some(CoreReason::TalkToOwner),
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "notify_owner",
@@ -559,6 +665,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Core,
+        core_reason: Some(CoreReason::TalkToOwner),
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "list_attachments",
@@ -577,6 +686,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::ConcurrentRead,
         budget: ToolBudgetClass::Calls,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "search_attachments",
@@ -595,6 +707,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::Calls,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "read_attachment",
@@ -613,6 +728,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::Calls,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "write_document",
@@ -629,6 +747,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "edit_document",
@@ -645,6 +766,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "build_software",
@@ -661,6 +785,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "workspace_list",
@@ -677,6 +804,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::Calls,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "workspace_read",
@@ -693,6 +823,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::Calls,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "workspace_write",
@@ -709,6 +842,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "workspace_edit",
@@ -725,6 +861,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "workspace_search",
@@ -741,6 +880,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::Calls,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "workspace_exec",
@@ -757,6 +899,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "set_bot_name",
@@ -773,6 +918,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Core,
+        core_reason: Some(CoreReason::RunProtocol),
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "bot_schedule_wake",
@@ -789,6 +937,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Core,
+        core_reason: Some(CoreReason::RunProtocol),
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "set_bot_continuity",
@@ -805,6 +956,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Core,
+        core_reason: Some(CoreReason::RunProtocol),
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "bot_check",
@@ -824,6 +978,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "memory_propose",
@@ -840,6 +997,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Core,
+        core_reason: Some(CoreReason::MemoryWritePath),
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "memory_harness_log",
@@ -856,6 +1016,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Core,
+        core_reason: Some(CoreReason::MemoryWritePath),
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "delegate_agent",
@@ -872,6 +1035,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Core,
+        core_reason: Some(CoreReason::RunProtocol),
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "ask_parent",
@@ -888,6 +1054,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Core,
+        core_reason: Some(CoreReason::RunProtocol),
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "answer_agent",
@@ -904,6 +1073,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Core,
+        core_reason: Some(CoreReason::RunProtocol),
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "report_parent",
@@ -920,6 +1092,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Core,
+        core_reason: Some(CoreReason::RunProtocol),
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "request_capability",
@@ -936,6 +1111,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Core,
+        core_reason: Some(CoreReason::RunProtocol),
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "grant_capability",
@@ -952,6 +1130,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Core,
+        core_reason: Some(CoreReason::RunProtocol),
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "revoke_capability",
@@ -968,6 +1149,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Core,
+        core_reason: Some(CoreReason::RunProtocol),
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "resolve_capability_request",
@@ -984,6 +1168,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Core,
+        core_reason: Some(CoreReason::RunProtocol),
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "memory_remember",
@@ -1000,6 +1187,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Core,
+        core_reason: Some(CoreReason::MemoryWritePath),
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "request_budget",
@@ -1016,6 +1206,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Core,
+        core_reason: Some(CoreReason::RunProtocol),
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "request_slots",
@@ -1032,6 +1225,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Core,
+        core_reason: Some(CoreReason::RunProtocol),
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "manage_agent",
@@ -1051,6 +1247,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "manage_subagent",
@@ -1068,6 +1267,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "task_verify",
@@ -1084,6 +1286,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Core,
+        core_reason: Some(CoreReason::RunProtocol),
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "read_task_result",
@@ -1100,6 +1305,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Core,
+        core_reason: Some(CoreReason::RunProtocol),
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "plugin",
@@ -1116,6 +1324,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: Some("plugin__"),
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "browser_navigate",
@@ -1135,6 +1346,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "browser_back",
@@ -1153,6 +1367,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "browser_snapshot",
@@ -1171,6 +1388,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "browser_click",
@@ -1189,6 +1409,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "browser_type",
@@ -1207,6 +1430,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "browser_press",
@@ -1225,6 +1451,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "browser_wait",
@@ -1243,6 +1472,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "browser_screenshot",
@@ -1261,6 +1493,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "browser_upload",
@@ -1279,6 +1514,9 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
     },
     ToolSpec {
         id: "mcp",
@@ -1299,10 +1537,31 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: Some("mcp__"),
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
+    },
+    ToolSpec {
+        id: "tool_search",
+        wire: "tool_search",
+        action: None,
+        name: "Find more tools",
+        description: "Load tools this run is allowed to use but has not been given yet. Call with no arguments to list every remaining tool, or with a query to search by name and purpose. A loaded tool is callable from the next turn.",
+        category: ToolCategory::Search,
+        capability: CapabilityClass::Read,
+        surfaces: SurfaceMask::ALL,
+        default_enabled: true,
+        requirements: &[],
+        managed_by: None,
+        family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
+        tier: ToolTier::Core,
+        core_reason: Some(CoreReason::Discovery),
+        core_on: SurfaceMask::NONE,
     },
 ];
 
-/// Lookup by exact id.
 /// Every catalog entry the provider-facing name `wire` governs, in catalog
 /// order. A name that is not a wire yields nothing, so this is also how a
 /// dispatch decides whether a call names a merged tool.
@@ -1310,6 +1569,7 @@ pub fn wire_entries(wire: &str) -> impl Iterator<Item = &'static ToolSpec> + '_ 
     CATALOG.iter().filter(move |spec| spec.wire == wire)
 }
 
+/// Lookup by exact id.
 pub fn entry(id: &str) -> Option<&'static ToolSpec> {
     CATALOG.iter().find(|spec| spec.id == id)
 }
@@ -1336,6 +1596,7 @@ pub fn valid_setting_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::{ToolSet, ToolSettings};
 
     #[test]
     fn catalog_ids_are_unique_and_valid_setting_ids() {
@@ -1350,6 +1611,146 @@ mod tests {
                 "{} has no surface",
                 spec.id
             );
+        }
+    }
+
+    /// Tools M007: the rule is data, and the data agrees with itself.
+    ///
+    /// The biconditional is the contract: an entry is core exactly when it
+    /// names the clause of ADR-0038 decision 2 that it satisfies. A new entry
+    /// therefore has to decide, and the compiler makes it say so.
+    #[test]
+    fn every_entry_declares_a_tier_and_the_core_rule_clause_it_meets() {
+        for spec in CATALOG {
+            // The biconditional, with the surface dimension folded in: an entry
+            // is core somewhere exactly when it names the clause it meets.
+            let core_somewhere = spec.is_core() || spec.core_on != SurfaceMask::NONE;
+            match (core_somewhere, spec.core_reason) {
+                (true, Some(_)) | (false, None) => {}
+                _ => panic!("{} disagrees with the core rule", spec.id),
+            }
+            // And a surface-core entry names only surfaces it can actually reach.
+            assert!(
+                spec.core_on == SurfaceMask::NONE || spec.core_on.intersects(spec.surfaces),
+                "{} declares a surface it cannot reach",
+                spec.id
+            );
+            // A family entry is never advertised under its own name, so it can
+            // only be discoverable.
+            if spec.is_family() {
+                assert!(!spec.is_core(), "{} is a family", spec.id);
+            }
+        }
+        // The discovery tool is always advertised, or nothing could be loaded.
+        assert!(entry("tool_search").is_some_and(ToolSpec::is_core));
+        // The loop's own protocol is core: every entry of the delegating and bot
+        // wires, so a run can report, block and wake without a discovery round.
+        for wire in [
+            "agent_lifecycle",
+            "agent_messages",
+            "agent_capabilities",
+            "agent_budget",
+            "bot",
+        ] {
+            let entries = wire_entries(wire).collect::<Vec<_>>();
+            assert!(!entries.is_empty(), "{wire} has no entries");
+            for spec in entries {
+                assert!(spec.is_core(), "{} is loop protocol but not core", spec.id);
+            }
+        }
+    }
+
+    /// The memory-write clause names two tools with "or", and that "or" is a
+    /// property of the catalog rather than of the run: the two never share a
+    /// surface, so a run resolves at most one of them and reads it from
+    /// `MemoryWriteMode::tool`.
+    #[test]
+    fn the_two_memory_write_paths_never_reach_the_same_surface() {
+        let remember = entry("memory_remember").unwrap();
+        let propose = entry("memory_propose").unwrap();
+        assert!(
+            !remember.surfaces.intersects(propose.surfaces),
+            "a run could then be handed two write paths at once"
+        );
+        for spec in [remember, propose] {
+            assert!(spec.is_core(), "{} is a write path", spec.id);
+        }
+    }
+
+    /// Tools M007: the rule, applied to every surface, rather than a frozen list.
+    #[test]
+    fn the_core_set_covers_every_surface_and_stays_smaller_than_the_whole_set() {
+        for deep in [false, true] {
+            for bot in [false, true] {
+                for agent in [false, true] {
+                    let availability = ToolAvailability {
+                        eggsearch_ready: true,
+                        knowledge_brief_ready: true,
+                        deep_requested: deep,
+                        subagent_enabled: true,
+                        memory_allowed: true,
+                        schedule_task_allowed: true,
+                        notify_owner_allowed: true,
+                        attachments_listable: true,
+                        attachments_readable: true,
+                        coding_allowed: true,
+                        workspace_present: true,
+                        bot_identity: bot,
+                        plugins_allowed: true,
+                        mcp_allowed: true,
+                        browser_ready: true,
+                        agent_identity: agent,
+                        agent_depth: 1,
+                        delegation_allowed: agent,
+                        ..Default::default()
+                    };
+                    let set = ToolSet::resolve(&availability, &ToolSettings::default());
+                    let core = set.core_wires();
+                    assert!(
+                        core.contains("tool_search"),
+                        "every surface advertises the discovery tool"
+                    );
+                    assert!(
+                        core.len() < set.enabled_ids().len(),
+                        "progressive exposure must leave something to discover"
+                    );
+                    // Decision 2 names search and fetch as discoverable, and
+                    // decision 7 requires the surfaces with no owner in the loop
+                    // to reach their retrieval without a discovery round. The
+                    // difference between the two is the surface, not the tool.
+                    let surface = availability.surfaces();
+                    if surface.names() == vec!["chat"] {
+                        assert!(!core.contains("web_search"), "a chat discovers search");
+                        assert!(!core.contains("web_fetch"), "a chat discovers fetch");
+                    } else {
+                        for wire in ["web_search", "web_fetch"] {
+                            assert!(
+                                core.contains(wire),
+                                "{wire} must be core on {:?}",
+                                surface.names()
+                            );
+                        }
+                    }
+                    if bot {
+                        assert!(core.contains("bot"), "a bot run needs its wake tools");
+                    }
+                    if agent {
+                        // Decision 7: an attenuated run must be able to report,
+                        // block, ask and be governed without a discovery round.
+                        for wire in [
+                            "agent_lifecycle",
+                            "agent_messages",
+                            "agent_capabilities",
+                            "agent_budget",
+                        ] {
+                            assert!(
+                                core.contains(wire),
+                                "an agent run needs {wire} without a discovery"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 

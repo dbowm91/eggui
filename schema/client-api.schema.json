@@ -13622,6 +13622,10 @@
           },
           "type": "array"
         },
+        "tier": {
+          "$ref": "#/$defs/ToolTierName",
+          "description": "Tools M007: `core` is advertised in a new run's first round; everything\nelse is loaded on request through `tool_search`."
+        },
         "unavailable_reason": {
           "default": null,
           "type": [
@@ -13643,6 +13647,7 @@
         "category",
         "capability",
         "surfaces",
+        "tier",
         "default_enabled",
         "enabled",
         "available",
@@ -13682,6 +13687,14 @@
         "bot",
         "deep_research",
         "agent"
+      ],
+      "type": "string"
+    },
+    "ToolTierName": {
+      "description": "Tools M007: the advertisement tier of one catalog entry.",
+      "enum": [
+        "core",
+        "discoverable"
       ],
       "type": "string"
     },

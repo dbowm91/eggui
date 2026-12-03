@@ -7,12 +7,14 @@
   import { formatBytes } from '../../format';
   import {
     capabilityLabel,
+    coreCount,
     filterTools,
     groupByWire,
     groupTools,
     managedByLabel,
     managedByLink,
     surfaceLabel,
+    tierLabel,
     toolNote,
     toolRowState
   } from '../../tools-settings';
@@ -34,6 +36,8 @@
     !!store.surface && store.surface.definition_bytes > store.surface.soft_bytes
   );
   const searching = $derived(query.trim().length > 0);
+  // Tools M007: how many rows a new chat is given before it has to ask.
+  const core = $derived(coreCount(store.tools));
   // A chosen group that the current filter has emptied falls back to the
   // filter's own result, so the panel never shows a stale selection.
   const openGroup = $derived(
@@ -87,13 +91,15 @@
     <div class="tools-summary" aria-live="polite">
       <strong>{store.effective} of {store.tools.length} active for a new chat</strong>
       <p>
-        Changes apply to the next run. A run resolves its tool set once at start, so an answer
-        already in progress keeps the set it began with.
+        Changes apply to the next run. A run authorizes its tool set once at start and loads the
+        rest on request, so an answer already in progress keeps the set it began with.
       </p>
       {#if store.surface}
         <p class="hint tools-surface" class:is-over={overBudget}>
-          Tool definitions: {formatBytes(store.surface.definition_bytes)} of a {formatBytes(store.surface.soft_bytes)} goal
-          for a new chat. {overBudget
+          A new chat starts with {core} core {core === 1 ? 'tool' : 'tools'}; every other tool it is
+          allowed is loaded on request through <code>tool_search</code>. Tool definitions: {formatBytes(
+            store.surface.definition_bytes
+          )} of a {formatBytes(store.surface.soft_bytes)} goal. {overBudget
             ? 'Over the goal, the run still starts and records a note.'
             : 'A surface over the goal still runs.'}
         </p>
@@ -176,6 +182,9 @@
               </p>
               <p>{tool.description}</p>
               <p class="tools-badges">
+                <span class="badge" class:badge--success={tool.tier === 'core'} data-tier={tool.tier}>
+                  {tierLabel(tool.tier)}
+                </span>
                 {#if tool.action}
                   <span class="badge badge--accent">action: {tool.action}</span>
                 {/if}

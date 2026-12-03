@@ -26,6 +26,7 @@ function row(overrides: Partial<ToolRow> = {}): ToolRow {
     category: 'documents',
     capability: 'write',
     surfaces: ['chat', 'scheduled', 'bot'],
+    tier: 'discoverable',
     default_enabled: true,
     enabled: true,
     available: true,
@@ -161,8 +162,10 @@ describe('ToolsSettings', () => {
 
   it('renders capability and surface badges and the unavailable reason', async () => {
     const { getByText, container } = await mount([browser]);
-    const badges = Array.from(container.querySelectorAll('.tools-row .badge')).map(node => node.textContent);
-    expect(badges).toEqual(['Egress', 'Chat']);
+    const badges = Array.from(container.querySelectorAll('.tools-row .badge')).map(node => node.textContent?.trim());
+    // Tools M007: the tier comes first, so a row says whether a new chat is
+    // given the tool or has to ask for it before it says anything else.
+    expect(badges).toEqual(['on request', 'Egress', 'Chat']);
     expect(getByText(/Unavailable: Waiting for Integration M014/)).toBeTruthy();
     const toggle = container.querySelector('input[type="checkbox"]') as HTMLInputElement;
     expect(toggle.disabled).toBe(true);

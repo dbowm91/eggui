@@ -254,6 +254,9 @@ mod tests {
             family_prefix: None,
             execution: super::super::catalog::ToolExecution::Exclusive,
             budget: super::super::catalog::ToolBudgetClass::None,
+            tier: super::super::catalog::ToolTier::Discoverable,
+            core_on: super::super::catalog::SurfaceMask::default(),
+            core_reason: None,
         }
     }
 

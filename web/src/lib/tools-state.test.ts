@@ -22,6 +22,7 @@ function row(overrides: Partial<ToolRow> = {}): ToolRow {
     category: 'documents',
     capability: 'write',
     surfaces: ['chat'],
+    tier: 'discoverable',
     default_enabled: true,
     enabled: true,
     available: true,

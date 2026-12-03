@@ -17,6 +17,7 @@
 //! catalog never redefines them.
 
 pub mod catalog;
+pub mod discovery;
 pub mod routes;
 pub mod wire;
 
@@ -26,7 +27,8 @@ use eggui_integrations::openai::ToolDefinition;
 
 pub use catalog::{
     CATALOG, CapabilityClass, Requirement, SurfaceMask, ToolAvailability, ToolBudgetClass,
-    ToolCategory, ToolExecution, ToolSpec, entry, family_for, valid_setting_id, wire_entries,
+    ToolCategory, ToolExecution, ToolSpec, ToolTier, entry, family_for, valid_setting_id,
+    wire_entries,
 };
 
 /// A per-tool override. An absent key means "use the catalog default".
@@ -99,6 +101,10 @@ pub struct ToolBlock {
 pub struct ToolSet {
     enabled: BTreeSet<&'static str>,
     resolved: BTreeMap<&'static str, ResolvedTool>,
+    /// Tools M007: the surfaces this run is, which decides which entries are
+    /// core for it. `ALL` for the open set, so a test harness that is not about
+    /// exposure sees every core entry rather than a chat's subset.
+    surfaces: SurfaceMask,
 }
 
 impl Default for ToolSet {
@@ -121,7 +127,11 @@ impl ToolSet {
             enabled.insert(spec.id);
             resolved.insert(spec.id, ResolvedTool::allowed());
         }
-        Self { enabled, resolved }
+        Self {
+            enabled,
+            resolved,
+            surfaces: SurfaceMask::ALL,
+        }
     }
 
     /// Resolve one run: hard layer first, then build state, then the setting or
@@ -154,7 +164,11 @@ impl ToolSet {
                 },
             );
         }
-        Self { enabled, resolved }
+        Self {
+            enabled,
+            resolved,
+            surfaces: availability.surfaces(),
+        }
     }
 
     /// True when an exact catalog id (or an enabled family) is in the set.
@@ -216,6 +230,28 @@ impl ToolSet {
         Some(block)
     }
 
+    /// Tools M007: the provider-facing names a run starts with — the wires of
+    /// every core entry this run has enabled (ADR-0038 decisions 2 and 7).
+    ///
+    /// "Core" is decided against the surfaces this run *is*, so a scheduled
+    /// run or a bot wake gets its retrieval mechanism without spending a
+    /// discovery round while an owner-steered chat is left to ask. A wire is
+    /// core when at least one of its actions is, so a wire the owner partly
+    /// disabled still starts visible. This is the whole of the round-1
+    /// advertisement; anything else in the set is reachable only through
+    /// `tool_search`, and nothing here can widen the set itself.
+    pub fn core_wires(&self) -> std::collections::BTreeSet<String> {
+        CATALOG
+            .iter()
+            .filter(|spec| {
+                spec.is_core_on(self.surfaces)
+                    && !spec.is_family()
+                    && self.enabled.contains(spec.id)
+            })
+            .map(|spec| spec.wire.to_owned())
+            .collect()
+    }
+
     /// The enabled actions of one wire, in catalog order. Used by a refusal
     /// message and by the page, never to widen a grant.
     pub fn available_actions(&self, wire: &str) -> Vec<&'static str> {
@@ -275,6 +311,7 @@ impl ToolSet {
                     category: spec.category,
                     capability: spec.capability,
                     surfaces: spec.surfaces,
+                    tier: spec.tier,
                     default_enabled: spec.default_enabled,
                     enabled: settings.get(spec.id).unwrap_or(spec.default_enabled),
                     available: resolved.is_some_and(|resolved| resolved.available),
@@ -381,6 +418,8 @@ pub struct ToolRow {
     pub category: ToolCategory,
     pub capability: CapabilityClass,
     pub surfaces: SurfaceMask,
+    /// Tools M007: whether a new run starts with this entry advertised.
+    pub tier: ToolTier,
     pub default_enabled: bool,
     pub enabled: bool,
     pub available: bool,
@@ -450,6 +489,7 @@ mod tests {
                 "workspace_search",
                 "workspace_exec",
                 "plugin",
+                "tool_search",
             ]
         );
 
@@ -464,7 +504,13 @@ mod tests {
         );
         assert_eq!(
             names(&deep),
-            vec!["web_search", "web_fetch", "schedule_task", "plugin"]
+            vec![
+                "web_search",
+                "web_fetch",
+                "schedule_task",
+                "plugin",
+                "tool_search"
+            ]
         );
 
         // A scheduled run: no attachments, no schedule_task, no plugin tools.
@@ -497,6 +543,7 @@ mod tests {
                 "workspace_edit",
                 "workspace_search",
                 "workspace_exec",
+                "tool_search",
             ]
         );
 
