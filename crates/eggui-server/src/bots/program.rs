@@ -648,6 +648,7 @@ fn bounded_excerpt(text: &str, cap: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bots::test_support::{fetch_document_body, recording_mcp};
 
     async fn test_state() -> (tempfile::TempDir, AppState) {
         let directory = tempfile::tempdir().unwrap();
@@ -771,6 +772,76 @@ mod tests {
         assert!(outcome.excerpt.len() <= PROGRAM_LEDGER_EXCERPT);
         let value: Value = serde_json::from_str(&outcome.result_json).unwrap();
         assert_eq!(value["truncated"], true);
+    }
+
+    /// The `fetch` adapter end to end: the canonical tool name, the web item
+    /// shape, and the text and SHA-256 the program replays.
+    #[tokio::test]
+    async fn a_fetch_call_reads_the_document_and_keeps_its_digest() {
+        let (_directory, mut state) = test_state().await;
+        let (endpoint, calls) = recording_mcp(
+            vec!["web_search", "fetch"],
+            vec![("fetch", fetch_document_body("canonical body"))],
+        )
+        .await;
+        state.eggsearch =
+            Some(eggui_integrations::eggsearch::EggsearchClient::new(&endpoint).unwrap());
+
+        let outcome = execute_palette_call(
+            &state,
+            "bot-unused",
+            &call(
+                "fetch",
+                serde_json::json!({"url": "https://example.com/docs"}),
+            ),
+        )
+        .await
+        .expect("the fetch adapter returns the document");
+        let value: Value = serde_json::from_str(&outcome.result_json).unwrap();
+        assert_eq!(value["url"], "https://example.com/docs");
+        assert_eq!(value["text"], "canonical body");
+        assert_eq!(value["sha256"].as_str().unwrap().len(), 64);
+
+        let recorded = calls.lock().await.clone();
+        let (name, arguments) = recorded.last().expect("the adapter called one tool");
+        assert_eq!(name, "fetch");
+        assert_eq!(arguments["items"]["type"], "web");
+        assert_eq!(arguments["items"]["url"], "https://example.com/docs");
+    }
+
+    /// A read that yields no document is a coded failed call, and no Eggsearch
+    /// at all is a different code, so the program can tell them apart.
+    #[tokio::test]
+    async fn a_fetch_without_a_document_or_a_server_is_a_coded_failure() {
+        let (_directory, mut state) = test_state().await;
+        let (endpoint, _calls) = recording_mcp(
+            vec!["web_search", "fetch"],
+            vec![(
+                "fetch",
+                serde_json::json!({"structuredContent": {"results": [{
+                    "ok": false,
+                    "label": "https://example.com/docs",
+                    "error": "fixture fetch failed"
+                }]}}),
+            )],
+        )
+        .await;
+        let request = call(
+            "fetch",
+            serde_json::json!({"url": "https://example.com/docs"}),
+        );
+        state.eggsearch =
+            Some(eggui_integrations::eggsearch::EggsearchClient::new(&endpoint).unwrap());
+        let error = execute_palette_call(&state, "bot-unused", &request)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "program_fetch_failed");
+
+        state.eggsearch = None;
+        let error = execute_palette_call(&state, "bot-unused", &request)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "program_fetch_unavailable");
     }
 
     #[tokio::test]

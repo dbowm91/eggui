@@ -32,6 +32,8 @@ pub(crate) mod memory_harness_development;
 pub(crate) mod program;
 pub(crate) mod program_run;
 pub(crate) mod summary_model;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub(crate) mod wakes;
 
 pub(crate) use budget::LocalDay;

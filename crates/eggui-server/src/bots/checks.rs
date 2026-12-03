@@ -2818,6 +2818,150 @@ result({"outcome": "wake", "reason": "two calls saw %d memories" % seen})
         );
     }
 
+    /// M028 §9 on a real VM: a program polls two URLs through the broker and
+    /// wakes only when the second page changes.
+    ///
+    /// The guest has no egress; every `fetch` is a host-side palette call, so the
+    /// fake Eggsearch on loopback is the whole boundary.
+    ///
+    /// Ignored by default: it needs the installed eggui-vm runtime and the check
+    /// image, which is pulled on first use.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "boots a real VM; needs the installed runtime and image store"]
+    async fn live_program_polls_two_urls_and_wakes_when_the_second_changes() {
+        let _real = real_runner().await;
+        let runtime_root = live_runtime_root();
+        let site = crate::bots::test_support::fetch_site(&[
+            ("https://example.com/one", "page one v1"),
+            ("https://example.com/two", "page two v1"),
+        ])
+        .await;
+        let (directory, mut state) = test_state().await;
+        state.eggsearch =
+            Some(eggui_integrations::eggsearch::EggsearchClient::new(site.endpoint()).unwrap());
+        state.coding_workspaces = crate::coding::WorkspaceSupervisor::new(
+            directory.path(),
+            state.store.clone(),
+            crate::coding::RuntimeManager::for_tests(runtime_root),
+        )
+        .with_boot_timeout(Duration::from_secs(180));
+        let bot = bot(&state, "Live poller").await;
+        let script = r#"first = tool("fetch", url="https://example.com/one")
+second = tool("fetch", url="https://example.com/two")
+changed = "v2" in second["text"]
+result({
+    "outcome": "wake" if changed else "quiet",
+    "reason": "second page is " + ("new" if changed else "unchanged"),
+})
+"#;
+        let check = create_check_with_modes(
+            &state,
+            &bot,
+            "Live poller",
+            script,
+            600,
+            "nonzero",
+            CheckModes {
+                language: CheckLanguage::Python,
+                // The program's calls leave from the host, so the guest itself
+                // needs no network at all.
+                network: NetworkMode::None,
+            },
+        )
+        .await
+        .unwrap();
+
+        run_now(&state, &bot, &check.id)
+            .await
+            .expect("the first poll completes");
+        let runs = state
+            .store
+            .list_bot_check_runs(check.id.clone(), 10)
+            .await
+            .unwrap();
+        println!(
+            "first poll: outcome={} exit={:?} excerpt={:?}",
+            runs[0].outcome, runs[0].exit_code, runs[0].output_excerpt
+        );
+        assert_eq!(
+            runs[0].outcome, "quiet",
+            "an unchanged second page does not wake: {:?}",
+            runs[0].output_excerpt
+        );
+        assert!(runs[0].wake_id.is_none());
+        let first_calls = state
+            .store
+            .list_bot_program_calls(runs[0].id.clone())
+            .await
+            .unwrap();
+        assert_eq!(first_calls.len(), 2, "one brokered call per round");
+        assert!(first_calls.iter().all(|call| call.state == "completed"));
+
+        site.serve("https://example.com/two", "page two v2");
+        run_now(&state, &bot, &check.id)
+            .await
+            .expect("the second poll completes");
+        let runs = state
+            .store
+            .list_bot_check_runs(check.id.clone(), 10)
+            .await
+            .unwrap();
+        println!(
+            "second poll: outcome={} exit={:?} excerpt={:?}",
+            runs[0].outcome, runs[0].exit_code, runs[0].output_excerpt
+        );
+        assert_eq!(
+            runs[0].outcome, "matched",
+            "the changed second page wakes: {:?}",
+            runs[0].output_excerpt
+        );
+        // The excerpt is the program's terminal payload, not its stdout; the page
+        // body it read is on the ledger.
+        assert!(
+            runs[0]
+                .output_excerpt
+                .as_deref()
+                .unwrap_or_default()
+                .contains("second page is new"),
+            "{:?}",
+            runs[0].output_excerpt
+        );
+        let second_calls = state
+            .store
+            .list_bot_program_calls(runs[0].id.clone())
+            .await
+            .unwrap();
+        assert_eq!(second_calls.len(), 2);
+        assert!(
+            second_calls.iter().any(|call| call
+                .result_json
+                .as_deref()
+                .unwrap_or_default()
+                .contains("page two v2")),
+            "the changed body reached the program: {:?}",
+            second_calls
+        );
+        let wakes = state
+            .store
+            .list_bot_wakes(bot.id.clone(), 10)
+            .await
+            .unwrap();
+        assert_eq!(wakes.len(), 1, "only the change wakes");
+        assert!(
+            wakes[0].reason.contains("second page is new"),
+            "{}",
+            wakes[0].reason
+        );
+
+        let urls = site.urls().await;
+        println!("brokered fetches: {urls:?}");
+        assert_eq!(urls.len(), 4, "two fetches per poll, twice");
+        assert_eq!(urls[0], "https://example.com/one");
+        assert_eq!(urls[1], "https://example.com/two");
+        assert_eq!(urls[2], "https://example.com/one");
+        assert_eq!(urls[3], "https://example.com/two");
+    }
+
     /// M027 acceptance on a real VM: a Python check with egress reads a page the
     /// host serves, wakes on the first run and on a changed page, and stays quiet
     /// when the page is unchanged.
