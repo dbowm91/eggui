@@ -1,11 +1,10 @@
 # Bots M028 — closure record
 
-Status: **conditionally closed**, with the real-VM program qualification not run
-and stated below.
-
-Implemented on 2026-12-03. Migration 0063 is additive. Code commits:
-`b45f86d` (ledger, palette and store) and `f3447e2` (round loop, driver injection
-and check integration).
+Status: **closed** (2026-12-03). Migration 0063 is additive. Commits: `b45f86d`
+(ledger, palette and store), `f3447e2` (round loop, driver injection and check
+integration), `4bcc9f7` (the check workspace image), `dffacee` (the `fetch`
+adapter's first coverage and §9's live two-URL program) and `bb7d4dd` (this
+record's first revision).
 
 Plan: [Bots M028](../../implementation/bots/028-program-tool-calls-and-ledger.md).
 Decision: [ADR-0039](../../adrs/ADR-0039-networked-scripts-and-broker-mediated-tool-programs.md)
@@ -43,7 +42,9 @@ palette is read-only ([ADR-0020](../../adrs/ADR-0020-owner-bot-capability-grants
   wake becomes exactly one `notification` wake through
   `wakes::enqueue_check_wake`; a terminal quiet result stores `quiet` with the
   payload as the excerpt; a program failure stores its coded error and its bounded
-  output. `FailureDetail` carries that excerpt.
+  output. `FailureDetail` carries that excerpt. A `python` check only has an
+  interpreter because M027 gave checks `CHECK_WORKSPACE_IMAGE`: the coding image
+  ships none, and a program in it would exit 127 before the driver runs.
 - **Docs and client copy.** `architecture/bots.md` has a "Programs" section
   covering the protocol, ledger, palette, caps, outcomes, failures, recovery and v1
   exclusions. `BotChecksPanel.svelte` names the palette and the round bound.
@@ -51,13 +52,17 @@ palette is read-only ([ADR-0020](../../adrs/ADR-0020-owner-bot-capability-grants
   digest, caps, file protocol, replay mapping, wake reason and a real-`python3`
   prelude replay in `bots::program`; rounds, refusal, failed call, round cap, round
   timeout, plain script, budget predicate, recovery and settled-run recovery in
-  `bots::program_run`; Python dispatch and the wake mapping in `bots::checks`.
+  `bots::program_run`; Python dispatch and the wake mapping in `bots::checks`. The
+  `fetch` adapter is covered against a recording MCP server: the canonical tool
+  name, the web item shape, the returned text and its 64-character digest, and the
+  two distinct failure codes. `bots::test_support` owns that fixture and one that
+  serves a body per URL.
 
 ## Requirements matrix (plan §12)
 
 | # | Requirement | Evidence |
 |---|---|---|
-| 1 | A program makes three calls, completes, and wakes once with three completed rows | `three_calls_complete_in_four_rounds_and_the_wake_names_the_count` (three `memory_search` calls over the same broker path) and `a_program_wake_is_one_notification_naming_the_program_and_call_count` |
+| 1 | A program makes three calls, completes, and wakes once with three completed rows | `three_calls_complete_in_four_rounds_and_the_wake_names_the_count`; `a_program_wake_is_one_notification_naming_the_program_and_call_count`; and on a real VM `live_program_calls_round_trip_on_the_vm` (two calls, two completed rows, one wake) |
 | 2 | Replaying a run executes no tool twice | `the_driver_replays_a_stored_call_instead_of_requesting_it_again` runs the real prelude and driver under `python3 -I`: round 0 exits 78, round 1 prints the stored value and writes no request; `replay_maps_a_completed_row_and_a_failed_row` |
 | 3 | A kill between `pending` and `completed` leaves one `unknown` row, fails the run with `program_interrupted` and wakes nobody | `recovery_fails_the_run_and_marks_the_call_unknown_without_a_wake`; `a_settled_run_is_not_rewritten_by_a_later_recovery`; store ledger tests |
 | 4 | `notify_owner` or any non-palette name is refused and recorded | `a_refused_tool_is_recorded_and_ends_the_run`; `palette_accepts_fetch_and_memory_search_and_refuses_unknown_names` |
@@ -66,37 +71,56 @@ palette is read-only ([ADR-0020](../../adrs/ADR-0020-owner-bot-capability-grants
 | 7 | No token is charged; the check stays outside the model budget | `bots/program.rs` and `bots/program_run.rs` reference no provider call, usage row or token field; the only adapters are the Eggsearch fetch and the store memory search |
 | 8 | Every §10 command passes | Commands below |
 
+Plan §9's test list is satisfied piece by piece: ledger (store suite), replay
+(`the_driver_replays_a_stored_call_…`), crash (`recovery_fails_the_run_…`), palette
+(the refusal test, the recording-MCP adapter tests, and the live runs that record
+`fetch` and `memory_search` rows), caps (row 5), outcomes (row 1 and 6), and the
+real-VM program below.
+
 ## Commands and results
 
-    cargo fmt --all -- --check                                 passed
-    cargo clippy --workspace --all-targets -- -D warnings      passed
-    cargo test -p eggui-store -- --test-threads=1              341 passed, 0 failed
-    cargo test -p eggui-server bots::program -- --test-threads=1     15 passed
-    cargo test -p eggui-server bots::program_run -- --test-threads=1  9 passed
-    cargo test -p eggui-server bots::checks -- --test-threads=1      19 passed
-    cargo test -p eggui-integrations                           47 passed, 0 failed
-    cargo test -p eggui-server -- --test-threads=1             1079 passed, 0 failed, 6 ignored (285 s)
-    cargo run -q -p eggui-core --bin client-api-schema          exit 0; no diff (no client DTO changed)
-    npm --prefix web run check                                 0 errors, 0 warnings
-    npm --prefix web run test                                  1084 passed (109 files)
+    cargo fmt --all -- --check                              passed
+    cargo clippy --workspace --all-targets -- -D warnings   passed
+    cargo test -p eggui-store -- --test-threads=1           341 passed, 0 failed
+    cargo test -p eggui-integrations                        47 passed, 0 failed
+    cargo test -p eggui-server -- --test-threads=1          1081 passed, 0 failed, 10 ignored (295 s)
+    cargo run -q -p eggui-core --bin client-api-schema      exit 0; no diff
+    npm --prefix web run check                              0 errors, 0 warnings
+    npm --prefix web run test                               1084 passed (109 files)
 
-## Real-VM qualification — not run
+The six live tests are among the ten ignored; they run on demand with
+`-- --ignored --nocapture --test-threads=1 live_` against the installed runtime.
 
-The plan classifies the real-VM program run as operational, and this pass did not
-start a coding VM, exactly as M027 left its own qualification. Outstanding:
+## Real-VM qualification — recorded
 
-1. A check workspace whose image reports `python3 --version`.
-2. A program that calls `fetch` on three host-served URLs through the round loop,
-   completes in four rounds with three completed ledger rows, and wakes once.
-3. The same program with `network = none` failing its fetch calls, settling three
-   failed rows, and still completing or failing deterministically.
-4. Round-to-round ledger state surviving a server restart between rounds.
+macOS 26 on Apple silicon with the installed runtime 0.1.1 on
+`docker.io/library/python:3.12-slim`.
 
-Item 2 is also the literal §12 item 1 shape: the loop test uses `memory_search`
-because a `fetch` needs a live Eggsearch client, which the test state does not
-have. Until these are recorded, this plan stays conditionally closed. M027's
-three real-VM cases remain outstanding for the same reason and can be recorded in
-the same session.
+    EGGUI_LIVE_RUNTIME_DIR="$HOME/.local/share/eggui/coding/runtime" \
+      cargo test -p eggui-server --bin eggui -- --ignored --nocapture \
+      --test-threads=1 live_
+
+1. **The interpreter.** `python3 --version` in a check workspace reports
+   `PYTHON_OK 3.12.16`.
+2. **Two brokered calls.** A program calls `memory_search` twice: outcome
+   `matched`, exit 0, ledger `(0, memory_search, completed)` and
+   `(1, memory_search, completed)` both with results, exactly one wake naming
+   "2 calls", 1.35 s.
+3. **§9's two URLs.** `live_program_polls_two_urls_and_wakes_when_the_second_changes`
+   fetches `https://example.com/one` and `https://example.com/two` through the
+   broker. The first poll is `quiet` ("second page is unchanged"); after the second
+   page is rewritten the poll is `matched` ("second page is new") with exactly one
+   wake, and the fixture records four `fetch` calls in URL order. The guest runs
+   with `network = none` and still polls, because every call leaves from the host.
+   2.9 s for both polls.
+
+The Eggsearch boundary for those runs is a recording MCP server on loopback, which
+is where the real client points in tests; nothing about the round loop changes
+between the fake and a live Eggsearch.
+
+Not staged live: killing the server between a `pending` insert and its settlement.
+The window is covered by `recovery_fails_the_run_and_marks_the_call_unknown_without_a_wake`
+against the real store, and plan §9 asks for the sweep, not for a live kill.
 
 ## Divergences
 
@@ -127,12 +151,19 @@ the same session.
 - **The total budget is checked between rounds.** One slow call can overshoot the
   300-second mark by at most the call's own 60-second bound. The call is bounded
   even when the program is not.
+- **`network` does not gate a palette call.** The first revision of this record
+  expected a program's `fetch` to fail under `network = none`. It does not, and it
+  should not: the call is executed by the broker on the host, so the guest needs no
+  route at all. Guest egress is the separate M027 switch for whatever the script
+  opens itself (a Python HTTP client, for example), and the two are independent by
+  design. The live two-URL program runs with `network = none`.
 
 ## Known risks
 
 - Every round boots the check VM and stops it afterwards, so a full program costs
-  up to eight VM boots inside the 300-second budget. Real-VM timing is unmeasured
-  (see above).
+  up to eight VM boots inside the 300-second budget. The measured live runs are
+  1.35 s for two calls and 2.9 s for two two-call polls on a warm image, against
+  the 300-second cap.
 - The prelude, driver, round and request files live in the workspace the script can
   write. A script can tamper with them, but it can already write anywhere in its
   workspace; the ledger and the caps are host-side and unaffected.
@@ -141,9 +172,11 @@ the same session.
 - Checks have no cancel surface in v1, so a workspace that stops between rounds
   surfaces as a busy attempt rather than `program_interrupted`. `program_interrupted`
   covers a process restart, which is the case the ledger guarantee is about.
+- `fetch` and `memory_search` are the whole palette. A program that needs another
+  read is refused by name and ends its run; widening the palette is a new
+  decision, not a configuration.
 
 ## Recommendation
 
-Conditionally closed. Storage, loop, palette, check integration, docs and every
-automated gate are complete; the real-VM program run above is the only outstanding
-evidence.
+Closed. Storage, loop, palette, check integration, docs, every automated gate and
+plan §9's real-VM program are recorded above.

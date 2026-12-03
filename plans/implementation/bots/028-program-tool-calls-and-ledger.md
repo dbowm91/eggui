@@ -1,9 +1,9 @@
 # Bots M028 — Program tool calls and the call ledger
 
-Status: **implemented, conditionally closed** (2026-12-03). The ledger, palette,
-round loop, driver injection and check integration are in place at schema 63
-(additive), and the automated gates pass. The real-VM program run in §9 is the one
-outstanding piece of evidence; see the [closure
+Status: **closed** (2026-12-03). The ledger, palette, round loop, driver injection
+and check integration are in place at schema 63 (additive), the automated gates
+pass, and §9's real-VM program — two URLs, waking when the second changes — is
+recorded with the rest of the evidence in the [closure
 record](../closure/bots/028-status.md). Repository baseline `cc0b7a4`.
 
 Source roadmap: [bots-roadmap](../subsystems/bots-roadmap.md).

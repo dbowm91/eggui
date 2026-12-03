@@ -699,6 +699,12 @@ host has both the status and the bounded output. A stopped workspace is started
 for the run and left to the idle policy.
 An explicit "Run now" uses the same single-check path and runs immediately.
 
+**Check image.** A check VM is created from `CHECK_WORKSPACE_IMAGE`
+(`docker.io/library/python:3.12-slim`), not from the coding workspace image: the
+coding image ships no interpreter, so a Python check in it would exit 127 before
+its first line. The two references are separate so a coding image change cannot
+take Python away from checks, and the image is pulled on first use.
+
 **Conditions and wakes.** `nonzero` matches a non-zero exit; `changed` matches a
 digest different from the last run (the first run counts); `always` is a
 heartbeat. A matched check still enqueues one wake through the existing

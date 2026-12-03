@@ -1,9 +1,10 @@
 # Bots M027 — Networked Python checks
 
-Status: **conditionally closed** (2026-12-03), implemented at `efb5ee6` and
-`74b2b52`; closure record at
+Status: **closed** (2026-12-03), implemented at `efb5ee6`, `74b2b52` and
+`4bcc9f7` and qualified on a real VM at `ba23fff`/`dec976e`; closure record at
 [plans/closure/bots/027-status.md](../../closure/bots/027-status.md). Schema 62
-(additive). The real-VM network qualification is the only outstanding item.
+(additive). Checks run in their own `docker.io/library/python:3.12-slim` image,
+not the coding image, which ships no interpreter.
 Repository baseline `cc0b7a4`, clean tree.
 
 Source roadmap: [bots-roadmap](../subsystems/bots-roadmap.md).
