@@ -105,8 +105,11 @@ impl EggsearchReadiness {
                     "cached"
                 }
             }
-            Some(_) if self.last_error.is_some() => "degraded",
-            _ => "unavailable",
+            // A contract that was verified once and has aged out is stale,
+            // not missing. Reporting it as "unavailable" sent the owner
+            // looking for a backend that had been running the whole time.
+            Some(_) => "degraded",
+            None => "unavailable",
         }
     }
 
@@ -117,6 +120,16 @@ impl EggsearchReadiness {
     pub fn cache_age_ms(&self, now_ms: i64) -> Option<i64> {
         self.last_ok_at_ms
             .map(|last_ok| now_ms.saturating_sub(last_ok).max(0))
+    }
+
+    /// Whether the contract must be verified again before a run may rely on
+    /// it. `checked_at_ms` records a failed probe too, so a backend that is
+    /// down costs one probe per window instead of one probe per run.
+    pub fn needs_probe(&self, now_ms: i64) -> bool {
+        match self.checked_at_ms {
+            Some(checked_at) => now_ms.saturating_sub(checked_at) >= READINESS_CACHE_TTL_MS,
+            None => true,
+        }
     }
 }
 
@@ -1677,7 +1690,7 @@ mod tests {
     }
 
     #[test]
-    fn readiness_cache_keeps_recent_success_and_expires_to_unavailable() {
+    fn readiness_cache_keeps_recent_success_and_expires_to_degraded() {
         let mut cache = EggsearchReadiness::default();
         assert_eq!(cache.state(1_000), "unavailable");
         assert!(!cache.is_ready(1_000));
@@ -1720,6 +1733,38 @@ mod tests {
         assert!(cache.capabilities.required());
         assert!(cache.capabilities.knowledge_brief);
         assert!(cache.capabilities.deep_research());
+    }
+
+    #[test]
+    fn an_expired_success_is_degraded_and_asks_for_a_probe() {
+        let mut cache = EggsearchReadiness::default();
+        assert!(cache.needs_probe(1_000));
+        assert_eq!(cache.state(1_000), "unavailable");
+
+        cache.record_success(
+            EggsearchInfo {
+                server_name: "eggsearch".into(),
+                server_version: "0.4.5".into(),
+                protocol: "2025-03-26".into(),
+                tools: vec!["web_search".into(), "fetch".into()],
+                capabilities: resolve_capabilities(&["web_search".into(), "fetch".into()]),
+            },
+            1_000,
+        );
+        let fresh = 1_000 + READINESS_CACHE_TTL_MS - 1;
+        assert_eq!(cache.state(fresh), "ready");
+        assert!(!cache.needs_probe(fresh));
+
+        // Nothing failed between the success and this read: the contract is
+        // simply old, which is not the same thing as an unavailable backend.
+        let expired = 1_000 + READINESS_CACHE_TTL_MS + 1;
+        assert_eq!(cache.state(expired), "degraded");
+        assert!(cache.needs_probe(expired));
+
+        // A failed probe is a check: the next run must not pay for another.
+        cache.record_failure("connection refused", expired);
+        assert!(!cache.needs_probe(expired + 1));
+        assert_eq!(cache.state(expired + 1), "degraded");
     }
 
     #[test]

@@ -789,6 +789,22 @@ impl AppState {
         probe_eggsearch_readiness(self.eggsearch_readiness.clone(), client).await
     }
 
+    /// Gating a run on a contract nobody has verified is a bug in both
+    /// directions: the run loses web search, and the fire-and-forget probe it
+    /// queues can only help the next one. Resolve an expired contract before
+    /// the decision instead; the probe is bounded by EGGSEARCH_PROBE_TIMEOUT,
+    /// and `needs_probe` counts a failed probe as a check, so an unreachable
+    /// backend costs one probe per window rather than one per send.
+    async fn refresh_readiness_if_expired(&self) {
+        if self.eggsearch.is_none() {
+            return;
+        }
+        let expired = self.eggsearch_readiness.lock().await.needs_probe(now_ms());
+        if expired {
+            let _ = self.refresh_eggsearch_probe().await;
+        }
+    }
+
     /// Attach the Tier 3 plugin host once the widget port is known. The CSP is
     /// rebuilt here so the app shell gains exactly the widget and preview
     /// origins as `frame-src` sources.
@@ -988,6 +1004,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .attach_previews(previews)
         .attach_plugins(plugins)
         .attach_mcp(mcp);
+    // Warm the search contract at boot. Readiness starts empty, so without
+    // this the first search-enabled run after every restart has to establish
+    // it while the owner is waiting for an answer.
+    state.queue_eggsearch_probe();
     // The memory worker charges the bot's ledger, so it shares the workspace
     // notifier: a memory charge refreshes the sidebar and the budget panel
     // exactly like a run charge.
@@ -16418,11 +16438,23 @@ async fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> Result<(),
             .is_some_and(|prepared| prepared.snapshot.inherited_global),
     };
     let memory_block = prepared_memory.and_then(|prepared| prepared.block);
+    // Resolve an expired snapshot before it decides anything: queueing a
+    // probe here used to happen after the gate, so the first search-enabled
+    // run after ten idle minutes was labelled "unavailable" and lost its
+    // search tools while the probe that fixed the cache helped only the next
+    // run.
+    if model_web_search && web_search_enabled {
+        state.refresh_readiness_if_expired().await;
+    }
     let readiness_snapshot = state.eggsearch_readiness.lock().await.clone();
     let readiness_now = now_ms();
     let search_readiness = readiness_snapshot.state(readiness_now).to_owned();
     let readiness_cache_age_ms = readiness_snapshot.cache_age_ms(readiness_now);
     if model_web_search && web_search_enabled {
+        // Keep the contract warm for later runs, and let a backend that comes
+        // up while the owner is working be noticed by the next run instead of
+        // only after the window expires. The refresh above never holds the
+        // mutex across the await, and this never blocks the run.
         state.queue_eggsearch_probe();
     }
     // Integration M016 (ADR-0037): readiness is a capability set, never a
@@ -41129,6 +41161,53 @@ most discoverable on one surface {largest_gap}",
         );
         // The master switch alone does not start a browser.
         assert!(!state.browser.is_busy());
+    }
+
+    /// Search readiness used to be read before anything refreshed it, so the
+    /// first search-enabled run after an idle window was denied web search and
+    /// the probe it queued could only help the next run.
+    #[tokio::test]
+    async fn a_run_probes_an_expired_readiness_snapshot_before_gating_search() {
+        let directory = tempfile::tempdir().unwrap();
+        let providers = ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .unwrap();
+        let store = Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let mut state = AppState::new("127.0.0.1:1", providers, store);
+        let now = now_ms();
+        {
+            let mut readiness = state.eggsearch_readiness.lock().await;
+            readiness.last_ok_at_ms = Some(now - web_search::READINESS_CACHE_TTL_MS - 1_000);
+            readiness.checked_at_ms = Some(now - web_search::READINESS_CACHE_TTL_MS - 1_000);
+            readiness.last_error = None;
+        }
+        assert_eq!(
+            state.eggsearch_readiness.lock().await.state(now),
+            "degraded",
+            "a stale success is not an unavailable backend"
+        );
+
+        // A dead endpoint fails the probe immediately; what matters is that
+        // the run asked before deciding, which is what `checked_at_ms` records.
+        state.eggsearch = Some(EggsearchClient::new("http://127.0.0.1:9/mcp").unwrap());
+        state.refresh_readiness_if_expired().await;
+        let readiness = state.eggsearch_readiness.lock().await.clone();
+        assert!(
+            !readiness.needs_probe(now_ms()),
+            "the expired contract was probed before the gate"
+        );
+        assert!(readiness.last_error.is_some());
+        assert_eq!(readiness.state(now_ms()), "degraded");
+
+        // A snapshot checked inside the window is not probed again.
+        let checked = readiness.checked_at_ms;
+        state.refresh_readiness_if_expired().await;
+        assert_eq!(
+            state.eggsearch_readiness.lock().await.checked_at_ms,
+            checked
+        );
     }
 
     /// Integration M014: browser defaults are enabled only when the owner has
