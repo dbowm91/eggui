@@ -16,6 +16,7 @@ vi.mock('./api', async importOriginal => {
 });
 
 import * as api from './api';
+import { toasts } from './toasts.svelte';
 import { app } from './app-state.svelte';
 import type { Conversation, ConversationDetail } from './api';
 
@@ -105,6 +106,26 @@ describe('composer drafts', () => {
     await app.selectConversation('c1');
 
     expect(app.messageDraft).toBe('Stored on the server.');
+  });
+
+  it('reports nothing when the chat is closed while it loads', async () => {
+    // The load outlives the chat: a route change closes the conversation while
+    // the stored draft is still in flight. The late result must not be read
+    // from the detail field, which is null by then.
+    let release!: (value: null) => void;
+    vi.mocked(api.getDraft).mockImplementation(() => new Promise<null>(resolve => { release = resolve; }));
+    toasts.clear();
+    app.selectedConversationId = 'c1';
+
+    const loading = app.selectConversation('c1');
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+
+    app.clearConversation();
+    release(null);
+    await loading;
+
+    expect(toasts.items.filter(item => item.kind === 'error')).toEqual([]);
+    expect(app.selectedConversationId).toBe('');
   });
 
   it('gives each conversation its own draft', async () => {

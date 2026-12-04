@@ -2497,19 +2497,26 @@ class AppState {
         fetchConversation(id),
         conversationWidgetSnapshots(id).catch(() => [])
       ]);
+      // A load outlives the chat it was started for: the owner can open another
+      // one while the history is in flight. A late result must not paint over
+      // the chat they are looking at.
+      if (this.selectedConversationId !== id) return;
       this.conversationDetail = detail;
       void this.loadEffectiveContext(id, detail.conversation.selected_branch_id);
       this.widgetSnapshots = sanitizeWidgetSnapshots(snapshots);
-      this.instructionsDraft = this.conversationDetail.conversation.instructions ?? '';
+      this.instructionsDraft = detail.conversation.instructions ?? '';
       this.webEvidence = await conversationEvidence(id).catch(() => []);
+      if (this.selectedConversationId !== id || !this.conversationDetail) return;
       void this.loadPendingQuestions(id);
       const savedDraft = await getDraft(id);
+      if (this.selectedConversationId !== id || !this.conversationDetail) return;
       // The owner's typing wins over the stored copy: the load can complete
       // after they start typing, and their text is not a draft to restore.
       if (savedDraft?.content && !ownerTyped && this.draftOwnerId !== id) {
         this.messageDraft = savedDraft.content;
       }
       const previousRun = await latestRun(id);
+      if (this.selectedConversationId !== id || !this.conversationDetail) return;
       if (previousRun) {
         this.selectedConnectionId = previousRun.model_connection_id;
         this.selectedModelId = previousRun.model_id;
@@ -2527,7 +2534,7 @@ class AppState {
           }
         }
       }
-      document.title = `${this.conversationDetail.conversation.title} · EggUI`;
+      document.title = `${detail.conversation.title} · EggUI`;
       void this.loadConversationList();
       await tick();
       // A pet's bubble points at one message, so the jump lands on that
@@ -3103,11 +3110,13 @@ class AppState {
       fetchConversation(id),
       conversationWidgetSnapshots(id).catch(() => [])
     ]);
+    if (this.selectedConversationId !== id) return;
     this.conversationDetail = detail;
     this.widgetSnapshots = sanitizeWidgetSnapshots(snapshots);
     await this.loadEffectiveContext(id, detail.conversation.selected_branch_id);
     this.webEvidence = await conversationEvidence(id).catch(() => this.webEvidence);
-    document.title = `${this.conversationDetail.conversation.title} · EggUI`;
+    if (this.selectedConversationId !== id || !this.conversationDetail) return;
+    document.title = `${detail.conversation.title} · EggUI`;
   }
 
   async searchHistory(event?: SubmitEvent) {
@@ -3824,10 +3833,14 @@ class AppState {
       this.runFinishedAt = null;
       this.effectiveContextRequest += 1;
       this.effectiveContext = null;
-      await selectBranch(this.selectedConversationId, branchId);
-      this.conversationDetail = await fetchConversation(this.selectedConversationId);
-      void this.loadEffectiveContext(this.selectedConversationId, this.conversationDetail.conversation.selected_branch_id);
-      const branchRun = await latestRun(this.selectedConversationId);
+      const id = this.selectedConversationId;
+      await selectBranch(id, branchId);
+      const detail = await fetchConversation(id);
+      if (this.selectedConversationId !== id) return;
+      this.conversationDetail = detail;
+      void this.loadEffectiveContext(id, detail.conversation.selected_branch_id);
+      const branchRun = await latestRun(id);
+      if (this.selectedConversationId !== id || !this.conversationDetail) return;
       if (branchRun) {
         this.activeRun = branchRun;
         this.selectedConnectionId = branchRun.model_connection_id;
