@@ -37,8 +37,6 @@
    * arrives then must not take the window away from them.
    */
   let following = $state(true);
-  /** The last place the owner was at, so a scroll up can be told apart. */
-  let lastScrollTop = 0;
   /** The turns that arrived while the owner was reading further up. */
   let waiting = $state(0);
   /** How many turns the window showed the last time it looked. */
@@ -77,11 +75,10 @@
     const element = scroller;
     if (element) {
       const distance = element.scrollHeight - element.scrollTop - element.clientHeight;
-      // Scrolling up is the owner reading: the window stops following the
-      // conversation there. Scrolling back to the end starts it again.
-      if (element.scrollTop < lastScrollTop) following = false;
-      else if (distance < 24) following = true;
-      lastScrollTop = element.scrollTop;
+      // The position decides, not the direction of the last movement: a
+      // window that is above the end is being read, and the turns that
+      // arrive there must wait. A window at the end follows them.
+      following = distance < 24;
     }
     scrolling = true;
     if (scrollTimer) clearTimeout(scrollTimer);
