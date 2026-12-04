@@ -404,13 +404,24 @@ test('the chat window shows the history of the bot and scrolls through it', asyn
   await page.goto(`/#/chat/${bot.conversation_id}`);
   await chooseModel(page, connection.name);
 
+  // The bubble that streams the answer in is also a `.message--assistant`, so
+  // counting it lets the loop move on before the answer is stored. The next
+  // click then lands while the send control has already turned into "Stop
+  // response" and cancels the run instead of sending the next question. Only
+  // settled answers count.
+  const answers = page.locator('.message.message--assistant:not(.streaming-message)');
+  const send = page.getByRole('button', { name: 'Send message', exact: true });
+  // Count from the settled history, not from whatever happens to be on screen
+  // while the page loads: a baseline sampled one message short makes every
+  // later wait pass on the message before it.
+  await expect(answers).toHaveCount(1);
   // A conversation with more turns than the window has room for.
   for (let index = 0; index < 6; index += 1) {
-    const answered = await page.locator('.message.message--assistant').count();
+    const answered = await answers.count();
     await page.locator('#message-draft').fill(`Question number ${index}`);
-    await page.getByRole('button', { name: 'Send message', exact: true }).click();
+    await send.click();
     // The bot answers before the next question is asked.
-    await expect(page.locator('.message.message--assistant')).toHaveCount(answered + 1, {
+    await expect(answers).toHaveCount(answered + 1, {
       timeout: 30_000
     });
   }
