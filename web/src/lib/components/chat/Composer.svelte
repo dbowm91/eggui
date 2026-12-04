@@ -22,6 +22,16 @@
   const mentionTools = $derived(mention ? filterTools(mention.query) : []);
   const contextTokens = $derived(formatTokens(app.contextTokens));
   const contextTokenLimit = $derived(formatTokens(app.contextTokenLimit));
+  // One control, two jobs: it stops the response that is running and it sends
+  // the message when nothing is running.
+  const sendControlLabel = $derived(
+    app.isGenerating
+      ? (app.stopping ? 'Stopping response' : 'Stop response')
+      : (app.editingMessageId ? 'Save edit and generate' : 'Send message')
+  );
+  const sendControlTitle = $derived(
+    app.isGenerating && app.stopping ? 'Stopping…' : sendControlLabel
+  );
   const documentAccept = 'text/plain,text/markdown,text/csv,text/tab-separated-values,application/json,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/octet-stream,.txt,.md,.markdown,.csv,.tsv,.json,.pdf,.docx,.xlsx,.pptx';
   const imageAccept = 'image/png,image/jpeg,image/gif,image/webp,.png,.jpg,.jpeg,.gif,.webp';
   const attachmentAccept = $derived(app.canAttachImages ? `${documentAccept},${imageAccept}` : documentAccept);
@@ -477,31 +487,27 @@
         </Tooltip.Root>
       </Tooltip.Provider>
     {/if}
-    {#if app.isGenerating}
-      <Button
-        variant="danger"
-        size="icon"
-        label={app.stopping ? 'Stopping response' : 'Stop response'}
-        title={app.stopping ? 'Stopping…' : 'Stop response'}
-        class="send-button"
-        onclick={() => void app.stopGeneration()}
-        disabled={app.stopping}
-      >
+    <!--
+      A swap between two buttons detaches the element under a click that is
+      already on its way, and the submission is lost with it. The same
+      element changes what it does instead.
+    -->
+    <Button
+      variant={app.isGenerating ? 'danger' : 'primary'}
+      type={app.isGenerating ? 'button' : 'submit'}
+      size="icon"
+      label={sendControlLabel}
+      title={sendControlTitle}
+      class="send-button"
+      onclick={app.isGenerating ? () => void app.stopGeneration() : undefined}
+      disabled={app.isGenerating ? app.stopping : !app.canSend}
+    >
+      {#if app.isGenerating}
         <CircleStop class="icon" aria-hidden="true" />
-      </Button>
-    {:else}
-      <Button
-        variant="primary"
-        type="submit"
-        size="icon"
-        label={app.editingMessageId ? 'Save edit and generate' : 'Send message'}
-        title={app.editingMessageId ? 'Save edit and generate' : 'Send message'}
-        class="send-button"
-        disabled={!app.canSend}
-      >
+      {:else}
         <ArrowUp class="icon" aria-hidden="true" />
-      </Button>
-    {/if}
+      {/if}
+    </Button>
   </div>
 
   {#if !app.connections.length}

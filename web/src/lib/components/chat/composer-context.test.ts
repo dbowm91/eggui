@@ -1,3 +1,4 @@
+import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { cleanup, render } from '@testing-library/svelte';
 import Composer from './Composer.svelte';
@@ -44,6 +45,26 @@ afterEach(() => {
   app.effectiveContext = null;
   app.activeRun = null;
   app.online = false;
+});
+
+describe('Composer send control', () => {
+  it('is the same control while a response runs', async () => {
+    // One control that changes what it does, not two controls that swap: a
+    // swap detaches the button under a click, and the submission is lost.
+    const { container } = render(Composer);
+    const idle = container.querySelector('.send-button');
+    expect(idle?.getAttribute('aria-label')).toBe('Send message');
+
+    app.activeRun = {
+      id: 'run-1', conversation_id: 'c1', branch_id: 'b1', parent_message_id: 'm-user',
+      model_connection_id: 'connection', model_id: 'model', status: 'streaming',
+      last_sequence: 0, partial_text: '', partial_reasoning: '', created_at_ms: 1, updated_at_ms: 1
+    } as unknown as NonNullable<typeof app.activeRun>;
+    await tick();
+
+    expect(container.querySelector('.send-button')?.getAttribute('aria-label')).toBe('Stop response');
+    expect(container.querySelector('.send-button')).toBe(idle);
+  });
 });
 
 describe('Composer effective context notice', () => {
