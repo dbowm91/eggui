@@ -185,7 +185,9 @@ test('A007 owner resolves capability requests, promotes and rejects quarantined 
     expect(root).toBeDefined();
     const rootBudget = await request.patch('/api/v1/agents/' + root!.id, {
       headers,
-      data: { slot_budget: 20, daily_token_budget: 200_000 }
+      // The root covers the 250,000-token delegation floor plus the child's
+       // budget.
+      data: { slot_budget: 20, daily_token_budget: 1_000_000 }
     });
     expect(rootBudget.ok(), await rootBudget.text()).toBe(true);
 
@@ -207,9 +209,13 @@ test('A007 owner resolves capability requests, promotes and rejects quarantined 
               title: childTitle,
               goal: 'Store two verified task facts in quarantined memory.',
               acceptance: 'Both facts are quarantined for owner review.',
-              tools: ['memory_remember'],
+              // No explicit tool list: the child inherits its own agent surface
+              // rather than being restricted to this run's set. A root with bot
+              // autonomy off holds only the proposal path, so naming
+              // memory_remember here would (correctly) be refused as wider than
+              // the parent; inherited, the child's quarantined write path stands.
               slot_budget: 0,
-              budget_tokens: 10_000,
+              budget_tokens: 600_000,
               deadline_ms: null,
               idempotency_key: 'a007-owner-queue-memory-seed'
             }

@@ -58,6 +58,29 @@ async function reset(request: APIRequestContext): Promise<void> {
 
 test.beforeEach(async ({ request }) => reset(request));
 
+// Coding M006 merged the agent entries onto shared provider-facing wires, so a
+// round offers `agent_lifecycle` and not the entry id the fixture calls. The
+// calls below keep the entry id: dispatch resolves one through its family.
+const WIRE_OF: Record<string, string> = {
+  delegate_agent: 'agent_lifecycle',
+  task_verify: 'agent_lifecycle',
+  read_task_result: 'agent_lifecycle',
+  ask_parent: 'agent_messages',
+  answer_agent: 'agent_messages',
+  report_parent: 'agent_messages',
+  request_capability: 'agent_capabilities',
+  grant_capability: 'agent_capabilities',
+  revoke_capability: 'agent_capabilities',
+  resolve_capability_request: 'agent_capabilities',
+  request_budget: 'agent_budget',
+  request_slots: 'agent_budget'
+};
+
+/** Whether this round offers the tool an entry id names. */
+function offered(toolNames: string[], id: string): boolean {
+  return toolNames.includes(WIRE_OF[id] ?? id);
+}
+
 function messageText(message: ChatMessage | undefined): string {
   if (typeof message?.content === 'string') return message.content;
   if (Array.isArray(message?.content)) {
@@ -136,16 +159,18 @@ function createCycleProvider(): Promise<{ baseUrl: string; close: () => Promise<
 
       // The owner's own turn: the root delegates the lead.
       if (userText.includes(ROOT_MARKER)) {
-        if (toolNames.includes('delegate_agent') && !turnTools.has('delegate_agent')) {
+        if (offered(toolNames, 'delegate_agent') && !turnTools.has('delegate_agent')) {
           await call('delegate_agent', {
             kind: 'lead',
             lifetime: 'persistent',
             title: LEAD_TITLE,
             goal: 'Run one bounded check through a producer and verify its result independently.',
             acceptance: 'The producer reports evidence and a validation result.',
-            tools: ['delegate_agent', 'task_verify', 'answer_agent'],
+            // A child can only grant what its parent holds, so the lead is given
+            // the protocol tools it must hand to the producer as well.
+            tools: ['delegate_agent', 'task_verify', 'answer_agent', 'ask_parent', 'report_parent'],
             slot_budget: 2,
-            budget_tokens: 40_000,
+            budget_tokens: 600_000,
             deadline_ms: null,
             idempotency_key: 'a004-browser-cycle-lead'
           });
@@ -170,7 +195,7 @@ function createCycleProvider(): Promise<{ baseUrl: string; close: () => Promise<
       // Tool availability cannot identify a role: a lead holds ask_parent and
       // report_parent too, because they are protocol tools its children need.
       if (userText.includes('Delegated task: ' + LEAD_TITLE)) {
-        if (toolNames.includes('delegate_agent') && !turnTools.has('delegate_agent')) {
+        if (offered(toolNames, 'delegate_agent') && !turnTools.has('delegate_agent')) {
           await call('delegate_agent', {
             kind: 'subagent',
             lifetime: 'persistent',
@@ -179,7 +204,7 @@ function createCycleProvider(): Promise<{ baseUrl: string; close: () => Promise<
             acceptance: 'The parent receives a structured report with evidence and a validation result.',
             tools: ['ask_parent', 'report_parent'],
             slot_budget: 0,
-            budget_tokens: 20_000,
+            budget_tokens: 300_000,
             deadline_ms: null,
             idempotency_key: 'a004-browser-cycle-producer'
           });
@@ -242,7 +267,7 @@ function createCycleProvider(): Promise<{ baseUrl: string; close: () => Promise<
       // arrives while the lead is still answering a question produces a single
       // brief carrying both lines. Matching the question first made the lead
       // answer again and never verify, which is what left the item in review.
-      if (userText.includes('Internal report from agent') && toolNames.includes('task_verify')) {
+      if (userText.includes('Internal report from agent') && offered(toolNames, 'task_verify')) {
         const itemId = userText.match(/, item\s+([^,)]+)\)/)?.[1]?.trim();
         if (itemId && !turnTools.has('task_verify')) {
           await call('task_verify', {
@@ -257,7 +282,7 @@ function createCycleProvider(): Promise<{ baseUrl: string; close: () => Promise<
       }
 
       // The lead answers its child's question.
-      if (userText.includes('Internal question from agent') && toolNames.includes('answer_agent')) {
+      if (userText.includes('Internal question from agent') && offered(toolNames, 'answer_agent')) {
         const messageId = userText.match(/\(message\s+([^,)]+)/)?.[1]?.trim();
         if (messageId && !turnTools.has('answer_agent')) {
           await call('answer_agent', {
@@ -347,7 +372,10 @@ test('A004 delegates through a lead, rejects twice independently, retries once, 
     // delegation copies the root's model binding onto every descendant.
     const configured = await request.patch('/api/v1/agents/' + root!.id, {
       headers,
-      data: { slot_budget: 6, daily_token_budget: 200_000, model_connection_id: connection.id, model_id: fixtureModel }
+      // Delegation keeps a 250,000-token floor for the parent and a floor plus
+       // the child's budget for the allowance, and the lead delegates in turn, so
+       // the root covers two floors and two budgets.
+      data: { slot_budget: 6, daily_token_budget: 1_000_000, model_connection_id: connection.id, model_id: fixtureModel }
     });
     expect(configured.ok(), await configured.text()).toBe(true);
 
