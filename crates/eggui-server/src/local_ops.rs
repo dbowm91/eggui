@@ -601,23 +601,47 @@ fn validate_staged(stage: &Path) -> Result<(), String> {
 /// generated research PDF or a coding deliverable) and a coding artifact.
 /// Space M001 adds a fourth: a page asset reference. A message-referenced
 /// attachment still appears once because the set is deduplicated.
+///
+/// The sources are read one table at a time, and only where the table is
+/// there. A backup or a restore reads a database this build may be newer
+/// than: an archive made before Space M001 has no `page_assets` table, and
+/// that must skip the source rather than fail the whole reference set.
 fn referenced_ids(connection: &Connection) -> Result<BTreeSet<String>, String> {
-    let mut statement = connection
-        .prepare(
-            "SELECT DISTINCT attachment_id FROM message_attachments \
-             UNION \
-             SELECT DISTINCT attachment_id FROM library_assets WHERE attachment_id IS NOT NULL \
-             UNION \
-             SELECT DISTINCT attachment_id FROM coding_artifacts WHERE attachment_id IS NOT NULL \
-             UNION \
-             SELECT DISTINCT attachment_id FROM page_assets WHERE attachment_id IS NOT NULL",
+    let mut ids = BTreeSet::new();
+    for table in [
+        "message_attachments",
+        "library_assets",
+        "coding_artifacts",
+        "page_assets",
+    ] {
+        if !table_exists(connection, table) {
+            continue;
+        }
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT DISTINCT attachment_id FROM {table} WHERE attachment_id IS NOT NULL"
+            ))
+            .map_err(|_| "Attachment references could not be read.")?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|_| "Attachment references could not be read.")?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "Attachment references could not be read.")?;
+        ids.extend(rows);
+    }
+    Ok(ids)
+}
+
+/// Whether the database carries a table. A backup or a restore can read a
+/// database from an older schema than this build expects.
+fn table_exists(connection: &Connection, table: &str) -> bool {
+    connection
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |_| Ok(()),
         )
-        .map_err(|_| "Attachment references could not be read.")?;
-    statement
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(|_| "Attachment references could not be read.")?
-        .collect::<Result<BTreeSet<_>, _>>()
-        .map_err(|_| "Attachment references could not be read.".into())
+        .is_ok()
 }
 
 fn validate_attachment(data_dir: &Path, id: &str) -> Result<(), String> {
@@ -829,6 +853,36 @@ mod tests {
         }
         rebuilt.finish().unwrap();
         rebuilt.into_inner().unwrap().finish().unwrap();
+    }
+
+    /// A backup or a restore reads a database this build may be newer than: an
+    /// archive made before Space M001 has no `page_assets` table. Reading the
+    /// attachment references must skip the absent source instead of failing,
+    /// so an older archive can still be read and restored.
+    #[test]
+    fn referenced_ids_reads_a_database_without_the_page_asset_table() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE message_attachments (attachment_id TEXT NOT NULL);
+                 CREATE TABLE library_assets (attachment_id TEXT);
+                 INSERT INTO message_attachments (attachment_id)
+                     VALUES ('11111111-1111-1111-1111-111111111111');
+                 INSERT INTO library_assets (attachment_id)
+                     VALUES ('22222222-2222-2222-2222-222222222222');
+                 INSERT INTO library_assets (attachment_id) VALUES (NULL);",
+            )
+            .unwrap();
+
+        let ids = referenced_ids(&connection).unwrap();
+
+        assert_eq!(
+            ids,
+            BTreeSet::from([
+                "11111111-1111-1111-1111-111111111111".to_owned(),
+                "22222222-2222-2222-2222-222222222222".to_owned(),
+            ])
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

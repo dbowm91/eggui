@@ -66,7 +66,8 @@ The following final-tree command results are transcribed from the verified closu
 | `cargo clippy -p eggui-store -p eggui-server --all-targets --offline -- -D warnings` | exit 0 |
 | `cargo test --offline -p eggui-core` | 23 passed, 0 failed |
 | `cargo test --offline -p eggui-store` | 377 passed, 0 failed (186.09s) |
-| `cargo test -p eggui-server --offline` | 1112 passed, 1 failed, 10 ignored (405.21s). The one failure is memory_eval::long_horizon::long_horizon_standard, the load-sensitive timing test (278.15s against its 120s limit); run alone it passes in 36.63s. |
+| `cargo test -p eggui-server --offline` | 1112 passed, 2 failed, 10 ignored (527.16s). Both failures are load-sensitive timeouts that pass on their own: the plugin run test in 0.86s and memory_eval::long_horizon::long_horizon_standard, the timing test, in 42.55s. |
+| `cargo test -p eggui-server --offline local_ops` | 11 passed, 0 failed |
 | `cargo run -p eggui-core --bin client-api-schema` | exit 0 (the schema was regenerated after the page-asset DTO change) |
 | `npm --prefix web run generate:client-api-types` | exit 0 |
 | `npm --prefix web run check:client-api-types` | exit 0 |
@@ -88,6 +89,8 @@ The following final-tree command results are transcribed from the verified closu
 9. The M001 browser spec now finds archived tree rows by page id because an archived row carries an `Archived` badge in its accessible name.
 10. The editor is disabled during page creation so transitional typing cannot land on the page about to be replaced, and the route effect no longer reopens the previous page mid-create.
 11. The sidebar entry is labelled **Pages**. ADR-0040 decision 1 and this plan's section 5.4 named the single left-hand row 'Space'. By owner direction on 2026-12-06 the row reads 'Pages', because the owner opens the Pages view first and expected the entry to say so. The row still navigates to `#/space/pages`, the page heading, the route and the API keep the word Space, and the two views remain the Pages and Files tabs inside the page. ADR-0040 carries a dated annotation rather than a rewrite. No schema, route or test changed: the browser gate navigates to `#/space/pages` directly, so the label is presentation only. The gate was re-run on the renamed tree and passed 13 of 13 again.
+
+12. The attachment-reference read in `crates/eggui-server/src/local_ops.rs` no longer unions the page, Library and coding sources in one statement. It reads each source table the database actually has, because Space M001's `page_assets` source does not exist in a database older than schema 64: the first form made `eggui backup` and `eggui restore` fail on an older database, and a restore of an archive made before Space M001 was refused with "Attachment references could not be read." `referenced_ids_reads_a_database_without_the_page_asset_table` covers it, and `eggui backup` on a schema-63 database now succeeds where it failed before.
 
 ## Known risks and limits
 
