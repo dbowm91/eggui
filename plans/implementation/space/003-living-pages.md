@@ -1,6 +1,6 @@
 # Space M003 - Living pages
 
-Status: **implemented** (2026-12-06) - schema 66, on top of [M002](002-agent-authorship-and-page-chat.md).
+Status: **closed** (2026-12-06) - schema 66, on top of [M002](002-agent-authorship-and-page-chat.md), which closed first. Evidence and deviations: [closure record](../../closure/space/003-status.md); the browser gate named in that record passed on 2026-12-06 (all three refresh gates green on Chromium).
 
 Repository baseline: `5462508` for the planning baseline; implementation starts from the M002 closure commit at schema 65. Do not stage, rewrite or revert unrelated owner work.
 

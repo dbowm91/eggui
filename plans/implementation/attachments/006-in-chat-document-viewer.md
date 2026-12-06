@@ -1,6 +1,6 @@
 # Attachments M006 — In-chat PDF and Markdown viewing
 
-Status: **implemented** (2026-12-05) — no schema and no portable-export change. [ADR-0041](../../adrs/ADR-0041-inline-document-viewing.md) accepted on 2026-12-05 by owner direction. ADR-0014 stores Office containers as `application/octet-stream` and states they are never served inline, and the registry treated in-app PDF preview as future-only before this plan; the ADR reverses the forced-download rule for PDF and Markdown only.
+Status: **closed** (2026-12-06) — no schema and no portable-export change. Evidence and deviations: [closure record](../../closure/attachments/006-status.md); the browser gate named in that record passed on 2026-12-06 (all six viewer gates green on Chromium). [ADR-0041](../../adrs/ADR-0041-inline-document-viewing.md) accepted on 2026-12-05 by owner direction. ADR-0014 stores Office containers as `application/octet-stream` and states they are never served inline, and the registry treated in-app PDF preview as future-only before this plan; the ADR reverses the forced-download rule for PDF and Markdown only.
 
 Repository baseline: `5462508` (schema 63). The only working-tree changes are uncommitted planning documents (ADR-0040, the Space line, this plan); no implementation code is modified. Preserve Attachments M001–M005, the extraction pipeline, the read-only file tools, the download route, the Library and every existing route.
 

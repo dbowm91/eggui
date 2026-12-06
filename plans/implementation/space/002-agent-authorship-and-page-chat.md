@@ -1,6 +1,6 @@
 # Space M002 - Agent authorship and page chat
 
-Status: **implemented** (2026-12-05) - schema 65, portable format 13, on top of [M001](001-pages-core-and-the-space-surface.md).
+Status: **closed** (2026-12-06) - schema 65, portable format 13, on top of [M001](001-pages-core-and-the-space-surface.md). Evidence and deviations: [closure record](../../closure/space/002-status.md); the browser gate named in that record passed on 2026-12-06 (both page-chat gates green on Chromium).
 
 Repository baseline: `5462508` for the planning baseline; implementation starts from the M001 closure commit at schema 64. Do not stage, rewrite or revert unrelated owner work.
 

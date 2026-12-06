@@ -1,6 +1,6 @@
 # Space M001 - Pages core and the Space surface
 
-Status: **implemented** (2026-12-05) - schema 64, portable format 12. [ADR-0040](../../adrs/ADR-0040-space-pages-and-the-library-home.md) is accepted (2026-12-05) and Library M001 is closed, so both hard dependencies held.
+Status: **closed** (2026-12-06) - schema 64, portable format 12. [ADR-0040](../../adrs/ADR-0040-space-pages-and-the-library-home.md) is accepted (2026-12-05) and Library M001 is closed, so both hard dependencies held. Evidence and deviations: [closure record](../../closure/space/001-status.md); the browser gate named in that record passed on 2026-12-06 (both viewport gates green on Chromium).
 
 Repository baseline: `5462508` on `feat/reconcile-agent-web-memory-20261122`, schema 63, clean tree. Do not stage, rewrite or revert unrelated owner work.
 
