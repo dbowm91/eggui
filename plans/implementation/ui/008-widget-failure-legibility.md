@@ -1,6 +1,6 @@
 # In-chat UI M008 - Widget failure legibility
 
-Status: **ready** (2026-12-06). Corrective to [M002](002-native-widget-catalog.md) and to the failure path [M007](007-widget-data-feedback.md) touched: a widget whose JSONL has one bad line renders a card that names the consequence and discards the cause. No code has been written. Promoted from `proposed` after an evidence review the same day corrected the payload size, established that the error list is unbounded, and found that `insertWidgetText` does not enforce the 4 KiB draft bound the plan had assumed.
+Status: **closed** (2026-12-06). Corrective to [M002](002-native-widget-catalog.md) and to the failure path [M007](007-widget-data-feedback.md) touched: a widget whose JSONL has one bad line rendered a card that named the consequence and discarded the cause. Implemented at `4e2d57e` and `4147f31`; see the [closure record](../../closure/ui/008-status.md). Promoted from `proposed` after an evidence review the same day corrected the payload size, established that the error list is unbounded, and found that `insertWidgetText` does not enforce the 4 KiB draft bound the plan had assumed.
 
 Repository baseline: `dee154c` (branch `feat/reconcile-agent-web-memory-20261122`, clean tree on 2026-12-06). Do not stage, rewrite or revert unrelated owner work.
 

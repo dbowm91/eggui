@@ -1,6 +1,6 @@
 # Space pages
 
-Space is the owner-facing home for Pages and Files. This document records the page design in [ADR-0040](../plans/adrs/ADR-0040-space-pages-and-the-library-home.md) and [M001](../plans/implementation/space/001-pages-core-and-the-space-surface.md), [M002](../plans/implementation/space/002-agent-authorship-and-page-chat.md) and [M003](../plans/implementation/space/003-living-pages.md); see the [Space roadmap](../plans/subsystems/space-roadmap.md).
+Space is the owner-facing home for Pages and Files. This document records the page design in [ADR-0040](../plans/adrs/ADR-0040-space-pages-and-the-library-home.md) and [M001](../plans/implementation/space/001-pages-core-and-the-space-surface.md), [M002](../plans/implementation/space/002-agent-authorship-and-page-chat.md), [M003](../plans/implementation/space/003-living-pages.md) and [M004](../plans/implementation/space/004-pages-reachable-from-chat.md); see the [Space roadmap](../plans/subsystems/space-roadmap.md).
 
 ## Page model
 
@@ -28,7 +28,7 @@ The legacy `#/library?asset=<id>` URL opens Space Files with that asset focused.
 
 ## Agent tools and page chat (M002)
 
-Six catalog entries share one provider-facing `page` wire. In M002 they are available on `CHAT`, not `SCHEDULED`:
+Seven catalog entries share one provider-facing `page` wire. In M002 six of them are available on `CHAT`, not `SCHEDULED`; M003 adds the seventh, `page_propose_revision`, which is `SCHEDULED`-only:
 
 | Action | Per-call limit and behavior |
 |---|---|
@@ -44,6 +44,14 @@ Per run, the page family is limited to 12 calls, 96 KiB read, 32 KiB written and
 A stale tool write returns a JSON error with `error`, `current_revision`, `current_body_sha256` and an instruction to re-read; it never includes the current body. The web editor keeps the user's draft and shows a conflict banner.
 
 A page chat is an ordinary page-scoped conversation (`conversations.page_id`), not a second conversation store. Its summary carries `{ id, title, created_at_ms, updated_at_ms }`.
+
+## Reaching Pages from a chat (M004)
+
+All seven page entries are `ToolTier::Discoverable`, so a run never starts with the `page` wire. M004 makes the category nameable without changing any tier: when the resolved tool set holds `page_create`, the owner-chat context carries one bounded system fragment (187 bytes) that says Pages are Markdown documents owned by the workspace and names the exact discovery call, `tool_search` with `{"ids":["page"]}`. The fragment is gated on the resolved set and never on the `model_ui` setting, so a run with widgets off still carries it and a run without the page wire carries nothing. It is a capability sentence: no page body, no conversation text and no owner content enters a system prompt.
+
+The owner also has a deterministic path that needs no model at all. An assistant message gains a **Save as page** action that builds the body with the same text Copy uses (a chart or `ui` fence becomes its summary, never raw JSON), truncates the title to 160 characters, and posts `CreatePageInput { title, body_md }` to `POST /api/v1/pages`. The server builds the page id and path; the client never sends one. The action is disabled while a create is in flight and while the page tree is loading, refuses an empty body, and reports a typed failure without replacing the message. On success the message shows the created title, its revision and a `#/space/pages/<id>` link.
+
+`page_create` itself returns the created page's `path` (its ancestor chain) and `url` (`#/space/pages/<id>`, percent-encoded), so a model that creates a page can point the owner at it. The URL is a route, never an absolute origin: the app is local-first and its port is not fixed.
 
 ## Page context boundary
 

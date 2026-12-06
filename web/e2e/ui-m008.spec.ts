@@ -107,7 +107,12 @@ for (const viewport of [
       const severe = axe.violations.filter(item => item.impact === 'serious' || item.impact === 'critical');
       expect(severe.map(item => ({ id: item.id, impact: item.impact, nodes: item.nodes.length }))).toEqual([]);
 
-      await card.getByRole('button', { name: 'Ask the model to fix this widget' }).click();
+      // The repair action is a real button: it takes focus and activates from
+      // the keyboard, and it only fills the composer.
+      const repair = card.getByRole('button', { name: 'Ask the model to fix this widget' });
+      await repair.focus();
+      await expect(repair).toBeFocused();
+      await page.keyboard.press('Enter');
       await expect(page.locator('#message-draft')).toHaveValue(/Widget line 2 is not valid JSON\./);
       await expect(page.locator('#message-draft')).toHaveValue(/Please resend the ui fence with valid JSON\./);
       await expect(page.locator('.streaming-message')).toHaveCount(0);

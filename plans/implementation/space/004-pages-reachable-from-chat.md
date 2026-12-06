@@ -1,6 +1,6 @@
 # Space M004 - Pages reachable from chat
 
-Status: **ready** (2026-12-06). Corrective to [M002](002-agent-authorship-and-page-chat.md): the page tools work and a model asked directly will use them, but an ordinary "turn this into a page" request does not reach Pages at all. No code has been written. Promoted from `proposed` after an evidence review the same day corrected the page-entry count (seven, not six), two line references, and the channel the hint belongs in; both hard dependencies are closed.
+Status: **closed** (2026-12-06). Corrective to [M002](002-agent-authorship-and-page-chat.md): the page tools work and a model asked directly will use them, but an ordinary "turn this into a page" request did not reach Pages at all. Implemented at `98e6c78`, `9fe4b0f` and `4147f31`; see the [closure record](../../closure/space/004-status.md). Promoted from `proposed` after an evidence review the same day corrected the page-entry count (seven, not six), two line references, and the channel the hint belongs in; both hard dependencies are closed.
 
 Repository baseline: `dee154c` (branch `feat/reconcile-agent-web-memory-20261122`, clean tree on 2026-12-06). Do not stage, rewrite or revert unrelated owner work.
 
