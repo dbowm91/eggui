@@ -1,11 +1,13 @@
 <script lang="ts">
   import { DropdownMenu } from 'bits-ui';
-  import { Copy, Download, Ellipsis, GitBranch, Info, Pencil, RotateCcw, Volume2 } from '@lucide/svelte';
+  import { Copy, Download, Ellipsis, FilePlus2, GitBranch, Info, Pencil, RotateCcw, Volume2 } from '@lucide/svelte';
   import type { Message } from '../../api';
   import { app } from '../../app-state.svelte';
+  import { createPage, type Page } from '../../space-api';
   import { downloadUrl, viewerModeFor } from '../../document-viewer';
   import { formatAbsoluteTimestamp } from '../../format';
   import { toasts } from '../../toasts.svelte';
+  import { createSaveAsPageAction, pageRouteHref } from './save-as-page';
   import { hasDeepResearchMention, withoutDeepResearchMention } from '../../tools';
   import { DEFAULT_WIDGET_HEIGHT } from '../../plugins';
   import LazyMount from './LazyMount.svelte';
@@ -61,6 +63,27 @@
   })());
   const roleLabel = $derived(message.role === 'assistant' ? 'Assistant message' : message.role === 'user' ? 'User message' : message.role);
   const timestamp = $derived(formatAbsoluteTimestamp(message.created_at_ms));
+
+  let savePagePending = $state(false);
+  let savedPage = $state<Page | null>(null);
+  const saveAsPageAction = createSaveAsPageAction(createPage, pending => {
+    savePagePending = pending;
+  });
+
+  async function saveMessageAsPage() {
+    const result = await saveAsPageAction({
+      body: app.messageCopyText(content, branchAttachments),
+      conversationTitle: app.currentConversation?.title || app.conversationDetail?.conversation.title
+    });
+    if (result.status === 'created') {
+      savedPage = result.page;
+    } else if (result.status === 'empty') {
+      toasts.error('Cannot save an empty response as a page.');
+    } else if (result.status === 'failed') {
+      const detail = result.error instanceof Error ? result.error.message.trim() : '';
+      toasts.error(detail ? `Could not save page: ${detail}` : 'Could not save page.');
+    }
+  }
 </script>
 
 <article
@@ -143,6 +166,17 @@
         {/if}
       </section>
     {/if}
+    {#if isAssistant && savedPage}
+      <section class="message-notice" aria-label="Page saved in Pages">
+        <p class="message-notice-title">
+          <span class="message-notice-icon"><FilePlus2 class="icon-sm" aria-hidden="true" /></span>
+          Page saved in Pages
+        </p>
+        <p class="message-notice-text" dir="auto">
+          <a href={pageRouteHref(savedPage.id)}>{savedPage.title}</a> · Revision {savedPage.revision}. This page is in Pages.
+        </p>
+      </section>
+    {/if}
     {#if attachments.length}
       <div class="message-attachments">
         {#each attachments as attachment (attachment.attachment_id)}
@@ -192,6 +226,17 @@
         onclick={() => void app.copyMessage(app.messageCopyText(content, branchAttachments))}
       >
         <Copy class="icon-sm" aria-hidden="true" />
+      </button>
+      <button
+        class="btn btn--ghost btn--sm"
+        type="button"
+        aria-label="Save as page"
+        title="Save as page"
+        disabled={savePagePending}
+        onclick={() => void saveMessageAsPage()}
+      >
+        <FilePlus2 class="icon-sm" aria-hidden="true" />
+        Save as page
       </button>
       <button
         class="btn btn--ghost btn--icon btn--sm"
