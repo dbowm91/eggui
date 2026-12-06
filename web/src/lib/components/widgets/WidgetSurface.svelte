@@ -21,6 +21,53 @@
   } = $props();
 
   const parsed = $derived(parseA2UI(raw));
+  const repairErrors = $derived(parsed.errors.map(truncateWidgetError));
+
+  const MAX_DISPLAYED_ERRORS = 3;
+  const MAX_ERROR_CHARACTERS = 240;
+  const MAX_ERROR_MESSAGE_BYTES = 1024;
+
+  function truncateWidgetError(error: string): string {
+    return Array.from(error).slice(0, MAX_ERROR_CHARACTERS).join('');
+  }
+
+  /** UTF-8 byte cap that never splits a code point. */
+  function truncateUtf8(value: string, limit: number): string {
+    if (typeof TextEncoder === 'undefined') return value.slice(0, limit);
+    const encoder = new TextEncoder();
+    if (encoder.encode(value).byteLength <= limit) return value;
+    let result = '';
+    let bytes = 0;
+    for (const character of Array.from(value)) {
+      const size = encoder.encode(character).byteLength;
+      if (bytes + size > limit) break;
+      result += character;
+      bytes += size;
+    }
+    return result;
+  }
+
+  function errorMessage(errors: string[]): string {
+    const leading = errors.slice(0, MAX_DISPLAYED_ERRORS).map(truncateWidgetError).join(' ');
+    return truncateUtf8(leading, MAX_ERROR_MESSAGE_BYTES);
+  }
+
+  function failureTitle(componentCount: number, errors: string[]): string {
+    if (errors.length) return 'Widget could not be parsed';
+    return componentCount === 0 ? 'Empty widget surface' : 'Widget unavailable';
+  }
+
+  function failureMessage(surfaceFatal: string | null, componentCount: number, errors: string[]): string {
+    const cause = errorMessage(errors);
+    if (cause) return cause;
+    if (componentCount === 0) return 'This surface declared no components.';
+    return surfaceFatal || 'This widget could not be read.';
+  }
+
+  function secondaryFailureMessage(surfaceFatal: string | null, errors: string[]): string {
+    if (!surfaceFatal || !errors.length) return '';
+    return errors.some(error => error.includes(surfaceFatal)) ? '' : surfaceFatal;
+  }
 
   function dispatch(action: WidgetAction | null, model: JsonValue, event: MouseEvent): string | null {
     if (!action) return 'This button has no action.';
@@ -43,19 +90,26 @@
 
 {#if parsed.surfaces.length === 0}
   <WidgetErrorCard
-    title="Widget unavailable"
-    message={parsed.errors.join(' ') || 'This widget could not be read.'}
+    title={failureTitle(0, parsed.errors)}
+    message={errorMessage(parsed.errors) || 'This widget could not be read.'}
+    errors={repairErrors}
     {raw}
   />
 {:else}
   {#each parsed.surfaces as surface (surface.surfaceId)}
-    {#if surface.unsupportedCatalog}
+    {#if surface.unsupportedCatalog && surface.componentOrder.length > 0}
       <div class="widget-unsupported" role="group" aria-label="Unsupported catalog">
         <span class="widget-kicker">Interactive widget</span>
         <p>Unsupported catalog <code>{surface.catalogId}</code>.</p>
       </div>
-    {:else if surface.fatal}
-      <WidgetErrorCard title="Widget unavailable" message={surface.fatal} {raw} />
+    {:else if surface.fatal || surface.componentOrder.length === 0}
+      <WidgetErrorCard
+        title={failureTitle(surface.componentOrder.length, parsed.errors)}
+        message={failureMessage(surface.fatal, surface.componentOrder.length, parsed.errors)}
+        secondaryMessage={secondaryFailureMessage(surface.fatal, parsed.errors)}
+        errors={repairErrors}
+        {raw}
+      />
     {:else}
       <svelte:boundary>
         <WidgetSurfaceView

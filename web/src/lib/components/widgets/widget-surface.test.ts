@@ -7,6 +7,12 @@ import { parseA2UI } from '../../widgets/a2ui';
 import { app } from '../../app-state.svelte';
 import { confirmDialog } from '../../confirm.svelte';
 import type { Conversation } from '../../api';
+import { readFileSync } from 'node:fs';
+
+const failingPayload = readFileSync(
+  process.cwd() + '/src/lib/components/widgets/fixtures/ui-m008-failing-payload.jsonl',
+  'utf8'
+).trim();
 
 const conversation: Conversation = {
   id: 'conv-widget',
@@ -35,6 +41,21 @@ afterEach(() => {
   app.messageDraft = '';
   vi.restoreAllMocks();
 });
+
+function emptySurface(): string {
+  return JSON.stringify({
+    version: '1.0',
+    createSurface: { surfaceId: 'empty', catalogId: 'eggui.native/1' }
+  });
+}
+
+function duplicateSurfaceErrors(count: number): string {
+  const line = JSON.stringify({
+    version: '1.0',
+    createSurface: { surfaceId: '💡'.repeat(100), catalogId: 'eggui.native/1' }
+  });
+  return Array.from({ length: count }, () => line).join('\n');
+}
 
 function widget(components: unknown[], dataModel: Record<string, unknown> = {}): string {
   return [
@@ -240,7 +261,7 @@ describe('WidgetSurface catalog rendering', () => {
 
     const bad = render(WidgetSurface, { props: { raw: 'not a widget line' } });
     expect(bad.container.querySelector('.widget-error')).not.toBeNull();
-    expect(bad.container.textContent).toContain('Widget unavailable');
+    expect(bad.container.textContent).toContain('Widget could not be parsed');
     expect(bad.container.querySelector('details')).not.toBeNull();
   });
 
@@ -294,7 +315,7 @@ describe('WidgetSurface catalog rendering', () => {
   it('renders an unsupported catalog without raw JSON', () => {
     const raw = JSON.stringify({
       version: '1.0',
-      createSurface: { surfaceId: 's1', catalogId: 'other.catalog/9' }
+      createSurface: { surfaceId: 's1', catalogId: 'other.catalog/9', components: [{ id: 'root', component: 'Text', text: 'Unsupported' }] }
     });
     const { container } = render(WidgetSurface, { props: { raw } });
     expect(container.textContent).toContain('Unsupported catalog');
@@ -483,5 +504,100 @@ describe('WidgetSurface catalog rendering', () => {
     const { container } = render(WidgetSurface, { props: { raw } });
     expect((container.querySelector('.widget-text')?.textContent ?? '').length).toBeLessThanOrEqual(8 * 1024);
     expect(container.querySelector('a')).toBeNull();
+  });
+
+  it('replays the stored 2026-12-06 payload with the parse cause before the fatal symptom', () => {
+    const { container } = render(WidgetSurface, { props: { raw: failingPayload } });
+    const card = container.querySelector('.widget-error');
+    const message = card?.querySelector('.widget-error-message')?.textContent ?? '';
+
+    expect(card?.querySelector('.widget-error-title')?.textContent).toBe('Widget could not be parsed');
+    expect(message.startsWith('Widget line 2 is not valid JSON.')).toBe(true);
+    expect(message).not.toContain('This surface has no components.');
+    expect(card?.querySelector('.widget-note')?.textContent).toBe('This surface has no components.');
+
+    const repaired = parseA2UI(failingPayload.replace('] Laguna}', ']}'));
+    expect(repaired.errors).toEqual([]);
+    expect(repaired.surfaces[0].componentOrder).toHaveLength(20);
+    expect(repaired.surfaces[0].fatal).toBeNull();
+  });
+
+  it('reports a genuinely empty surface without attributing it to a line or rendering a widget', () => {
+    const { container, queryByRole } = render(WidgetSurface, { props: { raw: emptySurface() } });
+    const card = container.querySelector('.widget-error');
+
+    expect(container.querySelector('.widget-surface')).toBeNull();
+    expect(card?.querySelector('.widget-error-title')?.textContent).toBe('Empty widget surface');
+    expect(card?.querySelector('.widget-error-message')?.textContent).toBe('This surface declared no components.');
+    expect(card?.textContent).not.toContain('line ');
+    expect(queryByRole('button', { name: 'Ask the model to fix this widget' })).toBeNull();
+  });
+
+  it('keeps bounded parse errors visible when no surface was created', () => {
+    const raw = Array.from({ length: 40 }, (_, index) => '{"bad": ' + index).join('\n');
+    const { container } = render(WidgetSurface, { props: { raw } });
+    const message = container.querySelector('.widget-error-message')?.textContent ?? '';
+    const messageBytes = new TextEncoder().encode(message).byteLength;
+
+    expect(container.querySelectorAll('.widget-surface')).toHaveLength(0);
+    expect(message).toContain('Widget line 1 is not valid JSON.');
+    expect(message).toContain('Widget line 3 is not valid JSON.');
+    expect(message).not.toContain('Widget line 4 is not valid JSON.');
+    expect(messageBytes).toBeLessThanOrEqual(1024);
+  });
+
+  it('bounds the displayed text for many long parse errors to 1 KiB', () => {
+    const { container } = render(WidgetSurface, { props: { raw: duplicateSurfaceErrors(30) } });
+    const message = container.querySelector('.widget-error-message')?.textContent ?? '';
+    const messageBytes = new TextEncoder().encode(message).byteLength;
+
+    expect(message).toContain('Widget line 2 creates surface');
+    expect(message).not.toContain('Widget line 5 creates surface');
+    expect(messageBytes).toBeLessThanOrEqual(1024);
+  });
+
+  it('renders a valid surface with its existing widget frame and no error note', () => {
+    const { container } = render(WidgetSurface, {
+      props: { raw: widget([{ id: 'root', component: 'Text', text: 'Valid dashboard' }]) }
+    });
+
+    expect(container.querySelector('.widget-surface')).not.toBeNull();
+    expect(container.querySelector('.widget-error')).toBeNull();
+    expect(container.querySelector('.widget-note')).toBeNull();
+    expect(container.textContent).toContain('Valid dashboard');
+  });
+
+  it('quotes the recorded parse error in the repair draft', async () => {
+    prepareApp();
+    const { getByRole } = render(WidgetSurface, { props: { raw: failingPayload } });
+
+    await fireEvent.click(getByRole('button', { name: 'Ask the model to fix this widget' }));
+    expect(app.messageDraft).toContain('Widget line 2 is not valid JSON.');
+    expect(app.messageDraft).toContain('Please resend the ui fence with valid JSON.');
+  });
+
+  it('caps repair drafts at 4 KiB when every error is long', async () => {
+    prepareApp();
+    const { getByRole } = render(WidgetSurface, { props: { raw: duplicateSurfaceErrors(30) } });
+
+    await fireEvent.click(getByRole('button', { name: 'Ask the model to fix this widget' }));
+    const draft = app.messageDraft;
+    const draftBytes = new TextEncoder().encode(draft).byteLength;
+
+    expect(draft).toContain('Widget line 2 creates surface');
+    expect(draft).toContain('Please resend the ui fence with valid JSON.');
+    expect(draftBytes).toBeGreaterThan(3500);
+    expect(draftBytes).toBeLessThanOrEqual(4 * 1024);
+  });
+
+  it('does not send or start a run when the repair action is clicked', async () => {
+    prepareApp();
+    const sendSpy = vi.spyOn(app, 'sendMessage').mockResolvedValue(undefined);
+    const { getByRole } = render(WidgetSurface, { props: { raw: failingPayload } });
+
+    await fireEvent.click(getByRole('button', { name: 'Ask the model to fix this widget' }));
+    expect(app.messageDraft).toContain('Widget line 2 is not valid JSON.');
+    expect(sendSpy).not.toHaveBeenCalled();
+    expect(app.activeRun).toBeNull();
   });
 });
