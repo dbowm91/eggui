@@ -79,7 +79,7 @@ Measured sizes: the bounded error message is **1,021 bytes** and the bounded rep
 | `npm --prefix web run build` | exit 0 |
 | `npx playwright test e2e/space-m004.spec.ts e2e/ui-m008.spec.ts --reporter=line` | 4 passed |
 
-No Rust change was made by this milestone, so no cargo gate applies to it.
+No Rust change was made by this milestone, so no cargo gate applies to it. The repository's `cargo test -p eggui-server` reports the same load-sensitive failures with or without this milestone's changes; the baseline commit `dee154c` reproduces the same three, and each passes in isolation.
 
 ## Deviations and interpretations
 
