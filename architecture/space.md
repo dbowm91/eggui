@@ -22,6 +22,8 @@ Portable format 12 carries pages, retained revisions and page-asset references. 
 
 The Space route has Pages and Files views: `#/space/pages` (including `#/space/pages/<id>`) and `#/space/files` (including `?asset=<id>`). Pages has a tree, a Markdown editor with a rendered preview through the existing sanitized message renderer, and a details panel for revisions and attached assets. Files reuses the Library view.
 
+The sidebar carries one row for the section, labelled **Pages** (owner direction, 2026-12-06, annotated on [ADR-0040](../plans/adrs/ADR-0040-space-pages-and-the-library-home.md) decision 1). It opens `#/space/pages`; the page heading, the route and the API keep the word Space.
+
 The legacy `#/library?asset=<id>` URL opens Space Files with that asset focused. The client preserves the query and rewrites the hash once with `history.replaceState`, so the Back button does not bounce to the legacy URL.
 
 ## Agent tools and page chat (M002)

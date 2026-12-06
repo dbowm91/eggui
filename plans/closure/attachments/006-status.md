@@ -50,12 +50,12 @@ Screenshots: `m006-pdf-panel.png`, `m006-pdf-page-two.png`, `m006-markdown-panel
 
 | Spec | Test | Result |
 | --- | --- | --- |
-| `e2e/attachments-m006.spec.ts:94` | PDF and Markdown open in chat while downloads and Office fallback remain available | passed (1.4s) |
-| `e2e/attachments-m006.spec.ts:138` | the view route answers the disposition, framing and status matrix | passed (837ms) |
-| `e2e/attachments-m006.spec.ts:195` | a download returns the uploaded bytes unchanged | passed (23ms) |
-| `e2e/attachments-m006.spec.ts:205` | the Markdown panel drops relative resources and keeps external links safe | passed (753ms) |
-| `e2e/attachments-m006.spec.ts:251` | a Markdown file over 2 MiB opens in the too-large state and still downloads | passed (1.9s) |
-| `e2e/attachments-m006.spec.ts:271` | the shell refuses to be framed while the view route is framable | passed (375ms) |
+| `e2e/attachments-m006.spec.ts:94` | PDF and Markdown open in chat while downloads and Office fallback remain available | passed (1.5s) |
+| `e2e/attachments-m006.spec.ts:138` | the view route answers the disposition, framing and status matrix | passed (906ms) |
+| `e2e/attachments-m006.spec.ts:195` | a download returns the uploaded bytes unchanged | passed (27ms) |
+| `e2e/attachments-m006.spec.ts:205` | the Markdown panel drops relative resources and keeps external links safe | passed (869ms) |
+| `e2e/attachments-m006.spec.ts:251` | a Markdown file over 2 MiB opens in the too-large state and still downloads | passed (1.8s) |
+| `e2e/attachments-m006.spec.ts:271` | the shell refuses to be framed while the view route is framable | passed (400ms) |
 
 Only Chromium was run (`chromium-1223`, `chromium-1248`, `chromium-1254`, `chromium_headless_shell`). Firefox and WebKit were NOT run.
 
@@ -74,7 +74,7 @@ Only Chromium was run (`chromium-1223`, `chromium-1248`, `chromium-1254`, `chrom
 | `npx svelte-check --tsconfig ./tsconfig.json` | 0 errors, 0 warnings |
 | `npm --prefix web run test` | 122 files, 1160 tests passed, exit 0. |
 | `npm --prefix web run build` | exit 0 |
-| `cd web && EGGUI_E2E_PORT=4283 EGGUI_MOCK_PROVIDER_PORT=4284 EGGUI_WIDGET_PORT=4285 EGGUI_FIXTURE_PLUGIN_PORT=4286 EGGUI_E2E_CONFIG_DIR=target/e2e-config-gate EGGUI_E2E_DATA_DIR=target/e2e-data-gate npx playwright test e2e/attachments-m006.spec.ts e2e/space-m001.spec.ts e2e/space-m002.spec.ts e2e/space-m003.spec.ts` | exit 0, 13 passed (35.1s) |
+| `cd web && EGGUI_E2E_PORT=4283 EGGUI_MOCK_PROVIDER_PORT=4284 EGGUI_WIDGET_PORT=4285 EGGUI_FIXTURE_PLUGIN_PORT=4286 EGGUI_E2E_CONFIG_DIR=target/e2e-config-gate EGGUI_E2E_DATA_DIR=target/e2e-data-gate npx playwright test e2e/attachments-m006.spec.ts e2e/space-m001.spec.ts e2e/space-m002.spec.ts e2e/space-m003.spec.ts` | exit 0, 13 passed (36.4s). The gate was re-run after the sidebar entry was renamed to Pages, and passed 13 of 13 again. |
 
 ## Deviations and interpretations
 

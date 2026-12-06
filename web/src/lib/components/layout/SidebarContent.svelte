@@ -440,7 +440,7 @@
         aria-current={router.route.name === 'space' ? 'page' : undefined}
         onclick={() => { app.closeSidebar(); router.navigate('/space/pages'); }}
       >
-        <Library class="icon-sm" aria-hidden="true" /> Space
+        <Library class="icon-sm" aria-hidden="true" /> Pages
       </button>
       <button
         class="nav-row"

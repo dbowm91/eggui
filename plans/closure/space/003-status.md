@@ -48,8 +48,8 @@ Executed command:
 
 | Test title | Result | Duration |
 | --- | --- | --- |
-| Space M003 declares sources, refreshes and applies a proposal, suppresses no-change, and refuses a stale apply | passed | 6.8s |
-| Space M003 schedule control displays the created task | passed | 975ms |
+| Space M003 declares sources, refreshes and applies a proposal, suppresses no-change, and refuses a stale apply | passed | 7.3s |
+| Space M003 schedule control displays the created task | passed | 1.0s |
 | Space M003 global switch is browser-visible and leaves explicit Refresh now working | passed | 2.5s |
 
 Evidence directory: `plans/closure/space/003/screenshots`.
@@ -83,7 +83,7 @@ Only Chromium was run (chromium-1223, chromium-1248, chromium-1254, chromium_hea
 | `npx svelte-check --tsconfig ./tsconfig.json` | 0 errors, 0 warnings |
 | `npm --prefix web run test` | 122 files, 1160 tests passed, exit 0. |
 | `npm --prefix web run build` | exit 0 |
-| `cd web && EGGUI_E2E_PORT=4283 EGGUI_MOCK_PROVIDER_PORT=4284 EGGUI_WIDGET_PORT=4285 EGGUI_FIXTURE_PLUGIN_PORT=4286 EGGUI_E2E_CONFIG_DIR=target/e2e-config-gate EGGUI_E2E_DATA_DIR=target/e2e-data-gate npx playwright test e2e/attachments-m006.spec.ts e2e/space-m001.spec.ts e2e/space-m002.spec.ts e2e/space-m003.spec.ts` | exit 0, 13 passed (35.1s) |
+| `cd web && EGGUI_E2E_PORT=4283 EGGUI_MOCK_PROVIDER_PORT=4284 EGGUI_WIDGET_PORT=4285 EGGUI_FIXTURE_PLUGIN_PORT=4286 EGGUI_E2E_CONFIG_DIR=target/e2e-config-gate EGGUI_E2E_DATA_DIR=target/e2e-data-gate npx playwright test e2e/attachments-m006.spec.ts e2e/space-m001.spec.ts e2e/space-m002.spec.ts e2e/space-m003.spec.ts` | exit 0, 13 passed (36.4s). The gate was re-run after the sidebar entry was renamed to Pages, and passed 13 of 13 again. |
 
 ## Deviations and interpretations
 

@@ -51,8 +51,8 @@ Screenshots: `space-m001-desktop-1440-pages.png`, `space-m001-narrow-390-pages.p
 
 | Spec | Test | Result |
 | --- | --- | --- |
-| `e2e/space-m001.spec.ts:24` | Space M001 browser gate at 1440 pixels | passed (4.1s) |
-| `e2e/space-m001.spec.ts:24` | Space M001 browser gate at 390 pixels | passed (4.2s) |
+| `e2e/space-m001.spec.ts:24` | Space M001 browser gate at 1440 pixels | passed (4.4s) |
+| `e2e/space-m001.spec.ts:24` | Space M001 browser gate at 390 pixels | passed (4.5s) |
 
 Only Chromium was run (`chromium-1223`, `chromium-1248`, `chromium-1254`, `chromium_headless_shell`). Firefox and WebKit were NOT run.
 
@@ -73,7 +73,7 @@ The following final-tree command results are transcribed from the verified closu
 | `npx svelte-check --tsconfig ./tsconfig.json` | 0 errors, 0 warnings |
 | `npm --prefix web run test` | 122 files, 1160 tests passed, exit 0. |
 | `npm --prefix web run build` | exit 0 |
-| `cd web && EGGUI_E2E_PORT=4283 EGGUI_MOCK_PROVIDER_PORT=4284 EGGUI_WIDGET_PORT=4285 EGGUI_FIXTURE_PLUGIN_PORT=4286 EGGUI_E2E_CONFIG_DIR=target/e2e-config-gate EGGUI_E2E_DATA_DIR=target/e2e-data-gate npx playwright test e2e/attachments-m006.spec.ts e2e/space-m001.spec.ts e2e/space-m002.spec.ts e2e/space-m003.spec.ts` | exit 0, 13 passed (35.1s) |
+| `cd web && EGGUI_E2E_PORT=4283 EGGUI_MOCK_PROVIDER_PORT=4284 EGGUI_WIDGET_PORT=4285 EGGUI_FIXTURE_PLUGIN_PORT=4286 EGGUI_E2E_CONFIG_DIR=target/e2e-config-gate EGGUI_E2E_DATA_DIR=target/e2e-data-gate npx playwright test e2e/attachments-m006.spec.ts e2e/space-m001.spec.ts e2e/space-m002.spec.ts e2e/space-m003.spec.ts` | exit 0, 13 passed (36.4s). The gate was re-run after the sidebar entry was renamed to Pages, and passed 13 of 13 again. |
 
 ## Deviations and interpretations
 
@@ -87,6 +87,7 @@ The following final-tree command results are transcribed from the verified closu
 8. The page-asset DTO in `crates/eggui-server/src/main.rs` now includes nullable `name` and `media_type` values from the Library row, and the client-api schema and generated TypeScript types were regenerated.
 9. The M001 browser spec now finds archived tree rows by page id because an archived row carries an `Archived` badge in its accessible name.
 10. The editor is disabled during page creation so transitional typing cannot land on the page about to be replaced, and the route effect no longer reopens the previous page mid-create.
+11. The sidebar entry is labelled **Pages**. ADR-0040 decision 1 and this plan's section 5.4 named the single left-hand row 'Space'. By owner direction on 2026-12-06 the row reads 'Pages', because the owner opens the Pages view first and expected the entry to say so. The row still navigates to `#/space/pages`, the page heading, the route and the API keep the word Space, and the two views remain the Pages and Files tabs inside the page. ADR-0040 carries a dated annotation rather than a rewrite. No schema, route or test changed: the browser gate navigates to `#/space/pages` directly, so the label is presentation only. The gate was re-run on the renamed tree and passed 13 of 13 again.
 
 ## Known risks and limits
 
