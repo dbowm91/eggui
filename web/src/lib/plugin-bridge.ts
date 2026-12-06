@@ -408,11 +408,15 @@ export function hostTheme(themeName: string): 'light' | 'dark' {
  */
 const SANDBOX_THEME_COLORS: Record<string, SandboxColors | undefined> = {
   light: { background: '#eaf1f6', text: '#0a1720' },
-  dark: { background: '#000000', text: '#f4f4f5' },
+  dark: { background: '#000000', text: '#e8e8e4' },
   tidal: { background: '#071014', text: '#f0f6f5' },
   plum: { background: '#100b12', text: '#f7f1f8' },
   ember: { background: '#100d0a', text: '#f7f3ed' },
-  pine: { background: '#08100d', text: '#f1f6f2' }
+  pine: { background: '#08100d', text: '#f1f6f2' },
+  azure: { background: '#060a12', text: '#e8ecf5' },
+  scarlet: { background: '#140705', text: '#f2e9e6' },
+  magenta: { background: '#160719', text: '#f2e9f2' },
+  lime: { background: '#0b1104', text: '#eef2e4' }
 };
 
 const HEX_COLOR = /^#[0-9a-f]{6}$/i;

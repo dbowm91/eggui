@@ -5,7 +5,11 @@
     tidal: '#071014',
     plum: '#100b12',
     ember: '#100d0a',
-    pine: '#08100d'
+    pine: '#08100d',
+    azure: '#060a12',
+    scarlet: '#140705',
+    magenta: '#160719',
+    lime: '#0b1104'
   };
   var name = 'dark';
   try {

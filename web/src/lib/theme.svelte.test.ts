@@ -19,7 +19,7 @@ beforeEach(() => {
 });
 
 describe('theme preferences', () => {
-  it('offers exactly the six accessible catalog entries and keeps Dark as default', async () => {
+  it('offers exactly the ten accessible catalog entries and keeps Dark as default', async () => {
     const { themes, defaultTheme, theme } = await loadTheme();
     expect(themes.map(item => [item.value, item.label])).toEqual([
       ['dark', 'Dark'],
@@ -27,7 +27,11 @@ describe('theme preferences', () => {
       ['tidal', 'Tidal Glass'],
       ['plum', 'Plum Mist'],
       ['ember', 'Ember Glass'],
-      ['pine', 'Pine Glass']
+      ['pine', 'Pine Glass'],
+      ['azure', 'Azure Ink'],
+      ['scarlet', 'Scarlet Ink'],
+      ['magenta', 'Magenta Ink'],
+      ['lime', 'Lime Ink']
     ]);
     expect(themes.every(item => item.description.trim().length > 0)).toBe(true);
     expect(defaultTheme).toBe('dark');
@@ -46,7 +50,11 @@ describe('theme preferences', () => {
       tidal: '#071014',
       plum: '#100b12',
       ember: '#100d0a',
-      pine: '#08100d'
+      pine: '#08100d',
+      azure: '#060a12',
+      scarlet: '#140705',
+      magenta: '#160719',
+      lime: '#0b1104'
     } as const;
     for (const [name, color] of Object.entries(colors)) {
       theme.setMode(name as keyof typeof colors);

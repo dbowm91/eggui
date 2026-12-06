@@ -547,7 +547,7 @@ describe('helpers', () => {
     });
     expect(sandboxTheme('dark')).toEqual({
       theme: 'dark',
-      colors: { background: '#000000', text: '#f4f4f5' }
+      colors: { background: '#000000', text: '#e8e8e4' }
     });
     // An unknown palette falls back to neutral colors in the right mode.
     expect(sandboxTheme('unknown')).toEqual({
@@ -561,7 +561,11 @@ describe('helpers', () => {
       tidal: { background: '#071014', text: '#f0f6f5' },
       plum: { background: '#100b12', text: '#f7f1f8' },
       ember: { background: '#100d0a', text: '#f7f3ed' },
-      pine: { background: '#08100d', text: '#f1f6f2' }
+      pine: { background: '#08100d', text: '#f1f6f2' },
+      azure: { background: '#060a12', text: '#e8ecf5' },
+      scarlet: { background: '#140705', text: '#f2e9e6' },
+      magenta: { background: '#160719', text: '#f2e9f2' },
+      lime: { background: '#0b1104', text: '#eef2e4' }
     };
     for (const [name, colors] of Object.entries(palettes)) {
       expect(hostTheme(name)).toBe('dark');

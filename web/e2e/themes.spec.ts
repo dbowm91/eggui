@@ -10,9 +10,17 @@ const themes = [
   { id: 'tidal', label: 'Tidal Glass', color: '#071014', bg: '#071014', accent: '#84b9b1' },
   { id: 'plum', label: 'Plum Mist', color: '#100b12', bg: '#100b12', accent: '#b69bc9' },
   { id: 'ember', label: 'Ember Glass', color: '#100d0a', bg: '#100d0a', accent: '#c7a578' },
-  { id: 'pine', label: 'Pine Glass', color: '#08100d', bg: '#08100d', accent: '#8eaf9a' }
+  { id: 'pine', label: 'Pine Glass', color: '#08100d', bg: '#08100d', accent: '#8eaf9a' },
+  { id: 'azure', label: 'Azure Ink', color: '#060a12', bg: '#060a12', accent: '#5b8dee' },
+  { id: 'scarlet', label: 'Scarlet Ink', color: '#140705', bg: '#140705', accent: '#ee4b2d' },
+  { id: 'magenta', label: 'Magenta Ink', color: '#160719', bg: '#160719', accent: '#d95fd0' },
+  { id: 'lime', label: 'Lime Ink', color: '#0b1104', bg: '#0b1104', accent: '#a8e05f' }
 ] as const;
-const evidence = resolve(process.cwd(), '../plans/closure/chat/009/screenshots');
+// The catalog now spans ten palettes, so evidence no longer belongs to the M009
+// milestone folder; M009's committed screenshots stay untouched. Override with
+// EGGUI_THEME_EVIDENCE_DIR to collect a run elsewhere.
+const evidence = process.env.EGGUI_THEME_EVIDENCE_DIR
+  ?? resolve(process.cwd(), '../plans/closure/chat/020/screenshots');
 
 type Rgb = [number, number, number];
 function parseHex(value: string): Rgb {
@@ -46,7 +54,7 @@ async function auditAxe(page: Page, theme: string, surface: string) {
     .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
     .analyze();
   const severe = result.violations.filter(item => item.impact === 'serious' || item.impact === 'critical');
-  console.info('M009 axe ' + theme + ' / ' + surface + ': ' + result.violations.length + ' violations; ' + severe.length + ' serious/critical');
+  console.info('axe ' + theme + ' / ' + surface + ': ' + result.violations.length + ' violations; ' + severe.length + ' serious/critical');
   expect(severe.map(item => ({ id: item.id, impact: item.impact, nodes: item.nodes.length })),
     theme + ' ' + surface + ' has serious or critical axe findings').toEqual([]);
 }
@@ -116,7 +124,7 @@ async function ensurePage(page: Page, route: 'settings' | 'chat') {
   else await expect(page.getByRole('region', { name: 'Chat workspace' })).toBeVisible();
 }
 
-test('Chat M009 themes meet contrast, focus and axe gates and retain visual evidence', async ({ page }) => {
+test('The theme catalog meets contrast, focus and axe gates and retains visual evidence', async ({ page }) => {
   test.setTimeout(600_000);
   await mkdir(evidence, { recursive: true });
   await page.addInitScript(() => {
@@ -140,7 +148,7 @@ test('Chat M009 themes meet contrast, focus and axe gates and retain visual evid
     capture();
   });
   await ensurePage(page, 'settings');
-  await expect(page.locator('.theme-option')).toHaveCount(6);
+  await expect(page.locator('.theme-option')).toHaveCount(10);
   expect(await page.locator('.theme-option-copy strong').allTextContents()).toEqual(themes.map(item => item.label));
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   await expect.poll(() => page.evaluate(() => localStorage.getItem('eggui.theme'))).toBe('dark');
@@ -182,7 +190,7 @@ test('Chat M009 themes meet contrast, focus and axe gates and retain visual evid
     await auditAxe(page, item.id, 'chat');
   }
 
-  for (const item of [themes[3], themes[2]]) {
+  for (const item of [themes[3], themes[2], themes[6]]) {
     await page.setViewportSize({ width: 390, height: 844 });
     await ensurePage(page, 'settings');
     await selectTheme(page, item.id, item.label, item.color, item.bg, item.accent);

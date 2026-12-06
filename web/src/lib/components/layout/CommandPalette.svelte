@@ -51,7 +51,7 @@
     {
       key: 'theme',
       label: 'Cycle theme',
-      keywords: 'appearance theme cyber red green blue dark light',
+      keywords: 'appearance theme dark light tidal plum ember pine azure scarlet magenta lime glass ink',
       context: theme.label,
       icon: SunMoon,
       action: () => theme.cycle()
