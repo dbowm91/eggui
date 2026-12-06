@@ -4,10 +4,11 @@
   import type { Message } from '../../api';
   import { app } from '../../app-state.svelte';
   import { createPage, type Page } from '../../space-api';
+  import { spaceState } from '../../space-state.svelte';
   import { downloadUrl, viewerModeFor } from '../../document-viewer';
   import { formatAbsoluteTimestamp } from '../../format';
   import { toasts } from '../../toasts.svelte';
-  import { createSaveAsPageAction, pageRouteHref } from './save-as-page';
+  import { createSaveAsPageAction, pageRouteHref, saveAsPageBlocked } from './save-as-page';
   import { hasDeepResearchMention, withoutDeepResearchMention } from '../../tools';
   import { DEFAULT_WIDGET_HEIGHT } from '../../plugins';
   import LazyMount from './LazyMount.svelte';
@@ -66,6 +67,9 @@
 
   let savePagePending = $state(false);
   let savedPage = $state<Page | null>(null);
+  // A page tree that is still loading would race the new page: the tree could
+  // arrive after the create and miss it, so the action waits for the load.
+  const savePageBlocked = $derived(saveAsPageBlocked(savePagePending, spaceState.loading));
   const saveAsPageAction = createSaveAsPageAction(createPage, pending => {
     savePagePending = pending;
   });
@@ -232,7 +236,7 @@
         type="button"
         aria-label="Save as page"
         title="Save as page"
-        disabled={savePagePending}
+        disabled={savePageBlocked}
         onclick={() => void saveMessageAsPage()}
       >
         <FilePlus2 class="icon-sm" aria-hidden="true" />

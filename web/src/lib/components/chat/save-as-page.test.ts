@@ -5,6 +5,7 @@ import {
   createSaveAsPageAction,
   PAGE_MAX_TITLE_CHARS,
   pageRouteHref,
+  saveAsPageBlocked,
   saveAsPageTitle
 } from './save-as-page';
 
@@ -112,6 +113,13 @@ describe('save as page', () => {
     resolveCreate(created);
     expect(await first).toEqual({ status: 'created', page: created });
     expect(pendingChanges).toEqual([true, false]);
+  });
+
+  it('blocks the action while a create is pending or the page tree is loading', () => {
+    expect(saveAsPageBlocked(false, false)).toBe(false);
+    expect(saveAsPageBlocked(true, false)).toBe(true);
+    expect(saveAsPageBlocked(false, true)).toBe(true);
+    expect(saveAsPageBlocked(true, true)).toBe(true);
   });
 
   it('builds the success link from the created page id', async () => {

@@ -23,6 +23,15 @@ export function pageRouteHref(pageId: string): string {
   return '#/space/pages/' + encodeURIComponent(pageId);
 }
 
+/**
+ * The action is blocked while a create is in flight and while the page tree
+ * is loading: a tree that arrives after the create could miss the new page,
+ * so the owner waits for the load rather than racing it.
+ */
+export function saveAsPageBlocked(pending: boolean, treeLoading: boolean): boolean {
+  return pending || treeLoading;
+}
+
 export function createSaveAsPageAction(
   createPage: (input: CreatePageInput) => Promise<Page>,
   onPendingChange: (pending: boolean) => void = () => {}

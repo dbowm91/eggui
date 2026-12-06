@@ -105,6 +105,7 @@ const FIXTURE_DISCOVERY = {
   'search-empty-model': { ids: ['web_search'] },
   'tool-loop-model': { ids: ['web_search', 'fetch'] },
   // Page actions are discoverable and share one provider-facing page wire.
+  'page-create-model': { query: 'page', family: 'page' },
   'page-tool-model': { query: 'page', family: 'page' },
   'page-tool-flow-model': { query: 'page', family: 'page' },
   'page-refresh-model': { query: 'page', family: 'page' },
@@ -618,7 +619,7 @@ const server = createServer(async (request, response) => {
   }
   if (request.url === '/v1/models' && request.method === 'GET') {
     response.writeHead(200, { 'Content-Type': 'application/json' });
-    const ids = ['fixture-model', 'vision-meta-model', 'text-meta-model', 'slow-model', 'throttle-model', 'markdown-model', 'chart-model', 'chart-bad-model', 'chart-encode-model', 'widget-model', 'widget-form-model', 'widget-bad-model', 'ui-chart-model', 'query-chart-model', 'plugin-model', 'plugin-hostile-model', 'plugin-stream-model', 'plugin-chrome-model', 'plugin-unlisted-model', 'plugin-controls-model', 'tool-loop-model', 'task-model', 'question-model', 'multi-search-model', 'knowledge-brief-model', 'knowledge-brief-empty-model', 'knowledge-brief-live-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-all-fail-model', 'deep-verifier-fail', 'deep-audit-fail-model', 'deep-slow-writer', 'attachment-citation-model', 'attachment-no-text-model', 'file-tool-model', 'file-tool-budget-model', 'file-tool-scope-model', 'file-tool-off-model', 'workspace-tool-model', 'mcp-model', 'mcp-orphan-model', 'mcp-crash-model', 'mcp-slow-model', 'mcp-http-model', 'document-model', 'browser-model', 'browser-private-model', 'browser-credential-model', 'bot-model', 'bot-heavy-model', 'bot-unmetered-model', 'bot-slow-wake-model', 'bot-steps-model', 'agent-lead-model', 'agent-delegation-cycle-model', 'thinking-model', 'search-degraded-model', 'search-empty-model', 'page-tool-model', 'page-tool-flow-model', 'page-refresh-model'];
+    const ids = ['fixture-model', 'vision-meta-model', 'text-meta-model', 'slow-model', 'throttle-model', 'markdown-model', 'chart-model', 'chart-bad-model', 'chart-encode-model', 'widget-model', 'widget-form-model', 'widget-bad-model', 'ui-chart-model', 'query-chart-model', 'plugin-model', 'plugin-hostile-model', 'plugin-stream-model', 'plugin-chrome-model', 'plugin-unlisted-model', 'plugin-controls-model', 'tool-loop-model', 'task-model', 'question-model', 'multi-search-model', 'knowledge-brief-model', 'knowledge-brief-empty-model', 'knowledge-brief-live-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-all-fail-model', 'deep-verifier-fail', 'deep-audit-fail-model', 'deep-slow-writer', 'attachment-citation-model', 'attachment-no-text-model', 'file-tool-model', 'file-tool-budget-model', 'file-tool-scope-model', 'file-tool-off-model', 'workspace-tool-model', 'mcp-model', 'mcp-orphan-model', 'mcp-crash-model', 'mcp-slow-model', 'mcp-http-model', 'document-model', 'browser-model', 'browser-private-model', 'browser-credential-model', 'bot-model', 'bot-heavy-model', 'bot-unmetered-model', 'bot-slow-wake-model', 'bot-steps-model', 'agent-lead-model', 'agent-delegation-cycle-model', 'thinking-model', 'search-degraded-model', 'search-empty-model', 'page-create-model', 'page-tool-model', 'page-tool-flow-model', 'page-refresh-model'];
     response.end(JSON.stringify({
       data: ids.map(id => id === 'thinking-model'
         ? { id, owned_by: 'eggui-e2e', capabilities: { reasoning: { supported: true, effort: ['low', 'high', 'max'] } } }
@@ -1637,6 +1638,55 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     const answer = pageToolResult
       ? 'M003 page refresh proposal recorded.'
       : 'M003 page-refresh-model could not resolve the advertised SCHEDULED page schema or page context.';
+    response.write('data: ' + JSON.stringify({ choices: [{ delta: { content: answer }, finish_reason: null }] }) + '\n\n');
+    await wait(40);
+    response.write('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\n');
+    response.end('data: [DONE]\n\n');
+    return;
+  }
+  if (body.model === 'page-create-model') {
+    // Space M004: create a page through the merged page wire, then read the
+    // result back so the gate can assert the payload carries a path and a URL
+    // that open the page.
+    const toolMessages = toolResults(body);
+    const pageTool = Array.isArray(body.tools)
+      ? body.tools.find(tool => (tool.function?.name ?? tool.name) === 'page')
+      : undefined;
+    const schema = pageTool?.function?.parameters ?? pageTool?.parameters ?? {};
+    const properties = schema.properties ?? {};
+    const fields = Object.entries(properties);
+    const byName = pattern => fields.find(([name]) => pattern.test(name))?.[0];
+    const field = pattern => fields.find(([name, definition]) =>
+      pattern.test(name) || pattern.test(String(definition?.description ?? '')))?.[0];
+    const titleField = byName(/^title$/i) ?? field(/title/i);
+    const bodyField = byName(/^body_md$/i) ?? field(/markdown|body(?:_md)?/i);
+    const actionOptions = Array.isArray(properties.action?.enum) ? properties.action.enum : [];
+    const createAction = actionOptions.find(value => value === 'create')
+      ?? actionOptions.find(value => value.endsWith('_create'));
+    let call = null;
+    if (toolMessages.length === 0 && createAction && titleField && bodyField) {
+      const args = {
+        action: createAction,
+        [titleField]: 'M004 created page',
+        [bodyField]: '# M004 created page\n\nCreated through the page wire by page-create-model.'
+      };
+      call = {
+        id: 'call_page_create_' + toolMessages.length,
+        type: 'function',
+        function: { name: 'page', arguments: JSON.stringify(args) }
+      };
+    }
+    response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    response.flushHeaders();
+    if (call) {
+      response.write('data: ' + JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, ...call }] } }] }) + '\n\n');
+      await wait(30);
+      response.write('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] }) + '\n\n');
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+    const result = toolMessages[0]?.content ?? '';
+    const answer = 'M004 page-create-model created the page: ' + result;
     response.write('data: ' + JSON.stringify({ choices: [{ delta: { content: answer }, finish_reason: null }] }) + '\n\n');
     await wait(40);
     response.write('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\n');

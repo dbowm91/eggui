@@ -1,5 +1,8 @@
+import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { mockProviderUrl } from './test-config';
+
+const evidence = resolve(process.cwd(), '../plans/closure/space/004/screenshots');
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = 'http://127.0.0.1:' + port;
@@ -106,6 +109,7 @@ test('Space M004 saves a mock-provider response as a reachable page', async ({ p
   const href = '#/space/pages/' + encodeURIComponent(created.id);
   await expect(pageLink).toHaveAttribute('href', href);
   await expect(assistant.locator('.message-bubble')).toContainText(originalMessage);
+  await page.screenshot({ path: resolve(evidence, 'space-m004-save-as-page-' + run + '.png'), fullPage: true });
 
   const storedResponse = await request.get('/api/v1/pages/' + encodeURIComponent(created.id), { headers: { Origin: origin } });
   expect(storedResponse.status()).toBe(200);
@@ -120,4 +124,46 @@ test('Space M004 saves a mock-provider response as a reachable page', async ({ p
   await expect(page.getByRole('textbox', { name: 'Page title' })).toHaveValue(created.title);
   await expect(page.getByRole('textbox', { name: 'Markdown editor' })).toHaveValue(stored.body_md);
   expect(page.url()).toContain(href);
+});
+
+test('Space M004 page_create returns a path and a URL that opens the page', async ({ page, request }) => {
+  test.setTimeout(150_000);
+  const run = Date.now().toString(36) + '-' + Math.random().toString(16).slice(2, 8);
+  const connectionName = 'M004 create ' + run;
+
+  await request.post(mockRoot + '/__test/reset');
+  await createConnection(request, connectionName);
+  await createChat(page, request);
+  await chooseModel(page, connectionName, 'page-create-model');
+
+  const runResponse = await send(page, 'M004: create a page with the page tool.');
+  await waitForRun(page, request, runResponse.id);
+
+  // The fixture echoes the tool result, so the payload the model saw is in
+  // the answer: the page id, its path and its URL.
+  const assistant = page.locator('.message--assistant').last();
+  await expect(assistant).toBeVisible({ timeout: 30_000 });
+  const answer = await assistant.locator('.message-bubble').innerText();
+  expect(answer).toContain('page_id');
+  expect(answer).toContain('"path"');
+  expect(answer).toContain('#/space/pages/');
+
+  const payload = JSON.parse(answer.slice(answer.indexOf('{'), answer.lastIndexOf('}') + 1));
+  expect(payload.page_id).toBeTruthy();
+  expect(payload.title).toBe('M004 created page');
+  expect(payload.revision).toBe(1);
+  expect(Array.isArray(payload.path)).toBe(true);
+  expect(payload.path.length).toBeGreaterThanOrEqual(1);
+  expect(payload.path[0].id).toBe(payload.page_id);
+  expect(payload.path[0].title).toBe('M004 created page');
+  expect(payload.url).toBe('#/space/pages/' + encodeURIComponent(payload.page_id));
+  // The URL is a route segment, so it holds exactly one page id.
+  expect(payload.url.slice('#/space/pages/'.length).split('/')).toHaveLength(1);
+
+  // The URL the model was given opens the page.
+  await page.goto('/' + payload.url);
+  await expect(page.getByRole('region', { name: 'Space' })).toBeVisible();
+  await expect(page.getByRole('textbox', { name: 'Page title' })).toHaveValue('M004 created page');
+  await expect(page.getByRole('textbox', { name: 'Markdown editor' })).toHaveValue(/Created through the page wire/);
+  await page.screenshot({ path: resolve(evidence, 'space-m004-page-create-opened-' + run + '.png'), fullPage: true });
 });
