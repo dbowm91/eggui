@@ -8,7 +8,7 @@ import type { ConversationContext, ConversationDetail } from '../../api';
 const conversation: ConversationDetail['conversation'] = {
   id: 'c1', title: 'Composer chat', created_at_ms: 1, updated_at_ms: 1,
   selected_branch_id: 'b1', archived: false, pinned: false, folder_id: null,
-  folder_name: null, instructions: null, memory_enabled: true,
+  folder_name: null, page_id: null, instructions: null, memory_enabled: true,
   model_plugins: true, model_ui: true, model_web_search: true
 };
 

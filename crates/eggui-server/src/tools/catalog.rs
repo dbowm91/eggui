@@ -108,6 +108,8 @@ pub enum Requirement {
     MemoryPolicy,
     /// This is a direct owner chat, not a bot, agent, scheduled, or deep run.
     OwnerChat,
+    /// This scheduled run is explicitly scoped to a page refresh task.
+    PageRefresh,
     /// An ordinary or bot chat may create a scheduled task.
     ScheduleCreation,
     /// A scheduled or bot run with notifications on.
@@ -147,6 +149,7 @@ impl Requirement {
             Self::KnowledgeBriefReady => "knowledge_brief_unavailable",
             Self::MemoryPolicy => "memory_unavailable",
             Self::OwnerChat => "owner_chat_unavailable",
+            Self::PageRefresh => "page_refresh_unavailable",
             Self::ScheduleCreation => "schedule_unavailable",
             Self::Notifications => "notify_unavailable",
             Self::AttachmentsListable | Self::AttachmentsReadable => "file_tools_unavailable",
@@ -170,7 +173,8 @@ impl Requirement {
                 "The knowledge brief needs Eggsearch 0.4.5 or later with the \"full\" or \"research\" tool preset."
             }
             Self::MemoryPolicy => "Memory is not available for this chat.",
-            Self::OwnerChat => "Memory changes are available only in direct owner chats.",
+            Self::OwnerChat => "This action is available only in direct owner chats.",
+            Self::PageRefresh => "This action is available only in a page refresh run.",
             Self::ScheduleCreation => "This run cannot create a scheduled task.",
             Self::Notifications => "This run cannot notify you.",
             Self::AttachmentsListable => "This conversation branch has no readable attachment.",
@@ -203,6 +207,7 @@ impl Requirement {
                     && !facts.scheduled
                     && !facts.deep_requested
             }
+            Self::PageRefresh => facts.scheduled && facts.page_refresh,
             Self::ScheduleCreation => facts.schedule_task_allowed,
             Self::Notifications => facts.notify_owner_allowed,
             Self::AttachmentsListable => facts.attachments_listable,
@@ -243,6 +248,8 @@ pub struct ToolAvailability {
     /// The run belongs to a bot (ADR-0020 grants are applied here).
     pub bot_identity: bool,
     pub scheduled: bool,
+    /// The scheduled task belongs to a page refresh.
+    pub page_refresh: bool,
     pub plugins_allowed: bool,
     /// Integration M015: the MCP host is attached, the kill switch is on and at
     /// least one tool is approved. Per-conversation consent and bot grants are
@@ -728,6 +735,139 @@ pub const CATALOG: &[ToolSpec] = &[
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::Calls,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
+    },
+    ToolSpec {
+        id: "page_search",
+        wire: "page",
+        action: Some("search"),
+        name: "Search pages",
+        description: "Search page titles and bodies; return up to eight matching pages with paths and short excerpts.",
+        category: ToolCategory::Documents,
+        capability: CapabilityClass::Read,
+        surfaces: SurfaceMask::CHAT.union(SurfaceMask::SCHEDULED),
+        default_enabled: true,
+        requirements: &[],
+        managed_by: None,
+        family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
+    },
+    ToolSpec {
+        id: "page_read",
+        wire: "page",
+        action: Some("read"),
+        name: "Read a page",
+        description: "Read one page with its path and attached Library files; the body is capped at 32 KiB and any cut is disclosed.",
+        category: ToolCategory::Documents,
+        capability: CapabilityClass::Read,
+        surfaces: SurfaceMask::CHAT.union(SurfaceMask::SCHEDULED),
+        default_enabled: true,
+        requirements: &[],
+        managed_by: None,
+        family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
+    },
+    ToolSpec {
+        id: "page_propose_revision",
+        wire: "page",
+        action: Some("propose_revision"),
+        name: "Propose a page revision",
+        description: "Submit a complete candidate page revision for owner review; this never writes the page head. The body is limited to 16 KiB.",
+        category: ToolCategory::Documents,
+        capability: CapabilityClass::Write,
+        surfaces: SurfaceMask::SCHEDULED,
+        default_enabled: true,
+        requirements: &[Requirement::PageRefresh],
+        managed_by: None,
+        family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::Calls,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
+    },
+    ToolSpec {
+        id: "page_create",
+        wire: "page",
+        action: Some("create"),
+        name: "Create a page",
+        description: "Create a page with a title, optional parent and up to 8 KiB of Markdown.",
+        category: ToolCategory::Documents,
+        capability: CapabilityClass::Write,
+        surfaces: SurfaceMask::CHAT,
+        default_enabled: true,
+        requirements: &[Requirement::OwnerChat],
+        managed_by: None,
+        family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
+    },
+    ToolSpec {
+        id: "page_append",
+        wire: "page",
+        action: Some("append"),
+        name: "Append to a page",
+        description: "Append up to 8 KiB of Markdown to a page using its expected revision.",
+        category: ToolCategory::Documents,
+        capability: CapabilityClass::Write,
+        surfaces: SurfaceMask::CHAT,
+        default_enabled: true,
+        requirements: &[Requirement::OwnerChat],
+        managed_by: None,
+        family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
+    },
+    ToolSpec {
+        id: "page_replace_section",
+        wire: "page",
+        action: Some("replace_section"),
+        name: "Replace a page section",
+        description: "Replace exactly one matching Markdown heading section, outside fenced code, using its expected revision and up to 8 KiB of Markdown.",
+        category: ToolCategory::Documents,
+        capability: CapabilityClass::Write,
+        surfaces: SurfaceMask::CHAT,
+        default_enabled: true,
+        requirements: &[Requirement::OwnerChat],
+        managed_by: None,
+        family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
+    },
+    ToolSpec {
+        id: "page_attach",
+        wire: "page",
+        action: Some("attach"),
+        name: "Attach a Library file to a page",
+        description: "Attach one existing Library file by reference. This is idempotent and does not create a page revision.",
+        category: ToolCategory::Documents,
+        capability: CapabilityClass::Write,
+        surfaces: SurfaceMask::CHAT,
+        default_enabled: true,
+        requirements: &[Requirement::OwnerChat],
+        managed_by: None,
+        family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
         tier: ToolTier::Discoverable,
         core_reason: None,
         core_on: SurfaceMask::NONE,
@@ -1854,6 +1994,17 @@ mod tests {
             const SURFACE_EXCEPTIONS: &[(&str, &str)] = &[
                 ("agent_lifecycle", "manage_subagent"),
                 ("agent_messages", "answer_agent"),
+                // Space M003: the `page` wire spans both surfaces, because the
+                // two read actions are widened to CHAT | SCHEDULED so a
+                // refresh run can read the page it refreshes. The write
+                // actions stay CHAT-only and the proposal action is
+                // SCHEDULED-only, so each entry keeps its own mask and the
+                // wire advertises exactly the actions that surface allows.
+                ("page", "page_create"),
+                ("page", "page_append"),
+                ("page", "page_replace_section"),
+                ("page", "page_attach"),
+                ("page", "page_propose_revision"),
             ];
             let surfaces = entries[0].surfaces;
             for entry in entries {
@@ -1877,9 +2028,9 @@ mod tests {
             .values()
             .filter(|entries| entries.iter().any(|entry| entry.is_merged()))
             .count();
-        assert_eq!(merged_entries, 30);
-        assert_eq!(merged_wires, 7);
-        assert_eq!(merged_entries - merged_wires, 23);
+        assert_eq!(merged_entries, 37);
+        assert_eq!(merged_wires, 8);
+        assert_eq!(merged_entries - merged_wires, 29);
     }
 
     #[test]

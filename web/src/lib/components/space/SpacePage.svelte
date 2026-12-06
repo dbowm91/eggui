@@ -1,0 +1,441 @@
+<script lang="ts">
+  import { onMount, tick } from 'svelte';
+  import type { LibraryAsset } from '../../api';
+  import { router } from '../../router.svelte';
+  import { libraryState } from '../../library-state.svelte';
+  import { spaceState, pageAttachmentUrl } from '../../space-state.svelte';
+  import { createPageChat, refreshOutcomeLabel, type PageSummary } from '../../space-api';
+  import LibraryPage from '../library/LibraryPage.svelte';
+  import Button from '../ui/Button.svelte';
+  import PageTree from './PageTree.svelte';
+  import PageEditor from './PageEditor.svelte';
+  import PageDetails from './PageDetails.svelte';
+  import PageSources from './PageSources.svelte';
+  import PageProposalInbox from './PageProposalInbox.svelte';
+  import PageRefreshControls from './PageRefreshControls.svelte';
+
+  let {
+    view = 'pages',
+    pageId = null,
+    assetId = null,
+    conversationId = null
+  }: { view?: 'pages' | 'files'; pageId?: string | null; assetId?: string | null; conversationId?: string | null } = $props();
+
+  let filePickerOpen = $state(false);
+  let moveOpen = $state(false);
+  let moveTarget = $state('');
+  let showArchived = $state(false);
+  let actionError = $state('');
+  let creatingPageChat = $state(false);
+  let creatingPage = $state(false);
+
+  onMount(() => {
+    void spaceState.loadPages();
+    // Re-entering a page can follow an agent write that landed while the
+    // owner was elsewhere, so the head is re-read unless the owner still has
+    // unsaved changes that would be lost with it.
+    if (view === 'pages' && pageId) void spaceState.openPage(pageId, false, !spaceState.dirty);
+  });
+
+  $effect(() => {
+    const nextView = view;
+    const nextPageId = pageId;
+    // A create drives the page itself. Without this guard the route still
+    // names the previous page while the new one is opening, and the effect
+    // would send the editor back to the page that was just replaced.
+    if (creatingPage) return;
+    if (nextView === 'pages' && nextPageId !== spaceState.current?.id) {
+      void spaceState.openPage(nextPageId).then(result => {
+        // A superseded open was replaced by a newer one that owns the state,
+        // so only a real failure falls back to the page that is open.
+        if (result === 'failed' && spaceState.current) {
+          const previous = spaceState.current.id;
+          router.navigate('/space/pages/' + encodeURIComponent(previous));
+        }
+      });
+    }
+  });
+
+  async function confirmDiscard(): Promise<boolean> {
+    if (!spaceState.confirmLeave()) return false;
+    if (spaceState.dirty) await spaceState.reloadCurrent();
+    return true;
+  }
+
+  function focusTreeItem(id: string | null) {
+    // The tree re-renders asynchronously after a create, a move or an archive,
+    // so the row may not exist on the first frame. Keep looking for a moment
+    // and only then fall back to the tree itself.
+    const deadline = Date.now() + 1000;
+    const attempt = () => {
+      const items = Array.from(document.querySelectorAll<HTMLButtonElement>('.space-tree-item[data-page-id]'));
+      const target = id ? items.find(item => item.dataset.pageId === id) : undefined;
+      if (target) {
+        target.focus();
+        return;
+      }
+      if (id && Date.now() < deadline) {
+        requestAnimationFrame(attempt);
+        return;
+      }
+      const tree = document.querySelector<HTMLElement>('[role="tree"]');
+      if (tree) {
+        tree.tabIndex = -1;
+        tree.focus();
+      }
+    };
+    requestAnimationFrame(attempt);
+  }
+
+  async function selectPage(id: string) {
+    if (!(await confirmDiscard())) return;
+    router.navigate('/space/pages/' + encodeURIComponent(id));
+    await tick();
+    focusTreeItem(id);
+  }
+
+  async function createPage(parentId: string | null = null) {
+    if (creatingPage) return;
+    // The editor is closed for the whole transition: text the owner types
+    // while the page is being created would otherwise land on the page that
+    // is about to be replaced, and would be lost with it.
+    creatingPage = true;
+    try {
+      if (!(await confirmDiscard())) return;
+      const page = await spaceState.create('Untitled page', parentId);
+      if (!page) return;
+      router.navigate('/space/pages/' + encodeURIComponent(page.id));
+      await tick();
+      focusTreeItem(page.id);
+    } finally {
+      creatingPage = false;
+    }
+  }
+
+  async function moveCurrent() {
+    // The page in the URL is the one the owner is looking at. The toolbar
+    // must not act on the page that was open a moment ago, because the head
+    // of a page the owner has just clicked in the tree is still on its way.
+    const id = pageId;
+    if (!id) return;
+    if (!(await confirmDiscard())) return;
+    const head = await spaceState.ensureCurrent(id);
+    if (!head) return;
+    const moved = await spaceState.move(id, moveTarget || null, head.revision);
+    moveOpen = false;
+    if (moved) {
+      await tick();
+      focusTreeItem(id);
+    }
+  }
+
+  async function archiveCurrent() {
+    // The page in the URL is the one the owner is looking at.
+    const id = pageId;
+    if (!id) return;
+    if (!window.confirm('Archive this page and all of its subpages?')) return;
+    const head = await spaceState.ensureCurrent(id);
+    if (!head) return;
+    const parentId = head.parent_id;
+    if (await spaceState.archive(id)) {
+      router.navigate(parentId ? '/space/pages/' + encodeURIComponent(parentId) : '/space/pages');
+      await tick();
+      focusTreeItem(parentId);
+    }
+  }
+
+  async function openFilePicker() {
+    filePickerOpen = !filePickerOpen;
+    if (filePickerOpen) await libraryState.load();
+  }
+
+  async function insertFile(asset: LibraryAsset) {
+    const href = pageAttachmentUrl(asset.attachment_id);
+    if (!href) {
+      actionError = 'This Library item does not have a valid attachment id.';
+      return;
+    }
+    const inserted = await spaceState.addAssetReference({
+      attachment_id: asset.attachment_id,
+      name: asset.name,
+      media_type: asset.media_type
+    });
+    if (inserted) {
+      filePickerOpen = false;
+      actionError = '';
+    } else actionError = spaceState.error;
+  }
+
+  async function exportPage() {
+    try {
+      const markdown = await spaceState.exportMarkdown();
+      const url = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown;charset=utf-8' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'page-export.md';
+      link.click();
+      URL.revokeObjectURL(url);
+      actionError = '';
+    } catch (cause) {
+      actionError = cause instanceof Error ? cause.message : 'The page could not be exported.';
+    }
+  }
+
+  async function restoreRevision(revision: number) {
+    if (!await confirmDiscard()) return;
+    await spaceState.restoreRevision(revision);
+  }
+
+  async function reloadAppliedProposal() {
+    if (!spaceState.confirmLeave()) return;
+    await spaceState.reloadCurrent();
+  }
+
+
+  async function askAboutPage() {
+    const page = spaceState.current;
+    if (!page || creatingPageChat) return;
+    creatingPageChat = true;
+    actionError = '';
+    try {
+      const chat = await createPageChat(page.id);
+      router.navigate('/chat/' + encodeURIComponent(chat.id));
+    } catch (cause) {
+      actionError = cause instanceof Error ? cause.message : 'A chat for this page could not be created.';
+    } finally {
+      creatingPageChat = false;
+    }
+  }
+
+  function openPageChat(conversationId: string) {
+    router.navigate('/chat/' + encodeURIComponent(conversationId));
+  }
+
+  async function copyDraft() {
+    try {
+      await navigator.clipboard.writeText(spaceState.draftTitle + '\n\n' + spaceState.draftBody);
+      actionError = 'Draft copied to clipboard.';
+    } catch {
+      actionError = 'Clipboard access is unavailable. Select and copy the draft manually.';
+    }
+  }
+
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's' && view === 'pages') {
+      event.preventDefault();
+      void spaceState.save();
+    }
+  }
+
+  function guardUnload(event: BeforeUnloadEvent) {
+    if (!spaceState.dirty) return;
+    event.preventDefault();
+    event.returnValue = '';
+  }
+
+  function changeView(next: 'pages' | 'files') {
+    if (view === next) return;
+    void confirmDiscard().then(allowed => {
+      if (!allowed) return;
+      const path = next === 'pages'
+        ? '/space/pages' + (pageId ? '/' + encodeURIComponent(pageId) : '')
+        : assetId ? '/space/files?asset=' + encodeURIComponent(assetId) : '/space/files';
+      router.navigate(path);
+    });
+  }
+
+  function isDescendantTarget(candidate: PageSummary): boolean {
+    let parentId: string | null = candidate.id;
+    while (parentId) {
+      if (parentId === spaceState.current?.id) return true;
+      parentId = spaceState.pages.find(page => page.id === parentId)?.parent_id ?? null;
+    }
+    return false;
+  }
+
+  function onRename() {
+    document.querySelector<HTMLInputElement>('#space-page-title')?.focus();
+    document.querySelector<HTMLInputElement>('#space-page-title')?.select();
+  }
+</script>
+
+<svelte:window onkeydown={handleWindowKeydown} onbeforeunload={guardUnload} />
+
+<section class="space-page" aria-label="Space">
+  <header class="space-page-header">
+    <div>
+      <p class="space-eyebrow">Your local workspace</p>
+      <h1>Space</h1>
+      {#if view === 'pages' && spaceState.current}
+        <p class="space-refresh-summary">Last refreshed: {spaceState.current.last_refresh_at_ms === null ? 'Never' : new Date(spaceState.current.last_refresh_at_ms).toLocaleString()} · Last outcome: {refreshOutcomeLabel(spaceState.current)}</p>
+      {/if}
+    </div>
+    <div class="space-view-switch" role="tablist" aria-label="Space views">
+      <button type="button" role="tab" aria-selected={view === 'pages'} onclick={() => changeView('pages')}>Pages</button>
+      <button type="button" role="tab" aria-selected={view === 'files'} onclick={() => changeView('files')}>Files</button>
+    </div>
+  </header>
+
+  {#if view === 'files'}
+    <LibraryPage {assetId} />
+  {:else}
+    <div class="space-toolbar" role="toolbar" aria-label="Page actions">
+      <Button variant="primary" size="sm" disabled={creatingPage} onclick={() => void createPage()}>New page</Button>
+      <Button variant="secondary" size="sm" disabled={creatingPage || !spaceState.current} onclick={() => void createPage(spaceState.current?.id ?? null)}>New subpage</Button>
+      <Button variant="secondary" size="sm" disabled={!spaceState.current} onclick={onRename}>Rename</Button>
+      <button class="btn btn--secondary btn--sm" type="button" disabled={!spaceState.current} aria-expanded={moveOpen} onclick={() => (moveOpen = !moveOpen)}>Move</button>
+      <Button variant="secondary" size="sm" disabled={!spaceState.current} onclick={() => void spaceState.loadRevisions()}>Revisions</Button>
+      <button class="btn btn--secondary btn--sm" type="button" disabled={!spaceState.current} aria-expanded={filePickerOpen} onclick={() => void openFilePicker()}>Insert file</button>
+      <Button variant="secondary" size="sm" disabled={!spaceState.current} onclick={() => void exportPage()}>Export</Button>
+      {#if conversationId}
+        <a class="btn btn--secondary btn--sm space-page-chat-link" href={'#/chat/' + encodeURIComponent(conversationId)}>Open page chat</a>
+      {/if}
+      <Button variant="danger" size="sm" disabled={!spaceState.current} onclick={() => void archiveCurrent()}>Archive</Button>
+      <label class="space-archived-toggle"><input type="checkbox" bind:checked={showArchived} onchange={() => { spaceState.showArchived = showArchived; void spaceState.loadPages(); }} /> Archived</label>
+    </div>
+
+    {#if moveOpen && spaceState.current}
+      <form class="space-move-form" onsubmit={event => { event.preventDefault(); void moveCurrent(); }}>
+        <label for="space-move-target">Move to</label>
+        <select id="space-move-target" bind:value={moveTarget}>
+          <option value="">Top level</option>
+          {#each spaceState.pages.filter(page => page.id !== spaceState.current?.id && !isDescendantTarget(page)) as page (page.id)}
+            <option value={page.id}>{page.title}</option>
+          {/each}
+        </select>
+        <Button variant="primary" size="sm" type="submit">Move page</Button>
+      </form>
+    {/if}
+
+    {#if filePickerOpen}
+      <section class="space-library-picker" aria-label="Insert from Library">
+        <div class="space-picker-heading"><h2>Insert from Library</h2><Button variant="ghost" size="sm" onclick={() => (filePickerOpen = false)}>Close</Button></div>
+        {#if libraryState.loading}<p role="status">Loading Library…</p>
+        {:else if libraryState.assets.length}
+          <ul>
+            {#each libraryState.assets as asset (asset.id)}
+              {@const url = pageAttachmentUrl(asset.attachment_id)}
+              <li>
+                {#if url && /^image\/(?:png|jpeg|gif|webp|avif)$/i.test(asset.media_type)}
+                  <img src={url} alt={asset.name} loading="lazy" />
+                {:else}<span class="space-asset-icon" aria-hidden="true">{asset.kind.toUpperCase()}</span>{/if}
+                <span>{asset.name}</span>
+                <Button variant="secondary" size="sm" disabled={!url} onclick={() => void insertFile(asset)}>Insert</Button>
+              </li>
+            {/each}
+          </ul>
+        {:else}<p>No files in Library. Add files in the Files view first.</p>{/if}
+      </section>
+    {/if}
+
+    {#if actionError}<p class="space-action-message" role="status">{actionError}</p>{/if}
+    {#if spaceState.error && !spaceState.conflict}<p class="space-action-message" role="alert">{spaceState.error}</p>{/if}
+
+    {#if spaceState.current}
+      <div class="page-living-grid">
+        <PageRefreshControls page={spaceState.current} autoApplyBusy={spaceState.autoApplyBusy} onAutoApply={enabled => spaceState.setAutoApply(enabled)} />
+        <PageSources
+          pageId={spaceState.current.id}
+          sources={spaceState.sources}
+          loading={spaceState.loadingSources}
+          adding={spaceState.addingSource}
+          error={spaceState.sourcesError}
+          onAdd={(input, context) => spaceState.addPageSource(input, context)}
+          onRemove={source => spaceState.removePageSource(source)}
+        />
+        <PageProposalInbox
+          page={spaceState.current}
+          proposals={spaceState.proposals}
+          baseRevisions={spaceState.proposalBaseRevisions}
+          loading={spaceState.loadingProposals}
+          applyingId={spaceState.applyingProposalId}
+          rejectingId={spaceState.rejectingProposalId}
+          error={spaceState.proposalsError}
+          onReload={() => void spaceState.loadPageProposals()}
+          onApply={proposalId => spaceState.applyPageProposal(proposalId)}
+          onReject={proposalId => spaceState.rejectPageProposal(proposalId)}
+        />
+      </div>
+    {/if}
+
+    <div class="space-content">
+      <aside class="space-tree-panel" aria-label="Pages">
+        <div class="space-panel-heading"><h2>Pages</h2><span>{spaceState.pages.length}</span></div>
+        <PageTree
+          roots={spaceState.tree}
+          selectedId={spaceState.current?.id ?? null}
+          showArchived={spaceState.showArchived}
+          onSelect={id => void selectPage(id)}
+          onRestore={id => void spaceState.restore(id)}
+        />
+      </aside>
+      <PageEditor
+        page={spaceState.current}
+        title={spaceState.draftTitle}
+        body={spaceState.draftBody}
+        saving={spaceState.saving}
+        dirty={spaceState.dirty}
+        disabled={creatingPage}
+        error={spaceState.error}
+        conflict={spaceState.conflict}
+        pendingProposalCount={spaceState.proposals.filter(proposal => proposal.page_id === spaceState.current?.id && proposal.status === 'pending').length}
+        appliedProposalRevision={spaceState.appliedProposalRevision}
+        onTitleChange={value => (spaceState.draftTitle = value)}
+        onBodyChange={value => (spaceState.draftBody = value)}
+        onSave={() => void spaceState.save()}
+        onReload={() => void reloadAppliedProposal()}
+        onCopyDraft={() => void copyDraft()}
+      />
+      <PageDetails
+        page={spaceState.current}
+        revisions={spaceState.revisions}
+        chats={spaceState.pageChats}
+        libraryAssets={libraryState.assets}
+        loadingRevisions={spaceState.loadingRevisions}
+        loadingChats={spaceState.loadingPageChats}
+        chatsError={spaceState.pageChatsError}
+        creatingChat={creatingPageChat}
+        onLoadRevisions={() => void spaceState.loadRevisions()}
+        onLoadChats={() => void spaceState.loadPageChats()}
+        onCreateChat={() => void askAboutPage()}
+        onOpenChat={openPageChat}
+        onRestoreRevision={revision => void restoreRevision(revision)}
+        onRemoveAsset={id => void spaceState.removeAsset(id)}
+      />
+    </div>
+  {/if}
+</section>
+
+<style>
+  .space-page { display: flex; flex-direction: column; gap: .75rem; min-width: 0; min-height: 0; padding: 1rem; }
+  .space-page-header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+  .space-page-header h1 { margin: 0; font-size: 1.45rem; }
+  .space-refresh-summary { margin: .2rem 0 0; color: var(--text-muted, #888); font-size: .75rem; }
+  .page-living-grid { display: grid; grid-template-columns: minmax(14rem, 1fr) minmax(14rem, 1fr) minmax(18rem, 1.35fr); align-items: start; gap: .6rem; }
+  .space-eyebrow { margin: 0 0 .15rem; color: var(--text-muted, #888); font-size: .75rem; }
+  .space-view-switch { display: inline-flex; padding: .2rem; gap: .15rem; border: 1px solid var(--border, rgba(127,127,127,.24)); border-radius: .6rem; }
+  .space-view-switch button { border: 0; border-radius: .4rem; padding: .4rem .8rem; color: inherit; background: transparent; cursor: pointer; }
+  .space-view-switch button[aria-selected="true"] { background: var(--surface-hover, rgba(127,127,127,.15)); font-weight: 650; }
+  .space-toolbar { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; }
+  .space-archived-toggle { display: inline-flex; align-items: center; gap: .35rem; margin-left: auto; color: var(--text-muted, #888); font-size: .8rem; }
+  .space-move-form, .space-library-picker { display: flex; align-items: center; gap: .6rem; padding: .65rem; border: 1px solid var(--border, rgba(127,127,127,.24)); border-radius: .55rem; }
+  .space-move-form select { min-width: 10rem; max-width: 24rem; padding: .4rem; color: inherit; background: var(--surface, transparent); }
+  .space-library-picker { display: block; max-height: 18rem; overflow: auto; }
+  .space-picker-heading { display: flex; justify-content: space-between; align-items: center; }
+  .space-picker-heading h2 { margin: 0; font-size: .95rem; }
+  .space-library-picker ul { display: grid; gap: .35rem; margin: .6rem 0 0; padding: 0; list-style: none; }
+  .space-library-picker li { display: flex; align-items: center; gap: .6rem; min-width: 0; }
+  .space-library-picker li > span:not(.space-asset-icon) { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .space-library-picker img { width: 2.25rem; height: 2.25rem; object-fit: cover; border-radius: .35rem; }
+  .space-action-message { margin: 0; padding: .35rem .6rem; color: var(--danger, #b33); font-size: .85rem; }
+  .space-content { display: grid; grid-template-columns: minmax(12rem, 15rem) minmax(0, 1fr) minmax(12rem, 16rem); min-height: 30rem; height: calc(100dvh - 12rem); border: 1px solid var(--border, rgba(127,127,127,.22)); border-radius: .6rem; overflow: hidden; }
+  .space-tree-panel { min-width: 0; min-height: 0; overflow: hidden; padding: .7rem; border-right: 1px solid var(--border, rgba(127,127,127,.22)); }
+  .space-panel-heading { display: flex; justify-content: space-between; align-items: center; padding: 0 .25rem .5rem; }
+  .space-panel-heading h2 { margin: 0; font-size: .9rem; }
+  .space-panel-heading span { color: var(--text-muted, #888); font-size: .75rem; }
+  .space-asset-icon { display: grid; place-items: center; flex: 0 0 2.25rem; width: 2.25rem; height: 2.25rem; border-radius: .35rem; color: var(--text-muted, #888); background: var(--surface-hover, rgba(127,127,127,.12)); font-size: .58rem; }
+  @media (max-width: 1200px) { .page-living-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .page-living-grid > :global(.page-proposals) { grid-column: 1 / -1; } }
+  @media (max-width: 1000px) { .space-content { grid-template-columns: minmax(10rem, 12rem) minmax(0, 1fr); } .space-content > :global(.space-details) { display: none; } }
+  @media (max-width: 700px) { .page-living-grid { grid-template-columns: 1fr; } .page-living-grid > :global(.page-proposals) { grid-column: auto; } }
+  @media (max-width: 640px) { .space-page { padding: .6rem; } .space-content { grid-template-columns: minmax(7rem, 28%) minmax(0, 1fr); height: calc(100dvh - 11rem); min-height: 24rem; } .space-tree-panel { padding: .3rem; } .space-toolbar { gap: .25rem; } .space-toolbar :global(.btn) { padding-inline: .45rem; font-size: .75rem; } .space-archived-toggle { margin-left: 0; } .space-move-form { align-items: flex-start; flex-direction: column; } }
+</style>

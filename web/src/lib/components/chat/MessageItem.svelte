@@ -3,6 +3,7 @@
   import { Copy, Download, Ellipsis, GitBranch, Info, Pencil, RotateCcw, Volume2 } from '@lucide/svelte';
   import type { Message } from '../../api';
   import { app } from '../../app-state.svelte';
+  import { downloadUrl, viewerModeFor } from '../../document-viewer';
   import { formatAbsoluteTimestamp } from '../../format';
   import { toasts } from '../../toasts.svelte';
   import { hasDeepResearchMention, withoutDeepResearchMention } from '../../tools';
@@ -145,21 +146,34 @@
     {#if attachments.length}
       <div class="message-attachments">
         {#each attachments as attachment (attachment.attachment_id)}
-          <a
-            class="attachment-link"
-            href="/api/v1/attachments/{encodeURIComponent(attachment.attachment_id)}"
-            download={attachment.name ?? undefined}
-          >
-            {#if attachment.media_type?.startsWith('image/')}
-              <img
-                src="/api/v1/attachments/{encodeURIComponent(attachment.attachment_id)}"
-                alt={attachment.name ?? 'Attached image'}
-              />
-            {:else}
+          {@const name = attachment.name ?? 'Attached file'}
+          {@const href = downloadUrl(attachment.attachment_id)}
+          {@const mode = viewerModeFor(name, attachment.media_type)}
+          {#if attachment.media_type?.startsWith('image/')}
+            <a class="attachment-link" href={href} download={attachment.name ?? undefined}>
+              <img src={href} alt={attachment.name ?? 'Attached image'} />
+            </a>
+          {:else if mode}
+            <div class="attachment-controls">
+              <button
+                class="attachment-link attachment-open"
+                type="button"
+                aria-label={'Open ' + name}
+                onclick={() => app.openDocumentViewer({ attachmentId: attachment.attachment_id, name, page: null })}
+              >
+                <span aria-hidden="true">Open</span><span>{name}</span>
+              </button>
+              <a class="attachment-link attachment-download" href={href} download={name} aria-label={'Download ' + name}>
+                <Download class="icon-sm" aria-hidden="true" />
+                <span>Download</span>
+              </a>
+            </div>
+          {:else}
+            <a class="attachment-link" href={href} download={attachment.name ?? undefined} aria-label={'Download ' + name}>
               <Download class="icon-sm" aria-hidden="true" />
-              <span>{attachment.name ?? 'Attached file'}</span>
-            {/if}
-          </a>
+              <span>{name}</span>
+            </a>
+          {/if}
         {/each}
       </div>
     {/if}
@@ -230,6 +244,9 @@
 </article>
 
 <style>
+  .attachment-controls { display: flex; flex-wrap: wrap; gap: 6px; }
+  .attachment-open { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 24px; min-height: 24px; border: 1px solid var(--border); color: var(--text); cursor: pointer; font: inherit; }
+  .attachment-download { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 24px; min-height: 24px; }
   .message-artifacts,
   .message-documents {
     display: grid;

@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 
 let cancellations = 0;
 let retryAttempts = 0;
+let pageRefreshProposals = 0;
 // Bots M012: successive dream cycles write different continuity notes so the
 // previous-note rotation and the shrink guard are observable. Notes 1 and 2 are
 // both over the 512-byte floor; note 3 collapses and must be refused.
@@ -103,6 +104,10 @@ const FIXTURE_DISCOVERY = {
   'search-degraded-model': { ids: ['web_search', 'fetch'] },
   'search-empty-model': { ids: ['web_search'] },
   'tool-loop-model': { ids: ['web_search', 'fetch'] },
+  // Page actions are discoverable and share one provider-facing page wire.
+  'page-tool-model': { query: 'page', family: 'page' },
+  'page-tool-flow-model': { query: 'page', family: 'page' },
+  'page-refresh-model': { query: 'page', family: 'page' },
   // `schedule_task` is a chat tool; the scheduled run that follows calls
   // `notify_owner`, which is core on the scheduled surface.
   'task-model': {
@@ -161,6 +166,29 @@ function isDiscoveryResult(message) {
 
 function toolResults(body) {
   return body.messages.filter(message => message.role === 'tool' && !isDiscoveryResult(message));
+}
+
+// The text of one message, whether the provider sent a string or content parts.
+function messageTextOf(message) {
+  return typeof message?.content === 'string'
+    ? message.content
+    : Array.isArray(message?.content)
+      ? message.content.map(part => typeof part?.text === 'string' ? part.text : '').join('')
+      : '';
+}
+
+// The server appends the untrusted page context as an extra user-role message
+// after the conversation messages, so the owner's prompt is the last user
+// message that is not an injected context block.
+function ownerPromptIndex(body) {
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message?.role !== 'user') continue;
+    if (messageTextOf(message).trimStart().startsWith('<page>')) continue;
+    return index;
+  }
+  return -1;
 }
 
 // Whether the round already offers what this fixture needs.
@@ -590,7 +618,7 @@ const server = createServer(async (request, response) => {
   }
   if (request.url === '/v1/models' && request.method === 'GET') {
     response.writeHead(200, { 'Content-Type': 'application/json' });
-    const ids = ['fixture-model', 'vision-meta-model', 'text-meta-model', 'slow-model', 'throttle-model', 'markdown-model', 'chart-model', 'chart-bad-model', 'chart-encode-model', 'widget-model', 'widget-form-model', 'widget-bad-model', 'ui-chart-model', 'query-chart-model', 'plugin-model', 'plugin-hostile-model', 'plugin-stream-model', 'plugin-chrome-model', 'plugin-unlisted-model', 'plugin-controls-model', 'tool-loop-model', 'task-model', 'question-model', 'multi-search-model', 'knowledge-brief-model', 'knowledge-brief-empty-model', 'knowledge-brief-live-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-all-fail-model', 'deep-verifier-fail', 'deep-audit-fail-model', 'deep-slow-writer', 'attachment-citation-model', 'attachment-no-text-model', 'file-tool-model', 'file-tool-budget-model', 'file-tool-scope-model', 'file-tool-off-model', 'workspace-tool-model', 'mcp-model', 'mcp-orphan-model', 'mcp-crash-model', 'mcp-slow-model', 'mcp-http-model', 'document-model', 'browser-model', 'browser-private-model', 'browser-credential-model', 'bot-model', 'bot-heavy-model', 'bot-unmetered-model', 'bot-slow-wake-model', 'bot-steps-model', 'agent-lead-model', 'agent-delegation-cycle-model', 'thinking-model', 'search-degraded-model', 'search-empty-model'];
+    const ids = ['fixture-model', 'vision-meta-model', 'text-meta-model', 'slow-model', 'throttle-model', 'markdown-model', 'chart-model', 'chart-bad-model', 'chart-encode-model', 'widget-model', 'widget-form-model', 'widget-bad-model', 'ui-chart-model', 'query-chart-model', 'plugin-model', 'plugin-hostile-model', 'plugin-stream-model', 'plugin-chrome-model', 'plugin-unlisted-model', 'plugin-controls-model', 'tool-loop-model', 'task-model', 'question-model', 'multi-search-model', 'knowledge-brief-model', 'knowledge-brief-empty-model', 'knowledge-brief-live-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-all-fail-model', 'deep-verifier-fail', 'deep-audit-fail-model', 'deep-slow-writer', 'attachment-citation-model', 'attachment-no-text-model', 'file-tool-model', 'file-tool-budget-model', 'file-tool-scope-model', 'file-tool-off-model', 'workspace-tool-model', 'mcp-model', 'mcp-orphan-model', 'mcp-crash-model', 'mcp-slow-model', 'mcp-http-model', 'document-model', 'browser-model', 'browser-private-model', 'browser-credential-model', 'bot-model', 'bot-heavy-model', 'bot-unmetered-model', 'bot-slow-wake-model', 'bot-steps-model', 'agent-lead-model', 'agent-delegation-cycle-model', 'thinking-model', 'search-degraded-model', 'search-empty-model', 'page-tool-model', 'page-tool-flow-model', 'page-refresh-model'];
     response.end(JSON.stringify({
       data: ids.map(id => id === 'thinking-model'
         ? { id, owned_by: 'eggui-e2e', capabilities: { reasoning: { supported: true, effort: ['low', 'high', 'max'] } } }
@@ -619,6 +647,7 @@ const server = createServer(async (request, response) => {
   if (request.url === '/__test/reset') {
     cancellations = 0;
     retryAttempts = 0;
+    pageRefreshProposals = 0;
     dreamNotes = 0;
     lastRequest = null;
     lastAttachmentRequest = null;
@@ -1539,6 +1568,223 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
       await wait(30);
     }
     response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+    response.end('data: [DONE]\n\n');
+    return;
+  }
+  if (body.model === 'page-refresh-model') {
+    const pageTool = Array.isArray(body.tools)
+      ? body.tools.find(tool => (tool.function?.name ?? tool.name) === 'page')
+      : undefined;
+    const schema = pageTool?.function?.parameters ?? pageTool?.parameters ?? {};
+    const properties = schema.properties ?? {};
+    const fields = Object.entries(properties);
+    const field = pattern => fields.find(([name, definition]) =>
+      pattern.test(name) || pattern.test(String(definition?.description ?? '')))?.[0];
+    // Resolve every argument key and the bare action from the SCHEDULED schema
+    // actually advertised on this request, rather than pinning provider keys.
+    const pageIdField = field(/^(?:page[_ -]?id|id)$/i) ?? field(/page.{0,12}id/i);
+    const baseRevisionField = field(/base[_ -]?revision|revision.*base/i) ?? field(/revision/i);
+    const titleField = field(/^(?:page[_ -]?)?title$/i) ?? field(/title/i);
+    // An exact name match beats a description match: the merged wire's
+    // `offset` description mentions the page body.
+    const bodyField = fields.find(([name]) => name === 'body_md')?.[0]
+      ?? fields.find(([name]) => /^(?:markdown|body)$/i.test(name))?.[0]
+      ?? field(/markdown|body(?:_md)?/i);
+    const rationaleField = field(/rationale|reason/i);
+    const actionOptions = Array.isArray(properties.action?.enum) ? properties.action.enum : [];
+    const actionValue = actionOptions.find(value => value === 'propose_revision');
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    const contextText = messages.map(messageTextOf).join('\n');
+    // A page id is a UUID; the sentence that introduces it ends with a
+    // period, which a loose character class would swallow.
+    const pageIdMatch = contextText.match(/["']?page(?:[_ -]?id)["']?\s*[:=]\s*["']?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i)?.[1]
+      ?? contextText.match(/\bpage id\s+([A-Za-z0-9][A-Za-z0-9._-]*)/i)?.[1];
+    const pageId = pageIdMatch?.replace(/[.\s]+$/, '');
+    const revisionMatch = contextText.match(/["']?(?:base[_ -]?revision|page revision|revision)["']?\s*(?:is\s*)?[:=]?\s*["']?(\d+)/i);
+    const baseRevision = Number(revisionMatch?.[1]);
+    const pageToolResult = messages.some(message => message.role === 'tool'
+      && !isDiscoveryResult(message)
+      && (message.name === 'page' || String(message.tool_call_id ?? '').startsWith('call_page_refresh_')));
+    let call = null;
+    if (!pageToolResult && actionValue && pageId && Number.isSafeInteger(baseRevision)
+      && pageIdField && baseRevisionField && titleField && bodyField && rationaleField) {
+      const sequence = pageRefreshProposals;
+      const proposalBody = sequence < 2
+        ? '# M003 living status\n\nRefreshed from the declared sources.\n\nThe fixture sources confirm the current technical baseline.'
+        : '# M003 living status\n\nA second source-backed candidate for the stale-apply check.';
+      const args = { action: actionValue };
+      args[pageIdField] = pageId;
+      args[baseRevisionField] = baseRevision;
+      args[titleField] = 'M003 refreshed status';
+      args[bodyField] = proposalBody;
+      args[rationaleField] = 'The declared Library PDF, URL, and approved MCP tool support this update.';
+      call = {
+        id: 'call_page_refresh_' + sequence,
+        type: 'function',
+        function: { name: 'page', arguments: JSON.stringify(args) }
+      };
+      pageRefreshProposals += 1;
+    }
+    response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    response.flushHeaders();
+    if (call) {
+      response.write('data: ' + JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, ...call }] } }] }) + '\n\n');
+      await wait(30);
+      response.write('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] }) + '\n\n');
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+    const answer = pageToolResult
+      ? 'M003 page refresh proposal recorded.'
+      : 'M003 page-refresh-model could not resolve the advertised SCHEDULED page schema or page context.';
+    response.write('data: ' + JSON.stringify({ choices: [{ delta: { content: answer }, finish_reason: null }] }) + '\n\n');
+    await wait(40);
+    response.write('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\n');
+    response.end('data: [DONE]\n\n');
+    return;
+  }
+  if (body.model === 'page-tool-model') {
+    const toolMessages = toolResults(body);
+    const pageTool = Array.isArray(body.tools)
+      ? body.tools.find(tool => (tool.function?.name ?? tool.name) === 'page')
+      : undefined;
+    const schema = pageTool?.function?.parameters ?? pageTool?.parameters ?? {};
+    const properties = schema.properties ?? {};
+    const fields = Object.entries(properties);
+    // A name match is exact; a description match is a fallback. The merged
+    // wire unions every action's properties, so a description can name a field
+    // the action never uses.
+    const byName = pattern => fields.find(([name]) => pattern.test(name))?.[0];
+    const field = pattern => fields.find(([name, definition]) =>
+      pattern.test(name) || pattern.test(String(definition?.description ?? '')))?.[0];
+    // Derive names from the merged wire actually advertised by the server; the
+    // catalog descriptions themselves don't encode JSON property names.
+    const pageIdField = byName(/^(?:page[_ -]?id|id)$/i) ?? field(/page.{0,12}id/i);
+    const revisionField = byName(/^expected[_ -]?revision$/i)
+      ?? field(/expected[_ -]?revision/i)
+      ?? field(/revision.*expected/i);
+    const headingField = byName(/^heading$/i) ?? field(/heading/i);
+    // The merged wire carries every action's field, so the name decides which
+    // property this action writes; the replacement of a section is
+    // `replacement_md`, not the `body_md` of an append.
+    const replacementField = byName(/^replacement_md$/i)
+      ?? byName(/^(?:body_md|markdown|body)$/i)
+      ?? field(/markdown|body(?:_md)?/i);
+    const actionOptions = Array.isArray(properties.action?.enum) ? properties.action.enum : [];
+    const replaceSectionAction = actionOptions.find(value => value === 'page_replace_section')
+      ?? actionOptions.find(value => value === 'replace_section')
+      ?? 'replace_section';
+    const promptIndex = ownerPromptIndex(body);
+    const userText = promptIndex >= 0 ? messageTextOf(body.messages[promptIndex]) : '';
+    const pageId = userText.match(/M002 target page id:\s*([^\s;]+)/i)?.[1];
+    const expectedRevision = Number(userText.match(/expected page revision:\s*(\d+)/i)?.[1]);
+    let call = null;
+    if (toolMessages.length === 0 && pageId && Number.isSafeInteger(expectedRevision)
+      && pageIdField && revisionField && headingField && replacementField) {
+      const args = {
+        action: replaceSectionAction,
+        [pageIdField]: pageId,
+        [revisionField]: expectedRevision,
+        [headingField]: 'Project status',
+        // The server keeps the matched heading line byte for byte, so the
+        // replacement is the body of the section.
+        [replacementField]: '\nAgent update from page-tool-model.'
+      };
+      call = {
+        id: 'call_page_tool_replace_section',
+        type: 'function',
+        function: { name: 'page', arguments: JSON.stringify(args) }
+      };
+    }
+    response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    response.flushHeaders();
+    if (call) {
+      response.write('data: ' + JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, ...call }] } }] }) + '\n\n');
+      await wait(30);
+      response.write('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] }) + '\n\n');
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+    const answer = toolMessages.length
+      ? 'M002 page-tool-model completed the section replacement.'
+      : 'M002 page-tool-model could not resolve the advertised page action schema.';
+    response.write('data: ' + JSON.stringify({ choices: [{ delta: { content: answer }, finish_reason: null }] }) + '\n\n');
+    await wait(40);
+    response.write('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\n');
+    response.end('data: [DONE]\n\n');
+    return;
+  }
+  if (body.model === 'page-tool-flow-model') {
+    const pageTool = Array.isArray(body.tools)
+      ? body.tools.find(tool => (tool.function?.name ?? tool.name) === 'page')
+      : undefined;
+    const schema = pageTool?.function?.parameters ?? pageTool?.parameters ?? {};
+    const properties = schema.properties ?? {};
+    const fields = Object.entries(properties);
+    // A name match is exact; a description match is a fallback. The merged
+    // wire unions every action's properties, so a description can name a field
+    // the action never uses.
+    const byName = pattern => fields.find(([name]) => pattern.test(name))?.[0];
+    const field = pattern => fields.find(([name, definition]) =>
+      pattern.test(name) || pattern.test(String(definition?.description ?? '')))?.[0];
+    const pageIdField = byName(/^(?:page[_ -]?id|id)$/i) ?? field(/page.{0,12}id/i);
+    const revisionField = byName(/^expected[_ -]?revision$/i)
+      ?? field(/expected[_ -]?revision/i)
+      ?? field(/revision.*expected/i);
+    const bodyField = byName(/^body_md$/i)
+      ?? byName(/^(?:markdown|body)$/i)
+      ?? field(/markdown|body(?:_md)?/i);
+    const attachmentIdField = byName(/^(?:attachment_id|asset_id)$/i)
+      ?? field(/attachment[_ -]?id|asset[_ -]?id/i)
+      ?? field(/attachment|asset|library.{0,12}file/i);
+    const actionOptions = Array.isArray(properties.action?.enum) ? properties.action.enum : [];
+    // Resolve the advertised action value at runtime (the wire may use either
+    // the catalog action or its page_* id); never assume an enum absent from it.
+    const actionFor = suffix => actionOptions.find(value => value === suffix || value.endsWith('_' + suffix));
+    const lastUserIndex = ownerPromptIndex(body);
+    const userText = lastUserIndex >= 0 ? messageTextOf(body.messages[lastUserIndex]) : '';
+    const step = userText.match(/M002 page flow action:\s*(read|append|attach|stale-write)/i)?.[1]?.toLowerCase();
+    const pageId = userText.match(/M002 target page id:\s*([^\s;]+)/i)?.[1];
+    const expectedRevision = Number(userText.match(/expected page revision:\s*(\d+)/i)?.[1]);
+    const attachmentId = userText.match(/M002 target attachment id:\s*([^\s;]+)/i)?.[1]?.replace(/[.\s]+$/, '');
+    const actionSuffix = step === 'stale-write' ? 'append' : step;
+    const actionValue = actionSuffix ? actionFor(actionSuffix) : undefined;
+    const turnToolResults = (body.messages ?? []).slice(lastUserIndex + 1)
+      .filter(message => message.role === 'tool' && !isDiscoveryResult(message));
+    let call = null;
+    const readReady = step === 'read' && Boolean(pageIdField);
+    const appendReady = (step === 'append' || step === 'stale-write')
+      && Boolean(pageIdField && revisionField && bodyField);
+    const attachReady = step === 'attach' && Boolean(pageIdField && attachmentIdField && attachmentId);
+    if (turnToolResults.length === 0 && actionValue && pageId
+      && Number.isSafeInteger(expectedRevision) && (readReady || appendReady || attachReady)) {
+      const args = { action: actionValue, [pageIdField]: pageId };
+      if (step === 'append' || step === 'stale-write') {
+        args[revisionField] = expectedRevision;
+        args[bodyField] = '## Agent appendix\n\nAppended exactly once by page-tool-flow-model.';
+      }
+      if (step === 'attach') args[attachmentIdField] = attachmentId;
+      call = {
+        id: 'call_page_flow_' + step + '_' + turnToolResults.length,
+        type: 'function',
+        function: { name: 'page', arguments: JSON.stringify(args) }
+      };
+    }
+    response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    response.flushHeaders();
+    if (call) {
+      response.write('data: ' + JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, ...call }] } }] }) + '\n\n');
+      await wait(30);
+      response.write('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] }) + '\n\n');
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+    const answer = step && turnToolResults.length
+      ? 'M002 page-tool-flow-model ' + step + ' completed.'
+      : 'M002 page-tool-flow-model could not resolve the advertised page action schema.';
+    response.write('data: ' + JSON.stringify({ choices: [{ delta: { content: answer }, finish_reason: null }] }) + '\n\n');
+    await wait(40);
+    response.write('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\n');
     response.end('data: [DONE]\n\n');
     return;
   }

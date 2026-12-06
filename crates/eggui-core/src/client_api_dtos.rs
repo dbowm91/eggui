@@ -103,6 +103,11 @@ pub struct Conversation {
     #[serde(default)]
     #[schemars(required)]
     pub folder_name: Option<String>,
+    /// Space M002: the page this chat belongs to. The server always
+    /// serializes it; an ordinary chat carries null.
+    #[serde(default)]
+    #[schemars(required)]
+    pub page_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1210,6 +1215,8 @@ pub struct AppSettings {
     pub scheduled_tasks_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled_task_model_creation: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_refresh_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_notifications_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4357,4 +4364,247 @@ pub struct PetRecord {
     pub description: String,
     pub sprite_version_number: f64,
     pub atlas: PetRecordAtlas,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Page {
+    pub id: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    pub title: String,
+    pub body_md: String,
+    pub revision: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(default)]
+    pub archived_at_ms: Option<i64>,
+    pub auto_apply: bool,
+    #[serde(default)]
+    #[schemars(required)]
+    pub last_refresh_at_ms: Option<i64>,
+    #[serde(default)]
+    #[schemars(required)]
+    pub last_refresh_outcome: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PageSummary {
+    pub id: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    pub title: String,
+    pub revision: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(default)]
+    pub archived_at_ms: Option<i64>,
+    pub auto_apply: bool,
+    #[serde(default)]
+    #[schemars(required)]
+    pub last_refresh_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PageRevision {
+    pub page_id: String,
+    pub revision: i64,
+    pub title: String,
+    pub body_md: String,
+    pub author_kind: String,
+    #[serde(default)]
+    pub author_id: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub source_run_id: Option<String>,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PageAsset {
+    pub page_id: String,
+    pub attachment_id: String,
+    pub position: i64,
+    #[serde(default)]
+    pub caption: Option<String>,
+    pub created_at_ms: i64,
+    /// The display name of the referenced file. A page can only reference a
+    /// Library file, so this is null when the attachment is not one.
+    #[serde(default)]
+    #[schemars(required)]
+    pub name: Option<String>,
+    /// The media type of the referenced file, on the same terms as `name`.
+    #[serde(default)]
+    #[schemars(required)]
+    pub media_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PageDetail {
+    #[serde(flatten)]
+    pub page: Page,
+    pub path: Vec<PageSummary>,
+    pub assets: Vec<PageAsset>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PageChatSummary {
+    pub id: String,
+    pub title: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PageSource {
+    pub page_id: String,
+    pub kind: String,
+    #[serde(rename = "ref")]
+    pub reference: String,
+    #[serde(default)]
+    #[schemars(required)]
+    pub label: Option<String>,
+    pub added_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PageProposal {
+    pub id: String,
+    pub page_id: String,
+    pub base_revision: i64,
+    pub title: String,
+    pub body_md: String,
+    #[serde(default)]
+    #[schemars(required)]
+    pub rationale: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    #[schemars(required)]
+    pub created_by_run_id: Option<String>,
+    pub created_at_ms: i64,
+    #[serde(default)]
+    #[schemars(required)]
+    pub decided_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AddPageSourceInput {
+    pub kind: String,
+    #[serde(rename = "ref")]
+    pub reference: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyPageProposalInput {
+    pub expected_revision: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PageProposalApplyResult {
+    pub revision: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PageProposalRejectResult {
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PageRefreshResult {
+    pub status: String,
+    pub run_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PageScheduleResult {
+    pub task_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PageRefreshInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_connection_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PageScheduleInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_connection_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PageListQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CreatePageInput {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_md: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UpdatePageInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_md: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_page_parent_update")]
+    pub parent_id: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_apply: Option<bool>,
+    pub expected_revision: i64,
+}
+
+fn deserialize_page_parent_update<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RestorePageRevisionInput {
+    pub expected_revision: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AttachPageAssetInput {
+    pub attachment_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
 }

@@ -45,6 +45,12 @@ the prefix that dynamically discovered tools share.
 | `read_attachment` | Attachments | Read | chat | on | ready extraction | `attachment_tools_enabled` |
 | `write_document` | Documents | Write | chat, scheduled, bot | on | `documents` feature | — |
 | `edit_document` | Documents | Write | chat, scheduled, bot | on | `documents` feature | — |
+| `page_search` | Documents | Read | chat | on | — | — |
+| `page_read` | Documents | Read | chat | on | — | — |
+| `page_create` | Documents | Write | chat | on | — | — |
+| `page_append` | Documents | Write | chat | on | — | — |
+| `page_replace_section` | Documents | Write | chat | on | — | — |
+| `page_attach` | Documents | Write | chat | on | — | — |
 | `build_software` | Coding | Execute | chat, scheduled, bot | on | coding runtime ready | `coding_enabled` |
 | `workspace_list` | Workspace | Read | chat, scheduled, bot | on | a live workspace | — |
 | `workspace_read` | Workspace | Read | chat, scheduled, bot | on | a live workspace | — |
@@ -86,12 +92,22 @@ are `action` — a string enum of that run's enabled actions — plus the union 
 actions' parameters, with `required: ["action"]` and
 `additionalProperties: false`.
 
-Seven wires carry the families that share a transport: `browser` (9 actions),
+Eight wires carry the families that share a transport: `browser` (9 actions),
 `workspace` (6), `agent_capabilities` (4), `bot` (3), `agent_lifecycle` (3),
-`agent_messages` (3) and `agent_budget` (2). `manage_agent`, `manage_subagent`
-and `bot_check` stay their own tools: the first two already declare an `action`
-parameter of their own, and the third's `name` means a check name with its own
-bound.
+`agent_messages` (3), `agent_budget` (2) and `page` (6: `page_search`,
+`page_read`, `page_create`, `page_append`, `page_replace_section` and
+`page_attach`). `manage_agent`, `manage_subagent` and `bot_check` stay their own
+tools: the first two already declare an `action` parameter of their own, and the
+third's `name` means a check name with its own bound.
+
+The M002 page actions are `CHAT`-only, not `SCHEDULED`. Per-call limits are 8
+search hits with 200-character excerpts, 32 KiB read, 8 KiB each for create,
+append and section replacement, and one attachment. Per run they allow 12 calls,
+96 KiB read, 32 KiB written and 6 attachments. M003 additionally uses
+`page_search` and `page_read` on `SCHEDULED`; the four write/reference actions
+remain chat-only, and `page_propose_revision` is a separate scheduled-only tool.
+The M002 catalog has 36 entries; subtracting its 8 merged wire definitions
+leaves 28 merged entries beyond the wires (previously 30 and 23 respectively).
 
 The merge is a change of spelling, never of capability. Every entry keeps its id,
 its `tool.<id>.enabled` key, its handler, execution class, budget class,

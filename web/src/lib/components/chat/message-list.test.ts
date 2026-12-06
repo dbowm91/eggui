@@ -58,6 +58,7 @@ const conversation: ConversationDetail['conversation'] = {
   pinned: false,
   folder_id: null,
   folder_name: null,
+  page_id: null,
   instructions: null,
   memory_enabled: true,
   model_plugins: true,

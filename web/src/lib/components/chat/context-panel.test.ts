@@ -104,6 +104,7 @@ function detail(): ConversationDetail {
       pinned: false,
       folder_id: 'folder-b1',
       folder_name: 'Ada',
+      page_id: null,
       instructions: null,
       memory_enabled: true,
       model_plugins: true,

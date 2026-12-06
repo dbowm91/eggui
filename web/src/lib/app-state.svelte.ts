@@ -456,6 +456,7 @@ class AppState {
   titleDraft = $state('');
   editingMessageId = $state('');
 
+  documentViewer = $state<{ attachmentId: string; name: string; page: number | null } | null>(null);
   pendingAttachments = $state<Attachment[]>([]);
   attachmentUploads = $state<AttachmentUpload[]>([]);
   attachmentCapabilities = $state<Record<string, AttachmentCapabilityValue>>({});
@@ -520,6 +521,9 @@ class AppState {
   taskNotificationsEnabled = $state(true);
   taskTimezone = $state('');
   scheduledSettingsBusy = $state('');
+  // Space M003: the global switch that gates scheduled page refresh. Manual
+  // 'Refresh now' on a page is an explicit owner action and is never gated.
+  spaceRefreshEnabled = $state(false);
   // Coding M001: the local VM runtime, mirrored from the server.
   codingEnabled = $state(true);
   codingRuntime = $state<CodingRuntimeStatus | null>(null);
@@ -659,6 +663,7 @@ class AppState {
   private effectiveContextRequest = 0;
   private workspaceSubscription: (() => void) | null = null;
   private focusReturn: HTMLElement | null = null;
+  private documentViewerFocusReturn: HTMLElement | null = null;
 
   get isGenerating(): boolean {
     return Boolean(this.activeRun && !terminalStatuses.includes(this.activeRun.status));
@@ -1267,6 +1272,7 @@ class AppState {
     this.scheduledTaskModelCreation = settings.scheduled_task_model_creation ?? true;
     this.taskNotificationsEnabled = settings.task_notifications_enabled ?? true;
     this.taskTimezone = typeof settings.timezone === 'string' ? settings.timezone : '';
+    this.spaceRefreshEnabled = settings.space_refresh_enabled ?? false;
     this.attachmentToolsEnabled = settings.attachment_tools_enabled ?? true;
     this.browserEnabled = settings.browser_enabled ?? false;
     this.browserHeaded = settings.browser_headed ?? false;
@@ -1399,6 +1405,7 @@ class AppState {
       scheduled_tasks_enabled?: boolean;
       scheduled_task_model_creation?: boolean;
       task_notifications_enabled?: boolean;
+      space_refresh_enabled?: boolean;
       timezone?: string | null;
     },
     message: string
@@ -2367,8 +2374,8 @@ class AppState {
       document.title = 'Scheduled · EggUI';
       return;
     }
-    if (route.name === 'library') {
-      document.title = 'Library · EggUI';
+    if (route.name === 'space') {
+      document.title = 'Space · EggUI';
       return;
     }
     if (route.name === 'groups') {
@@ -4121,6 +4128,24 @@ class AppState {
         .map(part => part.name!);
     } catch {
       return [];
+    }
+  }
+
+  openDocumentViewer(input: { attachmentId: string; name: string; page: number | null }): void {
+    if (!this.documentViewer && typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+      this.documentViewerFocusReturn = document.activeElement;
+    }
+    this.documentViewer = { ...input };
+  }
+
+  closeDocumentViewer(): void {
+    this.documentViewer = null;
+    const target = this.documentViewerFocusReturn;
+    this.documentViewerFocusReturn = null;
+    if (target?.isConnected) {
+      requestAnimationFrame(() => {
+        if (target.isConnected) target.focus();
+      });
     }
   }
 

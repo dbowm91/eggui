@@ -30,6 +30,7 @@ const conversation = (overrides: Partial<Conversation> = {}): Conversation => ({
   pinned: false,
   folder_id: null,
   folder_name: null,
+  page_id: null,
   ...overrides
 });
 

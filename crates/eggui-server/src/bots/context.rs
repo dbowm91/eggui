@@ -3168,6 +3168,8 @@ mod tests {
             previous_summary: None,
             previous_updated_at_ms: None,
             rejected_updates: 0,
+            // Space M002: a conversation may belong to a page.
+            page_id: None,
         };
         assert_eq!(record.version, 1);
         let state = BotMemoryState {

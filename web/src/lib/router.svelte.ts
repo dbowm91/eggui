@@ -35,7 +35,12 @@ class Router {
     const next = parseHash(window.location.hash);
     this.route = next;
     this.path = routePath(next);
-    if (!window.location.hash || window.location.hash === '#') {
+    const legacyLibrary = window.location.hash.replace(/^#/, '').split('?')[0] === '/library';
+    if (legacyLibrary) {
+      // Replace, never push: old Library links keep their asset query without
+      // adding a history entry that would send Back to the legacy hash.
+      window.history.replaceState(window.history.state, '', `#${this.path}`);
+    } else if (!window.location.hash || window.location.hash === '#') {
       window.history.replaceState(null, '', `#${this.path}`);
     }
   };

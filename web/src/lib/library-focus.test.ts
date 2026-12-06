@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { render, waitFor } from '@testing-library/svelte';
+import LibraryPage from './components/library/LibraryPage.svelte';
 
 vi.mock('./api', async importOriginal => {
   const actual = await importOriginal<typeof import('./api')>();
@@ -75,6 +77,16 @@ afterEach(() => {
 });
 
 describe('Library asset focus', () => {
+  it('uses its explicit assetId prop as the focus input', async () => {
+    vi.mocked(api.libraryAsset).mockResolvedValue(asset());
+    vi.mocked(api.libraryAssets).mockResolvedValue([asset()]);
+
+    render(LibraryPage, { props: { assetId: 'lib_1' } });
+
+    await waitFor(() => expect(api.libraryAsset).toHaveBeenCalledWith('lib_1'));
+    expect(libraryState.focusId).toBe('lib_1');
+  });
+
   it('selects and highlights the requested asset', async () => {
     const target = asset();
     vi.mocked(api.libraryAsset).mockResolvedValue(target);

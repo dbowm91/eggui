@@ -17,7 +17,8 @@ const conversation: Conversation = {
   archived: false,
   pinned: false,
   folder_id: null,
-  folder_name: null
+  folder_name: null,
+  page_id: null
 };
 
 beforeAll(() => {

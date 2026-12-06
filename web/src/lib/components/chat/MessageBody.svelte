@@ -1,5 +1,6 @@
 <script lang="ts">
   import { app } from '../../app-state.svelte';
+  import { parseAttachmentHref } from '../../document-viewer';
   import { MAX_CHART_SEGMENTS, chartSpecHasQuery, type ChartAttachment } from '../../chart-spec';
   import { CHART_PLACEHOLDER_HEIGHT } from '../../chart-geometry';
   import { splitMessageSegments } from '../../markdown-segments';
@@ -25,6 +26,27 @@
     attachments?: ChartAttachment[];
     allowSnapshot?: boolean;
   } = $props();
+
+  function handleCitationClick(event: MouseEvent) {
+    if (event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const anchor = event.target instanceof Element ? event.target.closest<HTMLAnchorElement>('a[href]') : null;
+    if (!anchor) return;
+    const parsed = parseAttachmentHref(anchor.getAttribute('href') ?? '');
+    if (!parsed || parsed.page === null) return;
+
+    event.preventDefault();
+    const attachment = attachments.find(item => item.attachment_id === parsed.id);
+    app.openDocumentViewer({ attachmentId: parsed.id, name: attachment?.name ?? parsed.id, page: parsed.page });
+  }
+
+  function attachmentCitationAction(node: HTMLElement) {
+    node.addEventListener('click', handleCitationClick);
+    return {
+      destroy() {
+        node.removeEventListener('click', handleCitationClick);
+      }
+    };
+  }
 
   type Prepared =
     | { kind: 'text'; markdown: string }
@@ -83,7 +105,7 @@
 {#each prepared as segment, index (index)}
   {#if segment.kind === 'text'}
     {#if segment.markdown.trim()}
-      <div class="markdown" dir="auto">{@html renderText ? renderText(segment.markdown) : app.renderMessage(segment.markdown, attachments)}</div>
+      <div class="markdown" dir="auto" use:attachmentCitationAction>{@html renderText ? renderText(segment.markdown) : app.renderMessage(segment.markdown, attachments)}</div>
     {/if}
   {:else if segment.ordinal < MAX_CHART_SEGMENTS}
     {#if !segment.closed}

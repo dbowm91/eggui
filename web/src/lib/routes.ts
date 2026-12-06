@@ -4,7 +4,7 @@ export type Route =
   | { name: 'connections' }
   | { name: 'settings'; section: string | null }
   | { name: 'scheduled'; taskId: string | null }
-  | { name: 'library'; assetId: string | null }
+  | { name: 'space'; view: 'pages' | 'files'; pageId: string | null; assetId: string | null; conversationId: string | null }
   | { name: 'agents'; agentId: string | null }
   | { name: 'groups'; groupId: string | null }
   | { name: 'queue' };
@@ -57,10 +57,25 @@ export function parseHash(hash: string): Route {
   }
   if (parts[0] === 'queue') return { name: 'queue' };
   if (parts[0] === 'connections') return { name: 'connections' };
+  if (parts[0] === 'space') {
+    if (parts[1] === 'files') {
+      const asset = new URLSearchParams(search).get('asset')?.trim() ?? '';
+      return { name: 'space', view: 'files', pageId: null, assetId: asset || null, conversationId: null };
+    }
+    const chat = new URLSearchParams(search).get('chat')?.trim() ?? '';
+    return {
+      name: 'space',
+      view: 'pages',
+      pageId: parts[2] ? decodeSegment(parts[2]) : null,
+      assetId: null,
+      conversationId: chat || null
+    };
+  }
   if (parts[0] === 'library') {
-    // Coding M004: `#/library?asset=<library_asset_id>` focuses one saved file.
+    // Keep older coding and document links working; router.sync normalizes this
+    // to the Space Files URL with replaceState so Back does not bounce.
     const asset = new URLSearchParams(search).get('asset')?.trim() ?? '';
-    return { name: 'library', assetId: asset || null };
+    return { name: 'space', view: 'files', pageId: null, assetId: asset || null, conversationId: null };
   }
   if (parts[0] === 'settings') {
     // Tools M001: `#/settings/tools` opens the tool catalog. An unknown section
@@ -86,8 +101,12 @@ export function routePath(route: Route): string {
   if (route.name === 'queue') return '/queue';
   if (route.name === 'project') return `/project/${encodeURIComponent(route.folderId)}`;
   if (route.name === 'connections') return '/connections';
-  if (route.name === 'library') {
-    return route.assetId ? `/library?asset=${encodeURIComponent(route.assetId)}` : '/library';
+  if (route.name === 'space') {
+    if (route.view === 'files') {
+      return route.assetId ? `/space/files?asset=${encodeURIComponent(route.assetId)}` : '/space/files';
+    }
+    const pagePath = route.pageId ? `/space/pages/${encodeURIComponent(route.pageId)}` : '/space/pages';
+    return route.conversationId ? pagePath + '?chat=' + encodeURIComponent(route.conversationId) : pagePath;
   }
   if (route.name === 'settings') {
     return route.section ? `/settings/${encodeURIComponent(route.section)}` : '/settings';

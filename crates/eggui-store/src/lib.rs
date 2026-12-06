@@ -72,11 +72,11 @@ pub use memory_playbooks::{
 pub use portable::{
     PortableAgent, PortableAgentMessage, PortableAgentNote, PortableArchivedMessage,
     PortableBlackboardEntry, PortableBot, PortableConversationSummary, PortableMemoryEpisode,
-    PortableMemorySummaryNode, PortableTaskEvent, PortableTaskGroup, PortableTaskGroupCost,
-    PortableTaskItem, TaskGroupArchive,
+    PortableMemorySummaryNode, PortablePage, PortableTaskEvent, PortableTaskGroup,
+    PortableTaskGroupCost, PortableTaskItem, TaskGroupArchive,
 };
 
-pub const SCHEMA_VERSION: i64 = 63;
+pub const SCHEMA_VERSION: i64 = 66;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -436,6 +436,8 @@ pub struct ScheduledTask {
     pub title: String,
     pub instructions: String,
     pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub page_id: Option<String>,
     pub schedule_kind: String,
     pub timezone: String,
     pub minute_of_hour: Option<i64>,
@@ -826,6 +828,7 @@ pub struct NewScheduledTask {
     pub title: String,
     pub instructions: String,
     pub conversation_id: Option<String>,
+    pub page_id: Option<String>,
     pub schedule: TaskSchedule,
     pub model_connection_id: String,
     pub model_id: String,
@@ -874,7 +877,7 @@ pub struct NewNotification {
     pub dedupe_key: Option<String>,
 }
 
-const SCHEDULED_TASK_COLUMNS: &str = "id,title,instructions,conversation_id,schedule_kind,timezone,minute_of_hour,time_of_day_minutes,weekday_mask,day_of_month,once_at_ms,end_at_ms,next_run_at_ms,state,pause_reason,model_connection_id,model_id,web_search,notification_mode,consecutive_failures,run_count,last_run_at_ms,last_success_at_ms,created_at_ms,updated_at_ms";
+const SCHEDULED_TASK_COLUMNS: &str = "id,title,instructions,conversation_id,schedule_kind,timezone,minute_of_hour,time_of_day_minutes,weekday_mask,day_of_month,once_at_ms,end_at_ms,next_run_at_ms,state,pause_reason,model_connection_id,model_id,web_search,notification_mode,consecutive_failures,run_count,last_run_at_ms,last_success_at_ms,created_at_ms,updated_at_ms,page_id";
 
 const SCHEDULED_TASK_RUN_COLUMNS: &str = "id,task_id,scheduled_for_ms,trigger,status,conversation_id,run_id,started_at_ms,finished_at_ms,timezone,instructions_snapshot,findings,error_code,error_message,missed_count,created_at_ms,coding_deadline_ms,coding_workspace_id";
 
@@ -907,6 +910,7 @@ fn row_scheduled_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledTask
         last_success_at_ms: row.get(22)?,
         created_at_ms: row.get(23)?,
         updated_at_ms: row.get(24)?,
+        page_id: row.get(25)?,
     })
 }
 
@@ -2315,6 +2319,8 @@ pub struct PortableConversation {
     pub agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2339,6 +2345,8 @@ pub struct ConversationSummaryRecord {
     /// Count of drift-guarded replacements refused for this summary.
     #[serde(default)]
     pub rejected_updates: i64,
+    #[serde(default)]
+    pub page_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2553,6 +2561,12 @@ pub struct ExportData {
     pub conversation_summaries: Vec<PortableConversationSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub archived_messages: Vec<PortableArchivedMessage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<PortablePage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub page_revisions: Vec<PageRevision>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub page_assets: Vec<PageAsset>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2589,6 +2603,13 @@ pub struct ImportPreview {
     pub blackboard_entries: usize,
     pub task_groups: usize,
     pub task_items: usize,
+    pub pages: usize,
+    pub page_revisions: usize,
+    pub page_assets: usize,
+    pub dropped_page_assets: usize,
+    pub page_chats_without_page: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub unowned_agents: usize,
     pub archived_ephemeral: usize,
     pub archived_overflow: usize,
@@ -3723,6 +3744,15 @@ impl Store {
             .await
     }
 
+    pub async fn space_refresh_enabled(&self) -> Result<bool, StoreError> {
+        self.setting_flag("space_refresh_enabled", false).await
+    }
+
+    pub async fn set_space_refresh_enabled(&self, enabled: bool) -> Result<(), StoreError> {
+        self.set_setting_flag("space_refresh_enabled", enabled)
+            .await
+    }
+
     pub async fn task_notifications_enabled(&self) -> Result<bool, StoreError> {
         self.setting_flag("task_notifications_enabled", true).await
     }
@@ -3808,8 +3838,79 @@ impl Store {
                 transaction.execute("INSERT INTO conversation_folders(conversation_id,folder_id) VALUES(?1,?2)", params![conversation_id, folder_id])?;
             }
             transaction.commit()?;
-            Ok(ConversationSummary { id: conversation_id, title: "New conversation".into(), created_at_ms: now, updated_at_ms: now, selected_branch_id: branch_id, archived: false, pinned: false, folder_id, folder_name, instructions:None, model_web_search:true, memory_enabled:true, model_ui:true, model_plugins:true })
+            Ok(ConversationSummary { id: conversation_id, title: "New conversation".into(), created_at_ms: now, updated_at_ms: now, selected_branch_id: branch_id, archived: false, pinned: false, folder_id, folder_name, instructions:None, model_web_search:true, memory_enabled:true, model_ui:true, model_plugins:true, page_id: None })
         }).await
+    }
+
+    pub async fn create_page_chat(
+        &self,
+        page_id: String,
+    ) -> Result<ConversationSummary, StoreError> {
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let page_exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pages WHERE id=?1)",
+                [&page_id],
+                |row| row.get(0),
+            )?;
+            if !page_exists {
+                return Err(page_error("page_not_found", "Page was not found."));
+            }
+            let now = now_ms();
+            let conversation_id = Uuid::new_v4().to_string();
+            let branch_id = Uuid::new_v4().to_string();
+            transaction.execute(
+                "INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search,model_plugins,page_id) VALUES(?1,'New conversation',?2,?2,?3,0,0,NULL,1,1,?4)",
+                params![conversation_id, now, branch_id, page_id],
+            )?;
+            transaction.execute(
+                "INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES(?1,?2,'Main',NULL,?3)",
+                params![branch_id, conversation_id, now],
+            )?;
+            transaction.commit()?;
+            Ok(ConversationSummary {
+                id: conversation_id,
+                title: "New conversation".into(),
+                created_at_ms: now,
+                updated_at_ms: now,
+                selected_branch_id: branch_id,
+                archived: false,
+                pinned: false,
+                folder_id: None,
+                folder_name: None,
+                instructions: None,
+                model_web_search: true,
+                memory_enabled: true,
+                model_ui: true,
+                model_plugins: true,
+                page_id: Some(page_id),
+            })
+        })
+        .await
+    }
+
+    pub async fn list_page_chats(
+        &self,
+        page_id: String,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<ConversationSummary>, StoreError> {
+        let limit = limit.clamp(1, 100) as i64;
+        let offset = offset.min(1_000_000) as i64;
+        self.call(move |connection| {
+            let page_exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pages WHERE id=?1)",
+                [&page_id],
+                |row| row.get(0),
+            )?;
+            if !page_exists {
+                return Err(page_error("page_not_found", "Page was not found."));
+            }
+            let mut statement = connection.prepare("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled,model_ui,model_plugins,page_id FROM conversations WHERE page_id=?1 AND archived=0 ORDER BY pinned DESC,updated_at_ms DESC,id LIMIT ?2 OFFSET ?3")?;
+            let rows = statement.query_map(params![page_id, limit, offset], row_conversation)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        })
+        .await
     }
 
     pub async fn list_conversations(
@@ -3829,7 +3930,7 @@ impl Store {
         let limit = limit.clamp(1, 100) as i64;
         let offset = offset.min(1_000_000) as i64;
         self.call(move |connection| {
-            let mut statement = connection.prepare("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled,model_ui,model_plugins FROM conversations WHERE (?1 OR archived=0) AND NOT EXISTS(SELECT 1 FROM agents a LEFT JOIN bots ab ON ab.id=a.bot_id WHERE a.conversation_id=conversations.id OR ab.conversation_id=conversations.id) ORDER BY pinned DESC,updated_at_ms DESC LIMIT ?2 OFFSET ?3")?;
+            let mut statement = connection.prepare("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled,model_ui,model_plugins,page_id FROM conversations WHERE (?1 OR archived=0) AND page_id IS NULL AND NOT EXISTS(SELECT 1 FROM agents a LEFT JOIN bots ab ON ab.id=a.bot_id WHERE a.conversation_id=conversations.id OR ab.conversation_id=conversations.id) ORDER BY pinned DESC,updated_at_ms DESC LIMIT ?2 OFFSET ?3")?;
             let rows = statement.query_map(params![include_archived,limit,offset], row_conversation)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
         }).await
@@ -3846,7 +3947,7 @@ impl Store {
         let limit = limit.clamp(1, 100) as i64;
         let offset = offset.min(1_000_000) as i64;
         self.call(move |connection| {
-            let mut statement = connection.prepare("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled,model_ui,model_plugins FROM conversations WHERE archived=0 AND EXISTS(SELECT 1 FROM conversation_folders cf WHERE cf.conversation_id=conversations.id AND cf.folder_id=?1) AND NOT EXISTS(SELECT 1 FROM agents a LEFT JOIN bots ab ON ab.id=a.bot_id WHERE a.conversation_id=conversations.id OR ab.conversation_id=conversations.id) ORDER BY updated_at_ms DESC,id LIMIT ?2 OFFSET ?3")?;
+            let mut statement = connection.prepare("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled,model_ui,model_plugins,page_id FROM conversations WHERE archived=0 AND EXISTS(SELECT 1 FROM conversation_folders cf WHERE cf.conversation_id=conversations.id AND cf.folder_id=?1) AND NOT EXISTS(SELECT 1 FROM agents a LEFT JOIN bots ab ON ab.id=a.bot_id WHERE a.conversation_id=conversations.id OR ab.conversation_id=conversations.id) ORDER BY updated_at_ms DESC,id LIMIT ?2 OFFSET ?3")?;
             let rows = statement.query_map(params![folder_id,limit,offset], row_conversation)?;
             rows.collect::<Result<Vec<_>,_>>().map_err(Into::into)
         }).await
@@ -4559,6 +4660,25 @@ impl Store {
                 "UPDATE runs SET memory_snapshot_json=?2 WHERE id=?1",
                 params![run_id, encoded],
             )? == 1)
+        })
+        .await
+    }
+
+    pub async fn set_run_page_context_snapshot(
+        &self,
+        run_id: &str,
+        snapshot: Option<String>,
+    ) -> Result<(), StoreError> {
+        let run_id = run_id.to_owned();
+        self.call(move |connection| {
+            let updated = connection.execute(
+                "UPDATE runs SET page_context_snapshot=?2 WHERE id=?1",
+                params![run_id, snapshot],
+            )?;
+            if updated != 1 {
+                return Err(StoreError("Generation run was not found.".into()));
+            }
+            Ok(())
         })
         .await
     }
@@ -8468,6 +8588,9 @@ impl Store {
                 "conversation_drafts",
                 "attachments",
                 "library_assets",
+                "pages",
+                "page_revisions",
+                "page_assets",
                 "message_attachments",
                 "web_evidence",
                 "run_evidence",
@@ -8520,7 +8643,7 @@ impl Store {
         self.call(move |connection| {
             Ok(connection
                 .query_row(
-                    "SELECT conversation_id,branch_id,through_message_id,summary,version,updated_at_ms,previous_summary,previous_updated_at_ms,rejected_updates FROM conversation_summaries WHERE conversation_id=?1 AND branch_id=?2",
+                    "SELECT conversation_id,branch_id,through_message_id,summary,version,updated_at_ms,previous_summary,previous_updated_at_ms,rejected_updates,(SELECT page_id FROM conversations WHERE id=conversation_summaries.conversation_id) FROM conversation_summaries WHERE conversation_id=?1 AND branch_id=?2",
                     params![conversation_id, branch_id],
                     row_conversation_summary,
                 )
@@ -8568,7 +8691,7 @@ impl Store {
         let limit = limit.clamp(1, 20) as i64;
         self.call(move |connection| {
             let mut statement = connection.prepare(
-                "SELECT cs.conversation_id,cs.branch_id,cs.through_message_id,cs.summary,cs.version,cs.updated_at_ms,cs.previous_summary,cs.previous_updated_at_ms,cs.rejected_updates
+                "SELECT cs.conversation_id,cs.branch_id,cs.through_message_id,cs.summary,cs.version,cs.updated_at_ms,cs.previous_summary,cs.previous_updated_at_ms,cs.rejected_updates,(SELECT c.page_id FROM conversations c WHERE c.id=cs.conversation_id)
                  FROM conversation_summaries cs
                  WHERE (?1 IS NULL AND NOT EXISTS(SELECT 1 FROM conversation_folders cf WHERE cf.conversation_id=cs.conversation_id))
                     OR (?1 IS NOT NULL AND EXISTS(SELECT 1 FROM conversation_folders cf WHERE cf.conversation_id=cs.conversation_id AND cf.folder_id=?1))
@@ -8659,7 +8782,7 @@ impl Store {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let existing = transaction
                 .query_row(
-                    "SELECT conversation_id,branch_id,through_message_id,summary,version,updated_at_ms,previous_summary,previous_updated_at_ms,rejected_updates FROM conversation_summaries WHERE conversation_id=?1 AND branch_id=?2",
+                    "SELECT conversation_id,branch_id,through_message_id,summary,version,updated_at_ms,previous_summary,previous_updated_at_ms,rejected_updates,(SELECT page_id FROM conversations WHERE id=conversation_summaries.conversation_id) FROM conversation_summaries WHERE conversation_id=?1 AND branch_id=?2",
                     params![conversation_id, branch_id],
                     row_conversation_summary,
                 )
@@ -8750,7 +8873,7 @@ impl Store {
                 )?;
             }
             let record = transaction.query_row(
-                "SELECT conversation_id,branch_id,through_message_id,summary,version,updated_at_ms,previous_summary,previous_updated_at_ms,rejected_updates FROM conversation_summaries WHERE conversation_id=?1 AND branch_id=?2",
+                "SELECT conversation_id,branch_id,through_message_id,summary,version,updated_at_ms,previous_summary,previous_updated_at_ms,rejected_updates,(SELECT page_id FROM conversations WHERE id=conversation_summaries.conversation_id) FROM conversation_summaries WHERE conversation_id=?1 AND branch_id=?2",
                 params![conversation_id, branch_id],
                 row_conversation_summary,
             )?;
@@ -8876,7 +8999,7 @@ impl Store {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let existing = transaction
                 .query_row(
-                    "SELECT conversation_id,branch_id,through_message_id,summary,version,updated_at_ms,previous_summary,previous_updated_at_ms,rejected_updates FROM conversation_summaries WHERE conversation_id=?1 AND branch_id=?2",
+                    "SELECT conversation_id,branch_id,through_message_id,summary,version,updated_at_ms,previous_summary,previous_updated_at_ms,rejected_updates,(SELECT page_id FROM conversations WHERE id=conversation_summaries.conversation_id) FROM conversation_summaries WHERE conversation_id=?1 AND branch_id=?2",
                     params![conversation_id, branch_id],
                     row_conversation_summary,
                 )
@@ -10541,8 +10664,8 @@ impl Store {
     pub async fn export_bundle(&self) -> Result<ExportBundle, StoreError> {
         self.call(|connection| {
             let transaction = connection.unchecked_transaction()?;
-            let mut conversations_stmt = transaction.prepare("SELECT c.id,c.title,c.created_at_ms,c.updated_at_ms,c.selected_branch_id,c.archived,c.pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=c.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=c.id),c.instructions,c.model_web_search,c.memory_enabled,c.model_ui,c.model_plugins,c.title_is_manual FROM conversations c ORDER BY c.created_at_ms,c.id")?;
-            let mut conversations = conversations_stmt.query_map([], |row| Ok(PortableConversation { conversation:row_conversation(row)?,title_is_manual:row.get::<_,i64>(14)? != 0,agent_id:None,group_id:None }))?.collect::<Result<Vec<_>,_>>()?;
+            let mut conversations_stmt = transaction.prepare("SELECT c.id,c.title,c.created_at_ms,c.updated_at_ms,c.selected_branch_id,c.archived,c.pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=c.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=c.id),c.instructions,c.model_web_search,c.memory_enabled,c.model_ui,c.model_plugins,c.page_id,c.title_is_manual FROM conversations c ORDER BY c.created_at_ms,c.id")?;
+            let mut conversations = conversations_stmt.query_map([], |row| Ok(PortableConversation { conversation:row_conversation(row)?,title_is_manual:row.get::<_,i64>(15)? != 0,agent_id:None,group_id:None,page_id:row.get(14)? }))?.collect::<Result<Vec<_>,_>>()?;
             drop(conversations_stmt);
             let mut branches_stmt = transaction.prepare("SELECT id,conversation_id,name,tip_message_id,created_at_ms,parent_branch_id,fork_message_id FROM branches ORDER BY created_at_ms,id")?;
             let branches = branches_stmt.query_map([], row_branch)?.collect::<Result<Vec<_>,_>>()?;
@@ -10616,7 +10739,19 @@ impl Store {
                 || !sections.task_events.is_empty();
             let has_summary_archive =
                 !sections.conversation_summaries.is_empty() || !sections.archived_messages.is_empty();
-            let format_version = if has_summary_archive {
+            let has_pages = !sections.pages.is_empty()
+                || !sections.page_revisions.is_empty()
+                || !sections.page_assets.is_empty();
+            let has_page_chats = conversations.iter().any(|conversation| conversation.page_id.is_some());
+            let has_revision_run_links = sections
+                .page_revisions
+                .iter()
+                .any(|revision| revision.source_run_id.is_some());
+            let format_version = if has_page_chats || has_revision_run_links {
+                13
+            } else if has_pages {
+                12
+            } else if has_summary_archive {
                 11
             } else if has_autonomous_memory {
                 10
@@ -10645,6 +10780,9 @@ impl Store {
                 summary_nodes:sections.summary_nodes,
                 conversation_summaries:sections.conversation_summaries,
                 archived_messages:sections.archived_messages,
+                pages:sections.pages,
+                page_revisions:sections.page_revisions,
+                page_assets:sections.page_assets,
             };
             let sha256 = checksum(&data)?;
             Ok(ExportBundle { format_version,sha256,data })
@@ -10666,7 +10804,7 @@ impl Store {
         let format_version = bundle.format_version;
         let data = bundle.data;
         if dry_run {
-            preview.existing_id_conflicts = self
+            let (conflicts, dropped_page_assets) = self
                 .call(move |connection| {
                     validate_attachment_availability(connection, &data.messages)?;
                     let mut count = 0;
@@ -10680,9 +10818,13 @@ impl Store {
                             count += 1;
                         }
                     }
-                    Ok(count)
+                    let dropped =
+                        portable::count_missing_page_assets(connection, &data.page_assets)?;
+                    Ok((count, dropped))
                 })
                 .await?;
+            preview.existing_id_conflicts = conflicts;
+            portable::record_missing_page_asset_warning(&mut preview, dropped_page_assets);
             return Ok(preview);
         }
         self.call(move |connection| {
@@ -10727,6 +10869,7 @@ impl Store {
             let mut run_ids=read_id_set(&transaction,"runs")?;
             let mut run_map=HashMap::new();
             for run in &data.runs { run_map.insert(run.id.clone(),remap_id(&run.id,&mut run_ids)); }
+            let page_map = portable::page_id_map(&transaction, &data.pages)?;
             for portable in &data.conversations {
                 let c=&portable.conversation;
                 let id=&conversation_map[&c.id];
@@ -10736,7 +10879,12 @@ impl Store {
                 let memory_enabled = i64::from(c.memory_enabled);
                 let model_ui = i64::from(c.model_ui);
                 let model_plugins = i64::from(c.model_plugins);
-                transaction.execute("INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search,memory_enabled,model_ui,title_is_manual,model_plugins) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",params![id,c.title,c.created_at_ms,c.updated_at_ms,selected,c.archived,c.pinned,instructions,model_web_search,memory_enabled,model_ui,portable.title_is_manual,model_plugins])?;
+                let page_id = portable
+                    .page_id
+                    .as_ref()
+                    .and_then(|source_page_id| page_map.get(source_page_id))
+                    .cloned();
+                transaction.execute("INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,instructions,model_web_search,memory_enabled,model_ui,title_is_manual,model_plugins,page_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",params![id,c.title,c.created_at_ms,c.updated_at_ms,selected,c.archived,c.pinned,instructions,model_web_search,memory_enabled,model_ui,portable.title_is_manual,model_plugins,page_id])?;
             }
             let mut pending_branches=data.branches.clone();
             let mut inserted_branches=HashSet::new();
@@ -10836,6 +10984,17 @@ impl Store {
                     &mut preview,
                 )?;
             }
+            if format_version >= 12 {
+                portable::import_page_sections(
+                    &transaction,
+                    &data,
+                    &conversation_map,
+                    &message_map,
+                    &run_map,
+                    &page_map,
+                    &mut preview,
+                )?;
+            }
             for snapshot in &data.widget_snapshots {
                 let Some(message_id) = message_map.get(&snapshot.message_id) else {
                     continue;
@@ -10863,7 +11022,7 @@ impl Store {
         id: String,
     ) -> Result<Option<ConversationDetail>, StoreError> {
         self.call(move |connection| {
-            let conversation = connection.query_row("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled,model_ui,model_plugins FROM conversations WHERE id=?1", [&id], row_conversation).optional()?;
+            let conversation = connection.query_row("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled,model_ui,model_plugins,page_id FROM conversations WHERE id=?1", [&id], row_conversation).optional()?;
             let Some(conversation) = conversation else { return Ok(None) };
             let mut statement = connection.prepare("WITH RECURSIVE chain(id,parent_id,conversation_id,branch_id,role,content_json,created_at_ms,archived_at_ms,depth) AS (SELECT id,parent_id,conversation_id,branch_id,role,content_json,created_at_ms,archived_at_ms,0 FROM messages WHERE id=(SELECT tip_message_id FROM branches WHERE id=?1) UNION ALL SELECT m.id,m.parent_id,m.conversation_id,m.branch_id,m.role,m.content_json,m.created_at_ms,m.archived_at_ms,c.depth+1 FROM messages m JOIN chain c ON m.id=c.parent_id WHERE m.archived_at_ms IS NULL) SELECT id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms FROM chain WHERE archived_at_ms IS NULL ORDER BY depth DESC")?;
             let rows = statement.query_map([&conversation.selected_branch_id], row_message)?;
@@ -10906,7 +11065,7 @@ impl Store {
     ) -> Result<Option<ConversationDetail>, StoreError> {
         let include_archived = mode == BranchReadMode::All;
         self.call(move |connection| {
-            let mut conversation = connection.query_row("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled,model_ui,model_plugins FROM conversations WHERE id=?1 AND EXISTS(SELECT 1 FROM branches WHERE id=?2 AND conversation_id=?1)", params![id,branch_id], row_conversation).optional()?;
+            let mut conversation = connection.query_row("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled,model_ui,model_plugins,page_id FROM conversations WHERE id=?1 AND EXISTS(SELECT 1 FROM branches WHERE id=?2 AND conversation_id=?1)", params![id,branch_id], row_conversation).optional()?;
             let Some(mut summary) = conversation.take() else { return Ok(None) };
             summary.selected_branch_id = branch_id.clone();
             let mut statement = connection.prepare("WITH RECURSIVE chain(id,parent_id,conversation_id,branch_id,role,content_json,created_at_ms,archived_at_ms,depth) AS (SELECT id,parent_id,conversation_id,branch_id,role,content_json,created_at_ms,archived_at_ms,0 FROM messages WHERE id=(SELECT tip_message_id FROM branches WHERE id=?1) UNION ALL SELECT m.id,m.parent_id,m.conversation_id,m.branch_id,m.role,m.content_json,m.created_at_ms,m.archived_at_ms,c.depth+1 FROM messages m JOIN chain c ON m.id=c.parent_id WHERE (?2 = 1 OR m.archived_at_ms IS NULL)) SELECT id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms FROM chain WHERE (?2 = 1 OR archived_at_ms IS NULL) ORDER BY depth DESC")?;
@@ -11151,7 +11310,7 @@ impl Store {
                     params![id, i64::from(flag), now],
                 )?;
             }
-            let conversation = connection.query_row("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled,model_ui,model_plugins FROM conversations WHERE id=?1", [&id], row_conversation)?;
+            let conversation = connection.query_row("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled,model_ui,model_plugins,page_id FROM conversations WHERE id=?1", [&id], row_conversation)?;
             Ok(Some(conversation))
         })
         .await
@@ -11325,6 +11484,7 @@ impl Store {
                 memory_enabled: memory_enabled != 0,
                 model_ui: model_ui != 0,
                 model_plugins: model_plugins != 0,
+                page_id: None,
             })
         })
         .await
@@ -11361,7 +11521,7 @@ impl Store {
             transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,project_instructions_snapshot,thinking_level,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?9,?10,?10)", params![run_id,conversation_id,branch_id,prompt_id,model_connection_id,model_id,instructions_snapshot,project_instructions_snapshot,thinking_level,now])?;
             transaction.execute("UPDATE conversations SET selected_branch_id=?2,updated_at_ms=?3 WHERE id=?1", params![conversation_id,branch_id,now])?;
             transaction.commit()?;
-            Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id:Some(prompt_id),model_connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,project_instructions_snapshot,memory_snapshot:None,thinking_level,created_at_ms:now,updated_at_ms:now })
+            Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id:Some(prompt_id),model_connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,project_instructions_snapshot,memory_snapshot:None,page_context_snapshot:None,thinking_level,created_at_ms:now,updated_at_ms:now })
         }).await
     }
 
@@ -11386,7 +11546,7 @@ impl Store {
                 instruction_snapshots(&transaction, &conversation_id)?;
             transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,project_instructions_snapshot,thinking_level,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?9,?10,?10)", params![run_id,conversation_id,branch_id,message_id,model_connection_id,model_id,instructions_snapshot,project_instructions_snapshot,thinking_level,now])?;
             transaction.commit()?;
-            Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id:Some(message_id),model_connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,project_instructions_snapshot,memory_snapshot:None,thinking_level,created_at_ms:now,updated_at_ms:now })
+            Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id:Some(message_id),model_connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,project_instructions_snapshot,memory_snapshot:None,page_context_snapshot:None,thinking_level,created_at_ms:now,updated_at_ms:now })
         }).await
     }
 
@@ -11439,7 +11599,8 @@ impl Store {
         self.call(move |connection| {
             Ok(connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM message_attachments WHERE attachment_id=?1)
-                     OR EXISTS(SELECT 1 FROM library_assets WHERE attachment_id=?1)",
+                     OR EXISTS(SELECT 1 FROM library_assets WHERE attachment_id=?1)
+                     OR EXISTS(SELECT 1 FROM page_assets WHERE attachment_id=?1)",
                 [id],
                 |row| row.get(0),
             )?)
@@ -12008,7 +12169,8 @@ impl Store {
             let mut statement = transaction.prepare(
                 "SELECT a.id FROM attachments a WHERE a.created_at_ms < ?1 \
                  AND NOT EXISTS(SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=a.id) \
-                 AND NOT EXISTS(SELECT 1 FROM library_assets la WHERE la.attachment_id=a.id)",
+                 AND NOT EXISTS(SELECT 1 FROM library_assets la WHERE la.attachment_id=a.id) \
+                 AND NOT EXISTS(SELECT 1 FROM page_assets pa WHERE pa.attachment_id=a.id)",
             )?;
             let ids = statement
                 .query_map([older_than_ms], |row| row.get(0))?
@@ -12036,7 +12198,8 @@ impl Store {
             for id in ids {
                 let referenced: bool = transaction.query_row(
                     "SELECT EXISTS(SELECT 1 FROM message_attachments WHERE attachment_id=?1)
-                         OR EXISTS(SELECT 1 FROM library_assets WHERE attachment_id=?1)",
+                         OR EXISTS(SELECT 1 FROM library_assets WHERE attachment_id=?1)
+                         OR EXISTS(SELECT 1 FROM page_assets WHERE attachment_id=?1)",
                     [&id],
                     |row| row.get(0),
                 )?;
@@ -12080,11 +12243,18 @@ impl Store {
     pub async fn unregister_attachment(&self, id: String) -> Result<bool, StoreError> {
         self.call(move |connection| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let (message_reference, library_reference) = tx.query_row(
+            let (message_reference, library_reference, page_reference) = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM message_attachments WHERE attachment_id=?1),
-                        EXISTS(SELECT 1 FROM library_assets WHERE attachment_id=?1)",
+                        EXISTS(SELECT 1 FROM library_assets WHERE attachment_id=?1),
+                        EXISTS(SELECT 1 FROM page_assets WHERE attachment_id=?1)",
                 [&id],
-                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, bool>(0)?,
+                        row.get::<_, bool>(1)?,
+                        row.get::<_, bool>(2)?,
+                    ))
+                },
             )?;
             if library_reference {
                 return Err(StoreError(
@@ -12096,13 +12266,1589 @@ impl Store {
                     "Attachment is still referenced by conversation history.".into(),
                 ));
             }
+            if page_reference {
+                return Err(StoreError(
+                    "This file is attached to a page. Remove the page reference first.".into(),
+                ));
+            }
             let removed = tx.execute("DELETE FROM attachments WHERE id=?1", [&id])? == 1;
             tx.commit()?;
             Ok(removed)
         })
         .await
     }
+}
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Page {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub title: String,
+    pub body_md: String,
+    pub revision: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub archived_at_ms: Option<i64>,
+    pub source_conversation_id: Option<String>,
+    pub source_message_id: Option<String>,
+    pub source_run_id: Option<String>,
+    pub auto_apply: bool,
+    pub last_refresh_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageSummary {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub title: String,
+    pub revision: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub archived_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageRevision {
+    pub page_id: String,
+    pub revision: i64,
+    pub title: String,
+    pub body_md: String,
+    pub author_kind: String,
+    pub author_id: Option<String>,
+    pub note: Option<String>,
+    pub created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageAsset {
+    pub page_id: String,
+    pub attachment_id: String,
+    pub position: i64,
+    pub caption: Option<String>,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageSource {
+    pub page_id: String,
+    pub kind: String,
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub label: Option<String>,
+    pub added_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageProposal {
+    pub id: String,
+    pub page_id: String,
+    pub base_revision: i64,
+    pub title: String,
+    pub body_md: String,
+    pub rationale: Option<String>,
+    pub created_by_run_id: Option<String>,
+    pub status: String,
+    pub created_at_ms: i64,
+    pub decided_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageFilter {
+    /// None means any parent; Some(None) selects root pages.
+    pub parent_id: Option<Option<String>>,
+    /// None means both states; Some(false) hides archived pages.
+    pub archived: Option<bool>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+const PAGE_MAX_ACTIVE: i64 = 1_000;
+const PAGE_MAX_DEPTH: usize = 5;
+const PAGE_MAX_BODY_CHARS: usize = 131_072;
+const PAGE_MAX_TITLE_CHARS: usize = 160;
+
+fn page_error(code: &str, message: &str) -> StoreError {
+    StoreError(format!("{code}: {message}"))
+}
+
+const PAGE_MAX_SOURCE_REF_CHARS: usize = 2_048;
+const PAGE_MAX_SOURCE_LABEL_CHARS: usize = 160;
+const PAGE_MAX_PROPOSAL_RATIONALE_CHARS: usize = 2_048;
+const PAGE_AUTO_APPLY_MAX_CHANGED_BYTES: usize = 8 * 1_024;
+const PAGE_AUTO_APPLY_MAX_DIFF_CELLS: usize = 1_000_000;
+
+fn validate_page_source_kind(kind: &str) -> Result<(), StoreError> {
+    if matches!(kind, "library_asset" | "mcp_tool" | "url") {
+        Ok(())
+    } else {
+        Err(page_error(
+            "page_source_invalid",
+            "Invalid page source kind.",
+        ))
+    }
+}
+
+fn validate_page_source_ref(kind: &str, reference: &str) -> Result<(), StoreError> {
+    validate_page_source_kind(kind)?;
+    let length = reference.chars().count();
+    if !(1..=PAGE_MAX_SOURCE_REF_CHARS).contains(&length) {
+        return Err(page_error(
+            "page_source_invalid",
+            "A page source reference must be 1 to 2048 characters.",
+        ));
+    }
+    let valid = match kind {
+        "library_asset" => !reference.chars().any(char::is_control),
+        "mcp_tool" => reference
+            .split_once('/')
+            .is_some_and(|(server_id, tool_name)| !server_id.is_empty() && !tool_name.is_empty()),
+        "url" => {
+            let Some((scheme, rest)) = reference.split_once("://") else {
+                return Err(page_error(
+                    "page_source_invalid",
+                    "A page URL source must be an absolute HTTP(S) URL.",
+                ));
+            };
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
+                && !authority.is_empty()
+                && !authority.starts_with(':')
+                && !authority.ends_with(':')
+                && !authority.contains('@')
+                && !rest.contains('\\')
+                && !reference.chars().any(char::is_whitespace)
+                && !reference.chars().any(char::is_control)
+        }
+        _ => false,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(page_error(
+            "page_source_invalid",
+            "The page source reference is not valid for its kind.",
+        ))
+    }
+}
+
+fn validate_page_source_label(label: Option<&str>) -> Result<(), StoreError> {
+    if label.is_some_and(|value| value.chars().count() > PAGE_MAX_SOURCE_LABEL_CHARS) {
+        return Err(page_error(
+            "page_source_invalid",
+            "A page source label cannot exceed 160 characters.",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PageLineDiff {
+    changed_lines: usize,
+    changed_bytes: usize,
+}
+
+fn bounded_page_line_diff(base: &str, candidate: &str) -> Option<PageLineDiff> {
+    let base_lines: Vec<&str> = base.split('\n').collect();
+    let candidate_lines: Vec<&str> = candidate.split('\n').collect();
+    let width = candidate_lines.len().checked_add(1)?;
+    let height = base_lines.len().checked_add(1)?;
+    let cell_count = width.checked_mul(height)?;
+    if cell_count > PAGE_AUTO_APPLY_MAX_DIFF_CELLS {
+        return None;
+    }
+
+    let mut lcs = vec![0_u32; cell_count];
+    let mut i = base_lines.len();
+    while i > 0 {
+        i -= 1;
+        let mut j = candidate_lines.len();
+        while j > 0 {
+            j -= 1;
+            let cell = i * width + j;
+            lcs[cell] = if base_lines[i] == candidate_lines[j] {
+                lcs[(i + 1) * width + j + 1] + 1
+            } else {
+                lcs[(i + 1) * width + j].max(lcs[i * width + j + 1])
+            };
+        }
+    }
+
+    let mut removed = 0_usize;
+    let mut added = 0_usize;
+    let mut changed_bytes = 0_usize;
+    let mut i = 0_usize;
+    let mut j = 0_usize;
+    while i < base_lines.len() && j < candidate_lines.len() {
+        if base_lines[i] == candidate_lines[j] {
+            i += 1;
+            j += 1;
+        } else if lcs[(i + 1) * width + j] >= lcs[i * width + j + 1] {
+            removed += 1;
+            changed_bytes = changed_bytes.saturating_add(base_lines[i].len().saturating_add(1));
+            i += 1;
+        } else {
+            added += 1;
+            changed_bytes =
+                changed_bytes.saturating_add(candidate_lines[j].len().saturating_add(1));
+            j += 1;
+        }
+    }
+    while i < base_lines.len() {
+        removed += 1;
+        changed_bytes = changed_bytes.saturating_add(base_lines[i].len().saturating_add(1));
+        i += 1;
+    }
+    while j < candidate_lines.len() {
+        added += 1;
+        changed_bytes = changed_bytes.saturating_add(candidate_lines[j].len().saturating_add(1));
+        j += 1;
+    }
+    Some(PageLineDiff {
+        changed_lines: removed.saturating_add(added),
+        changed_bytes,
+    })
+}
+
+fn atx_heading_text(line: &str) -> Option<String> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 {
+        return None;
+    }
+    let content = &line[indent..];
+    let hashes = content.bytes().take_while(|byte| *byte == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let after = &content[hashes..];
+    if !after.is_empty() && !after.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let text = after.trim();
+    let trailing_hashes = text.bytes().rev().take_while(|byte| *byte == b'#').count();
+    let text = if trailing_hashes > 0
+        && trailing_hashes < text.len()
+        && text.as_bytes()[text.len() - trailing_hashes - 1].is_ascii_whitespace()
+    {
+        text[..text.len() - trailing_hashes].trim_end()
+    } else {
+        text
+    };
+    Some(text.to_owned())
+}
+
+fn is_setext_underline(line: &str) -> bool {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 {
+        return false;
+    }
+    let content = line[indent..].trim();
+    !content.is_empty()
+        && (content.bytes().all(|byte| byte == b'=') || content.bytes().all(|byte| byte == b'-'))
+}
+
+fn markdown_heading_counts(markdown: &str) -> HashMap<String, usize> {
+    let lines: Vec<&str> = markdown.lines().collect();
+    let mut outside_fences = vec![true; lines.len()];
+    let mut fence: Option<(char, usize)> = None;
+    for (index, line) in lines.iter().enumerate() {
+        if let Some((marker, opening_length)) = fence {
+            outside_fences[index] = false;
+            if code_fence_close(line, marker, opening_length) {
+                fence = None;
+            }
+        } else if let Some((marker, opening_length, _)) = code_fence_open(line) {
+            outside_fences[index] = false;
+            fence = Some((marker, opening_length));
+        }
+    }
+
+    let mut headings = HashMap::new();
+    let mut index = 0_usize;
+    while index < lines.len() {
+        if !outside_fences[index] {
+            index += 1;
+            continue;
+        }
+        if let Some(text) = atx_heading_text(lines[index]) {
+            *headings.entry(text).or_insert(0) += 1;
+        } else if index + 1 < lines.len()
+            && outside_fences[index + 1]
+            && !lines[index].trim().is_empty()
+            && is_setext_underline(lines[index + 1])
+        {
+            *headings.entry(lines[index].trim().to_owned()).or_insert(0) += 1;
+            index += 1;
+        }
+        index += 1;
+    }
+    headings
+}
+
+fn page_removes_heading(base: &str, candidate: &str) -> bool {
+    let before = markdown_heading_counts(base);
+    let after = markdown_heading_counts(candidate);
+    before
+        .iter()
+        .any(|(heading, count)| after.get(heading).copied().unwrap_or(0) < *count)
+}
+
+fn auto_apply_page_proposal_is_bounded(
+    base_title: &str,
+    base_body: &str,
+    candidate_title: &str,
+    candidate_body: &str,
+) -> bool {
+    if page_removes_heading(base_body, candidate_body) {
+        return false;
+    }
+    let Some(mut diff) = bounded_page_line_diff(base_body, candidate_body) else {
+        return false;
+    };
+    if base_title != candidate_title {
+        diff.changed_lines = diff.changed_lines.saturating_add(2);
+        diff.changed_bytes = diff
+            .changed_bytes
+            .saturating_add(base_title.len())
+            .saturating_add(candidate_title.len())
+            .saturating_add(2);
+    }
+    let base_line_count = base_body.split('\n').count();
+    let changed_line_limit = (base_line_count / 5).max(5);
+    diff.changed_lines > 0
+        && diff.changed_lines <= changed_line_limit
+        && diff.changed_bytes <= PAGE_AUTO_APPLY_MAX_CHANGED_BYTES
+}
+
+fn validate_page_title(title: &str) -> Result<String, StoreError> {
+    let title = title.trim();
+    if title.is_empty() || title.chars().count() > PAGE_MAX_TITLE_CHARS {
+        return Err(page_error(
+            "page_invalid",
+            "A page title must be 1 to 160 characters.",
+        ));
+    }
+    Ok(title.to_owned())
+}
+
+fn validate_page_body(body: &str) -> Result<(), StoreError> {
+    if body.chars().count() > PAGE_MAX_BODY_CHARS {
+        return Err(page_error(
+            "page_body_too_large",
+            "Page body exceeds 131072 characters.",
+        ));
+    }
+    Ok(())
+}
+
+fn check_page_revision(page: &Page, expected: i64) -> Result<(), StoreError> {
+    if page.revision != expected {
+        return Err(page_error(
+            "page_revision_conflict",
+            &format!(
+                "Expected revision {expected}, current revision is {}.",
+                page.revision
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn row_page(row: &rusqlite::Row<'_>) -> rusqlite::Result<Page> {
+    Ok(Page {
+        id: row.get(0)?,
+        parent_id: row.get(1)?,
+        title: row.get(2)?,
+        body_md: row.get(3)?,
+        revision: row.get(4)?,
+        created_at_ms: row.get(5)?,
+        updated_at_ms: row.get(6)?,
+        archived_at_ms: row.get(7)?,
+        source_conversation_id: row.get(8)?,
+        source_message_id: row.get(9)?,
+        source_run_id: row.get(10)?,
+        auto_apply: row.get::<_, i64>(11)? != 0,
+        last_refresh_at_ms: row.get(12)?,
+    })
+}
+
+fn row_page_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<PageSummary> {
+    Ok(PageSummary {
+        id: row.get(0)?,
+        parent_id: row.get(1)?,
+        title: row.get(2)?,
+        revision: row.get(3)?,
+        created_at_ms: row.get(4)?,
+        updated_at_ms: row.get(5)?,
+        archived_at_ms: row.get(6)?,
+    })
+}
+
+fn row_page_revision(row: &rusqlite::Row<'_>) -> rusqlite::Result<PageRevision> {
+    Ok(PageRevision {
+        page_id: row.get(0)?,
+        revision: row.get(1)?,
+        title: row.get(2)?,
+        body_md: row.get(3)?,
+        author_kind: row.get(4)?,
+        author_id: row.get(5)?,
+        note: row.get(6)?,
+        created_at_ms: row.get(7)?,
+        source_run_id: row.get(8)?,
+    })
+}
+
+fn row_page_asset(row: &rusqlite::Row<'_>) -> rusqlite::Result<PageAsset> {
+    Ok(PageAsset {
+        page_id: row.get(0)?,
+        attachment_id: row.get(1)?,
+        position: row.get(2)?,
+        caption: row.get(3)?,
+        created_at_ms: row.get(4)?,
+    })
+}
+
+fn row_page_source(row: &rusqlite::Row<'_>) -> rusqlite::Result<PageSource> {
+    Ok(PageSource {
+        page_id: row.get(0)?,
+        kind: row.get(1)?,
+        reference: row.get(2)?,
+        label: row.get(3)?,
+        added_at_ms: row.get(4)?,
+    })
+}
+
+fn row_page_proposal(row: &rusqlite::Row<'_>) -> rusqlite::Result<PageProposal> {
+    Ok(PageProposal {
+        id: row.get(0)?,
+        page_id: row.get(1)?,
+        base_revision: row.get(2)?,
+        title: row.get(3)?,
+        body_md: row.get(4)?,
+        rationale: row.get(5)?,
+        created_by_run_id: row.get(6)?,
+        status: row.get(7)?,
+        created_at_ms: row.get(8)?,
+        decided_at_ms: row.get(9)?,
+    })
+}
+
+fn page_proposal_by_id(
+    connection: &Connection,
+    proposal_id: &str,
+) -> Result<Option<PageProposal>, StoreError> {
+    Ok(connection
+        .query_row(
+            "SELECT id,page_id,base_revision,title,body_md,rationale,created_by_run_id,status,created_at_ms,decided_at_ms FROM page_proposals WHERE id=?1",
+            [proposal_id],
+            row_page_proposal,
+        )
+        .optional()?)
+}
+
+fn page_by_id(connection: &Connection, id: &str) -> Result<Option<Page>, StoreError> {
+    Ok(connection
+        .query_row(
+            "SELECT id,parent_id,title,body_md,revision,created_at_ms,updated_at_ms,archived_at_ms,source_conversation_id,source_message_id,source_run_id,auto_apply,last_refresh_at_ms FROM pages WHERE id=?1",
+            [id],
+            row_page,
+        )
+        .optional()?)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_page_revision(
+    transaction: &Transaction<'_>,
+    page_id: &str,
+    revision: i64,
+    title: &str,
+    body_md: &str,
+    author_kind: &str,
+    author_id: Option<&str>,
+    note: Option<&str>,
+    created_at_ms: i64,
+) -> Result<(), StoreError> {
+    insert_page_revision_with_run(
+        transaction,
+        page_id,
+        revision,
+        title,
+        body_md,
+        author_kind,
+        author_id,
+        note,
+        created_at_ms,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_page_revision_with_run(
+    transaction: &Transaction<'_>,
+    page_id: &str,
+    revision: i64,
+    title: &str,
+    body_md: &str,
+    author_kind: &str,
+    author_id: Option<&str>,
+    note: Option<&str>,
+    created_at_ms: i64,
+    source_run_id: Option<&str>,
+) -> Result<(), StoreError> {
+    transaction.execute(
+        "INSERT INTO page_revisions(page_id,revision,title,body_md,author_kind,author_id,note,created_at_ms,source_run_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![page_id, revision, title, body_md, author_kind, author_id, note, created_at_ms, source_run_id],
+    )?;
+    Ok(())
+}
+
+fn prune_page_revisions(transaction: &Transaction<'_>, page_id: &str) -> Result<(), StoreError> {
+    transaction.execute(
+        "DELETE FROM page_revisions WHERE page_id=?1 AND revision<>1 AND revision NOT IN (SELECT revision FROM page_revisions WHERE page_id=?1 ORDER BY revision DESC LIMIT 50)",
+        [page_id],
+    )?;
+    Ok(())
+}
+
+fn page_depth(connection: &Connection, id: &str) -> Result<i64, StoreError> {
+    Ok(connection.query_row(
+        "WITH RECURSIVE ancestry(id,parent_id,depth) AS (\
+           SELECT id,parent_id,1 FROM pages WHERE id=?1 \
+           UNION ALL \
+           SELECT p.id,p.parent_id,a.depth+1 FROM pages p JOIN ancestry a ON p.id=a.parent_id WHERE a.depth<6\
+         ) SELECT COALESCE(MAX(depth),0) FROM ancestry",
+        [id],
+        |row| row.get(0),
+    )?)
+}
+
+fn page_descendants(connection: &Connection, id: &str) -> Result<Vec<(String, i64)>, StoreError> {
+    let mut statement = connection.prepare(
+        "WITH RECURSIVE descendants(id,depth) AS (\
+           SELECT id,1 FROM pages WHERE id=?1 \
+           UNION ALL \
+           SELECT child.id,d.depth+1 FROM pages child JOIN descendants d ON child.parent_id=d.id WHERE d.depth<5\
+         ) SELECT id,depth FROM descendants ORDER BY depth,id",
+    )?;
+    let rows = statement.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+impl Store {
+    // ---------------------------------------------------------------
+    // Space Pages M001
+    // ---------------------------------------------------------------
+
+    pub async fn create_page(
+        &self,
+        id: String,
+        parent_id: Option<String>,
+        title: String,
+        body_md: String,
+    ) -> Result<Page, StoreError> {
+        let title = validate_page_title(&title)?;
+        validate_page_body(&body_md)?;
+        if id.trim().is_empty() || id.len() > 128 {
+            return Err(page_error("page_invalid", "Invalid page identifier."));
+        }
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let count: i64 = transaction.query_row(
+                "SELECT count(*) FROM pages WHERE archived_at_ms IS NULL",
+                [],
+                |row| row.get(0),
+            )?;
+            if count >= PAGE_MAX_ACTIVE {
+                return Err(page_error("page_limit", "The active page limit has been reached."));
+            }
+            if let Some(parent_id) = parent_id.as_deref() {
+                let parent = page_by_id(&transaction, parent_id)?
+                    .ok_or_else(|| page_error("page_not_found", "Page parent was not found."))?;
+                if parent.archived_at_ms.is_some() {
+                    return Err(page_error(
+                        "page_archived_parent",
+                        "A page cannot be created under an archived parent.",
+                    ));
+                }
+                if page_depth(&transaction, parent_id)? >= PAGE_MAX_DEPTH as i64 {
+                    return Err(page_error("page_depth_exceeded", "Page depth cannot exceed five."));
+                }
+            }
+            let now = now_ms();
+            transaction.execute(
+                "INSERT INTO pages(id,parent_id,title,body_md,revision,created_at_ms,updated_at_ms,archived_at_ms) VALUES(?1,?2,?3,?4,1,?5,?5,NULL)",
+                params![id, parent_id, title, body_md, now],
+            )?;
+            insert_page_revision(&transaction, &id, 1, &title, &body_md, "owner", None, None, now)?;
+            let page = page_by_id(&transaction, &id)?
+                .ok_or_else(|| page_error("page_not_found", "Created page was not found."))?;
+            transaction.commit()?;
+            Ok(page)
+        })
+        .await
+    }
+
+    pub async fn get_page(&self, id: String) -> Result<Option<Page>, StoreError> {
+        self.call(move |connection| page_by_id(connection, &id))
+            .await
+    }
+
+    /// Returns the path from the root through id, or None when it is absent.
+    pub async fn page_path(&self, id: String) -> Result<Option<Vec<PageSummary>>, StoreError> {
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "WITH RECURSIVE ancestry(id,parent_id,title,revision,created_at_ms,updated_at_ms,archived_at_ms,depth) AS (\
+                   SELECT id,parent_id,title,revision,created_at_ms,updated_at_ms,archived_at_ms,0 FROM pages WHERE id=?1 \
+                   UNION ALL \
+                   SELECT p.id,p.parent_id,p.title,p.revision,p.created_at_ms,p.updated_at_ms,p.archived_at_ms,a.depth+1 \
+                   FROM pages p JOIN ancestry a ON p.id=a.parent_id WHERE a.depth<4\
+                 ) \
+                 SELECT id,parent_id,title,revision,created_at_ms,updated_at_ms,archived_at_ms FROM ancestry ORDER BY depth DESC",
+            )?;
+            let path = statement
+                .query_map([id], row_page_summary)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((!path.is_empty()).then_some(path))
+        })
+        .await
+    }
+
+    pub async fn list_pages(&self, filter: PageFilter) -> Result<Vec<PageSummary>, StoreError> {
+        let (parent_mode, parent_id) = match filter.parent_id {
+            None => (0_i64, None),
+            Some(None) => (1_i64, None),
+            Some(Some(id)) => (2_i64, Some(id)),
+        };
+        let archived = filter.archived.map(i64::from);
+        let limit = if filter.limit == 0 {
+            50_i64
+        } else {
+            filter.limit.clamp(1, 100) as i64
+        };
+        let offset = i64::try_from(filter.offset).unwrap_or(i64::MAX);
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT id,parent_id,title,revision,created_at_ms,updated_at_ms,archived_at_ms FROM pages \
+                 WHERE (?1=0 OR (?1=1 AND parent_id IS NULL) OR (?1=2 AND parent_id=?2)) \
+                   AND (?3 IS NULL OR (archived_at_ms IS NOT NULL)=?3) \
+                 ORDER BY updated_at_ms DESC,id LIMIT ?4 OFFSET ?5",
+            )?;
+            let rows = statement.query_map(
+                params![parent_mode, parent_id, archived, limit, offset],
+                row_page_summary,
+            )?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
+    pub async fn search_pages(
+        &self,
+        query: String,
+        filter: PageFilter,
+    ) -> Result<Vec<PageSummary>, StoreError> {
+        let query = query.trim().to_owned();
+        if query.is_empty() || query.chars().count() > 256 {
+            return Err(page_error(
+                "invalid_page_filter",
+                "Page search must be 1 to 256 characters.",
+            ));
+        }
+        let (parent_mode, parent_id) = match filter.parent_id {
+            None => (0_i64, None),
+            Some(None) => (1_i64, None),
+            Some(Some(id)) => (2_i64, Some(id)),
+        };
+        let archived = filter.archived.map(i64::from);
+        let limit = if filter.limit == 0 {
+            50_i64
+        } else {
+            filter.limit.clamp(1, 100) as i64
+        };
+        let offset = i64::try_from(filter.offset).unwrap_or(i64::MAX);
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT id,parent_id,title,revision,created_at_ms,updated_at_ms,archived_at_ms FROM pages \
+                 WHERE (?1=0 OR (?1=1 AND parent_id IS NULL) OR (?1=2 AND parent_id=?2)) \
+                   AND (?3 IS NULL OR (archived_at_ms IS NOT NULL)=?3) \
+                   AND (instr(lower(title),lower(?4))>0 OR instr(lower(body_md),lower(?4))>0) \
+                 ORDER BY updated_at_ms DESC,id LIMIT ?5 OFFSET ?6",
+            )?;
+            let rows = statement.query_map(
+                params![parent_mode, parent_id, archived, query, limit, offset],
+                row_page_summary,
+            )?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
+    pub async fn update_page(
+        &self,
+        id: String,
+        expected_revision: i64,
+        title: Option<String>,
+        body_md: Option<String>,
+        author_id: Option<String>,
+        note: Option<String>,
+    ) -> Result<Page, StoreError> {
+        self.update_page_with_attribution(
+            id,
+            expected_revision,
+            title,
+            body_md,
+            "owner".into(),
+            author_id,
+            None,
+            note,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_page_with_attribution(
+        &self,
+        id: String,
+        expected_revision: i64,
+        title: Option<String>,
+        body_md: Option<String>,
+        author_kind: String,
+        author_id: Option<String>,
+        source_run_id: Option<String>,
+        note: Option<String>,
+    ) -> Result<Page, StoreError> {
+        if !matches!(author_kind.as_str(), "owner" | "agent" | "bot" | "import") {
+            return Err(page_error(
+                "page_author_invalid",
+                "Invalid revision author kind.",
+            ));
+        }
+        if author_kind == "agent" && source_run_id.is_none() {
+            return Err(page_error(
+                "page_run_required",
+                "Agent revisions require a source run.",
+            ));
+        }
+        if author_kind != "agent" && source_run_id.is_some() {
+            return Err(page_error(
+                "page_author_invalid",
+                "Only agent revisions may have a source run.",
+            ));
+        }
+        if let Some(value) = title.as_deref() {
+            validate_page_title(value)?;
+        }
+        if let Some(value) = body_md.as_deref() {
+            validate_page_body(value)?;
+        }
+        if note
+            .as_deref()
+            .is_some_and(|value| value.chars().count() > 500)
+        {
+            return Err(page_error(
+                "page_invalid",
+                "Revision note exceeds 500 characters.",
+            ));
+        }
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let page = page_by_id(&transaction, &id)?
+                .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
+            check_page_revision(&page, expected_revision)?;
+            if let Some(run_id) = source_run_id.as_deref() {
+                let run_exists: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1)",
+                    [run_id],
+                    |row| row.get(0),
+                )?;
+                if !run_exists {
+                    return Err(page_error("page_run_not_found", "Source run was not found."));
+                }
+            }
+            let next_title = title.unwrap_or(page.title.clone());
+            let next_body = body_md.unwrap_or(page.body_md.clone());
+            let next_revision = page.revision + 1;
+            let now = now_ms();
+            insert_page_revision_with_run(
+                &transaction,
+                &id,
+                next_revision,
+                &next_title,
+                &next_body,
+                &author_kind,
+                author_id.as_deref(),
+                note.as_deref(),
+                now,
+                source_run_id.as_deref(),
+            )?;
+            transaction.execute(
+                "UPDATE pages SET title=?2,body_md=?3,revision=?4,updated_at_ms=?5 WHERE id=?1 AND revision=?6",
+                params![id, next_title, next_body, next_revision, now, expected_revision],
+            )?;
+            prune_page_revisions(&transaction, &id)?;
+            let updated = page_by_id(&transaction, &id)?
+                .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
+            transaction.commit()?;
+            Ok(updated)
+        })
+        .await
+    }
+
+    pub async fn move_page(
+        &self,
+        id: String,
+        new_parent_id: Option<String>,
+        expected_revision: i64,
+    ) -> Result<Page, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let page = page_by_id(&transaction, &id)?
+                .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
+            check_page_revision(&page, expected_revision)?;
+            if page.parent_id == new_parent_id {
+                transaction.commit()?;
+                return Ok(page);
+            }
+            let descendants = page_descendants(&transaction, &id)?;
+            let subtree_height = descendants.iter().map(|(_, depth)| *depth).max().unwrap_or(1);
+            let mut parent_depth = 0;
+            if let Some(parent_id) = new_parent_id.as_deref() {
+                if descendants.iter().any(|(descendant, _)| descendant == parent_id) {
+                    return Err(page_error("page_cycle", "A page cannot be moved below itself."));
+                }
+                let parent = page_by_id(&transaction, parent_id)?
+                    .ok_or_else(|| page_error("page_not_found", "New parent page was not found."))?;
+                if parent.archived_at_ms.is_some() {
+                    return Err(page_error(
+                        "page_archived_parent",
+                        "A page cannot be moved under an archived parent.",
+                    ));
+                }
+                parent_depth = page_depth(&transaction, parent_id)?;
+            }
+            if parent_depth + subtree_height > PAGE_MAX_DEPTH as i64 {
+                return Err(page_error("page_depth_exceeded", "Page depth cannot exceed five."));
+            }
+            let next_revision = page.revision + 1;
+            let now = now_ms();
+            insert_page_revision(
+                &transaction,
+                &id,
+                next_revision,
+                &page.title,
+                &page.body_md,
+                "owner",
+                None,
+                None,
+                now,
+            )?;
+            transaction.execute(
+                "UPDATE pages SET parent_id=?2,revision=?3,updated_at_ms=?4 WHERE id=?1 AND revision=?5",
+                params![id, new_parent_id, next_revision, now, expected_revision],
+            )?;
+            prune_page_revisions(&transaction, &id)?;
+            let moved = page_by_id(&transaction, &id)?
+                .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
+            transaction.commit()?;
+            Ok(moved)
+        })
+        .await
+    }
+
+    pub async fn archive_page(&self, id: String) -> Result<bool, StoreError> {
+        self.archive_or_restore_page(id, true).await
+    }
+
+    pub async fn restore_page(&self, id: String) -> Result<bool, StoreError> {
+        self.archive_or_restore_page(id, false).await
+    }
+
+    async fn archive_or_restore_page(&self, id: String, archive: bool) -> Result<bool, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let page = page_by_id(&transaction, &id)?
+                .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
+            if !archive
+                && let Some(parent_id) = page.parent_id.as_deref()
+                && page_by_id(&transaction, parent_id)?
+                    .is_some_and(|parent| parent.archived_at_ms.is_some())
+            {
+                return Err(page_error(
+                    "page_archived_parent",
+                    "Restore the archived parent before restoring this page.",
+                ));
+            }
+            let now = now_ms();
+            let mut changed = false;
+            for (page_id, _) in page_descendants(&transaction, &id)? {
+                let Some(subpage) = page_by_id(&transaction, &page_id)? else {
+                    continue;
+                };
+                if archive == subpage.archived_at_ms.is_some() {
+                    continue;
+                }
+                let next_revision = subpage.revision + 1;
+                insert_page_revision(
+                    &transaction,
+                    &page_id,
+                    next_revision,
+                    &subpage.title,
+                    &subpage.body_md,
+                    "owner",
+                    None,
+                    None,
+                    now,
+                )?;
+                transaction.execute(
+                    "UPDATE pages SET archived_at_ms=?2,revision=?3,updated_at_ms=?4 WHERE id=?1",
+                    params![page_id, archive.then_some(now), next_revision, now],
+                )?;
+                if archive {
+                    transaction.execute(
+                        "UPDATE scheduled_tasks SET state='paused',pause_reason='page_archived',updated_at_ms=?2 WHERE page_id=?1 AND state='active'",
+                        params![page_id, now],
+                    )?;
+                } else {
+                    transaction.execute(
+                        "UPDATE scheduled_tasks SET state='active',pause_reason=NULL,updated_at_ms=?2 WHERE page_id=?1 AND state='paused' AND pause_reason='page_archived'",
+                        params![page_id, now],
+                    )?;
+                }
+                prune_page_revisions(&transaction, &page_id)?;
+                changed = true;
+            }
+            transaction.commit()?;
+            Ok(changed)
+        })
+        .await
+    }
+
+    pub async fn list_page_revisions(
+        &self,
+        id: String,
+        limit: usize,
+    ) -> Result<Vec<PageRevision>, StoreError> {
+        let limit = if limit == 0 { 50 } else { limit.clamp(1, 50) } as i64;
+        self.call(move |connection| {
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pages WHERE id=?1)",
+                [&id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(page_error("page_not_found", "Page was not found."));
+            }
+            let mut statement = connection.prepare(
+                "SELECT page_id,revision,title,body_md,author_kind,author_id,note,created_at_ms,source_run_id FROM page_revisions WHERE page_id=?1 ORDER BY revision DESC LIMIT ?2",
+            )?;
+            let rows = statement.query_map(params![id, limit], row_page_revision)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
+    pub async fn restore_page_revision(
+        &self,
+        id: String,
+        revision: i64,
+        expected_revision: i64,
+    ) -> Result<Page, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let page = page_by_id(&transaction, &id)?
+                .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
+            check_page_revision(&page, expected_revision)?;
+            let target = transaction
+                .query_row(
+                    "SELECT page_id,revision,title,body_md,author_kind,author_id,note,created_at_ms,source_run_id FROM page_revisions WHERE page_id=?1 AND revision=?2",
+                    params![id, revision],
+                    row_page_revision,
+                )
+                .optional()?
+                .ok_or_else(|| page_error("page_revision_not_found", "Page revision was not found."))?;
+            let next_revision = page.revision + 1;
+            let now = now_ms();
+            let note = format!("Restored revision {revision}");
+            insert_page_revision(
+                &transaction,
+                &id,
+                next_revision,
+                &target.title,
+                &target.body_md,
+                "owner",
+                None,
+                Some(&note),
+                now,
+            )?;
+            transaction.execute(
+                "UPDATE pages SET title=?2,body_md=?3,revision=?4,updated_at_ms=?5 WHERE id=?1 AND revision=?6",
+                params![id, target.title, target.body_md, next_revision, now, expected_revision],
+            )?;
+            prune_page_revisions(&transaction, &id)?;
+            let restored = page_by_id(&transaction, &id)?
+                .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
+            transaction.commit()?;
+            Ok(restored)
+        })
+        .await
+    }
+
+    pub async fn attach_page_asset(
+        &self,
+        page_id: String,
+        attachment_id: String,
+        position: i64,
+        caption: Option<String>,
+    ) -> Result<PageAsset, StoreError> {
+        if caption
+            .as_deref()
+            .is_some_and(|value| value.chars().count() > 200)
+        {
+            return Err(page_error(
+                "page_invalid",
+                "Asset caption exceeds 200 characters.",
+            ));
+        }
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if page_by_id(&transaction, &page_id)?.is_none() {
+                return Err(page_error("page_not_found", "Page was not found."));
+            }
+            let attachment_exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM attachments WHERE id=?1)",
+                [&attachment_id],
+                |row| row.get(0),
+            )?;
+            if !attachment_exists {
+                return Err(page_error("page_asset_not_found", "Attachment was not found."));
+            }
+            let now = now_ms();
+            transaction.execute(
+                "INSERT INTO page_assets(page_id,attachment_id,position,caption,created_at_ms) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(page_id,attachment_id) DO NOTHING",
+                params![page_id, attachment_id, position, caption, now],
+            )?;
+            let asset = transaction.query_row(
+                "SELECT page_id,attachment_id,position,caption,created_at_ms FROM page_assets WHERE page_id=?1 AND attachment_id=?2",
+                params![page_id, attachment_id],
+                row_page_asset,
+            )?;
+            transaction.commit()?;
+            Ok(asset)
+        })
+        .await
+    }
+
+    pub async fn detach_page_asset(
+        &self,
+        page_id: String,
+        attachment_id: String,
+    ) -> Result<bool, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if page_by_id(&transaction, &page_id)?.is_none() {
+                return Err(page_error("page_not_found", "Page was not found."));
+            }
+            let removed = transaction.execute(
+                "DELETE FROM page_assets WHERE page_id=?1 AND attachment_id=?2",
+                params![page_id, attachment_id],
+            )? == 1;
+            transaction.commit()?;
+            Ok(removed)
+        })
+        .await
+    }
+
+    pub async fn list_page_assets(&self, page_id: String) -> Result<Vec<PageAsset>, StoreError> {
+        self.call(move |connection| {
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pages WHERE id=?1)",
+                [&page_id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(page_error("page_not_found", "Page was not found."));
+            }
+            let mut statement = connection.prepare(
+                "SELECT page_id,attachment_id,position,caption,created_at_ms FROM page_assets WHERE page_id=?1 ORDER BY position,created_at_ms,attachment_id",
+            )?;
+            let rows = statement.query_map([page_id], row_page_asset)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
+    pub async fn add_page_source(
+        &self,
+        page_id: String,
+        kind: String,
+        reference: String,
+        label: Option<String>,
+    ) -> Result<PageSource, StoreError> {
+        validate_page_source_ref(&kind, &reference)?;
+        validate_page_source_label(label.as_deref())?;
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if page_by_id(&transaction, &page_id)?.is_none() {
+                return Err(page_error("page_not_found", "Page was not found."));
+            }
+            match kind.as_str() {
+                "library_asset" => {
+                    let exists: bool = transaction.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM attachments WHERE id=?1)",
+                        [&reference],
+                        |row| row.get(0),
+                    )?;
+                    if !exists {
+                        return Err(page_error(
+                            "page_source_not_found",
+                            "The Library attachment was not found.",
+                        ));
+                    }
+                }
+                "mcp_tool" => {
+                    let (server_id, tool_name) = reference
+                        .split_once('/')
+                        .expect("MCP references are validated before the store call");
+                    let approved: bool = transaction.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM mcp_tool_metadata WHERE server_id=?1 AND tool_name=?2 AND approved_at_ms IS NOT NULL AND disabled_at_ms IS NULL)",
+                        params![server_id, tool_name],
+                        |row| row.get(0),
+                    )?;
+                    if !approved {
+                        return Err(page_error(
+                            "page_source_not_approved",
+                            "The MCP tool is not currently approved.",
+                        ));
+                    }
+                }
+                "url" => {}
+                _ => unreachable!("source kind is validated before the store call"),
+            }
+            let added_at_ms = now_ms();
+            transaction.execute(
+                "INSERT INTO page_sources(page_id,kind,ref,label,added_at_ms) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(page_id,kind,ref) DO UPDATE SET label=excluded.label",
+                params![page_id, kind, reference, label, added_at_ms],
+            )?;
+            let source = transaction.query_row(
+                "SELECT page_id,kind,ref,label,added_at_ms FROM page_sources WHERE page_id=?1 AND kind=?2 AND ref=?3",
+                params![page_id, kind, reference],
+                row_page_source,
+            )?;
+            transaction.commit()?;
+            Ok(source)
+        })
+        .await
+    }
+
+    pub async fn remove_page_source(
+        &self,
+        page_id: String,
+        kind: String,
+        reference: String,
+    ) -> Result<bool, StoreError> {
+        validate_page_source_ref(&kind, &reference)?;
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if page_by_id(&transaction, &page_id)?.is_none() {
+                return Err(page_error("page_not_found", "Page was not found."));
+            }
+            let removed = transaction.execute(
+                "DELETE FROM page_sources WHERE page_id=?1 AND kind=?2 AND ref=?3",
+                params![page_id, kind, reference],
+            )? == 1;
+            transaction.commit()?;
+            Ok(removed)
+        })
+        .await
+    }
+
+    pub async fn list_page_sources(&self, page_id: String) -> Result<Vec<PageSource>, StoreError> {
+        self.call(move |connection| {
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pages WHERE id=?1)",
+                [&page_id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(page_error("page_not_found", "Page was not found."));
+            }
+            let mut statement = connection.prepare(
+                "SELECT page_id,kind,ref,label,added_at_ms FROM page_sources WHERE page_id=?1 ORDER BY added_at_ms,kind,ref",
+            )?;
+            let rows = statement.query_map([page_id], row_page_source)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_page_proposal(
+        &self,
+        page_id: String,
+        base_revision: i64,
+        title: String,
+        body_md: String,
+        rationale: Option<String>,
+        created_by_run_id: Option<String>,
+    ) -> Result<PageProposal, StoreError> {
+        let title = validate_page_title(&title)?;
+        validate_page_body(&body_md)?;
+        if base_revision < 1
+            || rationale
+                .as_deref()
+                .is_some_and(|value| value.chars().count() > PAGE_MAX_PROPOSAL_RATIONALE_CHARS)
+        {
+            return Err(page_error(
+                "page_proposal_invalid",
+                "The page proposal base revision or rationale is invalid.",
+            ));
+        }
+        let proposal_id = Uuid::new_v4().to_string();
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let page = page_by_id(&transaction, &page_id)?
+                .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
+            if page.archived_at_ms.is_some() {
+                return Err(page_error(
+                    "page_archived",
+                    "An archived page cannot receive a refresh proposal.",
+                ));
+            }
+            let now = now_ms();
+            transaction.execute(
+                "UPDATE page_proposals SET status='superseded',decided_at_ms=?2 WHERE page_id=?1 AND status='pending'",
+                params![page_id, now],
+            )?;
+            transaction.execute(
+                "INSERT INTO page_proposals(id,page_id,base_revision,title,body_md,rationale,created_by_run_id,status,created_at_ms,decided_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',?8,NULL)",
+                params![
+                    proposal_id,
+                    page_id,
+                    base_revision,
+                    title,
+                    body_md,
+                    rationale,
+                    created_by_run_id,
+                    now,
+                ],
+            )?;
+
+            if page.auto_apply
+                && page.revision == base_revision
+                && auto_apply_page_proposal_is_bounded(
+                    &page.title,
+                    &page.body_md,
+                    &title,
+                    &body_md,
+                )
+            {
+                let next_revision = page.revision + 1;
+                insert_page_revision_with_run(
+                    &transaction,
+                    &page_id,
+                    next_revision,
+                    &title,
+                    &body_md,
+                    "agent",
+                    None,
+                    Some("Applied page proposal"),
+                    now,
+                    created_by_run_id.as_deref(),
+                )?;
+                transaction.execute(
+                    "UPDATE pages SET title=?2,body_md=?3,revision=?4,updated_at_ms=?5 WHERE id=?1 AND revision=?6",
+                    params![page_id, title, body_md, next_revision, now, page.revision],
+                )?;
+                transaction.execute(
+                    "UPDATE page_proposals SET status='applied',decided_at_ms=?2 WHERE id=?1 AND status='pending'",
+                    params![proposal_id, now],
+                )?;
+                prune_page_revisions(&transaction, &page_id)?;
+            }
+            let proposal = page_proposal_by_id(&transaction, &proposal_id)?
+                .ok_or_else(|| page_error("page_proposal_not_found", "Page proposal was not found."))?;
+            transaction.commit()?;
+            Ok(proposal)
+        })
+        .await
+    }
+
+    pub async fn apply_page_proposal(
+        &self,
+        proposal_id: String,
+        expected_revision: i64,
+    ) -> Result<Page, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let proposal = page_proposal_by_id(&transaction, &proposal_id)?
+                .ok_or_else(|| page_error("page_proposal_not_found", "Page proposal was not found."))?;
+            if proposal.status != "pending" {
+                return Err(page_error(
+                    "page_proposal_not_applicable",
+                    "Only a pending page proposal can be applied.",
+                ));
+            }
+            let page = page_by_id(&transaction, &proposal.page_id)?
+                .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
+            if page.revision != proposal.base_revision {
+                transaction.execute(
+                    "UPDATE page_proposals SET status='superseded',decided_at_ms=?2 WHERE id=?1 AND status='pending'",
+                    params![proposal_id, now_ms()],
+                )?;
+                transaction.commit()?;
+                return Err(page_error(
+                    "page_proposal_stale",
+                    "The page changed after this proposal was created.",
+                ));
+            }
+            check_page_revision(&page, expected_revision)?;
+            let next_revision = page.revision + 1;
+            let now = now_ms();
+            insert_page_revision_with_run(
+                &transaction,
+                &proposal.page_id,
+                next_revision,
+                &proposal.title,
+                &proposal.body_md,
+                "agent",
+                None,
+                Some("Applied page proposal"),
+                now,
+                proposal.created_by_run_id.as_deref(),
+            )?;
+            transaction.execute(
+                "UPDATE pages SET title=?2,body_md=?3,revision=?4,updated_at_ms=?5 WHERE id=?1 AND revision=?6",
+                params![proposal.page_id, proposal.title, proposal.body_md, next_revision, now, expected_revision],
+            )?;
+            transaction.execute(
+                "UPDATE page_proposals SET status='applied',decided_at_ms=?2 WHERE id=?1 AND status='pending'",
+                params![proposal_id, now],
+            )?;
+            prune_page_revisions(&transaction, &proposal.page_id)?;
+            let updated = page_by_id(&transaction, &proposal.page_id)?
+                .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
+            transaction.commit()?;
+            Ok(updated)
+        })
+        .await
+    }
+
+    pub async fn reject_page_proposal(
+        &self,
+        proposal_id: String,
+    ) -> Result<PageProposal, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let proposal = page_proposal_by_id(&transaction, &proposal_id)?
+                .ok_or_else(|| page_error("page_proposal_not_found", "Page proposal was not found."))?;
+            if proposal.status != "pending" {
+                return Err(page_error(
+                    "page_proposal_not_applicable",
+                    "Only a pending page proposal can be rejected.",
+                ));
+            }
+            let decided_at_ms = now_ms();
+            transaction.execute(
+                "UPDATE page_proposals SET status='rejected',decided_at_ms=?2 WHERE id=?1 AND status='pending'",
+                params![proposal_id, decided_at_ms],
+            )?;
+            let rejected = page_proposal_by_id(&transaction, &proposal_id)?
+                .ok_or_else(|| page_error("page_proposal_not_found", "Page proposal was not found."))?;
+            transaction.commit()?;
+            Ok(rejected)
+        })
+        .await
+    }
+
+    pub async fn list_page_proposals(
+        &self,
+        page_id: String,
+        status: Option<String>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<PageProposal>, StoreError> {
+        if status.as_deref().is_some_and(|value| {
+            !matches!(value, "pending" | "applied" | "rejected" | "superseded")
+        }) {
+            return Err(page_error(
+                "invalid_page_filter",
+                "Invalid page proposal status filter.",
+            ));
+        }
+        let limit = if limit == 0 { 50 } else { limit.clamp(1, 100) } as i64;
+        let offset = offset.min(i64::MAX as usize) as i64;
+        self.call(move |connection| {
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pages WHERE id=?1)",
+                [&page_id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(page_error("page_not_found", "Page was not found."));
+            }
+            let mut statement = connection.prepare(
+                "SELECT id,page_id,base_revision,title,body_md,rationale,created_by_run_id,status,created_at_ms,decided_at_ms FROM page_proposals WHERE page_id=?1 AND (?2 IS NULL OR status=?2) ORDER BY created_at_ms DESC,id LIMIT ?3 OFFSET ?4",
+            )?;
+            let rows = statement.query_map(params![page_id, status, limit, offset], row_page_proposal)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
+    pub async fn get_page_proposal(
+        &self,
+        proposal_id: String,
+    ) -> Result<Option<PageProposal>, StoreError> {
+        self.call(move |connection| page_proposal_by_id(connection, &proposal_id))
+            .await
+    }
+
+    pub async fn set_page_auto_apply(
+        &self,
+        page_id: String,
+        enabled: bool,
+    ) -> Result<Page, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let changed = transaction.execute(
+                "UPDATE pages SET auto_apply=?2 WHERE id=?1",
+                params![page_id, i64::from(enabled)],
+            )?;
+            if changed == 0 {
+                return Err(page_error("page_not_found", "Page was not found."));
+            }
+            let page = page_by_id(&transaction, &page_id)?
+                .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
+            transaction.commit()?;
+            Ok(page)
+        })
+        .await
+    }
+
+    pub async fn set_page_last_refresh_at(
+        &self,
+        page_id: String,
+        milliseconds: i64,
+    ) -> Result<Page, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let changed = transaction.execute(
+                "UPDATE pages SET last_refresh_at_ms=?2 WHERE id=?1",
+                params![page_id, milliseconds],
+            )?;
+            if changed == 0 {
+                return Err(page_error("page_not_found", "Page was not found."));
+            }
+            let page = page_by_id(&transaction, &page_id)?
+                .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
+            transaction.commit()?;
+            Ok(page)
+        })
+        .await
+    }
+
+    pub async fn page_refresh_outcome(&self, page_id: &str) -> Result<Option<String>, StoreError> {
+        let page_id = page_id.to_owned();
+        self.call(move |connection| {
+            let row: Option<Option<String>> = connection
+                .query_row(
+                    "SELECT CASE WHEN last_refresh_at_ms IS NULL THEN NULL ELSE COALESCE((SELECT status FROM page_proposals WHERE page_id=pages.id AND created_at_ms>=pages.last_refresh_at_ms ORDER BY created_at_ms DESC,id DESC LIMIT 1),'no_change') END FROM pages WHERE id=?1",
+                    [&page_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            row.ok_or_else(|| page_error("page_not_found", "Page was not found."))
+        })
+        .await
+    }
+
+    pub async fn page_count(&self) -> Result<i64, StoreError> {
+        self.call(|connection| {
+            Ok(connection.query_row(
+                "SELECT count(*) FROM pages WHERE archived_at_ms IS NULL",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+    }
+
+    /// Builds one bounded Markdown snapshot, including descendants when requested.
+    pub async fn ensure_page_export(
+        &self,
+        page_id: String,
+        include_subpages: bool,
+    ) -> Result<String, StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let mut statement = transaction.prepare(
+                "WITH RECURSIVE tree(id,parent_id,title,body_md,depth,path) AS (\
+                   SELECT id,parent_id,title,body_md,1,id FROM pages WHERE id=?1 \
+                   UNION ALL \
+                   SELECT p.id,p.parent_id,p.title,p.body_md,t.depth+1,t.path||'/'||p.id \
+                   FROM pages p JOIN tree t ON p.parent_id=t.id WHERE t.depth<5 AND ?2=1\
+                 ) \
+                 SELECT id,parent_id,title,body_md,depth FROM tree ORDER BY path",
+            )?;
+            let pages = statement
+                .query_map(params![page_id, i64::from(include_subpages)], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(statement);
+            if pages.is_empty() {
+                return Err(page_error("page_not_found", "Page was not found."));
+            }
+            if pages.len() > 100 {
+                return Err(page_error(
+                    "page_export_too_large",
+                    "Page export includes more than 100 pages.",
+                ));
+            }
+            let mut markdown = String::new();
+            for (_, _, title, body_md, depth) in pages {
+                if !markdown.is_empty() {
+                    markdown.push_str("\n\n");
+                }
+                markdown.push_str(&"#".repeat(depth as usize));
+                markdown.push(' ');
+                markdown.push_str(&title.replace(['\r', '\n'], " "));
+                markdown.push_str("\n\n");
+                markdown.push_str(&body_md);
+                if markdown.len() > 1024 * 1024 {
+                    return Err(page_error(
+                        "page_export_too_large",
+                        "Page export exceeds 1 MiB.",
+                    ));
+                }
+            }
+            transaction.commit()?;
+            Ok(markdown)
+        })
+        .await
+    }
     // ---------------------------------------------------------------
     // Library M001
     // ---------------------------------------------------------------
@@ -12355,6 +14101,14 @@ impl Store {
             if deleted_at_ms.is_none() {
                 transaction.commit()?;
                 return Ok(Some(PurgeLibraryOutcome::NotTrashed));
+            }
+            let page_reference: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM page_assets WHERE attachment_id=?1)",
+                [&attachment_id],
+                |row| row.get(0),
+            )?;
+            if page_reference {
+                return Err(StoreError("This file is attached to a page. Remove the page reference before purging it.".into()));
             }
             transaction.execute("DELETE FROM library_assets WHERE id=?1", [&id])?;
             let message_reference: bool = transaction.query_row(
@@ -12806,7 +14560,7 @@ impl Store {
             transaction.execute("UPDATE conversations SET updated_at_ms=?2 WHERE id=?1", params![request.conversation_id, now])?;
             transaction.commit()?;
             let user_message = MessageRecord { id: message_id, conversation_id: request.conversation_id.clone(), branch_id: branch_id.clone(), parent_id: parent_message_id, role: "user".into(), content_json, created_at_ms: now };
-            let run = RunRecord { id: run_id, conversation_id: request.conversation_id, branch_id, parent_message_id: Some(user_message.id.clone()), model_connection_id: request.model_connection_id, model_id: request.model_id, status: RunStatus::Queued, last_sequence: 0, partial_text: String::new(), partial_reasoning: String::new(), instructions_snapshot, project_instructions_snapshot, memory_snapshot: None, thinking_level, created_at_ms: now, updated_at_ms: now };
+            let run = RunRecord { id: run_id, conversation_id: request.conversation_id, branch_id, parent_message_id: Some(user_message.id.clone()), model_connection_id: request.model_connection_id, model_id: request.model_id, status: RunStatus::Queued, last_sequence: 0, partial_text: String::new(), partial_reasoning: String::new(), instructions_snapshot, project_instructions_snapshot, memory_snapshot: None, page_context_snapshot: None, thinking_level, created_at_ms: now, updated_at_ms: now };
             Ok(StartedRun { user_message, run })
         }).await
     }
@@ -12975,7 +14729,7 @@ impl Store {
             transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,project_instructions_snapshot,thinking_level,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?9,?10,?10)", params![run_id,conversation_id,branch_id,parent_message_id,connection_id,model_id,instructions_snapshot,project_instructions_snapshot,thinking_level,now])?;
             transaction.execute("UPDATE conversations SET updated_at_ms=?2 WHERE id=?1", params![conversation_id,now])?;
             transaction.commit()?;
-            Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id,model_connection_id:connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,project_instructions_snapshot,memory_snapshot:None,thinking_level,created_at_ms:now,updated_at_ms:now })
+            Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id,model_connection_id:connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,project_instructions_snapshot,memory_snapshot:None,page_context_snapshot:None,thinking_level,created_at_ms:now,updated_at_ms:now })
         }).await
     }
 
@@ -13050,6 +14804,16 @@ impl Store {
                     ));
                 }
             }
+            if let Some(page_id) = input.page_id.as_deref() {
+                let page = page_by_id(&transaction, page_id)?
+                    .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
+                if page.archived_at_ms.is_some() {
+                    return Err(page_error(
+                        "page_archived",
+                        "An archived page cannot have an active refresh task.",
+                    ));
+                }
+            }
             let active: i64 = transaction.query_row(
                 "SELECT count(*) FROM scheduled_tasks WHERE state='active'",
                 [],
@@ -13064,7 +14828,7 @@ impl Store {
             let id = Uuid::new_v4().to_string();
             let schedule = &input.schedule;
             transaction.execute(
-                "INSERT INTO scheduled_tasks(id,title,instructions,conversation_id,schedule_kind,timezone,minute_of_hour,time_of_day_minutes,weekday_mask,day_of_month,once_at_ms,end_at_ms,next_run_at_ms,state,pause_reason,model_connection_id,model_id,web_search,notification_mode,consecutive_failures,run_count,last_run_at_ms,last_success_at_ms,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'active',NULL,?14,?15,?16,?17,0,0,NULL,NULL,?18,?18)",
+                "INSERT INTO scheduled_tasks(id,title,instructions,conversation_id,schedule_kind,timezone,minute_of_hour,time_of_day_minutes,weekday_mask,day_of_month,once_at_ms,end_at_ms,next_run_at_ms,state,pause_reason,model_connection_id,model_id,web_search,notification_mode,consecutive_failures,run_count,last_run_at_ms,last_success_at_ms,created_at_ms,updated_at_ms,page_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'active',NULL,?14,?15,?16,?17,0,0,NULL,NULL,?18,?18,?19)",
                 params![
                     id,
                     input.title.trim(),
@@ -13083,7 +14847,8 @@ impl Store {
                     input.model_id,
                     i64::from(input.web_search),
                     input.notification_mode,
-                    now
+                    now,
+                    input.page_id
                 ],
             )?;
             let task = transaction
@@ -14577,6 +16342,84 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
         if migrated == 62 {
             transaction.execute_batch(include_str!("../migrations/0063_bot_program_calls.sql"))?;
             migrated = 63;
+        }
+        if migrated == 63 {
+            transaction.execute_batch(include_str!("../migrations/0064_pages.sql"))?;
+            migrated = 64;
+        }
+        if migrated == 64 {
+            let page_chat_column_exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversations') WHERE name='page_id')",
+                [],
+                |row| row.get(0),
+            )?;
+            let revision_run_column_exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('page_revisions') WHERE name='source_run_id')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !page_chat_column_exists && !revision_run_column_exists {
+                transaction.execute_batch(include_str!("../migrations/0065_page_chats.sql"))?;
+            } else {
+                if !page_chat_column_exists {
+                    transaction.execute_batch(
+                        "ALTER TABLE conversations ADD COLUMN page_id TEXT REFERENCES pages(id) ON DELETE SET NULL;",
+                    )?;
+                }
+                transaction.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS conversations_page ON conversations(page_id);",
+                )?;
+                if !revision_run_column_exists {
+                    transaction.execute_batch(
+                        "ALTER TABLE page_revisions ADD COLUMN source_run_id TEXT REFERENCES runs(id) ON DELETE SET NULL;",
+                    )?;
+                }
+                let page_context_snapshot_exists: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('runs') WHERE name='page_context_snapshot')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if !page_context_snapshot_exists {
+                    transaction
+                        .execute_batch("ALTER TABLE runs ADD COLUMN page_context_snapshot TEXT;")?;
+                }
+                transaction.pragma_update(None, "user_version", 65)?;
+            }
+            migrated = 65;
+        }
+        if migrated == 65 {
+            let auto_apply_exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pages') WHERE name='auto_apply')",
+                [],
+                |row| row.get(0),
+            )?;
+            let last_refresh_exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pages') WHERE name='last_refresh_at_ms')",
+                [],
+                |row| row.get(0),
+            )?;
+            let task_page_exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('scheduled_tasks') WHERE name='page_id')",
+                [],
+                |row| row.get(0),
+            )?;
+            for statement in include_str!("../migrations/0066_page_sources.sql").split(';') {
+                let statement = statement.trim();
+                if statement.is_empty() {
+                    continue;
+                }
+                let already_applied = (statement
+                    .starts_with("ALTER TABLE pages ADD COLUMN auto_apply")
+                    && auto_apply_exists)
+                    || (statement.starts_with("ALTER TABLE pages ADD COLUMN last_refresh_at_ms")
+                        && last_refresh_exists)
+                    || (statement.starts_with("ALTER TABLE scheduled_tasks ADD COLUMN page_id")
+                        && task_page_exists);
+                if !already_applied {
+                    transaction.execute_batch(&format!("{statement};"))?;
+                }
+            }
+            migrated = 66;
         }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
@@ -16560,6 +18403,7 @@ fn row_conversation_summary(
         previous_summary: row.get(6)?,
         previous_updated_at_ms: row.get(7)?,
         rejected_updates: row.get(8)?,
+        page_id: row.get(9)?,
     })
 }
 
@@ -17369,6 +19213,14 @@ fn purge_library_rows(
     drop(statement);
     let mut batch = PurgedLibraryBatch::default();
     for (id, attachment_id, _, bytes) in rows {
+        let page_reference: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM page_assets WHERE attachment_id=?1)",
+            [&attachment_id],
+            |row| row.get(0),
+        )?;
+        if page_reference {
+            continue;
+        }
         transaction.execute("DELETE FROM library_assets WHERE id=?1", [&id])?;
         let message_reference: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM message_attachments WHERE attachment_id=?1)",
@@ -17527,7 +19379,7 @@ fn sanitize_widget_parts(content_json: &str, format_version: u32) -> (String, us
 }
 
 fn validate_export(bundle: &ExportBundle) -> Result<ImportPreview, StoreError> {
-    if !matches!(bundle.format_version, 1..=11)
+    if !matches!(bundle.format_version, 1..=13)
         || bundle.data.format_version != bundle.format_version
     {
         return Err(StoreError("Unsupported export format version.".into()));
@@ -17556,6 +19408,12 @@ fn validate_export(bundle: &ExportBundle) -> Result<ImportPreview, StoreError> {
         blackboard_entries: 0,
         task_groups: 0,
         task_items: 0,
+        pages: 0,
+        page_revisions: 0,
+        page_assets: 0,
+        dropped_page_assets: 0,
+        page_chats_without_page: 0,
+        warnings: Vec::new(),
         unowned_agents: 0,
         archived_ephemeral: 0,
         archived_overflow: 0,
@@ -17653,6 +19511,10 @@ fn validate_export(bundle: &ExportBundle) -> Result<ImportPreview, StoreError> {
         let c = &portable.conversation;
         if c.id.is_empty()
             || c.id.len() > 128
+            || portable
+                .page_id
+                .as_ref()
+                .is_some_and(|id| id.is_empty() || id.len() > 128)
             || c.title.trim().is_empty()
             || c.title.len() > 160
             || branches_by_id
@@ -17911,7 +19773,7 @@ fn remap_id(id: &str, used: &mut HashSet<String>) -> String {
 }
 
 fn load_run(connection: &Connection, id: &str) -> Result<Option<RunRecord>, StoreError> {
-    let mut run = connection.query_row("SELECT id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,instructions_snapshot,project_instructions_snapshot,memory_snapshot_json,created_at_ms,updated_at_ms,thinking_level FROM runs WHERE id=?1", [id], row_run).optional()?;
+    let mut run = connection.query_row("SELECT id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,instructions_snapshot,project_instructions_snapshot,memory_snapshot_json,created_at_ms,updated_at_ms,thinking_level,page_context_snapshot FROM runs WHERE id=?1", [id], row_run).optional()?;
     if let Some(record) = run.as_mut() {
         let (text, reasoning) = reconstruct_content_connection(connection, id)?;
         record.partial_text = text;
@@ -17924,7 +19786,7 @@ fn load_run_tx(
     transaction: &rusqlite::Transaction<'_>,
     id: &str,
 ) -> Result<Option<RunRecord>, StoreError> {
-    let mut run = transaction.query_row("SELECT id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,instructions_snapshot,project_instructions_snapshot,memory_snapshot_json,created_at_ms,updated_at_ms,thinking_level FROM runs WHERE id=?1", [id], row_run).optional()?;
+    let mut run = transaction.query_row("SELECT id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,instructions_snapshot,project_instructions_snapshot,memory_snapshot_json,created_at_ms,updated_at_ms,thinking_level,page_context_snapshot FROM runs WHERE id=?1", [id], row_run).optional()?;
     if let Some(record) = run.as_mut() {
         let (text, reasoning) = reconstruct_content_tx(transaction, id)?;
         record.partial_text = text;
@@ -17991,6 +19853,7 @@ fn row_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationSum
         memory_enabled: row.get::<_, i64>(11)? != 0,
         model_ui: row.get::<_, i64>(12)? != 0,
         model_plugins: row.get::<_, i64>(13)? != 0,
+        page_id: row.get(14)?,
     })
 }
 
@@ -18994,6 +20857,7 @@ fn row_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         created_at_ms: row.get(13)?,
         updated_at_ms: row.get(14)?,
         thinking_level: row.get(15)?,
+        page_context_snapshot: row.get(16)?,
     })
 }
 
@@ -24819,6 +26683,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_page_context_snapshot_round_trips_through_run_record() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let started = begin(&store, &conversation.id).await;
+        let snapshot = "# Living page\nPage-specific context.".to_owned();
+
+        store
+            .set_run_page_context_snapshot(&started.run.id, Some(snapshot.clone()))
+            .await
+            .unwrap();
+        let persisted = store.get_run(started.run.id).await.unwrap().unwrap();
+        assert_eq!(
+            persisted.page_context_snapshot.as_deref(),
+            Some(snapshot.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn run_without_page_context_snapshot_reads_as_absent() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let started = begin(&store, &conversation.id).await;
+
+        let persisted = store.get_run(started.run.id).await.unwrap().unwrap();
+        assert_eq!(persisted.page_context_snapshot, None);
+    }
+
+    #[tokio::test]
     async fn memory_snapshot_backs_assistant_sources_and_usage_without_entering_fts() {
         let (_directory, store) = new_store().await;
         let memory = store
@@ -27255,6 +29147,122 @@ mod tests {
         assert_eq!(state, "cancelled");
         assert_eq!(last_error.as_deref(), Some(PROJECT_DELETED));
         assert!(store.due_memory_jobs(10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn page_chat_page_id_round_trips_through_conversation_summaries() {
+        let (_directory, store) = new_store().await;
+        let page = store
+            .create_page(
+                "page-chat-summary".into(),
+                None,
+                "Living page".into(),
+                "Page body".into(),
+            )
+            .await
+            .unwrap();
+        let chat = store.create_page_chat(page.id.clone()).await.unwrap();
+        assert_eq!(chat.page_id.as_deref(), Some(page.id.as_str()));
+
+        let detail = store
+            .get_conversation(chat.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            detail.conversation.page_id.as_deref(),
+            Some(page.id.as_str())
+        );
+        let listed = store.list_page_chats(page.id.clone(), 10, 0).await.unwrap();
+        assert_eq!(listed[0].page_id.as_deref(), Some(page.id.as_str()));
+
+        store
+            .apply_conversation_summary(
+                chat.id.clone(),
+                chat.selected_branch_id.clone(),
+                "Page summary".into(),
+                0,
+                6,
+            )
+            .await
+            .unwrap();
+        let summary = store
+            .conversation_summary(chat.id, chat.selected_branch_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.page_id.as_deref(), Some(page.id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn space_refresh_enabled_defaults_off() {
+        let (_directory, store) = new_store().await;
+        assert!(!store.space_refresh_enabled().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn set_space_refresh_enabled_persists_value() {
+        let (_directory, store) = new_store().await;
+        store.set_space_refresh_enabled(true).await.unwrap();
+        assert!(store.space_refresh_enabled().await.unwrap());
+        store.set_space_refresh_enabled(false).await.unwrap();
+        assert!(!store.space_refresh_enabled().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn page_refresh_outcome_tracks_the_latest_refresh_proposal() {
+        let (_directory, store) = new_store().await;
+        let page = store
+            .create_page(
+                "refresh-outcome-page".into(),
+                None,
+                "Living page".into(),
+                "Original body".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.page_refresh_outcome(&page.id).await.unwrap(), None);
+
+        store
+            .set_page_last_refresh_at(page.id.clone(), 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .page_refresh_outcome(&page.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("no_change")
+        );
+        let proposal = store
+            .create_page_proposal(
+                page.id.clone(),
+                page.revision,
+                page.title.clone(),
+                "Updated body".into(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .page_refresh_outcome(&page.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("pending")
+        );
+        store.reject_page_proposal(proposal.id).await.unwrap();
+        assert_eq!(
+            store
+                .page_refresh_outcome(&page.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("rejected")
+        );
     }
 
     #[tokio::test]
@@ -30996,6 +33004,7 @@ mod tests {
                 model_id: "model-a".into(),
                 web_search: true,
                 notification_mode: "model_decides".into(),
+                page_id: None,
             })
             .await
             .unwrap()
@@ -31273,6 +33282,7 @@ mod tests {
                 model_id: "model-a".into(),
                 web_search: true,
                 notification_mode: "model_decides".into(),
+                page_id: None,
             })
             .await;
         assert!(duplicate.is_err());
@@ -31289,6 +33299,7 @@ mod tests {
                 model_id: "model-a".into(),
                 web_search: true,
                 notification_mode: "model_decides".into(),
+                page_id: None,
             })
             .await;
         assert!(rejected.is_err());
@@ -31606,6 +33617,7 @@ mod tests {
                 model_id: "model-a".into(),
                 web_search: false,
                 notification_mode: "always".into(),
+                page_id: None,
             })
             .await
             .unwrap();

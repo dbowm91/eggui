@@ -3,6 +3,21 @@ use super::*;
 use rusqlite::{Connection, OptionalExtension, Transaction};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortablePage {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub title: String,
+    pub body_md: String,
+    pub revision: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub archived_at_ms: Option<i64>,
+    pub source_conversation_id: Option<String>,
+    pub source_message_id: Option<String>,
+    pub source_run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PortableBot {
     pub id: String,
     pub name: String,
@@ -212,6 +227,9 @@ pub(super) struct PortableSections {
     pub(super) summary_nodes: Vec<PortableMemorySummaryNode>,
     pub(super) conversation_summaries: Vec<PortableConversationSummary>,
     pub(super) archived_messages: Vec<PortableArchivedMessage>,
+    pub(super) pages: Vec<PortablePage>,
+    pub(super) page_revisions: Vec<PageRevision>,
+    pub(super) page_assets: Vec<PageAsset>,
 }
 
 pub(super) fn export_sections(connection: &Connection) -> Result<PortableSections, StoreError> {
@@ -248,6 +266,12 @@ pub(super) fn export_sections(connection: &Connection) -> Result<PortableSection
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    let pages = connection.prepare("SELECT id,parent_id,title,body_md,revision,created_at_ms,updated_at_ms,archived_at_ms,source_conversation_id,source_message_id,source_run_id FROM pages ORDER BY id")?
+        .query_map([], |r| Ok(PortablePage { id:r.get(0)?,parent_id:r.get(1)?,title:r.get(2)?,body_md:r.get(3)?,revision:r.get(4)?,created_at_ms:r.get(5)?,updated_at_ms:r.get(6)?,archived_at_ms:r.get(7)?,source_conversation_id:r.get(8)?,source_message_id:r.get(9)?,source_run_id:r.get(10)? }))?.collect::<Result<Vec<_>,_>>()?;
+    let page_revisions = connection.prepare("SELECT page_id,revision,title,body_md,author_kind,author_id,note,created_at_ms,source_run_id FROM page_revisions ORDER BY page_id,revision")?
+        .query_map([], |r| Ok(PageRevision { page_id:r.get(0)?,revision:r.get(1)?,title:r.get(2)?,body_md:r.get(3)?,author_kind:r.get(4)?,author_id:r.get(5)?,note:r.get(6)?,created_at_ms:r.get(7)?,source_run_id:r.get(8)? }))?.collect::<Result<Vec<_>,_>>()?;
+    let page_assets = connection.prepare("SELECT page_id,attachment_id,position,caption,created_at_ms FROM page_assets ORDER BY page_id,position,attachment_id")?
+        .query_map([], |r| Ok(PageAsset { page_id:r.get(0)?,attachment_id:r.get(1)?,position:r.get(2)?,caption:r.get(3)?,created_at_ms:r.get(4)? }))?.collect::<Result<Vec<_>,_>>()?;
     Ok(PortableSections {
         bots,
         agents,
@@ -261,7 +285,158 @@ pub(super) fn export_sections(connection: &Connection) -> Result<PortableSection
         summary_nodes,
         conversation_summaries,
         archived_messages,
+        pages,
+        page_revisions,
+        page_assets,
     })
+}
+
+fn validate_page_sections(
+    data: &ExportData,
+    preview: &mut ImportPreview,
+) -> Result<(), StoreError> {
+    preview.pages = data.pages.len();
+    preview.page_revisions = data.page_revisions.len();
+    preview.page_assets = data.page_assets.len();
+    if data.pages.len() > 100_000
+        || data
+            .pages
+            .iter()
+            .filter(|page| page.archived_at_ms.is_none())
+            .count()
+            > 1_000
+        || data.page_revisions.len() > data.pages.len().saturating_mul(51)
+        || data.page_assets.len() > 1_000_000
+    {
+        return Err(StoreError(
+            "Export exceeds the supported page record limits.".into(),
+        ));
+    }
+    let page_by_id: HashMap<&str, &PortablePage> = data
+        .pages
+        .iter()
+        .map(|page| (page.id.as_str(), page))
+        .collect();
+    let conversation_ids: HashSet<&str> = data
+        .conversations
+        .iter()
+        .map(|portable| portable.conversation.id.as_str())
+        .collect();
+    let message_ids: HashSet<&str> = data
+        .messages
+        .iter()
+        .map(|message| message.id.as_str())
+        .collect();
+    let run_ids: HashSet<&str> = data.runs.iter().map(|run| run.id.as_str()).collect();
+    if page_by_id.len() != data.pages.len() {
+        return Err(StoreError(
+            "Export contains duplicate page identifiers.".into(),
+        ));
+    }
+    for page in &data.pages {
+        if page.id.is_empty()
+            || page.id.len() > 128
+            || page.title.trim().is_empty()
+            || page.title.chars().count() > 160
+            || page.body_md.chars().count() > 131_072
+            || page.revision < 1
+            || page
+                .source_conversation_id
+                .as_deref()
+                .is_some_and(|id| !conversation_ids.contains(id))
+            || page
+                .source_message_id
+                .as_deref()
+                .is_some_and(|id| !message_ids.contains(id))
+            || page
+                .source_run_id
+                .as_deref()
+                .is_some_and(|id| !run_ids.contains(id))
+        {
+            return Err(StoreError("Export contains an invalid page record.".into()));
+        }
+        let mut current = Some(page.id.as_str());
+        let mut seen = HashSet::new();
+        let mut depth = 0;
+        while let Some(id) = current {
+            if !seen.insert(id) {
+                return Err(StoreError(
+                    "Page hierarchy in export contains a cycle.".into(),
+                ));
+            }
+            depth += 1;
+            if depth > 5 {
+                return Err(StoreError(
+                    "Page hierarchy in export exceeds depth five.".into(),
+                ));
+            }
+            let node = page_by_id
+                .get(id)
+                .ok_or_else(|| StoreError("Page hierarchy in export is incomplete.".into()))?;
+            current = node.parent_id.as_deref();
+        }
+    }
+    let mut revision_keys = HashSet::new();
+    for revision in &data.page_revisions {
+        let page = page_by_id
+            .get(revision.page_id.as_str())
+            .ok_or_else(|| StoreError("Export contains a revision for an unknown page.".into()))?;
+        if revision.revision < 1
+            || revision.revision > page.revision
+            || revision.title.trim().is_empty()
+            || revision.title.chars().count() > 160
+            || revision.body_md.chars().count() > 131_072
+            || !matches!(
+                revision.author_kind.as_str(),
+                "owner" | "agent" | "bot" | "import"
+            )
+            || revision
+                .note
+                .as_deref()
+                .is_some_and(|note| note.chars().count() > 500)
+            || !revision_keys.insert((revision.page_id.as_str(), revision.revision))
+        {
+            return Err(StoreError(
+                "Export contains an invalid page revision.".into(),
+            ));
+        }
+    }
+    for page in &data.pages {
+        if !revision_keys.contains(&(page.id.as_str(), 1))
+            || !revision_keys.contains(&(page.id.as_str(), page.revision))
+        {
+            return Err(StoreError(
+                "Export is missing a page's initial or head revision.".into(),
+            ));
+        }
+        let head = data
+            .page_revisions
+            .iter()
+            .find(|revision| revision.page_id == page.id && revision.revision == page.revision)
+            .expect("head revision key was validated");
+        if head.title != page.title || head.body_md != page.body_md {
+            return Err(StoreError(
+                "Export page head does not match its revision.".into(),
+            ));
+        }
+    }
+    let mut asset_keys = HashSet::new();
+    for asset in &data.page_assets {
+        if !page_by_id.contains_key(asset.page_id.as_str())
+            || asset.attachment_id.is_empty()
+            || asset.attachment_id.len() > 128
+            || asset
+                .caption
+                .as_deref()
+                .is_some_and(|caption| caption.chars().count() > 200)
+            || !asset_keys.insert((asset.page_id.as_str(), asset.attachment_id.as_str()))
+        {
+            return Err(StoreError(
+                "Export contains an invalid page asset reference.".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn validate_sections(
@@ -276,6 +451,44 @@ pub(super) fn validate_sections(
             "Export format does not support conversation summaries or archived messages.".into(),
         ));
     }
+    if bundle.format_version < 12
+        && (!d.pages.is_empty() || !d.page_revisions.is_empty() || !d.page_assets.is_empty())
+    {
+        return Err(StoreError(
+            "Export format does not support page records.".into(),
+        ));
+    }
+    if bundle.format_version < 13
+        && (d
+            .conversations
+            .iter()
+            .any(|conversation| conversation.page_id.is_some())
+            || d.page_revisions
+                .iter()
+                .any(|revision| revision.source_run_id.is_some()))
+    {
+        return Err(StoreError(
+            "Export format does not support page-chat or revision run links.".into(),
+        ));
+    }
+    let page_ids: HashSet<&str> = d.pages.iter().map(|page| page.id.as_str()).collect();
+    preview.page_chats_without_page = d
+        .conversations
+        .iter()
+        .filter(|conversation| {
+            conversation
+                .page_id
+                .as_deref()
+                .is_some_and(|page_id| !page_ids.contains(page_id))
+        })
+        .count();
+    if preview.page_chats_without_page > 0 {
+        preview.warnings.push(format!(
+            "Kept {} page chat(s) as ordinary conversations because the referenced page was absent from the bundle.",
+            preview.page_chats_without_page
+        ));
+    }
+    validate_page_sections(d, preview)?;
     preview.bots = d.bots.len();
     preview.agents = d.agents.len();
     preview.leads = d.agents.iter().filter(|a| a.kind == "lead").count();
@@ -1258,6 +1471,172 @@ pub(super) fn import_sections(
             }
             pending = remain;
         }
+    }
+    Ok(())
+}
+
+pub(super) fn count_missing_page_assets(
+    connection: &Connection,
+    assets: &[PageAsset],
+) -> Result<usize, StoreError> {
+    if assets.is_empty() {
+        return Ok(0);
+    }
+    let mut statement = connection.prepare("SELECT id FROM attachments")?;
+    let available = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<HashSet<_>, _>>()?;
+    Ok(assets
+        .iter()
+        .filter(|asset| !available.contains(&asset.attachment_id))
+        .count())
+}
+
+pub(super) fn record_missing_page_asset_warning(preview: &mut ImportPreview, missing: usize) {
+    preview.dropped_page_assets = missing;
+    if missing > 0 {
+        preview.warnings.push(format!(
+            "Dropped {missing} page asset reference(s) because the attachment is unavailable locally."
+        ));
+    }
+}
+
+pub(super) fn page_id_map(
+    tx: &Transaction<'_>,
+    pages: &[PortablePage],
+) -> Result<HashMap<String, String>, StoreError> {
+    let mut page_ids = table_ids(tx, "pages")?;
+    let mut page_map = HashMap::with_capacity(pages.len());
+    for page in pages {
+        page_map.insert(page.id.clone(), allocate_id(&page.id, &mut page_ids));
+    }
+    Ok(page_map)
+}
+
+pub(super) fn import_page_sections(
+    tx: &Transaction<'_>,
+    data: &ExportData,
+    conversation_map: &HashMap<String, String>,
+    message_map: &HashMap<String, String>,
+    run_map: &HashMap<String, String>,
+    page_map: &HashMap<String, String>,
+    preview: &mut ImportPreview,
+) -> Result<(), StoreError> {
+    let mut pending = data.pages.iter().collect::<Vec<_>>();
+    let mut inserted = HashSet::new();
+    while !pending.is_empty() {
+        let before = pending.len();
+        let mut remain = Vec::new();
+        for page in pending {
+            if page
+                .parent_id
+                .as_ref()
+                .is_some_and(|parent| !inserted.contains(parent))
+            {
+                remain.push(page);
+                continue;
+            }
+            let source_conversation_id = page
+                .source_conversation_id
+                .as_ref()
+                .map(|id| {
+                    conversation_map.get(id).cloned().ok_or_else(|| {
+                        StoreError(
+                            "Page source conversation is missing from the import map.".into(),
+                        )
+                    })
+                })
+                .transpose()?;
+            let source_message_id = page
+                .source_message_id
+                .as_ref()
+                .map(|id| {
+                    message_map.get(id).cloned().ok_or_else(|| {
+                        StoreError("Page source message is missing from the import map.".into())
+                    })
+                })
+                .transpose()?;
+            let source_run_id = page
+                .source_run_id
+                .as_ref()
+                .map(|id| {
+                    run_map.get(id).cloned().ok_or_else(|| {
+                        StoreError("Page source run is missing from the import map.".into())
+                    })
+                })
+                .transpose()?;
+            tx.execute(
+                "INSERT INTO pages(id,parent_id,title,body_md,revision,created_at_ms,updated_at_ms,archived_at_ms,source_conversation_id,source_message_id,source_run_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![
+                    page_map[&page.id],
+                    page.parent_id.as_ref().map(|id| page_map[id].clone()),
+                    page.title,
+                    page.body_md,
+                    page.revision,
+                    page.created_at_ms,
+                    page.updated_at_ms,
+                    page.archived_at_ms,
+                    source_conversation_id,
+                    source_message_id,
+                    source_run_id,
+                ],
+            )?;
+            inserted.insert(page.id.clone());
+        }
+        if remain.len() == before {
+            return Err(StoreError(
+                "Page ancestry is cyclic or incomplete during import.".into(),
+            ));
+        }
+        pending = remain;
+    }
+
+    for revision in &data.page_revisions {
+        let page_id = page_map
+            .get(&revision.page_id)
+            .ok_or_else(|| StoreError("Page revision is missing its imported page.".into()))?;
+        let source_run_id = revision
+            .source_run_id
+            .as_ref()
+            .and_then(|source_run_id| run_map.get(source_run_id));
+        tx.execute(
+            "INSERT INTO page_revisions(page_id,revision,title,body_md,author_kind,author_id,note,created_at_ms,source_run_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                page_id,
+                revision.revision,
+                revision.title,
+                revision.body_md,
+                revision.author_kind,
+                revision.author_id,
+                revision.note,
+                revision.created_at_ms,
+                source_run_id,
+            ],
+        )?;
+    }
+
+    let mut statement = tx.prepare("SELECT id FROM attachments")?;
+    let available_attachments = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<HashSet<_>, _>>()?;
+    drop(statement);
+    let missing = data
+        .page_assets
+        .iter()
+        .filter(|asset| !available_attachments.contains(&asset.attachment_id))
+        .count();
+    record_missing_page_asset_warning(preview, missing);
+    for asset in &data.page_assets {
+        if !available_attachments.contains(&asset.attachment_id) {
+            continue;
+        }
+        let page_id = page_map
+            .get(&asset.page_id)
+            .ok_or_else(|| StoreError("Page asset is missing its imported page.".into()))?;
+        tx.execute(
+            "INSERT INTO page_assets(page_id,attachment_id,position,caption,created_at_ms) VALUES(?1,?2,?3,?4,?5)",
+            params![page_id, asset.attachment_id, asset.position, asset.caption, asset.created_at_ms],
+        )?;
     }
     Ok(())
 }

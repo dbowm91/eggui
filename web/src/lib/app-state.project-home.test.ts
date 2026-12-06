@@ -23,7 +23,8 @@ function conversation(id: string, updated: number, folder = 'f1'): Conversation 
     archived: false,
     pinned: false,
     folder_id: folder,
-    folder_name: 'Alpha'
+    folder_name: 'Alpha',
+    page_id: null
   };
 }
 

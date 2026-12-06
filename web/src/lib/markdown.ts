@@ -23,6 +23,7 @@ hljs.registerLanguage('typescript', typescript);
 
 type CitationEnv = {
   evidence: WebEvidence[];
+  document?: boolean;
 };
 
 type CitationMeta = {
@@ -95,7 +96,12 @@ const defaultImage = markdown.renderer.rules.image
   ?? ((tokens, index, options, _env, self) => self.renderToken(tokens, index, options));
 markdown.renderer.rules.image = (tokens, index, options, env, self) => {
   const src = String(tokens[index].attrGet('src') ?? '');
-  if (/^https?:/i.test(src)) tokens[index].attrSet('src', remoteImageUrl(src));
+  if (/^https?:/i.test(src)) {
+    tokens[index].attrSet('src', remoteImageUrl(src));
+  } else if ((env as CitationEnv | undefined)?.document) {
+    const srcIndex = tokens[index].attrIndex('src');
+    if (srcIndex >= 0) tokens[index].attrs?.splice(srcIndex, 1);
+  }
   tokens[index].attrSet('loading', 'lazy');
   tokens[index].attrSet('decoding', 'async');
   return defaultImage(tokens, index, options, env, self);
@@ -108,11 +114,25 @@ markdown.renderer.rules.link_open = (tokens, index, options, env, self) => {
   if (/^https?:/i.test(href)) {
     tokens[index].attrSet('target', '_blank');
     tokens[index].attrSet('rel', 'noopener noreferrer');
+  } else if ((env as CitationEnv | undefined)?.document) {
+    const hrefIndex = tokens[index].attrIndex('href');
+    if (hrefIndex >= 0) tokens[index].attrs?.splice(hrefIndex, 1);
   }
   return defaultLinkOpen(tokens, index, options, env, self);
 };
 
-export function renderMarkdown(source: string, evidence: WebEvidence[] = []): string {
-  const env: CitationEnv = { evidence };
-  return DOMPurify.sanitize(markdown.render(source, env), { USE_PROFILES: { html: true, mathMl: true } });
+export function renderMarkdown(
+  source: string,
+  evidence: WebEvidence[] = [],
+  options: { document?: boolean } = {}
+): string {
+  const env: CitationEnv = { evidence, document: options.document };
+  return DOMPurify.sanitize(markdown.render(source, env), {
+    USE_PROFILES: { html: true, mathMl: true },
+    ADD_ATTR: options.document ? ['target'] : []
+  });
+}
+
+export function renderMarkdownDocument(source: string): string {
+  return renderMarkdown(source, [], { document: true });
 }

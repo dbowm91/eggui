@@ -54,6 +54,7 @@ function conversation(overrides: Partial<Conversation> = {}): Conversation {
     pinned: false,
     folder_id: 'f1',
     folder_name: 'Alpha',
+    page_id: null,
     ...overrides
   };
 }

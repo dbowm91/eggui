@@ -435,11 +435,12 @@
       </button>
       <button
         class="nav-row"
-        class:is-current={router.route.name === 'library'}
+        class:is-current={router.route.name === 'space'}
         type="button"
-        onclick={() => { app.closeSidebar(); window.location.hash = '/library'; }}
+        aria-current={router.route.name === 'space' ? 'page' : undefined}
+        onclick={() => { app.closeSidebar(); router.navigate('/space/pages'); }}
       >
-        <Library class="icon-sm" aria-hidden="true" /> Library
+        <Library class="icon-sm" aria-hidden="true" /> Space
       </button>
       <button
         class="nav-row"

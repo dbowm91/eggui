@@ -1,0 +1,23 @@
+# Space Roadmap
+
+Status: [ADR-0040](../adrs/ADR-0040-space-pages-and-the-library-home.md) accepted on 2026-12-05; M001, M002 and M003 are implemented at schema 64, 65 and 66.
+
+Refs: `plans/000-long-term-specification.md`, `plans/001-terminology-and-domain-model.md`, [ADR-0001](../adrs/ADR-0001-local-first-rust-server-and-compiled-web-ui.md), [ADR-0010](../adrs/ADR-0010-in-chat-charts-widgets-and-plugins.md), [ADR-0014](../adrs/ADR-0014-local-document-ingestion-and-file-tools.md), [ADR-0015](../adrs/ADR-0015-owner-scheduled-tasks-and-notifications.md), [ADR-0016](../adrs/ADR-0016-local-asset-library.md), [ADR-0024](../adrs/ADR-0024-owner-tool-catalog.md).
+
+## Owner / invariants
+
+Own one durable document object per page, its bounded revision history, and the references from pages to local files. The owner is one person; pages are local, owner-only, and never shared or published. Markdown is canonical; the renderer is the existing sanitized message pipeline. Every write to a page head is revision-checked and no path may overwrite a newer revision; an asset reference is an idempotent upsert that cannot destroy content. A page is not an attachment and an attachment is not editable. Files on a page are references: a page reference makes the bytes live, a purge is refused while it exists, and deleting a page never deletes a Library asset. Agent writes are attributed and reversible. A page is not an instruction channel: an agent reading a page treats its text as untrusted data. Real-time collaboration, permissions, public links and passage comments are out of scope for this line.
+
+## State and milestones
+
+**M001 - Pages core and the Space surface** (capability; implemented). Schema 64; portable format 12. `pages`, `page_revisions` and `page_assets`; a page tree with a depth cap; revision-checked writes with `409` on mismatch; bounded retention; Markdown edit and preview; create, rename, move, archive and restore; insert a Library file by reference; search; single-page and subtree Markdown export; the Space section with Pages and Files views; the `#/library?asset=...` redirect; Library-aware reference checks and backup inclusion. See [the M001 plan](../implementation/space/001-pages-core-and-the-space-surface.md).
+
+**M002 - Agent authorship and page chat** (implemented). Schema 65; portable format 13. Six page tools in the catalog with per-call and per-run caps; section-level replacement; a conflict result that names the current revision; a page-scoped conversation carrying `page_id`, hidden from Recents and shown from the page; bounded page context injected as delimited data; revision attribution to the run; a diff view. See [the M002 plan](../implementation/space/002-agent-authorship-and-page-chat.md).
+
+**M003 - Living pages** (implemented). Schema 66. Declared page sources (a Library file, an MCP tool, a URL); a refresh run driven by the existing scheduler with a token budget; a proposal tied to a base revision; owner approval or a bounded auto-apply for declared sources; supersession when the base moved; a per-page and a global switch; failure notification with deduplication; a sources and refresh panel. See [the M003 plan](../implementation/space/003-living-pages.md).
+
+**Future, not authorized.** A deck view (slides as a presentation mode over a page); bot and delegated-agent page authorship outside refresh runs; passage comments and annotations; page templates; page-level permissions, sharing or public links; a spreadsheet editor; page-level FTS beyond the M001 lexical search; image generation inside a page.
+
+## Acceptance / risks
+
+A page must survive restart, an import and a backup, and must never be lost to a concurrent write. A conflict must be reported, never resolved by last-write-wins. Retention must be bounded and the first revision must survive pruning. A page reference must be visible to `attachment_is_referenced`, the purge refusal and backup inclusion, or the orphan GC will delete bytes a page still renders. The redirect must carry `?asset=`, because existing coding-artifact and document links depend on it. Markdown rendering must pass the same sanitizer evidence as chat, including a `javascript:` URL and a raw HTML payload. A refresh must not write a page body without a revision check, and a stale proposal must never be rebased. Known limits at M001 will include no rich-text editing, no comments, no sharing, no PDF page export, no revision diff UI until M002, and no source or proposal export.

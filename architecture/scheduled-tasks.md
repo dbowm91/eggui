@@ -79,6 +79,12 @@ The bell appears in the sidebar navigation on desktop and in the top bar on narr
 
 `scheduled_tasks_enabled`, `scheduled_task_model_creation`, `task_notifications_enabled` and `timezone` round-trip through `GET/PATCH /api/v1/settings`. The master switch stops new runs while keeping existing tasks visible, editable, pausable and deletable. The timezone is an IANA name validated by the server; the UI offers the browser's timezone when it is unset.
 
+## Space page refresh (schema 66)
+
+A scheduled page refresh is an ordinary scheduled-task run scoped by `scheduled_tasks.page_id`, not a second scheduler. Its run appears in the task's durable history and consumes the normal token budget. A failed refresh notifies once. Archiving the page pauses its refresh task; a run that finds an archived page fails closed. The global `space_refresh_enabled` setting gates scheduled refresh only; manual refresh is not gated by it.
+
+Page sources and proposals are not part of portable export (format stays 13); an imported page has no sources and `auto_apply = 0`.
+
 ## Lifecycle interactions with chats
 
 A task either adopts the chat where it was created or lazily creates and titles a conversation on its first run. Renaming a task renames that conversation only while the chat still carries the previous task title, so a manually renamed chat is not overwritten. Deleting the chat pauses the task (`pause_reason='conversation_deleted'`) and nulls its conversation link without deleting the task; archiving pauses it with `conversation_archived`. Deleting a task never deletes the chat. Project context is organizational only: project instructions and project files never enter a scheduled run.

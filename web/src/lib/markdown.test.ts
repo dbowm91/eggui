@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { renderMarkdown } from './markdown';
+import { renderMarkdown, renderMarkdownDocument } from './markdown';
 import type { WebEvidence } from './api';
 
 function evidence(): WebEvidence {
@@ -59,5 +59,37 @@ describe('markdown rendering', () => {
     expect(html).not.toContain('<script');
     expect(html).not.toContain('src="x"');
     expect(html).not.toContain('href="javascript:');
+  });
+
+  it('renders document Markdown with relative resources and unsafe links inert', () => {
+    const html = renderMarkdownDocument([
+      '![relative](../image.png)',
+      '[relative](../next)',
+      '[unsafe](javascript:alert(1))',
+      '[external](https://example.com)',
+      '<script>alert(1)</script>',
+      '<img src=x onerror=alert(1)>'
+    ].join('\n\n'));
+    const documentFragment = document.createElement('div');
+    documentFragment.innerHTML = html;
+    expect(documentFragment.querySelector('script')).toBeNull();
+    expect(documentFragment.querySelector('img')?.hasAttribute('src')).toBe(false);
+    const links = Array.from(documentFragment.querySelectorAll('a'));
+    expect(links.find(link => link.textContent === 'relative')?.hasAttribute('href')).toBe(false);
+    expect(links.find(link => link.textContent === 'unsafe')).toBeUndefined();
+    expect(html).not.toContain('href="javascript:');
+    const external = links.find(link => link.textContent === 'external');
+    expect(external?.getAttribute('href')).toBe('https://example.com');
+    expect(external?.getAttribute('target')).toBe('_blank');
+    expect(external?.getAttribute('rel')).toBe('noopener noreferrer');
+  });
+
+  it('keeps default chat rendering byte-identical', () => {
+    const source = '![local](data:image/png;base64,AA)\n\n[relative](../next)\n\n[external](https://example.com)';
+    expect(renderMarkdown(source)).toBe(
+      '<p><img src="data:image/png;base64,AA" alt="local" loading="lazy" decoding="async"></p>\n' +
+      '<p><a href="../next">relative</a></p>\n' +
+      '<p><a href="https://example.com" rel="noopener noreferrer">external</a></p>\n'
+    );
   });
 });

@@ -2,10 +2,13 @@
   import { DropdownMenu } from 'bits-ui';
   import { Archive, ArchiveRestore, BookOpen, Check, EyeOff, Globe2, Info, Layers, MoreHorizontal, Pencil, Pin, PinOff, Trash2 } from '@lucide/svelte';
   import { app } from '../../app-state.svelte';
+  import type { Conversation } from '../../api';
+  import { getPage, SpaceApiError, type PageDetail } from '../../space-api';
   import Button from '../ui/Button.svelte';
   import Composer from './Composer.svelte';
   import ContextPanel from './ContextPanel.svelte';
   import MessageList from './MessageList.svelte';
+  import DocumentViewer from './DocumentViewer.svelte';
 
   // Bots M008: the Context inspector exists only for a bot's one conversation.
   const botConversation = $derived(app.botForConversation(app.selectedConversationId));
@@ -23,6 +26,28 @@
   );
 
   const conversationMemoryOn = $derived(app.currentConversation?.memory_enabled !== false);
+  type ConversationWithPage = Conversation & { page_id?: string | null };
+  const currentConversationWithPage = $derived(app.currentConversation as ConversationWithPage | null);
+  const currentPageId = $derived(currentConversationWithPage?.page_id ?? null);
+  let pageDetailCache = $state<Record<string, PageDetail>>({});
+  let deletedPageIds = $state<string[]>([]);
+  const currentPageDetail = $derived(currentPageId ? pageDetailCache[currentPageId] ?? null : null);
+  const currentPageDeleted = $derived(currentPageId ? deletedPageIds.includes(currentPageId) : false);
+
+  $effect(() => {
+    const pageId = currentPageId;
+    if (!pageId || pageDetailCache[pageId] || deletedPageIds.includes(pageId)) return;
+    let active = true;
+    void getPage(pageId).then(page => {
+      if (active) pageDetailCache = { ...pageDetailCache, [pageId]: page };
+    }).catch(cause => {
+      if (active && cause instanceof SpaceApiError && cause.status === 404) {
+        deletedPageIds = [...deletedPageIds, pageId];
+      }
+    });
+    return () => { active = false; };
+  });
+
   let dragDepth = $state(0);
   const dropActive = $derived(dragDepth > 0);
 
@@ -98,6 +123,20 @@
               <div class="chat-title-row">
                 <h1 id="conversation-title">{app.currentConversation?.title ?? 'Loading…'}</h1>
                 {#if app.currentConversation?.pinned}<Pin class="icon-sm" aria-label="Pinned" />{/if}
+                {#if currentPageId}
+                  {#if currentPageDeleted}
+                    <span class="badge chat-page-chip" role="status">Page deleted</span>
+                  {:else if currentPageDetail}
+                    <a
+                      class="badge chat-page-chip"
+                      href={'#/space/pages/' + encodeURIComponent(currentPageId) + '?chat=' + encodeURIComponent(app.currentConversation?.id ?? '')}
+                      aria-label={'Page ' + currentPageDetail.title + ', revision ' + currentPageDetail.revision}
+                      title={'Page ' + currentPageDetail.title + ', revision ' + currentPageDetail.revision}
+                    >
+                      {currentPageDetail.title} · Revision {currentPageDetail.revision}
+                    </a>
+                  {/if}
+                {/if}
                 <DropdownMenu.Root>
                   <DropdownMenu.Trigger class="btn btn--ghost btn--icon btn--sm" aria-label="Conversation actions">
                     <MoreHorizontal class="icon-sm" aria-hidden="true" />
@@ -252,3 +291,8 @@
     {/if}
   </div>
 </div>
+<DocumentViewer />
+
+<style>
+  .chat-page-chip { max-width: 22rem; overflow: hidden; text-decoration: none; text-overflow: ellipsis; white-space: nowrap; }
+</style>

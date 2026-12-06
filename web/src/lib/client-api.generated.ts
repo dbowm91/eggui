@@ -645,6 +645,7 @@ export type ToolTierName = "core" | "discoverable";
  */
 export interface EggUIClientAPISharedWireTypes {
   active_agent_group: ActiveAgentGroup;
+  add_page_source_input: AddPageSourceInput;
   agent_activity_entry: AgentActivityEntry;
   agent_audit_entry: AgentAuditEntry;
   agent_detail: AgentDetail;
@@ -670,9 +671,11 @@ export interface EggUIClientAPISharedWireTypes {
   agent_usage_rollup: AgentUsageRollup;
   api_error: ApiError;
   app_settings: AppSettings;
+  apply_page_proposal_input: ApplyPageProposalInput;
   archived_message: ArchivedMessage;
   archived_transcript: ArchivedTranscript;
   assign_bot_memory_profile: AssignBotMemoryProfile;
+  attach_page_asset_input: AttachPageAssetInput;
   attachment: Attachment;
   attachment_capability_value: AttachmentCapabilityValue;
   attachment_extraction: AttachmentExtraction;
@@ -754,6 +757,7 @@ export interface EggUIClientAPISharedWireTypes {
   conversation_summary: ConversationSummary;
   create_agent_note: CreateAgentNote;
   create_blackboard_entry: CreateBlackboardEntry;
+  create_page_input: CreatePageInput;
   cut_decision_request: CutDecisionRequest;
   cut_plan_request: CutPlanRequest;
   cut_request: CutRequest;
@@ -839,6 +843,21 @@ export interface EggUIClientAPISharedWireTypes {
   owner_lifecycle_action: OwnerLifecycleAction;
   owner_lifecycle_request: OwnerLifecycleRequest;
   owner_queue_item: OwnerQueueItem;
+  page: Page;
+  page_asset: PageAsset;
+  page_chat_summary: PageChatSummary;
+  page_detail: PageDetail;
+  page_list_query: PageListQuery;
+  page_proposal: PageProposal;
+  page_proposal_apply_result: PageProposalApplyResult;
+  page_proposal_reject_result: PageProposalRejectResult;
+  page_refresh_input: PageRefreshInput;
+  page_refresh_result: PageRefreshResult;
+  page_revision: PageRevision;
+  page_schedule_input: PageScheduleInput;
+  page_schedule_result: PageScheduleResult;
+  page_source: PageSource;
+  page_summary: PageSummary;
   patch_bot_memory_harness: PatchBotMemoryHarness;
   patch_conversation: PatchConversation;
   pending_question: PendingQuestion;
@@ -867,6 +886,7 @@ export interface EggUIClientAPISharedWireTypes {
   research_paper: ResearchPaper;
   research_paper_export: ResearchPaperExport;
   resolved_bot_memory_profile: ResolvedBotMemoryProfile;
+  restore_page_revision_input: RestorePageRevisionInput;
   retire_memory_harness_profile_result: RetireMemoryHarnessProfileResult;
   run: Run;
   run_response: RunResponse;
@@ -897,6 +917,7 @@ export interface EggUIClientAPISharedWireTypes {
   tool_surface_name: ToolSurfaceName;
   update_agent_note: UpdateAgentNote;
   update_blackboard_entry: UpdateBlackboardEntry;
+  update_page_input: UpdatePageInput;
   web_evidence: WebEvidence;
   web_search_tier: WebSearchTier;
   widget_part: WidgetPart;
@@ -916,6 +937,15 @@ export interface ActiveAgentGroup {
   state: string;
   title: string;
   [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "AddPageSourceInput".
+ */
+export interface AddPageSourceInput {
+  kind: string;
+  label?: string | null;
+  ref: string;
 }
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
@@ -1462,6 +1492,7 @@ export interface AppSettings {
   memory_sensitive_auto_capture: boolean;
   scheduled_task_model_creation?: boolean | null;
   scheduled_tasks_enabled?: boolean | null;
+  space_refresh_enabled?: boolean | null;
   task_notifications_enabled?: boolean | null;
   timezone?: string | null;
   web_search_allow_unlisted_fetch?: boolean | null;
@@ -1533,6 +1564,13 @@ export interface CodingRuntimeIssue {
 }
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "ApplyPageProposalInput".
+ */
+export interface ApplyPageProposalInput {
+  expected_revision: number;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "ArchivedMessage".
  */
 export interface ArchivedMessage {
@@ -1561,6 +1599,16 @@ export interface ArchivedTranscript {
  */
 export interface AssignBotMemoryProfile {
   profile_id: string;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "AttachPageAssetInput".
+ */
+export interface AttachPageAssetInput {
+  attachment_id: string;
+  caption?: string | null;
+  position?: number | null;
+  [k: string]: unknown;
 }
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
@@ -2414,6 +2462,11 @@ export interface Conversation {
   model_plugins?: boolean | null;
   model_ui?: boolean | null;
   model_web_search?: boolean | null;
+  /**
+   * Space M002: the page this chat belongs to. The server always
+   * serializes it; an ordinary chat carries null.
+   */
+  page_id: string | null;
   pinned: boolean;
   selected_branch_id: string;
   title: string;
@@ -2487,6 +2540,7 @@ export interface ConversationSummary {
   model_plugins: boolean;
   model_ui: boolean;
   model_web_search: boolean;
+  page_id: string | null;
   pinned: boolean;
   selected_branch_id: string;
   title: string;
@@ -2529,6 +2583,7 @@ export interface ConversationListEntry {
   model_plugins: boolean;
   model_ui: boolean;
   model_web_search: boolean;
+  page_id: string | null;
   pinned: boolean;
   selected_branch_id: string;
   title: string;
@@ -2565,6 +2620,16 @@ export interface CreateBlackboardEntry {
   body: string;
   kind: unknown;
   tags?: string | null;
+  title: string;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "CreatePageInput".
+ */
+export interface CreatePageInput {
+  body_md?: string | null;
+  parent_id?: string | null;
   title: string;
   [k: string]: unknown;
 }
@@ -4344,6 +4409,202 @@ export interface OwnerQueueItem {
 }
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "Page".
+ */
+export interface Page {
+  archived_at_ms: number | null;
+  auto_apply: boolean;
+  body_md: string;
+  created_at_ms: number;
+  id: string;
+  last_refresh_at_ms: number | null;
+  last_refresh_outcome: string | null;
+  parent_id: string | null;
+  revision: number;
+  title: string;
+  updated_at_ms: number;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "PageAsset".
+ */
+export interface PageAsset {
+  attachment_id: string;
+  caption: string | null;
+  created_at_ms: number;
+  /**
+   * The media type of the referenced file, on the same terms as `name`.
+   */
+  media_type: string | null;
+  /**
+   * The display name of the referenced file. A page can only reference a
+   * Library file, so this is null when the attachment is not one.
+   */
+  name: string | null;
+  page_id: string;
+  position: number;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "PageChatSummary".
+ */
+export interface PageChatSummary {
+  created_at_ms: number;
+  id: string;
+  title: string;
+  updated_at_ms: number;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "PageDetail".
+ */
+export interface PageDetail {
+  archived_at_ms: number | null;
+  assets: PageAsset[];
+  auto_apply: boolean;
+  body_md: string;
+  created_at_ms: number;
+  id: string;
+  last_refresh_at_ms: number | null;
+  last_refresh_outcome: string | null;
+  parent_id: string | null;
+  path: PageSummary[];
+  revision: number;
+  title: string;
+  updated_at_ms: number;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "PageSummary".
+ */
+export interface PageSummary {
+  archived_at_ms: number | null;
+  auto_apply: boolean;
+  created_at_ms: number;
+  id: string;
+  last_refresh_at_ms: number | null;
+  parent_id: string | null;
+  revision: number;
+  title: string;
+  updated_at_ms: number;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "PageListQuery".
+ */
+export interface PageListQuery {
+  archived?: boolean | null;
+  limit?: number | null;
+  offset?: number | null;
+  parent?: string | null;
+  query?: string | null;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "PageProposal".
+ */
+export interface PageProposal {
+  base_revision: number;
+  body_md: string;
+  created_at_ms: number;
+  created_by_run_id: string | null;
+  decided_at_ms: number | null;
+  id: string;
+  page_id: string;
+  rationale: string | null;
+  status: string;
+  title: string;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "PageProposalApplyResult".
+ */
+export interface PageProposalApplyResult {
+  revision: number;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "PageProposalRejectResult".
+ */
+export interface PageProposalRejectResult {
+  status: string;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "PageRefreshInput".
+ */
+export interface PageRefreshInput {
+  conversation_id?: string | null;
+  model_connection_id?: string | null;
+  model_id?: string | null;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "PageRefreshResult".
+ */
+export interface PageRefreshResult {
+  run_id: string;
+  status: string;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "PageRevision".
+ */
+export interface PageRevision {
+  author_id: string | null;
+  author_kind: string;
+  body_md: string;
+  created_at_ms: number;
+  note: string | null;
+  page_id: string;
+  revision: number;
+  source_run_id: string | null;
+  title: string;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "PageScheduleInput".
+ */
+export interface PageScheduleInput {
+  conversation_id?: string | null;
+  model_connection_id?: string | null;
+  model_id?: string | null;
+  time?: string | null;
+  timezone?: string | null;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "PageScheduleResult".
+ */
+export interface PageScheduleResult {
+  task_id: string;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "PageSource".
+ */
+export interface PageSource {
+  added_at_ms: number;
+  kind: string;
+  label: string | null;
+  page_id: string;
+  ref: string;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "PatchBotMemoryHarness".
  */
 export interface PatchBotMemoryHarness {
@@ -4645,6 +4906,14 @@ export interface ResolvedBotMemoryProfile {
 }
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "RestorePageRevisionInput".
+ */
+export interface RestorePageRevisionInput {
+  expected_revision: number;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "RetireMemoryHarnessProfileResult".
  */
 export interface RetireMemoryHarnessProfileResult {
@@ -4689,6 +4958,7 @@ export interface RunResponse {
   memory_snapshot: string | null;
   model_connection_id: string;
   model_id: string;
+  page_context_snapshot: string | null;
   parent_message_id: string | null;
   partial_reasoning: string;
   partial_text: string;
@@ -4942,6 +5212,18 @@ export interface UpdateBlackboardEntry {
   status: unknown;
   tags?: string | null;
   title: string;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "UpdatePageInput".
+ */
+export interface UpdatePageInput {
+  auto_apply?: boolean | null;
+  body_md?: string | null;
+  expected_revision: number;
+  parent_id: string | null;
+  title?: string | null;
   [k: string]: unknown;
 }
 /**

@@ -2292,7 +2292,7 @@ pub fn app_csp(widget_origin: Option<&str>, preview_origin: Option<&str>) -> Str
         return BASE_APP_CSP.to_owned();
     }
     format!(
-        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src {}; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src 'self' {}; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
         frames.join(" ")
     )
 }
@@ -3028,7 +3028,7 @@ mod tests {
 
         // Plugins only.
         let plugins_only = app_csp(Some("http://127.0.0.1:4174"), None);
-        assert!(plugins_only.contains("frame-src http://127.0.0.1:4174;"));
+        assert!(plugins_only.contains("frame-src 'self' http://127.0.0.1:4174;"));
         assert!(!plugins_only.contains("frame-src *"));
         assert!(plugins_only.contains("frame-ancestors 'none'"));
         assert!(!plugins_only.contains("unsafe-inline"));
@@ -3036,16 +3036,16 @@ mod tests {
         // Preview only. This is the case the M004 plan calls out: the app
         // shell must allow the preview origin even with no plugin configured.
         let preview_only = app_csp(None, Some("http://127.0.0.1:4175"));
-        assert!(preview_only.contains("frame-src http://127.0.0.1:4175;"));
+        assert!(preview_only.contains("frame-src 'self' http://127.0.0.1:4175;"));
         assert!(preview_only.contains("frame-ancestors 'none'"));
         assert_ne!(preview_only, BASE_APP_CSP);
 
         // Both, including the production default where the widget sandbox and
         // the preview share one listener: the origin appears exactly once.
         let both = app_csp(Some("http://127.0.0.1:4174"), Some("http://127.0.0.1:4175"));
-        assert!(both.contains("frame-src http://127.0.0.1:4174 http://127.0.0.1:4175;"));
+        assert!(both.contains("frame-src 'self' http://127.0.0.1:4174 http://127.0.0.1:4175;"));
         let shared = app_csp(Some("http://127.0.0.1:4174"), Some("http://127.0.0.1:4174"));
-        assert!(shared.contains("frame-src http://127.0.0.1:4174;"));
+        assert!(shared.contains("frame-src 'self' http://127.0.0.1:4174;"));
         assert_eq!(shared.matches("http://127.0.0.1:4174").count(), 1);
     }
 
@@ -3581,7 +3581,7 @@ mod tests {
         );
         assert!(
             app_csp(host.widget_origin().as_deref(), None)
-                .contains(&format!("frame-src http://{addr}"))
+                .contains(&format!("frame-src 'self' http://{addr}"))
         );
 
         let session = host

@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { parseHash, routePath } from './routes';
+import { router } from './router.svelte';
 import { settingsTabs } from './settings-tabs';
 
 describe('hash router', () => {
@@ -62,18 +63,64 @@ describe('hash router', () => {
     expect(parseHash(`#${routePath(route)}`)).toEqual(route);
   });
 
-  it('parses the Library route and round-trips it', () => {
-    expect(parseHash('#/library')).toEqual({ name: 'library', assetId: null });
-    expect(routePath({ name: 'library', assetId: null })).toBe('/library');
+  it('the_library_url_redirects_to_the_files_view_and_keeps_the_asset', () => {
+    const files = { name: 'space' as const, view: 'files' as const, pageId: null, assetId: 'x', conversationId: null };
+    expect(parseHash('#/library?asset=x')).toEqual(files);
+    expect(parseHash('#/library?asset=a%20b')).toEqual({ ...files, assetId: 'a b' });
+    expect(parseHash('#/library?asset=')).toEqual({ ...files, assetId: null });
+    expect(parseHash('#/library?other=1')).toEqual({ ...files, assetId: null });
+    expect(routePath(files)).toBe('/space/files?asset=x');
   });
 
-  it('carries the Library asset focus query', () => {
-    expect(parseHash('#/library?asset=lib_1')).toEqual({ name: 'library', assetId: 'lib_1' });
-    expect(parseHash('#/library?asset=a%20b')).toEqual({ name: 'library', assetId: 'a b' });
-    expect(parseHash('#/library?asset=')).toEqual({ name: 'library', assetId: null });
-    expect(parseHash('#/library?other=1')).toEqual({ name: 'library', assetId: null });
-    const route = { name: 'library' as const, assetId: 'a b/c' };
-    expect(routePath(route)).toBe('/library?asset=a%20b%2Fc');
-    expect(parseHash(`#${routePath(route)}`)).toEqual(route);
+  it('round-trips every Space route and the page chat query', () => {
+    const routes = [
+      { name: 'space', view: 'pages', pageId: null, assetId: null, conversationId: null },
+      { name: 'space', view: 'pages', pageId: 'page-1', assetId: null, conversationId: null },
+      { name: 'space', view: 'pages', pageId: 'a b/c', assetId: null, conversationId: null },
+      { name: 'space', view: 'pages', pageId: 'page-1', assetId: null, conversationId: 'chat id/1' },
+      { name: 'space', view: 'files', pageId: null, assetId: null, conversationId: null },
+      { name: 'space', view: 'files', pageId: null, assetId: 'x', conversationId: null },
+      { name: 'space', view: 'files', pageId: null, assetId: 'a b/c', conversationId: null }
+    ] as const;
+    for (const route of routes) expect(parseHash(`#${routePath(route)}`)).toEqual(route);
+    expect(parseHash('#/space/pages/page-1?chat=chat-1')).toEqual({
+      name: 'space', view: 'pages', pageId: 'page-1', assetId: null, conversationId: 'chat-1'
+    });
+    expect(parseHash('#/space/files?asset=x')).toEqual({
+      name: 'space', view: 'files', pageId: null, assetId: 'x', conversationId: null
+    });
+    expect(routePath(routes[0])).toBe('/space/pages');
+    expect(routePath(routes[1])).toBe('/space/pages/page-1');
+    expect(routePath(routes[3])).toBe('/space/pages/page-1?chat=chat%20id%2F1');
+    expect(routePath(routes[4])).toBe('/space/files');
+  });
+
+  it('rewrites the legacy Library hash without a Back-button bounce', async () => {
+    router.dispose();
+    window.history.replaceState(null, '', '#/space/pages');
+    router.init();
+    const replace = vi.spyOn(window.history, 'replaceState');
+    try {
+      const changed = new Promise<void>(resolve => window.addEventListener('hashchange', () => resolve(), { once: true }));
+      router.navigate('/library?asset=x');
+      await changed;
+      expect(router.route).toEqual({ name: 'space', view: 'files', pageId: null, assetId: 'x', conversationId: null });
+      expect(window.location.hash).toBe('#/space/files?asset=x');
+      expect(replace).toHaveBeenCalledTimes(1);
+
+      const returned = new Promise<void>(resolve => {
+        const check = () => { if (window.location.hash === '#/space/pages') resolve(); };
+        window.addEventListener('popstate', check);
+        window.addEventListener('hashchange', check);
+      });
+      window.history.back();
+      await returned;
+      expect(window.location.hash).toBe('#/space/pages');
+      expect(router.route).toEqual({ name: 'space', view: 'pages', pageId: null, assetId: null, conversationId: null });
+    } finally {
+      replace.mockRestore();
+      router.dispose();
+      window.history.replaceState(null, '', '#/chat');
+    }
   });
 });

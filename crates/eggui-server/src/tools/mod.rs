@@ -333,10 +333,13 @@ impl ToolSet {
 /// Derived, never picked. On 2026-12-02 the maximum default surface — every
 /// hard fact true, no owner override, no plugin and no MCP definition — measured
 /// **50 definitions, 38,020 serialized bytes** before Tools M006 merged the
-/// wire tools and **27 definitions, 30,147 bytes** after it
+/// wire tools and **27 definitions, 30,147 bytes** after it. The Space line
+/// then added the `page` wire, and on 2026-12-05 the same fixture measured
+/// **29 definitions, 31,850 bytes**
 /// (`maximum_default_surface_fits_the_soft_budget` in `main.rs` prints it on
-/// every run). Twice that is 76,040 bytes; the budget
-/// is 96 KiB, the next 32 KiB boundary above it, so a catalog that grows has
+/// every run). The budget is derived from the largest of those measurements:
+/// twice 38,020 is 76,040 bytes, and the budget is 96 KiB, the next 32 KiB
+/// boundary above it, so a catalog that grows has
 /// room before the goal itself has to move. That test fails when the surface
 /// outgrows the budget, so the constant follows the measurement rather than the
 /// other way round.
@@ -479,6 +482,12 @@ mod tests {
                 "list_attachments",
                 "search_attachments",
                 "read_attachment",
+                "page_search",
+                "page_read",
+                "page_create",
+                "page_append",
+                "page_replace_section",
+                "page_attach",
                 "write_document",
                 "edit_document",
                 "build_software",
@@ -514,6 +523,9 @@ mod tests {
         );
 
         // A scheduled run: no attachments, no schedule_task, no plugin tools.
+        // Space M003 widens the two page read actions to the scheduled
+        // surface; the proposal action needs a page refresh run, so it stays
+        // out of a plain scheduled run.
         let scheduled = ToolSet::resolve(
             &ToolAvailability {
                 scheduled: true,
@@ -534,6 +546,8 @@ mod tests {
                 "research",
                 "memory_search",
                 "notify_owner",
+                "page_search",
+                "page_read",
                 "write_document",
                 "edit_document",
                 "build_software",

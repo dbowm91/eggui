@@ -7,7 +7,7 @@
   import GroupBoard from './lib/components/agents/GroupBoard.svelte';
   import OwnerQueue from './lib/components/agents/OwnerQueue.svelte';
   import ConnectionsPage from './lib/components/connections/ConnectionsPage.svelte';
-  import LibraryPage from './lib/components/library/LibraryPage.svelte';
+  import SpacePage from './lib/components/space/SpacePage.svelte';
   import CommandPalette from './lib/components/layout/CommandPalette.svelte';
   import ProjectSettingsDialog from './lib/components/layout/ProjectSettingsDialog.svelte';
   import WorkspaceManagerDialog from './lib/components/workspaces/WorkspaceManagerDialog.svelte';
@@ -33,8 +33,8 @@
       ? 'Connections · EggUI'
       : router.route.name === 'settings'
         ? 'Settings · EggUI'
-        : router.route.name === 'library'
-          ? 'Library · EggUI'
+        : router.route.name === 'space'
+          ? 'Space · EggUI'
           : router.route.name === 'scheduled'
           ? 'Scheduled · EggUI'
         : router.route.name === 'groups'
@@ -85,8 +85,13 @@
       {/if}
       {#if router.route.name === 'connections'}
         <ConnectionsPage />
-      {:else if router.route.name === 'library'}
-        <LibraryPage />
+      {:else if router.route.name === 'space'}
+        <SpacePage
+          view={router.route.view}
+          pageId={router.route.pageId}
+          assetId={router.route.assetId}
+          conversationId={router.route.conversationId}
+        />
       {:else if router.route.name === 'settings'}
         <SettingsPage />
       {:else if router.route.name === 'scheduled'}

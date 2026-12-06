@@ -871,6 +871,18 @@
           />
           <span>Task notifications<span class="hint">When off, scheduled runs cannot create notifications and are told so.</span></span>
         </label>
+        <label class="check-row">
+          <input
+            type="checkbox"
+            checked={app.spaceRefreshEnabled}
+            disabled={app.scheduledSettingsBusy === 'space_refresh_enabled'}
+            onchange={event => void app.updateScheduledSettings(
+              { space_refresh_enabled: (event.currentTarget as HTMLInputElement).checked },
+              (event.currentTarget as HTMLInputElement).checked ? 'Scheduled page refresh enabled.' : 'Scheduled page refresh turned off.'
+            )}
+          />
+          <span>Allow scheduled page refresh<span class="hint">The global switch for Space pages. While it is off a scheduled refresh is skipped; 'Refresh now' on a page always works.</span></span>
+        </label>
         <div class="settings-row" id="settings-row-scheduled-timezone">
           <div class="settings-row-label">
             <h3>Default timezone</h3>

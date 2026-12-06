@@ -784,6 +784,8 @@ pub struct ConversationSummary {
     /// widget parts still render when the flag is off.
     #[serde(default)]
     pub model_plugins: bool,
+    #[serde(default)]
+    pub page_id: Option<String>,
 }
 
 /// Conversation list response view; the live-generation marker is API-only.
@@ -865,6 +867,8 @@ pub struct RunResponse {
     pub thinking_level: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    #[serde(default)]
+    pub page_context_snapshot: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
@@ -891,6 +895,8 @@ pub struct RunRecord {
     pub thinking_level: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    #[serde(default)]
+    pub page_context_snapshot: Option<String>,
 }
 
 impl From<RunRecord> for RunResponse {
@@ -912,6 +918,7 @@ impl From<RunRecord> for RunResponse {
             thinking_level: run.thinking_level,
             created_at_ms: run.created_at_ms,
             updated_at_ms: run.updated_at_ms,
+            page_context_snapshot: run.page_context_snapshot,
         }
     }
 }

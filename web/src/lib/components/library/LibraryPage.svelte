@@ -13,6 +13,8 @@
   import LibraryDetail from './LibraryDetail.svelte';
   import LibraryStorageDialog from './LibraryStorageDialog.svelte';
 
+  let { assetId = null }: { assetId?: string | null } = $props();
+
   let fileInput = $state<HTMLInputElement | undefined>(undefined);
   let storageOpen = $state(false);
   let dragging = $state(false);
@@ -21,8 +23,8 @@
 
   const selected = $derived(libraryState.selected);
   const view = $derived(libraryState.view);
-  // Coding M004: `#/library?asset=<id>` focuses and highlights one saved file.
-  const focusAssetId = $derived(router.route.name === 'library' ? router.route.assetId : null);
+  // Space Files receives focus explicitly rather than depending on a route shape.
+  const focusAssetId = $derived(assetId);
 
   onMount(() => {
     void libraryState.load();
@@ -218,7 +220,7 @@
   {#if libraryState.focusMissing}
     <div class="library-state library-focus-missing" role="status">
       <p>That file isn’t in your Library. It may have been deleted.</p>
-      <Button variant="secondary" size="sm" onclick={() => router.navigate('/library')}>Show all files</Button>
+      <Button variant="secondary" size="sm" onclick={() => router.navigate('/space/files')}>Show all files</Button>
     </div>
   {/if}
 

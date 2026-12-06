@@ -431,3 +431,2040 @@ async fn checksum_and_invalid_parent_cycle_fail_before_any_write() {
         .unwrap();
     assert_eq!(bots, 0, "invalid trees must be rejected before writing");
 }
+
+#[tokio::test]
+async fn pages_round_trip_through_portable_format_12() {
+    let source_directory = tempdir().unwrap();
+    let source = Store::open(source_directory.path().join("pages-source.sqlite"))
+        .await
+        .unwrap();
+    let conversation = source.create_conversation().await.unwrap();
+    let root = source
+        .create_page(
+            "page-root-z".into(),
+            None,
+            "Portable root".into(),
+            "Root body".into(),
+        )
+        .await
+        .unwrap();
+    let root = source
+        .update_page(
+            root.id.clone(),
+            1,
+            Some("Portable root v2".into()),
+            Some("Updated root body".into()),
+            Some("portable test".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    let child = source
+        .create_page(
+            "page-child-a".into(),
+            Some(root.id.clone()),
+            "Portable child".into(),
+            "Child body".into(),
+        )
+        .await
+        .unwrap();
+    source
+        .call({
+            let page_id = root.id.clone();
+            let conversation_id = conversation.id.clone();
+            move |connection| {
+                connection.execute(
+                    "UPDATE pages SET source_conversation_id=?2 WHERE id=?1",
+                    params![page_id, conversation_id],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+    let attachment_id = "portable-page-attachment".to_owned();
+    source
+        .register_attachment(
+            attachment_id.clone(),
+            "portable.txt".into(),
+            "text/plain".into(),
+            4,
+            "a".repeat(64),
+            "text".into(),
+        )
+        .await
+        .unwrap();
+    source
+        .attach_page_asset(
+            child.id.clone(),
+            attachment_id.clone(),
+            0,
+            Some("portable caption".into()),
+        )
+        .await
+        .unwrap();
+
+    let bundle = source.export_bundle().await.unwrap();
+    assert_eq!(bundle.format_version, 12);
+    assert!(
+        bundle
+            .data
+            .conversations
+            .iter()
+            .all(|conversation| conversation.page_id.is_none())
+    );
+    assert_eq!(bundle.data.pages.len(), 2);
+    assert_eq!(bundle.data.page_revisions.len(), 3);
+    assert_eq!(bundle.data.page_assets.len(), 1);
+    // Export orders by identifier, so this deliberately places the child first.
+    assert_eq!(bundle.data.pages[0].id, child.id);
+
+    let target_directory = tempdir().unwrap();
+    let target = Store::open(target_directory.path().join("pages-target.sqlite"))
+        .await
+        .unwrap();
+    target
+        .register_attachment(
+            attachment_id.clone(),
+            "portable.txt".into(),
+            "text/plain".into(),
+            4,
+            "a".repeat(64),
+            "text".into(),
+        )
+        .await
+        .unwrap();
+    let preview = target
+        .import_bundle(bundle, ImportMode::Merge, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        (preview.pages, preview.page_revisions, preview.page_assets),
+        (2, 3, 1)
+    );
+    assert_eq!(preview.dropped_page_assets, 0);
+    assert!(preview.warnings.is_empty());
+    let restored_root = target.get_page(root.id.clone()).await.unwrap().unwrap();
+    let restored_child = target.get_page(child.id.clone()).await.unwrap().unwrap();
+    assert_eq!(restored_root.revision, 2);
+    assert_eq!(restored_root.title, "Portable root v2");
+    assert_eq!(restored_root.source_conversation_id, Some(conversation.id));
+    assert_eq!(restored_child.parent_id, Some(restored_root.id));
+    assert_eq!(
+        target
+            .list_page_revisions(root.id.clone(), 50)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        target.list_page_assets(child.id).await.unwrap()[0]
+            .caption
+            .as_deref(),
+        Some("portable caption")
+    );
+    assert_eq!(target.export_bundle().await.unwrap().format_version, 12);
+}
+
+#[tokio::test]
+async fn format_eleven_imports_without_pages() {
+    let source_directory = tempdir().unwrap();
+    let source = Store::open(source_directory.path().join("format-eleven-source.sqlite"))
+        .await
+        .unwrap();
+    source.create_conversation().await.unwrap();
+    let mut bundle = source.export_bundle().await.unwrap();
+    bundle.format_version = 11;
+    bundle.data.format_version = 11;
+    bundle.sha256 = checksum(&bundle.data).unwrap();
+    let target_directory = tempdir().unwrap();
+    let target = Store::open(target_directory.path().join("format-eleven-target.sqlite"))
+        .await
+        .unwrap();
+    let preview = target
+        .import_bundle(bundle, ImportMode::Merge, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        (preview.pages, preview.page_revisions, preview.page_assets),
+        (0, 0, 0)
+    );
+    assert_eq!(target.table_counts().await.unwrap()["pages"], 0);
+}
+
+#[tokio::test]
+async fn a_missing_page_asset_is_dropped_on_import_with_a_warning() {
+    let source_directory = tempdir().unwrap();
+    let source = Store::open(
+        source_directory
+            .path()
+            .join("missing-page-asset-source.sqlite"),
+    )
+    .await
+    .unwrap();
+    let page = source
+        .create_page(
+            "missing-asset-page".into(),
+            None,
+            "Missing asset".into(),
+            "Reference only".into(),
+        )
+        .await
+        .unwrap();
+    let attachment_id = "missing-local-page-asset".to_owned();
+    source
+        .register_attachment(
+            attachment_id.clone(),
+            "missing.txt".into(),
+            "text/plain".into(),
+            4,
+            "b".repeat(64),
+            "text".into(),
+        )
+        .await
+        .unwrap();
+    source
+        .attach_page_asset(page.id.clone(), attachment_id, 0, None)
+        .await
+        .unwrap();
+    let bundle = source.export_bundle().await.unwrap();
+    let target_directory = tempdir().unwrap();
+    let target = Store::open(
+        target_directory
+            .path()
+            .join("missing-page-asset-target.sqlite"),
+    )
+    .await
+    .unwrap();
+    let preview = target
+        .import_bundle(bundle, ImportMode::Merge, false)
+        .await
+        .unwrap();
+    assert_eq!(preview.dropped_page_assets, 1);
+    assert!(
+        preview
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("1 page asset"))
+    );
+    assert!(target.list_page_assets(page.id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn portable_page_duplicate_ids_and_cycles_are_rejected() {
+    let source_directory = tempdir().unwrap();
+    let source = Store::open(source_directory.path().join("invalid-pages-source.sqlite"))
+        .await
+        .unwrap();
+    let root = source
+        .create_page(
+            "invalid-page-root".into(),
+            None,
+            "Root".into(),
+            "Root body".into(),
+        )
+        .await
+        .unwrap();
+    let child = source
+        .create_page(
+            "invalid-page-child".into(),
+            Some(root.id.clone()),
+            "Child".into(),
+            "Child body".into(),
+        )
+        .await
+        .unwrap();
+    let original = source.export_bundle().await.unwrap();
+    assert_eq!(original.format_version, 12);
+    let target_directory = tempdir().unwrap();
+    let target = Store::open(target_directory.path().join("invalid-pages-target.sqlite"))
+        .await
+        .unwrap();
+
+    let mut duplicate = original.clone();
+    duplicate.data.pages[1].id = duplicate.data.pages[0].id.clone();
+    duplicate.sha256 = checksum(&duplicate.data).unwrap();
+    let error = target
+        .import_bundle(duplicate, ImportMode::Merge, false)
+        .await
+        .unwrap_err();
+    assert!(error.0.contains("duplicate page identifiers"));
+
+    let mut cycle = original;
+    let root_page = cycle
+        .data
+        .pages
+        .iter_mut()
+        .find(|page| page.id == root.id)
+        .unwrap();
+    root_page.parent_id = Some(child.id.clone());
+    let child_page = cycle
+        .data
+        .pages
+        .iter_mut()
+        .find(|page| page.id == child.id)
+        .unwrap();
+    child_page.parent_id = Some(root.id.clone());
+    cycle.sha256 = checksum(&cycle.data).unwrap();
+    let error = target
+        .import_bundle(cycle, ImportMode::Merge, false)
+        .await
+        .unwrap_err();
+    assert!(error.0.contains("cycle"));
+    assert_eq!(target.table_counts().await.unwrap()["pages"], 0);
+}
+
+#[tokio::test]
+async fn a_page_write_with_a_stale_revision_is_refused() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(directory.path().join("stale-page-write.sqlite"))
+        .await
+        .unwrap();
+    let page = store
+        .create_page("stale-page".into(), None, "Original".into(), "Body".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_page(page.id.clone()).await.unwrap(),
+        Some(page.clone())
+    );
+    let updated = store
+        .update_page(
+            page.id.clone(),
+            1,
+            Some("Updated".into()),
+            Some("New body".into()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.revision, 2);
+    let error = store
+        .update_page(page.id.clone(), 1, Some("Stale".into()), None, None, None)
+        .await
+        .unwrap_err();
+    assert!(error.0.contains("page_revision_conflict"));
+    assert_eq!(
+        store.get_page(page.id).await.unwrap().unwrap().title,
+        "Updated"
+    );
+}
+
+#[tokio::test]
+async fn revision_restore_appends_a_new_page_head() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(directory.path().join("restore-page-revision.sqlite"))
+        .await
+        .unwrap();
+    let page = store
+        .create_page(
+            "restore-page".into(),
+            None,
+            "Initial".into(),
+            "Initial body".into(),
+        )
+        .await
+        .unwrap();
+    let edited = store
+        .update_page(
+            page.id.clone(),
+            1,
+            Some("Edited".into()),
+            Some("Edited body".into()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let restored = store
+        .restore_page_revision(page.id.clone(), 1, edited.revision)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            restored.revision,
+            restored.title.as_str(),
+            restored.body_md.as_str()
+        ),
+        (3, "Initial", "Initial body")
+    );
+}
+
+#[tokio::test]
+async fn retention_keeps_revision_one_and_the_newest_fifty() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(directory.path().join("page-revision-retention.sqlite"))
+        .await
+        .unwrap();
+    let mut page = store
+        .create_page(
+            "retention-page".into(),
+            None,
+            "Revision 1".into(),
+            "Body 1".into(),
+        )
+        .await
+        .unwrap();
+    for revision in 1..=60 {
+        page = store
+            .update_page(
+                page.id.clone(),
+                page.revision,
+                Some(format!("Revision {}", revision + 1)),
+                Some(format!("Body {}", revision + 1)),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let page_id = page.id.clone();
+    let (count, has_one, has_two, has_twelve, maximum): (i64, bool, bool, bool, i64) = store
+        .call(move |connection| {
+            Ok((
+                connection.query_row(
+                    "SELECT count(*) FROM page_revisions WHERE page_id=?1",
+                    [&page_id],
+                    |row| row.get(0),
+                )?,
+                connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM page_revisions WHERE page_id=?1 AND revision=1)",
+                    [&page_id],
+                    |row| row.get(0),
+                )?,
+                connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM page_revisions WHERE page_id=?1 AND revision=2)",
+                    [&page_id],
+                    |row| row.get(0),
+                )?,
+                connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM page_revisions WHERE page_id=?1 AND revision=12)",
+                    [&page_id],
+                    |row| row.get(0),
+                )?,
+                connection.query_row(
+                    "SELECT max(revision) FROM page_revisions WHERE page_id=?1",
+                    [&page_id],
+                    |row| row.get(0),
+                )?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(count, 51);
+    assert!(has_one);
+    assert!(!has_two);
+    assert!(has_twelve);
+    assert_eq!(maximum, 61);
+}
+
+#[tokio::test]
+async fn archiving_a_page_archives_its_subtree() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(directory.path().join("page-archive-tree.sqlite"))
+        .await
+        .unwrap();
+    let root = store
+        .create_page("archive-root".into(), None, "Root".into(), "".into())
+        .await
+        .unwrap();
+    let child = store
+        .create_page(
+            "archive-child".into(),
+            Some(root.id.clone()),
+            "Child".into(),
+            "".into(),
+        )
+        .await
+        .unwrap();
+    let grandchild = store
+        .create_page(
+            "archive-grandchild".into(),
+            Some(child.id.clone()),
+            "Grandchild".into(),
+            "".into(),
+        )
+        .await
+        .unwrap();
+    assert!(store.archive_page(root.id.clone()).await.unwrap());
+    for id in [&root.id, &child.id, &grandchild.id] {
+        assert!(
+            store
+                .get_page(id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .archived_at_ms
+                .is_some()
+        );
+    }
+    assert!(store.restore_page(root.id.clone()).await.unwrap());
+    for id in [&root.id, &child.id, &grandchild.id] {
+        assert!(
+            store
+                .get_page(id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .archived_at_ms
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_move_to_a_descendant_is_refused() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(directory.path().join("page-move-cycle.sqlite"))
+        .await
+        .unwrap();
+    let root = store
+        .create_page("move-root".into(), None, "Root".into(), "".into())
+        .await
+        .unwrap();
+    let child = store
+        .create_page(
+            "move-child".into(),
+            Some(root.id.clone()),
+            "Child".into(),
+            "".into(),
+        )
+        .await
+        .unwrap();
+    assert!(store.move_page(root.id, Some(child.id), 1).await.is_err());
+}
+
+#[tokio::test]
+async fn page_title_body_and_depth_caps_are_enforced() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(directory.path().join("page-caps.sqlite"))
+        .await
+        .unwrap();
+    let root = store
+        .create_page(
+            "path-looking-title".into(),
+            None,
+            "../secrets/report.md".into(),
+            "The title remains display text.".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(root.title, "../secrets/report.md");
+    assert!(
+        store
+            .create_page("long-title".into(), None, "x".repeat(161), String::new())
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .create_page(
+                "long-body".into(),
+                None,
+                "Long body".into(),
+                "x".repeat(131_073),
+            )
+            .await
+            .is_err()
+    );
+    let mut parent_id = root.id;
+    for depth in 2..=5 {
+        let page = store
+            .create_page(
+                format!("depth-{depth}"),
+                Some(parent_id),
+                format!("Depth {depth}"),
+                String::new(),
+            )
+            .await
+            .unwrap();
+        parent_id = page.id;
+    }
+    assert!(
+        store
+            .create_page(
+                "depth-six".into(),
+                Some(parent_id),
+                "Depth six".into(),
+                String::new(),
+            )
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_page_title_cannot_become_a_path() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(directory.path().join("page-title-path.sqlite"))
+        .await
+        .unwrap();
+
+    // A title that reads like a filesystem path stays display text.
+    let page = store
+        .create_page(
+            "pg_2f1c".into(),
+            None,
+            "../../etc/passwd".into(),
+            "Body.".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.title, "../../etc/passwd");
+
+    // The page path is the tree ancestry of server-generated ids, never a string
+    // built from titles, so a path-like title contributes no path segment.
+    let path = store.page_path(page.id.clone()).await.unwrap().unwrap();
+    assert_eq!(path.len(), 1);
+    assert_eq!(path[0].id, page.id);
+    assert_eq!(path[0].title, "../../etc/passwd");
+    for segment in &path {
+        assert!(
+            !segment.id.contains('/') && !segment.id.contains(".."),
+            "A title must not become a path segment."
+        );
+    }
+
+    // Renaming to another path-looking title changes neither the id nor the path.
+    let renamed = store
+        .update_page(
+            page.id.clone(),
+            page.revision,
+            Some("../secrets/report.md".into()),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed.id, page.id);
+    assert_eq!(renamed.title, "../secrets/report.md");
+    let renamed_path = store.page_path(renamed.id.clone()).await.unwrap().unwrap();
+    assert_eq!(renamed_path.len(), 1);
+    assert_eq!(renamed_path[0].id, page.id);
+    assert_eq!(renamed_path[0].title, "../secrets/report.md");
+
+    // A child inherits a structural path whose segments are ids, not titles.
+    let child = store
+        .create_page(
+            "pg_2f1d".into(),
+            Some(page.id.clone()),
+            "Child".into(),
+            String::new(),
+        )
+        .await
+        .unwrap();
+    let child_path = store.page_path(child.id.clone()).await.unwrap().unwrap();
+    assert_eq!(child_path.len(), 2);
+    assert_eq!(child_path[0].id, page.id);
+    assert_eq!(child_path[1].id, child.id);
+    assert_eq!(child_path[0].title, "../secrets/report.md");
+}
+
+#[tokio::test]
+async fn a_page_asset_is_an_attachment_reference() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(directory.path().join("page-asset-reference.sqlite"))
+        .await
+        .unwrap();
+    let page = store
+        .create_page("asset-page".into(), None, "Asset page".into(), "".into())
+        .await
+        .unwrap();
+    let attachment_id = "page-reference-attachment".to_owned();
+    store
+        .register_attachment(
+            attachment_id.clone(),
+            "asset.txt".into(),
+            "text/plain".into(),
+            4,
+            "c".repeat(64),
+            "text".into(),
+        )
+        .await
+        .unwrap();
+    store
+        .attach_page_asset(page.id.clone(), attachment_id.clone(), 0, None)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .attachment_is_referenced(attachment_id.clone())
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .unregister_attachment(attachment_id.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .detach_page_asset(page.id, attachment_id.clone())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .attachment_is_referenced(attachment_id.clone())
+            .await
+            .unwrap()
+    );
+    assert!(store.unregister_attachment(attachment_id).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_library_purge_is_refused_while_a_page_uses_the_file() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(directory.path().join("page-library-purge.sqlite"))
+        .await
+        .unwrap();
+    let attachment_id = "page-library-attachment".to_owned();
+    store
+        .register_attachment(
+            attachment_id.clone(),
+            "library.txt".into(),
+            "text/plain".into(),
+            8,
+            "d".repeat(64),
+            "text".into(),
+        )
+        .await
+        .unwrap();
+    let (asset, created) = store
+        .register_library_asset(NewLibraryAsset {
+            attachment_id: attachment_id.clone(),
+            origin: "uploaded".into(),
+            kind: None,
+            title: Some("Library file".into()),
+            source_conversation_id: None,
+            source_message_id: None,
+            source_run_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(created);
+    store.trash_library_asset(asset.id.clone()).await.unwrap();
+    let page = store
+        .create_page("purge-page".into(), None, "Using file".into(), "".into())
+        .await
+        .unwrap();
+    store
+        .attach_page_asset(page.id.clone(), attachment_id.clone(), 0, None)
+        .await
+        .unwrap();
+    let error = store
+        .purge_library_asset(asset.id.clone())
+        .await
+        .unwrap_err();
+    assert!(error.0.contains("attached to a page"));
+    assert!(
+        store
+            .detach_page_asset(page.id, attachment_id.clone())
+            .await
+            .unwrap()
+    );
+    let purged = store.purge_library_asset(asset.id).await.unwrap().unwrap();
+    assert!(matches!(purged, PurgeLibraryOutcome::Purged(_)));
+    assert!(
+        store
+            .attachment_meta(attachment_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn schema_63_migration_creates_pages_with_no_foreign_key_violations() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("schema-63-pages.sqlite");
+    {
+        let store = Store::open(path.clone()).await.unwrap();
+        store
+            .call(|connection| {
+                connection.execute_batch(
+                    "DROP TABLE page_assets; DROP TABLE page_revisions; DROP TABLE pages; PRAGMA user_version=63;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    let store = Store::open(path).await.unwrap();
+    let (version, page_tables, violations): (i64, i64, i64) = store
+        .call(|connection| {
+            Ok((
+                connection.pragma_query_value(None, "user_version", |row| row.get(0))?,
+                connection.query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('pages','page_revisions','page_assets')",
+                    [],
+                    |row| row.get(0),
+                )?,
+                connection.query_row(
+                    "SELECT count(*) FROM pragma_foreign_key_check",
+                    [],
+                    |row| row.get(0),
+                )?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(version, SCHEMA_VERSION);
+    assert_eq!(page_tables, 3);
+    assert_eq!(violations, 0);
+}
+
+async fn insert_completed_test_run(
+    store: &Store,
+    run_id: String,
+    conversation_id: String,
+    branch_id: String,
+) {
+    store
+        .call(move |connection| {
+            let now = now_ms();
+            connection.execute(
+                "INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,NULL,'test-connection','test-model','completed',0,'','',0,?4,?4)",
+                params![run_id, conversation_id, branch_id, now],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn page_chats_are_conversations_excluded_from_recents_and_survive_page_deletion() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(directory.path().join("page-chat-store.sqlite"))
+        .await
+        .unwrap();
+    let page = store
+        .create_page(
+            "page-chat-owner".into(),
+            None,
+            "Page chat".into(),
+            String::new(),
+        )
+        .await
+        .unwrap();
+    let page_chat = store.create_page_chat(page.id.clone()).await.unwrap();
+    let regular = store.create_conversation().await.unwrap();
+
+    let page_chats = store.list_page_chats(page.id.clone(), 10, 0).await.unwrap();
+    assert_eq!(page_chats.len(), 1);
+    assert_eq!(page_chats[0].id, page_chat.id);
+    let recents = store.list_conversations(10, 0).await.unwrap();
+    assert_eq!(recents.len(), 1);
+    assert_eq!(recents[0].id, regular.id);
+
+    store
+        .call({
+            let page_id = page.id.clone();
+            move |connection| {
+                connection.execute("DELETE FROM pages WHERE id=?1", [page_id])?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+    let (link, branch_count): (Option<String>, i64) = store
+        .call({
+            let conversation_id = page_chat.id.clone();
+            move |connection| {
+                connection
+                    .query_row(
+                        "SELECT page_id,(SELECT count(*) FROM branches WHERE conversation_id=?1) FROM conversations WHERE id=?1",
+                        [conversation_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .map_err(Into::into)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(link, None);
+    assert_eq!(branch_count, 1);
+    let recents_after_delete = store.list_conversations(10, 0).await.unwrap();
+    assert!(
+        recents_after_delete
+            .iter()
+            .any(|conversation| conversation.id == page_chat.id)
+    );
+}
+
+#[tokio::test]
+async fn agent_revision_run_link_survives_revision_restore() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(directory.path().join("page-revision-run-link.sqlite"))
+        .await
+        .unwrap();
+    let conversation = store.create_conversation().await.unwrap();
+    let run_id = "page-revision-run".to_owned();
+    insert_completed_test_run(
+        &store,
+        run_id.clone(),
+        conversation.id,
+        conversation.selected_branch_id,
+    )
+    .await;
+    let page = store
+        .create_page(
+            "page-run-link".into(),
+            None,
+            "Before agent".into(),
+            "Draft".into(),
+        )
+        .await
+        .unwrap();
+    let agent_edit = store
+        .update_page_with_attribution(
+            page.id.clone(),
+            1,
+            Some("Agent edit".into()),
+            Some("Revised draft".into()),
+            "agent".into(),
+            Some("agent-test".into()),
+            Some(run_id.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .restore_page_revision(page.id.clone(), 1, agent_edit.revision)
+        .await
+        .unwrap();
+    let revisions = store.list_page_revisions(page.id, 50).await.unwrap();
+    let agent_revision = revisions
+        .iter()
+        .find(|revision| revision.revision == 2)
+        .unwrap();
+    assert_eq!(agent_revision.author_kind, "agent");
+    assert_eq!(
+        agent_revision.source_run_id.as_deref(),
+        Some(run_id.as_str())
+    );
+    let restored_revision = revisions
+        .iter()
+        .find(|revision| revision.revision == 3)
+        .unwrap();
+    assert_eq!(restored_revision.author_kind, "owner");
+    assert_eq!(restored_revision.source_run_id, None);
+}
+
+#[tokio::test]
+async fn page_chat_round_trips_through_portable_format_13_and_remaps_page_and_run_ids() {
+    let source_directory = tempdir().unwrap();
+    let source = Store::open(
+        source_directory
+            .path()
+            .join("page-chat-format-13-source.sqlite"),
+    )
+    .await
+    .unwrap();
+    let page = source
+        .create_page(
+            "portable-page-chat".into(),
+            None,
+            "Portable page".into(),
+            "Body".into(),
+        )
+        .await
+        .unwrap();
+    let page_chat = source.create_page_chat(page.id.clone()).await.unwrap();
+    let run_id = "portable-page-chat-run".to_owned();
+    insert_completed_test_run(
+        &source,
+        run_id.clone(),
+        page_chat.id.clone(),
+        page_chat.selected_branch_id.clone(),
+    )
+    .await;
+    let edited_page = source
+        .update_page_with_attribution(
+            page.id.clone(),
+            1,
+            Some("Portable page v2".into()),
+            Some("Agent body".into()),
+            "agent".into(),
+            Some("portable-agent".into()),
+            Some(run_id.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+    let bundle = source.export_bundle().await.unwrap();
+    assert_eq!(bundle.format_version, 13);
+    let portable_chat = bundle
+        .data
+        .conversations
+        .iter()
+        .find(|conversation| conversation.conversation.id == page_chat.id)
+        .unwrap();
+    assert_eq!(portable_chat.page_id.as_deref(), Some(page.id.as_str()));
+    assert_eq!(
+        bundle
+            .data
+            .page_revisions
+            .iter()
+            .find(|revision| revision.revision == edited_page.revision)
+            .unwrap()
+            .source_run_id
+            .as_deref(),
+        Some(run_id.as_str())
+    );
+
+    let target_directory = tempdir().unwrap();
+    let target = Store::open(
+        target_directory
+            .path()
+            .join("page-chat-format-13-target.sqlite"),
+    )
+    .await
+    .unwrap();
+    target
+        .create_page(
+            page.id.clone(),
+            None,
+            "Conflicting page".into(),
+            String::new(),
+        )
+        .await
+        .unwrap();
+    let target_conversation = target.create_conversation().await.unwrap();
+    insert_completed_test_run(
+        &target,
+        run_id.clone(),
+        target_conversation.id,
+        target_conversation.selected_branch_id,
+    )
+    .await;
+    let preview = target
+        .import_bundle(bundle.clone(), ImportMode::Merge, false)
+        .await
+        .unwrap();
+    assert_eq!(preview.page_chats_without_page, 0);
+    assert!(preview.warnings.is_empty());
+    let imported_page_id: String = target
+        .call(|connection| {
+            connection
+                .query_row(
+                    "SELECT id FROM pages WHERE title='Portable page v2'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(Into::into)
+        })
+        .await
+        .unwrap();
+    assert_ne!(imported_page_id, page.id);
+    let imported_page_link: Option<String> = target
+        .call({
+            let chat_id = page_chat.id.clone();
+            move |connection| {
+                connection
+                    .query_row(
+                        "SELECT page_id FROM conversations WHERE id=?1",
+                        [chat_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(Into::into)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        imported_page_link.as_deref(),
+        Some(imported_page_id.as_str())
+    );
+    let imported_revisions = target
+        .list_page_revisions(imported_page_id.clone(), 50)
+        .await
+        .unwrap();
+    let imported_agent_revision = imported_revisions
+        .iter()
+        .find(|revision| revision.revision == edited_page.revision)
+        .unwrap();
+    let imported_run_ids: Vec<String> = target
+        .call(|connection| {
+            let mut statement =
+                connection.prepare("SELECT id FROM runs WHERE model_id='test-model'")?;
+            statement
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
+        .await
+        .unwrap();
+    let remapped_run_id = imported_run_ids
+        .into_iter()
+        .find(|id| id != &run_id)
+        .unwrap();
+    assert_eq!(
+        imported_agent_revision.source_run_id.as_deref(),
+        Some(remapped_run_id.as_str())
+    );
+
+    let mut missing_run_bundle = bundle;
+    missing_run_bundle.data.runs.clear();
+    missing_run_bundle.data.events.clear();
+    missing_run_bundle.sha256 = checksum(&missing_run_bundle.data).unwrap();
+    let missing_run_target_directory = tempdir().unwrap();
+    let missing_run_target = Store::open(
+        missing_run_target_directory
+            .path()
+            .join("page-chat-format-13-missing-run.sqlite"),
+    )
+    .await
+    .unwrap();
+    missing_run_target
+        .import_bundle(missing_run_bundle, ImportMode::Merge, false)
+        .await
+        .unwrap();
+    let missing_run_page = missing_run_target.get_page(page.id).await.unwrap().unwrap();
+    let missing_run_revision = missing_run_target
+        .list_page_revisions(missing_run_page.id, 50)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|revision| revision.revision == edited_page.revision)
+        .unwrap();
+    assert_eq!(missing_run_revision.source_run_id, None);
+}
+
+#[tokio::test]
+async fn a_page_chat_without_a_bundled_page_is_kept_with_a_counted_warning() {
+    let source_directory = tempdir().unwrap();
+    let source = Store::open(
+        source_directory
+            .path()
+            .join("missing-page-chat-source.sqlite"),
+    )
+    .await
+    .unwrap();
+    let page = source
+        .create_page(
+            "missing-page-chat-page".into(),
+            None,
+            "Unbundled page".into(),
+            String::new(),
+        )
+        .await
+        .unwrap();
+    let page_chat = source.create_page_chat(page.id).await.unwrap();
+    let mut bundle = source.export_bundle().await.unwrap();
+    assert_eq!(bundle.format_version, 13);
+    bundle.data.pages.clear();
+    bundle.data.page_revisions.clear();
+    bundle.data.page_assets.clear();
+    bundle.sha256 = checksum(&bundle.data).unwrap();
+
+    let target_directory = tempdir().unwrap();
+    let target = Store::open(
+        target_directory
+            .path()
+            .join("missing-page-chat-target.sqlite"),
+    )
+    .await
+    .unwrap();
+    let preview = target
+        .import_bundle(bundle, ImportMode::Merge, false)
+        .await
+        .unwrap();
+    assert_eq!(preview.page_chats_without_page, 1);
+    assert!(
+        preview
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("1 page chat"))
+    );
+    let imported_conversation: (Option<String>, i64) = target
+        .call({
+            let chat_id = page_chat.id.clone();
+            move |connection| {
+                connection
+                    .query_row(
+                        "SELECT page_id,(SELECT count(*) FROM branches WHERE conversation_id=?1) FROM conversations WHERE id=?1",
+                        [chat_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .map_err(Into::into)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(imported_conversation, (None, 1));
+    assert_eq!(target.list_conversations(10, 0).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_stale_proposal_is_superseded_and_never_applied() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(directory.path().join("stale-page-proposal.sqlite"))
+        .await
+        .unwrap();
+    let page = store
+        .create_page(
+            "stale-proposal-page".into(),
+            None,
+            "Original".into(),
+            "Original body".into(),
+        )
+        .await
+        .unwrap();
+    let proposal = store
+        .create_page_proposal(
+            page.id.clone(),
+            page.revision,
+            "Proposed".into(),
+            "Proposed body".into(),
+            Some("Refresh".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    let edited = store
+        .update_page(
+            page.id.clone(),
+            page.revision,
+            Some("Owner edit".into()),
+            Some("Owner body".into()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let error = store
+        .apply_page_proposal(proposal.id.clone(), edited.revision)
+        .await
+        .unwrap_err();
+    assert!(error.0.starts_with("page_proposal_stale:"));
+    let stale = store
+        .get_page_proposal(proposal.id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stale.status, "superseded");
+    assert_eq!(
+        store
+            .get_page(page.id.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .revision,
+        edited.revision
+    );
+    let error = store
+        .apply_page_proposal(proposal.id, edited.revision)
+        .await
+        .unwrap_err();
+    assert!(error.0.starts_with("page_proposal_not_applicable:"));
+}
+
+#[tokio::test]
+async fn auto_apply_refuses_a_heading_removal() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(directory.path().join("heading-removal.sqlite"))
+        .await
+        .unwrap();
+    let page = store
+        .create_page(
+            "heading-removal-page".into(),
+            None,
+            "Headings".into(),
+            "# Keep
+Paragraph
+## Remove me"
+                .into(),
+        )
+        .await
+        .unwrap();
+    store
+        .set_page_auto_apply(page.id.clone(), true)
+        .await
+        .unwrap();
+    let proposal = store
+        .create_page_proposal(
+            page.id.clone(),
+            page.revision,
+            page.title,
+            "# Keep
+Paragraph"
+                .into(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(proposal.status, "pending");
+    let current = store.get_page(page.id).await.unwrap().unwrap();
+    assert_eq!(current.revision, 1);
+    assert!(current.auto_apply);
+}
+
+#[tokio::test]
+async fn auto_apply_refuses_a_rewrite_over_twenty_percent() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(directory.path().join("large-rewrite.sqlite"))
+        .await
+        .unwrap();
+    let base_lines: Vec<String> = (0..30).map(|index| format!("line {index}")).collect();
+    let base_body = base_lines.join(
+        "
+",
+    );
+    let page = store
+        .create_page("large-rewrite-page".into(), None, "Page".into(), base_body)
+        .await
+        .unwrap();
+    store
+        .set_page_auto_apply(page.id.clone(), true)
+        .await
+        .unwrap();
+    let mut candidate_lines = base_lines;
+    for (index, line) in candidate_lines.iter_mut().enumerate().take(7) {
+        *line = format!("rewritten {index}");
+    }
+    let proposal = store
+        .create_page_proposal(
+            page.id.clone(),
+            page.revision,
+            page.title,
+            candidate_lines.join(
+                "
+",
+            ),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(proposal.status, "pending");
+    assert_eq!(store.get_page(page.id).await.unwrap().unwrap().revision, 1);
+}
+
+#[tokio::test]
+async fn one_pending_proposal_per_page() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(directory.path().join("single-pending-page-proposal.sqlite"))
+        .await
+        .unwrap();
+    let page = store
+        .create_page(
+            "single-pending-page".into(),
+            None,
+            "Page".into(),
+            "Body".into(),
+        )
+        .await
+        .unwrap();
+    let older = store
+        .create_page_proposal(
+            page.id.clone(),
+            1,
+            "Older".into(),
+            "Older body".into(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let newer = store
+        .create_page_proposal(
+            page.id.clone(),
+            1,
+            "Newer".into(),
+            "Newer body".into(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_page_proposal(older.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "superseded"
+    );
+    assert_eq!(newer.status, "pending");
+    let pending = store
+        .list_page_proposals(page.id, Some("pending".into()), 50, 0)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, newer.id);
+}
+
+#[tokio::test]
+async fn applying_a_current_proposal_writes_exactly_one_attributed_revision() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(directory.path().join("apply-page-proposal.sqlite"))
+        .await
+        .unwrap();
+    let conversation = store.create_conversation().await.unwrap();
+    let run_id = "page-proposal-source-run".to_owned();
+    insert_completed_test_run(
+        &store,
+        run_id.clone(),
+        conversation.id,
+        conversation.selected_branch_id,
+    )
+    .await;
+    let page = store
+        .create_page(
+            "apply-proposal-page".into(),
+            None,
+            "Before".into(),
+            "Old body".into(),
+        )
+        .await
+        .unwrap();
+    let proposal = store
+        .create_page_proposal(
+            page.id.clone(),
+            page.revision,
+            "After".into(),
+            "New body".into(),
+            Some("Updated from source".into()),
+            Some(run_id.clone()),
+        )
+        .await
+        .unwrap();
+    let applied = store
+        .apply_page_proposal(proposal.id.clone(), page.revision)
+        .await
+        .unwrap();
+    assert_eq!(applied.revision, 2);
+    assert_eq!(
+        (applied.title.as_str(), applied.body_md.as_str()),
+        ("After", "New body")
+    );
+    assert_eq!(
+        store
+            .get_page_proposal(proposal.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "applied"
+    );
+    let revisions = store.list_page_revisions(page.id, 50).await.unwrap();
+    assert_eq!(revisions.len(), 2);
+    let revision = revisions
+        .iter()
+        .find(|revision| revision.revision == 2)
+        .unwrap();
+    assert_eq!(revision.author_kind, "agent");
+    assert_eq!(revision.source_run_id.as_deref(), Some(run_id.as_str()));
+    assert_eq!(revision.title, "After");
+    assert_eq!(revision.body_md, "New body");
+}
+
+#[tokio::test]
+async fn a_rejected_proposal_is_terminal() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(directory.path().join("rejected-page-proposal.sqlite"))
+        .await
+        .unwrap();
+    let page = store
+        .create_page(
+            "rejected-proposal-page".into(),
+            None,
+            "Page".into(),
+            "Body".into(),
+        )
+        .await
+        .unwrap();
+    let proposal = store
+        .create_page_proposal(
+            page.id,
+            1,
+            "Candidate".into(),
+            "Candidate body".into(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let rejected = store
+        .reject_page_proposal(proposal.id.clone())
+        .await
+        .unwrap();
+    assert_eq!(rejected.status, "rejected");
+    assert!(
+        store
+            .reject_page_proposal(proposal.id.clone())
+            .await
+            .unwrap_err()
+            .0
+            .starts_with("page_proposal_not_applicable:")
+    );
+    assert!(
+        store
+            .apply_page_proposal(proposal.id, 1)
+            .await
+            .unwrap_err()
+            .0
+            .starts_with("page_proposal_not_applicable:")
+    );
+}
+
+#[tokio::test]
+async fn page_source_references_are_validated_per_kind() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(directory.path().join("page-source-validation.sqlite"))
+        .await
+        .unwrap();
+    let page = store
+        .create_page(
+            "page-source-validation".into(),
+            None,
+            "Page".into(),
+            "Body".into(),
+        )
+        .await
+        .unwrap();
+    let attachment_id = "page-source-attachment".to_owned();
+    store
+        .register_attachment(
+            attachment_id.clone(),
+            "source.txt".into(),
+            "text/plain".into(),
+            10,
+            "a".repeat(64),
+            "text".into(),
+        )
+        .await
+        .unwrap();
+    let metadata_hash = "b".repeat(64);
+    store
+        .observe_mcp_tool("living".into(), "lookup".into(), metadata_hash.clone(), 1)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .approve_mcp_tool("living".into(), "lookup".into(), metadata_hash, 2)
+            .await
+            .unwrap()
+    );
+
+    store
+        .add_page_source(
+            page.id.clone(),
+            "library_asset".into(),
+            attachment_id.clone(),
+            Some("Library file".into()),
+        )
+        .await
+        .unwrap();
+    store
+        .add_page_source(
+            page.id.clone(),
+            "mcp_tool".into(),
+            "living/lookup".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .add_page_source(
+            page.id.clone(),
+            "url".into(),
+            "https://example.org/source".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .list_page_sources(page.id.clone())
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+
+    assert!(
+        store
+            .add_page_source(
+                page.id.clone(),
+                "library_asset".into(),
+                "missing-attachment".into(),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .0
+            .starts_with("page_source_not_found:")
+    );
+    assert!(
+        store
+            .add_page_source(
+                page.id.clone(),
+                "mcp_tool".into(),
+                "living/unapproved".into(),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .0
+            .starts_with("page_source_not_approved:")
+    );
+    for invalid_url in ["ftp://example.org", "https:///missing-host"] {
+        assert!(
+            store
+                .add_page_source(page.id.clone(), "url".into(), invalid_url.into(), None,)
+                .await
+                .unwrap_err()
+                .0
+                .starts_with("page_source_invalid:")
+        );
+    }
+    assert!(
+        store
+            .add_page_source(
+                page.id.clone(),
+                "mcp_tool".into(),
+                "unqualified".into(),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .0
+            .starts_with("page_source_invalid:")
+    );
+    assert!(
+        store
+            .add_page_source(
+                page.id,
+                "url".into(),
+                format!("https://example.org/{}", "x".repeat(2_050)),
+                Some("x".repeat(161)),
+            )
+            .await
+            .unwrap_err()
+            .0
+            .starts_with("page_source_invalid:")
+    );
+}
+
+#[tokio::test]
+async fn archiving_a_page_pauses_its_refresh_task() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(directory.path().join("archived-refresh-task.sqlite"))
+        .await
+        .unwrap();
+    let page = store
+        .create_page(
+            "archived-refresh-page".into(),
+            None,
+            "Page".into(),
+            "Body".into(),
+        )
+        .await
+        .unwrap();
+    let task = store
+        .create_scheduled_task(NewScheduledTask {
+            title: "Refresh page".into(),
+            instructions: "Propose an update.".into(),
+            conversation_id: None,
+            page_id: Some(page.id.clone()),
+            schedule: TaskSchedule {
+                kind: "daily".into(),
+                timezone: "UTC".into(),
+                minute_of_hour: None,
+                time_of_day_minutes: Some(540),
+                weekday_mask: None,
+                day_of_month: None,
+                once_at_ms: None,
+                end_at_ms: None,
+                next_run_at_ms: Some(now_ms() + 60_000),
+            },
+            model_connection_id: "test-connection".into(),
+            model_id: "test-model".into(),
+            web_search: false,
+            notification_mode: "model_decides".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(task.page_id.as_deref(), Some(page.id.as_str()));
+
+    assert!(store.archive_page(page.id.clone()).await.unwrap());
+    let paused = store
+        .get_scheduled_task(task.id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(paused.page_id.as_deref(), Some(page.id.as_str()));
+    assert_eq!(paused.state, "paused");
+    assert_eq!(paused.pause_reason.as_deref(), Some("page_archived"));
+    assert!(
+        store
+            .create_page_proposal(
+                page.id.clone(),
+                1,
+                "Blocked".into(),
+                "Blocked body".into(),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err()
+            .0
+            .starts_with("page_archived:")
+    );
+
+    assert!(store.restore_page(page.id).await.unwrap());
+    let resumed = store.get_scheduled_task(task.id).await.unwrap().unwrap();
+    assert_eq!(resumed.state, "active");
+    assert_eq!(resumed.pause_reason, None);
+}
+
+#[tokio::test]
+async fn proposals_are_not_exported() {
+    let source_directory = tempdir().unwrap();
+    let source = Store::open(
+        source_directory
+            .path()
+            .join("local-automation-source.sqlite"),
+    )
+    .await
+    .unwrap();
+    let page = source
+        .create_page(
+            "local-automation-page".into(),
+            None,
+            "Local settings".into(),
+            "Body".into(),
+        )
+        .await
+        .unwrap();
+    source
+        .add_page_source(
+            page.id.clone(),
+            "url".into(),
+            "https://private.example/source".into(),
+            Some("Private source".into()),
+        )
+        .await
+        .unwrap();
+    let proposal = source
+        .create_page_proposal(
+            page.id.clone(),
+            1,
+            "Candidate".into(),
+            "Candidate body".into(),
+            Some("Local rationale".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(proposal.status, "pending");
+    source
+        .set_page_auto_apply(page.id.clone(), true)
+        .await
+        .unwrap();
+    source
+        .set_page_last_refresh_at(page.id.clone(), 123_456)
+        .await
+        .unwrap();
+
+    let bundle = source.export_bundle().await.unwrap();
+    let encoded = serde_json::to_value(&bundle).unwrap();
+    let serialized = encoded.to_string();
+    assert!(!serialized.contains("page_sources"));
+    assert!(!serialized.contains("page_proposals"));
+    assert!(!serialized.contains("https://private.example/source"));
+    let portable_page = encoded["data"]["pages"][0].as_object().unwrap();
+    assert!(!portable_page.contains_key("auto_apply"));
+    assert!(!portable_page.contains_key("last_refresh_at_ms"));
+
+    let target_directory = tempdir().unwrap();
+    let target = Store::open(
+        target_directory
+            .path()
+            .join("local-automation-target.sqlite"),
+    )
+    .await
+    .unwrap();
+    target
+        .import_bundle(bundle, ImportMode::Merge, false)
+        .await
+        .unwrap();
+    let imported = target.get_page(page.id.clone()).await.unwrap().unwrap();
+    assert!(!imported.auto_apply);
+    assert_eq!(imported.last_refresh_at_ms, None);
+    assert!(
+        target
+            .list_page_sources(page.id.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        target
+            .list_page_proposals(page.id, None, 50, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn schema_65_fixture_migrates_to_66_with_clean_foreign_key_check() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("schema-65-living-pages.sqlite");
+    {
+        let store = Store::open(path.clone()).await.unwrap();
+        store
+            .call(|connection| {
+                connection.execute_batch(
+                    "PRAGMA foreign_keys=OFF;
+                     DROP TABLE page_proposals;
+                     DROP TABLE page_sources;
+                     ALTER TABLE pages DROP COLUMN last_refresh_at_ms;
+                     ALTER TABLE pages DROP COLUMN auto_apply;
+                     ALTER TABLE scheduled_tasks DROP COLUMN page_id;
+                     PRAGMA user_version=65;
+                     PRAGMA foreign_keys=ON;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    let migrated = Store::open(path.clone()).await.unwrap();
+    let (version, auto_apply, last_refresh, task_page, violations): (i64, bool, bool, bool, i64) =
+        migrated
+            .call(|connection| {
+                Ok((
+                    connection.pragma_query_value(None, "user_version", |row| row.get(0))?,
+                    connection.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pages') WHERE name='auto_apply')",
+                        [],
+                        |row| row.get(0),
+                    )?,
+                    connection.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pages') WHERE name='last_refresh_at_ms')",
+                        [],
+                        |row| row.get(0),
+                    )?,
+                    connection.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('scheduled_tasks') WHERE name='page_id')",
+                        [],
+                        |row| row.get(0),
+                    )?,
+                    connection.query_row(
+                        "SELECT count(*) FROM pragma_foreign_key_check",
+                        [],
+                        |row| row.get(0),
+                    )?,
+                ))
+            })
+            .await
+            .unwrap();
+    assert_eq!(version, 66);
+    assert!(auto_apply && last_refresh && task_page);
+    assert_eq!(violations, 0);
+    drop(migrated);
+
+    let reopened = Store::open(path).await.unwrap();
+    let (version, violations): (i64, i64) = reopened
+        .call(|connection| {
+            connection.pragma_update(None, "user_version", 65)?;
+            Ok((
+                connection.pragma_query_value(None, "user_version", |row| row.get(0))?,
+                connection.query_row(
+                    "SELECT count(*) FROM pragma_foreign_key_check",
+                    [],
+                    |row| row.get(0),
+                )?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(version, 65);
+    assert_eq!(violations, 0);
+    drop(reopened);
+    let recovered = Store::open(directory.path().join("schema-65-living-pages.sqlite"))
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered
+            .call(|connection| {
+                Ok(connection
+                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?)
+            })
+            .await
+            .unwrap(),
+        66
+    );
+}
+
+#[tokio::test]
+async fn format_13_bundle_round_trips_unchanged() {
+    let source_directory = tempdir().unwrap();
+    let source = Store::open(
+        source_directory
+            .path()
+            .join("format-13-living-source.sqlite"),
+    )
+    .await
+    .unwrap();
+    let page = source
+        .create_page(
+            "format-13-living-page".into(),
+            None,
+            "Portable page".into(),
+            "Original body".into(),
+        )
+        .await
+        .unwrap();
+    let chat = source.create_page_chat(page.id.clone()).await.unwrap();
+    let run_id = "format-13-living-run".to_owned();
+    insert_completed_test_run(
+        &source,
+        run_id.clone(),
+        chat.id.clone(),
+        chat.selected_branch_id.clone(),
+    )
+    .await;
+    let edited = source
+        .update_page_with_attribution(
+            page.id.clone(),
+            page.revision,
+            Some("Portable page v2".into()),
+            Some("Updated body".into()),
+            "agent".into(),
+            Some("living-agent".into()),
+            Some(run_id.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+    source
+        .add_page_source(
+            page.id.clone(),
+            "url".into(),
+            "https://local-only.example/source".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    let pending = source
+        .create_page_proposal(
+            page.id.clone(),
+            edited.revision,
+            "Candidate".into(),
+            "Candidate body".into(),
+            None,
+            Some(run_id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending.status, "pending");
+    source
+        .set_page_auto_apply(page.id.clone(), true)
+        .await
+        .unwrap();
+    source
+        .set_page_last_refresh_at(page.id, 456_789)
+        .await
+        .unwrap();
+
+    let bundle = source.export_bundle().await.unwrap();
+    assert_eq!(bundle.format_version, 13);
+    let target_directory = tempdir().unwrap();
+    let target = Store::open(
+        target_directory
+            .path()
+            .join("format-13-living-target.sqlite"),
+    )
+    .await
+    .unwrap();
+    target
+        .import_bundle(bundle.clone(), ImportMode::Merge, false)
+        .await
+        .unwrap();
+    let round_tripped = target.export_bundle().await.unwrap();
+    assert_eq!(round_tripped.format_version, 13);
+    assert_eq!(
+        serde_json::to_value(&round_tripped.data).unwrap(),
+        serde_json::to_value(&bundle.data).unwrap()
+    );
+    let restored_page = target
+        .get_page("format-13-living-page".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!restored_page.auto_apply);
+    assert_eq!(restored_page.last_refresh_at_ms, None);
+    assert!(
+        target
+            .list_page_sources(restored_page.id.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        target
+            .list_page_proposals(restored_page.id, None, 50, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn schema_64_fixture_migrates_to_66_without_foreign_key_violations() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("schema-64-page-chat.sqlite");
+    {
+        let store = Store::open(path.clone()).await.unwrap();
+        store
+            .call(|connection| {
+                connection.execute_batch(
+                    "DROP INDEX conversations_page; ALTER TABLE conversations DROP COLUMN page_id; ALTER TABLE page_revisions DROP COLUMN source_run_id; ALTER TABLE runs DROP COLUMN page_context_snapshot; PRAGMA user_version=64;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    let migrated = Store::open(path).await.unwrap();
+    let (version, page_id, source_run_id, violations): (i64, bool, bool, i64) = migrated
+        .call(|connection| {
+            Ok((
+                connection.pragma_query_value(None, "user_version", |row| row.get(0))?,
+                connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversations') WHERE name='page_id')",
+                    [],
+                    |row| row.get(0),
+                )?,
+                connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('page_revisions') WHERE name='source_run_id')",
+                    [],
+                    |row| row.get(0),
+                )?,
+                connection.query_row(
+                    "SELECT count(*) FROM pragma_foreign_key_check",
+                    [],
+                    |row| row.get(0),
+                )?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(version, 66);
+    assert!(page_id);
+    assert!(source_run_id);
+    assert_eq!(violations, 0);
+}

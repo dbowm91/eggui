@@ -598,9 +598,9 @@ fn validate_staged(stage: &Path) -> Result<(), String> {
 
 /// Every attachment the backup must include. Coding M004 unions three
 /// sources: a message reference, a Library asset (which may be a standalone
-/// generated research PDF or a coding deliverable) and a coding artifact. A
-/// message-referenced attachment still appears once because the set is
-/// deduplicated.
+/// generated research PDF or a coding deliverable) and a coding artifact.
+/// Space M001 adds a fourth: a page asset reference. A message-referenced
+/// attachment still appears once because the set is deduplicated.
 fn referenced_ids(connection: &Connection) -> Result<BTreeSet<String>, String> {
     let mut statement = connection
         .prepare(
@@ -608,7 +608,9 @@ fn referenced_ids(connection: &Connection) -> Result<BTreeSet<String>, String> {
              UNION \
              SELECT DISTINCT attachment_id FROM library_assets WHERE attachment_id IS NOT NULL \
              UNION \
-             SELECT DISTINCT attachment_id FROM coding_artifacts WHERE attachment_id IS NOT NULL",
+             SELECT DISTINCT attachment_id FROM coding_artifacts WHERE attachment_id IS NOT NULL \
+             UNION \
+             SELECT DISTINCT attachment_id FROM page_assets WHERE attachment_id IS NOT NULL",
         )
         .map_err(|_| "Attachment references could not be read.")?;
     statement
@@ -1117,6 +1119,75 @@ mod tests {
                 "restored sha256 for {id}"
             );
         }
+    }
+
+    /// Space M001: an attachment referenced only by a page is still a live
+    /// reference. The backup must carry its bytes, otherwise the orphan GC
+    /// would delete bytes a page still renders.
+    #[tokio::test]
+    async fn backup_includes_attachment_bytes_referenced_only_by_a_page() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let store = Store::open(data.join("eggui.sqlite3")).await.unwrap();
+        let id = Uuid::new_v4().to_string();
+        let bytes = b"page referenced bytes";
+        let hash = format!("{:x}", Sha256::digest(bytes));
+        let dir = data.join("attachments");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(format!("{id}.blob")), bytes).unwrap();
+        fs::write(
+            dir.join(format!("{id}.json")),
+            serde_json::to_vec(&serde_json::json!({
+                "id": id.clone(),
+                "name": "page.txt",
+                "media_type": "text/plain",
+                "bytes": bytes.len(),
+                "sha256": hash.clone(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        store
+            .register_attachment(
+                id.clone(),
+                "page.txt".into(),
+                "text/plain".into(),
+                bytes.len(),
+                hash,
+                "text".into(),
+            )
+            .await
+            .unwrap();
+
+        // The page reference is the only reference to these bytes.
+        let page = store
+            .create_page(
+                Uuid::new_v4().to_string(),
+                None,
+                "Page".into(),
+                "body".into(),
+            )
+            .await
+            .unwrap();
+        store
+            .attach_page_asset(page.id.clone(), id.clone(), 0, None)
+            .await
+            .unwrap();
+        assert!(
+            store.attachment_is_referenced(id.clone()).await.unwrap(),
+            "a page asset is an attachment reference"
+        );
+        drop(store);
+
+        let archive = root.path().join("backup.tar.gz");
+        backup(&data, &archive).unwrap();
+        let restored_dir = root.path().join("restored");
+        restore(&archive, &restored_dir).unwrap();
+        assert_eq!(
+            fs::read(restored_dir.join("attachments").join(format!("{id}.blob"))).unwrap(),
+            bytes,
+            "the backup carries the bytes a page still renders"
+        );
     }
 
     #[tokio::test]
