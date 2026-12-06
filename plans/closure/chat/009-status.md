@@ -3,6 +3,9 @@
 Status: **closed**. The focused M009 unit tests pass under Node 22.23.5 and the full web suite is green: the unrelated Bots settings failure was a test-isolation defect in `bot-model-editor.test.ts`, where the unmocked MCP-capabilities mount request added a second alert, and it is now fixed. On 2026-11-19 the owner resolved the last condition by scoping the 3:1 meaningful-boundary criterion to the four new palettes and preserving the Dark and Light color values unchanged.
 
 Implementation commit: `e06d697` (`feat(chat): add the glassy dark palette family`). The palette family, its tests, the Chromium gate and this closure record were committed together; the unrelated pre-existing work in the tree was preserved in its own commits.
+Dated note, 2026-12-06: the Dark palette's `--text` and `--code-text` later changed from `#f4f4f5` to the
+slight off-white `#e8e8e4` under [Chat M020](020-status.md). The values recorded here were correct
+for this milestone; see M020 for the current Dark text.
 
 ## Outcome
 
