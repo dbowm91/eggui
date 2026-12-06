@@ -101,6 +101,7 @@ const MAX_WIDGET_EVENT_BYTES: usize = 256 * 1024;
 const DEEP_RESEARCH_MENTION: &str = "@deepresearch";
 const FINALIZATION_INSTRUCTION: &str = "Budget or deadline reached. Answer now using the evidence already gathered. State unverified gaps explicitly. Do not call tools.";
 const FORCED_FINALIZATION_INSTRUCTION: &str = "Return the final answer as plain text now.";
+const PAGES_SYSTEM_PROMPT: &str = "Pages are Markdown documents owned by this workspace. The `page` tool is not loaded yet; call `tool_search` with {\"ids\":[\"page\"]} to load it, or with no arguments to list everything else.";
 /// Server-owned provider instruction for the per-conversation `model_ui` flag.
 /// Kept as one separate system message and deliberately shorter than the full
 /// chart or widget schema.
@@ -3705,6 +3706,21 @@ fn page_path_tool_json(path: &[eggui_store::PageSummary]) -> Vec<serde_json::Val
         .collect()
 }
 
+fn page_route_segment(id: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut segment = String::with_capacity(id.len());
+    for byte in id.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            segment.push(char::from(byte));
+        } else {
+            segment.push('%');
+            segment.push(char::from(HEX[(byte >> 4) as usize]));
+            segment.push(char::from(HEX[(byte & 0x0f) as usize]));
+        }
+    }
+    segment
+}
+
 async fn handle_page_tool_call(
     state: &AppState,
     run: &eggui_core::RunRecord,
@@ -3981,7 +3997,23 @@ async fn handle_page_tool_call(
                         .documents
                         .page_written_bytes
                         .saturating_add(body.len());
-                    let payload = serde_json::json!({ "untrusted": true, "tool": call.name, "page_id": page.id, "title": page.title, "revision": page.revision });
+                    let page_id = page.id.clone();
+                    let path = state
+                        .store
+                        .page_path(page_id.clone())
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    let payload = serde_json::json!({
+                        "untrusted": true,
+                        "tool": call.name,
+                        "page_id": page_id.clone(),
+                        "title": page.title,
+                        "revision": page.revision,
+                        "path": page_path_tool_json(&path),
+                        "url": format!("#/space/pages/{}", page_route_segment(&page_id)),
+                    });
                     page_tool_result(state, run, call, payload, "page created").await
                 }
                 Err(error) => page_tool_store_failure(state, run, call, &page_id, error).await,
@@ -10402,6 +10434,7 @@ async fn branch_messages_for_provider(
     model_ui: bool,
     attachment_context: Option<&ProviderAttachmentContext>,
     scheduled: Option<&ScheduledContext>,
+    pages_capable: bool,
 ) -> Result<Vec<ChatMessage>, String> {
     if let Some(scheduled) = scheduled {
         // The stored branch is deliberately never read for a task run.
@@ -10485,6 +10518,14 @@ async fn branch_messages_for_provider(
             });
             leading_system_messages += 1;
         }
+    }
+    if pages_capable {
+        messages.push(ChatMessage {
+            role: "system".into(),
+            content: serde_json::Value::String(PAGES_SYSTEM_PROMPT.to_owned()),
+            ..Default::default()
+        });
+        leading_system_messages += 1;
     }
     if let Some(context) = deep_context {
         messages.push(ChatMessage {
@@ -19285,6 +19326,7 @@ async fn dispatch_run(state: AppState, mut run: eggui_core::RunRecord) -> Result
     }
     let memory_write_mode =
         resolve_agent_memory_write_tools(&state, agent.as_ref(), &mut tool_set).await;
+    let pages_capable = tool_set.is_enabled("page_create");
     if let Some(brief) = wake_provider_content.as_mut() {
         *brief = bots::brief::with_memory_write_mode(brief, memory_write_mode);
     }
@@ -19672,6 +19714,7 @@ async fn dispatch_run(state: AppState, mut run: eggui_core::RunRecord) -> Result
                             model_ui,
                             attachment_context.as_ref(),
                             scheduled_context.as_ref(),
+                            pages_capable,
                         )
                         .await
                     }
@@ -24718,6 +24761,7 @@ Body text.
             false,
             Some(&context),
             None,
+            false,
         )
         .await
         .unwrap();
@@ -24855,6 +24899,7 @@ Body text.
             false,
             Some(&context),
             None,
+            false,
         )
         .await
         .unwrap();
@@ -24931,6 +24976,7 @@ Body text.
             false,
             Some(&context),
             None,
+            false,
         )
         .await
         .unwrap();
@@ -25096,6 +25142,7 @@ Body text.
             false,
             Some(&context),
             None,
+            false,
         )
         .await
         .unwrap();
@@ -26919,6 +26966,57 @@ Body text.
             snapshot.len()
                 <= MAX_PAGE_CONTEXT_BODY_BYTES + MAX_PAGE_REFRESH_SOURCE_BYTES + 8 * 1024
         );
+    }
+
+    #[tokio::test]
+    async fn page_create_returns_a_bounded_path_and_url() {
+        let (_directory, state) = test_state().await;
+        let run = m004_run(&state, vec![]).await;
+        let mut tools = page_tool_test_state();
+        let title = "t".repeat(160);
+        let mut parent_id = None;
+        let mut page_ids = Vec::with_capacity(5);
+        let mut payload = serde_json::Value::Null;
+
+        for _ in 0..5 {
+            let (_, created) = call_page_tool(
+                &state,
+                &run,
+                &mut tools,
+                "page_create",
+                serde_json::json!({
+                    "title": title.clone(),
+                    "parent_id": parent_id.clone(),
+                    "body_md": "",
+                }),
+            )
+            .await;
+            assert!(created["error"].is_null(), "{created}");
+            let page_id = created["page_id"].as_str().unwrap().to_owned();
+            page_ids.push(page_id.clone());
+            parent_id = Some(page_id);
+            payload = created;
+        }
+
+        let path = payload["path"].as_array().expect("created page path");
+        assert_eq!(path.len(), 5);
+        for (summary, page_id) in path.iter().zip(&page_ids) {
+            assert_eq!(summary["id"].as_str(), Some(page_id.as_str()));
+            assert_eq!(summary["title"].as_str(), Some(title.as_str()));
+        }
+        let expected_url = format!("#/space/pages/{}", page_ids.last().unwrap());
+        assert_eq!(payload["url"].as_str(), Some(expected_url.as_str()));
+        let serialized_len = serde_json::to_vec(&payload).unwrap().len();
+        assert!(
+            serialized_len < 2 * 1024,
+            "payload is {serialized_len} bytes"
+        );
+
+        let malicious_id = "not/a/uuid ?#\"";
+        let url = format!("#/space/pages/{}", page_route_segment(malicious_id));
+        assert_eq!(url, "#/space/pages/not%2Fa%2Fuuid%20%3F%23%22");
+        let path_segment = url.strip_prefix("#/space/pages/").unwrap();
+        assert_eq!(path_segment.split('/').count(), 1);
     }
 
     #[tokio::test]
@@ -30542,6 +30640,7 @@ Body text.
             false,
             None,
             None,
+            false,
         )
         .await
         .unwrap();
@@ -30616,10 +30715,19 @@ Body text.
             .unwrap();
         let state = AppState::new("127.0.0.1:1", providers, store.clone());
 
-        let disabled =
-            branch_messages_for_provider(&state, &started.run, &[], None, None, false, None, None)
-                .await
-                .unwrap();
+        let disabled = branch_messages_for_provider(
+            &state,
+            &started.run,
+            &[],
+            None,
+            None,
+            false,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         assert_eq!(disabled.len(), 2);
         assert_eq!(disabled[0].role, "system");
         assert!(
@@ -30666,10 +30774,11 @@ Body text.
             snapshot,
             None,
             None,
+            true,
         )
         .await
         .unwrap();
-        assert_eq!(enabled.len(), 3);
+        assert_eq!(enabled.len(), 4);
         assert_eq!(enabled[0].role, "system");
         assert!(enabled[0].content.as_str().unwrap().contains("Be precise."));
         assert!(
@@ -30688,7 +30797,9 @@ Body text.
                 .count(),
             1
         );
-        assert_eq!(enabled[2].role, "user");
+        assert_eq!(enabled[2].role, "system");
+        assert_eq!(enabled[2].content.as_str(), Some(PAGES_SYSTEM_PROMPT));
+        assert_eq!(enabled[3].role, "user");
         let fragment = enabled[1].content.as_str().unwrap();
         assert!(fragment.contains("```chart"));
         assert!(fragment.contains("version 1"));
@@ -30696,6 +30807,109 @@ Body text.
         assert!(fragment.contains("64 KiB"));
         assert!(fragment.contains("2,000 rows"));
         assert!(fragment.contains("keep the prose answer"));
+    }
+
+    #[tokio::test]
+    async fn a_page_capable_chat_carries_the_pages_hint() {
+        let (_directory, state) = test_state().await;
+        let run = project_chat(&state, None, None).await;
+        let resolved = ToolSet::resolve(&ToolAvailability::default(), &ToolSettings::default());
+        assert!(resolved.is_enabled("page_create"));
+
+        // Widgets are deliberately off: Pages must be hinted independently.
+        let messages = branch_messages_for_provider(
+            &state,
+            &run,
+            &[],
+            None,
+            None,
+            false,
+            None,
+            None,
+            resolved.is_enabled("page_create"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, "system");
+        assert_eq!(messages[0].content.as_str(), Some(PAGES_SYSTEM_PROMPT));
+        assert!(PAGES_SYSTEM_PROMPT.contains("tool_search"));
+        assert!(PAGES_SYSTEM_PROMPT.contains(r#"{"ids":["page"]}"#));
+        assert_eq!(messages[1].role, "user");
+        assert!(
+            messages
+                .iter()
+                .all(|message| message.content.as_str() != Some(MODEL_UI_SYSTEM_PROMPT))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_without_the_page_wire_carries_no_hint() {
+        let (_directory, state) = test_state().await;
+        let run = project_chat(&state, None, None).await;
+        let mut resolved = ToolSet::resolve(&ToolAvailability::default(), &ToolSettings::default());
+        let allowed = resolved
+            .enabled_ids()
+            .into_iter()
+            .filter(|id| !id.starts_with("page_"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        resolved.restrict_to(&allowed);
+        assert!(!resolved.is_enabled("page_create"));
+
+        let messages = branch_messages_for_provider(
+            &state,
+            &run,
+            &[],
+            None,
+            None,
+            false,
+            None,
+            None,
+            resolved.is_enabled("page_create"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            messages
+                .iter()
+                .all(|message| message.content.as_str() != Some(PAGES_SYSTEM_PROMPT))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_disabled_page_create_carries_no_hint() {
+        let (_directory, state) = test_state().await;
+        let run = project_chat(&state, None, None).await;
+        let settings = ToolSettings::from_pairs([("page_create".to_owned(), false)]);
+        let resolved = ToolSet::resolve(&ToolAvailability::default(), &settings);
+        assert!(!resolved.is_enabled("page_create"));
+
+        let messages = branch_messages_for_provider(
+            &state,
+            &run,
+            &[],
+            None,
+            None,
+            true,
+            None,
+            None,
+            resolved.is_enabled("page_create"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            messages
+                .iter()
+                .all(|message| message.content.as_str() != Some(PAGES_SYSTEM_PROMPT))
+        );
+    }
+
+    #[test]
+    fn pages_system_prompt_is_bounded_and_names_the_exact_discovery_call() {
+        assert!(PAGES_SYSTEM_PROMPT.len() <= 200);
+        assert!(PAGES_SYSTEM_PROMPT.contains("tool_search"));
+        assert!(PAGES_SYSTEM_PROMPT.contains(r#"{"ids":["page"]}"#));
     }
 
     #[tokio::test]
@@ -31353,6 +31567,7 @@ Body text.
             true,
             Some(&attachment_context),
             None,
+            false,
         )
         .await
         .unwrap();
@@ -31407,7 +31622,7 @@ Body text.
         // Without a profile the same block takes the first slot after the
         // model_ui prompt. With model_ui off it is absent entirely.
         let without_profile =
-            branch_messages_for_provider(&state, &run, &[], None, None, true, None, None)
+            branch_messages_for_provider(&state, &run, &[], None, None, true, None, None, false)
                 .await
                 .unwrap();
         assert!(
@@ -31417,7 +31632,7 @@ Body text.
                 .is_some_and(|text| text.starts_with(CHART_DATA_HEADER))
         );
         let disabled =
-            branch_messages_for_provider(&state, &run, &[], None, None, false, None, None)
+            branch_messages_for_provider(&state, &run, &[], None, None, false, None, None, false)
                 .await
                 .unwrap();
         assert!(disabled.iter().all(|message| {
@@ -31483,6 +31698,7 @@ Body text.
             true,
             Some(&attachment_context),
             None,
+            false,
         )
         .await
         .unwrap();
@@ -31518,6 +31734,7 @@ Body text.
             true,
             Some(&attachment_context),
             None,
+            false,
         )
         .await
         .unwrap();
@@ -31792,7 +32009,7 @@ Body text.
             .unwrap()
             .run;
         let messages =
-            branch_messages_for_provider(&state, &run, &[], None, None, true, None, None)
+            branch_messages_for_provider(&state, &run, &[], None, None, true, None, None, false)
                 .await
                 .unwrap();
         assert_eq!(messages.len(), 4);
@@ -31850,6 +32067,7 @@ Body text.
             true,
             Some(&attachment_context),
             None,
+            false,
         )
         .await
         .unwrap();
@@ -33309,7 +33527,7 @@ Body text.
 
         // Provider context never carries the widget payload.
         let provider_messages =
-            branch_messages_for_provider(&state, &run, &[], None, None, false, None, None)
+            branch_messages_for_provider(&state, &run, &[], None, None, false, None, None, false)
                 .await
                 .unwrap();
         let serialized = serde_json::to_string(&provider_messages).unwrap();
@@ -35873,6 +36091,7 @@ Body text.
             true,
             None,
             None,
+            true,
         )
         .await
         .unwrap();
@@ -35892,33 +36111,52 @@ Body text.
         // The project block is the first system message; model-UI and memory
         // blocks come after it.
         assert_eq!(messages[0].role, "system");
-        let model_ui_index = messages
-            .iter()
-            .position(|message| {
-                message
-                    .content
-                    .as_str()
-                    .is_some_and(|value| value.starts_with("You can render interactive"))
-            })
-            .unwrap_or_else(|| {
-                messages
-                    .iter()
-                    .position(|message| message.content.as_str() == Some("MEMORY BLOCK"))
-                    .unwrap()
-            });
+        let model_ui_content_index = messages.iter().position(|message| {
+            message
+                .content
+                .as_str()
+                .is_some_and(|value| value.starts_with("You can render interactive"))
+        });
+        let model_ui_index = model_ui_content_index.unwrap_or_else(|| {
+            messages
+                .iter()
+                .position(|message| message.content.as_str() == Some("MEMORY BLOCK"))
+                .unwrap()
+        });
         assert!(model_ui_index > 0);
         let memory_index = messages
             .iter()
             .position(|message| message.content.as_str() == Some("MEMORY BLOCK"))
             .unwrap();
-        assert!(memory_index > 0);
+        let pages_hint_index = 2;
+        assert_eq!(messages[pages_hint_index].role, "system");
+        assert_eq!(
+            messages[pages_hint_index].content.as_str(),
+            Some(PAGES_SYSTEM_PROMPT)
+        );
+        assert_ne!(pages_hint_index, model_ui_index);
+        if let Some(model_ui_index) = model_ui_content_index {
+            assert!(model_ui_index < pages_hint_index);
+        }
+        assert_eq!(memory_index, 3);
+        assert!(memory_index > pages_hint_index);
+        assert_eq!(messages[4].role, "user");
 
         // An unfiled chat receives no project block at all.
         let unfiled = project_chat(&state, None, None).await;
-        let messages =
-            branch_messages_for_provider(&state, &unfiled, &[], None, None, false, None, None)
-                .await
-                .unwrap();
+        let messages = branch_messages_for_provider(
+            &state,
+            &unfiled,
+            &[],
+            None,
+            None,
+            false,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         assert!(messages.iter().all(|message| {
             message
                 .content
@@ -35938,6 +36176,7 @@ Body text.
             false,
             None,
             None,
+            false,
         )
         .await
         .unwrap();
@@ -35948,7 +36187,7 @@ Body text.
 
         // Project A's text never appears in project B's prompt.
         let messages =
-            branch_messages_for_provider(&state, &other, &[], None, None, false, None, None)
+            branch_messages_for_provider(&state, &other, &[], None, None, false, None, None, false)
                 .await
                 .unwrap();
         let text = messages[0].content.as_str().unwrap();
@@ -35963,7 +36202,7 @@ Body text.
         let conversation_text = "c".repeat(8000);
         let run = project_chat(&state, Some(&project_text), Some(&conversation_text)).await;
         let messages =
-            branch_messages_for_provider(&state, &run, &[], None, None, false, None, None)
+            branch_messages_for_provider(&state, &run, &[], None, None, false, None, None, false)
                 .await
                 .unwrap();
         assert_eq!(messages.len(), 2, "one system block and one user message");
@@ -36000,6 +36239,7 @@ Body text.
             false,
             None,
             None,
+            false,
         )
         .await
         .unwrap();
@@ -36280,6 +36520,7 @@ Body text.
             false,
             Some(&attachment_context),
             Some(&context),
+            false,
         )
         .await
         .unwrap();
@@ -36364,6 +36605,7 @@ Body text.
             false,
             None,
             Some(&context),
+            false,
         )
         .await
         .unwrap();
@@ -42184,10 +42426,19 @@ Body text.
             })
             .await
             .unwrap();
-        let messages =
-            branch_messages_for_provider(&state, &started.run, &[], None, None, false, None, None)
-                .await
-                .unwrap();
+        let messages = branch_messages_for_provider(
+            &state,
+            &started.run,
+            &[],
+            None,
+            None,
+            false,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         let bytes = provider_messages_bytes(&messages);
         assert!(
             bytes < MAX_CHAT_CONTEXT_BYTES as i64,
@@ -42324,6 +42575,7 @@ Body text.
             false,
             None,
             None,
+            false,
         )
         .await
         .unwrap();
@@ -42479,10 +42731,19 @@ Body text.
             .await
             .unwrap();
         let pending_id = started.run.parent_message_id.clone().unwrap();
-        let before =
-            branch_messages_for_provider(&state, &started.run, &[], None, None, false, None, None)
-                .await
-                .unwrap();
+        let before = branch_messages_for_provider(
+            &state,
+            &started.run,
+            &[],
+            None,
+            None,
+            false,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         let before_bytes = provider_messages_bytes(&before);
         assert!(before_bytes > MAX_CHAT_CONTEXT_BYTES as i64);
 
@@ -42727,6 +42988,7 @@ Body text.
                 false,
                 None,
                 None,
+                false,
             )
             .await
             .unwrap();
