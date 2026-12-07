@@ -2219,7 +2219,7 @@ async fn proposals_are_not_exported() {
 }
 
 #[tokio::test]
-async fn schema_65_fixture_migrates_to_66_with_clean_foreign_key_check() {
+async fn schema_65_fixture_migrates_to_the_current_schema_with_clean_foreign_key_check() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("schema-65-living-pages.sqlite");
     {
@@ -2271,7 +2271,8 @@ async fn schema_65_fixture_migrates_to_66_with_clean_foreign_key_check() {
             })
             .await
             .unwrap();
-    assert_eq!(version, 66);
+    // The migration runs to the current schema, whatever it is now.
+    assert_eq!(version, crate::SCHEMA_VERSION);
     assert!(auto_apply && last_refresh && task_page);
     assert_eq!(violations, 0);
     drop(migrated);
@@ -2424,7 +2425,7 @@ async fn format_13_bundle_round_trips_unchanged() {
 }
 
 #[tokio::test]
-async fn schema_64_fixture_migrates_to_66_without_foreign_key_violations() {
+async fn schema_64_fixture_migrates_to_the_current_schema_without_foreign_key_violations() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("schema-64-page-chat.sqlite");
     {
@@ -2463,7 +2464,8 @@ async fn schema_64_fixture_migrates_to_66_without_foreign_key_violations() {
         })
         .await
         .unwrap();
-    assert_eq!(version, 66);
+    // The migration runs to the current schema, whatever it is now.
+    assert_eq!(version, crate::SCHEMA_VERSION);
     assert!(page_id);
     assert!(source_run_id);
     assert_eq!(violations, 0);
