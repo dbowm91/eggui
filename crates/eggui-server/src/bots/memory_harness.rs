@@ -1,6 +1,6 @@
 use axum::{
     Json,
-    extract::{Path as AxumPath},
+    extract::Path as AxumPath,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -1161,11 +1161,8 @@ mod tests {
         assert_eq!(fetched.status(), StatusCode::OK);
         assert_eq!(response_json(fetched).await, run);
 
-        let retired = retire_profile(
-            state,
-            AxumPath(profile["id"].as_str().unwrap().to_owned()),
-        )
-        .await;
+        let retired =
+            retire_profile(state, AxumPath(profile["id"].as_str().unwrap().to_owned())).await;
         assert_eq!(retired.status(), StatusCode::OK);
         assert_eq!(
             response_json(retired).await,

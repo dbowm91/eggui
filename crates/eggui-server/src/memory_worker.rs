@@ -63,11 +63,7 @@ pub(crate) fn spawn(state: AppState) {
                         );
                     }
                 }
-                let Ok(jobs) = account
-                    .store
-                    .due_memory_jobs(MAX_PER_ACCOUNT_JOBS)
-                    .await
-                else {
+                let Ok(jobs) = account.store.due_memory_jobs(MAX_PER_ACCOUNT_JOBS).await else {
                     continue;
                 };
                 for job in jobs {
@@ -115,7 +111,12 @@ pub(crate) fn spawn_maintenance(state: AppState) {
             for account in state.account_states().await {
                 if !recovered.contains(&account.account_id) {
                     recovered.push(account.account_id.clone());
-                    if account.store.recover_memory_maintenance_jobs().await.is_err() {
+                    if account
+                        .store
+                        .recover_memory_maintenance_jobs()
+                        .await
+                        .is_err()
+                    {
                         tracing::warn!(
                             account_id = %account.account_id,
                             "Memory maintenance job recovery failed."
@@ -134,8 +135,10 @@ pub(crate) fn spawn_maintenance(state: AppState) {
                     let Some(job) = jobs.into_iter().next() else {
                         break;
                     };
-                    let Ok(Some(claimed)) =
-                        account.store.claim_memory_maintenance_job(job.id.clone()).await
+                    let Ok(Some(claimed)) = account
+                        .store
+                        .claim_memory_maintenance_job(job.id.clone())
+                        .await
                     else {
                         continue;
                     };

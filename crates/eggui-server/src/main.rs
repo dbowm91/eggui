@@ -22630,8 +22630,8 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    use axum::extract::State;
     use super::*;
+    use axum::extract::State;
     use futures_util::{StreamExt, stream};
     use std::{convert::Infallible, time::Duration};
     use tokio::{
@@ -37958,8 +37958,7 @@ Body text.
         assert_eq!(live_runs.len(), 1);
         let ordinary_id = live_runs[0].run_id.clone().unwrap();
         let response =
-            crate::scheduled_tasks::delete_task(state.clone(), AxumPath(live.0.clone()))
-                .await;
+            crate::scheduled_tasks::delete_task(state.clone(), AxumPath(live.0.clone())).await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         let ordinary = state.store.get_run(ordinary_id).await.unwrap().unwrap();
         assert_eq!(ordinary.status, eggui_core::RunStatus::Cancelled);
@@ -38032,8 +38031,7 @@ Body text.
         let (task_id, _conversation_id) =
             scheduled_task_fixture(&state, &connection_id, now + 3_600_000).await;
         let response =
-            crate::scheduled_tasks::run_task_now(state.clone(), AxumPath(task_id.clone()))
-                .await;
+            crate::scheduled_tasks::run_task_now(state.clone(), AxumPath(task_id.clone())).await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let runs = state
             .store
@@ -38044,8 +38042,7 @@ Body text.
         assert_eq!(runs[0].trigger, "manual");
         // A second run-now while running is refused.
         let again =
-            crate::scheduled_tasks::run_task_now(state.clone(), AxumPath(task_id.clone()))
-                .await;
+            crate::scheduled_tasks::run_task_now(state.clone(), AxumPath(task_id.clone())).await;
         assert_eq!(again.status(), StatusCode::CONFLICT);
 
         let (record, _) = state
@@ -38071,11 +38068,9 @@ Body text.
             serde_json::from_slice::<serde_json::Value>(&body).unwrap()["unread"],
             1
         );
-        let listed = crate::scheduled_tasks::list_notifications(
-            state.clone(),
-            Query(Default::default()),
-        )
-        .await;
+        let listed =
+            crate::scheduled_tasks::list_notifications(state.clone(), Query(Default::default()))
+                .await;
         let body = axum::body::to_bytes(listed.into_body(), 64 * 1024)
             .await
             .unwrap();
@@ -38089,11 +38084,9 @@ Body text.
         .await;
         assert_eq!(marked.status(), StatusCode::NO_CONTENT);
         assert_eq!(state.store.unread_notification_count().await.unwrap(), 0);
-        let deleted = crate::scheduled_tasks::delete_notification(
-            state.clone(),
-            AxumPath(record.id.clone()),
-        )
-        .await;
+        let deleted =
+            crate::scheduled_tasks::delete_notification(state.clone(), AxumPath(record.id.clone()))
+                .await;
         assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
         let all = crate::scheduled_tasks::mark_all_notifications_read(state.clone()).await;
         assert_eq!(all.status(), StatusCode::NO_CONTENT);
@@ -38222,8 +38215,7 @@ Body text.
             .await
             .unwrap();
         let response =
-            crate::scheduled_tasks::run_task_now(state.clone(), AxumPath(task.id.clone()))
-                .await;
+            crate::scheduled_tasks::run_task_now(state.clone(), AxumPath(task.id.clone())).await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let stored = state
             .store
@@ -39709,11 +39701,9 @@ Body text.
         // Removing the card soft-deletes the row, revokes the grant and keeps
         // the Library asset.
         let library_id = html.library_asset_id.clone().unwrap();
-        let response = coding::remove_coding_artifact(
-            state.clone(),
-            axum::extract::Path(html.id.clone()),
-        )
-        .await;
+        let response =
+            coding::remove_coding_artifact(state.clone(), axum::extract::Path(html.id.clone()))
+                .await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response_json(response).await["removed"], true);
         assert!(

@@ -3,7 +3,7 @@ use std::collections::HashSet;
 
 use axum::{
     Json,
-    extract::{Path as AxumPath},
+    extract::Path as AxumPath,
     response::{IntoResponse, Response},
 };
 use eggui_store::{BotMemoryCanarySample, BotRecord, NewAgent, NewTaskGroup, NewTaskItem};

@@ -33,7 +33,7 @@ use std::{
 
 use axum::{
     Json,
-    extract::{Path as AxumPath},
+    extract::Path as AxumPath,
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
