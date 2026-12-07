@@ -9,7 +9,7 @@
 //! main agent receives the bounded bundle and selected excerpts.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -232,6 +232,9 @@ struct Worker {
     provider_failures: Vec<ProviderFailure>,
     queries_tried: Vec<String>,
     seen_queries: HashSet<String>,
+    /// No-strong-card search distributions, reported after all worker searches.
+    fallback_searches: Vec<String>,
+    has_strong_search_candidate: bool,
     candidates: HashMap<String, Evidence>,
     fetched: HashMap<String, String>,
     output_sources: Vec<Evidence>,
@@ -287,6 +290,8 @@ pub async fn run(
         provider_failures: Vec::new(),
         queries_tried: Vec::new(),
         seen_queries: HashSet::new(),
+        fallback_searches: Vec::new(),
+        has_strong_search_candidate: false,
         candidates: HashMap::new(),
         fetched: HashMap::new(),
         output_sources: Vec::new(),
@@ -439,6 +444,7 @@ impl Worker {
         if self.aborted {
             return None;
         }
+        self.report_fallback_outcomes().await;
 
         let (sources, known_ids) = self.ordered_sources(&assessment);
         let synthesis = self
@@ -803,6 +809,7 @@ impl Worker {
                     };
                     self.progress("filter", label).await;
                     let strong = outcome.kept.len();
+                    self.has_strong_search_candidate |= strong > 0;
                     for evidence in outcome.kept {
                         self.add_candidate(evidence);
                     }
@@ -813,35 +820,10 @@ impl Worker {
                     // and the filter still counts it as dropped.
                     if strong == 0 {
                         let degraded = self.weak_fallback(&outcome.degraded);
-                        let degraded_len = degraded.len();
-                        if degraded_len == 0 {
-                            let reason = if self.degraded_fallback_enabled {
-                                "no weak card was available"
-                            } else {
-                                "the weak-card fallback is disabled"
-                            };
-                            self.progress(
-                                "filter",
-                                format!(
-                                    "No strong card survived; {reason} · labels: {distribution}"
-                                ),
-                            )
-                            .await;
-                        } else {
-                            self.progress(
-                                "filter",
-                                format!(
-                                    "{degraded_len} weak sources; no strong card survived · labels: {distribution}"
-                                ),
-                            )
-                            .await;
-                            self.push_gap(format!(
-                                "{degraded_len} weak sources; no strong card survived."
-                            ));
-                            for evidence in degraded {
-                                self.add_weak_candidate(evidence);
-                            }
+                        for evidence in degraded {
+                            self.add_weak_candidate(evidence);
                         }
+                        self.fallback_searches.push(distribution);
                     }
                 }
                 Some(Ok(Err(reason))) => {
@@ -1582,6 +1564,58 @@ impl Worker {
         self.add_candidate(evidence);
     }
 
+    async fn report_fallback_outcomes(&mut self) {
+        let fallback_searches = std::mem::take(&mut self.fallback_searches);
+        if fallback_searches.is_empty() {
+            return;
+        }
+
+        let weak_sources: Vec<Evidence> = self
+            .candidates
+            .values()
+            .filter(|evidence| {
+                evidence
+                    .metadata
+                    .quality_reasons
+                    .iter()
+                    .any(|reason| reason == "weak_fallback")
+            })
+            .cloned()
+            .collect();
+        let has_strong_candidate = self.has_strong_search_candidate;
+
+        if has_strong_candidate {
+            for distribution in fallback_searches {
+                self.progress(
+                    "filter",
+                    format!("this search kept no strong card · labels: {distribution}"),
+                )
+                .await;
+            }
+        } else if !weak_sources.is_empty() {
+            let label = format!(
+                "{} weak sources; no strong card survived in this worker · labels: {}",
+                weak_sources.len(),
+                label_distribution(&weak_sources)
+            );
+            self.progress("filter", &label).await;
+            self.push_gap(label);
+        } else {
+            let reason = if self.degraded_fallback_enabled {
+                "no weak card was available"
+            } else {
+                "the weak-card fallback is disabled"
+            };
+            if let Some(distribution) = fallback_searches.into_iter().next() {
+                self.progress(
+                    "filter",
+                    format!("No strong card survived; {reason} · labels: {distribution}"),
+                )
+                .await;
+            }
+        }
+    }
+
     fn record_query(&mut self, query: &str) -> bool {
         let query = query.trim();
         if query.is_empty() {
@@ -1673,7 +1707,7 @@ fn model_choice(
 /// survives the filter, the distribution turns a bare count into something the
 /// next trace can act on.
 fn label_distribution(items: &[Evidence]) -> String {
-    let mut counts: HashMap<String, u32> = HashMap::new();
+    let mut counts: BTreeMap<String, u32> = BTreeMap::new();
     for item in items {
         let label = item.metadata.relevance.trim().to_ascii_lowercase();
         let label = if label.is_empty() {
@@ -2914,6 +2948,8 @@ mod tests {
         CustomRegistryHost,
         /// Every search result is a weak card, so no strong card survives.
         WeakOnly,
+        /// The first search is weak and the second returns strong sources.
+        WeakThenStrong,
     }
 
     struct FixtureWorkerBackend {
@@ -2922,6 +2958,7 @@ mod tests {
     }
 
     const FIXTURE_PLANNER: &str = r#"{"queries":["cargo-cleanme unused dependencies","cargo-cleanme official documentation"],"targets":["acme/cargo-cleanme"],"constraints":["prefer official docs"]}"#;
+    const FIXTURE_WEAK_THEN_STRONG_PLANNER: &str = r#"{"queries":["cargo-cleanme later query"],"targets":["acme/cargo-cleanme"],"constraints":["prefer official docs"]}"#;
 
     impl ModelBackend for FixtureWorkerBackend {
         fn list_models<'a>(
@@ -2966,10 +3003,14 @@ mod tests {
                 .unwrap_or_default();
             let is_planner = system.contains("You plan bounded web retrieval");
             let output = match self.mode {
+                FixtureMode::WeakThenStrong if is_planner => {
+                    FIXTURE_WEAK_THEN_STRONG_PLANNER.to_owned()
+                }
                 FixtureMode::Happy
                 | FixtureMode::FlakyOnce
                 | FixtureMode::CustomRegistryHost
                 | FixtureMode::WeakOnly
+                | FixtureMode::WeakThenStrong
                     if is_planner =>
                 {
                     FIXTURE_PLANNER.to_owned()
@@ -2978,6 +3019,7 @@ mod tests {
                 | FixtureMode::FlakyOnce
                 | FixtureMode::CustomRegistryHost
                 | FixtureMode::WeakOnly
+                | FixtureMode::WeakThenStrong
                     if system.contains("You assess bounded web retrieval evidence") =>
                 {
                     let ids = fixture_source_ids(user);
@@ -2994,7 +3036,8 @@ mod tests {
                 FixtureMode::Happy
                 | FixtureMode::FlakyOnce
                 | FixtureMode::CustomRegistryHost
-                | FixtureMode::WeakOnly => {
+                | FixtureMode::WeakOnly
+                | FixtureMode::WeakThenStrong => {
                     let ids = fixture_source_ids(user);
                     let first = ids.first().cloned().unwrap_or_default();
                     serde_json::json!({
@@ -3077,16 +3120,25 @@ mod tests {
                     .pointer("/params/arguments/path")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or_default();
-                if name == "web_search"
-                    && let Some(query) = payload
+                let query_index = if name == "web_search" {
+                    payload
                         .pointer("/params/arguments/query")
                         .and_then(serde_json::Value::as_str)
-                {
-                    queries.lock().expect("query log").push(query.to_owned());
-                }
+                        .map(|query| {
+                            let mut queries = queries.lock().expect("query log");
+                            let index = queries.len();
+                            queries.push(query.to_owned());
+                            index
+                        })
+                } else {
+                    None
+                };
                 let structured = match name {
                     "web_search" => {
-                        let results = if matches!(mode, FixtureMode::WeakOnly) {
+                        let weak_search = matches!(mode, FixtureMode::WeakOnly)
+                            || matches!(mode, FixtureMode::WeakThenStrong)
+                                && query_index == Some(0);
+                        let results = if weak_search {
                             serde_json::json!([
                                 {
                                     "id": "src_fixture_weak_a",
@@ -3463,6 +3515,16 @@ mod tests {
         assert!(label_distribution(&[unlabelled]).contains("unlabelled 1"));
     }
 
+    #[test]
+    fn the_label_distribution_is_sorted() {
+        let cards = vec![
+            evidence("a", "https://example.com/a", "high", "high", "strong"),
+            evidence("b", "https://example.com/b", "low", "low", "weak"),
+            evidence("c", "https://example.com/c", "medium", "medium", "partial"),
+        ];
+        assert_eq!(label_distribution(&cards), "partial 1, strong 1, weak 1");
+    }
+
     #[tokio::test]
     async fn the_worker_never_issues_the_users_question_as_a_search() {
         let question = "How do I review https://github.com/acme/cargo-cleanme?";
@@ -3520,6 +3582,67 @@ mod tests {
         assert!(
             weak.iter()
                 .all(|source| source.metadata.relevance == "weak")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_keeps_a_strong_source_does_not_claim_none_survived() {
+        let fixture = fixture_worker_for(
+            FixtureMode::WeakThenStrong,
+            "Review https://github.com/acme/cargo-cleanme",
+        )
+        .await;
+        let outcome = run_fixture_worker_with_fallback(&fixture, true).await;
+        fixture.server.abort();
+
+        let queries = fixture.queries.lock().expect("query log").clone();
+        assert_eq!(queries.len(), 2, "{queries:?}");
+        let activities = worker_activities(&fixture).await;
+        assert!(
+            !activities
+                .iter()
+                .any(|label| label.contains("no strong card survived in this worker")),
+            "{activities:?}"
+        );
+        assert!(
+            activities
+                .iter()
+                .any(|label| label.contains("this search kept no strong card")),
+            "{activities:?}"
+        );
+
+        let bundle = outcome.bundle.as_ref().expect("research bundle");
+        assert!(
+            !bundle
+                .gaps
+                .iter()
+                .any(|gap| gap.contains("no strong card survived in this worker")),
+            "{:?}",
+            bundle.gaps
+        );
+        let weak: Vec<_> = outcome
+            .sources
+            .iter()
+            .filter(|source| {
+                source
+                    .metadata
+                    .quality_reasons
+                    .iter()
+                    .any(|reason| reason == "weak_fallback")
+            })
+            .collect();
+        assert!(!weak.is_empty(), "{:?}", outcome.sources);
+        assert!(
+            weak.iter()
+                .all(|source| source.metadata.relevance == "weak")
+        );
+        assert!(
+            outcome
+                .sources
+                .iter()
+                .any(|source| source.metadata.relevance == "strong"),
+            "{:?}",
+            outcome.sources
         );
     }
 

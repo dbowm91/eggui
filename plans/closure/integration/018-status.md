@@ -1,6 +1,6 @@
 # Integration M018 — Search and deep-research evidence integrity: closure record
 
-Status: **closed**, 2026-12-07, at schema 66. No schema change and no migration. A run that already
+Status: **closed**, 2026-12-07, at schema 66. No schema change and no migration. Acceptance item 8 was corrected by [M019](../../implementation/integration/019-m018-corrective-cancellation-and-trace-truth.md), which is closed with its own [closure record](019-status.md): the 2026-12-07 review of `b31f41b` found that a stop during planning or the perspective fanout continued into the deterministic plan and the legacy single-search fallback, so the run kept working and wrote two activities that describe failures that did not happen. M019 made the stop a stop and closed that item. A run that already
 holds evidence is no longer failed because a `research` subagent returned nothing; every lost
 perspective, read, worker fallback and verifier failure names its cause; every generated query is
 keyword-shaped and self-contained; a report that was not verified says so in its body, its PDF and its
@@ -46,7 +46,7 @@ shortfall) — it does not close M008 and does not change its thresholds — and
 | 5 | A deep run whose audit fails delivers a report whose body, PDF and Markdown export each state the status and the issue count | **met** — live case D: the chat body opens with "Report status: draft. This report is not verified; the claims in this report are not confirmed. The citation audit found 4 unresolved issues.", and the same sentence is in the PDF (line 36 of the extracted text) and in the Markdown export (byte offset 114). Unit: `failed_audit_notice_names_the_issue_count_and_is_idempotent`, `prepare_report_adds_notice_to_markdown_export_and_pdf_body`, `with_verification_notice_leaves_verified_body_unchanged`, `verified_report_with_a_passing_audit_has_no_notice`. |
 | 6 | A deep run whose verifier is unavailable still attempts the bounded repair when the audit flags claims | **met** — live case D: after "verification pass unavailable; using draft" the run wrote "citation audit found 4 issues; attempting one bounded repair". The gate `verification == Verified` on the repair was removed; the repair runs whenever `!final_audit.passed`. Unit: `repair_budget_is_min_of_one_minute_and_the_verification_reserve`, `the_verification_reserve_fits_both_stages_at_the_minimum`. |
 | 7 | A deep run that cannot meet the 64-card floor says so in the activity and in the brief | **met in code, not observed live** — the shortfall is a `warn` activity and the brief repeats it. The live deep run met the floor (77 cards from 30 reads), so the shortfall text did not fire there. See Not run. |
-| 8 | A deep run stopped during discovery stops its retrieval promptly and settles as `cancelled` | **met in code, not run live** — `deep_research::run` takes the cancel receiver and every stage selects on it beside its timeout. Unit: `a_cancelled_stage_stops_the_await`, `an_uncancelled_stage_runs_to_completion`, `a_stage_stops_when_the_run_is_cancelled_mid_flight`. See Not run. |
+| 8 | A deep run stopped during discovery stops its retrieval promptly and settles as `cancelled` | **met — corrected by [M019](../../implementation/integration/019-m018-corrective-cancellation-and-trace-truth.md)**, which is closed with its own [closure record](019-status.md). A stop is now a stop: `PlanFailure` separates a stopped planner from a failed one, `run` returns the stopped outcome at six points, and `run_legacy` refuses at entry, so a stopped run starts no further provider or Eggsearch call and claims no planner failure, no provider failure, no `continuing with partial evidence` and no fallback that did not run. Unit: `a_stop_during_planning_does_not_build_the_deterministic_plan`, `a_stop_during_the_fanout_does_not_enter_the_legacy_fallback`, `a_stopped_run_starts_no_work_after_the_stop`. Browser: `a stop during the deep perspective fanout settles the run cancelled without a fallback`. Live: run `830a5b58-45b3-4ca9-83d9-d50f256dea2d` against the real provider and a real Eggsearch 0.4.5 settled `cancelled` in under half a second with 0 evidence rows and none of the four false activities. |
 | 9 | All gates in §9 pass, including the browser gate and the live acceptance runs | **met, with one recorded load-sensitive failure** — see Gates. |
 | 10 | A `research` worker whose search returns only weak cards returns a labelled weak fallback of at most three cards and says no strong card survived; with the setting off it returns nothing and says why | **met** — live case C: "3 weak sources; no strong card survived · labels: weak 8" (twice) and "8 results · 1 kept · 7 dropped (weak 7)". Unit: `the_weak_fallback_keeps_at_most_three_labelled_cards`, `a_weak_only_search_returns_the_labelled_fallback`, `the_weak_fallback_is_unreachable_when_the_setting_is_off`, `the_label_distribution_counts_the_relevance_labels`. Browser: `a research worker whose search returns only weak cards returns the labelled weak fallback`. |
 | 11 | An ordinary run whose provider stream outlives the run deadline is cut at the deadline and commits its partial with the deadline gap | **met** — `provider_round_budget` bounds every provider round by the run deadline, not only when less than the provider timeout remains. Unit: `a_provider_round_is_bounded_by_the_run_deadline`. No live stream overrun was observed; see Not run. |
@@ -206,9 +206,14 @@ user's question.
 - **The 64-card shortfall path in a live deep run.** The live run prepared 77 cards from 30 reads and met the
   floor, so the shortfall activity and the repeated brief line did not fire live. Both are implemented and
   covered by the deep-loop unit tests.
-- **A live cancellation of a deep run.** The cancel receiver is threaded into the planner, the fanout, the gap
-  fanout and the reads and three unit tests drive the cancelled, uncancelled and mid-flight cases, but no live
-  run was stopped from the UI during discovery.
+- **A live cancellation of a deep run — now run, under M019.** The cancel receiver is threaded into the
+  planner, the fanout, the gap fanout and the reads and three unit tests drive the cancelled, uncancelled and
+  mid-flight cases, but at the time of this record no live run was stopped from the UI during discovery. The
+  2026-12-07 review showed this is not only untested but wrong: a stopped planner and an all-cancelled fanout
+  fall through to the legacy path. M019 fixed that and the live stop is recorded in its own closure record:
+  run `830a5b58-45b3-4ca9-83d9-d50f256dea2d` against the real provider and a real Eggsearch 0.4.5 settled
+  `cancelled` in under half a second, with 0 evidence rows and none of the four false activities. See
+  [M019's closure record](019-status.md).
 - **A live provider stream that outlives the run deadline.** No stream overrun was observed in the live runs;
   the bound is unit-tested (`a_provider_round_is_bounded_by_the_run_deadline`).
 - **The full browser suite.** The plan's browser gate is the two M018 specs; the rest of the suite was not
@@ -265,7 +270,7 @@ retrieval policy are now one (`query_terms`), so a future change to the query sh
 
 ## Acceptance status
 
-**Closed.** A run that holds evidence survives a subagent that returns nothing; a run that holds nothing fails
+**Closed.** All thirteen acceptance items are met as recorded above. Item 8 was not met as written at the time of this record — a stop during planning or the fanout continued into the deterministic plan and the legacy single-search fallback — and was corrected by [M019](../../implementation/integration/019-m018-corrective-cancellation-and-trace-truth.md), which is closed with its own [closure record](019-status.md): the stop is now a stop at every stage of the deep loop, proven in a Chromium browser gate and against the real provider and a real Eggsearch 0.4.5. A run that holds evidence survives a subagent that returns nothing; a run that holds nothing fails
 with both causes named; every lost retrieval names its cause; every issued query is keyword-shaped; the
 delivered report states its own condition in the body, the PDF and the Markdown export; the writing stage, the
 provider drain and the deep loop are bounded and cancellable; the worker's weak-card fallback is reachable and

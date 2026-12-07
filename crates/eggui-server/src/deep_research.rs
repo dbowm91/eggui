@@ -278,6 +278,17 @@ impl PlannedPlan {
     }
 }
 
+/// Why the planner produced no plan. A stop is not a planner failure: the
+/// planner lost no work, the owner ended the run. Only a failure may fall
+/// back to the deterministic plan.
+#[derive(Debug, Clone)]
+enum PlanFailure {
+    /// The run was stopped.
+    Stopped,
+    /// The planner failed; the reason names what went wrong.
+    Failed(String),
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 struct PlannerResponse {
     #[serde(default)]
@@ -337,6 +348,10 @@ struct ReadResult {
     fetched_at_by_id: HashMap<String, i64>,
     fetched: usize,
     warnings: Vec<String>,
+    /// The first bounded cause of a read failure. It is kept apart from the
+    /// brief's warning so that warning keeps its text and the activity can
+    /// name the cause.
+    failure_cause: Option<String>,
 }
 
 struct EvidenceCard {
@@ -388,7 +403,7 @@ pub async fn run(
         return failed("Deep research is unavailable because Eggsearch is not configured.");
     };
     if *cancel.borrow() {
-        return failed("The deep-research run was stopped before discovery started.");
+        return stopped(state, run, "before discovery started").await;
     }
     if !activity(
         state,
@@ -406,7 +421,8 @@ pub async fn run(
 
     let plan = match plan_queries(state, run, query, &clock, sink, cancel).await {
         Ok(plan) => plan,
-        Err(reason) => {
+        Err(PlanFailure::Stopped) => return stopped(state, run, "during planning").await,
+        Err(PlanFailure::Failed(reason)) => {
             tracing::warn!(run_id = %run.id, error = %reason, "deep research planner failed; using deterministic plan");
             let _ = activity(
                 state,
@@ -448,6 +464,11 @@ pub async fn run(
     let mut discovery = Discovery::default();
     let planned_perspectives = plan.queries.len().min(MAX_FANOUT_SEARCHES);
     let reports = fanout(client, &plan.queries, &clock, cancel).await;
+    // A stop during the fanout is not a failed discovery: the run says so,
+    // starts no further work and claims nothing about lost retrieval.
+    if *cancel.borrow() {
+        return stopped(state, run, "during the perspective fanout").await;
+    }
     let mut fanout_failures = 0;
     let mut failure_reasons: Vec<String> = Vec::new();
     for result in reports {
@@ -501,10 +522,11 @@ pub async fn run(
             run,
             query,
             Some("The perspective searches failed.".to_string()),
+            cancel,
         )
         .await;
     }
-    if !persist_discovery(state, run, &discovery).await {
+    if !persist_discovery(state, run, &mut discovery).await {
         return failed("Deep research sources could not be stored locally.");
     }
 
@@ -529,19 +551,21 @@ pub async fn run(
         return failed("Deep research could not record its progress.");
     }
     let mut read = read_sources(state, run, client, &selected, &clock, cancel).await;
+    if *cancel.borrow() {
+        return stopped(state, run, "during the source reads").await;
+    }
     if read.fetched < selected.len() {
-        let _ = activity(
-            state,
-            run,
-            "warn",
-            &format!(
-                "Deep research · read {} of {} sources; {} could not be fetched",
-                read.fetched,
-                selected.len(),
-                selected.len().saturating_sub(read.fetched)
-            ),
-        )
-        .await;
+        let mut label = format!(
+            "Deep research · read {} of {} sources; {} could not be fetched",
+            read.fetched,
+            selected.len(),
+            selected.len().saturating_sub(read.fetched)
+        );
+        if let Some(cause) = read.failure_cause.as_deref() {
+            label.push_str(" — ");
+            label.push_str(cause);
+        }
+        let _ = activity(state, run, "warn", &label).await;
     }
 
     let mut used_gap_queries = HashSet::new();
@@ -586,6 +610,9 @@ pub async fn run(
             return failed("Deep research could not record its progress.");
         }
         let gap_results = gap_fanout(client, &gap_queries, &clock, cancel).await;
+        if *cancel.borrow() {
+            return stopped(state, run, "during the gap fanout").await;
+        }
         let mut changed = false;
         for (query, result) in gap_results {
             match result {
@@ -599,7 +626,7 @@ pub async fn run(
                 ),
             }
         }
-        if changed && !persist_discovery(state, run, &discovery).await {
+        if changed && !persist_discovery(state, run, &mut discovery).await {
             return failed("Deep research sources could not be stored locally.");
         }
         let already: HashSet<String> = selected
@@ -626,6 +653,12 @@ pub async fn run(
                 return failed("Deep research could not record its progress.");
             }
             let gap_read = read_sources(state, run, client, &gap_selected, &clock, cancel).await;
+            if *cancel.borrow() {
+                return stopped(state, run, "during the source reads").await;
+            }
+            if read.failure_cause.is_none() {
+                read.failure_cause = gap_read.failure_cause;
+            }
             for (id, text) in gap_read.text_by_id {
                 read.text_by_id.insert(id, text);
             }
@@ -774,10 +807,12 @@ async fn plan_queries(
     clock: &DeepResearchClock,
     sink: &crate::bots::budget::BotUsageSink,
     cancel: &mut tokio::sync::watch::Receiver<bool>,
-) -> Result<PlannedPlan, String> {
+) -> Result<PlannedPlan, PlanFailure> {
     let remaining = clock.discovery_remaining();
     if !clock.stage_open(remaining) {
-        return Err("The discovery window expired before planning.".to_string());
+        return Err(PlanFailure::Failed(
+            "The discovery window expired before planning.".to_string(),
+        ));
     }
     // Leave a fifth of the discovery window for fanout even when the planner
     // burns its cap; a malformed plan then still has time for one repair.
@@ -797,8 +832,16 @@ async fn plan_queries(
     )
     .await
     {
-        Some(result) => result?,
-        None => return Err("The deep-research run was stopped during planning.".to_string()),
+        Some(Ok(text)) => text,
+        Some(Err(reason)) => {
+            // A provider-reported cancellation is a stop only when the owner
+            // stopped the run; otherwise the planner failed.
+            if *cancel.borrow() {
+                return Err(PlanFailure::Stopped);
+            }
+            return Err(PlanFailure::Failed(reason));
+        }
+        None => return Err(PlanFailure::Stopped),
     };
     match parse_planner_plan(&text, query) {
         Ok(plan) => {
@@ -819,7 +862,9 @@ async fn plan_queries(
             let remaining = clock.discovery_remaining();
             let repair_budget = remaining.min(Duration::from_secs(PLANNER_REPAIR_TIMEOUT_SECS));
             if !clock.stage_open(repair_budget) {
-                return Err(format!("{error} (no time remained for repair)"));
+                return Err(PlanFailure::Failed(format!(
+                    "{error} (no time remained for repair)"
+                )));
             }
             let repaired = match cancellable(
                 cancel,
@@ -834,13 +879,18 @@ async fn plan_queries(
             )
             .await
             {
-                Some(result) => result?,
-                None => {
-                    return Err("The deep-research run was stopped during planning.".to_string());
+                Some(Ok(text)) => text,
+                Some(Err(reason)) => {
+                    if *cancel.borrow() {
+                        return Err(PlanFailure::Stopped);
+                    }
+                    return Err(PlanFailure::Failed(reason));
                 }
+                None => return Err(PlanFailure::Stopped),
             };
-            parse_planner_plan(&repaired, query)
-                .map_err(|repair_error| format!("{error} (repair failed: {repair_error})"))
+            parse_planner_plan(&repaired, query).map_err(|repair_error| {
+                PlanFailure::Failed(format!("{error} (repair failed: {repair_error})"))
+            })
         }
     }
 }
@@ -2007,7 +2057,15 @@ fn perspective_for_action(reason_code: &str) -> &'static str {
     }
 }
 
-async fn persist_discovery(state: &AppState, run: &RunRecord, discovery: &Discovery) -> bool {
+/// The outcome of one linking pass: the sources linked to the run and the
+/// number that could not be. The linked set is the citation set.
+#[derive(Default)]
+struct LinkOutcome {
+    linked: HashSet<String>,
+    failures: usize,
+}
+
+async fn persist_discovery(state: &AppState, run: &RunRecord, discovery: &mut Discovery) -> bool {
     let conversation_id = run.conversation_id.clone();
     let now = current_time_ms();
     let records: Vec<WebEvidence> = discovery
@@ -2015,7 +2073,22 @@ async fn persist_discovery(state: &AppState, run: &RunRecord, discovery: &Discov
         .iter()
         .map(|source| super::evidence_to_web(source.evidence.clone(), conversation_id.clone(), now))
         .collect();
-    if state.store.save_web_evidence(records).await.is_err() {
+    // One transaction stores the whole set. If the store refuses it, the rows
+    // are stored one at a time, so a single malformed source cannot cost the
+    // whole run; a source that still cannot be stored cannot be linked.
+    let mut stored = 0_usize;
+    if state.store.save_web_evidence(records).await.is_ok() {
+        stored = discovery.sources.len();
+    } else {
+        for source in &discovery.sources {
+            let record =
+                super::evidence_to_web(source.evidence.clone(), conversation_id.clone(), now);
+            if state.store.save_web_evidence(vec![record]).await.is_ok() {
+                stored += 1;
+            }
+        }
+    }
+    if stored == 0 && !discovery.sources.is_empty() {
         let _ = activity(
             state,
             run,
@@ -2025,8 +2098,36 @@ async fn persist_discovery(state: &AppState, run: &RunRecord, discovery: &Discov
         .await;
         return false;
     }
-    let mut linked = 0_usize;
-    let mut link_failures = 0_usize;
+    let total = discovery.sources.len();
+    let outcome = link_discovery_sources(state, run, discovery).await;
+    // The linked set is the citation set: an unlinked source is dropped before
+    // selection, so the cards, the model context, the audit evidence and the
+    // stored export name one set.
+    retain_linked(discovery, &outcome.linked);
+    if outcome.failures > 0 {
+        let _ = activity(
+            state,
+            run,
+            "warn",
+            &format!(
+                "Deep research · {failures} of {total} sources could not be linked to the run; they were not read, not carded and not cited",
+                failures = outcome.failures
+            ),
+        )
+        .await;
+    }
+    true
+}
+
+/// Links every discovered source to the run. A source whose evidence row was
+/// never stored cannot be linked: the foreign key refuses the row.
+async fn link_discovery_sources(
+    state: &AppState,
+    run: &RunRecord,
+    discovery: &Discovery,
+) -> LinkOutcome {
+    let conversation_id = run.conversation_id.clone();
+    let mut outcome = LinkOutcome::default();
     for source in &discovery.sources {
         if state
             .store
@@ -2038,26 +2139,32 @@ async fn persist_discovery(state: &AppState, run: &RunRecord, discovery: &Discov
             .await
             .is_ok()
         {
-            linked += 1;
+            outcome.linked.insert(source.evidence.id.clone());
         } else {
-            link_failures += 1;
+            outcome.failures += 1;
         }
     }
-    if link_failures > 0 {
-        // The linked subset is the citation set the delivery can resolve, so
-        // the count is named rather than the failure swallowed.
-        let _ = activity(
-            state,
-            run,
-            "warn",
-            &format!(
-                "Deep research · {link_failures} of {} sources could not be linked to the run; the {linked} linked sources are the citation set",
-                discovery.sources.len()
-            ),
-        )
-        .await;
+    outcome
+}
+
+/// Keeps only the linked sources and rebuilds the lookup maps.
+fn retain_linked(discovery: &mut Discovery, linked: &HashSet<String>) {
+    if discovery
+        .sources
+        .iter()
+        .all(|source| linked.contains(&source.evidence.id))
+    {
+        return;
     }
-    true
+    discovery
+        .sources
+        .retain(|source| linked.contains(&source.evidence.id));
+    discovery.by_key.clear();
+    discovery.by_id.clear();
+    for (index, source) in discovery.sources.iter().enumerate() {
+        discovery.by_key.insert(source_key(&source.evidence), index);
+        discovery.by_id.insert(source.evidence.id.clone(), index);
+    }
 }
 
 async fn read_sources(
@@ -2079,6 +2186,7 @@ async fn read_sources(
         fetched_at_by_id: HashMap::new(),
         fetched: 0,
         warnings: Vec::new(),
+        failure_cause: None,
     };
     if items.is_empty() {
         return result;
@@ -2138,9 +2246,22 @@ async fn read_sources(
                     }
                 }
             }
-            Some(Ok(Err(_))) | Some(Err(_)) => result
-                .warnings
-                .push("Source reading failed for some results.".into()),
+            Some(Ok(Err(error))) => {
+                result
+                    .warnings
+                    .push("Source reading failed for some results.".into());
+                if result.failure_cause.is_none() {
+                    result.failure_cause = Some(bounded_reason(&error));
+                }
+            }
+            Some(Err(_)) => {
+                result
+                    .warnings
+                    .push("Source reading failed for some results.".into());
+                if result.failure_cause.is_none() {
+                    result.failure_cause = Some("the source read timed out".to_string());
+                }
+            }
             None => {
                 result
                     .warnings
@@ -2996,7 +3117,13 @@ async fn run_legacy(
     run: &RunRecord,
     query: &str,
     reason: Option<String>,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
 ) -> DeepResearchOutcome {
+    if *cancel.borrow() {
+        // A stopped run never enters the fallback, so no legacy search runs
+        // on a run the owner has already ended.
+        return stopped(state, run, "before the single-search fallback").await;
+    }
     let Some(client) = state.eggsearch.as_ref() else {
         return failed("Deep research is unavailable because Eggsearch is not configured.");
     };
@@ -3328,6 +3455,30 @@ fn build_legacy_brief(
     brief.chars().take(MAX_BRIEF_CHARS).collect()
 }
 
+/// The run was stopped. Nothing is claimed about work that was never lost,
+/// and no answer is committed for the run.
+fn stopped_outcome(stage: &str) -> DeepResearchOutcome {
+    DeepResearchOutcome {
+        context: format!("Deep research was stopped {stage}. No further evidence was gathered.\n"),
+        cards: 0,
+        audit_evidence: Vec::new(),
+    }
+}
+
+/// Records the stop and returns the stopped outcome. The activity names the
+/// stage and claims nothing about failed work.
+async fn stopped(state: &AppState, run: &RunRecord, stage: &str) -> DeepResearchOutcome {
+    tracing::info!(run_id = %run.id, stage = %stage, "deep research run stopped");
+    let _ = activity(
+        state,
+        run,
+        "warn",
+        &format!("Deep research · stopped {stage}"),
+    )
+    .await;
+    stopped_outcome(stage)
+}
+
 fn failed(message: &str) -> DeepResearchOutcome {
     DeepResearchOutcome {
         context: format!(
@@ -3367,6 +3518,19 @@ mod tests {
     use super::*;
     use crate::research_audit;
     use eggui_integrations::eggsearch::{GroupQualitySummary, ResearchClaim, ResearchGroup};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use axum::{
+        Json, Router,
+        http::{HeaderValue, StatusCode},
+        response::{IntoResponse, Response},
+        routing::post,
+    };
+    use eggui_core::GENERATION_EVENT_VERSION;
+    use tokio::net::TcpListener;
 
     fn evidence(id: &str, url: &str, role: &str) -> Evidence {
         Evidence {
@@ -4636,5 +4800,690 @@ mod tests {
             usage_events, 0,
             "an ordinary chat appends no bot ledger row"
         );
+    }
+
+    // ---- M019 WP1: a stop is a stop ----
+
+    /// The tool calls the deep-research fixture received.
+    #[derive(Default)]
+    struct DeepCalls {
+        research_calls: AtomicUsize,
+        fetch_calls: AtomicUsize,
+    }
+
+    /// A provider that answers the planner with the valid plan after a delay,
+    /// so a stop can be fired while the planner is still in flight.
+    struct DelayedPlannerBackend {
+        delay: Duration,
+    }
+
+    impl eggui_integrations::ModelBackend for DelayedPlannerBackend {
+        fn list_models<'a>(
+            &'a self,
+            _connection: &'a eggui_integrations::catalog::ProviderConnection,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            Vec<eggui_integrations::openai::ModelDescriptor>,
+                            eggui_integrations::openai::ProviderError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn stream_chat(
+            &self,
+            _connection: eggui_integrations::catalog::ProviderConnection,
+            _request: eggui_integrations::openai::ChatRequest,
+            run_id: String,
+            _conversation_id: String,
+        ) -> Result<
+            tokio::sync::mpsc::Receiver<eggui_core::GenerationEvent>,
+            eggui_integrations::openai::ProviderError,
+        > {
+            let (sender, receiver) = tokio::sync::mpsc::channel(4);
+            let delay = self.delay;
+            let text = valid_plan_json();
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                for (sequence, event) in [
+                    GenerationEventKind::TextDelta { text: text.clone() },
+                    GenerationEventKind::Usage {
+                        input_tokens: None,
+                        output_tokens: None,
+                    },
+                    GenerationEventKind::Completed {
+                        finish_reason: None,
+                        final_text: None,
+                        research_paper: None,
+                        gaps: vec![],
+                    },
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let _ = sender.try_send(eggui_core::GenerationEvent {
+                        version: GENERATION_EVENT_VERSION,
+                        run_id: run_id.clone(),
+                        sequence: sequence as u64 + 1,
+                        event,
+                    });
+                }
+            });
+            Ok(receiver)
+        }
+    }
+
+    /// One deep-research fixture: a model that answers with the valid plan and
+    /// an Eggsearch endpoint that counts the calls, can hold a search open and
+    /// can refuse a read.
+    struct DeepFixture {
+        _directory: tempfile::TempDir,
+        state: crate::AppState,
+        run: eggui_core::RunRecord,
+        calls: Arc<DeepCalls>,
+        _server: tokio::task::JoinHandle<()>,
+    }
+
+    impl DeepFixture {
+        fn research_calls(&self) -> usize {
+            self.calls.research_calls.load(Ordering::SeqCst)
+        }
+
+        fn fetch_calls(&self) -> usize {
+            self.calls.fetch_calls.load(Ordering::SeqCst)
+        }
+
+        /// Every activity the run published, in order.
+        async fn activities(&self) -> Vec<String> {
+            self.state
+                .store
+                .events_after(self.run.id.clone(), 0, 500)
+                .await
+                .unwrap()
+                .iter()
+                .filter_map(|event| match &event.event {
+                    GenerationEventKind::ToolActivity { label, .. } => Some(label.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    /// The report the fixture's searches return.
+    fn deep_fixture_report() -> serde_json::Value {
+        serde_json::json!({
+            "groups": [{
+                "kind": "official_docs",
+                "label": "Official Documentation",
+                "results": [
+                    {
+                        "id": "src_deep_one",
+                        "title": "axum SSE streaming response",
+                        "url": "https://docs.example.com/axum-sse",
+                        "snippet": "axum streams server sent events over a streaming response.",
+                        "metadata": {
+                            "domain": "docs.example.com",
+                            "evidence_role": "official",
+                            "source_kind": "documentation"
+                        },
+                        "quality": {
+                            "authority": "high",
+                            "confidence": "high",
+                            "relevance": "strong"
+                        }
+                    },
+                    {
+                        "id": "src_deep_two",
+                        "title": "axum SSE cancellation notes",
+                        "url": "https://notes.example.org/axum-sse-cancel",
+                        "snippet": "a client disconnect cancels an axum server sent events stream.",
+                        "metadata": {
+                            "domain": "notes.example.org",
+                            "evidence_role": "independent",
+                            "source_kind": "article"
+                        },
+                        "quality": {
+                            "authority": "medium",
+                            "confidence": "medium",
+                            "relevance": "strong"
+                        }
+                    }
+                ]
+            }],
+            "claims": [{
+                "text": "axum streams server sent events over a streaming response.",
+                "confidence": "medium",
+                "supporting_source_ids": ["src_deep_one"]
+            }],
+            "evidence_gaps": []
+        })
+    }
+
+    /// The fixture's Eggsearch endpoint. It counts the tool calls, holds a
+    /// search open for `research_delay`, holds a read open for
+    /// `fetch_delay` and refuses a read when `fetch_error` is set.
+    async fn deep_fixture_mcp(
+        payload: serde_json::Value,
+        calls: Arc<DeepCalls>,
+        research_delay: Duration,
+        fetch_delay: Duration,
+        fetch_error: Option<Arc<String>>,
+    ) -> Response {
+        let method = payload
+            .get("method")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let body = match method {
+            "initialize" => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "fixture", "version": "1.0"}
+                }
+            }),
+            "tools/list" => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {"tools": [
+                    {"name": "web_search"},
+                    {"name": "research_search"},
+                    {"name": "fetch"},
+                    {"name": "batch_fetch"}
+                ]}
+            }),
+            "tools/call" => {
+                let name = payload
+                    .pointer("/params/name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let structured = match name {
+                    "research_search" => {
+                        calls.research_calls.fetch_add(1, Ordering::SeqCst);
+                        if !research_delay.is_zero() {
+                            tokio::time::sleep(research_delay).await;
+                        }
+                        deep_fixture_report()
+                    }
+                    "fetch" | "batch_fetch" => {
+                        calls.fetch_calls.fetch_add(1, Ordering::SeqCst);
+                        if let Some(error) = fetch_error.as_deref() {
+                            return Json(serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": 3,
+                                "error": {"code": -32000, "message": error}
+                            }))
+                            .into_response();
+                        }
+                        if !fetch_delay.is_zero() {
+                            tokio::time::sleep(fetch_delay).await;
+                        }
+                        let urls: Vec<String> = payload
+                            .pointer("/params/arguments/items")
+                            .and_then(serde_json::Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|item| item.get("url").and_then(serde_json::Value::as_str))
+                            .map(str::to_owned)
+                            .collect();
+                        let results: Vec<serde_json::Value> = urls
+                            .iter()
+                            .map(|url| {
+                                serde_json::json!({
+                                    "ok": true,
+                                    "label": url,
+                                    "response": {
+                                        "fetched": true,
+                                        "url": url,
+                                        "focus": {"chunks": [{
+                                            "text": format!("axum SSE streaming response documentation about server sent events and client disconnect cancellation. Evidence for {url}.")
+                                        }]}
+                                    }
+                                })
+                            })
+                            .collect();
+                        serde_json::json!({"results": results})
+                    }
+                    _ => serde_json::json!({}),
+                };
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "result": {"structuredContent": structured}
+                })
+            }
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": "unsupported"})),
+                )
+                    .into_response();
+            }
+        };
+        let mut response = Json(body).into_response();
+        response.headers_mut().insert(
+            "Mcp-Session-Id",
+            HeaderValue::from_static("fixture-session"),
+        );
+        response
+    }
+
+    /// Builds a deep-research fixture.
+    async fn deep_fixture(
+        planner_delay: Duration,
+        research_delay: Duration,
+        fetch_delay: Duration,
+        fetch_error: Option<String>,
+    ) -> DeepFixture {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let calls = Arc::new(DeepCalls::default());
+        let recorded = calls.clone();
+        let fetch_error = fetch_error.map(Arc::new);
+        let server = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/mcp",
+                post(move |Json(payload): Json<serde_json::Value>| {
+                    let recorded = recorded.clone();
+                    let fetch_error = fetch_error.clone();
+                    async move {
+                        deep_fixture_mcp(
+                            payload,
+                            recorded,
+                            research_delay,
+                            fetch_delay,
+                            fetch_error,
+                        )
+                        .await
+                    }
+                }),
+            );
+            let _ = axum::serve(listener, app).await;
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let providers =
+            eggui_integrations::ProviderManager::open(directory.path().join("providers.toml"))
+                .await
+                .unwrap();
+        let connection = providers
+            .create(eggui_integrations::catalog::ConnectionInput {
+                name: "fixture".into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                models_url: None,
+                api_key_env: None,
+                api_key: None,
+                clear_credentials: false,
+                clear_models_url: false,
+                send_opencode_session: None,
+            })
+            .await
+            .unwrap();
+        let providers = eggui_integrations::ProviderManager {
+            catalog: providers.catalog,
+            backend: Arc::new(DelayedPlannerBackend {
+                delay: planner_delay,
+            }),
+        };
+        let store = eggui_store::Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let conversation_id = store.create_conversation().await.unwrap().id;
+        let started = store
+            .begin_run(eggui_store::BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id,
+                user_content: "How do I stream SSE in axum?".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: connection.id.clone(),
+                model_id: "fixture-model".into(),
+            })
+            .await
+            .unwrap();
+        let mut state = crate::AppState::new("127.0.0.1:1", providers, store);
+        state.eggsearch = Some(
+            eggui_integrations::eggsearch::EggsearchClient::new(&format!("http://{address}/mcp"))
+                .expect("fixture endpoint"),
+        );
+        DeepFixture {
+            _directory: directory,
+            state,
+            run: started.run,
+            calls,
+            _server: server,
+        }
+    }
+
+    /// Runs the deep-research loop against the fixture.
+    async fn run_deep(
+        fixture: &DeepFixture,
+        clock: DeepResearchClock,
+        cancel: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> DeepResearchOutcome {
+        let sink = crate::bots::budget::BotUsageSink::disabled();
+        run(
+            &fixture.state,
+            &fixture.run,
+            "How do I stream SSE in axum?",
+            clock,
+            &sink,
+            cancel,
+        )
+        .await
+    }
+
+    /// One discovered source, as the merge step builds it.
+    fn deep_source(id: &str, url: &str, role: &str) -> DeepSource {
+        DeepSource {
+            evidence: evidence(id, url, role),
+            group_kind: "official_docs".into(),
+            group_label: "Official Documentation".into(),
+            perspectives: HashSet::from(["official".to_string()]),
+            focus: "axum official documentation SSE streaming response".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_during_planning_does_not_build_the_deterministic_plan() {
+        let fixture = deep_fixture(
+            Duration::from_millis(400),
+            Duration::ZERO,
+            Duration::ZERO,
+            None,
+        )
+        .await;
+        let (sender, mut cancel) = tokio::sync::watch::channel(false);
+        let stopper = sender.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = stopper.send(true);
+        });
+        let outcome = run_deep(
+            &fixture,
+            DeepResearchClock::new(Duration::from_secs(30)),
+            &mut cancel,
+        )
+        .await;
+        assert_eq!(fixture.research_calls(), 0, "no search reached Eggsearch");
+        assert_eq!(fixture.fetch_calls(), 0, "no read reached Eggsearch");
+        let activities = fixture.activities().await;
+        for forbidden in ["planner failed", "deterministic", "single-search fallback"] {
+            assert!(
+                activities.iter().all(|label| !label.contains(forbidden)),
+                "the run claimed {forbidden}: {activities:?}"
+            );
+        }
+        assert!(
+            activities
+                .iter()
+                .any(|label| label.contains("stopped during planning")),
+            "{activities:?}"
+        );
+        assert_eq!(outcome.cards, 0);
+        assert!(outcome.audit_evidence.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stop_during_the_fanout_does_not_enter_the_legacy_fallback() {
+        let fixture = deep_fixture(
+            Duration::ZERO,
+            Duration::from_millis(600),
+            Duration::ZERO,
+            None,
+        )
+        .await;
+        let (sender, mut cancel) = tokio::sync::watch::channel(false);
+        let stopper = sender.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let _ = stopper.send(true);
+        });
+        let outcome = run_deep(
+            &fixture,
+            DeepResearchClock::new(Duration::from_secs(30)),
+            &mut cancel,
+        )
+        .await;
+        let activities = fixture.activities().await;
+        for forbidden in [
+            "single-search fallback",
+            "no sources survived discovery",
+            "continuing with partial evidence",
+            "planner failed",
+        ] {
+            assert!(
+                activities.iter().all(|label| !label.contains(forbidden)),
+                "the run claimed {forbidden}: {activities:?}"
+            );
+        }
+        assert!(
+            activities
+                .iter()
+                .any(|label| label.contains("stopped during the perspective fanout")),
+            "{activities:?}"
+        );
+        assert_eq!(fixture.fetch_calls(), 0, "no read started after the stop");
+        assert_eq!(outcome.cards, 0);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_run_starts_no_work_after_the_stop() {
+        let fixture = deep_fixture(
+            Duration::ZERO,
+            Duration::from_millis(600),
+            Duration::ZERO,
+            None,
+        )
+        .await;
+        let (sender, mut cancel) = tokio::sync::watch::channel(false);
+        let stopper = sender.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let _ = stopper.send(true);
+        });
+        let outcome = run_deep(
+            &fixture,
+            DeepResearchClock::new(Duration::from_secs(30)),
+            &mut cancel,
+        )
+        .await;
+        let after_the_stop = fixture.research_calls();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            fixture.research_calls(),
+            after_the_stop,
+            "the run started a search after it was stopped"
+        );
+        assert_eq!(fixture.fetch_calls(), 0, "no read started after the stop");
+        assert!(outcome.context.contains("stopped"), "{}", outcome.context);
+    }
+
+    // ---- M019 WP4: the read stage names its cause ----
+
+    #[tokio::test]
+    async fn a_read_failure_carries_its_cause() {
+        let fixture = deep_fixture(
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            Some("the batch read was refused".to_string()),
+        )
+        .await;
+        let (_sender, mut cancel) = tokio::sync::watch::channel(false);
+        run_deep(
+            &fixture,
+            DeepResearchClock::new(Duration::from_secs(30)),
+            &mut cancel,
+        )
+        .await;
+        let activities = fixture.activities().await;
+        let read = activities
+            .iter()
+            .find(|label| label.contains("could not be fetched"))
+            .expect("a read activity");
+        assert!(read.contains("could not be fetched — Eggsearch"), "{read}");
+        assert_eq!(fixture.fetch_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_read_timeout_keeps_the_timeout_wording() {
+        let fixture =
+            deep_fixture(Duration::ZERO, Duration::ZERO, Duration::from_secs(5), None).await;
+        let (_sender, mut cancel) = tokio::sync::watch::channel(false);
+        // A short deep clock so the read budget expires inside the test.
+        run_deep(
+            &fixture,
+            DeepResearchClock::new(Duration::from_secs(2)),
+            &mut cancel,
+        )
+        .await;
+        let activities = fixture.activities().await;
+        let read = activities
+            .iter()
+            .find(|label| label.contains("could not be fetched"))
+            .expect("a read activity");
+        assert!(read.contains("timed out"), "{read}");
+        assert!(!read.contains("Eggsearch could not"), "{read}");
+    }
+
+    // ---- M019 WP3: one citation set ----
+
+    #[tokio::test]
+    async fn an_unlinked_source_is_absent_from_every_surface() {
+        let fixture = deep_fixture(Duration::ZERO, Duration::ZERO, Duration::ZERO, None).await;
+        let mut discovery = Discovery::default();
+        let linked = deep_source("src_linked", "https://docs.example.com/linked", "official");
+        let mut unlinked = deep_source(
+            "src_unlinked",
+            "https://docs.example.com/unlinked",
+            "official",
+        );
+        // The store refuses a title past its own ceiling, so this source's
+        // evidence row is never stored and the foreign key refuses its link.
+        unlinked.evidence.title = "x".repeat(600);
+        discovery.sources.push(linked.clone());
+        discovery.sources.push(unlinked.clone());
+        discovery.by_key.insert(source_key(&linked.evidence), 0);
+        discovery.by_key.insert(source_key(&unlinked.evidence), 1);
+        discovery.by_id.insert(linked.evidence.id.clone(), 0);
+        discovery.by_id.insert(unlinked.evidence.id.clone(), 1);
+
+        assert!(
+            persist_discovery(&fixture.state, &fixture.run, &mut discovery).await,
+            "the run continues with the linked set"
+        );
+
+        let activities = fixture.activities().await;
+        let warning = activities
+            .iter()
+            .find(|label| label.contains("could not be linked"))
+            .expect("a link-failure activity");
+        assert!(warning.contains("1 of 2"), "{warning}");
+
+        // The discovery, its lookup maps and the selection name one set.
+        assert_eq!(discovery.sources.len(), 1);
+        assert_eq!(discovery.sources[0].evidence.id, "src_linked");
+        assert_eq!(discovery.by_key.len(), 1);
+        assert!(!discovery.by_id.contains_key("src_unlinked"));
+        let selected = select_sources(&discovery, &HashSet::new(), MAX_FIRST_READS);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].evidence.id, "src_linked");
+
+        // The cards, the model context and the audit evidence exclude it.
+        let plan = parse_planner_plan(&valid_plan_json(), "How do I stream SSE in axum?").unwrap();
+        let mut text_by_id = HashMap::new();
+        text_by_id.insert(
+            "src_linked".to_string(),
+            "axum official documentation SSE streaming response server sent events client disconnect cancellation behavior benchmark reference implementation tokio stream example formal analysis backpressure production failure reports.".to_string(),
+        );
+        let mut fetched_at_by_id = HashMap::new();
+        fetched_at_by_id.insert("src_linked".to_string(), 1_i64);
+        let duplicates = collapse_duplicates(&selected, &text_by_id);
+        let terms = scoring_terms("How do I stream SSE in axum?", &plan);
+        let cards = build_cards(
+            &selected,
+            &duplicates,
+            &text_by_id,
+            &fetched_at_by_id,
+            &terms,
+        );
+        assert!(!cards.is_empty(), "the linked source still becomes a card");
+        assert!(
+            cards.iter().all(|card| card.source_id == "src_linked"),
+            "the card set names the linked source only"
+        );
+        let audit = audit_evidence(&cards);
+        assert!(!audit.is_empty());
+        assert!(audit.iter().all(|(id, _)| id == "src_linked"));
+        let brief = build_brief(
+            &discovery,
+            &plan,
+            &selected,
+            &duplicates,
+            1,
+            cards.len(),
+            &[],
+        );
+        assert!(brief.contains("1 discovered sources"), "{brief}");
+        let context = build_deep_context(&brief, &cards);
+        assert!(context.contains("[source:src_linked]"), "{context}");
+        assert!(!context.contains("src_unlinked"), "{context}");
+
+        // The stored export names the linked source only.
+        let exported = fixture
+            .state
+            .store
+            .run_web_evidence(fixture.run.id.clone())
+            .await
+            .unwrap();
+        assert_eq!(exported.len(), 1);
+        assert_eq!(exported[0].id, "src_linked");
+    }
+
+    #[tokio::test]
+    async fn a_persisted_discovery_is_unchanged_without_a_link_failure() {
+        let fixture = deep_fixture(Duration::ZERO, Duration::ZERO, Duration::ZERO, None).await;
+        let mut discovery = Discovery::default();
+        let first = deep_source("src_first", "https://docs.example.com/first", "official");
+        let second = deep_source(
+            "src_second",
+            "https://docs.example.com/second",
+            "independent",
+        );
+        discovery.sources.push(first.clone());
+        discovery.sources.push(second.clone());
+        discovery.by_key.insert(source_key(&first.evidence), 0);
+        discovery.by_key.insert(source_key(&second.evidence), 1);
+        discovery.by_id.insert(first.evidence.id.clone(), 0);
+        discovery.by_id.insert(second.evidence.id.clone(), 1);
+
+        assert!(
+            persist_discovery(&fixture.state, &fixture.run, &mut discovery).await,
+            "the run continues with the linked set"
+        );
+        assert_eq!(discovery.sources.len(), 2);
+        assert_eq!(discovery.by_key.len(), 2);
+        assert_eq!(discovery.by_id.len(), 2);
+        let activities = fixture.activities().await;
+        assert!(
+            activities
+                .iter()
+                .all(|label| !label.contains("could not be linked")),
+            "{activities:?}"
+        );
+        let exported = fixture
+            .state
+            .store
+            .run_web_evidence(fixture.run.id.clone())
+            .await
+            .unwrap();
+        assert_eq!(exported.len(), 2);
     }
 }

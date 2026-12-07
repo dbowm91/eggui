@@ -12415,12 +12415,14 @@ fn parse_research_args(raw: &str) -> Option<ResearchArguments> {
     })
 }
 
-/// One worker per distinct aspect. No aspect means one worker for the overall
-/// question (`None`).
+/// How many more workers fit in the remaining budget share. Every worker
+/// costs the same number of search, fetch or provider slots.
 fn worker_slots(share: u32, used: u32, per_worker: u32) -> u32 {
     share.saturating_sub(used) / per_worker.max(1)
 }
 
+/// One worker per distinct aspect. No aspect means one worker for the overall
+/// question (`None`).
 fn research_jobs(arguments: &ResearchArguments) -> Vec<Option<String>> {
     if !arguments.aspects.is_empty() {
         return arguments

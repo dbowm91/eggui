@@ -28,7 +28,17 @@ async function newChat(page: Page) {
   const response = await page.context().request.post('/api/v1/conversations', { headers, data: {} });
   expect(response.status()).toBe(201);
   const conversation = await response.json() as { id: string };
+  // The app applies a route change only after it has finished booting, and it
+  // loads the conversation that route names. A message sent before that lands
+  // on a conversation the app creates for itself, so wait for the boot and
+  // for the load before the first message goes out.
+  const loaded = page.waitForResponse(res =>
+    res.request().method() === 'GET'
+    && res.url().split('?')[0].endsWith('/api/v1/conversations/' + conversation.id),
+    { timeout: 30_000 });
   await page.goto('/#/chat/' + conversation.id);
+  await expect(page.locator('.app-shell')).toHaveAttribute('aria-busy', 'false', { timeout: 30_000 });
+  await loaded;
   return conversation.id;
 }
 
@@ -44,10 +54,19 @@ async function chooseModel(page: Page, connectionName: string, modelId: string) 
   await expect(picker).toHaveCount(0);
 }
 
+// The latest-run route only names a run once the conversation's selected
+// branch points at the branch the run was created on, so it can answer null
+// for a moment after the answer is already on screen. Poll for the run.
 async function latestRun(request: APIRequestContext, conversationId: string) {
-  const response = await request.get('/api/v1/conversations/' + conversationId + '/latest-run');
-  expect(response.ok()).toBe(true);
-  return await response.json() as { id: string; status: string };
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    const response = await request.get('/api/v1/conversations/' + conversationId + '/latest-run');
+    expect(response.ok()).toBe(true);
+    const body = await response.json() as { id: string; status: string } | null;
+    if (body?.id) return body;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  throw new Error('The conversation never reported a run.');
 }
 
 async function runEvents(request: APIRequestContext, runId: string) {
@@ -89,7 +108,7 @@ test('a research worker whose search returns only weak cards returns the labelle
     const labels = events
       .filter(item => item.event.type === 'tool_activity')
       .map(item => item.event.label ?? '');
-    expect(labels.join('\n')).toContain('3 weak sources; no strong card survived · labels: weak 8');
+    expect(labels.join('\n')).toContain('3 weak sources; no strong card survived in this worker · labels: weak 3');
     expect(labels.join('\n')).toContain('Assessor fallback · using filtered sources');
     expect(events.filter(item => item.event.type === 'tool_activity' && item.event.phase === 'error')).toHaveLength(0);
 
@@ -104,7 +123,7 @@ test('a research worker whose search returns only weak cards returns the labelle
     expect(research).toContain('[source:src_m018_weak_1]');
     expect(research).toContain('[source:src_m018_weak_3]');
     expect(research).not.toContain('src_m018_weak_4');
-    expect(research).toContain('3 weak sources; no strong card survived.');
+    expect(research).toContain('3 weak sources; no strong card survived in this worker · labels: weak 3');
     expect(research).toContain('Coverage: overall=missing');
   } finally {
     if (conversationId) await request.delete('/api/v1/conversations/' + conversationId, { headers: { Origin: origin } });

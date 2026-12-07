@@ -30,6 +30,12 @@ let webFetchUrls = [];
 // Integration M018: every query the Eggsearch fixture receives, so a test can
 // assert that a search never re-issued the owner's own question.
 let searchQueries = [];
+// Integration M019: every research_search query the deep fanout issued, so a
+// test can wait for the fanout to start before it stops the run.
+let researchQueries = [];
+// Integration M019: the marker that holds a research_search answer open, so a
+// browser test can stop a deep run while its perspectives are in flight.
+const DEEP_HOLD_MARKER = 'm019 deep fanout hold fixture';
 let fileToolsAdvertised = 0;
 // Integration M016: the Eggsearch fixture can present either release's
 // advertised surface. The default is 0.4.5 (the canonical names); the 0.4.4
@@ -351,6 +357,26 @@ function searchFixturePayload(query) {
   };
 }
 
+// Integration M019: the deep fanout's research_search answer. A query that
+// carries the hold marker is kept open for eight seconds, so the browser
+// stop test can stop the run while the perspective searches are in flight. A
+// client that leaves before the answer arrives is a cancellation.
+async function researchSearchResult(query, response) {
+  const text = String(query ?? '');
+  researchQueries.push(text);
+  if (!text.includes(DEEP_HOLD_MARKER)) {
+    return text.includes('fail')
+      ? { isError: true, content: [{ type: 'text', text: 'fixture perspective failure' }] }
+      : { structuredContent: researchFixture(text) };
+  }
+  response.on('close', () => {
+    if (!response.writableEnded) cancellations += 1;
+  });
+  await wait(8000);
+  if (response.writableEnded || response.destroyed) return null;
+  return { structuredContent: researchFixture(text) };
+}
+
 function querySlug(value) {
   const slug = String(value).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 36);
   return slug || 'query';
@@ -364,7 +390,11 @@ function queryHash(value) {
 
 function plannerQueries(model) {
   const allFail = model === 'deep-all-fail-model';
+  // Integration M019: the hold model asks for a marked query, so the fixture
+  // can hold the deep fanout's perspective search open for the stop test.
+  const hold = model === 'deep-hold-fanout-model';
   const fail = query => allFail ? `${query} fail` : query;
+  const marked = query => hold ? `${query} ${DEEP_HOLD_MARKER}` : query;
   return {
     questions: [
       { id: 'q1', question: 'What do official fixture sources document?', importance: 'high' },
@@ -372,14 +402,14 @@ function plannerQueries(model) {
       { id: 'q3', question: 'Where do fixture sources disagree?', importance: 'medium' }
     ],
     queries: [
-      { perspective: 'official', target: 'Fixture docs', query: fail('fixture deep research official documentation source one'), covers: ['q1'] },
-      { perspective: 'independent', query: fail('fixture deep research independent benchmark comparison source two'), covers: ['q2'] },
-      { perspective: 'academic', query: fail('fixture deep research academic formal evidence source three'), covers: ['q2'] },
-      { perspective: 'counterpoint', query: model === 'deep-partial-model' ? 'fixture deep research counterpoint fail limitation security' : fail('fixture deep research counterpoint limitation security source four'), covers: ['q3'] },
-      { perspective: 'recent', query: fail('fixture deep research recent release notes source five'), covers: ['q3'] },
-      { perspective: 'target', target: 'Fixture reference', query: fail('fixture deep research target reference implementation source six'), covers: ['q1'] },
-      { perspective: 'independent', query: fail('fixture deep research independent measurement methodology source seven'), covers: ['q2'] },
-      { perspective: 'target', target: 'Fixture comparison', query: fail('fixture deep research target alternative comparison source eight'), covers: ['q3'] }
+      { perspective: 'official', target: 'Fixture docs', query: marked(fail('fixture deep research official documentation source one')), covers: ['q1'] },
+      { perspective: 'independent', query: marked(fail('fixture deep research independent benchmark comparison source two')), covers: ['q2'] },
+      { perspective: 'academic', query: marked(fail('fixture deep research academic formal evidence source three')), covers: ['q2'] },
+      { perspective: 'counterpoint', query: marked(model === 'deep-partial-model' ? 'fixture deep research counterpoint fail limitation security' : fail('fixture deep research counterpoint limitation security source four')), covers: ['q3'] },
+      { perspective: 'recent', query: marked(fail('fixture deep research recent release notes source five')), covers: ['q3'] },
+      { perspective: 'target', target: 'Fixture reference', query: marked(fail('fixture deep research target reference implementation source six')), covers: ['q1'] },
+      { perspective: 'independent', query: marked(fail('fixture deep research independent measurement methodology source seven')), covers: ['q2'] },
+      { perspective: 'target', target: 'Fixture comparison', query: marked(fail('fixture deep research target alternative comparison source eight')), covers: ['q3'] }
     ]
   };
 }
@@ -548,6 +578,15 @@ const server = createServer(async (request, response) => {
       return;
     }
     const surface = EGGSEARCH_SURFACES[eggsearchSurface] ?? EGGSEARCH_SURFACES['0.4.5'];
+    if (rpc.method === 'tools/call' && rpc.params.name === 'research_search') {
+      // Integration M019: a marked query is held open, so the browser stop test
+      // can stop the deep run while its perspective fanout is in flight.
+      const held = await researchSearchResult(rpc.params.arguments?.query ?? '', response);
+      if (held === null) return;
+      response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Mcp-Session-Id': 'fixture-session' });
+      response.end(`data: ${JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: held })}\n\n`);
+      return;
+    }
     const result = rpc.method === 'initialize'
       ? { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'eggsearch-fixture', version: surface.version } }
       : rpc.method === 'tools/list'
@@ -557,10 +596,6 @@ const server = createServer(async (request, response) => {
             { id: 'yahoo', status: 'degraded', consecutive_failures: 32, recent_failure_class: 'http', recent_failure_message: 'HTTP 500 from provider fixture.' },
             { id: 'startpage', status: 'healthy', consecutive_failures: 0, recent_failure_class: null, recent_failure_message: null }
           ] } }
-        : rpc.method === 'tools/call' && rpc.params.name === 'research_search'
-          ? (String(rpc.params.arguments.query ?? '').includes('fail')
-            ? { isError: true, content: [{ type: 'text', text: 'fixture perspective failure' }] }
-            : { structuredContent: researchFixture(rpc.params.arguments.query ?? '') })
         : rpc.method === 'tools/call' && rpc.params.name === 'batch_fetch'
           ? (batchFetchCalls.push(rpc.params.arguments.items ?? []), { structuredContent: {
             fetched: Array.isArray(rpc.params.arguments.items) ? rpc.params.arguments.items.length : 0,
@@ -646,7 +681,7 @@ const server = createServer(async (request, response) => {
   }
   if (request.url === '/v1/models' && request.method === 'GET') {
     response.writeHead(200, { 'Content-Type': 'application/json' });
-    const ids = ['fixture-model', 'vision-meta-model', 'text-meta-model', 'slow-model', 'throttle-model', 'markdown-model', 'chart-model', 'chart-bad-model', 'chart-encode-model', 'widget-model', 'widget-form-model', 'widget-bad-model', 'ui-chart-model', 'query-chart-model', 'plugin-model', 'plugin-hostile-model', 'plugin-stream-model', 'plugin-chrome-model', 'plugin-unlisted-model', 'plugin-controls-model', 'tool-loop-model', 'task-model', 'question-model', 'multi-search-model', 'knowledge-brief-model', 'knowledge-brief-empty-model', 'knowledge-brief-live-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-all-fail-model', 'deep-verifier-fail', 'deep-audit-fail-model', 'deep-slow-writer', 'attachment-citation-model', 'attachment-no-text-model', 'file-tool-model', 'file-tool-budget-model', 'file-tool-scope-model', 'file-tool-off-model', 'workspace-tool-model', 'mcp-model', 'mcp-orphan-model', 'mcp-crash-model', 'mcp-slow-model', 'mcp-http-model', 'document-model', 'browser-model', 'browser-private-model', 'browser-credential-model', 'bot-model', 'bot-heavy-model', 'bot-unmetered-model', 'bot-slow-wake-model', 'bot-steps-model', 'agent-lead-model', 'agent-delegation-cycle-model', 'thinking-model', 'search-degraded-model', 'search-empty-model', 'research-worker-weak-model', 'research-worker-failed-model', 'research-worker-prior-evidence-model', 'page-create-model', 'page-tool-model', 'page-tool-flow-model', 'page-refresh-model'];
+    const ids = ['fixture-model', 'vision-meta-model', 'text-meta-model', 'slow-model', 'throttle-model', 'markdown-model', 'chart-model', 'chart-bad-model', 'chart-encode-model', 'widget-model', 'widget-form-model', 'widget-bad-model', 'ui-chart-model', 'query-chart-model', 'plugin-model', 'plugin-hostile-model', 'plugin-stream-model', 'plugin-chrome-model', 'plugin-unlisted-model', 'plugin-controls-model', 'tool-loop-model', 'task-model', 'question-model', 'multi-search-model', 'knowledge-brief-model', 'knowledge-brief-empty-model', 'knowledge-brief-live-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-hold-fanout-model', 'deep-all-fail-model', 'deep-verifier-fail', 'deep-audit-fail-model', 'deep-slow-writer', 'attachment-citation-model', 'attachment-no-text-model', 'file-tool-model', 'file-tool-budget-model', 'file-tool-scope-model', 'file-tool-off-model', 'workspace-tool-model', 'mcp-model', 'mcp-orphan-model', 'mcp-crash-model', 'mcp-slow-model', 'mcp-http-model', 'document-model', 'browser-model', 'browser-private-model', 'browser-credential-model', 'bot-model', 'bot-heavy-model', 'bot-unmetered-model', 'bot-slow-wake-model', 'bot-steps-model', 'agent-lead-model', 'agent-delegation-cycle-model', 'thinking-model', 'search-degraded-model', 'search-empty-model', 'research-worker-weak-model', 'research-worker-failed-model', 'research-worker-prior-evidence-model', 'page-create-model', 'page-tool-model', 'page-tool-flow-model', 'page-refresh-model'];
     response.end(JSON.stringify({
       data: ids.map(id => id === 'thinking-model'
         ? { id, owned_by: 'eggui-e2e', capabilities: { reasoning: { supported: true, effort: ['low', 'high', 'max'] } } }
@@ -682,6 +717,7 @@ const server = createServer(async (request, response) => {
     batchFetchCalls = [];
     webFetchUrls = [];
     searchQueries = [];
+    researchQueries = [];
     fileToolsAdvertised = 0;
     seenToolNames = [];
     response.writeHead(204).end();
@@ -715,6 +751,11 @@ const server = createServer(async (request, response) => {
   if (request.url === '/__test/search-queries') {
     response.writeHead(200, { 'Content-Type': 'application/json' });
     response.end(JSON.stringify(searchQueries));
+    return;
+  }
+  if (request.url === '/__test/research-queries') {
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify(researchQueries));
     return;
   }
   if (request.url === '/__test/web-fetch-urls') {
