@@ -16,6 +16,7 @@
   import Button from '../ui/Button.svelte';
   import BotMemoryProposals from './BotMemoryProposals.svelte';
   import BotMemoryHarness from './BotMemoryHarness.svelte';
+  import BotDemonstrationCapture from './BotDemonstrationCapture.svelte';
 
   type BotMemoryPolicyDraft = Pick<
     BotMemoryPolicy,
@@ -482,6 +483,9 @@
 
       <BotMemoryHarness {bot} />
       <BotMemoryProposals {bot} />
+
+      <!-- Bots M030: turn the bot's last completed run into a playbook draft. -->
+      <BotDemonstrationCapture {bot} />
     </div>
   {/if}
 </section>

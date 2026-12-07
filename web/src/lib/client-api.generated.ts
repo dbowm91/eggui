@@ -725,6 +725,11 @@ export interface EggUIClientAPISharedWireTypes {
   bundle_source: BundleSource;
   capability_policy: CapabilityPolicy;
   capability_policy_entry: CapabilityPolicyEntry;
+  capture_admission_preview: CaptureAdmissionPreview;
+  capture_omission: CaptureOmission;
+  capture_playbook_draft_request: CapturePlaybookDraftRequest;
+  capture_playbook_draft_response: CapturePlaybookDraftResponse;
+  capture_preview: CapturePreview;
   coding_artifact_kind: CodingArtifactKind;
   coding_artifact_part: CodingArtifactPart;
   coding_delegation_settings: CodingDelegationSettings;
@@ -2287,6 +2292,73 @@ export interface CapabilityPolicyEntry {
   granted: boolean;
   mode: string;
   updated_at_ms?: number | null;
+  [k: string]: unknown;
+}
+/**
+ * Bots M030: the deterministic admission outcome for the captured draft.
+ * `evaluated` is false when the capture could not run the admission check.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "CaptureAdmissionPreview".
+ */
+export interface CaptureAdmissionPreview {
+  admitted: boolean;
+  evaluated: boolean;
+  reason: string;
+  [k: string]: unknown;
+}
+/**
+ * Bots M030: one named class of content the capture could not carry. The
+ * draft says what it left out instead of pretending it captured everything.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "CaptureOmission".
+ */
+export interface CaptureOmission {
+  code: string;
+  count: number;
+  [k: string]: unknown;
+}
+/**
+ * Bots M030: the request body that turns one completed run into a playbook
+ * draft. The viewer is the owner root agent that may see the subtree.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "CapturePlaybookDraftRequest".
+ */
+export interface CapturePlaybookDraftRequest {
+  viewer_agent_id: string;
+  [k: string]: unknown;
+}
+/**
+ * Bots M030: the captured draft and its admission outcome. The capture never
+ * promotes the draft; admission stays the only path that can.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "CapturePlaybookDraftResponse".
+ */
+export interface CapturePlaybookDraftResponse {
+  admission: CaptureAdmissionPreview;
+  agent_id: string;
+  draft_id: string;
+  omissions: CaptureOmission[];
+  playbook: AgentPlaybook;
+  preview: CapturePreview;
+  reused: boolean;
+  run_id: string;
+  [k: string]: unknown;
+}
+/**
+ * Bots M030: what the capture saw before the owner reads the draft.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "CapturePreview".
+ */
+export interface CapturePreview {
+  detected_redactions: number;
+  omitted_argument_bytes: number;
+  result_metadata_available: boolean;
+  steps_captured: number;
   [k: string]: unknown;
 }
 /**

@@ -4715,3 +4715,50 @@ pub struct OwnerWorkItemsResponse {
     pub items: Vec<OwnerWorkItem>,
     pub next_cursor: Option<String>,
 }
+
+/// Bots M030: the request body that turns one completed run into a playbook
+/// draft. The viewer is the owner root agent that may see the subtree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CapturePlaybookDraftRequest {
+    pub viewer_agent_id: String,
+}
+
+/// Bots M030: one named class of content the capture could not carry. The
+/// draft says what it left out instead of pretending it captured everything.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CaptureOmission {
+    pub code: String,
+    pub count: i64,
+}
+
+/// Bots M030: the deterministic admission outcome for the captured draft.
+/// `evaluated` is false when the capture could not run the admission check.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CaptureAdmissionPreview {
+    pub evaluated: bool,
+    pub admitted: bool,
+    pub reason: String,
+}
+
+/// Bots M030: what the capture saw before the owner reads the draft.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CapturePreview {
+    pub steps_captured: i64,
+    pub omitted_argument_bytes: i64,
+    pub detected_redactions: i64,
+    pub result_metadata_available: bool,
+}
+
+/// Bots M030: the captured draft and its admission outcome. The capture never
+/// promotes the draft; admission stays the only path that can.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CapturePlaybookDraftResponse {
+    pub run_id: String,
+    pub agent_id: String,
+    pub draft_id: String,
+    pub playbook: AgentPlaybook,
+    pub reused: bool,
+    pub preview: CapturePreview,
+    pub admission: CaptureAdmissionPreview,
+    pub omissions: Vec<CaptureOmission>,
+}

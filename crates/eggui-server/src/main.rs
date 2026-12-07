@@ -61,6 +61,8 @@ mod browser;
 mod client_api_contract;
 mod coding;
 mod deep_research;
+// Bots M030: turn a completed run into a playbook draft.
+mod demonstration_capture;
 #[cfg(feature = "documents")]
 mod documents;
 mod extraction;
@@ -1763,6 +1765,12 @@ fn app(state: AppState) -> Router {
         .route("/api/v1/runs/{id}", get(get_run))
         .route("/api/v1/runs/{id}/events", get(run_events))
         .route("/api/v1/runs/{id}/cancel", post(cancel_run))
+        // Bots M030: capture a completed run as a playbook draft. The capture
+        // never calls a model and never promotes the draft.
+        .route(
+            "/api/v1/runs/{id}/playbook-draft",
+            post(demonstration_capture::capture_run_playbook_draft),
+        )
         .route(
             "/api/v1/scheduled-tasks",
             get(scheduled_tasks::list_tasks).post(scheduled_tasks::create_task),

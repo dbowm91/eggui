@@ -5509,6 +5509,125 @@
       ],
       "type": "object"
     },
+    "CaptureAdmissionPreview": {
+      "description": "Bots M030: the deterministic admission outcome for the captured draft.\n`evaluated` is false when the capture could not run the admission check.",
+      "properties": {
+        "admitted": {
+          "type": "boolean"
+        },
+        "evaluated": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "evaluated",
+        "admitted",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "CaptureOmission": {
+      "description": "Bots M030: one named class of content the capture could not carry. The\ndraft says what it left out instead of pretending it captured everything.",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "count": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "code",
+        "count"
+      ],
+      "type": "object"
+    },
+    "CapturePlaybookDraftRequest": {
+      "description": "Bots M030: the request body that turns one completed run into a playbook\ndraft. The viewer is the owner root agent that may see the subtree.",
+      "properties": {
+        "viewer_agent_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "viewer_agent_id"
+      ],
+      "type": "object"
+    },
+    "CapturePlaybookDraftResponse": {
+      "description": "Bots M030: the captured draft and its admission outcome. The capture never\npromotes the draft; admission stays the only path that can.",
+      "properties": {
+        "admission": {
+          "$ref": "#/$defs/CaptureAdmissionPreview"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "draft_id": {
+          "type": "string"
+        },
+        "omissions": {
+          "items": {
+            "$ref": "#/$defs/CaptureOmission"
+          },
+          "type": "array"
+        },
+        "playbook": {
+          "$ref": "#/$defs/AgentPlaybook"
+        },
+        "preview": {
+          "$ref": "#/$defs/CapturePreview"
+        },
+        "reused": {
+          "type": "boolean"
+        },
+        "run_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "agent_id",
+        "draft_id",
+        "playbook",
+        "reused",
+        "preview",
+        "admission",
+        "omissions"
+      ],
+      "type": "object"
+    },
+    "CapturePreview": {
+      "description": "Bots M030: what the capture saw before the owner reads the draft.",
+      "properties": {
+        "detected_redactions": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "omitted_argument_bytes": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "result_metadata_available": {
+          "type": "boolean"
+        },
+        "steps_captured": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "steps_captured",
+        "omitted_argument_bytes",
+        "detected_redactions",
+        "result_metadata_available"
+      ],
+      "type": "object"
+    },
     "ClientApiInlineTypeCatalog": {
       "description": "Schema root for every anonymous wire shape present in api.ts.",
       "properties": {
@@ -15484,6 +15603,21 @@
     "capability_policy_entry": {
       "$ref": "#/$defs/CapabilityPolicyEntry"
     },
+    "capture_admission_preview": {
+      "$ref": "#/$defs/CaptureAdmissionPreview"
+    },
+    "capture_omission": {
+      "$ref": "#/$defs/CaptureOmission"
+    },
+    "capture_playbook_draft_request": {
+      "$ref": "#/$defs/CapturePlaybookDraftRequest"
+    },
+    "capture_playbook_draft_response": {
+      "$ref": "#/$defs/CapturePlaybookDraftResponse"
+    },
+    "capture_preview": {
+      "$ref": "#/$defs/CapturePreview"
+    },
     "coding_artifact_kind": {
       "$ref": "#/$defs/CodingArtifactKind"
     },
@@ -16402,6 +16536,11 @@
     "set_capability_policy_request",
     "owner_work_item",
     "owner_work_items_response",
+    "capture_playbook_draft_request",
+    "capture_omission",
+    "capture_admission_preview",
+    "capture_preview",
+    "capture_playbook_draft_response",
     "pet_record",
     "conversation_summary",
     "conversation_list_entry",
