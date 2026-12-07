@@ -240,8 +240,10 @@ closed (control schema 1; the account boundary, the bootstrap administrator,
 sessions and login), and H002–H005 follow it in order. Evidence and
 options:
 [research note](research/2026-12-07-hosted-daemon-and-multi-tenant-readiness.md).
-The close-first items outside hosting that have landed are closed:
-[Bots M029](implementation/bots/029-capability-policy-modes.md), [Autonomy A014](implementation/autonomy/014-owner-task-queue.md) and [Bots M030](implementation/bots/030-demonstration-capture.md).
+The three close-first items outside hosting are closed:
+[Bots M029](implementation/bots/029-capability-policy-modes.md),
+[Autonomy A014](implementation/autonomy/014-owner-task-queue.md) and
+[Bots M030](implementation/bots/030-demonstration-capture.md).
 
 ## Active implementation plans
 
