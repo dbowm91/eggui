@@ -18,7 +18,7 @@ struct RouteContract {
 const ROUTE_TABLE: &str = include_str!("../../../schema/client-api-routes.json");
 const APP_SOURCE: &str = include_str!("main.rs");
 
-fn production_routes() -> Vec<(String, String)> {
+pub(crate) fn production_routes() -> Vec<(String, String)> {
     let app_start = APP_SOURCE
         .find("fn app(state: AppState) -> Router {")
         .expect("app route builder exists");
@@ -117,7 +117,7 @@ fn every_production_method_and_path_matches_the_classified_route_table() {
     let actual: BTreeSet<_> = production_routes().into_iter().collect();
     assert_eq!(
         actual.len(),
-        265,
+        269,
         "production route-method pairs must stay explicitly inventoried"
     );
     assert_eq!(expected.len(), table.routes.len());
@@ -134,7 +134,7 @@ fn every_production_method_and_path_matches_the_classified_route_table() {
             .map(|route| route.path.as_str())
             .collect::<std::collections::BTreeSet<_>>()
             .len(),
-        212
+        216
     );
 
     assert!(

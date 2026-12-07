@@ -23,12 +23,14 @@
   import ConfirmDialog from './lib/components/ui/ConfirmDialog.svelte';
   import ToastRegion from './lib/components/ui/ToastRegion.svelte';
   import { AlertCircle } from '@lucide/svelte';
+  import LoginScreen from './lib/components/auth/LoginScreen.svelte';
+  import ForcePasswordChange from './lib/components/auth/ForcePasswordChange.svelte';
 
   const projectRoute = $derived(router.route.name === 'project' ? router.route : null);
   const projectTitle = $derived(
     projectRoute ? app.folders.find(folder => folder.id === projectRoute.folderId)?.name ?? 'Project' : ''
   );
-  const title = $derived(
+  const shellTitle = $derived(
     router.route.name === 'connections'
       ? 'Connections · EggUI'
       : router.route.name === 'settings'
@@ -49,10 +51,14 @@
             ? `${app.currentConversation.title} · EggUI`
             : 'EggUI'
   );
+  // H001: the shell only has a title once the session resolved.
+  const title = $derived(
+    !app.authResolved ? 'EggUI' : !app.session ? 'Sign in · EggUI' : shellTitle
+  );
 
   $effect(() => {
     const route = router.route;
-    if (app.booting || !app.online) return;
+    if (app.booting || !app.online || !app.session) return;
     untrack(() => void app.onRouteChange(route));
   });
 
@@ -67,6 +73,21 @@
   <meta name="description" content="A local-first AI chat workspace." />
 </svelte:head>
 
+{#if !app.authResolved}
+  <p class="auth-wait" role="status">Checking the session…</p>
+{:else if !app.session}
+  <LoginScreen
+    busy={app.authBusy}
+    error={app.authError}
+    onSubmit={(username, password) => void app.signIn(username, password)}
+  />
+{:else if app.session.account.must_change_password}
+  <ForcePasswordChange
+    busy={app.authBusy}
+    error={app.authError}
+    onSubmit={(currentPassword, newPassword) => void app.changePassword(currentPassword, newPassword)}
+  />
+{:else}
 <a class="skip-link" href="#main-content">Skip to content</a>
 
 <div class="app-shell" aria-busy={app.booting ? 'true' : 'false'}>
@@ -120,3 +141,4 @@
 <ToastRegion />
 <MemoryEditor />
 <ConfirmDialog />
+{/if}

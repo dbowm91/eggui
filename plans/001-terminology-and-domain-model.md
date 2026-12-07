@@ -107,6 +107,18 @@ Status: normative terms for planning and implementation.
 - **Host capability**: a client-contract route or message rendering that only a particular host needs. The web host implements all of them. Another host may ignore them and still be a full product client. Plugin iframe sessions, coding preview frames, sprite sheets, favicon and image proxies, and chart and widget fences are host capabilities.
 - **Content part**: one object in a message's `content_json` array, distinguished by `type`. The array remains the stored form. A client preserves a part it does not recognize and does not treat it as assistant text.
 
+## Hosting and accounts
+
+- **Account**: the authentication and ownership boundary for one owner - one username, one password hash, one role, one data root, and one set of conversations, memory, bots, agents and providers. An account is not a team.
+- **Role and permission**: a role is a named set of permissions; a permission is a server-enforced capability key such as `accounts.write` or `bots.use`. The builtin `admin` role holds every permission and the builtin `user` role holds content permissions only; a custom role is a named subset. Unknown permissions fail closed, and permissions are resolved per request.
+- **Session**: a server-side record of one signed-in device. The browser holds an opaque token in an `HttpOnly` cookie; only its hash is stored. A session expires, can be revoked, and rotates on login, password change and role change. It is not a JWT.
+- **Administrator**: an account holding the builtin `admin` role. The first run creates exactly one as `admin`/`admin` with a forced change; a non-loopback listener is refused while that default stands.
+- **Control plane**: the private `control.sqlite3` holding accounts, sessions, roles, global-provider metadata, grants, quotas and audit. It holds identity and administration, never content.
+- **Account data root**: `<data_dir>/accounts/<uuid>/`, holding that account's content database, provider file and content directories. The existing schema lives inside it unchanged.
+- **Tenant**: one account and its data root. Tenant isolation is a directory boundary plus a session-derived account context, not an `account_id` predicate on every table.
+- **Global provider**: a provider connection registered by an administrator in a private server file. Its secret never enters the control database or a response; an account may use it only through a direct or role grant, checked at dispatch.
+- **Hosted daemon**: one supervised `eggui serve` process per data directory, behind a TLS-terminating reverse proxy, cloud load balancer or WAF on an explicitly configured HTTPS public URL. The app ships no TLS listener; a non-loopback bind without an HTTPS public URL and a trusted proxy peer is refused.
+
 ## Run states
 
 `queued` -> `streaming` -> one of `completed`, `cancelled`, `failed`, `interrupted`. `queued` may fail/cancel before first event. No state transition from terminal back to streaming. A new retry creates a new run/branch; a transport EOF without final protocol evidence is `interrupted`, not `completed`.

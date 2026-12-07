@@ -86,6 +86,21 @@ The coding line is delivered on macOS 26 Apple silicon. Coding M001 (own VM runt
 
 [ADR-0029](adrs/ADR-0029-local-frontend-client-contract.md) authorizes a local `/api/v1` client contract so the existing web UI and any later same-machine frontend share one generated surface. Client API M001 freezes the wire types, content parts, and domain/host classification. Client API M002 proves the canonical web UI consumes that schema and that one offline non-browser client can send the existing `Host` and `Origin` headers. The line does not build a TUI, desktop shell, or phone client, and it does not change loopback admission. See the [client-api roadmap](subsystems/client-api-roadmap.md).
 
+## Hosted daemon and accounts (accepted 2026-12-07; H001 ready)
+
+Owner direction on 2026-12-07: a daemon-run stack on a remote server, simple
+enough for one owner to self-host and robust enough to offer publicly, with an
+`admin` bootstrap account, a forced password change, an admin tab for users and
+roles, per-account BYO providers and admin-managed global providers. The
+[hosting roadmap](subsystems/hosting-roadmap.md) drafts H001–H005 and the
+[readiness note](research/2026-12-07-hosted-daemon-and-multi-tenant-readiness.md)
+records the single-tenant evidence and the isolation options.
+[ADR-0042](adrs/ADR-0042-remote-exposure-accounts-and-sessions.md) and
+[ADR-0043](adrs/ADR-0043-tenant-isolation-control-plane-and-per-account-data.md)
+are **accepted** by owner decision on 2026-12-07, and no code exists yet: H001
+is ready and H002–H005 follow it. Acceptance authorizes implementation, not a
+remote bind — the listener still refuses one until H001 and H005 ship.
+
 ## Phase 5 — Future, not pre-authorized
 
 ADR-0029 does not authorize a TUI, a native desktop shell, a phone client, or a non-loopback bind; those remain in this future list. Separate planning is still required for remote or stdio MCP plugins, compare-multiple-model UI, advanced token/context policies, optional semantic/embedding memory, graph memory, voice/TTS, a general multi-agent runtime, a native desktop shell, event-triggered scheduled tasks or webhooks, email/mobile push for task notifications, shared task links, cloud-drive Library connectors, Library sharing or public links, and generated-image capture. ADR-0009 authorizes one bounded regular-search worker per aspect (three per run, ten global) but not a recursive or general agent harness; it amends ADR-0002 for the three regular-search functions. ADR-0008 authorizes only the local read-only memory-search tool and does not authorize embeddings or external memory services. ADR-0010 authorizes only the loopback in-chat chart, widget, and MCP Apps surface delivered above; it does not widen the Eggsearch loop. ADR-0014 authorizes only the three read-only attachment file tools and local document extraction; it does not authorize OCR, embeddings, remote parsing, write access or deep-research attachments. ADR-0015 authorizes only the local scheduled-task scheduler, the `schedule_task`/`notify_owner` tools and local notifications; it does not authorize event triggers, email/push, shared tasks, task attachments/plugins/deep research or arbitrary code execution. ADR-0016 authorizes only the local library over existing attachments; it does not authorize cloud connectors, sharing, folders, OCR, image generation or portable export. ADR-0017 and ADR-0018 authorize only local per-workspace Linux VMs through EggUI's `eggui-vm` helper, CodeGG delegation over ACP v1, the `build_software` tool, generated artifact capture and the workspace manager; they do not authorize Apple `container` compatibility, remote runners, host execution, a host fallback, granular coding tools or a provider proxy. Do not widen the Eggsearch, attachment, task or library surfaces beyond those ADRs while implementing an earlier slice.

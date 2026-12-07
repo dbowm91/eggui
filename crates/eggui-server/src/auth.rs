@@ -1,0 +1,1247 @@
+//! H001 — the account boundary: opaque sessions, the login gate and the
+//! forced first password change.
+//!
+//! The control plane lives in its own database beside the content database
+//! (see the `eggui_control` crate). This module is the HTTP face of it: it
+//! resolves the session cookie, decides whether a route may be reached and
+//! owns the four auth routes.
+//!
+//! The default is closed. A route answers without a session only when it is
+//! named in `PUBLIC_PATHS`; every other route needs a live session. While an
+//! account still has to change its password, only the session read, the
+//! password change and the logout stay reachable.
+
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Json,
+    extract::{ConnectInfo, Extension, FromRequestParts, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use eggui_control::{
+    Account, ControlError, ControlStore, DEFAULT_SESSION_IDLE_MS, DEFAULT_SESSION_TTL_MS,
+    MAX_SESSIONS_PER_ACCOUNT, MIN_PASSWORD_LENGTH, Session, password, token,
+};
+use eggui_core::ApiError;
+use eggui_core::client_api_dtos as client_dto;
+use uuid::Uuid;
+
+/// The name of the session cookie.
+pub const SESSION_COOKIE: &str = "eggui_session";
+
+/// How many failed logins one username and source address may make inside
+/// `LOGIN_FAILURE_WINDOW`.
+pub const LOGIN_FAILURE_LIMIT: usize = 5;
+
+/// The window the failed logins are counted in.
+pub const LOGIN_FAILURE_WINDOW: Duration = Duration::from_secs(15 * 60);
+
+/// The administrator name created on a fresh install.
+pub const BOOTSTRAP_USERNAME: &str = "admin";
+
+/// The administrator password created on a fresh install. It only ever
+/// exists together with the forced change.
+pub const BOOTSTRAP_PASSWORD: &str = "admin";
+
+/// The session is touched at most once a minute, so a busy client does not
+/// write the control database on every request.
+const SESSION_TOUCH_INTERVAL_MS: i64 = 60_000;
+
+/// The paths that answer without a session. Everything else is closed by
+/// default, so a new route stays unreachable until it is named here on
+/// purpose.
+const PUBLIC_PATHS: &[&str] = &[
+    "/api/v1/healthz",
+    "/api/v1/auth/login",
+    "/api/v1/auth/logout",
+];
+
+/// The paths that stay reachable while the account still has to change its
+/// password.
+const SESSION_PATHS: &[&str] = &["/api/v1/auth/me", "/api/v1/auth/password"];
+
+/// What a route needs before it answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthPolicy {
+    /// No session is needed.
+    Public,
+    /// A session is needed, and the route stays reachable while the account
+    /// still has to change its password.
+    Session,
+    /// A session is needed and the route is closed until the account has
+    /// changed its password.
+    SessionAfterChange,
+}
+
+/// The policy of one path.
+pub fn policy_for(path: &str) -> AuthPolicy {
+    if PUBLIC_PATHS.contains(&path) {
+        AuthPolicy::Public
+    } else if SESSION_PATHS.contains(&path) {
+        AuthPolicy::Session
+    } else {
+        AuthPolicy::SessionAfterChange
+    }
+}
+
+/// The account the request belongs to. The middleware inserts it into the
+/// request extensions; a handler reads it with `Extension<AccountContext>`.
+// The account fields are the context the later hosting milestones read; H001
+// only fills them.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct AccountContext {
+    pub account_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub role: String,
+    pub must_change_password: bool,
+    pub session_id: String,
+    pub session_expires_at_ms: i64,
+}
+
+impl AccountContext {
+    /// Whether the account holds the administrator role.
+    #[allow(dead_code)]
+    pub fn is_admin(&self) -> bool {
+        self.role == "admin"
+    }
+}
+
+/// The peer address when the listener provides one. Some adapters do not,
+/// so it is optional and never required to answer a request.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerAddr(pub Option<SocketAddr>);
+
+impl<S> FromRequestParts<S> for PeerAddr
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(PeerAddr(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|info| info.0),
+        ))
+    }
+}
+
+/// The control-plane state the auth routes and the middleware need.
+#[derive(Clone)]
+pub struct AuthState {
+    /// The control database. It never holds content data.
+    pub control: Arc<ControlStore>,
+    /// The failed-login counter.
+    pub limiter: Arc<LoginLimiter>,
+    /// The cookie carries the Secure flag only when the owner says the
+    /// session really is encrypted in transit. A reverse proxy that
+    /// terminates TLS sets it; the server itself never guesses from a
+    /// header it does not trust.
+    pub secure_cookies: bool,
+    /// Whether the gate refuses a request without a session.
+    ///
+    /// The shipped binary always enforces it. The crate's own unit-test build
+    /// does not, because those tests build the whole router and assert on
+    /// route behaviour rather than on the account boundary; the gate itself is
+    /// covered by this module's tests, which turn it on explicitly, and the
+    /// browser suite signs in for real.
+    pub enforce: bool,
+}
+
+impl AuthState {
+    /// Build the auth state around a control store.
+    pub fn new(control: Arc<ControlStore>) -> Self {
+        Self {
+            control,
+            limiter: Arc::new(LoginLimiter::new()),
+            secure_cookies: secure_cookies_from_env(),
+            enforce: !cfg!(test),
+        }
+    }
+}
+
+/// The failed-login counter. It lives in memory on purpose: a restart
+/// clears it, and a restart ends the continuity of every live session
+/// anyway.
+#[derive(Debug, Default)]
+pub struct LoginLimiter {
+    failures: Mutex<HashMap<String, Vec<Instant>>>,
+}
+
+impl LoginLimiter {
+    /// An empty counter.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The counter key. The username is case-folded so a caller cannot buy
+    /// extra attempts by changing the case.
+    fn key(username: &str, source: &str) -> String {
+        format!("{}\u{0}{}", username.trim().to_lowercase(), source)
+    }
+
+    /// The number of failures still inside the window.
+    #[allow(dead_code)]
+    pub fn failure_count(&self, username: &str, source: &str) -> usize {
+        let key = Self::key(username, source);
+        let mut failures = self
+            .failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        failures.retain(|_, stamps| {
+            stamps
+                .iter()
+                .any(|stamp| now.duration_since(*stamp) < LOGIN_FAILURE_WINDOW)
+        });
+        failures.get(&key).map(|stamps| stamps.len()).unwrap_or(0)
+    }
+
+    /// The wait before another attempt is allowed, or `None` when the
+    /// account is not locked.
+    pub fn retry_after(&self, username: &str, source: &str) -> Option<Duration> {
+        let key = Self::key(username, source);
+        let mut failures = self
+            .failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        let stamps = failures.get_mut(&key)?;
+        stamps.retain(|stamp| now.duration_since(*stamp) < LOGIN_FAILURE_WINDOW);
+        if stamps.len() < LOGIN_FAILURE_LIMIT {
+            return None;
+        }
+        let oldest = stamps.first().copied().unwrap_or(now);
+        Some(LOGIN_FAILURE_WINDOW.saturating_sub(now.duration_since(oldest)))
+    }
+
+    /// Record one failed login.
+    pub fn record_failure(&self, username: &str, source: &str) {
+        let key = Self::key(username, source);
+        let mut failures = self
+            .failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        let stamps = failures.entry(key).or_default();
+        stamps.retain(|stamp| now.duration_since(*stamp) < LOGIN_FAILURE_WINDOW);
+        stamps.push(now);
+    }
+
+    /// Forget the failures of one key after a successful login.
+    pub fn reset(&self, username: &str, source: &str) {
+        let key = Self::key(username, source);
+        let mut failures = self
+            .failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        failures.remove(&key);
+    }
+}
+
+/// The session gate. It runs after the host and origin checks and before
+/// every route handler.
+pub async fn require_session(
+    State(state): State<AuthState>,
+    mut request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path().to_owned();
+    if !state.enforce {
+        // The unit-test build runs the routes without an account. The gate is
+        // still exercised by this module's own tests, which enforce it.
+        return next.run(request).await;
+    }
+    if !path.starts_with("/api/") {
+        // The app shell and its assets are public: the login screen has to
+        // load before a session exists.
+        return next.run(request).await;
+    }
+    let policy = policy_for(&path);
+    if policy == AuthPolicy::Public {
+        return next.run(request).await;
+    }
+    let Some(raw_token) = read_session_token(request.headers()) else {
+        return unauthenticated("A valid session is required.");
+    };
+    let hash = token::hash_session_token(&raw_token);
+    let session = match state.control.session_by_token_hash(&hash).await {
+        Ok(Some(session)) => session,
+        Ok(None) => return unauthenticated("A valid session is required."),
+        Err(error) => return control_failure(&error),
+    };
+    let now = eggui_control::now_ms();
+    if session.revoked_at_ms.is_some() {
+        return unauthenticated("This session has been signed out.");
+    }
+    if session.expires_at_ms <= now {
+        return unauthenticated("This session has expired.");
+    }
+    if now.saturating_sub(session.last_seen_at_ms) > DEFAULT_SESSION_IDLE_MS {
+        return unauthenticated("This session has expired.");
+    }
+    let account = match state.control.account_by_id(&session.account_id).await {
+        Ok(Some(account)) => account,
+        Ok(None) => return unauthenticated("A valid session is required."),
+        Err(error) => return control_failure(&error),
+    };
+    if account.state != "active" {
+        return account_disabled("This account is disabled.");
+    }
+    if policy == AuthPolicy::SessionAfterChange && account.must_change_password {
+        return password_change_required(
+            "The password must be changed before this route can be used.",
+        );
+    }
+    touch_session(&state, &session, now).await;
+    request.extensions_mut().insert(AccountContext {
+        account_id: account.id.clone(),
+        username: account.username.clone(),
+        display_name: account.display_name.clone(),
+        role: account.role.clone(),
+        must_change_password: account.must_change_password,
+        session_id: session.id.clone(),
+        session_expires_at_ms: session.expires_at_ms,
+    });
+    next.run(request).await
+}
+
+/// `POST /api/v1/auth/login`
+pub async fn login(
+    State(state): State<AuthState>,
+    PeerAddr(peer): PeerAddr,
+    Json(payload): Json<client_dto::LoginRequest>,
+) -> Response {
+    let username = payload.username.trim().to_owned();
+    let source = source_of(peer);
+    // The lock is checked before the hash comparison, so a locked account
+    // costs nothing and answers the same way for every caller.
+    if let Some(wait) = state.limiter.retry_after(&username, &source) {
+        return rate_limited(wait);
+    }
+    let account = match state.control.account_by_username(&username).await {
+        Ok(account) => account,
+        Err(error) => return control_failure(&error),
+    };
+    let verified = match &account {
+        Some(account) => password::verify_password(&account.password_hash, &payload.password),
+        None => {
+            // An unknown username costs the same as a known one.
+            password::verify_password(password::dummy_hash(), &payload.password);
+            false
+        }
+    };
+    if !verified {
+        state.limiter.record_failure(&username, &source);
+        return invalid_credentials();
+    }
+    let account = match account {
+        Some(account) => account,
+        None => return invalid_credentials(),
+    };
+    if account.state != "active" {
+        return account_disabled("This account is disabled.");
+    }
+    state.limiter.reset(&username, &source);
+    match issue_session(&state, &account).await {
+        Ok(response) => response,
+        Err(error) => control_failure(&error),
+    }
+}
+
+/// `POST /api/v1/auth/logout`. It answers even without a live session, so
+/// a client can always drop its cookie.
+pub async fn logout(State(state): State<AuthState>, headers: HeaderMap) -> Response {
+    let mut revoked = false;
+    if let Some(raw_token) = read_session_token(&headers) {
+        let hash = token::hash_session_token(&raw_token);
+        if let Ok(Some(session)) = state.control.session_by_token_hash(&hash).await
+            && session.revoked_at_ms.is_none()
+            && state
+                .control
+                .revoke_session(&session.id, eggui_control::now_ms())
+                .await
+                .is_ok()
+        {
+            revoked = true;
+        }
+    }
+    let body = client_dto::LogoutResponse { revoked };
+    clear_session_cookie(
+        (StatusCode::OK, Json(body)).into_response(),
+        state.secure_cookies,
+    )
+}
+
+/// `GET /api/v1/auth/me`
+pub async fn me(
+    State(state): State<AuthState>,
+    Extension(context): Extension<AccountContext>,
+) -> Response {
+    let account = match state.control.account_by_id(&context.account_id).await {
+        Ok(Some(account)) => account,
+        Ok(None) => return unauthenticated("A valid session is required."),
+        Err(error) => return control_failure(&error),
+    };
+    (
+        StatusCode::OK,
+        Json(client_dto::AuthSession {
+            account: account_dto(&account),
+            expires_at_ms: context.session_expires_at_ms,
+        }),
+    )
+        .into_response()
+}
+
+/// `POST /api/v1/auth/password`. It changes the password, rotates the
+/// session token and drops every other session of the account.
+pub async fn change_password(
+    State(state): State<AuthState>,
+    PeerAddr(peer): PeerAddr,
+    Extension(context): Extension<AccountContext>,
+    headers: HeaderMap,
+    Json(payload): Json<client_dto::PasswordChangeRequest>,
+) -> Response {
+    if let Err(reason) = validate_new_password(&payload.new_password) {
+        return weak_password(&reason);
+    }
+    let source = source_of(peer);
+    let account = match state.control.account_by_id(&context.account_id).await {
+        Ok(Some(account)) => account,
+        Ok(None) => return unauthenticated("A valid session is required."),
+        Err(error) => return control_failure(&error),
+    };
+    if let Some(wait) = state.limiter.retry_after(&account.username, &source) {
+        return rate_limited(wait);
+    }
+    if !password::verify_password(&account.password_hash, &payload.current_password) {
+        state.limiter.record_failure(&account.username, &source);
+        return invalid_credentials();
+    }
+    let hash = match password::hash_password(&payload.new_password) {
+        Ok(hash) => hash,
+        Err(error) => return control_failure(&error),
+    };
+    let now = eggui_control::now_ms();
+    if let Err(error) = state
+        .control
+        .set_password(&account.id, &hash, false, now)
+        .await
+    {
+        return control_failure(&error);
+    }
+    // The change rotates the session token: every session of the account
+    // goes, and the caller receives a new one.
+    if let Err(error) = state
+        .control
+        .revoke_account_sessions(&account.id, now)
+        .await
+    {
+        return control_failure(&error);
+    }
+    let updated = Account {
+        must_change_password: false,
+        ..account
+    };
+    match issue_session_with_agent(&state, &updated, user_agent(&headers)).await {
+        Ok(response) => response,
+        Err(error) => control_failure(&error),
+    }
+}
+
+/// The rules a new password has to meet.
+pub fn validate_new_password(password: &str) -> Result<(), String> {
+    if password.chars().count() < MIN_PASSWORD_LENGTH {
+        return Err(format!(
+            "The new password must be at least {MIN_PASSWORD_LENGTH} characters."
+        ));
+    }
+    if password == BOOTSTRAP_PASSWORD {
+        return Err("The new password must differ from the default password.".into());
+    }
+    Ok(())
+}
+
+/// What the bootstrap did.
+#[derive(Debug, Clone)]
+pub struct Bootstrap {
+    /// Whether this call created the first account.
+    pub created: bool,
+    /// The administrator name.
+    pub username: String,
+    /// Whether the account still has to change its password.
+    pub must_change_password: bool,
+}
+
+/// Create the first administrator when the control plane holds no account.
+pub async fn bootstrap(control: &ControlStore) -> Result<Bootstrap, ControlError> {
+    let count = control.account_count().await?;
+    if count > 0 {
+        let existing = control.account_by_username(BOOTSTRAP_USERNAME).await?;
+        return Ok(Bootstrap {
+            created: false,
+            username: BOOTSTRAP_USERNAME.to_owned(),
+            must_change_password: existing
+                .as_ref()
+                .is_some_and(|account| account.must_change_password),
+        });
+    }
+    let (plain, must_change_password) =
+        bootstrap_password(std::env::var("EGGUI_BOOTSTRAP_ADMIN_PASSWORD").ok())?;
+    let hash = password::hash_password(&plain)?;
+    let now = eggui_control::now_ms();
+    let account = Account {
+        id: Uuid::new_v4().to_string(),
+        username: BOOTSTRAP_USERNAME.to_owned(),
+        display_name: "Administrator".to_owned(),
+        password_hash: hash,
+        role: "admin".to_owned(),
+        state: "active".to_owned(),
+        must_change_password,
+        created_at_ms: now,
+        updated_at_ms: now,
+        last_login_at_ms: None,
+    };
+    control.insert_account(&account).await?;
+    Ok(Bootstrap {
+        created: true,
+        username: account.username,
+        must_change_password,
+    })
+}
+
+/// The bootstrap password. The default one only ever exists together with
+/// the forced change. An owner who sets a password at deploy time already
+/// owns it, so it does not force a second change.
+fn bootstrap_password(override_password: Option<String>) -> Result<(String, bool), ControlError> {
+    match override_password {
+        Some(value) if !value.trim().is_empty() => {
+            let plain = value.trim().to_owned();
+            if plain.chars().count() < MIN_PASSWORD_LENGTH {
+                return Err(ControlError(
+                    "The bootstrap administrator password must be at least 12 characters.".into(),
+                ));
+            }
+            Ok((plain, false))
+        }
+        _ => Ok((BOOTSTRAP_PASSWORD.to_owned(), true)),
+    }
+}
+
+/// A remote listener refuses to start while the default password stands.
+pub fn ensure_bind_allowed(bind: SocketAddr, must_change_password: bool) -> Result<(), String> {
+    if !bind.ip().is_loopback() && must_change_password {
+        return Err(
+            "the default administrator password is still in place; change it before the server listens on a non-loopback address"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// The source address a failed login is counted against.
+fn source_of(peer: Option<SocketAddr>) -> String {
+    peer.map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+/// The user agent a session records.
+fn user_agent(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.chars().take(255).collect())
+}
+
+/// Create a session for an account and answer with the session cookie.
+async fn issue_session(state: &AuthState, account: &Account) -> Result<Response, ControlError> {
+    issue_session_with_agent(state, account, None).await
+}
+
+/// Create a session for an account and answer with the session cookie.
+async fn issue_session_with_agent(
+    state: &AuthState,
+    account: &Account,
+    agent: Option<String>,
+) -> Result<Response, ControlError> {
+    let now = eggui_control::now_ms();
+    let raw_token = token::generate_session_token();
+    let session = Session {
+        id: Uuid::new_v4().to_string(),
+        account_id: account.id.clone(),
+        token_hash: token::hash_session_token(&raw_token),
+        created_at_ms: now,
+        last_seen_at_ms: now,
+        expires_at_ms: now + DEFAULT_SESSION_TTL_MS,
+        revoked_at_ms: None,
+        user_agent: agent,
+        source_addr: None,
+    };
+    state.control.insert_session(&session).await?;
+    // The per-account cap evicts the oldest sessions.
+    let live = state.control.active_session_count(&account.id).await?;
+    let cap = MAX_SESSIONS_PER_ACCOUNT as i64;
+    if live > cap {
+        let excess = (live - cap) as usize;
+        let oldest = state
+            .control
+            .oldest_live_sessions(&account.id, excess)
+            .await?;
+        for stale in oldest {
+            state.control.revoke_session(&stale.id, now).await?;
+        }
+    }
+    state.control.touch_last_login(&account.id, now).await?;
+    let body = client_dto::AuthSession {
+        account: account_dto(account),
+        expires_at_ms: session.expires_at_ms,
+    };
+    Ok(set_session_cookie(
+        (StatusCode::OK, Json(body)).into_response(),
+        &raw_token,
+        state.secure_cookies,
+    ))
+}
+
+/// Record that a session was seen.
+async fn touch_session(state: &AuthState, session: &Session, now: i64) {
+    if now.saturating_sub(session.last_seen_at_ms) < SESSION_TOUCH_INTERVAL_MS {
+        return;
+    }
+    let _ = state
+        .control
+        .touch_session(&session.id, now, now + DEFAULT_SESSION_TTL_MS)
+        .await;
+}
+
+/// The account as the client sees it.
+fn account_dto(account: &Account) -> client_dto::AuthAccount {
+    client_dto::AuthAccount {
+        id: account.id.clone(),
+        username: account.username.clone(),
+        display_name: account.display_name.clone(),
+        role: account.role.clone(),
+        must_change_password: account.must_change_password,
+    }
+}
+
+/// Read the session token from the cookie header.
+pub fn read_session_token(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        let part = part.trim();
+        let Some((name, value)) = part.split_once('=') else {
+            continue;
+        };
+        if name.trim() == SESSION_COOKIE {
+            let value = value.trim().trim_matches('"');
+            if !value.is_empty() {
+                return Some(value.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// The session cookie. It is HttpOnly, SameSite=Lax and Path=/, and it
+/// carries the Secure flag only when the session really is encrypted.
+fn session_cookie(value: &str, max_age_seconds: i64, secure: bool) -> Option<HeaderValue> {
+    let mut cookie = format!(
+        "{SESSION_COOKIE}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age_seconds}"
+    );
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    HeaderValue::from_str(&cookie).ok()
+}
+
+/// Answer with the session cookie set.
+fn set_session_cookie(mut response: Response, raw_token: &str, secure: bool) -> Response {
+    let max_age = (DEFAULT_SESSION_TTL_MS / 1000).max(0);
+    if let Some(value) = session_cookie(raw_token, max_age, secure) {
+        response.headers_mut().append(header::SET_COOKIE, value);
+    }
+    response
+}
+
+/// Answer with the session cookie cleared.
+fn clear_session_cookie(mut response: Response, secure: bool) -> Response {
+    if let Some(value) = session_cookie("", 0, secure) {
+        response.headers_mut().append(header::SET_COOKIE, value);
+    }
+    response
+}
+
+/// Whether the session cookie carries the Secure flag.
+fn secure_cookies_from_env() -> bool {
+    std::env::var("EGGUI_SECURE_COOKIES")
+        .ok()
+        .is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
+/// The versioned error body the client reads.
+fn error_response(status: StatusCode, code: &str, message: &str) -> Response {
+    (status, Json(ApiError::new(code, message))).into_response()
+}
+
+/// No session, or a session that is not usable any more.
+fn unauthenticated(message: &str) -> Response {
+    error_response(StatusCode::UNAUTHORIZED, "unauthenticated", message)
+}
+
+/// The username or the password was wrong. The same answer is returned for
+/// an unknown username.
+fn invalid_credentials() -> Response {
+    error_response(
+        StatusCode::UNAUTHORIZED,
+        "invalid_credentials",
+        "The username or the password is wrong.",
+    )
+}
+
+/// The account exists but is disabled.
+fn account_disabled(message: &str) -> Response {
+    error_response(StatusCode::FORBIDDEN, "account_disabled", message)
+}
+
+/// The account still has to change its password.
+fn password_change_required(message: &str) -> Response {
+    error_response(StatusCode::FORBIDDEN, "password_change_required", message)
+}
+
+/// The new password does not meet the rules.
+fn weak_password(message: &str) -> Response {
+    error_response(StatusCode::BAD_REQUEST, "weak_password", message)
+}
+
+/// Too many failed logins.
+fn rate_limited(wait: Duration) -> Response {
+    let mut error = ApiError::new(
+        "rate_limited",
+        "Too many failed logins. Try again in a moment.",
+    );
+    error.retry_after_ms = Some(wait.as_millis() as u64);
+    (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response()
+}
+
+/// The control plane could not answer.
+fn control_failure(error: &ControlError) -> Response {
+    tracing::error!(error = %error, "the control plane could not answer");
+    error_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "control_plane_error",
+        "The control plane could not answer.",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use axum::{
+        Router,
+        body::Body,
+        http::Request,
+        routing::{get, post},
+    };
+    use eggui_control::ControlStore;
+    use tower::ServiceExt;
+
+    async fn control() -> (ControlStore, tempfile::TempDir) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ControlStore::open(directory.path().join("control.sqlite3"))
+            .await
+            .unwrap();
+        (store, directory)
+    }
+
+    fn router(state: AuthState) -> Router {
+        Router::new()
+            .route("/api/v1/healthz", get(|| async { StatusCode::OK }))
+            .route("/api/v1/auth/login", post(login))
+            .route("/api/v1/auth/logout", post(logout))
+            .route("/api/v1/auth/me", get(me))
+            .route("/api/v1/auth/password", post(change_password))
+            .route("/api/v1/conversations", get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                require_session,
+            ))
+            .with_state(state)
+    }
+
+    async fn state() -> (AuthState, ControlStore, tempfile::TempDir) {
+        let (store, directory) = control().await;
+        // The gate is what these tests are about, so it runs even though the
+        // crate's unit-test build leaves it off for the route tests.
+        let state = AuthState {
+            enforce: true,
+            ..AuthState::new(Arc::new(store.clone()))
+        };
+        (state, store, directory)
+    }
+
+    fn request(
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        cookie: Option<&str>,
+    ) -> Request<Body> {
+        let mut builder = Request::builder().method(method).uri(path);
+        if let Some(cookie) = cookie {
+            builder = builder.header(header::COOKIE, cookie);
+        }
+        match body {
+            Some(body) => builder
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_owned()))
+                .unwrap(),
+            None => builder.body(Body::empty()).unwrap(),
+        }
+    }
+
+    async fn body_json(response: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+    }
+
+    async fn login_call(
+        router: &Router,
+        username: &str,
+        password: &str,
+    ) -> axum::response::Response {
+        let body = serde_json::json!({ "username": username, "password": password }).to_string();
+        router
+            .clone()
+            .oneshot(request("POST", "/api/v1/auth/login", Some(&body), None))
+            .await
+            .unwrap()
+    }
+
+    fn session_cookie_of(response: &axum::response::Response) -> Option<String> {
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .find_map(|value| {
+                value.strip_prefix(SESSION_COOKIE).and_then(|rest| {
+                    rest.split(';')
+                        .next()
+                        .map(|token| token.trim_start_matches('=').to_owned())
+                })
+            })
+    }
+
+    #[test]
+    fn the_public_paths_are_the_only_ones_without_a_session() {
+        assert_eq!(policy_for("/api/v1/healthz"), AuthPolicy::Public);
+        assert_eq!(policy_for("/api/v1/auth/login"), AuthPolicy::Public);
+        assert_eq!(policy_for("/api/v1/auth/logout"), AuthPolicy::Public);
+        assert_eq!(policy_for("/api/v1/auth/me"), AuthPolicy::Session);
+        assert_eq!(policy_for("/api/v1/auth/password"), AuthPolicy::Session);
+        assert_eq!(
+            policy_for("/api/v1/conversations"),
+            AuthPolicy::SessionAfterChange
+        );
+    }
+
+    #[test]
+    fn the_login_counter_locks_after_five_failures_and_ignores_the_case() {
+        let limiter = LoginLimiter::new();
+        for _ in 0..LOGIN_FAILURE_LIMIT {
+            assert!(limiter.retry_after("admin", "127.0.0.1").is_none());
+            limiter.record_failure("admin", "127.0.0.1");
+        }
+        let wait = limiter.retry_after("admin", "127.0.0.1").unwrap();
+        assert!(wait <= LOGIN_FAILURE_WINDOW);
+        assert!(limiter.retry_after("ADMIN", "127.0.0.1").is_some());
+        assert!(limiter.retry_after("admin", "127.0.0.2").is_none());
+    }
+
+    #[test]
+    fn a_successful_login_clears_the_counter() {
+        let limiter = LoginLimiter::new();
+        limiter.record_failure("admin", "127.0.0.1");
+        limiter.reset("admin", "127.0.0.1");
+        assert_eq!(limiter.failure_count("admin", "127.0.0.1"), 0);
+        assert!(limiter.retry_after("admin", "127.0.0.1").is_none());
+    }
+
+    #[test]
+    fn a_new_password_needs_twelve_characters_and_a_new_value() {
+        assert!(validate_new_password("short").is_err());
+        assert!(validate_new_password("elevenchars").is_err());
+        assert!(validate_new_password("twelvechars!").is_ok());
+        assert!(validate_new_password(BOOTSTRAP_PASSWORD).is_err());
+    }
+
+    #[test]
+    fn the_session_cookie_round_trips_and_is_hardened() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            "other=1; eggui_session=abc123; more=2".parse().unwrap(),
+        );
+        assert_eq!(read_session_token(&headers).as_deref(), Some("abc123"));
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, "other=1".parse().unwrap());
+        assert!(read_session_token(&headers).is_none());
+        let cookie = session_cookie("abc123", 60, false)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(cookie.contains("HttpOnly"));
+        assert!(cookie.contains("SameSite=Lax"));
+        assert!(cookie.contains("Path=/"));
+        assert!(!cookie.contains("Secure"));
+        let secure = session_cookie("abc123", 60, true)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(secure.contains("Secure"));
+    }
+
+    #[test]
+    fn a_remote_bind_is_refused_while_the_default_password_stands() {
+        let loopback: SocketAddr = "127.0.0.1:4173".parse().unwrap();
+        let remote: SocketAddr = "203.0.113.10:4173".parse().unwrap();
+        assert!(ensure_bind_allowed(loopback, true).is_ok());
+        assert!(ensure_bind_allowed(remote, true).is_err());
+        assert!(ensure_bind_allowed(remote, false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_bootstrap_creates_the_admin_with_the_forced_change() {
+        let (store, _directory) = control().await;
+        let outcome = bootstrap(&store).await.unwrap();
+        assert!(outcome.created);
+        assert!(outcome.must_change_password);
+        let account = store
+            .account_by_username(BOOTSTRAP_USERNAME)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(account.role, "admin");
+        assert!(account.must_change_password);
+        // A second bootstrap never touches the account again.
+        let again = bootstrap(&store).await.unwrap();
+        assert!(!again.created);
+        assert!(again.must_change_password);
+    }
+
+    #[tokio::test]
+    async fn a_protected_route_needs_a_session() {
+        let (state, _store, _directory) = state().await;
+        let router = router(state);
+        let response = router
+            .clone()
+            .oneshot(request("GET", "/api/v1/conversations", None, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = body_json(response).await;
+        assert_eq!(body["code"], "unauthenticated");
+    }
+
+    #[tokio::test]
+    async fn the_health_route_stays_public() {
+        let (state, _store, _directory) = state().await;
+        let router = router(state);
+        let response = router
+            .clone()
+            .oneshot(request("GET", "/api/v1/healthz", None, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_password_and_an_unknown_user_answer_the_same() {
+        let (state, store, _directory) = state().await;
+        bootstrap(&store).await.unwrap();
+        let router = router(state);
+        let wrong = login_call(&router, BOOTSTRAP_USERNAME, "wrong").await;
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+        let unknown = login_call(&router, "nobody", "wrong").await;
+        assert_eq!(unknown.status(), StatusCode::UNAUTHORIZED);
+        let wrong_body = body_json(wrong).await;
+        let unknown_body = body_json(unknown).await;
+        assert_eq!(wrong_body["code"], "invalid_credentials");
+        assert_eq!(unknown_body["code"], "invalid_credentials");
+        assert_eq!(wrong_body["message"], unknown_body["message"]);
+    }
+
+    #[tokio::test]
+    async fn six_failed_logins_are_rate_limited() {
+        let (state, store, _directory) = state().await;
+        bootstrap(&store).await.unwrap();
+        let router = router(state);
+        for _ in 0..LOGIN_FAILURE_LIMIT {
+            let response = login_call(&router, BOOTSTRAP_USERNAME, "wrong").await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let locked = login_call(&router, BOOTSTRAP_USERNAME, "wrong").await;
+        assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body = body_json(locked).await;
+        assert_eq!(body["code"], "rate_limited");
+        assert!(body["retry_after_ms"].as_u64().unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn the_default_login_cannot_reach_a_protected_route_until_the_password_changes() {
+        let (state, store, _directory) = state().await;
+        bootstrap(&store).await.unwrap();
+        let router = router(state);
+        let response = login_call(&router, BOOTSTRAP_USERNAME, BOOTSTRAP_PASSWORD).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = session_cookie_of(&response).expect("the login sets the session cookie");
+        let body = body_json(response).await;
+        assert_eq!(body["account"]["must_change_password"], true);
+        let blocked = router
+            .clone()
+            .oneshot(request(
+                "GET",
+                "/api/v1/conversations",
+                None,
+                Some(&format!("{SESSION_COOKIE}={cookie}")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+        assert_eq!(body_json(blocked).await["code"], "password_change_required");
+    }
+
+    #[tokio::test]
+    async fn a_changed_password_rotates_the_session_and_opens_the_routes() {
+        let (state, store, _directory) = state().await;
+        bootstrap(&store).await.unwrap();
+        let router = router(state);
+        let response = login_call(&router, BOOTSTRAP_USERNAME, BOOTSTRAP_PASSWORD).await;
+        let first = session_cookie_of(&response).expect("the login sets the session cookie");
+        let change = serde_json::json!({
+            "current_password": BOOTSTRAP_PASSWORD,
+            "new_password": "a-much-better-password"
+        })
+        .to_string();
+        let changed = router
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/v1/auth/password",
+                Some(&change),
+                Some(&format!("{SESSION_COOKIE}={first}")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(changed.status(), StatusCode::OK);
+        let second = session_cookie_of(&changed).expect("the change rotates the session cookie");
+        assert_ne!(first, second);
+        let body = body_json(changed).await;
+        assert_eq!(body["account"]["must_change_password"], false);
+        // The old session is gone.
+        let stale = router
+            .clone()
+            .oneshot(request(
+                "GET",
+                "/api/v1/conversations",
+                None,
+                Some(&format!("{SESSION_COOKIE}={first}")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::UNAUTHORIZED);
+        // The new one works.
+        let fresh = router
+            .clone()
+            .oneshot(request(
+                "GET",
+                "/api/v1/conversations",
+                None,
+                Some(&format!("{SESSION_COOKIE}={second}")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(fresh.status(), StatusCode::OK);
+        let me = router
+            .clone()
+            .oneshot(request(
+                "GET",
+                "/api/v1/auth/me",
+                None,
+                Some(&format!("{SESSION_COOKIE}={second}")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(me.status(), StatusCode::OK);
+        assert_eq!(body_json(me).await["account"]["username"], "admin");
+    }
+
+    #[tokio::test]
+    async fn a_weak_password_is_refused() {
+        let (state, store, _directory) = state().await;
+        bootstrap(&store).await.unwrap();
+        let router = router(state);
+        let response = login_call(&router, BOOTSTRAP_USERNAME, BOOTSTRAP_PASSWORD).await;
+        let cookie = session_cookie_of(&response).expect("the login sets the session cookie");
+        let change = serde_json::json!({
+            "current_password": BOOTSTRAP_PASSWORD,
+            "new_password": "short"
+        })
+        .to_string();
+        let refused = router
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/v1/auth/password",
+                Some(&change),
+                Some(&format!("{SESSION_COOKIE}={cookie}")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(refused).await["code"], "weak_password");
+    }
+
+    /// A concrete path for a route pattern. The parameters are filled with a
+    /// placeholder so the route matches and the middleware runs.
+    fn concrete_path(path: &str) -> String {
+        let mut concrete = String::new();
+        let mut rest = path;
+        while let Some(start) = rest.find('{') {
+            concrete.push_str(&rest[..start]);
+            let Some(end) = rest[start..].find('}') else {
+                concrete.push_str(&rest[start..]);
+                return concrete;
+            };
+            concrete.push_str("test-id");
+            rest = &rest[start + end + 1..];
+        }
+        concrete.push_str(rest);
+        concrete
+    }
+
+    /// The route inventory is the gate: every route the server publishes
+    /// answers `unauthenticated` without a session, and the only routes
+    /// that do not are the ones named in `PUBLIC_PATHS`.
+    #[tokio::test]
+    async fn every_route_without_a_session_is_closed() {
+        let directory = tempfile::tempdir().unwrap();
+        let providers =
+            eggui_integrations::ProviderManager::open(directory.path().join("providers.toml"))
+                .await
+                .unwrap();
+        let store = eggui_store::Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let mut state = crate::AppState::new("127.0.0.1:1", providers, store);
+        // The gate is what this test is about, so it runs even though the
+        // crate's unit-test build leaves it off for the route tests.
+        state.auth.enforce = true;
+        let router = crate::app(state);
+        let routes = crate::client_api_contract::production_routes();
+        let mut closed = 0usize;
+        for (method, path) in &routes {
+            let path = path.as_str();
+            if PUBLIC_PATHS.contains(&path) {
+                continue;
+            }
+            let request = Request::builder()
+                .method(method.as_str())
+                .uri(concrete_path(path))
+                .header(header::HOST, "127.0.0.1:1")
+                .header(header::ORIGIN, "http://127.0.0.1:1")
+                .body(Body::empty())
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {path} answered without a session"
+            );
+            let body = body_json(response).await;
+            assert_eq!(body["code"], "unauthenticated", "{method} {path}");
+            closed += 1;
+        }
+        assert_eq!(closed, routes.len() - PUBLIC_PATHS.len());
+    }
+
+    /// The public routes answer without a session, and the login route never
+    /// answers with `unauthenticated`.
+    #[tokio::test]
+    async fn the_public_routes_answer_without_a_session() {
+        let (state, store, _directory) = state().await;
+        bootstrap(&store).await.unwrap();
+        let router = router(state);
+        let health = router
+            .clone()
+            .oneshot(request("GET", "/api/v1/healthz", None, None))
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        let out = router
+            .clone()
+            .oneshot(request("POST", "/api/v1/auth/logout", None, None))
+            .await
+            .unwrap();
+        assert_eq!(out.status(), StatusCode::OK);
+        assert_eq!(body_json(out).await["revoked"], false);
+        let attempt = login_call(&router, BOOTSTRAP_USERNAME, "wrong").await;
+        assert_eq!(attempt.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(body_json(attempt).await["code"], "invalid_credentials");
+    }
+
+    #[tokio::test]
+    async fn a_logout_revokes_the_session_and_clears_the_cookie() {
+        let (state, store, _directory) = state().await;
+        bootstrap(&store).await.unwrap();
+        let router = router(state);
+        let response = login_call(&router, BOOTSTRAP_USERNAME, BOOTSTRAP_PASSWORD).await;
+        let cookie = session_cookie_of(&response).expect("the login sets the session cookie");
+        let out = router
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/v1/auth/logout",
+                None,
+                Some(&format!("{SESSION_COOKIE}={cookie}")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out.status(), StatusCode::OK);
+        assert_eq!(body_json(out).await["revoked"], true);
+        let after = router
+            .clone()
+            .oneshot(request(
+                "GET",
+                "/api/v1/auth/me",
+                None,
+                Some(&format!("{SESSION_COOKIE}={cookie}")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(after.status(), StatusCode::UNAUTHORIZED);
+    }
+}

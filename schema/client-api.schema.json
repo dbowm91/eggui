@@ -3310,6 +3310,51 @@
       ],
       "type": "object"
     },
+    "AuthAccount": {
+      "description": "H001: the authenticated account as the client sees it. The password hash\nand the session token never appear in a response body.",
+      "properties": {
+        "display_name": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "must_change_password": {
+          "type": "boolean"
+        },
+        "role": {
+          "type": "string"
+        },
+        "username": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "username",
+        "display_name",
+        "role",
+        "must_change_password"
+      ],
+      "type": "object"
+    },
+    "AuthSession": {
+      "description": "H001: the session that a login, a \"me\" read or a password change returns.",
+      "properties": {
+        "account": {
+          "$ref": "#/$defs/AuthAccount"
+        },
+        "expires_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "account",
+        "expires_at_ms"
+      ],
+      "type": "object"
+    },
     "BlackboardEntryRecord": {
       "properties": {
         "author_agent_id": {
@@ -8355,6 +8400,34 @@
       ],
       "type": "object"
     },
+    "LoginRequest": {
+      "description": "H001: the login form payload.",
+      "properties": {
+        "password": {
+          "type": "string"
+        },
+        "username": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "username",
+        "password"
+      ],
+      "type": "object"
+    },
+    "LogoutResponse": {
+      "description": "H001: the logout result. \"revoked\" is false when the caller had no live\nsession to revoke.",
+      "properties": {
+        "revoked": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "revoked"
+      ],
+      "type": "object"
+    },
     "McpPayload": {
       "properties": {
         "available": {
@@ -11751,6 +11824,22 @@
       ],
       "type": "object"
     },
+    "PasswordChangeRequest": {
+      "description": "H001: the forced and voluntary password change payload.",
+      "properties": {
+        "current_password": {
+          "type": "string"
+        },
+        "new_password": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "current_password",
+        "new_password"
+      ],
+      "type": "object"
+    },
     "PatchBotMemoryHarness": {
       "additionalProperties": false,
       "properties": {
@@ -15020,6 +15109,12 @@
     "attachment_storage": {
       "$ref": "#/$defs/AttachmentStorage"
     },
+    "auth_account": {
+      "$ref": "#/$defs/AuthAccount"
+    },
+    "auth_session": {
+      "$ref": "#/$defs/AuthSession"
+    },
     "blackboard_entry_record": {
       "$ref": "#/$defs/BlackboardEntryRecord"
     },
@@ -15317,6 +15412,12 @@
     "library_trash_result": {
       "$ref": "#/$defs/LibraryTrashResult"
     },
+    "login_request": {
+      "$ref": "#/$defs/LoginRequest"
+    },
+    "logout_response": {
+      "$ref": "#/$defs/LogoutResponse"
+    },
     "mcp_payload": {
       "$ref": "#/$defs/McpPayload"
     },
@@ -15541,6 +15642,9 @@
     },
     "page_summary": {
       "$ref": "#/$defs/PageSummary"
+    },
+    "password_change_request": {
+      "$ref": "#/$defs/PasswordChangeRequest"
     },
     "patch_bot_memory_harness": {
       "$ref": "#/$defs/PatchBotMemoryHarness"
@@ -16021,6 +16125,11 @@
     "update_page_input",
     "restore_page_revision_input",
     "attach_page_asset_input",
+    "auth_account",
+    "auth_session",
+    "login_request",
+    "password_change_request",
+    "logout_response",
     "pet_record",
     "conversation_summary",
     "conversation_list_entry",

@@ -13,6 +13,7 @@
     LayoutList,
     Library,
     LoaderCircle,
+    LogOut,
     MoreHorizontal,
     Pencil,
     Pin,
@@ -44,6 +45,11 @@
   import BotSidebarRow from '../bots/BotSidebarRow.svelte';
 
   let { scope = 'sidebar' }: { scope?: string } = $props();
+
+  // H001: the owner menu names the signed-in account.
+  const accountName = $derived(app.session?.account.display_name ?? 'You');
+  const accountUsername = $derived(app.session?.account.username ?? '');
+  const accountInitial = $derived(accountName.slice(0, 1).toUpperCase() || 'Y');
 
   let folderInputOpen = $state(false);
   let folderName = $state('');
@@ -582,10 +588,10 @@
         </DropdownMenu.Trigger>
         <DropdownMenu.ContentStatic class="menu-content menu-content--static profile-menu">
           <div class="profile-menu-head">
-            <span class="profile-avatar profile-avatar--large" aria-hidden="true">Y</span>
+            <span class="profile-avatar profile-avatar--large" aria-hidden="true">{accountInitial}</span>
             <span>
-              <strong>You</strong>
-              <small>Personal workspace</small>
+              <strong>{accountName}</strong>
+              <small>{accountUsername || 'Personal workspace'}</small>
             </span>
           </div>
           <DropdownMenu.Separator class="menu-separator" />
@@ -607,6 +613,16 @@
             {#if app.codingWorkspaceLiveCount > 0}
               <span class="menu-meta">{app.codingWorkspaceLiveCount}</span>
             {/if}
+          </DropdownMenu.Item>
+          <DropdownMenu.Separator class="menu-separator" />
+          <DropdownMenu.Item
+            class="menu-item"
+            onclick={() => {
+              app.closeSidebar();
+              void app.signOut();
+            }}
+          >
+            <LogOut class="icon-sm" aria-hidden="true" /> Sign out
           </DropdownMenu.Item>
         </DropdownMenu.ContentStatic>
       </DropdownMenu.Root>

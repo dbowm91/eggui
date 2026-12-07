@@ -684,6 +684,8 @@ export interface EggUIClientAPISharedWireTypes {
   attachment_meta: AttachmentMeta;
   attachment_source: AttachmentSource;
   attachment_storage: AttachmentStorage;
+  auth_account: AuthAccount;
+  auth_session: AuthSession;
   blackboard_entry_record: BlackboardEntryRecord;
   bot_capability_summary: BotCapabilitySummary;
   bot_check: BotCheck;
@@ -783,6 +785,8 @@ export interface EggUIClientAPISharedWireTypes {
   library_query: LibraryQuery;
   library_storage: LibraryStorage;
   library_trash_result: LibraryTrashResult;
+  login_request: LoginRequest;
+  logout_response: LogoutResponse;
   mcp_payload: McpPayload;
   mcp_review: McpReview;
   mcp_review_tool: McpReviewTool;
@@ -858,6 +862,7 @@ export interface EggUIClientAPISharedWireTypes {
   page_schedule_result: PageScheduleResult;
   page_source: PageSource;
   page_summary: PageSummary;
+  password_change_request: PasswordChangeRequest;
   patch_bot_memory_harness: PatchBotMemoryHarness;
   patch_conversation: PatchConversation;
   pending_question: PendingQuestion;
@@ -1673,6 +1678,32 @@ export interface AttachmentStorage {
   limit_objects: number;
   objects: number;
   oldest_ms: number | null;
+  [k: string]: unknown;
+}
+/**
+ * H001: the authenticated account as the client sees it. The password hash
+ * and the session token never appear in a response body.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "AuthAccount".
+ */
+export interface AuthAccount {
+  display_name: string;
+  id: string;
+  must_change_password: boolean;
+  role: string;
+  username: string;
+  [k: string]: unknown;
+}
+/**
+ * H001: the session that a login, a "me" read or a password change returns.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "AuthSession".
+ */
+export interface AuthSession {
+  account: AuthAccount;
+  expires_at_ms: number;
   [k: string]: unknown;
 }
 /**
@@ -3779,6 +3810,28 @@ export interface LibraryTrashResult {
   [k: string]: unknown;
 }
 /**
+ * H001: the login form payload.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "LoginRequest".
+ */
+export interface LoginRequest {
+  password: string;
+  username: string;
+  [k: string]: unknown;
+}
+/**
+ * H001: the logout result. "revoked" is false when the caller had no live
+ * session to revoke.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "LogoutResponse".
+ */
+export interface LogoutResponse {
+  revoked: boolean;
+  [k: string]: unknown;
+}
+/**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "McpPayload".
  */
@@ -4601,6 +4654,17 @@ export interface PageSource {
   label: string | null;
   page_id: string;
   ref: string;
+  [k: string]: unknown;
+}
+/**
+ * H001: the forced and voluntary password change payload.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "PasswordChangeRequest".
+ */
+export interface PasswordChangeRequest {
+  current_password: string;
+  new_password: string;
   [k: string]: unknown;
 }
 /**

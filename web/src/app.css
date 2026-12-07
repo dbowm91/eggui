@@ -8336,3 +8336,13 @@ textarea.widget-input {
 .pet-picker-note--error {
   color: var(--danger);
 }
+
+/* H001: the boot guard waits for the session before the shell renders. */
+.auth-wait {
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+  margin: 0;
+  color: var(--muted);
+  background: var(--bg);
+}

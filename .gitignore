@@ -7,3 +7,6 @@
 /web/test-results
 /web/playwright-report
 /web/target
+
+# H001: the e2e session store.
+/web/e2e/.auth

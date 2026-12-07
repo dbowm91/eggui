@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 axum.workspace = true
+eggui-control = { path = "../eggui-control" }
 eggui-core = { path = "../eggui-core" }
 eggui-integrations = { path = "../eggui-integrations" }
 eggui-store = { path = "../eggui-store" }

@@ -1,5 +1,13 @@
 import { tick } from 'svelte';
 import {
+  changePassword as changePasswordApi,
+  fetchSession,
+  login as loginApi,
+  logout as logoutApi,
+  type AuthFailure
+} from './auth-client';
+import type { AuthSession } from './client-api.generated';
+import {
   checkConnection,
   codingRuntime as fetchCodingRuntime,
   codingRuntimeSetup,
@@ -396,6 +404,12 @@ class AppState {
   online = $state(false);
   booting = $state(true);
   bootError = $state('');
+  /// H001: the account boundary. The session resolves before any content is
+  /// loaded, so the shell never renders for a signed-out client.
+  session = $state<AuthSession | null>(null);
+  authResolved = $state(false);
+  authBusy = $state(false);
+  authError = $state<AuthFailure | null>(null);
 
   connections = $state<Connection[]>([]);
   modelsByConnection = $state<Record<string, Model[]>>({});
@@ -1140,6 +1154,78 @@ class AppState {
     return this.selectedModelId || 'Choose model';
   }
 
+  /** H001: sign in and load the workspace behind the session. */
+  async signIn(username: string, password: string): Promise<boolean> {
+    this.authBusy = true;
+    this.authError = null;
+    try {
+      this.session = await loginApi(username, password);
+      this.authResolved = true;
+      // A forced change comes first: the content routes stay closed until
+      // the password is changed.
+      if (!this.session.account.must_change_password) await this.loadWorkspace();
+      return true;
+    } catch (cause) {
+      this.authError = this.authFailure(cause);
+      return false;
+    } finally {
+      this.authBusy = false;
+    }
+  }
+
+  /** H001: change the password. The server rotates the session with it. */
+  async changePassword(currentPassword: string, newPassword: string): Promise<boolean> {
+    this.authBusy = true;
+    this.authError = null;
+    try {
+      this.session = await changePasswordApi(currentPassword, newPassword);
+      this.authResolved = true;
+      await this.loadWorkspace();
+      return true;
+    } catch (cause) {
+      this.authError = this.authFailure(cause);
+      return false;
+    } finally {
+      this.authBusy = false;
+    }
+  }
+
+  /** H001: sign out, drop the session and return to the login screen. */
+  async signOut() {
+    this.authBusy = true;
+    try {
+      await logoutApi();
+    } catch {
+      // The local session is dropped either way.
+    }
+    this.session = null;
+    this.authBusy = false;
+    window.location.hash = '/login';
+  }
+
+  /** Whether the failure means "there is no session". */
+  private isUnauthenticated(cause: unknown): boolean {
+    return this.authCode(cause) === 'unauthenticated';
+  }
+
+  /** The auth failure as the login screens render it. */
+  private authFailure(cause: unknown): AuthFailure {
+    const failure = cause as Partial<AuthFailure> | null;
+    if (failure && typeof failure.code === 'string' && typeof failure.message === 'string') {
+      return {
+        code: failure.code,
+        message: failure.message,
+        retryAfterMs: typeof failure.retryAfterMs === 'number' ? failure.retryAfterMs : null
+      };
+    }
+    return { code: 'request_failed', message: this.message(cause), retryAfterMs: null };
+  }
+
+  private authCode(cause: unknown): string {
+    const failure = cause as { code?: unknown } | null;
+    return failure && typeof failure.code === 'string' ? failure.code : '';
+  }
+
   async start() {
     if (this.started) return;
     this.started = true;
@@ -1155,6 +1241,27 @@ class AppState {
     } catch {
       this.favoriteModels = [];
     }
+    // H001: the boot guard. The session resolves before any content is
+    // loaded, so a signed-out client never reaches the workspace.
+    try {
+      this.session = await fetchSession();
+    } catch (cause) {
+      this.authResolved = true;
+      if (!this.isUnauthenticated(cause)) {
+        this.bootError = this.message(cause);
+        this.booting = false;
+        return;
+      }
+      this.session = null;
+      this.booting = false;
+      return;
+    }
+    this.authResolved = true;
+    await this.loadWorkspace();
+  }
+
+  /** Load the workspace content. The session is already resolved. */
+  async loadWorkspace() {
     try {
       await health();
       this.online = true;
@@ -2384,6 +2491,11 @@ class AppState {
     }
     if (route.name === 'queue') {
       document.title = 'Owner queue · EggUI';
+      return;
+    }
+    // H001: the sign-in screen lives outside the app shell.
+    if (route.name === 'login') {
+      document.title = 'Sign in · EggUI';
       return;
     }
     if (route.name === 'agents') {

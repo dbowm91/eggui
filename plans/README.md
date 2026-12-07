@@ -1,6 +1,6 @@
 # EggUI Planning System
 
-EggUI is a self-hosted, single-user, local-first AI chat application: **excellent chat usability is the product**. The Rust backend and a pragmatic TypeScript/Svelte frontend serve that outcome. Open WebUI is a feature reference, not a code or parity target.
+EggUI is a self-hosted, local-first AI chat application, single-owner by default: **excellent chat usability is the product**. Multi-account hosting is planned under [ADR-0042](adrs/ADR-0042-remote-exposure-accounts-and-sessions.md) and [ADR-0043](adrs/ADR-0043-tenant-isolation-control-plane-and-per-account-data.md), both accepted by owner decision on 2026-12-07, with H001 ready. The Rust backend and a pragmatic TypeScript/Svelte frontend serve that outcome. Open WebUI is a feature reference, not a code or parity target.
 
 This directory adopts EggPool's two-horizon planning convention, adapted for a fresh repository and bounded milestones. Read `plans/003-planning-process.md` before implementation; `plans/registry.md` is the current handoff index.
 
@@ -52,7 +52,7 @@ Authority: canonical spec and terminology > accepted ADRs > subsystem roadmaps >
 
 ## Operating principles
 
-- Loopback-only and no authentication by default; any non-loopback bind requires a separate explicit security design and must fail closed until supported.
+- Loopback-only and no authentication by default. A non-loopback bind requires a separate explicit security design and must fail closed until supported; [ADR-0042](adrs/ADR-0042-remote-exposure-accounts-and-sessions.md) and [ADR-0043](adrs/ADR-0043-tenant-isolation-control-plane-and-per-account-data.md) are **accepted** (2026-12-07) as that design for a hosted daemon; the listener still refuses a non-loopback bind until H001 and H005 ship, and that refusal is the fail-closed default.
 - No Python/Node process required at runtime. A frontend build-time toolchain is acceptable.
 - No embedded model inference; use local or remote OpenAI-compatible endpoints directly or through optional Eggpool.
 - Eggserve and Eggfetch are preferred where their public contracts work; do not force integration by duplicating HTTP state machines.

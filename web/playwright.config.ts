@@ -15,7 +15,14 @@ export default defineConfig({
   fullyParallel: false,
   workers: 1,
   reporter: 'list',
-  use: { baseURL: origin, trace: 'retain-on-failure' },
+  // H001: the shared login. The global setup signs the administrator in
+  // once and every spec starts with that session.
+  globalSetup: './e2e/global-setup.ts',
+  use: {
+    baseURL: origin,
+    trace: 'retain-on-failure',
+    storageState: './e2e/.auth/state.json'
+  },
   projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
   webServer: [
     {
@@ -44,12 +51,19 @@ export default defineConfig({
         EGGUI_WIDGET_PORT: widgetPort,
         // Test-fixtures-only deep deadline override (5-120s); not a Settings value.
         EGGUI_TEST_DEEP_DEADLINE_SECONDS: process.env.EGGUI_TEST_DEEP_DEADLINE_SECONDS ?? '30',
+        // H001: the e2e administrator. The server bootstraps it with this
+        // password, so the account never carries the default one and no
+        // spec has to change it before the others run.
+        EGGUI_BOOTSTRAP_ADMIN_PASSWORD:
+          process.env.EGGUI_E2E_ADMIN_PASSWORD ?? 'e2e-admin-password-2026',
         // Bots M011: deterministic check runs without booting a VM in the gate.
         EGGUI_TEST_CHECK_RUNNER: 'fixture'
       },
       url: `${origin}/api/v1/healthz`,
       reuseExistingServer: false,
-      timeout: 120_000
+      // A cold `cargo run` build of the server can exceed two minutes on a
+      // busy machine, so the server gets a longer budget than the fixtures.
+      timeout: 300_000
     }
   ]
 });

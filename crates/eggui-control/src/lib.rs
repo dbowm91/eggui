@@ -1,0 +1,917 @@
+//! The EggUI control plane: accounts, sessions and server settings.
+//!
+//! This database is separate from the content database on purpose. The
+//! content database holds one account's conversations, memories and files; the
+//! control plane holds who may reach it. Keeping them apart means a content
+//! backup never carries credentials and a control-plane change never has to
+//! migrate 91 content tables.
+
+pub mod password;
+pub mod token;
+
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OptionalExtension};
+use tokio::task;
+
+/// The control schema version this binary understands.
+pub const CONTROL_SCHEMA_VERSION: i64 = 1;
+
+/// The maximum number of live sessions one account may hold.
+pub const MAX_SESSIONS_PER_ACCOUNT: usize = 10;
+
+/// The default session lifetime in milliseconds.
+pub const DEFAULT_SESSION_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// The idle window after which a session is treated as expired.
+pub const DEFAULT_SESSION_IDLE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// The minimum length of a replacement password.
+pub const MIN_PASSWORD_LENGTH: usize = 12;
+
+/// A failure in the control plane.
+#[derive(Debug, Clone)]
+pub struct ControlError(pub String);
+
+impl std::fmt::Display for ControlError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+impl std::error::Error for ControlError {}
+
+impl From<rusqlite::Error> for ControlError {
+    fn from(error: rusqlite::Error) -> Self {
+        ControlError(format!("Control database operation failed: {error}"))
+    }
+}
+
+/// One account.
+#[derive(Debug, Clone)]
+pub struct Account {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    pub password_hash: String,
+    pub role: String,
+    pub state: String,
+    pub must_change_password: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub last_login_at_ms: Option<i64>,
+}
+
+/// One live or revoked session.
+#[derive(Debug, Clone)]
+pub struct Session {
+    pub id: String,
+    pub account_id: String,
+    pub token_hash: String,
+    pub created_at_ms: i64,
+    pub last_seen_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub revoked_at_ms: Option<i64>,
+    pub user_agent: Option<String>,
+    pub source_addr: Option<String>,
+}
+
+/// The control-plane store.
+#[derive(Debug, Clone)]
+pub struct ControlStore {
+    path: PathBuf,
+}
+
+impl ControlStore {
+    /// Open the control database, creating and migrating it when needed.
+    pub async fn open(path: impl Into<PathBuf>) -> Result<Self, ControlError> {
+        let path = path.into();
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            ensure_private_dir(parent)
+                .map_err(|_| ControlError("Cannot prepare the control data directory.".into()))?;
+        }
+        let migration_path = path.clone();
+        task::spawn_blocking(move || initialize(&migration_path))
+            .await
+            .map_err(|_| ControlError("Control database initialization task failed.".into()))??;
+        set_private_file(&path)
+            .map_err(|_| ControlError("Cannot secure the control database.".into()))?;
+        Ok(Self { path })
+    }
+
+    /// Open the control database synchronously.
+    ///
+    /// The server builds its state once at startup, where a blocking open is
+    /// simpler than another await. The async `open` stays the default for
+    /// callers that already are in an async context.
+    pub fn open_sync(path: impl Into<PathBuf>) -> Result<Self, ControlError> {
+        let path = path.into();
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            ensure_private_dir(parent)
+                .map_err(|_| ControlError("Cannot prepare the control data directory.".into()))?;
+        }
+        initialize(&path)?;
+        set_private_file(&path)
+            .map_err(|_| ControlError("Cannot secure the control database.".into()))?;
+        Ok(Self { path })
+    }
+
+    /// The path of the control database.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The number of accounts. Zero means a fresh install.
+    pub async fn account_count(&self) -> Result<i64, ControlError> {
+        self.call(|connection| {
+            let count: i64 =
+                connection.query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))?;
+            Ok(count)
+        })
+        .await
+    }
+
+    /// Every account, oldest first.
+    pub async fn list_accounts(&self) -> Result<Vec<Account>, ControlError> {
+        self.call(|connection| {
+            let mut statement = connection
+                .prepare("SELECT id, username, display_name, password_hash, role, state, must_change_password, created_at_ms, updated_at_ms, last_login_at_ms FROM accounts ORDER BY created_at_ms, id")?;
+            let rows = statement.query_map([], account_from_row)?;
+            let mut accounts = Vec::new();
+            for row in rows {
+                accounts.push(row?);
+            }
+            Ok(accounts)
+        })
+        .await
+    }
+
+    /// Look an account up by username.
+    pub async fn account_by_username(
+        &self,
+        username: &str,
+    ) -> Result<Option<Account>, ControlError> {
+        let username = username.to_owned();
+        self.call(move |connection| {
+            let mut statement = connection.prepare("SELECT id, username, display_name, password_hash, role, state, must_change_password, created_at_ms, updated_at_ms, last_login_at_ms FROM accounts WHERE username = ?1")?;
+            let mut rows = statement.query([username])?;
+            let mut found = None;
+            if let Some(row) = rows.next()? {
+                found = Some(account_from_row(row)?);
+            }
+            Ok(found)
+        })
+        .await
+    }
+
+    /// Look an account up by id.
+    pub async fn account_by_id(&self, id: &str) -> Result<Option<Account>, ControlError> {
+        let id = id.to_owned();
+        self.call(move |connection| {
+            let mut statement = connection.prepare("SELECT id, username, display_name, password_hash, role, state, must_change_password, created_at_ms, updated_at_ms, last_login_at_ms FROM accounts WHERE id = ?1")?;
+            let mut rows = statement.query([id])?;
+            let mut found = None;
+            if let Some(row) = rows.next()? {
+                found = Some(account_from_row(row)?);
+            }
+            Ok(found)
+        })
+        .await
+    }
+
+    /// Insert an account.
+    pub async fn insert_account(&self, account: &Account) -> Result<(), ControlError> {
+        let account = account.clone();
+        self.call(move |connection| {
+            connection.execute(
+                "INSERT INTO accounts(id, username, display_name, password_hash, role, state, must_change_password, created_at_ms, updated_at_ms, last_login_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                rusqlite::params![
+                    account.id,
+                    account.username,
+                    account.display_name,
+                    account.password_hash,
+                    account.role,
+                    account.state,
+                    i64::from(account.must_change_password),
+                    account.created_at_ms,
+                    account.updated_at_ms,
+                    account.last_login_at_ms,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Replace an account's password hash and its forced-change flag.
+    pub async fn set_password(
+        &self,
+        account_id: &str,
+        password_hash: &str,
+        must_change_password: bool,
+        updated_at_ms: i64,
+    ) -> Result<(), ControlError> {
+        let account_id = account_id.to_owned();
+        let password_hash = password_hash.to_owned();
+        self.call(move |connection| {
+            connection.execute(
+                "UPDATE accounts SET password_hash = ?2, must_change_password = ?3, updated_at_ms = ?4 WHERE id = ?1",
+                rusqlite::params![
+                    account_id,
+                    password_hash,
+                    i64::from(must_change_password),
+                    updated_at_ms
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Set an account's role.
+    pub async fn set_role(
+        &self,
+        account_id: &str,
+        role: &str,
+        updated_at_ms: i64,
+    ) -> Result<(), ControlError> {
+        let account_id = account_id.to_owned();
+        let role = role.to_owned();
+        self.call(move |connection| {
+            connection.execute(
+                "UPDATE accounts SET role = ?2, updated_at_ms = ?3 WHERE id = ?1",
+                rusqlite::params![account_id, role, updated_at_ms],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Set an account's state.
+    pub async fn set_state(
+        &self,
+        account_id: &str,
+        state: &str,
+        updated_at_ms: i64,
+    ) -> Result<(), ControlError> {
+        let account_id = account_id.to_owned();
+        let state = state.to_owned();
+        self.call(move |connection| {
+            connection.execute(
+                "UPDATE accounts SET state = ?2, updated_at_ms = ?3 WHERE id = ?1",
+                rusqlite::params![account_id, state, updated_at_ms],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Record a successful login.
+    pub async fn touch_last_login(&self, account_id: &str, at_ms: i64) -> Result<(), ControlError> {
+        let account_id = account_id.to_owned();
+        self.call(move |connection| {
+            connection.execute(
+                "UPDATE accounts SET last_login_at_ms = ?2 WHERE id = ?1",
+                rusqlite::params![account_id, at_ms],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Insert a session.
+    pub async fn insert_session(&self, session: &Session) -> Result<(), ControlError> {
+        let session = session.clone();
+        self.call(move |connection| {
+            connection.execute(
+                "INSERT INTO sessions(id, account_id, token_hash, created_at_ms, last_seen_at_ms, expires_at_ms, revoked_at_ms, user_agent, source_addr) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                rusqlite::params![
+                    session.id,
+                    session.account_id,
+                    session.token_hash,
+                    session.created_at_ms,
+                    session.last_seen_at_ms,
+                    session.expires_at_ms,
+                    session.revoked_at_ms,
+                    session.user_agent,
+                    session.source_addr,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Look a session up by the hash of its token.
+    pub async fn session_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<Session>, ControlError> {
+        let token_hash = token_hash.to_owned();
+        self.call(move |connection| {
+            let mut statement = connection.prepare("SELECT id, account_id, token_hash, created_at_ms, last_seen_at_ms, expires_at_ms, revoked_at_ms, user_agent, source_addr FROM sessions WHERE token_hash = ?1")?;
+            let mut rows = statement.query([token_hash])?;
+            let mut found = None;
+            if let Some(row) = rows.next()? {
+                found = Some(session_from_row(row)?);
+            }
+            Ok(found)
+        })
+        .await
+    }
+
+    /// Record that a session was seen.
+    pub async fn touch_session(
+        &self,
+        session_id: &str,
+        last_seen_at_ms: i64,
+        expires_at_ms: i64,
+    ) -> Result<(), ControlError> {
+        let session_id = session_id.to_owned();
+        self.call(move |connection| {
+            connection.execute(
+                "UPDATE sessions SET last_seen_at_ms = ?2, expires_at_ms = ?3 WHERE id = ?1",
+                rusqlite::params![session_id, last_seen_at_ms, expires_at_ms],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Revoke one session.
+    pub async fn revoke_session(
+        &self,
+        session_id: &str,
+        revoked_at_ms: i64,
+    ) -> Result<(), ControlError> {
+        let session_id = session_id.to_owned();
+        self.call(move |connection| {
+            connection.execute(
+                "UPDATE sessions SET revoked_at_ms = ?2 WHERE id = ?1 AND revoked_at_ms IS NULL",
+                rusqlite::params![session_id, revoked_at_ms],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Revoke every session of one account except the named one.
+    pub async fn revoke_other_sessions(
+        &self,
+        account_id: &str,
+        keep_session_id: Option<&str>,
+        revoked_at_ms: i64,
+    ) -> Result<u64, ControlError> {
+        let account_id = account_id.to_owned();
+        let keep = keep_session_id.map(|value| value.to_owned());
+        self.call(move |connection| {
+            let mut statement = connection.prepare("SELECT id FROM sessions WHERE account_id = ?1 AND revoked_at_ms IS NULL")?;
+            let ids: Vec<String> = statement
+                .query_map([account_id], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut revoked = 0u64;
+            for id in ids {
+                if keep.as_deref() == Some(id.as_str()) {
+                    continue;
+                }
+                revoked += connection.execute(
+                    "UPDATE sessions SET revoked_at_ms = ?2 WHERE id = ?1 AND revoked_at_ms IS NULL",
+                    rusqlite::params![id, revoked_at_ms],
+                )? as u64;
+            }
+            Ok(revoked)
+        })
+        .await
+    }
+
+    /// Revoke every session of one account, including the named one.
+    pub async fn revoke_account_sessions(
+        &self,
+        account_id: &str,
+        revoked_at_ms: i64,
+    ) -> Result<u64, ControlError> {
+        let account_id = account_id.to_owned();
+        self.call(move |connection| {
+            let revoked = connection.execute(
+                "UPDATE sessions SET revoked_at_ms = ?2 WHERE account_id = ?1 AND revoked_at_ms IS NULL",
+                rusqlite::params![account_id, revoked_at_ms],
+            )?;
+            Ok(revoked as u64)
+        })
+        .await
+    }
+
+    /// The live sessions of one account, newest first.
+    pub async fn list_account_sessions(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<Session>, ControlError> {
+        let account_id = account_id.to_owned();
+        self.call(move |connection| {
+            let mut statement = connection.prepare("SELECT id, account_id, token_hash, created_at_ms, last_seen_at_ms, expires_at_ms, revoked_at_ms, user_agent, source_addr FROM sessions WHERE account_id = ?1 AND revoked_at_ms IS NULL ORDER BY created_at_ms DESC, id")?;
+            let rows = statement.query_map([account_id], session_from_row)?;
+            let mut sessions = Vec::new();
+            for row in rows {
+                sessions.push(row?);
+            }
+            Ok(sessions)
+        })
+        .await
+    }
+
+    /// The live session count of one account.
+    pub async fn active_session_count(&self, account_id: &str) -> Result<i64, ControlError> {
+        let account_id = account_id.to_owned();
+        self.call(move |connection| {
+            let count: i64 = connection.query_row(
+                "SELECT COUNT(*) FROM sessions WHERE account_id = ?1 AND revoked_at_ms IS NULL",
+                [account_id],
+                |row| row.get(0),
+            )?;
+            Ok(count)
+        })
+        .await
+    }
+
+    /// The oldest live sessions of one account, oldest first. Used to make
+    /// room under the per-account session cap.
+    pub async fn oldest_live_sessions(
+        &self,
+        account_id: &str,
+        limit: usize,
+    ) -> Result<Vec<Session>, ControlError> {
+        let account_id = account_id.to_owned();
+        self.call(move |connection| {
+            let mut statement = connection.prepare("SELECT id, account_id, token_hash, created_at_ms, last_seen_at_ms, expires_at_ms, revoked_at_ms, user_agent, source_addr FROM sessions WHERE account_id = ?1 AND revoked_at_ms IS NULL ORDER BY created_at_ms ASC, id LIMIT ?2")?;
+            let rows = statement.query_map(rusqlite::params![account_id, limit as i64], session_from_row)?;
+            let mut sessions = Vec::new();
+            for row in rows {
+                sessions.push(row?);
+            }
+            Ok(sessions)
+        })
+        .await
+    }
+
+    /// Remove sessions that expired before the given moment.
+    pub async fn delete_expired_sessions(&self, now_ms: i64) -> Result<u64, ControlError> {
+        self.call(move |connection| {
+            let removed =
+                connection.execute("DELETE FROM sessions WHERE expires_at_ms < ?1", [now_ms])?;
+            Ok(removed as u64)
+        })
+        .await
+    }
+
+    /// Read a server setting.
+    pub async fn server_setting(&self, key: &str) -> Result<Option<String>, ControlError> {
+        let key = key.to_owned();
+        self.call(move |connection| {
+            let value: Option<String> = connection
+                .query_row(
+                    "SELECT value FROM server_settings WHERE key = ?1",
+                    [key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(value)
+        })
+        .await
+    }
+
+    /// Write a server setting.
+    pub async fn set_server_setting(&self, key: &str, value: &str) -> Result<(), ControlError> {
+        let key = key.to_owned();
+        let value = value.to_owned();
+        self.call(move |connection| {
+            connection.execute(
+                "INSERT INTO server_settings(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![key, value],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn call<T, F>(&self, operation: F) -> Result<T, ControlError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, ControlError> + Send + 'static,
+    {
+        let path = self.path.clone();
+        task::spawn_blocking(move || {
+            let mut connection = open_connection(&path)?;
+            operation(&mut connection)
+        })
+        .await
+        .map_err(|_| ControlError("Control database worker task failed.".into()))?
+    }
+}
+
+fn account_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
+    Ok(Account {
+        id: row.get(0)?,
+        username: row.get(1)?,
+        display_name: row.get(2)?,
+        password_hash: row.get(3)?,
+        role: row.get(4)?,
+        state: row.get(5)?,
+        must_change_password: row.get::<_, i64>(6)? != 0,
+        created_at_ms: row.get(7)?,
+        updated_at_ms: row.get(8)?,
+        last_login_at_ms: row.get(9)?,
+    })
+}
+
+fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
+    Ok(Session {
+        id: row.get(0)?,
+        account_id: row.get(1)?,
+        token_hash: row.get(2)?,
+        created_at_ms: row.get(3)?,
+        last_seen_at_ms: row.get(4)?,
+        expires_at_ms: row.get(5)?,
+        revoked_at_ms: row.get(6)?,
+        user_agent: row.get(7)?,
+        source_addr: row.get(8)?,
+    })
+}
+
+fn open_connection(path: &Path) -> Result<Connection, ControlError> {
+    let connection = Connection::open(path)
+        .map_err(|error| ControlError(format!("Cannot open the control database: {error}")))?;
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|error| ControlError(format!("Cannot set the control busy timeout: {error}")))?;
+    connection
+        .pragma_update(None, "foreign_keys", "ON")
+        .map_err(|error| ControlError(format!("Cannot enable control foreign keys: {error}")))?;
+    connection
+        .pragma_update(None, "secure_delete", "ON")
+        .map_err(|error| ControlError(format!("Cannot enable control secure delete: {error}")))?;
+    Ok(connection)
+}
+
+fn initialize(path: &Path) -> Result<(), ControlError> {
+    let mut connection = open_connection(path)?;
+    connection
+        .pragma_update(None, "journal_mode", "WAL")
+        .map_err(|error| ControlError(format!("Cannot set the control journal mode: {error}")))?;
+    connection
+        .pragma_update(None, "synchronous", "FULL")
+        .map_err(|error| {
+            ControlError(format!("Cannot set the control synchronous mode: {error}"))
+        })?;
+    let version: i64 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|error| {
+            ControlError(format!("Cannot read the control schema version: {error}"))
+        })?;
+    if version > CONTROL_SCHEMA_VERSION {
+        return Err(ControlError(
+            "Control database is newer than this EggUI version.".into(),
+        ));
+    }
+    if version < CONTROL_SCHEMA_VERSION {
+        let transaction = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| {
+                ControlError(format!("Cannot begin the control migration: {error}"))
+            })?;
+        if version == 0 {
+            transaction
+                .execute_batch(include_str!("../migrations/0001_control.sql"))
+                .map_err(|error| ControlError(format!("Control migration failed: {error}")))?;
+        }
+        transaction
+            .pragma_update(None, "user_version", CONTROL_SCHEMA_VERSION)
+            .map_err(|error| {
+                ControlError(format!("Cannot record the control schema version: {error}"))
+            })?;
+        transaction.commit().map_err(|error| {
+            ControlError(format!("Cannot commit the control migration: {error}"))
+        })?;
+    }
+    Ok(())
+}
+
+fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
+    if !path.exists() {
+        std::fs::create_dir_all(path)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(path)?.permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
+
+fn set_private_file(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if path.exists() {
+            let mut permissions = std::fs::metadata(path)?.permissions();
+            permissions.set_mode(0o600);
+            std::fs::set_permissions(path, permissions)?;
+        }
+    }
+    Ok(())
+}
+
+/// The current time in milliseconds since the Unix epoch.
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn store() -> (ControlStore, tempfile::TempDir) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ControlStore::open(directory.path().join("control.sqlite3"))
+            .await
+            .unwrap();
+        (store, directory)
+    }
+
+    fn account(username: &str, hash: &str) -> Account {
+        let now = now_ms();
+        Account {
+            id: format!("id-{username}"),
+            username: username.to_owned(),
+            display_name: username.to_owned(),
+            password_hash: hash.to_owned(),
+            role: "admin".into(),
+            state: "active".into(),
+            must_change_password: true,
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_login_at_ms: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fresh_database_has_no_accounts_and_reports_its_schema_version() {
+        let (store, _directory) = store().await;
+        assert_eq!(store.account_count().await.unwrap(), 0);
+        let connection = Connection::open(store.path()).unwrap();
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, CONTROL_SCHEMA_VERSION);
+    }
+
+    #[tokio::test]
+    async fn an_account_round_trips_and_is_found_by_username_and_id() {
+        let (store, _directory) = store().await;
+        let hash = password::hash_password("admin").unwrap();
+        store
+            .insert_account(&account("admin", &hash))
+            .await
+            .unwrap();
+        assert_eq!(store.account_count().await.unwrap(), 1);
+        let found = store.account_by_username("admin").await.unwrap().unwrap();
+        assert_eq!(found.id, "id-admin");
+        assert!(found.must_change_password);
+        assert_eq!(found.role, "admin");
+        let by_id = store.account_by_id("id-admin").await.unwrap().unwrap();
+        assert_eq!(by_id.username, "admin");
+        assert!(
+            store
+                .account_by_username("missing")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_username_is_refused() {
+        let (store, _directory) = store().await;
+        let hash = password::hash_password("admin").unwrap();
+        store
+            .insert_account(&account("admin", &hash))
+            .await
+            .unwrap();
+        let second = store.insert_account(&account("admin", &hash)).await;
+        assert!(second.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_newer_control_database_is_refused() {
+        let (store, directory) = store().await;
+        drop(store);
+        let path = directory.path().join("control.sqlite3");
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .pragma_update(None, "user_version", CONTROL_SCHEMA_VERSION + 1)
+            .unwrap();
+        drop(connection);
+        let refused = ControlStore::open(path).await;
+        assert!(refused.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_session_round_trips_by_token_hash_and_can_be_revoked() {
+        let (store, _directory) = store().await;
+        let hash = password::hash_password("admin").unwrap();
+        store
+            .insert_account(&account("admin", &hash))
+            .await
+            .unwrap();
+        let now = now_ms();
+        let token = token::generate_session_token();
+        let session = Session {
+            id: "session-1".into(),
+            account_id: "id-admin".into(),
+            token_hash: token::hash_session_token(&token),
+            created_at_ms: now,
+            last_seen_at_ms: now,
+            expires_at_ms: now + 60_000,
+            revoked_at_ms: None,
+            user_agent: Some("test".into()),
+            source_addr: Some("127.0.0.1".into()),
+        };
+        store.insert_session(&session).await.unwrap();
+        let found = store
+            .session_by_token_hash(&session.token_hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.id, "session-1");
+        assert_eq!(found.account_id, "id-admin");
+        assert_eq!(store.active_session_count("id-admin").await.unwrap(), 1);
+        store.revoke_session("session-1", now).await.unwrap();
+        let revoked = store
+            .session_by_token_hash(&session.token_hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(revoked.revoked_at_ms, Some(now));
+        assert_eq!(store.active_session_count("id-admin").await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn revoking_other_sessions_keeps_the_named_one() {
+        let (store, _directory) = store().await;
+        let hash = password::hash_password("admin").unwrap();
+        store
+            .insert_account(&account("admin", &hash))
+            .await
+            .unwrap();
+        let now = now_ms();
+        for index in 0..3 {
+            let token = token::generate_session_token();
+            store
+                .insert_session(&Session {
+                    id: format!("session-{index}"),
+                    account_id: "id-admin".into(),
+                    token_hash: token::hash_session_token(&token),
+                    created_at_ms: now + index,
+                    last_seen_at_ms: now,
+                    expires_at_ms: now + 60_000,
+                    revoked_at_ms: None,
+                    user_agent: None,
+                    source_addr: None,
+                })
+                .await
+                .unwrap();
+        }
+        let revoked = store
+            .revoke_other_sessions("id-admin", Some("session-1"), now)
+            .await
+            .unwrap();
+        assert_eq!(revoked, 2);
+        assert_eq!(store.active_session_count("id-admin").await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn expired_sessions_are_removed() {
+        let (store, _directory) = store().await;
+        let hash = password::hash_password("admin").unwrap();
+        store
+            .insert_account(&account("admin", &hash))
+            .await
+            .unwrap();
+        let now = now_ms();
+        let token = token::generate_session_token();
+        store
+            .insert_session(&Session {
+                id: "session-old".into(),
+                account_id: "id-admin".into(),
+                token_hash: token::hash_session_token(&token),
+                created_at_ms: now,
+                last_seen_at_ms: now,
+                expires_at_ms: now - 1,
+                revoked_at_ms: None,
+                user_agent: None,
+                source_addr: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.delete_expired_sessions(now).await.unwrap(), 1);
+        assert_eq!(store.active_session_count("id-admin").await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_oldest_sessions_are_listed_first_for_the_session_cap() {
+        let (store, _directory) = store().await;
+        let hash = password::hash_password("admin").unwrap();
+        store
+            .insert_account(&account("admin", &hash))
+            .await
+            .unwrap();
+        let now = now_ms();
+        for index in 0..3 {
+            let token = token::generate_session_token();
+            store
+                .insert_session(&Session {
+                    id: format!("session-{index}"),
+                    account_id: "id-admin".into(),
+                    token_hash: token::hash_session_token(&token),
+                    created_at_ms: now + index,
+                    last_seen_at_ms: now,
+                    expires_at_ms: now + 60_000,
+                    revoked_at_ms: None,
+                    user_agent: None,
+                    source_addr: None,
+                })
+                .await
+                .unwrap();
+        }
+        let oldest = store.oldest_live_sessions("id-admin", 2).await.unwrap();
+        assert_eq!(oldest.len(), 2);
+        assert_eq!(oldest[0].id, "session-0");
+        assert_eq!(oldest[1].id, "session-1");
+    }
+
+    #[tokio::test]
+    async fn server_settings_round_trip() {
+        let (store, _directory) = store().await;
+        assert_eq!(store.server_setting("public_url").await.unwrap(), None);
+        store
+            .set_server_setting("public_url", "https://eggui.example")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.server_setting("public_url").await.unwrap().as_deref(),
+            Some("https://eggui.example")
+        );
+        store
+            .set_server_setting("public_url", "https://other.example")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.server_setting("public_url").await.unwrap().as_deref(),
+            Some("https://other.example")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_password_hash_is_argon2id_and_verifies_only_the_right_password() {
+        let hash = password::hash_password("correct horse battery").unwrap();
+        assert!(hash.starts_with("$argon2id$"));
+        assert!(password::verify_password(&hash, "correct horse battery"));
+        assert!(!password::verify_password(&hash, "wrong horse battery"));
+        assert!(!password::verify_password(
+            "not-a-hash",
+            "correct horse battery"
+        ));
+    }
+
+    #[test]
+    fn two_hashes_of_the_same_password_differ_by_salt() {
+        let first = password::hash_password("same").unwrap();
+        let second = password::hash_password("same").unwrap();
+        assert_ne!(first, second);
+        assert!(password::verify_password(&first, "same"));
+        assert!(password::verify_password(&second, "same"));
+    }
+
+    #[test]
+    fn a_session_token_is_random_and_only_its_hash_is_stored() {
+        let first = token::generate_session_token();
+        let second = token::generate_session_token();
+        assert_ne!(first, second);
+        assert_eq!(first.len(), 64);
+        assert!(first.chars().all(|value| value.is_ascii_hexdigit()));
+        let hash = token::hash_session_token(&first);
+        assert_eq!(hash.len(), 64);
+        assert_ne!(hash, first);
+        assert_eq!(hash, token::hash_session_token(&first));
+    }
+}

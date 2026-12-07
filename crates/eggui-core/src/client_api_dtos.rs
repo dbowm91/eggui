@@ -4608,3 +4608,42 @@ pub struct AttachPageAssetInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caption: Option<String>,
 }
+
+/// H001: the authenticated account as the client sees it. The password hash
+/// and the session token never appear in a response body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AuthAccount {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    pub role: String,
+    pub must_change_password: bool,
+}
+
+/// H001: the session that a login, a "me" read or a password change returns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AuthSession {
+    pub account: AuthAccount,
+    pub expires_at_ms: i64,
+}
+
+/// H001: the login form payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+}
+
+/// H001: the forced and voluntary password change payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PasswordChangeRequest {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+/// H001: the logout result. "revoked" is false when the caller had no live
+/// session to revoke.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LogoutResponse {
+    pub revoked: bool,
+}

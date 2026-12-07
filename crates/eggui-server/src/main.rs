@@ -11,7 +11,7 @@ use std::{
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State},
+    extract::{DefaultBodyLimit, FromRef, Path as AxumPath, Query, Request, State},
     http::{HeaderMap, HeaderValue, Method, Request as HttpRequest, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -19,6 +19,7 @@ use axum::{
 };
 use base64::Engine;
 use eggserve_server::{RequestBodyPolicy, Server, config::RuntimeConfig, tower::TowerToEggserve};
+use eggui_control::ControlStore;
 use eggui_core::client_api_dtos as client_dto;
 use eggui_core::{
     API_VERSION, ApiError, ConversationListEntry, GenerationEvent, GenerationEventKind,
@@ -52,6 +53,7 @@ use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 mod agents;
+mod auth;
 mod bots;
 mod bounded_generation;
 mod browser;
@@ -706,6 +708,9 @@ struct AppState {
     questions: questions::QuestionRegistry,
     /// A003: process-local parked child runs, keyed by their durable message id.
     agent_questions: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<Option<String>>>>>,
+    /// H001: the control plane. It holds the accounts, the sessions and the
+    /// server settings in its own database beside the content database.
+    auth: auth::AuthState,
     #[cfg(feature = "test-fixtures")]
     test_stream_release: Arc<Notify>,
     #[cfg(feature = "test-fixtures")]
@@ -723,6 +728,18 @@ impl AppState {
                 .unwrap_or(Path::new("."))
                 .join("attachments"),
         );
+        // H001: the control plane has its own database beside the content
+        // database. It never holds conversations, memories or files, so a
+        // content backup never carries credentials.
+        let control = ControlStore::open_sync(
+            store
+                .path()
+                .parent()
+                .unwrap_or(Path::new("."))
+                .join("control.sqlite3"),
+        )
+        .expect("the EggUI control database must open");
+        let auth = auth::AuthState::new(Arc::new(control));
         let raw_endpoint = std::env::var("EGGUI_EGGSEARCH_URL").ok();
         let disabled = raw_endpoint.as_deref().is_some_and(is_disabled_endpoint);
         let endpoint = if disabled {
@@ -748,6 +765,7 @@ impl AppState {
             allowed_host: allowed_host.into(),
             providers,
             store,
+            auth,
             attachments,
             remote_assets: RemoteAssets::new(),
             eggsearch,
@@ -1077,6 +1095,22 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     let coding_delegate = state.coding_delegate.clone();
+    // H001: the account boundary. A fresh install gets one administrator
+    // with the default password and a forced change; an existing install
+    // keeps the accounts it has. The listener is bound at this point but
+    // nothing is served yet, so a refusal here still stops the server
+    // before it answers a request.
+    let bootstrap = auth::bootstrap(&state.auth.control)
+        .await
+        .map_err(|error| format!("the control plane could not be prepared: {error}"))?;
+    if bootstrap.created {
+        tracing::warn!(
+            username = %bootstrap.username,
+            "the default administrator account was created; change its password before exposing this server"
+        );
+    }
+    auth::ensure_bind_allowed(addr, bootstrap.must_change_password)
+        .map_err(|reason| format!("refusing to listen on {addr}: {reason}"))?;
     let app = app(state);
     tracing::info!(%bound, "EggUI listening");
     let runtime = RuntimeConfig::builder()
@@ -1104,6 +1138,12 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     handle.shutdown();
     handle.wait().await;
     Ok(())
+}
+
+impl FromRef<AppState> for auth::AuthState {
+    fn from_ref(state: &AppState) -> Self {
+        state.auth.clone()
+    }
 }
 
 fn app(state: AppState) -> Router {
@@ -1137,6 +1177,13 @@ fn app(state: AppState) -> Router {
         .layer(DefaultBodyLimit::max(256 * 1024));
     let router = Router::new()
         .route("/api/v1/healthz", get(health))
+        // H001: the account boundary. These four routes are the only ones
+        // that answer without a session; every other route stays closed
+        // until a session exists.
+        .route("/api/v1/auth/login", post(auth::login))
+        .route("/api/v1/auth/logout", post(auth::logout))
+        .route("/api/v1/auth/me", get(auth::me))
+        .route("/api/v1/auth/password", post(auth::change_password))
         .route("/api/v1/integrations/eggsearch", get(eggsearch_status))
         .route("/api/v1/favicons", get(remote_favicon))
         .route("/api/v1/images", get(remote_image))
@@ -1764,6 +1811,13 @@ fn app(state: AppState) -> Router {
     router
         .fallback(fallback)
         .layer(DefaultBodyLimit::max(JSON_REQUEST_LIMIT))
+        // H001: the session gate runs after the host and origin checks and
+        // before every route handler. A route that is not named in
+        // `auth::PUBLIC_PATHS` needs a live session.
+        .layer(middleware::from_fn_with_state(
+            state.auth.clone(),
+            auth::require_session,
+        ))
         .layer(middleware::from_fn_with_state(state.clone(), admission))
         .with_state(state)
 }
