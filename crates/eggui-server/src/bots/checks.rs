@@ -7,7 +7,7 @@ use std::{io::Read as _, path::Path, time::Duration};
 use axum::{
     Json,
     body::Bytes,
-    extract::{Path as AxumPath, Query, State},
+    extract::{Path as AxumPath, Query},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -1329,7 +1329,7 @@ async fn bot_or_not_found(state: &AppState, bot_id: String) -> Result<BotRecord,
 
 /// `GET /api/v1/bots/{id}/checks`
 pub(crate) async fn list_checks_route(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(bot_id): AxumPath<String>,
 ) -> Response {
     let bot = match bot_or_not_found(&state, bot_id).await {
@@ -1344,7 +1344,7 @@ pub(crate) async fn list_checks_route(
 
 /// `POST /api/v1/bots/{id}/checks` — `{name, script, interval_seconds, condition}`
 pub(crate) async fn create_check_route(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(bot_id): AxumPath<String>,
     body: Bytes,
 ) -> Response {
@@ -1412,7 +1412,7 @@ pub(crate) async fn create_check_route(
 
 /// `PATCH /api/v1/bots/{id}/checks/{check_id}`
 pub(crate) async fn patch_check_route(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath((bot_id, check_id)): AxumPath<(String, String)>,
     body: Bytes,
 ) -> Response {
@@ -1438,7 +1438,7 @@ pub(crate) async fn patch_check_route(
 
 /// `DELETE /api/v1/bots/{id}/checks/{check_id}` — 204, rows cascade.
 pub(crate) async fn delete_check_route(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath((bot_id, check_id)): AxumPath<(String, String)>,
 ) -> Response {
     let bot = match bot_or_not_found(&state, bot_id).await {
@@ -1454,7 +1454,7 @@ pub(crate) async fn delete_check_route(
 /// `POST /api/v1/bots/{id}/checks/{check_id}/run` — run immediately and answer
 /// 202 with an empty body; the owner panel reloads the list.
 pub(crate) async fn run_check_route(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath((bot_id, check_id)): AxumPath<(String, String)>,
 ) -> Response {
     let bot = match bot_or_not_found(&state, bot_id).await {
@@ -1469,7 +1469,7 @@ pub(crate) async fn run_check_route(
 
 /// `GET /api/v1/bots/{id}/checks/{check_id}/runs?limit=N` — newest first.
 pub(crate) async fn check_runs_route(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath((bot_id, check_id)): AxumPath<(String, String)>,
     Query(query): Query<CheckRunsQuery>,
 ) -> Response {

@@ -12,7 +12,7 @@
 
 use axum::{
     Json,
-    extract::{Path as AxumPath, State},
+    extract::Path as AxumPath,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -126,7 +126,7 @@ async fn page_payload(state: &AppState) -> Response {
 }
 
 /// `GET /api/v1/tools`
-pub async fn list_tools(State(state): State<AppState>) -> Response {
+pub async fn list_tools(state: AppState) -> Response {
     page_payload(&state).await
 }
 
@@ -137,7 +137,7 @@ pub struct ToolPatch {
 
 /// `PATCH /api/v1/tools/{id}`
 pub async fn patch_tool(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<ToolPatch>,
 ) -> Response {
@@ -190,7 +190,7 @@ pub async fn patch_tool(
 }
 
 /// `POST /api/v1/tools/reset`
-pub async fn reset_tools(State(state): State<AppState>) -> Response {
+pub async fn reset_tools(state: AppState) -> Response {
     if let Err(error) = state.store.reset_tool_settings().await {
         return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,

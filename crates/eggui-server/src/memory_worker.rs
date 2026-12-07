@@ -26,6 +26,7 @@ use eggui_store::{
     MemoryCandidate, MemoryJob, MemoryMaintenanceJob, NewMemory, Store,
 };
 
+use crate::AppState;
 use crate::memory_quote::{
     SegmentRole, Transcript, normalize_quote, quote_is_verbatim, resolve_quote, transcript_segments,
 };
@@ -40,46 +41,55 @@ const JOB_TIMEOUT: Duration = Duration::from_secs(120);
 const ASSISTANT_CONFIDENCE_CAP: f64 = 0.6;
 const MAX_JOB_DIAGNOSTICS_BYTES: usize = 500;
 
-/// The workspace notifier, installed by [`spawn`]. A memory charge moves the
-/// budget panel exactly like a run charge, so the UI has to refresh; a unit test
-/// leaves it unset and nothing is notified.
-static WORKSPACE_NOTIFY: std::sync::OnceLock<Arc<tokio::sync::Notify>> = std::sync::OnceLock::new();
+/// H002: the per-account bound on jobs claimed in one tick. The global
+/// bound below still applies, so a busy account cannot starve the others.
+const MAX_PER_ACCOUNT_JOBS: usize = 2;
 
-pub(crate) fn spawn(
-    store: Store,
-    providers: ProviderManager,
-    workspace_notify: Arc<tokio::sync::Notify>,
-) {
-    let _ = WORKSPACE_NOTIFY.set(workspace_notify);
+pub(crate) fn spawn(state: AppState) {
     tokio::spawn(async move {
-        if store.recover_memory_jobs().await.is_err() {
-            tracing::warn!("Memory job recovery failed.");
-        }
         let running = Arc::new(AtomicUsize::new(0));
+        let mut recovered: Vec<String> = Vec::new();
         loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            if running.load(Ordering::Relaxed) >= MAX_CONCURRENT_JOBS {
-                continue;
-            }
-            let Ok(jobs) = store.due_memory_jobs(MAX_CONCURRENT_JOBS).await else {
-                continue;
-            };
-            for job in jobs {
+            for account in state.account_states().await {
                 if running.load(Ordering::Relaxed) >= MAX_CONCURRENT_JOBS {
                     break;
                 }
-                let Ok(Some(claimed)) = store.claim_memory_job(job.id.clone()).await else {
+                if !recovered.contains(&account.account_id) {
+                    recovered.push(account.account_id.clone());
+                    if account.store.recover_memory_jobs().await.is_err() {
+                        tracing::warn!(
+                            account_id = %account.account_id,
+                            "Memory job recovery failed."
+                        );
+                    }
+                }
+                let Ok(jobs) = account
+                    .store
+                    .due_memory_jobs(MAX_PER_ACCOUNT_JOBS)
+                    .await
+                else {
                     continue;
                 };
-                running.fetch_add(1, Ordering::Relaxed);
-                let store = store.clone();
-                let providers = providers.clone();
-                let running = running.clone();
-                tokio::spawn(async move {
-                    process_job(&store, &providers, &claimed).await;
-                    running.fetch_sub(1, Ordering::Relaxed);
-                });
+                for job in jobs {
+                    if running.load(Ordering::Relaxed) >= MAX_CONCURRENT_JOBS {
+                        break;
+                    }
+                    let Ok(Some(claimed)) = account.store.claim_memory_job(job.id.clone()).await
+                    else {
+                        continue;
+                    };
+                    running.fetch_add(1, Ordering::Relaxed);
+                    let store = account.store.clone();
+                    let providers = account.providers.clone();
+                    let notify = account.workspace_notify.clone();
+                    let running = running.clone();
+                    tokio::spawn(async move {
+                        process_job_with(&store, &providers, &claimed, Some(notify)).await;
+                        running.fetch_sub(1, Ordering::Relaxed);
+                    });
+                }
             }
+            tokio::time::sleep(Duration::from_secs(2)).await;
         }
     });
 }
@@ -92,32 +102,45 @@ const MAINTENANCE_THRESHOLD: usize = 25;
 /// durability contract: claim, run, finish, bounded retry, startup recovery.
 /// It never runs on the request path and at most one job is processed at a
 /// time so two scopes never interleave writes.
-pub(crate) fn spawn_maintenance(store: Store) {
+pub(crate) fn spawn_maintenance(state: AppState) {
     tokio::spawn(async move {
-        if store.recover_memory_maintenance_jobs().await.is_err() {
-            tracing::warn!("Memory maintenance job recovery failed.");
-        }
         let mut next_sweep = std::time::Instant::now();
+        let mut recovered: Vec<String> = Vec::new();
         loop {
             tokio::time::sleep(MAINTENANCE_TICK).await;
-            enqueue_threshold_scopes(&store).await;
-            if std::time::Instant::now() >= next_sweep {
-                sweep_scopes(&store).await;
+            let sweep = std::time::Instant::now() >= next_sweep;
+            if sweep {
                 next_sweep = std::time::Instant::now() + MAINTENANCE_SWEEP;
             }
-            // Drain a few due scopes per tick, still strictly one at a time.
-            for _ in 0..4 {
-                let Ok(jobs) = store.due_memory_maintenance_jobs(1).await else {
-                    break;
-                };
-                let Some(job) = jobs.into_iter().next() else {
-                    break;
-                };
-                let Ok(Some(claimed)) = store.claim_memory_maintenance_job(job.id.clone()).await
-                else {
-                    continue;
-                };
-                process_maintenance_job(&store, &claimed).await;
+            for account in state.account_states().await {
+                if !recovered.contains(&account.account_id) {
+                    recovered.push(account.account_id.clone());
+                    if account.store.recover_memory_maintenance_jobs().await.is_err() {
+                        tracing::warn!(
+                            account_id = %account.account_id,
+                            "Memory maintenance job recovery failed."
+                        );
+                    }
+                }
+                enqueue_threshold_scopes(&account.store).await;
+                if sweep {
+                    sweep_scopes(&account.store).await;
+                }
+                // Drain a few due scopes per tick, still strictly one at a time.
+                for _ in 0..4 {
+                    let Ok(jobs) = account.store.due_memory_maintenance_jobs(1).await else {
+                        break;
+                    };
+                    let Some(job) = jobs.into_iter().next() else {
+                        break;
+                    };
+                    let Ok(Some(claimed)) =
+                        account.store.claim_memory_maintenance_job(job.id.clone()).await
+                    else {
+                        continue;
+                    };
+                    process_maintenance_job(&account.store, &claimed).await;
+                }
             }
         }
     });
@@ -269,8 +292,24 @@ impl From<String> for JobError {
     }
 }
 
+/// The unit-test entry point. The notifier is optional, so a test that
+/// never notifies runs exactly like the worker does with one.
+#[cfg(test)]
 async fn process_job(store: &Store, providers: &ProviderManager, job: &MemoryJob) {
-    match run_job(store, providers, job).await {
+    process_job_with(store, providers, job, None).await;
+}
+
+/// H002: the job runner with the account-scoped notifier.
+///
+/// The notifier is a handle the worker passes in, not a process-wide global:
+/// a memory charge moves the budget panel of the account that earned it.
+async fn process_job_with(
+    store: &Store,
+    providers: &ProviderManager,
+    job: &MemoryJob,
+    notify: Option<Arc<tokio::sync::Notify>>,
+) {
+    match run_job_with(store, providers, job, notify.as_ref()).await {
         Ok(JobOutcome::Done { diagnostics }) => {
             let _ = store
                 .finish_memory_job(job.id.clone(), "done".into(), diagnostics)
@@ -611,10 +650,22 @@ fn parse_extraction(text: &str) -> Result<ExtractionOutput, JobError> {
         .map_err(|_| JobError::Retry("extraction_invalid_json".into()))
 }
 
+/// The unit-test entry point. The notifier is optional, so a test that
+/// never notifies runs exactly like the worker does with one.
+#[cfg(test)]
 async fn run_job(
     store: &Store,
     providers: &ProviderManager,
     job: &MemoryJob,
+) -> Result<JobOutcome, JobError> {
+    run_job_with(store, providers, job, None).await
+}
+
+async fn run_job_with(
+    store: &Store,
+    providers: &ProviderManager,
+    job: &MemoryJob,
+    notify: Option<&Arc<tokio::sync::Notify>>,
 ) -> Result<JobOutcome, JobError> {
     if !policy_allows(store, job).await {
         return Ok(JobOutcome::Skipped("memory policy disabled"));
@@ -735,7 +786,7 @@ async fn run_job(
     // Memory M009: the extraction call is made on the bot's behalf, so it is
     // charged once per attempt before anything can fail. A parse retry is a new
     // attempt with its own key; a non-bot conversation charges nothing.
-    charge_extraction(store, job, &completion).await;
+    charge_extraction_with(store, job, &completion, notify).await;
     let parsed = parse_extraction(&completion.text)?;
     if parsed.memories.len() > MAX_CANDIDATES {
         return Err(JobError::Retry("extraction_too_many_candidates".into()));
@@ -950,7 +1001,12 @@ async fn run_job(
 /// ordinary chat is not a bot cost. A provider that reported no counters is
 /// recorded with zero tokens and `usage_source='none'`, which is what the
 /// budget's unmetered count reads.
-async fn charge_extraction(store: &Store, job: &MemoryJob, completion: &Completion) {
+async fn charge_extraction_with(
+    store: &Store,
+    job: &MemoryJob,
+    completion: &Completion,
+    notify: Option<&Arc<tokio::sync::Notify>>,
+) {
     let Some(run_id) = job.run_id.as_deref() else {
         return;
     };
@@ -979,7 +1035,7 @@ async fn charge_extraction(store: &Store, job: &MemoryJob, completion: &Completi
         // A new charge moves `usage_today` and the memory-work share, so the
         // sidebar row and the Settings budget block refresh as it lands.
         Ok(true) => {
-            if let Some(notify) = WORKSPACE_NOTIFY.get() {
+            if let Some(notify) = notify {
                 notify.notify_waiters();
             }
         }

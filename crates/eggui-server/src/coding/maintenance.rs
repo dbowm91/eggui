@@ -5,6 +5,7 @@
 //! past the TTL and purges old tombstones. It never touches an active
 //! workspace and never runs on the request path.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::AppState;
@@ -20,11 +21,15 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// Startup reconciliation. It runs once before the server accepts requests.
 pub async fn startup(state: &AppState) {
-    if let Err(error) = state.coding_workspaces.reconcile().await {
-        tracing::warn!(
-            code = error.code(),
-            "Coding workspace reconciliation failed."
-        );
+    // H002: every account reconciles its own coding workspaces.
+    for account in state.account_states().await {
+        if let Err(error) = account.coding_workspaces.reconcile().await {
+            tracing::warn!(
+                account_id = %account.account_id,
+                code = error.code(),
+                "Coding workspace reconciliation failed."
+            );
+        }
     }
 }
 
@@ -46,17 +51,25 @@ pub fn ttl_cutoff_ms(now_ms: i64, days: u64) -> Option<i64> {
 
 pub(crate) fn spawn(state: AppState) {
     tokio::spawn(async move {
-        state.coding_workspaces.reap_exited_helpers().await;
-        run_idle(&state).await;
-        run_ttl(&state).await;
-        let mut last_ttl = now_ms();
+        // H002: the tick visits every account that may serve content, and the
+        // TTL cadence is per account.
+        let mut last_ttl: HashMap<String, i64> = HashMap::new();
+        let mut first = true;
         loop {
-            tokio::time::sleep(TICK).await;
-            state.coding_workspaces.reap_exited_helpers().await;
-            run_idle(&state).await;
-            if now_ms().saturating_sub(last_ttl) >= TTL_INTERVAL_MS {
-                run_ttl(&state).await;
-                last_ttl = now_ms();
+            if !first {
+                tokio::time::sleep(TICK).await;
+            }
+            first = false;
+            for account in state.account_states().await {
+                account.coding_workspaces.reap_exited_helpers().await;
+                run_idle(&account).await;
+                let last = last_ttl
+                    .entry(account.account_id.clone())
+                    .or_insert(now_ms().saturating_sub(TTL_INTERVAL_MS));
+                if now_ms().saturating_sub(*last) >= TTL_INTERVAL_MS {
+                    run_ttl(&account).await;
+                    *last = now_ms();
+                }
             }
         }
     });

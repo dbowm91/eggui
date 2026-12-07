@@ -1,6 +1,6 @@
 use axum::{
     Json,
-    extract::{Path as AxumPath, State},
+    extract::{Path as AxumPath},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -426,7 +426,7 @@ async fn memory_harness_state(state: &AppState, bot: BotRecord) -> Response {
 }
 
 /// GET /api/v1/memory/harness/profiles.
-pub(crate) async fn list_profiles(State(state): State<AppState>) -> Response {
+pub(crate) async fn list_profiles(state: AppState) -> Response {
     match state.store.list_memory_harness_profiles().await {
         Ok(profiles) => Json(
             profiles
@@ -440,10 +440,7 @@ pub(crate) async fn list_profiles(State(state): State<AppState>) -> Response {
 }
 
 /// GET /api/v1/bots/{id}/memory-harness.
-pub(crate) async fn get_bot_harness(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn get_bot_harness(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     let bot = match bot_or_error(&state, id).await {
         Ok(bot) => bot,
         Err(response) => return response,
@@ -460,7 +457,7 @@ pub(crate) struct PatchBotHarnessRequest {
 
 /// PATCH /api/v1/bots/{id}/memory-harness.
 pub(crate) async fn patch_bot_harness(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<PatchBotHarnessRequest>,
 ) -> Response {
@@ -544,10 +541,7 @@ pub(crate) async fn patch_bot_harness(
 }
 
 /// GET /api/v1/bots/{id}/memory-profile.
-pub(crate) async fn get_bot_profile(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn get_bot_profile(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     let bot = match bot_or_error(&state, id).await {
         Ok(bot) => bot,
         Err(response) => return response,
@@ -577,7 +571,7 @@ pub(crate) struct AssignBotProfileRequest {
 
 /// PATCH /api/v1/bots/{id}/memory-profile.
 pub(crate) async fn assign_bot_profile(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<AssignBotProfileRequest>,
 ) -> Response {
@@ -643,7 +637,7 @@ pub(crate) async fn assign_bot_profile(
 
 /// POST /api/v1/bots/{id}/memory-harness/rollback.
 pub(crate) async fn rollback_bot_profile(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     let bot = match bot_or_error(&state, id).await {
@@ -692,7 +686,7 @@ pub(crate) struct CreateProfileRequest {
 
 /// POST /api/v1/memory/harness/profiles.
 pub(crate) async fn create_profile(
-    State(state): State<AppState>,
+    state: AppState,
     Json(input): Json<CreateProfileRequest>,
 ) -> Response {
     let name = input.name.trim();
@@ -728,10 +722,7 @@ pub(crate) async fn create_profile(
 }
 
 /// POST /api/v1/memory/harness/profiles/{id}/retire.
-pub(crate) async fn retire_profile(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn retire_profile(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state
         .store
         .retire_memory_harness_profile(id, now_ms())
@@ -833,10 +824,7 @@ fn heldout_report(config: &MemoryHarnessConfig) -> Value {
 
 /// POST /api/v1/memory/harness/runs. The bounded held-out suite is synchronous
 /// and finishes in-process; it never calls a model provider or edits memories.
-pub(crate) async fn create_run(
-    State(state): State<AppState>,
-    Json(input): Json<CreateRunRequest>,
-) -> Response {
+pub(crate) async fn create_run(state: AppState, Json(input): Json<CreateRunRequest>) -> Response {
     let profile = match state
         .store
         .memory_harness_profile(input.profile_id.clone())
@@ -910,10 +898,7 @@ pub(crate) async fn create_run(
 }
 
 /// GET /api/v1/memory/harness/runs/{id}.
-pub(crate) async fn get_run(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn get_run(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.memory_harness_run(id).await {
         Ok(Some(run)) => Json(harness_run_dto(run)).into_response(),
         Ok(None) => api_error(
@@ -1049,7 +1034,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let get = get_bot_harness(State(state.clone()), AxumPath(bot.id.clone())).await;
+        let get = get_bot_harness(state.clone(), AxumPath(bot.id.clone())).await;
         assert_eq!(get.status(), StatusCode::OK);
         let default = response_json(get).await;
         assert_eq!(default["source"], "default");
@@ -1058,7 +1043,7 @@ mod tests {
         assert_eq!(default["last_evaluation"], serde_json::Value::Null);
 
         let patch = patch_bot_harness(
-            State(state.clone()),
+            state.clone(),
             AxumPath(bot.id.clone()),
             Json(PatchBotHarnessRequest {
                 enabled: None,
@@ -1100,7 +1085,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let active = get_bot_harness(State(state.clone()), AxumPath(bot.id.clone())).await;
+        let active = get_bot_harness(state.clone(), AxumPath(bot.id.clone())).await;
         assert_eq!(active.status(), StatusCode::OK);
         let active = response_json(active).await;
         assert_eq!(active["source"], "bot");
@@ -1108,7 +1093,7 @@ mod tests {
         assert_eq!(active["profile_id"], profile.id);
         assert_eq!(active["last_evaluation"], serde_json::Value::Null);
 
-        let resolved = get_bot_profile(State(state.clone()), AxumPath(bot.id.clone())).await;
+        let resolved = get_bot_profile(state.clone(), AxumPath(bot.id.clone())).await;
         assert_eq!(resolved.status(), StatusCode::OK);
         let resolved = response_json(resolved).await;
         assert_eq!(resolved["source"], "bot");
@@ -1119,7 +1104,7 @@ mod tests {
             .retire_memory_harness_profile(profile.id, 3)
             .await
             .unwrap();
-        let fallback = get_bot_harness(State(state), AxumPath(bot.id)).await;
+        let fallback = get_bot_harness(state, AxumPath(bot.id)).await;
         assert_eq!(fallback.status(), StatusCode::OK);
         let fallback = response_json(fallback).await;
         assert_eq!(fallback["source"], "default");
@@ -1131,7 +1116,7 @@ mod tests {
     async fn profile_and_run_routes_return_named_dtos() {
         let (_directory, state) = test_state().await;
         let created = create_profile(
-            State(state.clone()),
+            state.clone(),
             Json(CreateProfileRequest {
                 name: "Route profile".into(),
                 model_key: "connection:model".into(),
@@ -1144,7 +1129,7 @@ mod tests {
         let profile = response_json(created).await;
         assert_eq!(profile["status"], "draft");
         assert_eq!(profile["created_by"], "owner");
-        let listed = list_profiles(State(state.clone())).await;
+        let listed = list_profiles(state.clone()).await;
         assert_eq!(listed.status(), StatusCode::OK);
         assert!(
             response_json(listed)
@@ -1156,7 +1141,7 @@ mod tests {
         );
 
         let run = create_run(
-            State(state.clone()),
+            state.clone(),
             Json(CreateRunRequest {
                 profile_id: profile["id"].as_str().unwrap().to_owned(),
                 bot_id: None,
@@ -1169,7 +1154,7 @@ mod tests {
         assert_eq!(run["kind"], "canary");
         assert_eq!(run["status"], "completed");
         let fetched = get_run(
-            State(state.clone()),
+            state.clone(),
             AxumPath(run["id"].as_str().unwrap().to_owned()),
         )
         .await;
@@ -1177,7 +1162,7 @@ mod tests {
         assert_eq!(response_json(fetched).await, run);
 
         let retired = retire_profile(
-            State(state),
+            state,
             AxumPath(profile["id"].as_str().unwrap().to_owned()),
         )
         .await;
@@ -1372,7 +1357,7 @@ mod tests {
         let bot = store.create_bot(Some("policy route".into())).await.unwrap();
         let state = AppState::new("127.0.0.1:1", providers, store);
         let response = super::super::patch_bot_memory_policy_route(
-            axum::extract::State(state),
+            state,
             axum::extract::Path(bot.id),
             axum::Json(super::super::PatchBotMemoryPolicyRequest {
                 quota_items: Some(0),

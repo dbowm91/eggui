@@ -41,6 +41,105 @@
       ],
       "type": "object"
     },
+    "AdminAccount": {
+      "description": "H002: one account as the administrator sees it. It carries control-plane\nfields only: no content row, no password hash and no data root.",
+      "properties": {
+        "created_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "disabled_at_ms": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "display_name": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "last_login_at_ms": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "must_change_password": {
+          "type": "boolean"
+        },
+        "open_runtime": {
+          "description": "H002: whether this account's runtime is open right now.",
+          "type": "boolean"
+        },
+        "role": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "username": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "username",
+        "display_name",
+        "role",
+        "state",
+        "must_change_password",
+        "created_at_ms",
+        "last_login_at_ms",
+        "disabled_at_ms",
+        "open_runtime"
+      ],
+      "type": "object"
+    },
+    "AdminAccountList": {
+      "description": "H002: the accounts the administrator may see.",
+      "properties": {
+        "accounts": {
+          "items": {
+            "$ref": "#/$defs/AdminAccount"
+          },
+          "type": "array"
+        },
+        "open_runtime_count": {
+          "description": "H002: how many account runtimes are open right now.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "open_runtime_limit": {
+          "description": "H002: the bound on open account runtimes.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "accounts",
+        "open_runtime_limit",
+        "open_runtime_count"
+      ],
+      "type": "object"
+    },
+    "AdminAccountResponse": {
+      "description": "H002: one account in a response.",
+      "properties": {
+        "account": {
+          "$ref": "#/$defs/AdminAccount"
+        }
+      },
+      "required": [
+        "account"
+      ],
+      "type": "object"
+    },
     "AgentActivityEntry": {
       "properties": {
         "at_ms": {
@@ -7280,6 +7379,36 @@
         "model_ui",
         "model_plugins",
         "page_id"
+      ],
+      "type": "object"
+    },
+    "CreateAccountRequest": {
+      "description": "H002: the account creation payload. The password is hashed by the control\nplane and never stored in the clear.",
+      "properties": {
+        "display_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "password": {
+          "type": "string"
+        },
+        "role": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "username": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "username",
+        "password",
+        "display_name",
+        "role"
       ],
       "type": "object"
     },
@@ -14904,6 +15033,35 @@
       ],
       "type": "string"
     },
+    "UpdateAccountRequest": {
+      "description": "H002: the account update payload. Every field is optional; a new password\nforces a change at the next login.",
+      "properties": {
+        "password": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "role": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "role",
+        "state",
+        "password"
+      ],
+      "type": "object"
+    },
     "UpdateAgentNote": {
       "properties": {
         "actor_agent_id": {
@@ -15366,6 +15524,15 @@
     "add_page_source_input": {
       "$ref": "#/$defs/AddPageSourceInput"
     },
+    "admin_account": {
+      "$ref": "#/$defs/AdminAccount"
+    },
+    "admin_account_list": {
+      "$ref": "#/$defs/AdminAccountList"
+    },
+    "admin_account_response": {
+      "$ref": "#/$defs/AdminAccountResponse"
+    },
     "agent_activity_entry": {
       "$ref": "#/$defs/AgentActivityEntry"
     },
@@ -15719,6 +15886,9 @@
     },
     "conversation_summary": {
       "$ref": "#/$defs/ConversationSummary"
+    },
+    "create_account_request": {
+      "$ref": "#/$defs/CreateAccountRequest"
     },
     "create_agent_note": {
       "$ref": "#/$defs/CreateAgentNote"
@@ -16218,6 +16388,9 @@
     "tool_surface_name": {
       "$ref": "#/$defs/ToolSurfaceName"
     },
+    "update_account_request": {
+      "$ref": "#/$defs/UpdateAccountRequest"
+    },
     "update_agent_note": {
       "$ref": "#/$defs/UpdateAgentNote"
     },
@@ -16541,6 +16714,11 @@
     "capture_admission_preview",
     "capture_preview",
     "capture_playbook_draft_response",
+    "admin_account",
+    "admin_account_list",
+    "admin_account_response",
+    "create_account_request",
+    "update_account_request",
     "pet_record",
     "conversation_summary",
     "conversation_list_entry",

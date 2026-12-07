@@ -2,7 +2,7 @@
 use super::*;
 use axum::{
     body::Bytes,
-    extract::{Path as AxumPath, Query, State},
+    extract::{Path as AxumPath, Query},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -42,10 +42,7 @@ fn agent_error(error: StoreError) -> Response {
 pub(crate) struct AgentsQuery {
     root: Option<String>,
 }
-pub(crate) async fn list_agents(
-    State(state): State<AppState>,
-    Query(query): Query<AgentsQuery>,
-) -> Response {
+pub(crate) async fn list_agents(state: AppState, Query(query): Query<AgentsQuery>) -> Response {
     if let Some(root) = query.root.as_deref()
         && state
             .store
@@ -181,7 +178,7 @@ async fn autonomous_root_agent(
 /// The teams under each main bot: the group leads, the agents they hold and
 /// the task groups they run. A group lead belongs to the main bot it works
 /// under, so the owner sees the shape of the work in one place.
-pub(crate) async fn list_agent_teams(State(state): State<AppState>) -> Response {
+pub(crate) async fn list_agent_teams(state: AppState) -> Response {
     let tree = match state.store.list_agents(None).await {
         Ok(tree) => tree,
         Err(error) => return agent_error(error),
@@ -299,7 +296,7 @@ pub(crate) struct AgentActivityQuery {
 /// What an agent and the agents under it have done: the capability grants,
 /// the withdrawals and the lifecycle steps, newest first.
 pub(crate) async fn list_agent_activity(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<AgentActivityQuery>,
 ) -> Response {
@@ -394,10 +391,7 @@ struct AgentDetail {
     workspace: AgentWorkspaceDetail,
     delegation_refusals: Vec<eggui_store::AgentDelegationRefusal>,
 }
-pub(crate) async fn get_agent(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn get_agent(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     if state
         .store
         .get_agent(id.clone())
@@ -492,7 +486,7 @@ pub(crate) struct AgentMemoryQuery {
 }
 
 pub(crate) async fn get_agent_memory(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<AgentMemoryQuery>,
 ) -> Response {
@@ -527,7 +521,7 @@ pub(crate) struct AgentAuditQuery {
     limit: Option<usize>,
 }
 pub(crate) async fn list_agent_audit_route(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(root_id): AxumPath<String>,
     Query(query): Query<AgentAuditQuery>,
 ) -> Response {
@@ -564,7 +558,7 @@ pub(crate) struct AgentMessageQuery {
 /// the viewer must be the agent itself or an ancestor root, so a sibling can
 /// never read another branch's traffic.
 pub(crate) async fn list_agent_messages_route(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(agent_id): AxumPath<String>,
     Query(query): Query<AgentMessageQuery>,
 ) -> Response {
@@ -617,7 +611,7 @@ pub(crate) struct OwnerAgentAnswerRequest {
 /// is self-addressed, so the answer is recorded against the root exactly the
 /// way a parent agent's answer is recorded for a child question.
 pub(crate) async fn owner_answer_agent_question(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath((root_id, message_id)): AxumPath<(String, String)>,
     Json(input): Json<OwnerAgentAnswerRequest>,
 ) -> Response {
@@ -649,7 +643,7 @@ pub(crate) async fn owner_answer_agent_question(
 }
 
 pub(crate) async fn list_agent_grants_route(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(agent_id): AxumPath<String>,
 ) -> Response {
     if state
@@ -681,7 +675,7 @@ pub(crate) struct OwnerGrantRequest {
     expires_at_ms: Option<i64>,
 }
 pub(crate) async fn owner_grant_agent_capability(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(agent_id): AxumPath<String>,
     Json(input): Json<OwnerGrantRequest>,
 ) -> Response {
@@ -740,7 +734,7 @@ pub(crate) async fn owner_grant_agent_capability(
 }
 
 pub(crate) async fn owner_revoke_agent_capability(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath((agent_id, grant_id)): AxumPath<(String, String)>,
 ) -> Response {
     let grants = match state.store.list_agent_grants(agent_id.clone()).await {
@@ -777,7 +771,7 @@ pub(crate) struct AgentMcpSwitchRequest {
     enabled: bool,
 }
 pub(crate) async fn set_agent_mcp_switch(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(root_id): AxumPath<String>,
     Json(input): Json<AgentMcpSwitchRequest>,
 ) -> Response {
@@ -814,7 +808,7 @@ pub(crate) struct ResolveCapabilityRequest {
     decision: String,
 }
 pub(crate) async fn owner_resolve_capability_request(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath((root_id, message_id)): AxumPath<(String, String)>,
     Json(input): Json<ResolveCapabilityRequest>,
 ) -> Response {
@@ -917,7 +911,7 @@ pub(crate) async fn owner_resolve_capability_request(
     Json(serde_json::json!({"resolved":true,"decision":input.decision})).into_response()
 }
 
-pub(crate) async fn list_quarantined_memories(State(state): State<AppState>) -> Response {
+pub(crate) async fn list_quarantined_memories(state: AppState) -> Response {
     match state.store.list_quarantined_memories(500).await {
         Ok(items) => Json(items).into_response(),
         Err(error) => agent_error(error),
@@ -930,7 +924,7 @@ pub(crate) struct EditQuarantinedMemory {
     content: String,
 }
 pub(crate) async fn edit_quarantined_memory_route(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<EditQuarantinedMemory>,
 ) -> Response {
@@ -957,7 +951,7 @@ pub(crate) struct PromoteQuarantinedMemory {
     expected_updated_at_ms: i64,
 }
 pub(crate) async fn promote_quarantined_memory_route(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<PromoteQuarantinedMemory>,
 ) -> Response {
@@ -984,7 +978,7 @@ pub(crate) struct RejectQuarantinedMemory {
     reason: String,
 }
 pub(crate) async fn reject_quarantined_memory_route(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<RejectQuarantinedMemory>,
 ) -> Response {
@@ -1032,7 +1026,7 @@ struct CreateAgentRequest {
     #[serde(default)]
     model_id: Option<String>,
 }
-pub(crate) async fn create_agent(State(state): State<AppState>, body: Bytes) -> Response {
+pub(crate) async fn create_agent(state: AppState, body: Bytes) -> Response {
     let input = match serde_json::from_slice::<CreateAgentRequest>(&body) {
         Ok(v) => v,
         Err(_) => {
@@ -1085,7 +1079,7 @@ pub(crate) struct AgentPatchRequest {
     tools: Option<Vec<String>>,
 }
 pub(crate) async fn patch_agent(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<AgentPatchRequest>,
 ) -> Response {
@@ -1109,22 +1103,13 @@ pub(crate) async fn patch_agent(
         Err(error) => agent_error(error),
     }
 }
-pub(crate) async fn pause_agent(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn pause_agent(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     mutate_agent(state, id, AgentAction::Pause).await
 }
-pub(crate) async fn resume_agent(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn resume_agent(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     mutate_agent(state, id, AgentAction::Resume).await
 }
-pub(crate) async fn archive_agent(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn archive_agent(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     let run_ids = match state
         .store
         .cancel_agent_subtree(id.clone(), super::now_ms())
@@ -1178,7 +1163,7 @@ pub(crate) struct TaskGroupsQuery {
     state: Option<String>,
 }
 pub(crate) async fn list_task_groups(
-    State(state): State<AppState>,
+    state: AppState,
     Query(query): Query<TaskGroupsQuery>,
 ) -> Response {
     match state
@@ -1191,7 +1176,7 @@ pub(crate) async fn list_task_groups(
     }
 }
 pub(crate) async fn create_task_group(
-    State(state): State<AppState>,
+    state: AppState,
     Json(input): Json<NewTaskGroup>,
 ) -> Response {
     match state.store.create_task_group(input).await {
@@ -1199,10 +1184,7 @@ pub(crate) async fn create_task_group(
         Err(error) => agent_error(error),
     }
 }
-pub(crate) async fn get_task_group(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn get_task_group(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.get_task_group(id).await {
         Ok(Some(group)) => Json(group).into_response(),
         Ok(None) => api_error(
@@ -1219,7 +1201,7 @@ pub(crate) struct TaskGroupArchiveQuery {
 }
 
 pub(crate) async fn export_task_group_archive(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<TaskGroupArchiveQuery>,
 ) -> Response {
@@ -1313,7 +1295,7 @@ fn task_group_archive_markdown(archive: &eggui_store::TaskGroupArchive) -> Strin
 }
 
 pub(crate) async fn patch_task_group(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<TaskGroupPatch>,
 ) -> Response {
@@ -1327,22 +1309,13 @@ pub(crate) async fn patch_task_group(
         Err(error) => agent_error(error),
     }
 }
-pub(crate) async fn pause_task_group(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn pause_task_group(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     transition_group(state, id, "paused").await
 }
-pub(crate) async fn resume_task_group(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn resume_task_group(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     transition_group(state, id, "active").await
 }
-pub(crate) async fn cancel_task_group(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn cancel_task_group(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state
         .store
         .cancel_task_group_with_agents(id, super::now_ms())
@@ -1381,7 +1354,7 @@ async fn transition_group(state: AppState, id: String, to: &str) -> Response {
     }
 }
 pub(crate) async fn create_task_item(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(group_id): AxumPath<String>,
     Json(input): Json<NewTaskItem>,
 ) -> Response {
@@ -1391,7 +1364,7 @@ pub(crate) async fn create_task_item(
     }
 }
 pub(crate) async fn patch_task_item(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<TaskItemPatch>,
 ) -> Response {
@@ -1410,7 +1383,7 @@ pub(crate) struct EventsQuery {
     after: Option<i64>,
 }
 pub(crate) async fn task_events(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(group_id): AxumPath<String>,
     Query(query): Query<EventsQuery>,
 ) -> Response {
@@ -5320,10 +5293,7 @@ pub(crate) async fn notify_budget_exhausted(state: &AppState, agent: &eggui_stor
 pub(crate) struct OwnerQueueQuery {
     root_agent_id: Option<String>,
 }
-pub(crate) async fn owner_queue(
-    State(state): State<AppState>,
-    Query(query): Query<OwnerQueueQuery>,
-) -> Response {
+pub(crate) async fn owner_queue(state: AppState, Query(query): Query<OwnerQueueQuery>) -> Response {
     let Some(root_id) = query.root_agent_id.filter(|value| !value.trim().is_empty()) else {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -5378,7 +5348,7 @@ pub(crate) struct WorkItemsQuery {
 }
 
 pub(crate) async fn owner_work_items(
-    State(state): State<AppState>,
+    state: AppState,
     Query(query): Query<WorkItemsQuery>,
 ) -> Response {
     use eggui_core::client_api_dtos as client_dto;
@@ -5458,7 +5428,7 @@ pub(crate) struct NotesQuery {
     viewer_agent_id: Option<String>,
 }
 pub(crate) async fn list_agent_notes(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(subject_agent_id): AxumPath<String>,
     Query(query): Query<NotesQuery>,
 ) -> Response {
@@ -5489,7 +5459,7 @@ pub(crate) struct CreateNoteRequest {
     tags: String,
 }
 pub(crate) async fn create_agent_note(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(subject_agent_id): AxumPath<String>,
     Json(input): Json<CreateNoteRequest>,
 ) -> Response {
@@ -5515,7 +5485,7 @@ pub(crate) struct UpdateNoteRequest {
     tags: String,
 }
 pub(crate) async fn update_agent_note(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(note_id): AxumPath<String>,
     Json(input): Json<UpdateNoteRequest>,
 ) -> Response {
@@ -5534,7 +5504,7 @@ pub(crate) async fn update_agent_note(
     }
 }
 pub(crate) async fn delete_agent_note(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(note_id): AxumPath<String>,
     Query(query): Query<NotesQuery>,
 ) -> Response {
@@ -5564,7 +5534,7 @@ pub(crate) struct BlackboardQuery {
     viewer_agent_id: Option<String>,
 }
 pub(crate) async fn list_blackboard(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(group_id): AxumPath<String>,
     Query(query): Query<BlackboardQuery>,
 ) -> Response {
@@ -5593,7 +5563,7 @@ pub(crate) struct CreateBlackboardRequest {
     tags: String,
 }
 pub(crate) async fn create_blackboard(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(group_id): AxumPath<String>,
     Json(input): Json<CreateBlackboardRequest>,
 ) -> Response {
@@ -5624,7 +5594,7 @@ pub(crate) struct UpdateBlackboardRequest {
     status: String,
 }
 pub(crate) async fn update_blackboard(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(entry_id): AxumPath<String>,
     Json(input): Json<UpdateBlackboardRequest>,
 ) -> Response {
@@ -5651,7 +5621,7 @@ pub(crate) async fn update_blackboard(
     }
 }
 pub(crate) async fn delete_blackboard(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(entry_id): AxumPath<String>,
     Query(query): Query<NotesQuery>,
 ) -> Response {
@@ -5694,7 +5664,7 @@ pub(crate) struct OwnerLifecycleRequest {
     new_group_id: Option<String>,
 }
 pub(crate) async fn owner_lifecycle(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(agent_id): AxumPath<String>,
     Json(input): Json<OwnerLifecycleRequest>,
 ) -> Response {
@@ -5747,7 +5717,7 @@ pub(crate) struct WaiveRequest {
     notes: String,
 }
 pub(crate) async fn waive_task_item(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(item_id): AxumPath<String>,
     Json(input): Json<WaiveRequest>,
 ) -> Response {
@@ -5777,7 +5747,7 @@ pub(crate) struct VerifyTaskItemRequest {
 /// here adds a second verification rule; the route only gives the owner
 /// queue a door onto the action that already existed as an agent tool.
 pub(crate) async fn verify_task_item(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(item_id): AxumPath<String>,
     Json(input): Json<VerifyTaskItemRequest>,
 ) -> Response {
@@ -5802,7 +5772,7 @@ pub(crate) struct CutRequest {
     reason: String,
 }
 pub(crate) async fn request_agent_cut(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(lead_id): AxumPath<String>,
     Json(input): Json<CutRequest>,
 ) -> Response {
@@ -5884,7 +5854,7 @@ pub(crate) struct CutPlanRequest {
     plan: String,
 }
 pub(crate) async fn reply_agent_cut_plan(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(lead_id): AxumPath<String>,
     Json(input): Json<CutPlanRequest>,
 ) -> Response {
@@ -5961,7 +5931,7 @@ pub(crate) struct CutDecisionRequest {
     selected_agent_ids: Vec<String>,
 }
 pub(crate) async fn decide_agent_cut(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(lead_id): AxumPath<String>,
     Json(input): Json<CutDecisionRequest>,
 ) -> Response {

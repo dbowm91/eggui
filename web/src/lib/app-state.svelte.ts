@@ -2508,6 +2508,11 @@ class AppState {
       document.title = 'Work items · EggUI';
       return;
     }
+    // H002: the administrator console.
+    if (route.name === 'admin') {
+      document.title = 'Administration · EggUI';
+      return;
+    }
     if (route.name === 'project') {
       const folder = this.folders.find(item => item.id === route.folderId);
       document.title = folder ? `${folder.name} · EggUI` : 'Project · EggUI';

@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use axum::{
     Json,
-    extract::{Path as AxumPath, State},
+    extract::Path as AxumPath,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -58,7 +58,7 @@ pub async fn servers_payload(state: &AppState) -> serde_json::Value {
 }
 
 /// `GET /api/v1/mcp`
-pub async fn list_mcp(State(state): State<AppState>) -> Response {
+pub async fn list_mcp(state: AppState) -> Response {
     Json(servers_payload(&state).await).into_response()
 }
 
@@ -120,7 +120,7 @@ fn host_unavailable(state: &AppState) -> Option<Response> {
 }
 
 /// `POST /api/v1/mcp/servers`
-pub async fn add_server(State(state): State<AppState>, Json(input): Json<ServerInput>) -> Response {
+pub async fn add_server(state: AppState, Json(input): Json<ServerInput>) -> Response {
     if let Some(response) = host_unavailable(&state) {
         return response;
     }
@@ -166,7 +166,7 @@ pub struct ServerPatch {
 /// stdio to HTTP would carry an `Authorization` header to a command line or a
 /// command path into a URL. Delete and add instead, which re-enters review.
 pub async fn patch_server(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<ServerPatch>,
 ) -> Response {
@@ -208,10 +208,7 @@ pub async fn patch_server(
 }
 
 /// `DELETE /api/v1/mcp/servers/{id}`
-pub async fn delete_server(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub async fn delete_server(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     if let Some(response) = host_unavailable(&state) {
         return response;
     }
@@ -231,10 +228,7 @@ pub async fn delete_server(
 /// Connects, lists the server's tools and records every observed hash. A tool
 /// seen for the first time, or one whose description/schema moved, is returned
 /// with `quarantined`/`changed` and is not advertised anywhere.
-pub async fn review_server(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub async fn review_server(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     if let Some(response) = host_unavailable(&state) {
         return response;
     }
@@ -268,7 +262,7 @@ pub struct ApproveInput {
 
 /// `POST /api/v1/mcp/servers/{id}/tools/{tool}/approve`
 pub async fn approve_tool(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath((id, tool)): AxumPath<(String, String)>,
     Json(input): Json<ApproveInput>,
 ) -> Response {
@@ -303,7 +297,7 @@ pub async fn approve_tool(
 
 /// `POST /api/v1/mcp/servers/{id}/tools/{tool}/disable`
 pub async fn disable_tool(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath((id, tool)): AxumPath<(String, String)>,
 ) -> Response {
     if let Some(response) = host_unavailable(&state) {
@@ -358,10 +352,7 @@ pub struct KillSwitchInput {
 ///
 /// Disabling drains active discovery and owner-approved invocations before
 /// flipping the in-memory mirror and shutting down live stdio clients.
-pub async fn kill_switch(
-    State(state): State<AppState>,
-    Json(input): Json<KillSwitchInput>,
-) -> Response {
+pub async fn kill_switch(state: AppState, Json(input): Json<KillSwitchInput>) -> Response {
     if let Some(response) = host_unavailable(&state) {
         return response;
     }
@@ -423,10 +414,7 @@ pub async fn kill_switch(
 }
 
 /// `GET /api/v1/conversations/{id}/mcp-consent`
-pub async fn get_consent(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub async fn get_consent(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.mcp_consent(id).await {
         Ok(allowed) => Json(json!({ "allowed": allowed })).into_response(),
         Err(error) => api_error(
@@ -448,7 +436,7 @@ pub struct ConsentInput {
 /// new-chat default at creation; conversations without a stored opt-in remain
 /// fail-closed.
 pub async fn set_consent(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<ConsentInput>,
 ) -> Response {

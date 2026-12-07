@@ -646,6 +646,9 @@ export type ToolTierName = "core" | "discoverable";
 export interface EggUIClientAPISharedWireTypes {
   active_agent_group: ActiveAgentGroup;
   add_page_source_input: AddPageSourceInput;
+  admin_account: AdminAccount;
+  admin_account_list: AdminAccountList;
+  admin_account_response: AdminAccountResponse;
   agent_activity_entry: AgentActivityEntry;
   agent_audit_entry: AgentAuditEntry;
   agent_detail: AgentDetail;
@@ -764,6 +767,7 @@ export interface EggUIClientAPISharedWireTypes {
   conversation_list_entry: ConversationListEntry;
   conversation_message: ConversationMessage;
   conversation_summary: ConversationSummary;
+  create_account_request: CreateAccountRequest;
   create_agent_note: CreateAgentNote;
   create_blackboard_entry: CreateBlackboardEntry;
   create_page_input: CreatePageInput;
@@ -930,6 +934,7 @@ export interface EggUIClientAPISharedWireTypes {
   tool_row: ToolRow;
   tool_surface_budget: ToolSurfaceBudget;
   tool_surface_name: ToolSurfaceName;
+  update_account_request: UpdateAccountRequest;
   update_agent_note: UpdateAgentNote;
   update_blackboard_entry: UpdateBlackboardEntry;
   update_page_input: UpdatePageInput;
@@ -961,6 +966,57 @@ export interface AddPageSourceInput {
   kind: string;
   label?: string | null;
   ref: string;
+}
+/**
+ * H002: one account as the administrator sees it. It carries control-plane
+ * fields only: no content row, no password hash and no data root.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "AdminAccount".
+ */
+export interface AdminAccount {
+  created_at_ms: number;
+  disabled_at_ms: number | null;
+  display_name: string;
+  id: string;
+  last_login_at_ms: number | null;
+  must_change_password: boolean;
+  /**
+   * H002: whether this account's runtime is open right now.
+   */
+  open_runtime: boolean;
+  role: string;
+  state: string;
+  username: string;
+  [k: string]: unknown;
+}
+/**
+ * H002: the accounts the administrator may see.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "AdminAccountList".
+ */
+export interface AdminAccountList {
+  accounts: AdminAccount[];
+  /**
+   * H002: how many account runtimes are open right now.
+   */
+  open_runtime_count: number;
+  /**
+   * H002: the bound on open account runtimes.
+   */
+  open_runtime_limit: number;
+  [k: string]: unknown;
+}
+/**
+ * H002: one account in a response.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "AdminAccountResponse".
+ */
+export interface AdminAccountResponse {
+  account: AdminAccount;
+  [k: string]: unknown;
 }
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
@@ -2736,6 +2792,20 @@ export interface ConversationMessage {
   id: string;
   role: string;
   text: string;
+  [k: string]: unknown;
+}
+/**
+ * H002: the account creation payload. The password is hashed by the control
+ * plane and never stored in the clear.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "CreateAccountRequest".
+ */
+export interface CreateAccountRequest {
+  display_name: string | null;
+  password: string;
+  role: string | null;
+  username: string;
   [k: string]: unknown;
 }
 /**
@@ -5430,6 +5500,19 @@ export interface ToolRow {
    * Tools M006: the provider-facing tool and the action inside it.
    */
   wire: string;
+  [k: string]: unknown;
+}
+/**
+ * H002: the account update payload. Every field is optional; a new password
+ * forces a change at the next login.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "UpdateAccountRequest".
+ */
+export interface UpdateAccountRequest {
+  password: string | null;
+  role: string | null;
+  state: string | null;
   [k: string]: unknown;
 }
 /**

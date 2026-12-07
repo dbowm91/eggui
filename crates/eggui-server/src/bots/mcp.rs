@@ -4,7 +4,7 @@
 
 use axum::{
     Json,
-    extract::{Path as AxumPath, State},
+    extract::Path as AxumPath,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -47,10 +47,7 @@ pub(crate) struct AutonomyInput {
 
 /// GET /api/v1/bots/{id}/capabilities: what the bot may use, what the owner
 /// took away, and whether its main agent decides for itself.
-pub(crate) async fn list_capabilities(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn list_capabilities(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     if let Err(response) = bot_exists(&state, &id).await {
         return response;
     }
@@ -93,7 +90,7 @@ pub(crate) async fn list_capabilities(
 /// POST /api/v1/bots/{id}/capabilities/deny: the owner takes one tool or
 /// plugin away from this bot.
 pub(crate) async fn deny_capability(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<CapabilityInput>,
 ) -> Response {
@@ -119,7 +116,7 @@ pub(crate) async fn deny_capability(
 
 /// POST /api/v1/bots/{id}/capabilities/allow: the owner gives a tool back.
 pub(crate) async fn allow_capability(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<CapabilityInput>,
 ) -> Response {
@@ -142,7 +139,7 @@ pub(crate) async fn allow_capability(
 /// POST /api/v1/bots/{id}/autonomy: whether the main agent of this bot
 /// decides for itself.
 pub(crate) async fn set_autonomy(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<AutonomyInput>,
 ) -> Response {
@@ -172,10 +169,7 @@ async fn bot_exists(state: &AppState, id: &str) -> Result<eggui_store::BotRecord
 
 /// GET /api/v1/bots/{id}/mcp-capabilities: grants, exact-call approvals,
 /// approved MCP tools and hash-only audit.
-pub(crate) async fn get_capabilities(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn get_capabilities(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     let _bot = match bot_exists(&state, &id).await {
         Ok(bot) => bot,
         Err(response) => return response,
@@ -239,7 +233,7 @@ pub(crate) async fn get_capabilities(
 
 /// PATCH /api/v1/bots/{id}/mcp-capabilities: per-bot capability kill switch.
 pub(crate) async fn set_capabilities_paused(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<PauseInput>,
 ) -> Response {
@@ -263,7 +257,7 @@ pub(crate) async fn set_capabilities_paused(
 
 /// POST /api/v1/bots/{id}/mcp-grants: grant one currently owner-approved tool.
 pub(crate) async fn grant_tool(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<GrantInput>,
 ) -> Response {
@@ -332,7 +326,7 @@ pub(crate) async fn grant_tool(
 
 /// DELETE /api/v1/bots/{id}/mcp-grants/{grant_id}.
 pub(crate) async fn revoke_tool(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath((id, grant_id)): AxumPath<(String, String)>,
 ) -> Response {
     if let Err(response) = bot_exists(&state, &id).await {
@@ -361,7 +355,7 @@ pub(crate) async fn revoke_tool(
 /// POST /api/v1/bots/{id}/mcp-approvals/{approval_id}/approve. Executes only
 /// the stored arguments once; this never resumes a model run.
 pub(crate) async fn approve_invocation(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath((id, approval_id)): AxumPath<(String, String)>,
 ) -> Response {
     let bot = match bot_exists(&state, &id).await {
@@ -578,7 +572,7 @@ pub(crate) async fn approve_invocation(
 
 /// POST /api/v1/bots/{id}/mcp-approvals/{approval_id}/deny.
 pub(crate) async fn deny_invocation(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath((id, approval_id)): AxumPath<(String, String)>,
 ) -> Response {
     if let Err(response) = bot_exists(&state, &id).await {

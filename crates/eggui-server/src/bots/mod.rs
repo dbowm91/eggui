@@ -7,7 +7,7 @@
 use axum::{
     Json,
     body::Bytes,
-    extract::{Path as AxumPath, Query, State},
+    extract::{Path as AxumPath, Query},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -311,7 +311,7 @@ struct CreateBotRequest {
 }
 
 /// `GET /api/v1/bots` — active, then paused, then retired.
-pub(crate) async fn list_bots(State(state): State<AppState>) -> Response {
+pub(crate) async fn list_bots(state: AppState) -> Response {
     match state.store.list_bots().await {
         Ok(bots) => {
             let bots = decorated_many(&state, bots).await;
@@ -322,7 +322,7 @@ pub(crate) async fn list_bots(State(state): State<AppState>) -> Response {
 }
 
 /// `POST /api/v1/bots` — accepts an empty body, `{}`, or `{"name": "..."}`.
-pub(crate) async fn create_bot(State(state): State<AppState>, body: Bytes) -> Response {
+pub(crate) async fn create_bot(state: AppState, body: Bytes) -> Response {
     let name = if body.is_empty() {
         None
     } else {
@@ -347,10 +347,7 @@ pub(crate) async fn create_bot(State(state): State<AppState>, body: Bytes) -> Re
 }
 
 /// `GET /api/v1/bots/{id}`
-pub(crate) async fn get_bot(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn get_bot(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.get_bot(id).await {
         Ok(Some(bot)) => Json(decorated(&state, bot).await).into_response(),
         Ok(None) => bot_not_found(),
@@ -404,7 +401,7 @@ pub(crate) struct PatchBotRequest {
 
 /// `PATCH /api/v1/bots/{id}`
 pub(crate) async fn patch_bot(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<PatchBotRequest>,
 ) -> Response {
@@ -571,7 +568,7 @@ struct PauseBotRequest {
 
 /// `POST /api/v1/bots/{id}/pause` — body optional `{"reason": "..."}`.
 pub(crate) async fn pause_bot(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     body: Bytes,
 ) -> Response {
@@ -604,10 +601,7 @@ pub(crate) async fn pause_bot(
 /// through the scheduled tasks its own conversations own, and both are runs,
 /// so one action discontinues the current one. The bot itself is kept:
 /// stopping work is not retiring the bot.
-pub(crate) async fn stop_bot(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn stop_bot(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     let bot = match state.store.get_bot(id.clone()).await {
         Ok(Some(bot)) => bot,
         Ok(None) => {
@@ -660,10 +654,7 @@ pub(crate) async fn stop_bot(
 }
 
 /// `POST /api/v1/bots/{id}/resume`
-pub(crate) async fn resume_bot(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn resume_bot(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.resume_bot(id).await {
         Ok(mut bot) => {
             // Resuming with allowance available clears a leftover system
@@ -681,10 +672,7 @@ pub(crate) async fn resume_bot(
 }
 
 /// `POST /api/v1/bots/{id}/retire` — idempotent.
-pub(crate) async fn retire_bot(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn retire_bot(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     let bot_gate = state.mcp.bot_execution_gate(&id).await;
     let _execution_guard = bot_gate.write().await;
     match state.store.retire_bot(id).await {
@@ -701,10 +689,7 @@ pub(crate) async fn retire_bot(
 }
 
 /// `POST /api/v1/bots/{id}/re-enlist`
-pub(crate) async fn reenlist_bot(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn reenlist_bot(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.reenlist_bot(id).await {
         Ok(bot) => {
             changed(&state);
@@ -726,7 +711,7 @@ struct TempIncreaseRequest {
 /// applied; it is a timestamp, never a timer. A retired bot refuses the change
 /// and an owner-paused bot stores it for when the owner resumes.
 pub(crate) async fn temp_increase(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     body: Bytes,
 ) -> Response {
@@ -786,7 +771,7 @@ struct WakeBotRequest {
 /// record. It never starts a run itself; the scheduler claims it on the next
 /// tick, so two owner actions cannot start two runs.
 pub(crate) async fn wake_bot(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     body: Bytes,
 ) -> Response {
@@ -882,7 +867,7 @@ const PREVIEW_REASON_CHARS: usize = 2_000;
 /// next owner turn receives, as structured sections. It calls the same builder
 /// the run uses and stores nothing: no message, no prompt archive, no run.
 pub(crate) async fn context_preview(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<ContextPreviewQuery>,
 ) -> Response {
@@ -990,10 +975,7 @@ pub(crate) async fn context_preview(
 /// `GET /api/v1/bots/{id}/continuity` — the installed note, the dream schedule
 /// and the rolling-summary diagnostics. The note itself never appears in the
 /// bot conversation.
-pub(crate) async fn bot_continuity(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn bot_continuity(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     let bot = match state.store.get_bot(id).await {
         Ok(Some(bot)) => bot,
         Ok(None) => return bot_not_found(),
@@ -1048,7 +1030,7 @@ fn memory_episode_dto(
 
 /// `GET /api/v1/bots/{id}/memory-episodes?retention=all|hot|warm|cold|archive`
 pub(crate) async fn bot_memory_episodes_route(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<MemoryEpisodesQuery>,
 ) -> Response {
@@ -1097,7 +1079,7 @@ pub(crate) async fn bot_memory_episodes_route(
 
 /// `GET /api/v1/bots/{id}/memory-policy` — quotas and retention for one bot.
 pub(crate) async fn bot_memory_policy_route(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match state.store.get_bot(id.clone()).await {
@@ -1159,7 +1141,7 @@ pub(crate) struct PatchBotMemoryPolicyRequest {
 
 /// `PATCH /api/v1/bots/{id}/memory-policy` — bounded quota/retention edit.
 pub(crate) async fn patch_bot_memory_policy_route(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<PatchBotMemoryPolicyRequest>,
 ) -> Response {
@@ -1251,7 +1233,7 @@ pub(crate) struct MemoryProposalQuery {
 }
 
 pub(crate) async fn list_memory_proposals_route(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<MemoryProposalQuery>,
 ) -> Response {
@@ -1331,7 +1313,7 @@ pub(crate) struct ApplyProposalRequest {
 /// proposal came from, so a deleted or edited message fails as
 /// `quote_unresolved` instead of applying stale evidence.
 pub(crate) async fn apply_memory_proposal_route(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath((id, proposal_id)): AxumPath<(String, String)>,
     body: Bytes,
 ) -> Response {
@@ -1450,7 +1432,7 @@ pub(crate) struct RejectProposalRequest {
 /// `POST /api/v1/bots/{id}/memory-proposals/{proposal_id}/reject` — the owner
 /// rejects one pending proposal. No memory is touched.
 pub(crate) async fn reject_memory_proposal_route(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath((id, proposal_id)): AxumPath<(String, String)>,
     body: Bytes,
 ) -> Response {
@@ -1544,10 +1526,7 @@ fn proposal_error(error: eggui_store::StoreError) -> Response {
 /// `POST /api/v1/bots/{id}/dream` — enqueue a dream wake now. The queue
 /// coalesces into the bot's one open wake and returns the merged record; the
 /// route never starts a run itself.
-pub(crate) async fn dream_bot(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn dream_bot(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     let bot = match state.store.get_bot(id).await {
         Ok(Some(bot)) => bot,
         Ok(None) => return bot_not_found(),
@@ -1601,7 +1580,7 @@ pub(crate) struct WakesQuery {
 
 /// `GET /api/v1/bots/{id}/wakes?limit=N` — newest first, default 20, max 100.
 pub(crate) async fn bot_wakes(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<WakesQuery>,
 ) -> Response {
@@ -1626,7 +1605,7 @@ pub(crate) struct UsageQuery {
 /// `GET /api/v1/bots/{id}/usage?days=N` — newest day first. `days` defaults to
 /// 14 and must be 1..=90.
 pub(crate) async fn bot_usage(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<UsageQuery>,
 ) -> Response {
@@ -1654,10 +1633,7 @@ pub(crate) async fn bot_usage(
 /// Ordering is deliberate: retire first, then stop and remove a coding
 /// workspace through the existing supervisor, then delete rows. A failure
 /// leaves the bot retired and deletable again, never half-deleted.
-pub(crate) async fn delete_bot(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn delete_bot(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     let bot = match state.store.get_bot(id.clone()).await {
         Ok(Some(bot)) => bot,
         Ok(None) => return bot_not_found(),
@@ -4087,7 +4063,7 @@ mod tests {
             .await
             .unwrap();
 
-        let before = bot_memory_policy_route(State(state.clone()), AxumPath(bot.id.clone())).await;
+        let before = bot_memory_policy_route(state.clone(), AxumPath(bot.id.clone())).await;
         assert_eq!(before.status(), StatusCode::OK);
         let before = response_json(before).await;
         assert_eq!(before["last_maintenance"], serde_json::Value::Null);
@@ -4097,7 +4073,7 @@ mod tests {
             .run_bot_memory_maintenance(bot.id.clone(), 1_000)
             .await
             .unwrap();
-        let after = bot_memory_policy_route(State(state.clone()), AxumPath(bot.id.clone())).await;
+        let after = bot_memory_policy_route(state.clone(), AxumPath(bot.id.clone())).await;
         assert_eq!(after.status(), StatusCode::OK);
         let after = response_json(after).await;
         assert_eq!(
@@ -4106,7 +4082,7 @@ mod tests {
         );
 
         let patched = patch_bot_memory_policy_route(
-            State(state),
+            state,
             AxumPath(bot.id),
             Json(PatchBotMemoryPolicyRequest {
                 quota_items: Some(1_000),
@@ -4138,7 +4114,7 @@ mod tests {
             .await
             .unwrap();
         let response = bot_memory_episodes_route(
-            State(state),
+            state,
             AxumPath(bot.id),
             Query(MemoryEpisodesQuery {
                 retention: None,

@@ -3,7 +3,7 @@ use std::collections::HashSet;
 
 use axum::{
     Json,
-    extract::{Path as AxumPath, State},
+    extract::{Path as AxumPath},
     response::{IntoResponse, Response},
 };
 use eggui_store::{BotMemoryCanarySample, BotRecord, NewAgent, NewTaskGroup, NewTaskItem};
@@ -987,10 +987,7 @@ pub(crate) async fn update_group_state(state: &AppState, bot: &BotRecord, active
 /// response, not the decision: a row that does not fit is rendered in a
 /// compacted form rather than dropped, so a canary outcome is never
 /// invisible to the owner.
-pub(crate) async fn owner_log(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn owner_log(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     if !matches!(state.store.get_bot(id.clone()).await, Ok(Some(_))) {
         return super::bot_not_found();
     }
@@ -1367,7 +1364,7 @@ mod tests {
             .unwrap();
         let bot = store.create_bot(Some("Harness log".into())).await.unwrap();
         let state = AppState::new("127.0.0.1:1", providers, store);
-        let response = owner_log(State(state), AxumPath(bot.id)).await;
+        let response = owner_log(state, AxumPath(bot.id)).await;
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         let bytes = axum::body::to_bytes(response.into_body(), 16_384)
             .await
@@ -1477,7 +1474,7 @@ mod tests {
         drop(connection);
 
         let state = AppState::new("127.0.0.1:1", providers, store.clone());
-        let response = owner_log(State(state), AxumPath(bot.id.clone())).await;
+        let response = owner_log(state, AxumPath(bot.id.clone())).await;
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         let bytes = axum::body::to_bytes(response.into_body(), 16_384)
             .await

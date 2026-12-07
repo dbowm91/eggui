@@ -12,6 +12,7 @@
     FolderMinus,
     LayoutList,
     ClipboardList,
+    ShieldCheck,
     Library,
     LoaderCircle,
     LogOut,
@@ -449,6 +450,19 @@
       >
         <ClipboardList class="icon-sm" aria-hidden="true" /> Work items
       </button>
+      <!-- H002: the administrator console. The server refuses it for a
+           non-administrator, and the row is hidden for one. -->
+      {#if app.session?.account.role === 'admin'}
+        <button
+          class="nav-row"
+          class:is-current={router.route.name === 'admin'}
+          type="button"
+          aria-current={router.route.name === 'admin' ? 'page' : undefined}
+          onclick={() => { app.closeSidebar(); window.location.hash = '/admin'; }}
+        >
+          <ShieldCheck class="icon-sm" aria-hidden="true" /> Administration
+        </button>
+      {/if}
       <button
         class="nav-row"
         class:is-current={router.route.name === 'space'}

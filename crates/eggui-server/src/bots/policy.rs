@@ -7,7 +7,7 @@
 use crate::{AppState, api_error, mcp};
 use axum::{
     Json,
-    extract::{Path as AxumPath, State},
+    extract::Path as AxumPath,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -93,7 +93,7 @@ const THIRD_LEG: &str = "third_leg";
 
 /// GET /api/v1/bots/{id}/capability-policy.
 pub(crate) async fn capability_policy(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(bot_id): AxumPath<String>,
 ) -> Response {
     match state.store.get_bot(bot_id.clone()).await {
@@ -173,7 +173,7 @@ pub(crate) async fn capability_policy(
 
 /// PATCH /api/v1/bots/{id}/capability-policy.
 pub(crate) async fn set_capability_policy(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(bot_id): AxumPath<String>,
     Json(input): Json<client_dto::SetCapabilityPolicyRequest>,
 ) -> Response {

@@ -15,11 +15,12 @@
 //! Everything here is local to the EggUI process: no external daemon, queue,
 //! email or push provider.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use axum::{
     Json,
-    extract::{Path as AxumPath, Query, State},
+    extract::{Path as AxumPath, Query},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -48,16 +49,38 @@ const TRIGGER_PREFIX: &str = "Scheduled run";
 
 pub(crate) fn spawn(state: AppState) {
     tokio::spawn(async move {
-        if let Err(error) = recover(&state).await {
-            tracing::warn!(error = %error, "Scheduled task recovery failed.");
-        }
-        let mut last_maintenance = now_ms();
-        let mut last_bot_maintenance = now_ms();
+        // H002: the tick visits every account that may serve content. The
+        // maintenance cadences are per account, so a busy account never
+        // starves the others.
+        let mut recovered: Vec<String> = Vec::new();
+        let mut cadences: HashMap<String, (i64, i64)> = HashMap::new();
+        let mut first = true;
         loop {
-            tokio::time::sleep(TICK).await;
-            if let Err(error) = tick(&state, &mut last_maintenance, &mut last_bot_maintenance).await
-            {
-                tracing::warn!(error = %error, "Scheduled task tick failed.");
+            if !first {
+                tokio::time::sleep(TICK).await;
+            }
+            first = false;
+            for account in state.account_states().await {
+                if !recovered.contains(&account.account_id) {
+                    recovered.push(account.account_id.clone());
+                    if let Err(error) = recover(&account).await {
+                        tracing::warn!(
+                            account_id = %account.account_id,
+                            error = %error,
+                            "Scheduled task recovery failed."
+                        );
+                    }
+                }
+                let cadence = cadences
+                    .entry(account.account_id.clone())
+                    .or_insert((now_ms(), now_ms()));
+                if let Err(error) = tick(&account, &mut cadence.0, &mut cadence.1).await {
+                    tracing::warn!(
+                        account_id = %account.account_id,
+                        error = %error,
+                        "Scheduled task tick failed."
+                    );
+                }
             }
         }
     });
@@ -853,10 +876,7 @@ pub(crate) struct TaskListQuery {
     conversation_id: Option<String>,
 }
 
-pub(crate) async fn list_tasks(
-    State(state): State<AppState>,
-    Query(query): Query<TaskListQuery>,
-) -> Response {
+pub(crate) async fn list_tasks(state: AppState, Query(query): Query<TaskListQuery>) -> Response {
     let tasks = if let Some(conversation_id) = query
         .conversation_id
         .filter(|value| !value.trim().is_empty())
@@ -1013,7 +1033,7 @@ fn daily_page_schedule(
 }
 
 pub(crate) async fn refresh_page(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(page_id): AxumPath<String>,
     Json(input): Json<eggui_core::client_api_dtos::PageRefreshInput>,
 ) -> Response {
@@ -1106,7 +1126,7 @@ pub(crate) async fn refresh_page(
 }
 
 pub(crate) async fn schedule_page_refresh(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(page_id): AxumPath<String>,
     Json(input): Json<eggui_core::client_api_dtos::PageScheduleInput>,
 ) -> Response {
@@ -1234,7 +1254,7 @@ async fn cancel_and_delete_task(state: &AppState, task: &ScheduledTask) {
 }
 
 pub(crate) async fn delete_page_schedule(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(page_id): AxumPath<String>,
 ) -> Response {
     if let Err(refusal) = page_row(&state, &page_id).await {
@@ -1303,10 +1323,7 @@ fn schedule_request(input: &CreateTaskInput) -> ScheduleRequest {
     }
 }
 
-pub(crate) async fn create_task(
-    State(state): State<AppState>,
-    Json(input): Json<CreateTaskInput>,
-) -> Response {
+pub(crate) async fn create_task(state: AppState, Json(input): Json<CreateTaskInput>) -> Response {
     if !state.store.scheduled_tasks_enabled().await.unwrap_or(true) {
         return api_error(
             StatusCode::CONFLICT,
@@ -1376,10 +1393,7 @@ pub(crate) async fn create_task(
     }
 }
 
-pub(crate) async fn get_task(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn get_task(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.get_scheduled_task(id).await {
         Ok(Some(task)) => Json(task_view(task)).into_response(),
         Ok(None) => api_error(
@@ -1424,7 +1438,7 @@ pub(crate) struct PatchTaskInput {
 }
 
 pub(crate) async fn patch_task(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<PatchTaskInput>,
 ) -> Response {
@@ -1575,10 +1589,7 @@ pub(crate) async fn patch_task(
     }
 }
 
-pub(crate) async fn delete_task(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn delete_task(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     // A deleted task must not keep spending model or web budget: cancel the
     // active ordinary run first, then cascade the task rows.
     if let Ok(runs) = state.store.list_scheduled_task_runs(id.clone(), 5).await {
@@ -1610,10 +1621,7 @@ pub(crate) async fn delete_task(
     }
 }
 
-pub(crate) async fn run_task_now(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn run_task_now(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match run_now(&state, &id).await {
         Ok(run) => (StatusCode::ACCEPTED, Json(run)).into_response(),
         Err((status, code, message)) => api_error(status, code, &message),
@@ -1679,10 +1687,7 @@ pub(crate) async fn run_now(
     Ok(claimed)
 }
 
-pub(crate) async fn cancel_task_run(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn cancel_task_run(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     let Ok(runs) = state.store.list_scheduled_task_runs(id, 5).await else {
         return store_error();
     };
@@ -1716,10 +1721,7 @@ pub(crate) async fn cancel_task_run(
     }
 }
 
-pub(crate) async fn list_task_runs(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn list_task_runs(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.list_scheduled_task_runs(id, 200).await {
         Ok(runs) => Json(runs).into_response(),
         Err(_) => store_error(),
@@ -1739,7 +1741,7 @@ pub(crate) struct NotificationQuery {
 }
 
 pub(crate) async fn list_notifications(
-    State(state): State<AppState>,
+    state: AppState,
     Query(query): Query<NotificationQuery>,
 ) -> Response {
     match state
@@ -1752,7 +1754,7 @@ pub(crate) async fn list_notifications(
     }
 }
 
-pub(crate) async fn unread_notifications(State(state): State<AppState>) -> Response {
+pub(crate) async fn unread_notifications(state: AppState) -> Response {
     match state.store.unread_notification_count().await {
         Ok(count) => Json(json!({ "unread": count })).into_response(),
         Err(_) => store_error(),
@@ -1760,7 +1762,7 @@ pub(crate) async fn unread_notifications(State(state): State<AppState>) -> Respo
 }
 
 pub(crate) async fn mark_notification_read(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match state.store.mark_notification_read(id).await {
@@ -1774,7 +1776,7 @@ pub(crate) async fn mark_notification_read(
     }
 }
 
-pub(crate) async fn mark_all_notifications_read(State(state): State<AppState>) -> Response {
+pub(crate) async fn mark_all_notifications_read(state: AppState) -> Response {
     match state.store.mark_all_notifications_read().await {
         Ok(_) => {
             state.workspace_notify.notify_waiters();
@@ -1785,7 +1787,7 @@ pub(crate) async fn mark_all_notifications_read(State(state): State<AppState>) -
 }
 
 pub(crate) async fn delete_notification(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match state.store.delete_notification(id).await {
@@ -1805,7 +1807,7 @@ pub(crate) async fn delete_notification(
 /// Lightweight change signal. It never replays rows: the durable list API is
 /// the source of truth, so a reconnect refetches. No database connection is
 /// held while waiting.
-pub(crate) async fn notification_events(State(state): State<AppState>) -> Response {
+pub(crate) async fn notification_events(state: AppState) -> Response {
     let notify = state.workspace_notify.clone();
     let stream = futures_util::stream::unfold((notify, true), |(notify, first)| async move {
         if first {

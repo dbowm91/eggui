@@ -6,7 +6,7 @@
 
 use axum::{
     Json,
-    extract::{Path as AxumPath, Query, State},
+    extract::{Path as AxumPath, Query},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -59,7 +59,7 @@ pub struct DeleteWorkspaceFilesRequest {
 
 /// `GET /api/v1/coding/workspaces?include_deleted=`
 pub async fn list_coding_workspaces(
-    State(state): State<AppState>,
+    state: AppState,
     Query(query): Query<WorkspaceListQuery>,
 ) -> Response {
     let include_deleted = matches!(query.include_deleted.as_deref(), Some("true" | "1"));
@@ -71,7 +71,7 @@ pub async fn list_coding_workspaces(
 
 /// `POST /api/v1/coding/workspaces`
 pub async fn create_coding_workspace(
-    State(state): State<AppState>,
+    state: AppState,
     Json(input): Json<CreateWorkspaceRequest>,
 ) -> Response {
     match state
@@ -85,10 +85,7 @@ pub async fn create_coding_workspace(
 }
 
 /// `GET /api/v1/coding/workspaces/{id}`
-pub async fn get_coding_workspace(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub async fn get_coding_workspace(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.coding_workspaces.view(&id).await {
         Ok(workspace) => Json(workspace).into_response(),
         Err(error) => workspace_error(error),
@@ -96,10 +93,7 @@ pub async fn get_coding_workspace(
 }
 
 /// `POST /api/v1/coding/workspaces/{id}/start`
-pub async fn start_coding_workspace(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub async fn start_coding_workspace(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.coding_workspaces.start(&id).await {
         Ok(workspace) => Json(workspace).into_response(),
         Err(error) => workspace_error(error),
@@ -107,10 +101,7 @@ pub async fn start_coding_workspace(
 }
 
 /// `POST /api/v1/coding/workspaces/{id}/stop`
-pub async fn stop_coding_workspace(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub async fn stop_coding_workspace(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.coding_workspaces.stop(&id).await {
         Ok(workspace) => Json(workspace).into_response(),
         Err(error) => workspace_error(error),
@@ -118,10 +109,7 @@ pub async fn stop_coding_workspace(
 }
 
 /// `DELETE /api/v1/coding/workspaces/{id}`
-pub async fn delete_coding_workspace(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub async fn delete_coding_workspace(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.coding_workspaces.delete(&id).await {
         Ok(true) => {
             // Deleting a workspace removes its root, so every preview grant
@@ -136,10 +124,7 @@ pub async fn delete_coding_workspace(
 }
 
 /// `POST /api/v1/coding/workspaces/{id}/measure`
-pub async fn measure_coding_workspace(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub async fn measure_coding_workspace(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.coding_workspaces.measure(&id).await {
         Ok(workspace) => Json(workspace).into_response(),
         Err(error) => workspace_error(error),
@@ -151,10 +136,7 @@ pub async fn measure_coding_workspace(
 /// The response is the refreshed workspace DTO plus a `probe` object. The
 /// manager reads the same workspace shape from every action, and the probe
 /// result stays available without colliding with the workspace `bytes`.
-pub async fn probe_coding_workspace(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub async fn probe_coding_workspace(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     let result = match state.coding_workspaces.probe(&id).await {
         Ok(result) => result,
         Err(error) => return workspace_error(error),
@@ -175,7 +157,7 @@ pub async fn probe_coding_workspace(
 
 /// `GET /api/v1/coding/workspaces/{id}/files?path=`
 pub async fn list_coding_workspace_files(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<WorkspaceFilesQuery>,
 ) -> Response {
@@ -188,7 +170,7 @@ pub async fn list_coding_workspace_files(
 
 /// `DELETE /api/v1/coding/workspaces/{id}/files`
 pub async fn delete_coding_workspace_files(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<DeleteWorkspaceFilesRequest>,
 ) -> Response {
@@ -210,7 +192,7 @@ pub async fn delete_coding_workspace_files(
 }
 
 /// `GET /api/v1/coding/workspaces/storage`
-pub async fn coding_workspace_storage(State(state): State<AppState>) -> Response {
+pub async fn coding_workspace_storage(state: AppState) -> Response {
     match state.coding_workspaces.storage().await {
         Ok(summary) => Json(summary).into_response(),
         Err(error) => workspace_error(error),

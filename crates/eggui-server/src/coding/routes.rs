@@ -3,7 +3,7 @@
 
 use axum::{
     Json,
-    extract::{Path as AxumPath, State},
+    extract::Path as AxumPath,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -30,7 +30,7 @@ fn runtime_error(error: RuntimeError) -> Response {
 }
 
 /// `GET /api/v1/coding/runtime`
-pub async fn coding_runtime_status(State(state): State<AppState>) -> Response {
+pub async fn coding_runtime_status(state: AppState) -> Response {
     let mut status: RuntimeStatus = state.coding.status().await;
     if status.setup_state != "unsupported"
         && let Some(report) = state.coding.probe_summary().await
@@ -59,7 +59,7 @@ pub async fn coding_runtime_status(State(state): State<AppState>) -> Response {
 }
 
 /// `POST /api/v1/coding/runtime/setup`
-pub async fn coding_runtime_setup(State(state): State<AppState>) -> Response {
+pub async fn coding_runtime_setup(state: AppState) -> Response {
     match state.coding.begin_setup().await {
         Ok(status) => Json(status).into_response(),
         Err(error) => runtime_error(error),
@@ -73,7 +73,7 @@ pub struct RollbackRequest {
 
 /// `POST /api/v1/coding/runtime/rollback`
 pub async fn coding_runtime_rollback(
-    State(state): State<AppState>,
+    state: AppState,
     Json(input): Json<RollbackRequest>,
 ) -> Response {
     let version = input.version.trim();
@@ -91,7 +91,7 @@ pub async fn coding_runtime_rollback(
 }
 
 /// `GET /api/v1/coding/runtime/versions`
-pub async fn coding_runtime_versions(State(state): State<AppState>) -> Response {
+pub async fn coding_runtime_versions(state: AppState) -> Response {
     let status = state.coding.status().await;
     Json(serde_json::json!({
         "current": status.current,
@@ -125,7 +125,7 @@ fn artifact_source_unavailable() -> Response {
 /// absolute iframe URL from the two. The token is opaque, single-artifact and
 /// never shares the app origin.
 pub async fn create_coding_artifact_preview(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     let artifact = match state.store.get_coding_artifact(id).await {
@@ -184,10 +184,7 @@ pub async fn create_coding_artifact_preview(
 ///
 /// Remove a card from the chat. The row is soft-deleted so a retry capture is
 /// still possible; the attachment and the Library asset are untouched.
-pub async fn remove_coding_artifact(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub async fn remove_coding_artifact(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.soft_delete_coding_artifact(id).await {
         Ok(Some(artifact)) => {
             state.previews.revoke_artifact(&artifact.id);

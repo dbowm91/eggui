@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use axum::{
     Json,
-    extract::{Path as AxumPath, Query, State},
+    extract::{Path as AxumPath, Query},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -183,7 +183,7 @@ fn not_found() -> Response {
 }
 
 /// The pets the owner brought.
-pub(crate) async fn list_pets(State(state): State<AppState>) -> Response {
+pub(crate) async fn list_pets(state: AppState) -> Response {
     match read_pets(&pets_dir(&state)).await {
         Ok(pets) => Json(pets).into_response(),
         Err(_) => storage_error(),
@@ -226,7 +226,7 @@ async fn read_pets(root: &Path) -> std::io::Result<Vec<PetRecord>> {
 /// one request installs one pet and the server never has to read a multipart
 /// body it does not need.
 pub(crate) async fn upload_pet(
-    State(state): State<AppState>,
+    state: AppState,
     Query(query): Query<UploadPetQuery>,
     body: bytes::Bytes,
 ) -> Response {
@@ -310,10 +310,7 @@ pub(crate) async fn upload_pet(
 }
 
 /// The sheet of a pet, as the browser draws it.
-pub(crate) async fn read_pet_sheet(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn read_pet_sheet(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     if !is_pet_id(&id) {
         return not_found();
     }
@@ -332,10 +329,7 @@ pub(crate) async fn read_pet_sheet(
 }
 
 /// Take a pet away again.
-pub(crate) async fn delete_pet(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn delete_pet(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     if !is_pet_id(&id) {
         return not_found();
     }

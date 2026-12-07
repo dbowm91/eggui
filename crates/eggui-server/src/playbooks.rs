@@ -1,7 +1,7 @@
 use crate::{AppState, api_error};
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Path, Query},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -48,7 +48,7 @@ fn store_error(error: eggui_store::StoreError) -> Response {
 }
 
 pub(crate) async fn list_agent_playbooks(
-    State(state): State<AppState>,
+    state: AppState,
     Path(id): Path<String>,
     Query(query): Query<PlaybookListQuery>,
 ) -> Response {
@@ -74,7 +74,7 @@ pub(crate) async fn list_agent_playbooks(
 }
 
 pub(crate) async fn create_agent_playbook(
-    State(state): State<AppState>,
+    state: AppState,
     Path(id): Path<String>,
     Json(input): Json<NewAgentPlaybook>,
 ) -> Response {
@@ -89,7 +89,7 @@ pub(crate) async fn create_agent_playbook(
 }
 
 pub(crate) async fn admit_playbook(
-    State(state): State<AppState>,
+    state: AppState,
     Path(id): Path<String>,
     Json(action): Json<PlaybookAction>,
 ) -> Response {
@@ -117,7 +117,7 @@ pub(crate) struct SupersedeInput {
     playbook: NewAgentPlaybook,
 }
 pub(crate) async fn supersede_playbook(
-    State(state): State<AppState>,
+    state: AppState,
     Path(id): Path<String>,
     Json(input): Json<SupersedeInput>,
 ) -> Response {
@@ -143,7 +143,7 @@ pub(crate) async fn supersede_playbook(
 }
 
 pub(crate) async fn retire_playbook(
-    State(state): State<AppState>,
+    state: AppState,
     Path(id): Path<String>,
     Json(action): Json<PlaybookAction>,
 ) -> Response {
@@ -163,7 +163,7 @@ pub(crate) async fn retire_playbook(
 }
 
 pub(crate) async fn promote_playbook(
-    State(state): State<AppState>,
+    state: AppState,
     Path(id): Path<String>,
     Json(action): Json<PlaybookAction>,
 ) -> Response {
@@ -183,7 +183,7 @@ pub(crate) async fn promote_playbook(
 }
 
 pub(crate) async fn record_playbook_run(
-    State(state): State<AppState>,
+    state: AppState,
     Path(id): Path<String>,
     Json(input): Json<PlaybookRunInput>,
 ) -> Response {

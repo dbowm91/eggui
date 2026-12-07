@@ -24,6 +24,8 @@
   import ConfirmDialog from './lib/components/ui/ConfirmDialog.svelte';
   import ToastRegion from './lib/components/ui/ToastRegion.svelte';
   import { AlertCircle } from '@lucide/svelte';
+  // H002: the administrator console.
+  import AdminUsers from './lib/components/admin/AdminUsers.svelte';
   import LoginScreen from './lib/components/auth/LoginScreen.svelte';
   import ForcePasswordChange from './lib/components/auth/ForcePasswordChange.svelte';
 
@@ -46,6 +48,8 @@
           ? 'Owner queue · EggUI'
         : router.route.name === 'tasks'
           ? 'Work items · EggUI'
+        : router.route.name === 'admin'
+          ? 'Administration · EggUI'
         : router.route.name === 'agents'
           ? 'Agents · EggUI'
         : projectRoute
@@ -126,6 +130,8 @@
         <OwnerQueue />
       {:else if router.route.name === 'tasks'}
         <WorkItemsPage />
+      {:else if router.route.name === 'admin'}
+        <AdminUsers />
       {:else if router.route.name === 'agents'}
         <AgentsPage agentId={router.route.agentId} />
       {:else if projectRoute}

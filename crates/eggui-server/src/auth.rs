@@ -105,6 +105,9 @@ pub struct AccountContext {
     pub must_change_password: bool,
     pub session_id: String,
     pub session_expires_at_ms: i64,
+    /// H002: the account's content runtime. It is resolved from the
+    /// session, so no route ever names an account.
+    pub runtime: Option<Arc<crate::accounts::AccountRuntime>>,
 }
 
 impl AccountContext {
@@ -151,6 +154,9 @@ pub struct AuthState {
     /// terminates TLS sets it; the server itself never guesses from a
     /// header it does not trust.
     pub secure_cookies: bool,
+    /// H002: the open account runtimes. `None` keeps the single-account
+    /// build working: the request then uses the default state.
+    pub accounts: Option<Arc<crate::accounts::AccountRegistry>>,
     /// Whether the gate refuses a request without a session.
     ///
     /// The shipped binary always enforces it. The crate's own unit-test build
@@ -168,6 +174,7 @@ impl AuthState {
             control,
             limiter: Arc::new(LoginLimiter::new()),
             secure_cookies: secure_cookies_from_env(),
+            accounts: None,
             enforce: !cfg!(test),
         }
     }
@@ -306,6 +313,15 @@ pub async fn require_session(
             "The password must be changed before this route can be used.",
         );
     }
+    // H002: the account's content runtime. A runtime that cannot be opened
+    // fails this account only: the other accounts keep serving.
+    let runtime = match state.accounts.as_ref() {
+        Some(accounts) => match accounts.runtime(&account.id).await {
+            Ok(runtime) => Some(runtime),
+            Err(error) => return account_unavailable(&error),
+        },
+        None => None,
+    };
     touch_session(&state, &session, now).await;
     request.extensions_mut().insert(AccountContext {
         account_id: account.id.clone(),
@@ -315,6 +331,7 @@ pub async fn require_session(
         must_change_password: account.must_change_password,
         session_id: session.id.clone(),
         session_expires_at_ms: session.expires_at_ms,
+        runtime,
     });
     next.run(request).await
 }
@@ -482,6 +499,8 @@ pub struct Bootstrap {
     pub created: bool,
     /// The administrator name.
     pub username: String,
+    /// The account id. H002: the account owns a data root.
+    pub account_id: String,
     /// Whether the account still has to change its password.
     pub must_change_password: bool,
 }
@@ -491,9 +510,14 @@ pub async fn bootstrap(control: &ControlStore) -> Result<Bootstrap, ControlError
     let count = control.account_count().await?;
     if count > 0 {
         let existing = control.account_by_username(BOOTSTRAP_USERNAME).await?;
+        let account_id = existing
+            .as_ref()
+            .map(|account| account.id.clone())
+            .unwrap_or_default();
         return Ok(Bootstrap {
             created: false,
             username: BOOTSTRAP_USERNAME.to_owned(),
+            account_id,
             must_change_password: existing
                 .as_ref()
                 .is_some_and(|account| account.must_change_password),
@@ -514,11 +538,15 @@ pub async fn bootstrap(control: &ControlStore) -> Result<Bootstrap, ControlError
         created_at_ms: now,
         updated_at_ms: now,
         last_login_at_ms: None,
+        // H002: the control plane fills the account's data root.
+        data_root: String::new(),
+        disabled_at_ms: None,
     };
     control.insert_account(&account).await?;
     Ok(Bootstrap {
         created: true,
         username: account.username,
+        account_id: account.id,
         must_change_password,
     })
 }
@@ -720,6 +748,17 @@ fn invalid_credentials() -> Response {
 /// The account exists but is disabled.
 fn account_disabled(message: &str) -> Response {
     error_response(StatusCode::FORBIDDEN, "account_disabled", message)
+}
+
+/// The account's content could not be opened. The other accounts keep
+/// serving.
+fn account_unavailable(error: &crate::accounts::AccountError) -> Response {
+    tracing::error!(error = %error, "the account content could not be opened");
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "account_unavailable",
+        "This account is not available right now.",
+    )
 }
 
 /// The account still has to change its password.

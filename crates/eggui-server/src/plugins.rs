@@ -33,7 +33,7 @@ use std::{
 
 use axum::{
     Json,
-    extract::{Path as AxumPath, State},
+    extract::{Path as AxumPath},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -2333,14 +2333,11 @@ fn default_plugin_enabled() -> bool {
     true
 }
 
-pub async fn list_plugins(State(state): State<AppState>) -> Response {
+pub async fn list_plugins(state: AppState) -> Response {
     Json(state.plugins.summaries()).into_response()
 }
 
-pub async fn add_plugin(
-    State(state): State<AppState>,
-    Json(input): Json<AddPluginRequest>,
-) -> Response {
+pub async fn add_plugin(state: AppState, Json(input): Json<AddPluginRequest>) -> Response {
     match state
         .plugins
         .add(input.id, input.name, input.url, input.enabled)
@@ -2360,7 +2357,7 @@ pub struct PatchPluginRequest {
 }
 
 pub async fn patch_plugin(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<PatchPluginRequest>,
 ) -> Response {
@@ -2377,10 +2374,7 @@ pub async fn patch_plugin(
     }
 }
 
-pub async fn delete_plugin(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub async fn delete_plugin(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.plugins.delete(&id).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => crate::api_error(
@@ -2392,10 +2386,7 @@ pub async fn delete_plugin(
     }
 }
 
-pub async fn test_plugin(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub async fn test_plugin(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.plugins.test(&id).await {
         Ok(summary) => Json(summary).into_response(),
         Err(error) => plugin_error_response(error),
@@ -2427,10 +2418,7 @@ struct PublicTool {
     annotations: ToolAnnotations,
 }
 
-pub async fn plugin_tools(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub async fn plugin_tools(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     let Some(summary) = state.plugins.summary(&id) else {
         return plugin_error_response(PluginError::NotFound);
     };
@@ -2461,7 +2449,7 @@ pub async fn plugin_tools(
 }
 
 pub async fn plugin_ui_resource(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath((id, resource)): AxumPath<(String, String)>,
 ) -> Response {
     match state.plugins.read_ui_resource(&id, &resource).await {
@@ -2494,7 +2482,7 @@ pub struct CallToolRequest {
 }
 
 pub async fn plugin_call(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<CallToolRequest>,
 ) -> Response {
@@ -2592,7 +2580,7 @@ pub struct UiSessionRequest {
 }
 
 pub async fn create_ui_session(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<UiSessionRequest>,
 ) -> Response {
@@ -2603,7 +2591,7 @@ pub async fn create_ui_session(
 }
 
 pub async fn release_ui_session(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath((id, token)): AxumPath<(String, String)>,
 ) -> Response {
     match state.plugins.release_ui_session(&id, &token) {

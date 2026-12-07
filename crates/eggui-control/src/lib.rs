@@ -15,7 +15,7 @@ use rusqlite::{Connection, OptionalExtension};
 use tokio::task;
 
 /// The control schema version this binary understands.
-pub const CONTROL_SCHEMA_VERSION: i64 = 1;
+pub const CONTROL_SCHEMA_VERSION: i64 = 2;
 
 /// The maximum number of live sessions one account may hold.
 pub const MAX_SESSIONS_PER_ACCOUNT: usize = 10;
@@ -56,10 +56,21 @@ pub struct Account {
     pub password_hash: String,
     pub role: String,
     pub state: String,
+    pub data_root: String,
+    pub disabled_at_ms: Option<i64>,
     pub must_change_password: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub last_login_at_ms: Option<i64>,
+}
+
+/// Return the default content root for an account under the server data directory.
+pub fn default_data_root(data_dir: &Path, account_id: &str) -> String {
+    data_dir
+        .join("accounts")
+        .join(account_id)
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// One live or revoked session.
@@ -141,7 +152,21 @@ impl ControlStore {
     pub async fn list_accounts(&self) -> Result<Vec<Account>, ControlError> {
         self.call(|connection| {
             let mut statement = connection
-                .prepare("SELECT id, username, display_name, password_hash, role, state, must_change_password, created_at_ms, updated_at_ms, last_login_at_ms FROM accounts ORDER BY created_at_ms, id")?;
+                .prepare("SELECT id, username, display_name, password_hash, role, state, must_change_password, created_at_ms, updated_at_ms, last_login_at_ms, data_root, disabled_at_ms FROM accounts ORDER BY created_at_ms, id")?;
+            let rows = statement.query_map([], account_from_row)?;
+            let mut accounts = Vec::new();
+            for row in rows {
+                accounts.push(row?);
+            }
+            Ok(accounts)
+        })
+        .await
+    }
+
+    /// The accounts that are eligible to serve content.
+    pub async fn accounts_to_service(&self) -> Result<Vec<Account>, ControlError> {
+        self.call(|connection| {
+            let mut statement = connection.prepare("SELECT id, username, display_name, password_hash, role, state, must_change_password, created_at_ms, updated_at_ms, last_login_at_ms, data_root, disabled_at_ms FROM accounts WHERE state = 'active' AND disabled_at_ms IS NULL ORDER BY created_at_ms, id")?;
             let rows = statement.query_map([], account_from_row)?;
             let mut accounts = Vec::new();
             for row in rows {
@@ -159,7 +184,7 @@ impl ControlStore {
     ) -> Result<Option<Account>, ControlError> {
         let username = username.to_owned();
         self.call(move |connection| {
-            let mut statement = connection.prepare("SELECT id, username, display_name, password_hash, role, state, must_change_password, created_at_ms, updated_at_ms, last_login_at_ms FROM accounts WHERE username = ?1")?;
+            let mut statement = connection.prepare("SELECT id, username, display_name, password_hash, role, state, must_change_password, created_at_ms, updated_at_ms, last_login_at_ms, data_root, disabled_at_ms FROM accounts WHERE username = ?1")?;
             let mut rows = statement.query([username])?;
             let mut found = None;
             if let Some(row) = rows.next()? {
@@ -174,7 +199,7 @@ impl ControlStore {
     pub async fn account_by_id(&self, id: &str) -> Result<Option<Account>, ControlError> {
         let id = id.to_owned();
         self.call(move |connection| {
-            let mut statement = connection.prepare("SELECT id, username, display_name, password_hash, role, state, must_change_password, created_at_ms, updated_at_ms, last_login_at_ms FROM accounts WHERE id = ?1")?;
+            let mut statement = connection.prepare("SELECT id, username, display_name, password_hash, role, state, must_change_password, created_at_ms, updated_at_ms, last_login_at_ms, data_root, disabled_at_ms FROM accounts WHERE id = ?1")?;
             let mut rows = statement.query([id])?;
             let mut found = None;
             if let Some(row) = rows.next()? {
@@ -188,9 +213,20 @@ impl ControlStore {
     /// Insert an account.
     pub async fn insert_account(&self, account: &Account) -> Result<(), ControlError> {
         let account = account.clone();
+        let data_root = if account.data_root.is_empty() {
+            default_data_root(
+                self.path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new(".")),
+                &account.id,
+            )
+        } else {
+            account.data_root.clone()
+        };
         self.call(move |connection| {
             connection.execute(
-                "INSERT INTO accounts(id, username, display_name, password_hash, role, state, must_change_password, created_at_ms, updated_at_ms, last_login_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                "INSERT INTO accounts(id, username, display_name, password_hash, role, state, must_change_password, created_at_ms, updated_at_ms, last_login_at_ms, data_root, disabled_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
                 rusqlite::params![
                     account.id,
                     account.username,
@@ -202,6 +238,8 @@ impl ControlStore {
                     account.created_at_ms,
                     account.updated_at_ms,
                     account.last_login_at_ms,
+                    data_root,
+                    account.disabled_at_ms,
                 ],
             )?;
             Ok(())
@@ -264,8 +302,49 @@ impl ControlStore {
         let state = state.to_owned();
         self.call(move |connection| {
             connection.execute(
-                "UPDATE accounts SET state = ?2, updated_at_ms = ?3 WHERE id = ?1",
+                "UPDATE accounts SET state = ?2, updated_at_ms = ?3, disabled_at_ms = CASE WHEN ?2 = 'disabled' THEN ?3 ELSE NULL END WHERE id = ?1",
                 rusqlite::params![account_id, state, updated_at_ms],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Set an account's content data root.
+    pub async fn set_data_root(
+        &self,
+        account_id: &str,
+        data_root: &str,
+    ) -> Result<(), ControlError> {
+        if data_root.is_empty() {
+            return Err(ControlError("Account data root cannot be empty.".into()));
+        }
+        let account_id = account_id.to_owned();
+        let data_root = data_root.to_owned();
+        self.call(move |connection| {
+            let updated = connection.execute(
+                "UPDATE accounts SET data_root = ?2 WHERE id = ?1",
+                rusqlite::params![account_id, data_root],
+            )?;
+            if updated == 0 {
+                return Err(ControlError(format!("Account {account_id} was not found.")));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Set an account's disabled timestamp.
+    pub async fn set_disabled_at(
+        &self,
+        account_id: &str,
+        disabled_at_ms: Option<i64>,
+    ) -> Result<(), ControlError> {
+        let account_id = account_id.to_owned();
+        self.call(move |connection| {
+            connection.execute(
+                "UPDATE accounts SET disabled_at_ms = ?2 WHERE id = ?1",
+                rusqlite::params![account_id, disabled_at_ms],
             )?;
             Ok(())
         })
@@ -526,6 +605,8 @@ fn account_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         created_at_ms: row.get(7)?,
         updated_at_ms: row.get(8)?,
         last_login_at_ms: row.get(9)?,
+        data_root: row.get(10)?,
+        disabled_at_ms: row.get(11)?,
     })
 }
 
@@ -574,9 +655,9 @@ fn initialize(path: &Path) -> Result<(), ControlError> {
             ControlError(format!("Cannot read the control schema version: {error}"))
         })?;
     if version > CONTROL_SCHEMA_VERSION {
-        return Err(ControlError(
-            "Control database is newer than this EggUI version.".into(),
-        ));
+        return Err(ControlError(format!(
+            "Control database schema version {version} is newer than this EggUI binary (supports up to {CONTROL_SCHEMA_VERSION})."
+        )));
     }
     if version < CONTROL_SCHEMA_VERSION {
         let transaction = connection
@@ -584,21 +665,33 @@ fn initialize(path: &Path) -> Result<(), ControlError> {
             .map_err(|error| {
                 ControlError(format!("Cannot begin the control migration: {error}"))
             })?;
-        if version == 0 {
+        if version < 1 {
             transaction
                 .execute_batch(include_str!("../migrations/0001_control.sql"))
                 .map_err(|error| ControlError(format!("Control migration failed: {error}")))?;
         }
-        transaction
-            .pragma_update(None, "user_version", CONTROL_SCHEMA_VERSION)
-            .map_err(|error| {
-                ControlError(format!("Cannot record the control schema version: {error}"))
-            })?;
+        if version < 2 {
+            let data_dir = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_string_lossy();
+            let sql_literal = sql_string_literal(&data_dir);
+            let migration = include_str!("../migrations/0002_control.sql")
+                .replace("__DATA_DIR_SQL_LITERAL__", &sql_literal);
+            transaction
+                .execute_batch(&migration)
+                .map_err(|error| ControlError(format!("Control migration failed: {error}")))?;
+        }
         transaction.commit().map_err(|error| {
             ControlError(format!("Cannot commit the control migration: {error}"))
         })?;
     }
     Ok(())
+}
+
+fn sql_string_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
 }
 
 fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
@@ -657,6 +750,8 @@ mod tests {
             password_hash: hash.to_owned(),
             role: "admin".into(),
             state: "active".into(),
+            data_root: String::new(),
+            disabled_at_ms: None,
             must_change_password: true,
             created_at_ms: now,
             updated_at_ms: now,
@@ -679,15 +774,16 @@ mod tests {
     async fn an_account_round_trips_and_is_found_by_username_and_id() {
         let (store, _directory) = store().await;
         let hash = password::hash_password("admin").unwrap();
-        store
-            .insert_account(&account("admin", &hash))
-            .await
-            .unwrap();
+        let mut account = account("admin", &hash);
+        account.data_root = "configured/admin-root".into();
+        store.insert_account(&account).await.unwrap();
         assert_eq!(store.account_count().await.unwrap(), 1);
         let found = store.account_by_username("admin").await.unwrap().unwrap();
         assert_eq!(found.id, "id-admin");
         assert!(found.must_change_password);
         assert_eq!(found.role, "admin");
+        assert_eq!(found.data_root, "configured/admin-root");
+        assert_eq!(found.disabled_at_ms, None);
         let by_id = store.account_by_id("id-admin").await.unwrap().unwrap();
         assert_eq!(by_id.username, "admin");
         assert!(
@@ -721,8 +817,132 @@ mod tests {
             .pragma_update(None, "user_version", CONTROL_SCHEMA_VERSION + 1)
             .unwrap();
         drop(connection);
-        let refused = ControlStore::open(path).await;
-        assert!(refused.is_err());
+        let refused = ControlStore::open(path).await.unwrap_err();
+        assert!(refused.to_string().contains("newer"));
+        assert!(refused.to_string().contains("schema version 3"));
+        assert!(refused.to_string().contains("supports up to 2"));
+    }
+
+    #[tokio::test]
+    async fn schema_one_control_database_migrates_preserving_rows_and_backfilling_roots() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("control.sqlite3");
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(include_str!("../migrations/0001_control.sql"))
+            .unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO accounts(id, username, display_name, password_hash, role, state, must_change_password, created_at_ms, updated_at_ms, last_login_at_ms) VALUES ('id-one','one','One','hash','admin','active',0,10,10,NULL), ('id-two','two','Two','hash','user','active',0,20,20,NULL);
+                 INSERT INTO sessions(id, account_id, token_hash, created_at_ms, last_seen_at_ms, expires_at_ms, revoked_at_ms, user_agent, source_addr) VALUES ('session-one','id-one','token-one',10,10,100,NULL,NULL,NULL);
+                 INSERT INTO server_settings(key, value) VALUES ('public_url','https://example.test');
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        drop(connection);
+
+        let store = ControlStore::open(&path).await.unwrap();
+        let accounts = store.list_accounts().await.unwrap();
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(
+            accounts[0].data_root,
+            default_data_root(directory.path(), "id-one")
+        );
+        assert_eq!(
+            accounts[1].data_root,
+            default_data_root(directory.path(), "id-two")
+        );
+        assert_eq!(accounts[0].disabled_at_ms, None);
+
+        let connection = Connection::open(&path).unwrap();
+        let columns: Vec<String> = connection
+            .prepare("PRAGMA table_info(accounts)")
+            .unwrap()
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(columns.iter().any(|column| column == "data_root"));
+        assert!(columns.iter().any(|column| column == "disabled_at_ms"));
+        let index_count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'accounts_data_root'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index_count, 1);
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        let sessions: i64 = connection
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sessions, 1);
+        assert_eq!(
+            store.server_setting("public_url").await.unwrap().as_deref(),
+            Some("https://example.test")
+        );
+    }
+
+    #[tokio::test]
+    async fn account_roots_and_disable_state_round_trip_and_filter_service_accounts() {
+        let (store, directory) = store().await;
+        let hash = password::hash_password("account password").unwrap();
+        store
+            .insert_account(&account("admin", &hash))
+            .await
+            .unwrap();
+        store.insert_account(&account("user", &hash)).await.unwrap();
+
+        let initial = store.account_by_id("id-admin").await.unwrap().unwrap();
+        assert_eq!(
+            initial.data_root,
+            default_data_root(directory.path(), "id-admin")
+        );
+        store
+            .set_data_root("id-admin", "/custom/accounts/admin")
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .account_by_username("admin")
+                .await
+                .unwrap()
+                .unwrap()
+                .data_root,
+            "/custom/accounts/admin"
+        );
+        assert!(store.set_data_root("id-admin", "").await.is_err());
+        assert!(store.set_data_root("missing", "/new/root").await.is_err());
+
+        store.set_disabled_at("id-admin", Some(123)).await.unwrap();
+        assert_eq!(
+            store
+                .account_by_id("id-admin")
+                .await
+                .unwrap()
+                .unwrap()
+                .disabled_at_ms,
+            Some(123)
+        );
+        let serviceable = store.accounts_to_service().await.unwrap();
+        assert_eq!(serviceable.len(), 1);
+        assert_eq!(serviceable[0].id, "id-user");
+
+        store.set_disabled_at("id-admin", None).await.unwrap();
+        store.set_state("id-admin", "disabled", 200).await.unwrap();
+        let disabled = store.account_by_id("id-admin").await.unwrap().unwrap();
+        assert_eq!(disabled.state, "disabled");
+        assert_eq!(disabled.disabled_at_ms, Some(200));
+        assert_eq!(store.accounts_to_service().await.unwrap().len(), 1);
+
+        store.set_state("id-admin", "active", 300).await.unwrap();
+        let active = store.account_by_id("id-admin").await.unwrap().unwrap();
+        assert_eq!(active.state, "active");
+        assert_eq!(active.disabled_at_ms, None);
+        assert_eq!(store.accounts_to_service().await.unwrap().len(), 2);
     }
 
     #[tokio::test]

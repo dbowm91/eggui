@@ -4762,3 +4762,55 @@ pub struct CapturePlaybookDraftResponse {
     pub admission: CaptureAdmissionPreview,
     pub omissions: Vec<CaptureOmission>,
 }
+
+/// H002: one account as the administrator sees it. It carries control-plane
+/// fields only: no content row, no password hash and no data root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdminAccount {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    pub role: String,
+    pub state: String,
+    pub must_change_password: bool,
+    pub created_at_ms: i64,
+    pub last_login_at_ms: Option<i64>,
+    pub disabled_at_ms: Option<i64>,
+    /// H002: whether this account's runtime is open right now.
+    pub open_runtime: bool,
+}
+
+/// H002: the accounts the administrator may see.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdminAccountList {
+    pub accounts: Vec<AdminAccount>,
+    /// H002: the bound on open account runtimes.
+    pub open_runtime_limit: usize,
+    /// H002: how many account runtimes are open right now.
+    pub open_runtime_count: usize,
+}
+
+/// H002: one account in a response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdminAccountResponse {
+    pub account: AdminAccount,
+}
+
+/// H002: the account creation payload. The password is hashed by the control
+/// plane and never stored in the clear.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CreateAccountRequest {
+    pub username: String,
+    pub password: String,
+    pub display_name: Option<String>,
+    pub role: Option<String>,
+}
+
+/// H002: the account update payload. Every field is optional; a new password
+/// forces a change at the next login.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UpdateAccountRequest {
+    pub role: Option<String>,
+    pub state: Option<String>,
+    pub password: Option<String>,
+}

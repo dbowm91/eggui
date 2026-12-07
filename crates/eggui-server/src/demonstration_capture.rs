@@ -9,7 +9,7 @@
 use crate::{AppState, api_error};
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::Path,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -398,7 +398,7 @@ fn not_capturable(message: &'static str) -> Response {
 /// authenticated owner's main/root agent id, following the existing
 /// can_view_agent_memory authorization convention.
 pub(crate) async fn capture_run_playbook_draft(
-    State(state): State<AppState>,
+    state: AppState,
     Path(run_id): Path<String>,
     Json(request): Json<CapturePlaybookDraftRequest>,
 ) -> Response {

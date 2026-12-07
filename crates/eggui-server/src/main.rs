@@ -11,7 +11,7 @@ use std::{
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, FromRef, Path as AxumPath, Query, Request, State},
+    extract::{DefaultBodyLimit, FromRef, FromRequestParts, Path as AxumPath, Query, Request},
     http::{HeaderMap, HeaderValue, Method, Request as HttpRequest, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -52,6 +52,8 @@ use tracing_subscriber::EnvFilter;
 
 use uuid::Uuid;
 
+mod accounts;
+mod admin;
 mod agents;
 mod auth;
 mod bots;
@@ -650,6 +652,11 @@ struct Assets;
 
 #[derive(Clone)]
 struct AppState {
+    /// H002: the account this request belongs to. The session names it; no
+    /// route ever carries an account id.
+    account_id: String,
+    /// H002: the account's role. H003 turns it into a permission set.
+    role: String,
     allowed_host: Arc<str>,
     providers: ProviderManager,
     store: Store,
@@ -722,14 +729,119 @@ struct AppState {
 }
 
 impl AppState {
-    fn new(allowed_host: impl Into<Arc<str>>, providers: ProviderManager, store: Store) -> Self {
-        let attachments = AttachmentStore::new(
-            store
-                .path()
-                .parent()
-                .unwrap_or(Path::new("."))
-                .join("attachments"),
+    /// H002: the state for one account's request.
+    ///
+    /// Every content service a handler can reach is replaced by the account's
+    /// own. The process-wide services (the listener, the control plane, the
+    /// CSP, the search client and readiness, the shared notifies, the preview
+    /// registry and the browser manager) stay shared on purpose.
+    fn with_account(
+        &self,
+        context: &auth::AccountContext,
+        runtime: std::sync::Arc<accounts::AccountRuntime>,
+    ) -> AppState {
+        self.for_runtime(&context.account_id, &context.role, &runtime)
+    }
+
+    /// H002: the state that serves one account's runtime.
+    ///
+    /// The content services are the account's own. The process-wide services
+    /// (the listener, the control plane, the CSP, the search client and its
+    /// readiness, the shared notifies, the preview registry and the browser
+    /// manager) stay shared on purpose.
+    fn for_runtime(
+        &self,
+        account_id: &str,
+        role: &str,
+        runtime: &accounts::AccountRuntime,
+    ) -> AppState {
+        let mut next = self.clone();
+        next.account_id = account_id.to_owned();
+        next.role = role.to_owned();
+        next.providers = runtime.providers.clone();
+        next.store = runtime.store.clone();
+        next.attachments = runtime.attachments.clone();
+        next.mcp = runtime.mcp.clone();
+        next.coding = runtime.coding.clone();
+        next.coding_workspaces = runtime.coding_workspaces.clone();
+        next.coding_delegate = runtime.coding_delegate.clone();
+        next
+    }
+
+    /// H002: pin the account runtime for the life of a run.
+    ///
+    /// The registry never evicts a pinned runtime, so an in-flight run keeps
+    /// its store, its providers and its coding supervisor.
+    pub(crate) fn pin_account(&self) -> Option<accounts::ActiveAccount> {
+        let registry = self.auth.accounts.clone()?;
+        Some(registry.pin(&self.account_id))
+    }
+
+    /// H002: whether the account's runtime is open right now.
+    pub(crate) fn account_runtime_open(&self, account_id: &str) -> bool {
+        self.auth.accounts.as_ref().is_some_and(|registry| {
+            registry
+                .open_accounts()
+                .iter()
+                .any(|open| open == account_id)
+        })
+    }
+
+    /// H002: one state per account that may serve content.
+    ///
+    /// The workers enumerate through this, so a disabled account is skipped
+    /// without starving the others and a failed open never blocks the rest of
+    /// the host.
+    pub(crate) async fn account_states(&self) -> Vec<AppState> {
+        let Some(registry) = self.auth.accounts.clone() else {
+            return vec![self.clone()];
+        };
+        let Ok(accounts) = registry.service_accounts().await else {
+            tracing::warn!("The serviceable accounts could not be read.");
+            return vec![self.clone()];
+        };
+        let mut states = Vec::new();
+        for account in accounts {
+            match registry.runtime(&account.id).await {
+                Ok(runtime) => states.push(self.for_runtime(&account.id, &account.role, &runtime)),
+                Err(error) => tracing::warn!(
+                    account_id = %account.id,
+                    error = %error,
+                    "The account runtime could not be opened."
+                ),
+            }
+        }
+        states
+    }
+
+    /// H002: the state that serves one account out of a control plane.
+    ///
+    /// The account's content services come from its own data root; the
+    /// process-wide services stay shared.
+    fn for_account(
+        allowed_host: impl Into<Arc<str>>,
+        runtime: &accounts::AccountRuntime,
+        control: Arc<ControlStore>,
+    ) -> Self {
+        let mut state = Self::with_control(
+            allowed_host,
+            runtime.providers.clone(),
+            runtime.store.clone(),
+            control,
         );
+        state.account_id = runtime.account_id.clone();
+        state.attachments = runtime.attachments.clone();
+        state.mcp = runtime.mcp.clone();
+        state.coding = runtime.coding.clone();
+        state.coding_workspaces = runtime.coding_workspaces.clone();
+        state.coding_delegate = runtime.coding_delegate.clone();
+        state
+    }
+
+    /// The single-account state. The unit tests build it directly; the
+    /// server builds the account state through `for_account`.
+    #[cfg(test)]
+    fn new(allowed_host: impl Into<Arc<str>>, providers: ProviderManager, store: Store) -> Self {
         // H001: the control plane has its own database beside the content
         // database. It never holds conversations, memories or files, so a
         // content backup never carries credentials.
@@ -741,7 +853,26 @@ impl AppState {
                 .join("control.sqlite3"),
         )
         .expect("the EggUI control database must open");
-        let auth = auth::AuthState::new(Arc::new(control));
+        Self::with_control(allowed_host, providers, store, Arc::new(control))
+    }
+
+    /// The state for a server that serves one account out of a control plane
+    /// it already opened. The control plane lives in the data directory, not
+    /// in an account root.
+    fn with_control(
+        allowed_host: impl Into<Arc<str>>,
+        providers: ProviderManager,
+        store: Store,
+        control: Arc<ControlStore>,
+    ) -> Self {
+        let attachments = AttachmentStore::new(
+            store
+                .path()
+                .parent()
+                .unwrap_or(Path::new("."))
+                .join("attachments"),
+        );
+        let auth = auth::AuthState::new(control);
         let raw_endpoint = std::env::var("EGGUI_EGGSEARCH_URL").ok();
         let disabled = raw_endpoint.as_deref().is_some_and(is_disabled_endpoint);
         let endpoint = if disabled {
@@ -764,6 +895,11 @@ impl AppState {
             None => (None, None),
         };
         Self {
+            // H002: a state built without a session serves the local
+            // account. The router state is the process-wide default; the
+            // per-request state below carries the session's account.
+            account_id: "local".into(),
+            role: "admin".into(),
             allowed_host: allowed_host.into(),
             providers,
             store,
@@ -863,6 +999,7 @@ impl AppState {
     /// Integration M015: attach the MCP host once the config directory is
     /// known. The default is a disabled host, so a unit-test state never reads
     /// `mcp.toml` and never spawns a server.
+    #[allow(dead_code)]
     fn attach_mcp(mut self, mcp: mcp::McpHost) -> Self {
         self.mcp = mcp;
         self
@@ -1001,8 +1138,46 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         .try_lock_exclusive()
         .map_err(|_| "Another EggUI server is using this data directory.")?;
     let _attachment_lock = local_ops::lock_attachments_async(&data_dir, false).await?;
-    let providers = ProviderManager::open(config_dir.join("providers.toml")).await?;
-    let store = Store::open(data_dir.join("eggui.sqlite3")).await?;
+    // H002: the control plane opens before the content database, because
+    // the account names the data root that holds the content.
+    let control = Arc::new(
+        ControlStore::open_sync(data_dir.join("control.sqlite3"))
+            .map_err(|error| format!("the control database could not be opened: {error}"))?,
+    );
+    let bootstrap = auth::bootstrap(&control)
+        .await
+        .map_err(|error| format!("the control plane could not be prepared: {error}"))?;
+    // H002: an existing single-owner install is adopted by copy into the
+    // bootstrap account's data root. The legacy files stay untouched, so the
+    // rollback is a directory rename.
+    if let Some(report) = accounts::adopt_legacy_data(
+        &control,
+        &data_dir,
+        &config_dir,
+        &bootstrap.account_id,
+        &data_dir,
+    )
+    .await
+    .map_err(|error| format!("the legacy content could not be adopted: {error}"))?
+    {
+        tracing::info!(
+            account = %report.account_id,
+            root = %report.root.display(),
+            files = report.files,
+            bytes = report.bytes,
+            rows = ?report.rows,
+            "the legacy content was adopted into the account root"
+        );
+    }
+    let registry = Arc::new(accounts::AccountRegistry::new(
+        control.clone(),
+        data_dir.clone(),
+    ));
+    let runtime = registry
+        .runtime(&bootstrap.account_id)
+        .await
+        .map_err(|error| format!("the account could not be opened: {error}"))?;
+    let store = runtime.store.clone();
     // A start with no active or paused bot seeds one unconfigured Eggbot, so
     // the sidebar always starts with a bot to set up. A retired-only table
     // counts as empty for this purpose; a live bot suppresses the seed.
@@ -1015,9 +1190,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         Ok(_) => {}
         Err(error) => tracing::warn!(error = %error.0, "the bot list could not be read at startup"),
     }
-    AttachmentStore::new(data_dir.join("attachments"))
-        .reconcile(&store)
-        .await?;
+    runtime.attachments.reconcile(&store).await?;
     drop(_attachment_lock);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
@@ -1059,25 +1232,27 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     // persisted kill switch. A malformed file stops startup, exactly like a
     // malformed plugins.toml: silently dropping owner configuration would be
     // worse than refusing to run.
-    let mcp_enabled = store.mcp_enabled().await.unwrap_or(true);
-    let mcp = mcp::McpHost::load(config_dir.join("mcp.toml"), store.clone(), mcp_enabled)?;
-    let state = AppState::new(allowed_host, providers, store)
+    // H002: the state serves the bootstrap account. Every other account
+    // gets its own runtime through the registry when its session arrives.
+    let mut state = AppState::for_account(allowed_host, &runtime, control.clone())
         .attach_previews(previews)
-        .attach_plugins(plugins)
-        .attach_mcp(mcp);
+        .attach_plugins(plugins);
+    // The bootstrap account's own role decides what the default state may do
+    // before a session arrives.
+    if let Ok(Some(account)) = control.account_by_id(&bootstrap.account_id).await {
+        state.role = account.role;
+    }
+    state.auth.accounts = Some(registry.clone());
     // Warm the search contract at boot. Readiness starts empty, so without
     // this the first search-enabled run after every restart has to establish
     // it while the owner is waiting for an answer.
     state.queue_eggsearch_probe();
-    // The memory worker charges the bot's ledger, so it shares the workspace
+    // H002: the workers visit every account that may serve content. The
+    // memory worker charges the bot's ledger, so it shares the workspace
     // notifier: a memory charge refreshes the sidebar and the budget panel
     // exactly like a run charge.
-    memory_worker::spawn(
-        state.store.clone(),
-        state.providers.clone(),
-        state.workspace_notify.clone(),
-    );
-    memory_worker::spawn_maintenance(state.store.clone());
+    memory_worker::spawn(state.clone());
+    memory_worker::spawn_maintenance(state.clone());
     scheduled_tasks::spawn(state.clone());
     library::startup(&state).await;
     library::spawn(state.clone());
@@ -1102,9 +1277,6 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     // keeps the accounts it has. The listener is bound at this point but
     // nothing is served yet, so a refusal here still stops the server
     // before it answers a request.
-    let bootstrap = auth::bootstrap(&state.auth.control)
-        .await
-        .map_err(|error| format!("the control plane could not be prepared: {error}"))?;
     if bootstrap.created {
         tracing::warn!(
             username = %bootstrap.username,
@@ -1140,6 +1312,30 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     handle.shutdown();
     handle.wait().await;
     Ok(())
+}
+
+/// H002: the per-request state.
+///
+/// The router state is the process-wide default. A request that carries a
+/// session gets the session's account services: the content database, the
+/// providers, the attachments, the MCP host and the coding runtime all come
+/// from that account's data root. A request without a session (the public
+/// routes, and the unit-test build) keeps the default.
+impl FromRequestParts<AppState> for AppState {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let Some(context) = parts.extensions.get::<auth::AccountContext>() else {
+            return Ok(state.clone());
+        };
+        let Some(runtime) = context.runtime.clone() else {
+            return Ok(state.clone());
+        };
+        Ok(state.with_account(context, runtime))
+    }
 }
 
 impl FromRef<AppState> for auth::AuthState {
@@ -1415,6 +1611,13 @@ fn app(state: AppState) -> Router {
             patch(patch_folder).delete(delete_folder),
         )
         .route("/api/v1/owner-queue", get(agents::owner_queue))
+        // H002: the account provisioning API. It answers with control-plane
+        // fields only and never reads another account's content.
+        .route(
+            "/api/v1/admin/accounts",
+            get(admin::list_accounts).post(admin::create_account),
+        )
+        .route("/api/v1/admin/accounts/{id}", patch(admin::update_account))
         .route("/api/v1/work-items", get(agents::owner_work_items))
         .route("/api/v1/agents/teams", get(agents::list_agent_teams))
         .route(
@@ -3058,11 +3261,7 @@ async fn attachment_context_for_run(
     })
 }
 
-async fn upload_attachment(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: bytes::Bytes,
-) -> Response {
+async fn upload_attachment(state: AppState, headers: HeaderMap, body: bytes::Bytes) -> Response {
     let data_dir = state.store.path().parent().unwrap_or(Path::new("."));
     let _barrier = match local_ops::lock_attachments_async(data_dir, false).await {
         Ok(lock) => lock,
@@ -3126,10 +3325,7 @@ async fn upload_attachment(
     }
 }
 
-async fn attachment_meta(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+async fn attachment_meta(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     let extraction = state
         .store
         .attachment_extraction(id.clone())
@@ -3156,10 +3352,7 @@ async fn attachment_meta(
     }
 }
 
-async fn retry_attachment_extraction(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+async fn retry_attachment_extraction(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match extract_attachment_now(&state, id).await {
         Ok(extraction) => Json(serde_json::json!({
             "extraction": extraction_json(&extraction)
@@ -3169,14 +3362,14 @@ async fn retry_attachment_extraction(
     }
 }
 
-async fn attachment_storage(State(state): State<AppState>) -> Response {
+async fn attachment_storage(state: AppState) -> Response {
     match state.store.attachment_storage_summary().await {
         Ok(summary) => Json(summary).into_response(),
         Err(_) => store_error(),
     }
 }
 
-async fn attachment_gc(State(state): State<AppState>) -> Response {
+async fn attachment_gc(state: AppState) -> Response {
     let data_dir = state.store.path().parent().unwrap_or(Path::new("."));
     let _barrier = match local_ops::lock_attachments_async(data_dir, false).await {
         Ok(lock) => lock,
@@ -3223,10 +3416,7 @@ fn attachment_disposition(name: &str, inline: bool) -> String {
     )
 }
 
-async fn read_attachment(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+async fn read_attachment(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.attachments.get(&id).await {
         Ok((record, data)) => Response::builder()
             .status(StatusCode::OK)
@@ -3243,10 +3433,7 @@ async fn read_attachment(
     }
 }
 
-async fn view_attachment(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+async fn view_attachment(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.attachments.get(&id).await {
         Ok((record, data)) => {
             let Some(mode) = record.kind().view_mode(&record.name) else {
@@ -3288,10 +3475,7 @@ async fn view_attachment(
         Err(message) => api_error(StatusCode::NOT_FOUND, "attachment_not_found", &message),
     }
 }
-async fn delete_attachment(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+async fn delete_attachment(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     let data_dir = state.store.path().parent().unwrap_or(Path::new("."));
     let _barrier = match local_ops::lock_attachments_async(data_dir, false).await {
         Ok(lock) => lock,
@@ -4963,10 +5147,7 @@ async fn page_store_error_response(
     api_error(status, code, message)
 }
 
-async fn list_pages(
-    State(state): State<AppState>,
-    Query(params): Query<HashMap<String, String>>,
-) -> Response {
+async fn list_pages(state: AppState, Query(params): Query<HashMap<String, String>>) -> Response {
     let (query, filter) = match parse_page_list_query(&params) {
         Ok(parsed) => parsed,
         Err(message) => return invalid_page_filter(message),
@@ -4990,10 +5171,7 @@ async fn list_pages(
     }
 }
 
-async fn create_page(
-    State(state): State<AppState>,
-    Json(input): Json<client_dto::CreatePageInput>,
-) -> Response {
+async fn create_page(state: AppState, Json(input): Json<client_dto::CreatePageInput>) -> Response {
     match state
         .store
         .create_page(
@@ -5009,7 +5187,7 @@ async fn create_page(
     }
 }
 
-async fn get_page(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+async fn get_page(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     let page = match state.store.get_page(id.clone()).await {
         Ok(Some(page)) => page,
         Ok(None) => {
@@ -5063,10 +5241,7 @@ async fn get_page(State(state): State<AppState>, AxumPath(id): AxumPath<String>)
     Json(page_detail_to_dto(page, path, asset_rows)).into_response()
 }
 
-async fn list_page_sources(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+async fn list_page_sources(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.list_page_sources(id.clone()).await {
         Ok(sources) => Json(
             sources
@@ -5080,7 +5255,7 @@ async fn list_page_sources(
 }
 
 async fn add_page_source(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<client_dto::AddPageSourceInput>,
 ) -> Response {
@@ -5107,7 +5282,7 @@ async fn add_page_source(
 }
 
 async fn remove_page_source(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath((id, kind, reference)): AxumPath<(String, String, String)>,
 ) -> Response {
     match state
@@ -5121,7 +5296,7 @@ async fn remove_page_source(
 }
 
 async fn list_page_proposals(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
@@ -5159,7 +5334,7 @@ async fn page_proposal_for_route(
 }
 
 async fn apply_page_proposal(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath((id, pid)): AxumPath<(String, String)>,
     Json(input): Json<client_dto::ApplyPageProposalInput>,
 ) -> Response {
@@ -5180,7 +5355,7 @@ async fn apply_page_proposal(
 }
 
 async fn reject_page_proposal(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath((id, pid)): AxumPath<(String, String)>,
 ) -> Response {
     if let Err(response) = page_proposal_for_route(&state, &id, &pid).await {
@@ -5196,7 +5371,7 @@ async fn reject_page_proposal(
 }
 
 async fn patch_page(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<client_dto::UpdatePageInput>,
 ) -> Response {
@@ -5242,7 +5417,7 @@ async fn patch_page(
 }
 
 async fn archive_page(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(_body): Json<serde_json::Value>,
 ) -> Response {
@@ -5253,7 +5428,7 @@ async fn archive_page(
 }
 
 async fn restore_page(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(_body): Json<serde_json::Value>,
 ) -> Response {
@@ -5264,7 +5439,7 @@ async fn restore_page(
 }
 
 async fn list_page_revisions(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
@@ -5288,7 +5463,7 @@ async fn list_page_revisions(
 }
 
 async fn restore_page_revision(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath((id, revision)): AxumPath<(String, i64)>,
     Json(input): Json<client_dto::RestorePageRevisionInput>,
 ) -> Response {
@@ -5303,7 +5478,7 @@ async fn restore_page_revision(
 }
 
 async fn attach_page_asset(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<client_dto::AttachPageAssetInput>,
 ) -> Response {
@@ -5342,7 +5517,7 @@ fn page_chat_to_dto(chat: eggui_core::ConversationSummary) -> client_dto::PageCh
 }
 
 async fn list_page_chats(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
@@ -5375,10 +5550,7 @@ async fn list_page_chats(
     }
 }
 
-async fn create_page_chat(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+async fn create_page_chat(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.create_page_chat(id.clone()).await {
         Ok(chat) => (StatusCode::CREATED, Json(page_chat_to_dto(chat))).into_response(),
         Err(error) => page_store_error_response(&state, &id, error).await,
@@ -5386,7 +5558,7 @@ async fn create_page_chat(
 }
 
 async fn detach_page_asset(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath((id, attachment_id)): AxumPath<(String, String)>,
 ) -> Response {
     match state
@@ -5400,7 +5572,7 @@ async fn detach_page_asset(
 }
 
 async fn export_page(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
@@ -5455,7 +5627,7 @@ struct WidgetSnapshotRequest {
 }
 
 async fn create_widget_snapshot(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(message_id): AxumPath<String>,
     Json(input): Json<WidgetSnapshotRequest>,
 ) -> Response {
@@ -5558,10 +5730,7 @@ async fn create_widget_snapshot(
     }
 }
 
-async fn list_widget_snapshots(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+async fn list_widget_snapshots(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.list_conversation_widget_snapshots(id).await {
         Ok(snapshots) => Json(snapshots).into_response(),
         Err(_) => store_error(),
@@ -5592,7 +5761,7 @@ struct CanaryScenarioInput {
 
 #[cfg(feature = "test-fixtures")]
 async fn test_memory_harness_canary(
-    State(state): State<AppState>,
+    state: AppState,
     Json(input): Json<CanaryScenarioInput>,
 ) -> Response {
     match bots::memory_harness_development::seed_canary_scenario(
@@ -5608,7 +5777,7 @@ async fn test_memory_harness_canary(
 }
 
 #[cfg(feature = "test-fixtures")]
-async fn test_stream(State(state): State<AppState>) -> Response {
+async fn test_stream(state: AppState) -> Response {
     let body = futures_util::stream::unfold(
         (0_u8, state.clone(), TestStreamDrop(state)),
         |(step, state, guard)| async move {
@@ -5637,13 +5806,13 @@ async fn test_stream(State(state): State<AppState>) -> Response {
 }
 
 #[cfg(feature = "test-fixtures")]
-async fn test_stream_release(State(state): State<AppState>) -> StatusCode {
+async fn test_stream_release(state: AppState) -> StatusCode {
     state.test_stream_release.notify_one();
     StatusCode::NO_CONTENT
 }
 
 #[cfg(feature = "test-fixtures")]
-async fn test_stream_wait_cancelled(State(state): State<AppState>) -> Json<usize> {
+async fn test_stream_wait_cancelled(state: AppState) -> Json<usize> {
     loop {
         let count = state
             .test_stream_cancel_count
@@ -5691,7 +5860,7 @@ fn validate_attachment_capabilities(value: &serde_json::Value) -> Result<String,
     Ok(serialized)
 }
 
-async fn get_settings(State(state): State<AppState>) -> Response {
+async fn get_settings(state: AppState) -> Response {
     let Ok(web_search_enabled) = state.store.web_search_enabled().await else {
         return store_error();
     };
@@ -5986,10 +6155,7 @@ struct PatchSettings {
     coding_max_calls_per_run: Option<u64>,
 }
 
-async fn patch_settings(
-    State(state): State<AppState>,
-    Json(input): Json<PatchSettings>,
-) -> Response {
+async fn patch_settings(state: AppState, Json(input): Json<PatchSettings>) -> Response {
     if input.web_search_enabled.is_none()
         && input.web_search_degraded_fallback.is_none()
         && input.web_search_allow_unlisted_fetch.is_none()
@@ -6627,7 +6793,7 @@ async fn patch_settings(
         .unwrap_or(3)
         .clamp(1, 5) as usize;
     state.workers.set_limits(global, per_run);
-    get_settings(State(state)).await
+    get_settings(state).await
 }
 
 #[derive(Deserialize, Default)]
@@ -6662,7 +6828,7 @@ fn memory_error(error: eggui_store::StoreError) -> Response {
 /// run holds the profile, because removing it under a live browser would
 /// corrupt the session. Only the profile directory is removed; the per-run
 /// cache directories live beside it and are reaped with their runs.
-async fn reset_browser_profile(State(state): State<AppState>) -> Response {
+async fn reset_browser_profile(state: AppState) -> Response {
     if !state.browser.begin_reset() {
         return api_error(
             StatusCode::CONFLICT,
@@ -6716,10 +6882,7 @@ async fn reset_browser_profile(State(state): State<AppState>) -> Response {
     }
 }
 
-async fn list_memories(
-    State(state): State<AppState>,
-    Query(query): Query<MemoryListQuery>,
-) -> Response {
+async fn list_memories(state: AppState, Query(query): Query<MemoryListQuery>) -> Response {
     let query = MemoryQuery {
         q: query.q,
         scope: query.scope,
@@ -6735,7 +6898,7 @@ async fn list_memories(
     }
 }
 
-async fn create_memory(State(state): State<AppState>, Json(input): Json<NewMemory>) -> Response {
+async fn create_memory(state: AppState, Json(input): Json<NewMemory>) -> Response {
     match state.store.create_memory(input).await {
         Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
         Err(error) => memory_error(error),
@@ -6743,7 +6906,7 @@ async fn create_memory(State(state): State<AppState>, Json(input): Json<NewMemor
 }
 
 async fn update_memory(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<MemoryPatch>,
 ) -> Response {
@@ -6758,7 +6921,7 @@ async fn update_memory(
     }
 }
 
-async fn delete_memory(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+async fn delete_memory(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.delete_memory(id).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => api_error(
@@ -6777,10 +6940,7 @@ struct ClearMemoriesRequest {
     folder_id: Option<String>,
 }
 
-async fn clear_memories(
-    State(state): State<AppState>,
-    Json(input): Json<ClearMemoriesRequest>,
-) -> Response {
+async fn clear_memories(state: AppState, Json(input): Json<ClearMemoriesRequest>) -> Response {
     match state
         .store
         .clear_memories(input.scope, input.folder_id)
@@ -6791,7 +6951,7 @@ async fn clear_memories(
     }
 }
 
-async fn memory_status(State(state): State<AppState>) -> Response {
+async fn memory_status(state: AppState) -> Response {
     let counts = state.store.memory_counts().await;
     let jobs = state.store.memory_job_counts().await;
     let enabled = state.store.memory_enabled().await;
@@ -6819,7 +6979,7 @@ struct ConsolidateMemoriesRequest {
 }
 
 async fn consolidate_memories(
-    State(state): State<AppState>,
+    state: AppState,
     Json(input): Json<ConsolidateMemoriesRequest>,
 ) -> Response {
     match state
@@ -6852,10 +7012,7 @@ struct MemorySummariesQuery {
     folder_id: Option<String>,
 }
 
-async fn memory_summaries(
-    State(state): State<AppState>,
-    Query(query): Query<MemorySummariesQuery>,
-) -> Response {
+async fn memory_summaries(state: AppState, Query(query): Query<MemorySummariesQuery>) -> Response {
     let scope = query.scope.unwrap_or_else(|| "global".into());
     let folder_id = query.folder_id.filter(|value| !value.trim().is_empty());
     match scope.as_str() {
@@ -6952,7 +7109,7 @@ fn project_error(error: eggui_store::StoreError) -> Response {
 }
 
 async fn patch_folder(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<PatchFolder>,
 ) -> Response {
@@ -6994,7 +7151,7 @@ async fn patch_folder(
 
 /// Deleting a project keeps its conversations; they move to Recents unfiled.
 /// A bot's hidden folder is its memory scope, so the generic route refuses it.
-async fn delete_folder(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+async fn delete_folder(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.bot_for_folder(id.clone()).await {
         Ok(Some(_)) => {
             return api_error(
@@ -7028,14 +7185,14 @@ async fn delete_folder(State(state): State<AppState>, AxumPath(id): AxumPath<Str
     }
 }
 
-async fn rebuild_memory_index(State(state): State<AppState>) -> Response {
+async fn rebuild_memory_index(state: AppState) -> Response {
     match state.store.rebuild_memory_index().await {
         Ok(()) => Json(serde_json::json!({ "rebuilt": true })).into_response(),
         Err(_) => store_error(),
     }
 }
 
-async fn eggsearch_status(State(state): State<AppState>) -> Json<serde_json::Value> {
+async fn eggsearch_status(state: AppState) -> Json<serde_json::Value> {
     let endpoint = state.eggsearch_endpoint.clone();
     if state.eggsearch_disabled || state.eggsearch.is_none() {
         let configuration_error = state.eggsearch_error.clone();
@@ -7119,7 +7276,7 @@ struct WebSearchRequest {
 }
 
 async fn web_search(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(conversation_id): AxumPath<String>,
     Json(input): Json<WebSearchRequest>,
 ) -> Response {
@@ -7190,7 +7347,7 @@ async fn web_search(
 }
 
 async fn list_web_evidence(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(conversation_id): AxumPath<String>,
 ) -> Response {
     match state.store.list_web_evidence(conversation_id).await {
@@ -7200,7 +7357,7 @@ async fn list_web_evidence(
 }
 
 async fn fetch_web_evidence(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath((conversation_id, evidence_id)): AxumPath<(String, String)>,
 ) -> Response {
     let Some(client) = &state.eggsearch else {
@@ -7274,15 +7431,12 @@ fn current_time_ms() -> i64 {
 }
 
 async fn list_connections(
-    State(state): State<AppState>,
+    state: AppState,
 ) -> Json<Vec<eggui_integrations::catalog::ConnectionSummary>> {
     Json(state.providers.list().await)
 }
 
-async fn create_connection(
-    State(state): State<AppState>,
-    Json(input): Json<ConnectionInput>,
-) -> Response {
+async fn create_connection(state: AppState, Json(input): Json<ConnectionInput>) -> Response {
     match state.providers.create(input).await {
         Ok(connection) => (StatusCode::CREATED, Json(connection)).into_response(),
         Err(message) => api_error(StatusCode::BAD_REQUEST, "invalid_connection", &message),
@@ -7290,7 +7444,7 @@ async fn create_connection(
 }
 
 async fn update_connection(
-    State(state): State<AppState>,
+    state: AppState,
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(input): Json<ConnectionInput>,
 ) -> Response {
@@ -7306,7 +7460,7 @@ async fn update_connection(
 }
 
 async fn delete_connection(
-    State(state): State<AppState>,
+    state: AppState,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
     match state.providers.delete(&id).await {
@@ -7353,7 +7507,7 @@ fn resolve_image_capability_from(
 }
 
 async fn list_models(
-    State(state): State<AppState>,
+    state: AppState,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
     if state.providers.connection(&id).await.is_none() {
@@ -7412,7 +7566,7 @@ struct ConnectionTestResponse {
 }
 
 async fn test_connection(
-    State(state): State<AppState>,
+    state: AppState,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
     match state.providers.test_connection(&id).await {
@@ -7430,17 +7584,11 @@ struct RemoteAssetQuery {
     url: String,
 }
 
-async fn remote_favicon(
-    State(state): State<AppState>,
-    Query(query): Query<RemoteAssetQuery>,
-) -> Response {
+async fn remote_favicon(state: AppState, Query(query): Query<RemoteAssetQuery>) -> Response {
     asset_response(state.remote_assets.favicon(&query.url).await)
 }
 
-async fn remote_image(
-    State(state): State<AppState>,
-    Query(query): Query<RemoteAssetQuery>,
-) -> Response {
+async fn remote_image(state: AppState, Query(query): Query<RemoteAssetQuery>) -> Response {
     match state.remote_assets.image(&query.url).await {
         Ok(asset) => asset_response(asset),
         Err(_) => {
@@ -7484,10 +7632,7 @@ struct MessageSearchQuery {
     include_archived: Option<bool>,
 }
 
-async fn search_messages(
-    State(state): State<AppState>,
-    Query(query): Query<MessageSearchQuery>,
-) -> Response {
+async fn search_messages(state: AppState, Query(query): Query<MessageSearchQuery>) -> Response {
     match state
         .store
         .search_messages(
@@ -7503,7 +7648,7 @@ async fn search_messages(
     }
 }
 
-async fn rebuild_search_index(State(state): State<AppState>) -> Response {
+async fn rebuild_search_index(state: AppState) -> Response {
     match state.store.rebuild_search_index().await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => store_error(),
@@ -7515,24 +7660,21 @@ struct CreateFolderRequest {
     name: String,
 }
 
-async fn list_folders(State(state): State<AppState>) -> Response {
+async fn list_folders(state: AppState) -> Response {
     match state.store.list_folders().await {
         Ok(items) => Json(items).into_response(),
         Err(_) => store_error(),
     }
 }
 
-async fn create_folder(
-    State(state): State<AppState>,
-    Json(input): Json<CreateFolderRequest>,
-) -> Response {
+async fn create_folder(state: AppState, Json(input): Json<CreateFolderRequest>) -> Response {
     match state.store.create_folder(input.name).await {
         Ok(folder) => (StatusCode::CREATED, Json(folder)).into_response(),
         Err(error) => api_error(StatusCode::BAD_REQUEST, "invalid_folder", &error.0),
     }
 }
 
-async fn export_data(State(state): State<AppState>) -> Response {
+async fn export_data(state: AppState) -> Response {
     match state.store.export_bundle().await {
         Ok(bundle) => Json(bundle).into_response(),
         Err(_) => store_error(),
@@ -7546,7 +7688,7 @@ struct ImportRequest {
     dry_run: bool,
 }
 
-async fn import_data(State(state): State<AppState>, Json(input): Json<ImportRequest>) -> Response {
+async fn import_data(state: AppState, Json(input): Json<ImportRequest>) -> Response {
     let mode = match input.mode.as_str() {
         "merge" => ImportMode::Merge,
         "replace" => ImportMode::Replace,
@@ -7583,7 +7725,7 @@ struct OrganizationRequest {
 }
 
 async fn update_organization(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<OrganizationRequest>,
 ) -> Response {
@@ -7608,7 +7750,7 @@ struct AssignFolderRequest {
 }
 
 async fn assign_folder(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<AssignFolderRequest>,
 ) -> Response {
@@ -7640,10 +7782,7 @@ async fn assign_folder(
     }
 }
 
-async fn unfile_conversation(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+async fn unfile_conversation(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.bot_for_conversation(id.clone()).await {
         Ok(Some(_)) => {
             return api_error(
@@ -7670,7 +7809,7 @@ async fn unfile_conversation(
     }
 }
 
-async fn get_draft(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+async fn get_draft(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.get_draft(id).await {
         Ok(draft) => Json(draft).into_response(),
         Err(_) => store_error(),
@@ -7683,7 +7822,7 @@ struct SaveDraftRequest {
 }
 
 async fn save_draft(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<SaveDraftRequest>,
 ) -> Response {
@@ -7693,17 +7832,14 @@ async fn save_draft(
     }
 }
 
-async fn clear_draft(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+async fn clear_draft(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.clear_draft(id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => store_error(),
     }
 }
 
-async fn list_conversations(
-    State(state): State<AppState>,
-    Query(query): Query<ConversationQuery>,
-) -> Response {
+async fn list_conversations(state: AppState, Query(query): Query<ConversationQuery>) -> Response {
     let limit = query.limit.unwrap_or(50);
     let offset = query.offset.unwrap_or(0);
     let conversations = match &query.folder_id {
@@ -7749,7 +7885,7 @@ struct CreateConversationRequest {
 /// Accepts an empty body, `{}`, or a JSON object with an optional folder and
 /// MCP-consent override. Ordinary new chats default to MCP consent on; the body
 /// is read as bytes so a body-less request still creates an unfiled chat.
-async fn create_conversation(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
+async fn create_conversation(state: AppState, body: axum::body::Bytes) -> Response {
     let (folder_id, mcp_consent) = if body.is_empty() {
         (None, true)
     } else {
@@ -7785,10 +7921,7 @@ async fn create_conversation(State(state): State<AppState>, body: axum::body::By
     }
 }
 
-async fn get_conversation(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+async fn get_conversation(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.get_conversation(id).await {
         Ok(Some(conversation)) => Json(conversation).into_response(),
         Ok(None) => api_error(
@@ -7819,7 +7952,7 @@ fn context_branch_id(detail: &eggui_store::ConversationDetail, requested: Option
 }
 
 async fn conversation_context(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<ConversationContextQuery>,
 ) -> Response {
@@ -7926,7 +8059,7 @@ async fn conversation_context(
 /// stored, exportable and searchable; this view is the only place the chat
 /// renders them, and it never edits one.
 async fn archived_transcript(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<ConversationContextQuery>,
 ) -> Response {
@@ -7979,10 +8112,7 @@ async fn archived_transcript(
 /// The newest thing the assistant said in a conversation. A pet follows one
 /// bot and asks for this instead of the transcript: a bot chat can run for
 /// months, and the pet needs one line, not the whole history.
-async fn latest_conversation_message(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+async fn latest_conversation_message(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.latest_assistant_message(id).await {
         Ok(Some(message)) => Json(serde_json::json!({
             "message": {
@@ -8015,7 +8145,7 @@ struct RecentMessagesQuery {
 const RECENT_MESSAGE_MAX_CHARS: usize = 2_000;
 
 async fn recent_conversation_messages(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<RecentMessagesQuery>,
 ) -> Response {
@@ -8063,7 +8193,7 @@ struct PatchConversation {
 }
 
 async fn patch_conversation(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<PatchConversation>,
 ) -> Response {
@@ -8139,7 +8269,7 @@ struct DeleteConversationQuery {
 }
 
 async fn delete_conversation(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<DeleteConversationQuery>,
 ) -> Response {
@@ -8222,7 +8352,7 @@ struct StartRunRequest {
 }
 
 async fn start_run(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(conversation_id): AxumPath<String>,
     Json(input): Json<StartRunRequest>,
 ) -> Response {
@@ -8402,7 +8532,7 @@ async fn start_run(
 }
 
 async fn select_branch(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath((id, branch_id)): AxumPath<(String, String)>,
 ) -> Response {
     match state.store.select_branch(id, branch_id).await {
@@ -8424,7 +8554,7 @@ struct EditMessageRequest {
 }
 
 async fn edit_message(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath((conversation_id, message_id)): AxumPath<(String, String)>,
     Json(input): Json<EditMessageRequest>,
 ) -> Response {
@@ -8458,14 +8588,14 @@ struct GenerateMessageRequest {
 }
 
 async fn generate_from_user(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<GenerateMessageRequest>,
 ) -> Response {
     dispatch_message_generation(state, id, input, false).await
 }
 
-async fn branch_message(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+async fn branch_message(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.branch_message_to_new_conversation(id).await {
         Ok(conversation) => {
             if state
@@ -8486,7 +8616,7 @@ async fn branch_message(State(state): State<AppState>, AxumPath(id): AxumPath<St
 }
 
 async fn regenerate_message(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<GenerateMessageRequest>,
 ) -> Response {
@@ -8555,7 +8685,7 @@ async fn dispatch_message_generation(
     (StatusCode::ACCEPTED, Json(run)).into_response()
 }
 
-async fn retry_run(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+async fn retry_run(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     let run = match state.store.retry_run(id).await {
         Ok(run) => run,
         Err(error) if error.0.contains("already has an active generation") => {
@@ -18580,8 +18710,12 @@ async fn enqueue_memory_extraction(state: &AppState, run: &eggui_core::RunRecord
 
 fn spawn_dispatch_run(state: AppState, run: eggui_core::RunRecord) {
     tokio::spawn(async move {
+        let account_id = state.account_id.clone();
         if dispatch_run(state, run).await.is_err() {
-            tracing::warn!("Generation dispatch failed (storage error).");
+            tracing::warn!(
+                account_id = %account_id,
+                "Generation dispatch failed (storage error)."
+            );
         }
     });
 }
@@ -18856,6 +18990,11 @@ fn budget_exhaustion_label(
 }
 
 async fn dispatch_run(state: AppState, mut run: eggui_core::RunRecord) -> Result<(), ()> {
+    // H002: the account runtime is pinned for the life of the run. Every
+    // dispatch path — the chat route, the scheduler and the bot wake — ends
+    // here, so one pin covers all of them and the registry never evicts a
+    // runtime under a live run.
+    let _pin = state.pin_account();
     // A run cancelled between `begin_run` and this task (for example a task
     // deleted immediately after a claim) must not build a provider context at
     // all: the task link may already be gone.
@@ -21800,7 +21939,7 @@ fn vision_model_is_qualified_from(
     })
 }
 
-async fn get_run(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+async fn get_run(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.get_run(id).await {
         Ok(Some(run)) => Json(RunResponse::from(run)).into_response(),
         Ok(None) => api_error(
@@ -21812,7 +21951,7 @@ async fn get_run(State(state): State<AppState>, AxumPath(id): AxumPath<String>) 
     }
 }
 
-async fn latest_run(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+async fn latest_run(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.latest_run_for_conversation(id).await {
         Ok(Some(run)) => Json(Some(RunResponse::from(run))).into_response(),
         Ok(None) => Json(Option::<RunResponse>::None).into_response(),
@@ -21826,7 +21965,7 @@ struct EventsQuery {
 }
 
 async fn run_events(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<EventsQuery>,
 ) -> Response {
@@ -21918,7 +22057,7 @@ async fn run_events(
         .unwrap()
 }
 
-async fn cancel_run(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+async fn cancel_run(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.cancel_run(id.clone()).await {
         Ok(run) => {
             if let Some(cancel) = state
@@ -21981,7 +22120,7 @@ struct AnswerQuestionBody {
 ///
 /// A reconnecting client reads the question it was waiting on from here, so
 /// the card survives a reload that missed the live event.
-async fn get_question(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+async fn get_question(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.questions.get(&id) {
         Some(set) => Json(QuestionResponse::from(set)).into_response(),
         None => api_error(
@@ -21996,10 +22135,7 @@ async fn get_question(State(state): State<AppState>, AxumPath(id): AxumPath<Stri
 ///
 /// The pending questions of one conversation. The sidebar reads it to know
 /// that a bot is waiting for an answer.
-async fn list_conversation_questions(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+async fn list_conversation_questions(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     let sets: Vec<QuestionResponse> = state
         .questions
         .for_conversation(&id)
@@ -22014,7 +22150,7 @@ async fn list_conversation_questions(
 /// The answer wakes the run that asked. An unknown or already answered
 /// question is refused rather than silently ignored.
 async fn answer_question(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<AnswerQuestionBody>,
 ) -> Response {
@@ -22067,7 +22203,7 @@ fn provider_error_response(error: ProviderError) -> Response {
     api_error(status, error.code(), &error.user_message())
 }
 
-async fn fallback(State(state): State<AppState>, request: Request) -> Response {
+async fn fallback(state: AppState, request: Request) -> Response {
     let path = request.uri().path();
     if path != "/api"
         && !path.starts_with("/api/")
@@ -22097,7 +22233,7 @@ fn is_worker_asset(path: &str) -> bool {
         .is_some_and(|name| name.starts_with("data-worker-") && name.ends_with(".js"))
 }
 
-async fn admission(State(state): State<AppState>, request: Request, next: Next) -> Response {
+async fn admission(state: AppState, request: Request, next: Next) -> Response {
     let host_ok = request
         .headers()
         .get(header::HOST)
@@ -22494,6 +22630,7 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
+    use axum::extract::State;
     use super::*;
     use futures_util::{StreamExt, stream};
     use std::{convert::Infallible, time::Duration};
@@ -22688,7 +22825,7 @@ mod tests {
         let (_directory, state) = test_state().await;
         let conversation = state.store.create_conversation().await.unwrap();
         let response = start_run(
-            State(state.clone()),
+            state.clone(),
             AxumPath(conversation.id.clone()),
             Json(StartRunRequest {
                 user_content: "x".repeat(MAX_USER_MESSAGE_BYTES + 1),
@@ -22734,7 +22871,7 @@ mod tests {
             .unwrap();
         let message_id = started.run.parent_message_id.unwrap();
         let response = edit_message(
-            State(state.clone()),
+            state.clone(),
             AxumPath((conversation.id.clone(), message_id.clone())),
             Json(EditMessageRequest {
                 content: "x".repeat(MAX_USER_MESSAGE_BYTES + 1),
@@ -22764,7 +22901,7 @@ mod tests {
         let (_directory, state) = test_state().await;
         let conversation = state.store.create_conversation().await.unwrap();
         let response = conversation_context(
-            State(state),
+            state,
             AxumPath(conversation.id),
             Query(ConversationContextQuery::default()),
         )
@@ -23373,7 +23510,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
 
         let rejected = coding::coding_runtime_rollback(
-            State(state),
+            state,
             Json(coding::RollbackRequest {
                 version: "   ".into(),
             }),
@@ -23385,7 +23522,7 @@ mod tests {
     #[tokio::test]
     async fn settings_expose_the_coding_block_and_persist_the_toggle() {
         let (_directory, state) = test_state().await;
-        let response = get_settings(State(state.clone())).await;
+        let response = get_settings(state.clone()).await;
         let body = axum::body::to_bytes(response.into_body(), 256 * 1024)
             .await
             .unwrap();
@@ -23394,7 +23531,7 @@ mod tests {
         assert!(parsed["coding"]["runtime"]["setup_state"].is_string());
 
         let saved = patch_settings(
-            State(state.clone()),
+            state.clone(),
             Json(PatchSettings {
                 coding_enabled: Some(false),
                 coding_workspace_ttl_days: None,
@@ -37821,7 +37958,7 @@ Body text.
         assert_eq!(live_runs.len(), 1);
         let ordinary_id = live_runs[0].run_id.clone().unwrap();
         let response =
-            crate::scheduled_tasks::delete_task(State(state.clone()), AxumPath(live.0.clone()))
+            crate::scheduled_tasks::delete_task(state.clone(), AxumPath(live.0.clone()))
                 .await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         let ordinary = state.store.get_run(ordinary_id).await.unwrap().unwrap();
@@ -37895,7 +38032,7 @@ Body text.
         let (task_id, _conversation_id) =
             scheduled_task_fixture(&state, &connection_id, now + 3_600_000).await;
         let response =
-            crate::scheduled_tasks::run_task_now(State(state.clone()), AxumPath(task_id.clone()))
+            crate::scheduled_tasks::run_task_now(state.clone(), AxumPath(task_id.clone()))
                 .await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let runs = state
@@ -37907,7 +38044,7 @@ Body text.
         assert_eq!(runs[0].trigger, "manual");
         // A second run-now while running is refused.
         let again =
-            crate::scheduled_tasks::run_task_now(State(state.clone()), AxumPath(task_id.clone()))
+            crate::scheduled_tasks::run_task_now(state.clone(), AxumPath(task_id.clone()))
                 .await;
         assert_eq!(again.status(), StatusCode::CONFLICT);
 
@@ -37926,7 +38063,7 @@ Body text.
             })
             .await
             .unwrap();
-        let unread = crate::scheduled_tasks::unread_notifications(State(state.clone())).await;
+        let unread = crate::scheduled_tasks::unread_notifications(state.clone()).await;
         let body = axum::body::to_bytes(unread.into_body(), 1024)
             .await
             .unwrap();
@@ -37935,7 +38072,7 @@ Body text.
             1
         );
         let listed = crate::scheduled_tasks::list_notifications(
-            State(state.clone()),
+            state.clone(),
             Query(Default::default()),
         )
         .await;
@@ -37946,19 +38083,19 @@ Body text.
         assert_eq!(items[0]["task_title"], "Codex reset watch");
         assert_eq!(items[0]["source_url"], "https://example.com/source");
         let marked = crate::scheduled_tasks::mark_notification_read(
-            State(state.clone()),
+            state.clone(),
             AxumPath(record.id.clone()),
         )
         .await;
         assert_eq!(marked.status(), StatusCode::NO_CONTENT);
         assert_eq!(state.store.unread_notification_count().await.unwrap(), 0);
         let deleted = crate::scheduled_tasks::delete_notification(
-            State(state.clone()),
+            state.clone(),
             AxumPath(record.id.clone()),
         )
         .await;
         assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
-        let all = crate::scheduled_tasks::mark_all_notifications_read(State(state.clone())).await;
+        let all = crate::scheduled_tasks::mark_all_notifications_read(state.clone()).await;
         assert_eq!(all.status(), StatusCode::NO_CONTENT);
     }
 
@@ -38085,7 +38222,7 @@ Body text.
             .await
             .unwrap();
         let response =
-            crate::scheduled_tasks::run_task_now(State(state.clone()), AxumPath(task.id.clone()))
+            crate::scheduled_tasks::run_task_now(state.clone(), AxumPath(task.id.clone()))
                 .await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let stored = state
@@ -38172,7 +38309,7 @@ Body text.
         assert!(scheduled_runs[0].run_id.is_none());
 
         let manual = crate::scheduled_tasks::refresh_page(
-            State(state.clone()),
+            state.clone(),
             AxumPath(page.id.clone()),
             Json(eggui_core::client_api_dtos::PageRefreshInput {
                 model_connection_id: Some(connection_id),
@@ -38296,7 +38433,7 @@ Body text.
             scheduled_task_fixture(&state, &connection_id, now + 3_600_000).await;
         // Editing the schedule of an active task keeps a future next run.
         let edited = crate::scheduled_tasks::patch_task(
-            State(state.clone()),
+            state.clone(),
             AxumPath(task_id.clone()),
             Json(crate::scheduled_tasks::PatchTaskInput {
                 title: None,
@@ -38327,7 +38464,7 @@ Body text.
         assert!(task.next_run_at_ms.is_some());
         // Pausing clears the next run.
         let paused = crate::scheduled_tasks::patch_task(
-            State(state.clone()),
+            state.clone(),
             AxumPath(task_id.clone()),
             Json(crate::scheduled_tasks::PatchTaskInput {
                 state: Some("paused".into()),
@@ -38346,7 +38483,7 @@ Body text.
         assert_eq!(task.next_run_at_ms, None);
         // Resuming restores one.
         let resumed = crate::scheduled_tasks::patch_task(
-            State(state.clone()),
+            state.clone(),
             AxumPath(task_id.clone()),
             Json(crate::scheduled_tasks::PatchTaskInput {
                 state: Some("active".into()),
@@ -38368,7 +38505,7 @@ Body text.
     #[tokio::test]
     async fn scheduled_task_settings_round_trip_and_validate_the_timezone() {
         let (_directory, state) = test_state().await;
-        let settings = get_settings(State(state.clone())).await;
+        let settings = get_settings(state.clone()).await;
         let body = axum::body::to_bytes(settings.into_body(), 64 * 1024)
             .await
             .unwrap();
@@ -38378,7 +38515,7 @@ Body text.
         assert_eq!(parsed["task_notifications_enabled"], true);
         assert!(parsed["timezone"].is_null());
         let rejected = patch_settings(
-            State(state.clone()),
+            state.clone(),
             Json(PatchSettings {
                 browser_enabled: None,
                 browser_headed: None,
@@ -38425,7 +38562,7 @@ Body text.
         .await;
         assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
         let saved = patch_settings(
-            State(state.clone()),
+            state.clone(),
             Json(PatchSettings {
                 browser_enabled: None,
                 browser_headed: None,
@@ -39539,7 +39676,7 @@ Body text.
         assert_eq!(artifact_parts(&state, &run).await.len(), 1);
 
         let response = coding::create_coding_artifact_preview(
-            State(state.clone()),
+            state.clone(),
             axum::extract::Path(html.id.clone()),
         )
         .await;
@@ -39561,7 +39698,7 @@ Body text.
 
         // A non-HTML artifact cannot be previewed but still downloads.
         let response = coding::create_coding_artifact_preview(
-            State(state.clone()),
+            state.clone(),
             axum::extract::Path(image.id.clone()),
         )
         .await;
@@ -39573,7 +39710,7 @@ Body text.
         // the Library asset.
         let library_id = html.library_asset_id.clone().unwrap();
         let response = coding::remove_coding_artifact(
-            State(state.clone()),
+            state.clone(),
             axum::extract::Path(html.id.clone()),
         )
         .await;
@@ -39608,13 +39745,13 @@ Body text.
 
         // A removed artifact can no longer mint a grant.
         let response = coding::create_coding_artifact_preview(
-            State(state.clone()),
+            state.clone(),
             axum::extract::Path(html.id.clone()),
         )
         .await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let response = coding::remove_coding_artifact(
-            State(state.clone()),
+            state.clone(),
             axum::extract::Path("art_missing".into()),
         )
         .await;
@@ -39641,7 +39778,7 @@ Body text.
                 .remove(0);
 
         let response = coding::create_coding_artifact_preview(
-            State(state.clone()),
+            state.clone(),
             axum::extract::Path(artifact.id.clone()),
         )
         .await;
@@ -39663,7 +39800,7 @@ Body text.
         );
 
         let response = coding::create_coding_artifact_preview(
-            State(state.clone()),
+            state.clone(),
             axum::extract::Path(artifact.id.clone()),
         )
         .await;
@@ -40068,7 +40205,7 @@ Body text.
     async fn coding_settings_validate_ranges_and_round_trip_both_shapes() {
         let (_directory, state) = test_state().await;
         let save = |state: AppState, input: PatchSettings| async move {
-            patch_settings(State(state), Json(input)).await
+            patch_settings(state, Json(input)).await
         };
         let empty = PatchSettings {
             browser_enabled: None,
@@ -40218,7 +40355,7 @@ Body text.
         );
         assert_eq!(state.store.coding_max_calls_per_run().await.unwrap(), 2);
 
-        let response = get_settings(State(state.clone())).await;
+        let response = get_settings(state.clone()).await;
         let body = axum::body::to_bytes(response.into_body(), 256 * 1024)
             .await
             .unwrap();
@@ -46418,7 +46555,7 @@ most discoverable on one surface {largest_gap}",
     #[tokio::test]
     async fn browser_settings_default_off_and_round_trip() {
         let (_directory, state) = test_state().await;
-        let response = get_settings(State(state.clone())).await;
+        let response = get_settings(state.clone()).await;
         let body = axum::body::to_bytes(response.into_body(), 256 * 1024)
             .await
             .unwrap();
@@ -46430,7 +46567,7 @@ most discoverable on one surface {largest_gap}",
         assert_eq!(settings["browser_busy"], false);
 
         let saved = patch_settings(
-            State(state.clone()),
+            state.clone(),
             Json(PatchSettings {
                 browser_enabled: Some(true),
                 browser_headed: Some(true),
@@ -46465,7 +46602,7 @@ most discoverable on one surface {largest_gap}",
             "127.0.0.1:notaport",
         ] {
             let rejected = patch_settings(
-                State(state.clone()),
+                state.clone(),
                 Json(PatchSettings {
                     browser_allowed_hosts: Some(vec![bad.to_owned()]),
                     ..Default::default()

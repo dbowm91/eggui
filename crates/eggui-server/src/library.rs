@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use axum::{
     Json,
-    extract::{Path as AxumPath, Query, State},
+    extract::{Path as AxumPath, Query},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -61,10 +61,7 @@ fn asset_not_found() -> Response {
     )
 }
 
-pub(crate) async fn list_assets(
-    State(state): State<AppState>,
-    Query(query): Query<LibraryQuery>,
-) -> Response {
+pub(crate) async fn list_assets(state: AppState, Query(query): Query<LibraryQuery>) -> Response {
     let kind = query.kind.as_deref().filter(|value| !value.is_empty());
     if let Some(kind) = kind
         && !LIBRARY_KINDS.contains(&kind)
@@ -99,10 +96,7 @@ pub(crate) struct SaveAssetRequest {
 
 /// Save an existing attachment to Library. Idempotent: the second call returns
 /// the stored row with 200. The client never chooses the origin.
-pub(crate) async fn save_asset(
-    State(state): State<AppState>,
-    Json(input): Json<SaveAssetRequest>,
-) -> Response {
+pub(crate) async fn save_asset(state: AppState, Json(input): Json<SaveAssetRequest>) -> Response {
     let attachment_id = input.attachment_id.trim().to_owned();
     if attachment_id.is_empty() {
         return api_error(
@@ -179,10 +173,7 @@ pub(crate) async fn save_asset(
     }
 }
 
-pub(crate) async fn get_asset(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn get_asset(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.get_library_asset(id).await {
         Ok(Some(asset)) => Json(asset).into_response(),
         Ok(None) => asset_not_found(),
@@ -197,7 +188,7 @@ pub(crate) struct PatchAssetRequest {
 }
 
 pub(crate) async fn patch_asset(
-    State(state): State<AppState>,
+    state: AppState,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<PatchAssetRequest>,
 ) -> Response {
@@ -216,10 +207,7 @@ pub(crate) async fn patch_asset(
 }
 
 /// Soft delete. Repeating it on an already-trashed asset returns the row.
-pub(crate) async fn trash_asset(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn trash_asset(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.trash_library_asset(id).await {
         Ok(Some(asset)) => Json(asset).into_response(),
         Ok(None) => asset_not_found(),
@@ -227,10 +215,7 @@ pub(crate) async fn trash_asset(
     }
 }
 
-pub(crate) async fn restore_asset(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn restore_asset(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     match state.store.restore_library_asset(id).await {
         Ok(Some(asset)) => Json(asset).into_response(),
         Ok(None) => asset_not_found(),
@@ -240,10 +225,7 @@ pub(crate) async fn restore_asset(
 
 /// Delete forever. Only a trashed asset can be purged; message-referenced
 /// bytes are kept and only the Library row disappears.
-pub(crate) async fn purge_asset(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub(crate) async fn purge_asset(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
     let data_dir = state
         .store
         .path()
@@ -282,7 +264,7 @@ pub(crate) async fn purge_asset(
     }
 }
 
-pub(crate) async fn empty_trash(State(state): State<AppState>) -> Response {
+pub(crate) async fn empty_trash(state: AppState) -> Response {
     let data_dir = state
         .store
         .path()
@@ -308,7 +290,7 @@ pub(crate) async fn empty_trash(State(state): State<AppState>) -> Response {
     }
 }
 
-pub(crate) async fn storage(State(state): State<AppState>) -> Response {
+pub(crate) async fn storage(state: AppState) -> Response {
     match state.store.library_storage_summary().await {
         Ok(summary) => Json(summary).into_response(),
         Err(_) => store_error(),
@@ -372,12 +354,19 @@ pub(crate) async fn capture_generated_asset_with_row(
 /// drop trashed assets whose 30-day retention already elapsed. Both are
 /// idempotent, so a repeated start is a no-op.
 pub(crate) async fn startup(state: &AppState) {
-    if let Ok(inserted) = state.store.ensure_library_message_backfill().await
-        && inserted > 0
-    {
-        tracing::info!(inserted, "Library message backfill repaired assets");
+    // H002: every account repairs its own library.
+    for account in state.account_states().await {
+        if let Ok(inserted) = account.store.ensure_library_message_backfill().await
+            && inserted > 0
+        {
+            tracing::info!(
+                account_id = %account.account_id,
+                inserted,
+                "Library message backfill repaired assets"
+            );
+        }
+        purge_expired(&account).await;
     }
-    purge_expired(state).await;
 }
 
 async fn purge_expired(state: &AppState) {
@@ -409,11 +398,18 @@ pub(crate) fn spawn(state: AppState) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(MAINTENANCE_TICK).await;
-            purge_expired(&state).await;
-            if let Ok(inserted) = state.store.ensure_library_message_backfill().await
-                && inserted > 0
-            {
-                tracing::info!(inserted, "Library maintenance repaired assets");
+            // H002: the tick visits every account that may serve content.
+            for account in state.account_states().await {
+                purge_expired(&account).await;
+                if let Ok(inserted) = account.store.ensure_library_message_backfill().await
+                    && inserted > 0
+                {
+                    tracing::info!(
+                        account_id = %account.account_id,
+                        inserted,
+                        "Library maintenance repaired assets"
+                    );
+                }
             }
         }
     });
