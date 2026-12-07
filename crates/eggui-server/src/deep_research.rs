@@ -42,6 +42,8 @@ const MAX_DISCOVERED_GAPS: usize = 8;
 const MAX_DISCOVERED_CLAIMS: usize = 12;
 const MAX_CARDS: usize = 96;
 const MIN_CARDS: usize = 64;
+/// The provider's own query ceiling; a gap query never exceeds it.
+const MAX_GAP_QUERY_CHARS: usize = 300;
 const MAX_CARDS_PER_SOURCE: usize = 3;
 const MAX_CARD_CHARS: usize = 700;
 const MAX_CARD_CONTEXT_CHARS: usize = 100_000;
@@ -51,9 +53,12 @@ const MAX_BATCH_FETCH_ITEMS: usize = 20;
 const BATCH_FETCH_TIMEOUT_SECS: u64 = 60;
 pub const VERIFIER_TIMEOUT_SECS: u64 = 180;
 /// One audit-repair call may take up to two minutes, and the caller clamps it to
-/// `min(120 s, remaining verification reserve)` so a repair never starts or runs
-/// past the verification deadline.
-pub const REPAIR_TIMEOUT_SECS: u64 = 120;
+/// `min(60 s, remaining verification reserve)` so a repair never starts or runs
+/// past the verification deadline. ADR-0013 records a 60-second repair; the code
+/// used 120, which could not fit beside a slow verifier inside the reserve.
+pub const REPAIR_TIMEOUT_SECS: u64 = 60;
+/// Every lost retrieval names its cause, bounded so the activity stays readable.
+const MAX_REASON_CHARS: usize = 200;
 const SIMHASH_MAX_DISTANCE: u32 = 3;
 /// Blocks below this score are boilerplate/navigation and never become cards.
 const MIN_PASSAGE_SCORE: i32 = -10;
@@ -377,10 +382,14 @@ pub async fn run(
     query: &str,
     clock: DeepResearchClock,
     sink: &crate::bots::budget::BotUsageSink,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
 ) -> DeepResearchOutcome {
     let Some(client) = state.eggsearch.as_ref() else {
         return failed("Deep research is unavailable because Eggsearch is not configured.");
     };
+    if *cancel.borrow() {
+        return failed("The deep-research run was stopped before discovery started.");
+    }
     if !activity(
         state,
         run,
@@ -395,7 +404,7 @@ pub async fn run(
         return failed("Deep research could not record its progress.");
     }
 
-    let plan = match plan_queries(state, run, query, &clock, sink).await {
+    let plan = match plan_queries(state, run, query, &clock, sink, cancel).await {
         Ok(plan) => plan,
         Err(reason) => {
             tracing::warn!(run_id = %run.id, error = %reason, "deep research planner failed; using deterministic plan");
@@ -437,13 +446,26 @@ pub async fn run(
         return failed("Deep research could not record its progress.");
     }
     let mut discovery = Discovery::default();
-    let reports = fanout(client, &plan.queries, &clock).await;
+    let planned_perspectives = plan.queries.len().min(MAX_FANOUT_SEARCHES);
+    let reports = fanout(client, &plan.queries, &clock, cancel).await;
     let mut fanout_failures = 0;
+    let mut failure_reasons: Vec<String> = Vec::new();
     for result in reports {
         match result.report {
             Ok(report) => merge_report(&mut discovery, &result.query, &report),
-            Err(_) => {
+            Err(reason) => {
                 fanout_failures += 1;
+                let reason = bounded_reason(&reason);
+                tracing::warn!(
+                    run_id = %run.id,
+                    perspective = %result.query.perspective,
+                    query = %result.query.query,
+                    reason = %reason,
+                    "deep research perspective failed"
+                );
+                if !failure_reasons.contains(&reason) {
+                    failure_reasons.push(reason);
+                }
                 push_warning(
                     &mut discovery.warnings,
                     "One perspective search failed; continuing with the others.",
@@ -452,12 +474,16 @@ pub async fn run(
         }
     }
     if fanout_failures > 0 {
+        let reason = failure_reasons
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "the provider returned no usable result".to_owned());
         let _ = activity(
             state,
             run,
-            "error",
+            "warn",
             &format!(
-                "Deep research · {fanout_failures} perspective search failed; continuing with partial evidence"
+                "Deep research · {fanout_failures} of {planned_perspectives} perspective searches failed — {reason}; continuing with partial evidence"
             ),
         )
         .await;
@@ -467,7 +493,7 @@ pub async fn run(
             state,
             run,
             "error",
-            "Deep research · every perspective search failed; using single-search fallback",
+            "Deep research · no sources survived discovery; using single-search fallback",
         )
         .await;
         return run_legacy(
@@ -502,7 +528,21 @@ pub async fn run(
     {
         return failed("Deep research could not record its progress.");
     }
-    let mut read = read_sources(state, run, client, &selected, &clock).await;
+    let mut read = read_sources(state, run, client, &selected, &clock, cancel).await;
+    if read.fetched < selected.len() {
+        let _ = activity(
+            state,
+            run,
+            "warn",
+            &format!(
+                "Deep research · read {} of {} sources; {} could not be fetched",
+                read.fetched,
+                selected.len(),
+                selected.len().saturating_sub(read.fetched)
+            ),
+        )
+        .await;
+    }
 
     let mut used_gap_queries = HashSet::new();
     for round in 0..MAX_GAP_ROUNDS {
@@ -524,7 +564,6 @@ pub async fn run(
             &discovery,
             &plan.queries,
             &selected,
-            query,
             &mut used_gap_queries,
             MAX_GAP_SEARCHES_PER_ROUND,
         );
@@ -546,7 +585,7 @@ pub async fn run(
         {
             return failed("Deep research could not record its progress.");
         }
-        let gap_results = gap_fanout(client, &gap_queries, &clock).await;
+        let gap_results = gap_fanout(client, &gap_queries, &clock, cancel).await;
         let mut changed = false;
         for (query, result) in gap_results {
             match result {
@@ -586,7 +625,7 @@ pub async fn run(
             {
                 return failed("Deep research could not record its progress.");
             }
-            let gap_read = read_sources(state, run, client, &gap_selected, &clock).await;
+            let gap_read = read_sources(state, run, client, &gap_selected, &clock, cancel).await;
             for (id, text) in gap_read.text_by_id {
                 read.text_by_id.insert(id, text);
             }
@@ -662,6 +701,21 @@ pub async fn run(
         ),
     )
     .await;
+    if cards.len() < MIN_CARDS {
+        // The floor is a target the run may not meet; saying so keeps the
+        // report from reading as if the base were broad.
+        let _ = activity(
+            state,
+            run,
+            "warn",
+            &format!(
+                "Deep research · {} cards from {} reads; the {MIN_CARDS}-card floor was not met",
+                cards.len(),
+                read.fetched
+            ),
+        )
+        .await;
+    }
     let context = build_deep_context(&brief, &cards);
     DeepResearchOutcome {
         context,
@@ -719,6 +773,7 @@ async fn plan_queries(
     query: &str,
     clock: &DeepResearchClock,
     sink: &crate::bots::budget::BotUsageSink,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<PlannedPlan, String> {
     let remaining = clock.discovery_remaining();
     if !clock.stage_open(remaining) {
@@ -729,15 +784,22 @@ async fn plan_queries(
     let planner_budget = remaining
         .mul_f64(0.8)
         .min(Duration::from_secs(PLANNER_TIMEOUT_SECS));
-    let text = planner_call(
-        state,
-        run,
-        planner_messages(query),
-        planner_budget,
-        "planner",
-        sink,
+    let text = match cancellable(
+        cancel,
+        planner_call(
+            state,
+            run,
+            planner_messages(query),
+            planner_budget,
+            "planner",
+            sink,
+        ),
     )
-    .await?;
+    .await
+    {
+        Some(result) => result?,
+        None => return Err("The deep-research run was stopped during planning.".to_string()),
+    };
     match parse_planner_plan(&text, query) {
         Ok(plan) => {
             tracing::info!(
@@ -759,15 +821,24 @@ async fn plan_queries(
             if !clock.stage_open(repair_budget) {
                 return Err(format!("{error} (no time remained for repair)"));
             }
-            let repaired = planner_call(
-                state,
-                run,
-                planner_repair_messages(query, &text, &error),
-                repair_budget,
-                "planner_repair",
-                sink,
+            let repaired = match cancellable(
+                cancel,
+                planner_call(
+                    state,
+                    run,
+                    planner_repair_messages(query, &text, &error),
+                    repair_budget,
+                    "planner_repair",
+                    sink,
+                ),
             )
-            .await?;
+            .await
+            {
+                Some(result) => result?,
+                None => {
+                    return Err("The deep-research run was stopped during planning.".to_string());
+                }
+            };
             parse_planner_plan(&repaired, query)
                 .map_err(|repair_error| format!("{error} (repair failed: {repair_error})"))
         }
@@ -833,8 +904,12 @@ async fn planner_call(
                 GenerationEventKind::CodingArtifact { .. } => {}
                 // Questions M001: the server emits this, never the provider.
                 GenerationEventKind::QuestionReady { .. } => {}
-                GenerationEventKind::Failed { .. } => {
-                    return Err("The planner provider request failed.".to_string());
+                GenerationEventKind::Failed { code, message } => {
+                    return Err(provider_failure(
+                        "The planner provider request failed.",
+                        &code,
+                        &message,
+                    ));
                 }
                 GenerationEventKind::ToolCallsReady { .. } => {
                     return Err("The planner returned tool calls unexpectedly.".to_string());
@@ -1083,8 +1158,12 @@ async fn report_model_call(
                 GenerationEventKind::CodingArtifact { .. } => {}
                 // Questions M001: the server emits this, never the provider.
                 GenerationEventKind::QuestionReady { .. } => {}
-                GenerationEventKind::Failed { .. } => {
-                    return Err("The report provider request failed.".to_string());
+                GenerationEventKind::Failed { code, message } => {
+                    return Err(provider_failure(
+                        "The report provider request failed.",
+                        &code,
+                        &message,
+                    ));
                 }
                 GenerationEventKind::ToolCallsReady { .. } => {
                     return Err("The report stage returned tool calls unexpectedly.".to_string());
@@ -1148,6 +1227,7 @@ async fn fanout(
     client: &eggui_integrations::eggsearch::EggsearchClient,
     plan: &[PlannedQuery],
     clock: &DeepResearchClock,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Vec<FanoutResult> {
     let call_budget = clock
         .discovery_remaining()
@@ -1171,14 +1251,18 @@ async fn fanout(
         .map(|(index, query)| {
             let desired = desired_source_types(&query.perspective);
             let client = clients[index].clone();
+            let mut cancel = (*cancel).clone();
             async move {
                 let started = Instant::now();
-                let report = tokio::time::timeout(
+                let call = tokio::time::timeout(
                     call_budget,
                     client.research_perspective(&query.query, desired),
-                )
-                .await
-                .unwrap_or_else(|_| Err("The perspective search timed out.".to_string()));
+                );
+                let report = match cancellable(&mut cancel, call).await {
+                    Some(result) => result
+                        .unwrap_or_else(|_| Err("The perspective search timed out.".to_string())),
+                    None => Err("The perspective search was cancelled.".to_string()),
+                };
                 match &report {
                     Ok(report) => tracing::info!(
                         perspective = %query.perspective,
@@ -1207,6 +1291,7 @@ async fn gap_fanout(
     client: &eggui_integrations::eggsearch::EggsearchClient,
     queries: &[(String, String)],
     clock: &DeepResearchClock,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Vec<(PlannedQuery, Result<ResearchReport, String>)> {
     let call_budget = clock
         .discovery_remaining()
@@ -1230,12 +1315,16 @@ async fn gap_fanout(
         .map(|(index, (perspective, query))| {
             let desired = desired_source_types(&perspective);
             let client = clients[index].clone();
+            let mut cancel = (*cancel).clone();
             async move {
                 let started = Instant::now();
-                let report =
-                    tokio::time::timeout(call_budget, client.research_gap(&query, desired))
-                        .await
-                        .unwrap_or_else(|_| Err("The gap-fill search timed out.".to_string()));
+                let call = tokio::time::timeout(call_budget, client.research_gap(&query, desired));
+                let report = match cancellable(&mut cancel, call).await {
+                    Some(result) => {
+                        result.unwrap_or_else(|_| Err("The gap-fill search timed out.".to_string()))
+                    }
+                    None => Err("The gap-fill search was cancelled.".to_string()),
+                };
                 match &report {
                     Ok(report) => tracing::info!(
                         perspective = %perspective,
@@ -1422,11 +1511,9 @@ fn parse_planner_plan(raw: &str, user_query: &str) -> Result<PlannedPlan, String
 /// Deterministic eight-query plan used after one failed planner repair. It
 /// keeps the six perspective labels and never degrades to a single search.
 fn deterministic_plan(user_query: &str) -> PlannedPlan {
-    let base = user_query
-        .split_whitespace()
-        .take(10)
-        .collect::<Vec<_>>()
-        .join(" ");
+    // The fallback plan is built from keyword terms, never from the user's own
+    // sentence: the raw question is not a search query.
+    let base = crate::query_terms::keyword_query(user_query);
     let base = base.chars().take(90).collect::<String>().trim().to_string();
     let base = if base.is_empty() {
         "the requested topic".to_string()
@@ -1628,6 +1715,59 @@ fn merge_report(discovery: &mut Discovery, query: &PlannedQuery, report: &Resear
     }
 }
 
+/// Carries the provider's own failure code and message out of the generation
+/// event so a stage error names the cause instead of a fixed sentence.
+fn provider_failure(prefix: &str, code: &str, message: &str) -> String {
+    let code = code.trim();
+    let message = message.trim();
+    match (code.is_empty(), message.is_empty()) {
+        (true, true) => prefix.to_string(),
+        (false, true) => format!("{prefix} ({code})"),
+        (true, false) => format!("{prefix} ({message})"),
+        (false, false) => format!("{prefix} [{code}]: {message}"),
+    }
+}
+
+/// Bounds a cause to a readable length, cut on a character boundary.
+fn bounded_reason(reason: &str) -> String {
+    let reason = reason.trim();
+    if reason.chars().count() <= MAX_REASON_CHARS {
+        return reason.to_string();
+    }
+    let mut bounded: String = reason.chars().take(MAX_REASON_CHARS).collect();
+    bounded.push('…');
+    bounded
+}
+
+/// Bounds a gap query to the provider's own ceiling and collapses whitespace.
+fn bounded_query(query: &str) -> String {
+    let query = query.split_whitespace().collect::<Vec<_>>().join(" ");
+    query.chars().take(MAX_GAP_QUERY_CHARS).collect()
+}
+
+/// Runs a stage beside the cancel receiver so a stop interrupts the retrieval
+/// instead of only the user interface. None means the run was stopped.
+async fn cancellable<T>(
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+    future: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    if *cancel.borrow() {
+        return None;
+    }
+    tokio::pin!(future);
+    tokio::select! {
+        changed = cancel.changed() => {
+            if changed.is_err() {
+                // The sender is gone, so the run was not stopped.
+                Some(future.await)
+            } else {
+                None
+            }
+        }
+        value = &mut future => Some(value),
+    }
+}
+
 fn push_warning(warnings: &mut Vec<String>, warning: &str) {
     if warnings.len() < MAX_DISCOVERED_WARNINGS
         && !warnings.iter().any(|existing| existing == warning)
@@ -1782,21 +1922,19 @@ fn select_sources(
     selected
 }
 
+/// Builds the gap-round queries. Every query is built from the plan's own
+/// query for that perspective, or from the provider's own gap action; the raw
+/// user question is never re-issued as a search, because a conversational
+/// sentence returns nothing from the provider.
 fn gap_queries(
     discovery: &Discovery,
     plan: &[PlannedQuery],
     selected: &[DeepSource],
-    user_query: &str,
     used: &mut HashSet<String>,
     limit: usize,
 ) -> Vec<(String, String)> {
     let mut queries = Vec::new();
     let mut seen = HashSet::new();
-    let base = user_query
-        .split_whitespace()
-        .take(24)
-        .collect::<Vec<_>>()
-        .join(" ");
     for perspective in [
         "official",
         "independent",
@@ -1810,10 +1948,13 @@ fn gap_queries(
         {
             continue;
         }
-        if !plan.iter().any(|query| query.perspective == perspective) {
+        let Some(planned) = plan
+            .iter()
+            .find(|query| query.perspective == perspective && !query.query.trim().is_empty())
+        else {
             continue;
-        }
-        let query = format!("{base} {perspective} evidence");
+        };
+        let query = bounded_query(&format!("{} {perspective} evidence", planned.query.trim()));
         let key = normalize_query(&query);
         if used.insert(key.clone()) && seen.insert(key) {
             queries.push((perspective.to_string(), query));
@@ -1826,7 +1967,20 @@ fn gap_queries(
             break;
         }
         let perspective = perspective_for_action(&action.reason_code);
-        let query = format!("{base} {}", action.query.trim());
+        let action_query = action.query.trim();
+        if action_query.is_empty() {
+            continue;
+        }
+        let base = plan
+            .iter()
+            .find(|query| query.perspective == perspective)
+            .map(|query| query.query.trim())
+            .unwrap_or_default();
+        let query = if base.is_empty() {
+            bounded_query(action_query)
+        } else {
+            bounded_query(&format!("{base} {action_query}"))
+        };
         let key = normalize_query(&query);
         if used.contains(&key) {
             continue;
@@ -1871,15 +2025,37 @@ async fn persist_discovery(state: &AppState, run: &RunRecord, discovery: &Discov
         .await;
         return false;
     }
+    let mut linked = 0_usize;
+    let mut link_failures = 0_usize;
     for source in &discovery.sources {
-        let _ = state
+        if state
             .store
             .insert_run_evidence(
                 run.id.clone(),
                 conversation_id.clone(),
                 source.evidence.id.clone(),
             )
-            .await;
+            .await
+            .is_ok()
+        {
+            linked += 1;
+        } else {
+            link_failures += 1;
+        }
+    }
+    if link_failures > 0 {
+        // The linked subset is the citation set the delivery can resolve, so
+        // the count is named rather than the failure swallowed.
+        let _ = activity(
+            state,
+            run,
+            "warn",
+            &format!(
+                "Deep research · {link_failures} of {} sources could not be linked to the run; the {linked} linked sources are the citation set",
+                discovery.sources.len()
+            ),
+        )
+        .await;
     }
     true
 }
@@ -1890,6 +2066,7 @@ async fn read_sources(
     client: &eggui_integrations::eggsearch::EggsearchClient,
     sources: &[DeepSource],
     clock: &DeepResearchClock,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
 ) -> ReadResult {
     // Per-perspective focus: every source carries the planned query that
     // discovered it so Eggsearch returns focus-selected chunks for that aspect.
@@ -1916,8 +2093,15 @@ async fn read_sources(
                 .push("The discovery window closed before every source could be read.".into());
             break;
         }
-        match tokio::time::timeout(budget, client.batch_fetch_focused(chunk)).await {
-            Ok(Ok(documents)) => {
+        if *cancel.borrow() {
+            result
+                .warnings
+                .push("The run was stopped before every source could be read.".into());
+            break;
+        }
+        let call = tokio::time::timeout(budget, client.batch_fetch_focused(chunk));
+        match cancellable(cancel, call).await {
+            Some(Ok(Ok(documents))) => {
                 for document in documents {
                     let Some(source) = sources.iter().find(|source| {
                         Url::parse(&source.evidence.url)
@@ -1954,9 +2138,15 @@ async fn read_sources(
                     }
                 }
             }
-            Ok(Err(_)) | Err(_) => result
+            Some(Ok(Err(_))) | Some(Err(_)) => result
                 .warnings
                 .push("Source reading failed for some results.".into()),
+            None => {
+                result
+                    .warnings
+                    .push("The run was stopped before every source could be read.".into());
+                break;
+            }
         }
     }
     result
@@ -2512,6 +2702,11 @@ fn build_brief(
         fetched,
         cards
     ));
+    if cards < MIN_CARDS {
+        brief.push_str(&format!(
+            "Evidence limitation: {cards} evidence cards were prepared from {fetched} reads; the {MIN_CARDS}-card floor was not met, so this report rests on a narrow base.\n"
+        ));
+    }
     brief.push_str(&format!(
         "Planner: {} queries over {} perspectives and {} rubric questions; selected {} for reading.\n",
         plan.queries.len(),
@@ -3346,6 +3541,103 @@ mod tests {
         let uncovered = value.to_string();
         let error = parse_planner_plan(&uncovered, "How do I stream SSE in axum?").unwrap_err();
         assert!(error.contains("q3"), "{error}");
+    }
+
+    #[test]
+    fn a_failure_reason_is_bounded_to_two_hundred_characters() {
+        let reason = bounded_reason(&"x".repeat(500));
+        assert_eq!(reason.chars().count(), MAX_REASON_CHARS + 1);
+        assert!(reason.ends_with('…'));
+        // A short reason is kept whole.
+        assert_eq!(
+            bounded_reason("  the provider timed out  "),
+            "the provider timed out"
+        );
+    }
+
+    #[test]
+    fn a_provider_failure_carries_the_code_and_the_message() {
+        assert_eq!(provider_failure("Search failed", "", ""), "Search failed");
+        assert_eq!(
+            provider_failure("Search failed", "timeout", ""),
+            "Search failed (timeout)"
+        );
+        assert_eq!(
+            provider_failure("Search failed", "", "no route to the host"),
+            "Search failed (no route to the host)"
+        );
+        assert_eq!(
+            provider_failure("Search failed", "timeout", "no route to the host"),
+            "Search failed [timeout]: no route to the host"
+        );
+    }
+
+    #[test]
+    fn a_gap_query_is_built_from_the_plan_and_not_from_the_user_question() {
+        let plan: Vec<PlannedQuery> = [
+            "official",
+            "independent",
+            "academic",
+            "counterpoint",
+            "recent",
+        ]
+        .iter()
+        .map(|perspective| PlannedQuery {
+            perspective: perspective.to_string(),
+            target: None,
+            query: format!("{perspective} perspective evidence"),
+            covers: Vec::new(),
+        })
+        .collect();
+        let discovery = Discovery::default();
+        let mut used = HashSet::new();
+        let queries = gap_queries(&discovery, &plan, &[], &mut used, 8);
+        assert_eq!(queries.len(), 5);
+        for (perspective, query) in &queries {
+            assert!(
+                query.contains(&format!("{perspective} perspective evidence")),
+                "{query}"
+            );
+            assert!(!query.ends_with('?'), "{query}");
+        }
+    }
+
+    #[test]
+    fn a_deterministic_plan_never_repeats_the_user_question() {
+        let question = "What is the state of WebGPU compute in 2026?";
+        let plan = deterministic_plan(question);
+        assert_eq!(plan.queries.len(), 8);
+        for query in &plan.queries {
+            assert!(!query.query.contains(question), "{}", query.query);
+            assert!(!query.query.ends_with('?'), "{}", query.query);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_stage_stops_the_await() {
+        let (sender, mut cancel) = tokio::sync::watch::channel(false);
+        sender.send(true).expect("cancel");
+        let outcome = cancellable(&mut cancel, async { 42_u32 }).await;
+        assert!(outcome.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_uncancelled_stage_runs_to_completion() {
+        let (_sender, mut cancel) = tokio::sync::watch::channel(false);
+        let outcome = cancellable(&mut cancel, async { 42_u32 }).await;
+        assert_eq!(outcome, Some(42));
+    }
+
+    #[tokio::test]
+    async fn a_stage_stops_when_the_run_is_cancelled_mid_flight() {
+        let (sender, mut cancel) = tokio::sync::watch::channel(false);
+        let stopper = sender.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = stopper.send(true);
+        });
+        let outcome = cancellable(&mut cancel, tokio::time::sleep(Duration::from_secs(30))).await;
+        assert!(outcome.is_none());
     }
 
     #[test]
@@ -4268,9 +4560,17 @@ mod tests {
         let bot_id = bot_id.expect("bot run");
         let sink = crate::bots::budget::BotUsageSink::for_run(Some(bot_id.as_str()), &run.id);
         let clock = DeepResearchClock::new(Duration::from_secs(60));
-        let plan = plan_queries(&state, &run, "How do I stream SSE in axum?", &clock, &sink)
-            .await
-            .unwrap();
+        let mut cancel = tokio::sync::watch::channel(false).1;
+        let plan = plan_queries(
+            &state,
+            &run,
+            "How do I stream SSE in axum?",
+            &clock,
+            &sink,
+            &mut cancel,
+        )
+        .await
+        .unwrap();
         assert_eq!(plan.queries.len(), 8);
 
         let usage_events: Vec<_> = state
@@ -4313,12 +4613,14 @@ mod tests {
         assert!(bot_id.is_none());
         let disabled = crate::bots::budget::BotUsageSink::disabled();
         let clock = DeepResearchClock::new(Duration::from_secs(60));
+        let mut cancel = tokio::sync::watch::channel(false).1;
         plan_queries(
             &state,
             &run,
             "How do I stream SSE in axum?",
             &clock,
             &disabled,
+            &mut cancel,
         )
         .await
         .unwrap();

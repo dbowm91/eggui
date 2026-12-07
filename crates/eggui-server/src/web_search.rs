@@ -195,7 +195,10 @@ impl ResearchBudget {
             searches: 6,
             fetches: 8,
             reserved_finalization: 2,
-            subagent_share: 4,
+            // The runtime share the server actually hands the research
+            // subagent. It used to differ from this value, so the documented
+            // table and the arithmetic disagreed.
+            subagent_share: 16,
             max_results: 8,
             excerpt_count: 2,
         }
@@ -210,7 +213,9 @@ impl ResearchBudget {
             searches: 20,
             fetches: 30,
             reserved_finalization: 2,
-            subagent_share: 12,
+            // The runtime share the server actually hands the research
+            // subagent.
+            subagent_share: 24,
             max_results: 10,
             excerpt_count: 3,
         }
@@ -1809,14 +1814,14 @@ mod tests {
         assert_eq!(standard.searches, 6);
         assert_eq!(standard.fetches, 8);
         assert_eq!(standard.reserved_finalization, 2);
-        assert_eq!(standard.subagent_share, 4);
+        assert_eq!(standard.subagent_share, 16);
         assert_eq!(standard.max_results, 8);
         assert_eq!(standard.excerpt_count, 2);
         assert_eq!(thorough.provider_requests, 60);
         assert_eq!(thorough.tool_calls, 50);
         assert_eq!(thorough.searches, 20);
         assert_eq!(thorough.fetches, 30);
-        assert_eq!(thorough.subagent_share, 12);
+        assert_eq!(thorough.subagent_share, 24);
         assert_eq!(thorough.max_results, 10);
         assert_eq!(thorough.excerpt_count, 3);
     }
@@ -1844,7 +1849,7 @@ mod tests {
         assert_eq!(escalated.searches, 20);
         assert_eq!(escalated.fetches, 30);
         assert_eq!(escalated.reserved_finalization, 2);
-        assert_eq!(escalated.subagent_share, 12);
+        assert_eq!(escalated.subagent_share, 24);
         assert_eq!(escalated.max_results, 10);
         assert_eq!(escalated.excerpt_count, 3);
         assert_eq!(escalated.deadline, standard.deadline);

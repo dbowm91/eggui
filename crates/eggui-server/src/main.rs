@@ -73,6 +73,7 @@ mod memory_worker;
 mod pets;
 mod playbooks;
 mod plugins;
+mod query_terms;
 mod questions;
 mod remote_assets;
 mod research_audit;
@@ -153,6 +154,7 @@ fn model_ui_system_prompt(data_query_enabled: bool) -> String {
     }
 }
 const DEADLINE_GAP: &str = "Deadline reached before verification finished.";
+const WRITING_DEADLINE_GAP: &str = "The writing deadline was reached before the author finished; the partial draft is marked unverified and may be incomplete.";
 const SYNTHESIS_GAP: &str =
     "Synthesis started at 80% of the deadline; some aspects may remain unverified.";
 const FINALIZATION_MISSING_GAP: &str =
@@ -168,6 +170,15 @@ const STANDARD_SUBAGENT_SHARE: u32 = 16;
 const THOROUGH_SUBAGENT_SHARE: u32 = 24;
 const STANDARD_WORKER_SEARCHES: u32 = 4;
 const THOROUGH_WORKER_SEARCHES: u32 = 6;
+/// The verification reserve a run may use when it carries no deep clock.
+const VERIFICATION_RESERVE_SECS: u64 = 300;
+/// The verifier and the repair receive at most this much evidence context.
+/// The provider's context window is not known to this process, so the bound
+/// is conservative and the cut is disclosed in the verifying activity: a cut
+/// that is not disclosed is a claim the model cannot check.
+const VERIFIER_CONTEXT_CHARS: usize = 60_000;
+const STANDARD_WORKER_FETCHES: u32 = 4;
+const THOROUGH_WORKER_FETCHES: u32 = 6;
 const STANDARD_WORKER_PROVIDER_CALLS: u32 = 3;
 const THOROUGH_WORKER_PROVIDER_CALLS: u32 = 4;
 const MAX_RESEARCH_ASPECTS: usize = 4;
@@ -604,6 +615,10 @@ struct ResearchReportContext {
     evidence_context: String,
     /// `(source_id, combined card text)` for the deterministic citation audit.
     audit_evidence: Vec<(String, String)>,
+    /// The deep clock's writing boundary; the author stream stops here.
+    writing_deadline: Option<Instant>,
+    /// The draft was cut off at the writing boundary and stays labelled draft.
+    writing_deadline_reached: bool,
     /// The deep clock's verification boundary; no verifier/repair starts after.
     verification_deadline: Option<Instant>,
     /// The deep clock's total boundary; no PDF render starts after.
@@ -11290,7 +11305,32 @@ async fn complete_research_report(
         .map_err(|_| ())?;
     let draft = draft.trim().to_owned();
     if draft.is_empty() {
-        return complete_without_paper(state, run_id, finish_reason, None, gaps).await;
+        // A deep run that finishes with neither a report nor a paper fails;
+        // it must not complete with no text at all.
+        tracing::warn!(run_id = %run_id, "deep research produced no report text");
+        append_activity(
+            &state,
+            &run_id,
+            "error",
+            "Deep research · the run produced no report text",
+        )
+        .await?;
+        let sequence = next_event_sequence(&state, &run_id).await?;
+        let failed = GenerationEventKind::Failed {
+            code: "research_report_empty".into(),
+            message: "The deep-research run produced neither a report nor a paper.".into(),
+        };
+        append_run_event(
+            &state,
+            GenerationEvent {
+                version: eggui_core::GENERATION_EVENT_VERSION,
+                run_id: run_id.clone(),
+                sequence,
+                event: failed.clone(),
+            },
+        )
+        .await?;
+        return Ok(ProviderDrainOutcome::Terminal(failed));
     }
     let run = run_refresh(&state, &run_id).await?;
     let conversation_id = run.conversation_id.clone();
@@ -11305,10 +11345,14 @@ async fn complete_research_report(
         ),
     )
     .await?;
-    let verification_budget = stage_budget(
-        report.verification_deadline,
-        Duration::from_secs(deep_research::VERIFIER_TIMEOUT_SECS),
-    );
+    // The verification reserve is split deterministically: the verifier takes
+    // at most two thirds of the remaining window and the repair takes the
+    // rest, so both stages fit inside the window at the 600-second minimum.
+    let verification_window = match report.verification_deadline {
+        Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+        None => Duration::from_secs(VERIFICATION_RESERVE_SECS),
+    };
+    let (verification_budget, repair_share) = verification_split(verification_window);
     if verification_budget.is_zero() {
         append_activity(
             &state,
@@ -11331,11 +11375,23 @@ async fn complete_research_report(
         )
         .await;
     }
+    // The verifier receives a bounded evidence context. A cut that is not
+    // disclosed is a claim the model cannot check, so the activity states it.
+    let (verifier_context, verifier_cut) = bound_verifier_context(&report.evidence_context);
     append_activity(
         &state,
         &run_id,
         "verifying",
-        "Deep research · verifying claims and references",
+        &format!(
+            "Deep research · verifying claims and references{}",
+            if verifier_cut == 0 {
+                String::new()
+            } else {
+                format!(
+                    " · evidence context cut to {VERIFIER_CONTEXT_CHARS} characters ({verifier_cut} characters not shown)"
+                )
+            }
+        ),
     )
     .await?;
     let verified = tokio::select! {
@@ -11348,7 +11404,7 @@ async fn complete_research_report(
         result = deep_research::verify_report(
             &state,
             &run,
-            &report.evidence_context,
+            &verifier_context,
             &draft,
             Some(&audit),
             verification_budget,
@@ -11382,11 +11438,13 @@ async fn complete_research_report(
         }
     };
     // One bounded repair pass may fix flagged claims; it may not add sources.
-    if verification == ResearchPaperVerification::Verified && !final_audit.passed {
-        let repair_budget = stage_budget(
-            report.verification_deadline,
-            Duration::from_secs(deep_research::REPAIR_TIMEOUT_SECS),
-        );
+    // The repair runs whenever the audit flags claims and the repair budget is
+    // non-zero, not only when the verifier succeeded: a failed verifier leaves
+    // the flagged claims in the draft, and ADR-0013 sanctions the repair for
+    // them.
+    let verifier_ran = verification == ResearchPaperVerification::Verified;
+    if !final_audit.passed {
+        let repair_budget = stage_budget(report.verification_deadline, repair_share);
         append_activity(
             &state,
             &run_id,
@@ -11413,7 +11471,7 @@ async fn complete_research_report(
                 result = deep_research::repair_report(
                     &state,
                     &run,
-                    &report.evidence_context,
+                    &verifier_context,
                     &final_text,
                     &final_audit,
                     repair_budget,
@@ -11426,12 +11484,14 @@ async fn complete_research_report(
                 final_audit = reaudit;
             }
         }
-        verification = if final_audit.passed {
-            ResearchPaperVerification::Verified
-        } else {
-            ResearchPaperVerification::Draft
-        };
     }
+    // A report is verified only when the verifier ran and the audit passed.
+    // A draft cut at the writing boundary stays a draft.
+    verification = if verifier_ran && final_audit.passed && !report.writing_deadline_reached {
+        ResearchPaperVerification::Verified
+    } else {
+        ResearchPaperVerification::Draft
+    };
     if *cancelled.borrow() {
         return Ok(ProviderDrainOutcome::Terminal(
             GenerationEventKind::Cancelled,
@@ -11481,6 +11541,39 @@ fn stage_budget(deadline: Option<Instant>, cap: Duration) -> Duration {
     }
 }
 
+/// The verification reserve is split deterministically: the verifier takes
+/// at most two thirds of the window and the repair takes the rest, so both
+/// stages fit inside the window at the 600-second minimum.
+fn verification_split(window: Duration) -> (Duration, Duration) {
+    let verifier = window
+        .mul_f64(2.0 / 3.0)
+        .min(Duration::from_secs(deep_research::VERIFIER_TIMEOUT_SECS));
+    let repair = window
+        .saturating_sub(verifier)
+        .min(Duration::from_secs(deep_research::REPAIR_TIMEOUT_SECS));
+    (verifier, repair)
+}
+
+/// The budget a provider round is charged to. The clock that owns the round
+/// bounds it, so a stream that never finishes cannot hold the run open past
+/// its deadline. Without a clock the provider timeout is the bound.
+fn provider_round_budget(remaining: Option<Duration>, provider_timeout: Duration) -> Duration {
+    remaining.unwrap_or(provider_timeout)
+}
+
+/// Bounds the evidence context handed to the verifier and the repair, and
+/// reports how many characters were cut so the cut can be disclosed.
+fn bound_verifier_context(context: &str) -> (String, usize) {
+    let total = context.chars().count();
+    if total <= VERIFIER_CONTEXT_CHARS {
+        return (context.to_owned(), 0);
+    }
+    (
+        context.chars().take(VERIFIER_CONTEXT_CHARS).collect(),
+        total - VERIFIER_CONTEXT_CHARS,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 async fn finish_deep_report(
@@ -11500,6 +11593,10 @@ async fn finish_deep_report(
             GenerationEventKind::Cancelled,
         ));
     }
+    // The chat body carries the same notice the report, the PDF and the
+    // Markdown export carry: the delivery discloses its own condition.
+    let notified_text =
+        research_paper::with_verification_notice(&final_text, verification, Some(&audit));
     if stage_budget(report.total_deadline, Duration::from_secs(1)).is_zero() {
         append_activity(
             &state,
@@ -11512,7 +11609,7 @@ async fn finish_deep_report(
             state,
             run_id,
             finish_reason,
-            Some(final_text),
+            Some(notified_text),
             gaps.clone(),
         )
         .await;
@@ -11552,7 +11649,7 @@ async fn finish_deep_report(
                 state,
                 run_id,
                 finish_reason,
-                Some(final_text),
+                Some(notified_text),
                 gaps.clone(),
             )
             .await;
@@ -11598,7 +11695,7 @@ async fn finish_deep_report(
                 state,
                 run_id,
                 finish_reason,
-                Some(final_text),
+                Some(notified_text),
                 gaps.clone(),
             )
             .await;
@@ -12320,6 +12417,10 @@ fn parse_research_args(raw: &str) -> Option<ResearchArguments> {
 
 /// One worker per distinct aspect. No aspect means one worker for the overall
 /// question (`None`).
+fn worker_slots(share: u32, used: u32, per_worker: u32) -> u32 {
+    share.saturating_sub(used) / per_worker.max(1)
+}
+
 fn research_jobs(arguments: &ResearchArguments) -> Vec<Option<String>> {
     if !arguments.aspects.is_empty() {
         return arguments
@@ -12361,6 +12462,44 @@ struct MergedResearch {
     warnings: Vec<String>,
     gaps: Vec<String>,
     usage: eggui_core::BundleUsage,
+    coverage: (u32, u32),
+    escalation_inputs: Option<ResearchCoverageEscalationInputs>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResearchCoverageEscalationInputs {
+    current_tier: SearchTier,
+    max_tier: SearchTier,
+    already_escalated: bool,
+    eligible: bool,
+    coverage_triggered: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmptyResearchDecision {
+    NotApplicable,
+    ContinueWithPriorEvidence,
+    FailWithoutEvidence,
+}
+
+const RESEARCH_EMPTY_EVIDENCE_GAP: &str = "The research workers returned no evidence; answer from the evidence gathered earlier or state the limitation.";
+const RESEARCH_EMPTY_FAILURE: &str = "The research workers failed and produced no evidence, and no search provider returned a usable result.";
+
+fn empty_research_decision(
+    bundles_empty: bool,
+    started_any: bool,
+    search_hits: usize,
+    successful_fetches: u32,
+    selected_evidence: usize,
+) -> EmptyResearchDecision {
+    if !bundles_empty || !started_any {
+        return EmptyResearchDecision::NotApplicable;
+    }
+    if search_hits > 0 || successful_fetches > 0 || selected_evidence > 0 {
+        EmptyResearchDecision::ContinueWithPriorEvidence
+    } else {
+        EmptyResearchDecision::FailWithoutEvidence
+    }
 }
 
 /// Coverage-based escalation trigger from ADR-0009: less than two-thirds of
@@ -12377,6 +12516,41 @@ fn coverage_escalation_needed(merged: &MergedResearch) -> bool {
         }
     }
     total > 0 && covered.saturating_mul(3) < total.saturating_mul(2)
+}
+
+fn research_coverage_pair(merged: &MergedResearch) -> (u32, u32) {
+    let mut covered = 0_u32;
+    let mut total = 0_u32;
+    for bundle in &merged.bundles {
+        for item in &bundle.coverage {
+            total = total.saturating_add(1);
+            if item.status.eq_ignore_ascii_case("covered") {
+                covered = covered.saturating_add(1);
+            }
+        }
+    }
+    (covered, total)
+}
+
+fn record_coverage_escalation(
+    merged: &mut MergedResearch,
+    current_tier: SearchTier,
+    max_tier: SearchTier,
+    already_escalated: bool,
+) -> bool {
+    merged.coverage = research_coverage_pair(merged);
+    let coverage_triggered = coverage_escalation_needed(merged);
+    let eligible = !already_escalated
+        && current_tier == SearchTier::Standard
+        && max_tier == SearchTier::Thorough;
+    merged.escalation_inputs = Some(ResearchCoverageEscalationInputs {
+        current_tier,
+        max_tier,
+        already_escalated,
+        eligible,
+        coverage_triggered,
+    });
+    eligible && coverage_triggered
 }
 
 /// One parallel aspect's result. `Capacity` means the gate was still full when
@@ -17932,20 +18106,24 @@ async fn execute_tool_calls_sequential(
                 SearchTier::Standard => STANDARD_WORKER_SEARCHES,
                 SearchTier::Thorough => THOROUGH_WORKER_SEARCHES,
             };
+            let planned_fetches = match worker_tier {
+                SearchTier::Standard => STANDARD_WORKER_FETCHES,
+                SearchTier::Thorough => THOROUGH_WORKER_FETCHES,
+            };
             let planned_provider_calls = match worker_tier {
                 SearchTier::Standard => STANDARD_WORKER_PROVIDER_CALLS,
                 SearchTier::Thorough => THOROUGH_WORKER_PROVIDER_CALLS,
             };
-            let search_slots = tools
-                .budget
-                .subagent_share
-                .saturating_sub(tools.subagent_searches)
-                / planned_searches.max(1);
-            let fetch_slots = tools
-                .budget
-                .subagent_share
-                .saturating_sub(tools.subagent_fetches)
-                / planned_searches.max(1);
+            let search_slots = worker_slots(
+                tools.budget.subagent_share,
+                tools.subagent_searches,
+                planned_searches,
+            );
+            let fetch_slots = worker_slots(
+                tools.budget.subagent_share,
+                tools.subagent_fetches,
+                planned_fetches,
+            );
             let provider_available = tools
                 .budget
                 .provider_requests
@@ -18014,6 +18192,9 @@ async fn execute_tool_calls_sequential(
             let gate_deadline = tokio::time::Instant::now() + worker_deadline;
             let question = arguments.question.clone();
             let worker_resolver_domains = tools.resolver_domains.clone();
+            // The worker honours the same weak-card fallback setting as the
+            // main handler, so the setting is read before the fan-out.
+            let degraded_fallback_enabled = tools.search_status.degraded_fallback_enabled;
             // Bots M007: a worker started for a bot's run charges through the
             // same sink; every other run gets the no-op sink.
             let worker_bot_id = tools.bot_id.clone();
@@ -18077,6 +18258,7 @@ async fn execute_tool_calls_sequential(
                                 tier: worker_tier,
                                 deadline: start_remaining,
                                 resolver_domains: resolver_domains.clone(),
+                                degraded_fallback_enabled,
                                 bot_sink: worker_sink,
                             },
                             &mut worker_cancel,
@@ -18124,11 +18306,27 @@ async fn execute_tool_calls_sequential(
             }
 
             let mut merged = merge_research_outcomes(merged_input);
-            if !tools.escalated
-                && tools.max_tier == SearchTier::Thorough
-                && tools.budget.tier == SearchTier::Standard
-                && coverage_escalation_needed(&merged)
-            {
+            let should_escalate = record_coverage_escalation(
+                &mut merged,
+                tools.budget.tier,
+                tools.max_tier,
+                tools.escalated,
+            );
+            if let Some(inputs) = merged.escalation_inputs {
+                tracing::info!(
+                    run_id = %run_id,
+                    covered = merged.coverage.0,
+                    total = merged.coverage.1,
+                    current_tier = ?inputs.current_tier,
+                    max_tier = ?inputs.max_tier,
+                    already_escalated = inputs.already_escalated,
+                    eligible = inputs.eligible,
+                    coverage_triggered = inputs.coverage_triggered,
+                    should_escalate,
+                    "research merge coverage escalation evaluated"
+                );
+            }
+            if should_escalate {
                 tools.pending_escalation = true;
             }
             let mut extra_gaps: Vec<String> = Vec::new();
@@ -18146,18 +18344,50 @@ async fn execute_tool_calls_sequential(
                 .subagent_provider_requests
                 .saturating_add(merged.usage.provider_requests);
 
-            if merged.bundles.is_empty() && started_any {
-                if *cancel.borrow() {
-                    return Ok(out);
-                }
-                append_run_failed(
-                    state,
-                    &run_id,
-                    "search_provider_failed",
-                    "The research workers failed and produced no evidence.",
+            let empty_result = if merged.bundles.is_empty() && started_any {
+                let selected_evidence = state
+                    .store
+                    .run_web_evidence(run_id.clone())
+                    .await
+                    .unwrap_or_default();
+                empty_research_decision(
+                    true,
+                    true,
+                    tools.search_hits.len(),
+                    tools.fetch_successes,
+                    selected_evidence.len(),
                 )
-                .await?;
-                return Err(());
+            } else {
+                EmptyResearchDecision::NotApplicable
+            };
+            match empty_result {
+                EmptyResearchDecision::FailWithoutEvidence => {
+                    if *cancel.borrow() {
+                        return Ok(out);
+                    }
+                    append_run_failed(
+                        state,
+                        &run_id,
+                        "search_provider_failed",
+                        RESEARCH_EMPTY_FAILURE,
+                    )
+                    .await?;
+                    return Err(());
+                }
+                EmptyResearchDecision::ContinueWithPriorEvidence => {
+                    push_capped_gap(
+                        &mut extra_gaps,
+                        RESEARCH_EMPTY_EVIDENCE_GAP,
+                        MAX_RESEARCH_BUNDLE_GAPS,
+                    );
+                    push_capped_gap(
+                        &mut merged.gaps,
+                        RESEARCH_EMPTY_EVIDENCE_GAP,
+                        MAX_RESEARCH_BUNDLE_GAPS,
+                    );
+                    append_activity(state, &run_id, "warn", RESEARCH_EMPTY_EVIDENCE_GAP).await?;
+                }
+                EmptyResearchDecision::NotApplicable => {}
             }
 
             for evidence in &merged.sources {
@@ -19095,13 +19325,13 @@ async fn dispatch_run(state: AppState, mut run: eggui_core::RunRecord) -> Result
             let deep = deep_clock
                 .clone()
                 .expect("deep research always has a clock");
-            let outcome = tokio::select! {
-                _ = cancel_rx.changed() => {
-                    drop(removal);
-                    return Ok(());
-                }
-                outcome = deep_research::run(&state, &run, &deep_query, deep, &bot_sink) => outcome,
-            };
+            let outcome =
+                deep_research::run(&state, &run, &deep_query, deep, &bot_sink, &mut cancel_rx)
+                    .await;
+            if *cancel_rx.borrow() {
+                drop(removal);
+                return Ok(());
+            }
             deep_cards = outcome.cards;
             deep_audit_evidence = outcome.audit_evidence;
             deep_context = Some(outcome.context);
@@ -19124,6 +19354,8 @@ async fn dispatch_run(state: AppState, mut run: eggui_core::RunRecord) -> Result
         query: deep_query,
         evidence_context: deep_context.clone().unwrap_or_default(),
         audit_evidence: deep_audit_evidence,
+        writing_deadline: deep_clock.as_ref().map(|deep| deep.writing_deadline()),
+        writing_deadline_reached: false,
         verification_deadline: deep_clock.as_ref().map(|deep| deep.verification_deadline()),
         total_deadline: deep_clock.as_ref().map(|deep| deep.total_deadline()),
     });
@@ -19562,10 +19794,18 @@ async fn dispatch_run(state: AppState, mut run: eggui_core::RunRecord) -> Result
         // No new work starts at or after the writing boundary. A deep run
         // still commits its draft through the report/verification reserve.
         if clock.as_ref().is_some_and(|clock| clock.expired()) {
-            push_gap(&mut tool_state.gaps, DEADLINE_GAP);
+            // A deep run's clock is scoped to the writing window, so an
+            // expired clock is the writing boundary: the partial draft is
+            // committed and stays unverified.
+            if deep_requested {
+                push_gap(&mut tool_state.gaps, WRITING_DEADLINE_GAP);
+            } else {
+                push_gap(&mut tool_state.gaps, DEADLINE_GAP);
+            }
             if deep_requested {
                 match report_context.clone() {
-                    Some(report) => {
+                    Some(mut report) => {
+                        report.writing_deadline_reached = true;
                         let _ = complete_research_report(
                             state,
                             run.id.clone(),
@@ -20197,69 +20437,75 @@ async fn dispatch_run(state: AppState, mut run: eggui_core::RunRecord) -> Result
             bot_charge.clone(),
             bot_sink.clone(),
         );
-        let remaining = clock
-            .as_ref()
-            .map(BudgetClock::remaining)
-            .unwrap_or_default();
-        let outcome = if remaining < provider_timeout {
-            match tokio::time::timeout(remaining, drain).await {
-                Ok(outcome) => outcome,
-                Err(_) => {
+        let remaining =
+            provider_round_budget(clock.as_ref().map(BudgetClock::remaining), provider_timeout);
+        // The provider stream is bounded by the run deadline in every case, so
+        // a stream that never finishes cannot hold the run open past the clock
+        // it is charged to. On expiry the run commits what it has with the
+        // deadline gap.
+        let outcome = match tokio::time::timeout(remaining, drain).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                // A deep run cut at the writing boundary commits its partial
+                // draft and marks it unverified.
+                let writing_cut = deep_requested
+                    && report_context
+                        .as_ref()
+                        .and_then(|report| report.writing_deadline)
+                        .is_some_and(|deadline| Instant::now() >= deadline);
+                if writing_cut {
+                    push_gap(&mut tool_state.gaps, WRITING_DEADLINE_GAP);
+                } else {
                     push_gap(&mut tool_state.gaps, DEADLINE_GAP);
-                    if deep_requested {
-                        let _ = match report_context.clone() {
-                            Some(report) => {
-                                complete_research_report(
-                                    state,
-                                    run.id.clone(),
-                                    None,
-                                    report,
-                                    tool_state.gaps.clone(),
-                                    &mut cancel_rx,
-                                    &bot_sink,
-                                )
-                                .await?
-                            }
-                            None => {
-                                let text = state
-                                    .store
-                                    .run_output_text(run.id.clone())
-                                    .await
-                                    .unwrap_or_default();
-                                complete_without_paper(
-                                    state,
-                                    run.id.clone(),
-                                    None,
-                                    Some(text),
-                                    tool_state.gaps.clone(),
-                                )
-                                .await?
-                            }
-                        };
-                        drop(removal);
-                        return Ok(());
-                    }
-                    let text = state
-                        .store
-                        .run_output_text(run.id.clone())
-                        .await
-                        .unwrap_or_default();
-                    let completed = commit_budget_completion(
-                        &state,
-                        &run.id,
-                        Some(text),
-                        tool_state.gaps.clone(),
-                    )
-                    .await?;
+                }
+                if deep_requested {
+                    let _ = match report_context.clone() {
+                        Some(mut report) => {
+                            report.writing_deadline_reached = writing_cut;
+                            complete_research_report(
+                                state,
+                                run.id.clone(),
+                                None,
+                                report,
+                                tool_state.gaps.clone(),
+                                &mut cancel_rx,
+                                &bot_sink,
+                            )
+                            .await?
+                        }
+                        None => {
+                            let text = state
+                                .store
+                                .run_output_text(run.id.clone())
+                                .await
+                                .unwrap_or_default();
+                            complete_without_paper(
+                                state,
+                                run.id.clone(),
+                                None,
+                                Some(text),
+                                tool_state.gaps.clone(),
+                            )
+                            .await?
+                        }
+                    };
                     drop(removal);
-                    if completed {
-                        enqueue_memory_extraction(&state, &run).await;
-                    }
                     return Ok(());
                 }
+                let text = state
+                    .store
+                    .run_output_text(run.id.clone())
+                    .await
+                    .unwrap_or_default();
+                let completed =
+                    commit_budget_completion(&state, &run.id, Some(text), tool_state.gaps.clone())
+                        .await?;
+                drop(removal);
+                if completed {
+                    enqueue_memory_extraction(&state, &run).await;
+                }
+                return Ok(());
             }
-        } else {
-            drain.await
         };
         let outcome = match outcome {
             Ok(k) => k,
@@ -20285,7 +20531,9 @@ async fn dispatch_run(state: AppState, mut run: eggui_core::RunRecord) -> Result
                     continue;
                 }
                 push_gap(&mut tool_state.gaps, FINALIZATION_MISSING_GAP);
-                if deep_requested && let Some(report) = report_context.clone() {
+                if deep_requested && let Some(mut report) = report_context.clone() {
+                    report.writing_deadline_reached =
+                        clock.as_ref().is_some_and(|clock| clock.expired());
                     let _ = complete_research_report(
                         state,
                         run.id.clone(),
@@ -29763,9 +30011,10 @@ Body text.
     }
 
     #[test]
-    fn repair_budget_is_min_of_two_minutes_and_the_verification_reserve() {
+    fn repair_budget_is_min_of_one_minute_and_the_verification_reserve() {
+        // ADR-0013 records a 60-second repair inside the verification reserve.
         let cap = Duration::from_secs(deep_research::REPAIR_TIMEOUT_SECS);
-        assert_eq!(cap, Duration::from_secs(120));
+        assert_eq!(cap, Duration::from_secs(60));
         // Without a deep clock the cap applies unchanged.
         assert_eq!(stage_budget(None, cap), cap);
         // A reserve shorter than the cap wins.
@@ -29782,6 +30031,181 @@ Body text.
         let expired = Instant::now();
         std::thread::sleep(Duration::from_millis(2));
         assert!(stage_budget(Some(expired), cap).is_zero());
+    }
+
+    #[test]
+    fn the_verification_reserve_fits_both_stages_at_the_minimum() {
+        // At the reserve the verifier takes two thirds and the repair the
+        // rest, so both stages fit inside the window.
+        let (verifier, repair) = verification_split(Duration::from_secs(VERIFICATION_RESERVE_SECS));
+        assert_eq!(verifier, Duration::from_secs(180));
+        assert_eq!(repair, Duration::from_secs(60));
+        assert!(verifier + repair <= Duration::from_secs(VERIFICATION_RESERVE_SECS));
+        // A long window still gives the verifier its cap and the repair its.
+        let (verifier, repair) = verification_split(Duration::from_secs(600));
+        assert_eq!(verifier, Duration::from_secs(180));
+        assert_eq!(repair, Duration::from_secs(60));
+        // A short window leaves the repair a share of what is left.
+        let (verifier, repair) = verification_split(Duration::from_secs(30));
+        assert_eq!(verifier, Duration::from_secs(20));
+        assert_eq!(repair, Duration::from_secs(10));
+        // A window the verifier cannot use gives the repair the remainder.
+        let (verifier, repair) = verification_split(Duration::from_secs(90));
+        assert_eq!(verifier, Duration::from_secs(60));
+        assert_eq!(repair, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_provider_round_is_bounded_by_the_run_deadline() {
+        // The clock that owns the round bounds it, even when more than the
+        // provider timeout remains.
+        assert_eq!(
+            provider_round_budget(Some(Duration::from_secs(500)), Duration::from_secs(60)),
+            Duration::from_secs(500)
+        );
+        // Without a clock the provider timeout is the bound.
+        assert_eq!(
+            provider_round_budget(None, Duration::from_secs(60)),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn the_verifier_context_cut_is_disclosed() {
+        let context = "x".repeat(VERIFIER_CONTEXT_CHARS + 500);
+        let (bounded, cut) = bound_verifier_context(&context);
+        assert_eq!(bounded.chars().count(), VERIFIER_CONTEXT_CHARS);
+        assert_eq!(cut, 500);
+        // A context that fits is not cut.
+        let (bounded, cut) = bound_verifier_context("short");
+        assert_eq!(bounded, "short");
+        assert_eq!(cut, 0);
+    }
+
+    #[test]
+    fn an_empty_research_result_fails_only_when_the_run_holds_no_evidence() {
+        // No worker started: the decision does not apply.
+        assert_eq!(
+            empty_research_decision(true, false, 0, 0, 0),
+            EmptyResearchDecision::NotApplicable
+        );
+        // A worker produced a bundle: the decision does not apply.
+        assert_eq!(
+            empty_research_decision(false, true, 0, 0, 0),
+            EmptyResearchDecision::NotApplicable
+        );
+        // The workers returned nothing, but the run already holds evidence.
+        assert_eq!(
+            empty_research_decision(true, true, 2, 0, 0),
+            EmptyResearchDecision::ContinueWithPriorEvidence
+        );
+        assert_eq!(
+            empty_research_decision(true, true, 0, 3, 0),
+            EmptyResearchDecision::ContinueWithPriorEvidence
+        );
+        assert_eq!(
+            empty_research_decision(true, true, 0, 0, 4),
+            EmptyResearchDecision::ContinueWithPriorEvidence
+        );
+        // The workers returned nothing and the run holds nothing.
+        assert_eq!(
+            empty_research_decision(true, true, 0, 0, 0),
+            EmptyResearchDecision::FailWithoutEvidence
+        );
+    }
+
+    #[test]
+    fn the_fetch_slots_are_divided_by_the_fetch_constant() {
+        // The per-run share is the documented ceiling and every worker costs
+        // the same number of fetch slots.
+        assert_eq!(
+            worker_slots(STANDARD_SUBAGENT_SHARE, 0, STANDARD_WORKER_FETCHES),
+            4
+        );
+        assert_eq!(
+            worker_slots(STANDARD_SUBAGENT_SHARE, 4, STANDARD_WORKER_FETCHES),
+            3
+        );
+        assert_eq!(
+            worker_slots(
+                STANDARD_SUBAGENT_SHARE,
+                STANDARD_SUBAGENT_SHARE,
+                STANDARD_WORKER_FETCHES
+            ),
+            0
+        );
+        assert_eq!(
+            worker_slots(THOROUGH_SUBAGENT_SHARE, 0, THOROUGH_WORKER_FETCHES),
+            4
+        );
+        // A zero fetch constant never divides by zero.
+        assert_eq!(worker_slots(16, 0, 0), 16);
+    }
+
+    #[test]
+    fn a_missing_coverage_row_weighs_like_a_partial_row() {
+        let mut merged = MergedResearch::default();
+        merged.bundles.push(ResearchBundle {
+            coverage: vec![eggui_core::BundleCoverage {
+                aspect: "overall".into(),
+                status: "missing".into(),
+                note: "The model assessment was unavailable.".into(),
+            }],
+            ..Default::default()
+        });
+        assert_eq!(research_coverage_pair(&merged), (0, 1));
+        // The assessor outage does not make the trigger less likely.
+        assert!(coverage_escalation_needed(&merged));
+        merged.bundles[0].coverage[0].status = "partial".into();
+        assert_eq!(research_coverage_pair(&merged), (0, 1));
+        assert!(coverage_escalation_needed(&merged));
+        // A covered row is the only one that counts in the numerator.
+        merged.bundles[0].coverage[0].status = "covered".into();
+        assert_eq!(research_coverage_pair(&merged), (1, 1));
+        assert!(!coverage_escalation_needed(&merged));
+    }
+
+    #[test]
+    fn the_coverage_escalation_is_a_single_step_to_thorough() {
+        let mut merged = MergedResearch::default();
+        merged.bundles.push(ResearchBundle {
+            coverage: vec![eggui_core::BundleCoverage {
+                aspect: "overall".into(),
+                status: "missing".into(),
+                note: String::new(),
+            }],
+            ..Default::default()
+        });
+        // Standard with a Thorough ceiling escalates on the coverage trigger.
+        assert!(record_coverage_escalation(
+            &mut merged,
+            SearchTier::Standard,
+            SearchTier::Thorough,
+            false
+        ));
+        // The escalation happens once.
+        assert!(!record_coverage_escalation(
+            &mut merged,
+            SearchTier::Standard,
+            SearchTier::Thorough,
+            true
+        ));
+        // Without the coverage trigger there is no escalation.
+        let mut covered = MergedResearch::default();
+        covered.bundles.push(ResearchBundle {
+            coverage: vec![eggui_core::BundleCoverage {
+                aspect: "overall".into(),
+                status: "covered".into(),
+                note: String::new(),
+            }],
+            ..Default::default()
+        });
+        assert!(!record_coverage_escalation(
+            &mut covered,
+            SearchTier::Standard,
+            SearchTier::Thorough,
+            false
+        ));
     }
 
     #[test]

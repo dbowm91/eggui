@@ -114,6 +114,14 @@ describe('ResearchPaperCard', () => {
     expect(document.activeElement).toBe(links[1]);
   });
 
+  it('says evidence was checked for a verified report without an audit', () => {
+    const { container } = render(ResearchPaperCard, {
+      props: { paper: paper({ verification: 'verified', audit: null }) }
+    });
+
+    expect(container.querySelector('.research-paper-meta')?.textContent).toContain('evidence checked');
+  });
+
   it('keeps the M008 draft issue label alongside the formats', () => {
     const { container } = render(ResearchPaperCard, {
       props: {

@@ -126,6 +126,53 @@ fn attachment_slug(title: &str) -> String {
     }
 }
 
+/// The bounded notice that states the report's own condition.
+/// `None` when the report is verified and its citation audit passed.
+pub fn verification_notice(
+    verification: ResearchPaperVerification,
+    audit: Option<&eggui_core::ResearchAudit>,
+) -> Option<String> {
+    let audit_failed = audit.is_some_and(|audit| !audit.passed);
+    let verification = if verification == ResearchPaperVerification::Verified && audit_failed {
+        ResearchPaperVerification::Draft
+    } else {
+        verification
+    };
+    if verification == ResearchPaperVerification::Verified {
+        return None;
+    }
+
+    // The notice must be true in every case it is emitted. A draft report may
+    // be draft because the verifier never completed, because the audit failed,
+    // or because the report had no resolvable citation while evidence existed;
+    // the notice states the status and what is not confirmed rather than
+    // guessing which of those happened.
+    let audit_sentence = match audit {
+        Some(audit) if !audit.passed => format!(
+            " The citation audit found {} unresolved issues.",
+            audit.issue_count()
+        ),
+        Some(_) => " The citation audit passed.".to_owned(),
+        None => " The citation audit did not run.".to_owned(),
+    };
+    let notice = format!(
+        "Report status: draft. This report is not verified; the claims in this report are not confirmed.{audit_sentence}"
+    );
+    Some(notice.chars().take(400).collect())
+}
+
+/// Prefixes a report body with the notice when there is one.
+pub fn with_verification_notice(
+    body: &str,
+    verification: ResearchPaperVerification,
+    audit: Option<&eggui_core::ResearchAudit>,
+) -> String {
+    match verification_notice(verification, audit) {
+        Some(notice) => format!("{notice}\n\n{body}"),
+        None => body.to_owned(),
+    }
+}
+
 pub fn prepare_report(
     raw: &str,
     query: &str,
@@ -150,7 +197,6 @@ pub fn prepare_report(
     let pdf_markdown = strip_references_section(&pdf_markdown);
     let (title, remaining) = take_title(&pdf_markdown, query);
     let (abstract_text, keywords, body) = take_front_matter(&remaining);
-    let blocks = parse_blocks(&body);
     let has_known_citations = !cited.is_empty();
     let references = if has_known_citations {
         cited
@@ -167,8 +213,15 @@ pub fn prepare_report(
     } else {
         verification
     };
+    let notice = verification_notice(verification, audit.as_ref());
+    let mut blocks = parse_blocks(&body);
+    if let Some(notice) = notice.as_deref() {
+        blocks.insert(0, Block::Paragraph(inline_runs(notice)));
+    }
     let date = format_date(generated_at_ms);
-    let export_markdown = build_export_markdown(&title, &remaining, &references, &date);
+    let export_markdown =
+        build_export_markdown(&title, &remaining, &references, &date, notice.as_deref());
+    let markdown = with_verification_notice(&clean_markdown, verification, audit.as_ref());
     let pdf = render_pdf(
         &title,
         &abstract_text,
@@ -178,7 +231,7 @@ pub fn prepare_report(
         &date,
     )?;
     Ok(PreparedReport {
-        markdown: clean_markdown,
+        markdown,
         export_markdown,
         pdf,
         title,
@@ -262,11 +315,17 @@ fn build_export_markdown(
     body: &str,
     references: &[WebEvidence],
     date: &str,
+    notice: Option<&str>,
 ) -> String {
     let mut output = String::new();
     output.push_str("# ");
     output.push_str(title);
     output.push('\n');
+    if let Some(notice) = notice {
+        output.push('\n');
+        output.push_str(notice);
+        output.push('\n');
+    }
     let body = body.trim();
     if !body.is_empty() {
         output.push('\n');
@@ -1662,6 +1721,100 @@ mod tests {
             created_at_ms: 0,
             fetched_at_ms: None,
         }
+    }
+
+    fn failed_audit() -> eggui_core::ResearchAudit {
+        eggui_core::ResearchAudit {
+            claims_checked: 4,
+            claims_flagged: 3,
+            unknown_citations: 2,
+            uncited_paragraphs: 1,
+            numeric_mismatches: 2,
+            passed: false,
+            issues: vec!["fixture issue".into()],
+        }
+    }
+
+    fn passed_audit() -> eggui_core::ResearchAudit {
+        eggui_core::ResearchAudit {
+            claims_checked: 4,
+            claims_flagged: 0,
+            unknown_citations: 0,
+            uncited_paragraphs: 0,
+            numeric_mismatches: 0,
+            passed: true,
+            issues: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn failed_audit_notice_names_the_issue_count_and_is_idempotent() {
+        let audit = failed_audit();
+        let before_downgrade =
+            verification_notice(ResearchPaperVerification::Verified, Some(&audit)).unwrap();
+        assert!(before_downgrade.contains("Report status: draft."));
+        assert!(before_downgrade.contains("5 unresolved issues"));
+        assert!(before_downgrade.contains("not verified"));
+        assert!(before_downgrade.contains("not confirmed"));
+        assert!(before_downgrade.chars().count() <= 400);
+        assert_eq!(
+            Some(before_downgrade),
+            verification_notice(ResearchPaperVerification::Draft, Some(&audit))
+        );
+    }
+
+    #[test]
+    fn verified_report_with_a_passing_audit_has_no_notice() {
+        let audit = passed_audit();
+        assert_eq!(
+            verification_notice(ResearchPaperVerification::Verified, Some(&audit)),
+            None
+        );
+        assert_eq!(
+            verification_notice(ResearchPaperVerification::Verified, None),
+            None
+        );
+    }
+
+    #[test]
+    fn with_verification_notice_leaves_verified_body_unchanged() {
+        let body = "Pristine report body.";
+        assert_eq!(
+            with_verification_notice(body, ResearchPaperVerification::Verified, None),
+            body
+        );
+    }
+
+    #[test]
+    fn prepare_report_adds_notice_to_markdown_export_and_pdf_body() {
+        let audit = failed_audit();
+        let report = prepare_report(
+            "# A Report\n\n## Abstract\n\nAn abstract.\n\n## Findings\n\nA claim.",
+            "fallback",
+            &[],
+            0,
+            ResearchPaperVerification::Verified,
+            Some(audit),
+        )
+        .unwrap();
+        assert_eq!(report.verification, ResearchPaperVerification::Draft);
+        let notice = verification_notice(report.verification, report.audit.as_ref()).unwrap();
+        assert!(report.markdown.starts_with(&notice));
+        assert!(
+            report
+                .export_markdown
+                .starts_with(&format!("# A Report\n\n{notice}\n\n"))
+        );
+        let document = printpdf::lopdf::Document::load_mem(&report.pdf).unwrap();
+        let body_page = document.extract_text(&[2]).unwrap();
+        // The PDF wraps the notice across lines, so the extracted text is
+        // compared with its whitespace collapsed.
+        let squash =
+            |value: &str| -> String { value.split_whitespace().collect::<Vec<_>>().join(" ") };
+        assert!(
+            squash(&body_page).contains(&squash(&notice)),
+            "the notice is missing from the PDF body: {body_page}"
+        );
     }
 
     #[test]

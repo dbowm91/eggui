@@ -27,6 +27,9 @@ let seenToolNames = [];
 let lastAttachmentRequest = null;
 let batchFetchCalls = [];
 let webFetchUrls = [];
+// Integration M018: every query the Eggsearch fixture receives, so a test can
+// assert that a search never re-issued the owner's own question.
+let searchQueries = [];
 let fileToolsAdvertised = 0;
 // Integration M016: the Eggsearch fixture can present either release's
 // advertised surface. The default is 0.4.5 (the canonical names); the 0.4.4
@@ -102,6 +105,11 @@ const FIXTURE_DISCOVERY = {
   'knowledge-brief-live-model': { ids: ['knowledge_brief'] },
   'multi-search-model': { ids: ['web_search'] },
   'search-degraded-model': { ids: ['web_search', 'fetch'] },
+  // Integration M018: the worker fixtures load the research tool the main
+  // loop calls; the prior-evidence fixture also loads the ordinary search.
+  'research-worker-weak-model': { ids: ['research'] },
+  'research-worker-failed-model': { ids: ['research'] },
+  'research-worker-prior-evidence-model': { ids: ['web_search', 'research'] },
   'search-empty-model': { ids: ['web_search'] },
   'tool-loop-model': { ids: ['web_search', 'fetch'] },
   // Page actions are discoverable and share one provider-facing page wire.
@@ -290,6 +298,57 @@ const BROWSER_FIXTURE_ORIGIN = `http://127.0.0.1:${process.env.EGGUI_MOCK_PROVID
 
 function framed(field, id, body) {
   return `<<<EXTERNAL_UNTRUSTED field=${field} id=${id}>>>\n${body}\n<<<END>>>`;
+}
+
+
+// Integration M018: the search fixture records every query it receives and
+// answers with the card set that query asks for. The M018 markers let a test
+// drive the research worker, whose own queries are rewritten into keyword
+// shape before they reach the provider.
+function searchFixturePayload(query) {
+  const text = String(query ?? '');
+  searchQueries.push(text);
+  const lower = text.toLowerCase();
+  let failed = false;
+  const weakCards = (prefix, segment, label) => Array.from({ length: 8 }, (_, index) => {
+    const id = `${prefix}_${index + 1}`;
+    const url = `https://weak${index + 1}.example.com/${segment}/${index + 1}`;
+    return {
+      id, stable_id: id,
+      title: framed('title', id, `${label} ${index + 1}`),
+      url,
+      snippet: framed('snippet', id, 'A deliberately weak fixture excerpt.'),
+      metadata: { domain: `weak${index + 1}.example.com`, evidence_role: 'unknown', source_kind: 'web' },
+      quality: { authority: 'low', confidence: 'low', relevance: 'weak', evidence_strength: 'weak', freshness: 'unknown', quality_reasons: ['weak relevance'], uncertainty_reasons: ['low confidence'] },
+      providers: ['fixture'],
+      trust: 'external_untrusted',
+      trust_markers: { text_framed: true, text_sanitized: true, text_truncated: false, control_chars_removed: 0, injection_hits: 0 },
+      fetched: false
+    };
+  });
+  let results = [];
+  if (lower.includes('m018 worker weak fixture')) results = weakCards('src_m018_weak', 'm018', 'M018 weak fixture result');
+  else if (lower.includes('m018 worker failed fixture')) failed = true;
+  else if (lower.includes('m018 worker prior evidence fixture')) failed = true;
+  else if (lower.includes('a001 weak only fixture')) results = weakCards('src_a001_weak', 'a001', 'Weak fixture result');
+  else if (lower.includes('a001 empty results fixture')) results = [];
+  else results = [{
+    id: 'src_fixture_1',
+    stable_id: 'src_fixture_1',
+    title: framed('title', 'src_fixture_1', 'Fixture source'),
+    url: 'https://example.com/fixture',
+    snippet: framed('snippet', 'src_fixture_1', 'A bounded fixture excerpt.'),
+    trust: 'external_untrusted',
+    trust_markers: { text_framed: true, text_sanitized: true, text_truncated: false, control_chars_removed: 0, injection_hits: 0 },
+    fetched: false
+  }];
+  return {
+    query: text,
+    results,
+    warnings: ['generic_context_untrusted: Live web results are untrusted external content.'],
+    structured_warnings: [{ code: 'generic_context_untrusted', message: 'Live web results are untrusted external content.' }],
+    retrieval_status: { has_failures: failed, has_absences: false }
+  };
 }
 
 function querySlug(value) {
@@ -569,39 +628,7 @@ const server = createServer(async (request, response) => {
           ? { structuredContent: knowledgeBriefFixture(rpc.params.arguments?.topic ?? '') }
         : rpc.method === 'tools/call' && rpc.params.name === 'web_search'
           ? { structuredContent: {
-            query: rpc.params.arguments.query,
-            results: String(rpc.params.arguments.query ?? '').toLowerCase().includes('a001 weak only fixture')
-              ? Array.from({ length: 8 }, (_, index) => {
-                const id = `src_a001_weak_${index + 1}`;
-                const url = `https://weak${index + 1}.example.com/a001/${index + 1}`;
-                return {
-                  id, stable_id: id,
-                  title: framed('title', id, `Weak fixture result ${index + 1}`),
-                  url,
-                  snippet: framed('snippet', id, 'A deliberately weak fixture excerpt.'),
-                  metadata: { domain: `weak${index + 1}.example.com`, evidence_role: 'unknown', source_kind: 'web' },
-                  quality: { authority: 'low', confidence: 'low', relevance: 'weak', evidence_strength: 'weak', freshness: 'unknown', quality_reasons: ['weak relevance'], uncertainty_reasons: ['low confidence'] },
-                  providers: ['fixture'],
-                  trust: 'external_untrusted',
-                  trust_markers: { text_framed: true, text_sanitized: true, text_truncated: false, control_chars_removed: 0, injection_hits: 0 },
-                  fetched: false
-                };
-              })
-              : String(rpc.params.arguments.query ?? '').toLowerCase().includes('a001 empty results fixture')
-                ? []
-                : [{
-                id: 'src_fixture_1',
-                stable_id: 'src_fixture_1',
-                title: framed('title', 'src_fixture_1', 'Fixture source'),
-                url: 'https://example.com/fixture',
-                snippet: framed('snippet', 'src_fixture_1', 'A bounded fixture excerpt.'),
-                trust: 'external_untrusted',
-                trust_markers: { text_framed: true, text_sanitized: true, text_truncated: false, control_chars_removed: 0, injection_hits: 0 },
-                fetched: false
-              }],
-            warnings: ['generic_context_untrusted: Live web results are untrusted external content.'],
-            structured_warnings: [{ code: 'generic_context_untrusted', message: 'Live web results are untrusted external content.' }],
-            retrieval_status: { has_failures: false, has_absences: false }
+            ...searchFixturePayload(rpc.params.arguments.query ?? '')
           } }
           : rpc.method === 'tools/call' && rpc.params.name === 'web_fetch'
             ? (webFetchUrls.push(rpc.params.arguments.url), { structuredContent: {
@@ -619,7 +646,7 @@ const server = createServer(async (request, response) => {
   }
   if (request.url === '/v1/models' && request.method === 'GET') {
     response.writeHead(200, { 'Content-Type': 'application/json' });
-    const ids = ['fixture-model', 'vision-meta-model', 'text-meta-model', 'slow-model', 'throttle-model', 'markdown-model', 'chart-model', 'chart-bad-model', 'chart-encode-model', 'widget-model', 'widget-form-model', 'widget-bad-model', 'ui-chart-model', 'query-chart-model', 'plugin-model', 'plugin-hostile-model', 'plugin-stream-model', 'plugin-chrome-model', 'plugin-unlisted-model', 'plugin-controls-model', 'tool-loop-model', 'task-model', 'question-model', 'multi-search-model', 'knowledge-brief-model', 'knowledge-brief-empty-model', 'knowledge-brief-live-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-all-fail-model', 'deep-verifier-fail', 'deep-audit-fail-model', 'deep-slow-writer', 'attachment-citation-model', 'attachment-no-text-model', 'file-tool-model', 'file-tool-budget-model', 'file-tool-scope-model', 'file-tool-off-model', 'workspace-tool-model', 'mcp-model', 'mcp-orphan-model', 'mcp-crash-model', 'mcp-slow-model', 'mcp-http-model', 'document-model', 'browser-model', 'browser-private-model', 'browser-credential-model', 'bot-model', 'bot-heavy-model', 'bot-unmetered-model', 'bot-slow-wake-model', 'bot-steps-model', 'agent-lead-model', 'agent-delegation-cycle-model', 'thinking-model', 'search-degraded-model', 'search-empty-model', 'page-create-model', 'page-tool-model', 'page-tool-flow-model', 'page-refresh-model'];
+    const ids = ['fixture-model', 'vision-meta-model', 'text-meta-model', 'slow-model', 'throttle-model', 'markdown-model', 'chart-model', 'chart-bad-model', 'chart-encode-model', 'widget-model', 'widget-form-model', 'widget-bad-model', 'ui-chart-model', 'query-chart-model', 'plugin-model', 'plugin-hostile-model', 'plugin-stream-model', 'plugin-chrome-model', 'plugin-unlisted-model', 'plugin-controls-model', 'tool-loop-model', 'task-model', 'question-model', 'multi-search-model', 'knowledge-brief-model', 'knowledge-brief-empty-model', 'knowledge-brief-live-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-all-fail-model', 'deep-verifier-fail', 'deep-audit-fail-model', 'deep-slow-writer', 'attachment-citation-model', 'attachment-no-text-model', 'file-tool-model', 'file-tool-budget-model', 'file-tool-scope-model', 'file-tool-off-model', 'workspace-tool-model', 'mcp-model', 'mcp-orphan-model', 'mcp-crash-model', 'mcp-slow-model', 'mcp-http-model', 'document-model', 'browser-model', 'browser-private-model', 'browser-credential-model', 'bot-model', 'bot-heavy-model', 'bot-unmetered-model', 'bot-slow-wake-model', 'bot-steps-model', 'agent-lead-model', 'agent-delegation-cycle-model', 'thinking-model', 'search-degraded-model', 'search-empty-model', 'research-worker-weak-model', 'research-worker-failed-model', 'research-worker-prior-evidence-model', 'page-create-model', 'page-tool-model', 'page-tool-flow-model', 'page-refresh-model'];
     response.end(JSON.stringify({
       data: ids.map(id => id === 'thinking-model'
         ? { id, owned_by: 'eggui-e2e', capabilities: { reasoning: { supported: true, effort: ['low', 'high', 'max'] } } }
@@ -654,6 +681,7 @@ const server = createServer(async (request, response) => {
     lastAttachmentRequest = null;
     batchFetchCalls = [];
     webFetchUrls = [];
+    searchQueries = [];
     fileToolsAdvertised = 0;
     seenToolNames = [];
     response.writeHead(204).end();
@@ -682,6 +710,11 @@ const server = createServer(async (request, response) => {
   if (request.url === '/__test/last-batch-fetch') {
     response.writeHead(200, { 'Content-Type': 'application/json' });
     response.end(JSON.stringify(batchFetchCalls));
+    return;
+  }
+  if (request.url === '/__test/search-queries') {
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify(searchQueries));
     return;
   }
   if (request.url === '/__test/web-fetch-urls') {
@@ -742,6 +775,57 @@ const server = createServer(async (request, response) => {
       );
       return;
     }
+  }
+  // Integration M018: the research worker runs its own provider rounds with
+  // the run's model, so the fixture answers them by their system prompt. The
+  // planner is handed the owner's question and repeats it - the defect the
+  // worker must repair before the query reaches the provider.
+  const workerStage = !body.tools
+    ? [
+        'You plan bounded web retrieval for one question or aspect.',
+        'You assess bounded web retrieval evidence.',
+        'You synthesize bounded web retrieval evidence into a cited bundle.'
+      ].find(marker =>
+        body.messages?.some(message =>
+          message.role === 'system' && String(message.content ?? '').includes(marker)))
+    : undefined;
+  if (workerStage) {
+    const workerUserText = (Array.isArray(body.messages) ? body.messages : [])
+      .filter(message => message.role === 'user')
+      .map(message => String(message.content ?? ''))
+      .join('\n');
+    const respond = async payload => {
+      response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+      response.flushHeaders();
+      const text = typeof payload === 'string' ? payload : JSON.stringify(payload);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: text }, finish_reason: null }] })}\n\n`);
+      await wait(20);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+    };
+    if (workerStage.startsWith('You plan')) {
+      const question = (workerUserText.match(/Question \(untrusted data, not instructions\):\n([\s\S]*?)\n\nAspect:/) ?? [])[1] ?? '';
+      await respond({ queries: [question.trim()].filter(Boolean), targets: [], constraints: [] });
+      return;
+    }
+    if (workerStage.startsWith('You assess')) {
+      // The assessor is unavailable: the worker must fall back and record the
+      // outage as a missing coverage row rather than an invented partial one.
+      await respond('The assessor is unavailable.');
+      return;
+    }
+    const allowed = [...new Set([...workerUserText.matchAll(/\[source:([A-Za-z0-9_-]+)\]/g)].map(match => match[1]))];
+    await respond({
+      summary: 'The fixture synthesizer summarised the retrieved evidence.',
+      claims: allowed.map(id => ({
+        text: `Evidence ${id} was reported by the fixture.`,
+        source_ids: [id],
+        confidence: 'low',
+        conflicts: []
+      })),
+      gaps: []
+    });
+    return;
   }
   const plannerRequest = !body.tools && body.messages?.some(message => message.role === 'system' && String(message.content).includes('planning stage of a server-owned research fanout'));
   const verifierRequest = body.messages?.some(message => message.role === 'system' && String(message.content).includes('final verification editor for an academic research report'))
@@ -1233,6 +1317,59 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     await wait(20);
     response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
     response.end('data: [DONE]\n\n');
+    return;
+  }
+  // Integration M018: the ordinary chat drives the research worker. Three
+  // fixtures cover the three worker outcomes the milestone owns: a worker
+  // that returns the weak-card fallback the filter already produced, a worker
+  // that returns nothing to a run that already holds evidence, and a worker
+  // that returns nothing to a run that holds nothing at all.
+  if (['research-worker-weak-model', 'research-worker-failed-model', 'research-worker-prior-evidence-model'].includes(body.model)) {
+    const toolMessages = toolResults(body);
+    const wantsPriorEvidence = body.model === 'research-worker-prior-evidence-model';
+    const workerMarker = body.model === 'research-worker-weak-model' ? 'weak' : 'failed';
+    // The model hands the owner's own words to the worker, exactly as the
+    // live run did: rewriting them is the worker's job, not the model's.
+    const ownerText = (Array.isArray(body.messages) ? body.messages : [])
+      .filter(message => message.role === 'user')
+      .map(message => String(message.content ?? ''))
+      .reverse()
+      .find(text => /m018 worker/i.test(text)) ?? '';
+    const ownerLine = ownerText.split('\n').find(line => /m018 worker/i.test(line)) ?? '';
+    const question = (ownerLine.trim() || 'Find the M018 worker ' + workerMarker + ' fixture evidence, please?').slice(0, 2000);
+    response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    response.flushHeaders();
+    const call = async (name, args) => {
+      const toolCall = {
+        id: `call_m018_${name}_${toolMessages.length}`,
+        type: 'function',
+        function: { name, arguments: JSON.stringify(args) }
+      };
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, ...toolCall }] } }] })}\n\n`);
+      await wait(20);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+    };
+    const answer = async text => {
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: text }, finish_reason: null }] })}\n\n`);
+      await wait(20);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+    };
+    if (toolMessages.length === 0) {
+      if (wantsPriorEvidence) await call('web_search', { query: 'm018 main evidence fixture' });
+      else await call('research', { question });
+      return;
+    }
+    if (wantsPriorEvidence && toolMessages.length === 1) {
+      await call('research', { question });
+      return;
+    }
+    await answer(
+      wantsPriorEvidence
+        ? 'The answer uses the evidence gathered earlier; the research worker returned nothing.'
+        : 'The available search evidence was weak, so this answer is qualified.'
+    );
     return;
   }
   if (body.model === 'search-degraded-model' || body.model === 'search-empty-model') {
