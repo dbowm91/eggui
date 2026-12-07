@@ -23,7 +23,11 @@ export default defineConfig({
     trace: 'retain-on-failure',
     storageState: './e2e/.auth/state.json'
   },
-  projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
+  projects: [
+    { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
+    // A014: the owner task queue also passes the gate at a second viewport.
+    { name: 'chromium-mobile', use: { ...devices['Pixel 7'] }, testMatch: /tasks\.spec\.ts/ }
+  ],
   webServer: [
     {
       command: 'node web/e2e/mock-provider.mjs',

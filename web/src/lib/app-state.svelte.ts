@@ -2502,6 +2502,12 @@ class AppState {
       document.title = 'Agents · EggUI';
       return;
     }
+    // A014: the work-item queue is its own screen and never selects a
+    // conversation.
+    if (route.name === 'tasks') {
+      document.title = 'Work items · EggUI';
+      return;
+    }
     if (route.name === 'project') {
       const folder = this.folders.find(item => item.id === route.folderId);
       document.title = folder ? `${folder.name} · EggUI` : 'Project · EggUI';

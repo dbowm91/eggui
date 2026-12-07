@@ -11,6 +11,7 @@
     Folder,
     FolderMinus,
     LayoutList,
+    ClipboardList,
     Library,
     LoaderCircle,
     LogOut,
@@ -438,6 +439,15 @@
         onclick={() => { app.closeSidebar(); window.location.hash = '/queue'; }}
       >
         <LayoutList class="icon-sm" aria-hidden="true" /> Owner queue
+      </button>
+      <button
+        class="nav-row"
+        class:is-current={router.route.name === 'tasks'}
+        type="button"
+        aria-current={router.route.name === 'tasks' ? 'page' : undefined}
+        onclick={() => { app.closeSidebar(); window.location.hash = '/tasks'; }}
+      >
+        <ClipboardList class="icon-sm" aria-hidden="true" /> Work items
       </button>
       <button
         class="nav-row"

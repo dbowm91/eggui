@@ -310,6 +310,16 @@ pub struct ApiWaiveTaskItemRequest {
     pub notes: String,
 }
 
+/// A014: the owner verifies a work item from the queue. The actor is the owner
+/// root agent; the store keeps the rule that the assignee never verifies its
+/// own item and that only the parent tree may verify a child's result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ApiVerifyTaskItemRequest {
+    pub root_agent_id: String,
+    pub decision: String,
+    pub notes: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ApiBotCapabilityRequest {
     pub capability: String,
@@ -475,6 +485,7 @@ pub struct ClientApiInlineTypeCatalog {
     pub promote_memory_quarantine_request: ApiPromoteMemoryQuarantineRequest,
     pub reject_memory_quarantine_request: ApiRejectMemoryQuarantineRequest,
     pub waive_task_item_request: ApiWaiveTaskItemRequest,
+    pub verify_task_item_request: ApiVerifyTaskItemRequest,
     pub bot_capability_request: ApiBotCapabilityRequest,
     pub temporary_bot_budget_request: ApiTemporaryBotBudgetRequest,
     pub apply_memory_proposal_request: ApiApplyMemoryProposalRequest,

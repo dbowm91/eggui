@@ -31,6 +31,7 @@ pub mod memory_harness_config;
 mod memory_harness_development;
 mod memory_playbooks;
 mod portable;
+mod work_items;
 pub use agent_delegation_events::AgentDelegationRefusal;
 pub use agent_grants::{
     AGENT_CAPABILITY_DENIED, AGENT_GRANT_DENIED, AGENT_GRANT_INVALID, AgentAuditEntry, AgentGrant,
@@ -75,6 +76,7 @@ pub use portable::{
     PortableMemorySummaryNode, PortablePage, PortableTaskEvent, PortableTaskGroup,
     PortableTaskGroupCost, PortableTaskItem, TaskGroupArchive,
 };
+pub use work_items::OwnerWorkItemRow;
 
 pub const SCHEMA_VERSION: i64 = 67;
 const CHECKPOINT_BYTES: usize = 4096;

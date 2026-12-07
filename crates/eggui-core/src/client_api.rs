@@ -291,6 +291,8 @@ pub struct ClientApiTypeCatalog {
     pub capability_policy_entry: crate::client_api_dtos::CapabilityPolicyEntry,
     pub capability_policy: crate::client_api_dtos::CapabilityPolicy,
     pub set_capability_policy_request: crate::client_api_dtos::SetCapabilityPolicyRequest,
+    pub owner_work_item: crate::client_api_dtos::OwnerWorkItem,
+    pub owner_work_items_response: crate::client_api_dtos::OwnerWorkItemsResponse,
     pub pet_record: crate::client_api_dtos::PetRecord,
     pub conversation_summary: crate::ConversationSummary,
     pub conversation_list_entry: crate::ConversationListEntry,

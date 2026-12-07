@@ -5364,6 +5364,95 @@ pub(crate) async fn owner_queue(
     }
 }
 
+/// A014: the bounded read model over the existing task tables. The queue
+/// never writes; the only actions are the existing item routes.
+#[derive(Deserialize, Default)]
+pub(crate) struct WorkItemsQuery {
+    root_agent_id: Option<String>,
+    state: Option<String>,
+    assignee: Option<String>,
+    group: Option<String>,
+    verification: Option<String>,
+    cursor: Option<String>,
+    limit: Option<usize>,
+}
+
+pub(crate) async fn owner_work_items(
+    State(state): State<AppState>,
+    Query(query): Query<WorkItemsQuery>,
+) -> Response {
+    use eggui_core::client_api_dtos as client_dto;
+    // The queue is scoped to one root subtree. Without a named root the
+    // account's own root is used, so the client never has to know it.
+    let root_id = match query.root_agent_id.filter(|value| !value.trim().is_empty()) {
+        Some(root_id) => root_id,
+        None => match state.store.owner_root_agent().await {
+            Ok(Some(root_id)) => root_id,
+            Ok(None) => {
+                return api_error(
+                    StatusCode::NOT_FOUND,
+                    "no_root_agent",
+                    "This account has no agent tree yet.",
+                );
+            }
+            Err(error) => return agent_error(error),
+        },
+    };
+    match state
+        .store
+        .list_owner_work_items(
+            root_id,
+            query.state,
+            query.assignee,
+            query.group,
+            query.verification,
+            query.cursor,
+            query.limit,
+        )
+        .await
+    {
+        Ok((rows, next_cursor)) => {
+            let items = rows.into_iter().map(owner_work_item).collect();
+            Json(client_dto::OwnerWorkItemsResponse { items, next_cursor }).into_response()
+        }
+        Err(error) => agent_error(error),
+    }
+}
+
+/// The store row and the wire row carry the same fields; the wire type lives
+/// in eggui-core so the generated client matches the route.
+fn owner_work_item(
+    row: eggui_store::OwnerWorkItemRow,
+) -> eggui_core::client_api_dtos::OwnerWorkItem {
+    use eggui_core::client_api_dtos as client_dto;
+    client_dto::OwnerWorkItem {
+        id: row.id,
+        title: row.title,
+        goal_summary: row.goal_summary,
+        group_id: row.group_id,
+        group_name: row.group_name,
+        group_lead_agent_id: row.group_lead_agent_id,
+        group_lead_agent_name: row.group_lead_agent_name,
+        assignee_agent_id: row.assignee_agent_id,
+        assignee_name: row.assignee_name,
+        state: row.state,
+        budget_spent_tokens: row.budget_spent_tokens,
+        budget_remaining_tokens: row.budget_remaining_tokens,
+        deadline_ms: row.deadline_ms,
+        verification: row.verification,
+        result_summary: row.result_summary,
+        result_claim_count: row.result_claim_count,
+        result_artifact_count: row.result_artifact_count,
+        result_evidence_count: row.result_evidence_count,
+        artifact_library_asset_id: row.artifact_library_asset_id,
+        artifact_attachment_id: row.artifact_attachment_id,
+        artifact_coding_artifact_id: row.artifact_coding_artifact_id,
+        open_question_count: row.open_question_count,
+        result_projection: row.result_projection,
+        updated_at_ms: row.updated_at_ms,
+    }
+}
+
 #[derive(Deserialize, Default)]
 pub(crate) struct NotesQuery {
     viewer_agent_id: Option<String>,
@@ -5663,6 +5752,40 @@ pub(crate) async fn waive_task_item(
     Json(input): Json<WaiveRequest>,
 ) -> Response {
     match state.store.waive_task_item(item_id, input.notes).await {
+        Ok(Some(item)) => Json(item).into_response(),
+        Ok(None) => api_error(
+            StatusCode::NOT_FOUND,
+            "item_unknown",
+            eggui_store::ITEM_UNKNOWN,
+        ),
+        Err(error) => agent_error(error),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct VerifyTaskItemRequest {
+    root_agent_id: String,
+    decision: String,
+    #[serde(default)]
+    notes: String,
+}
+
+/// A014: the owner verifies a work item from the queue.
+///
+/// The decision is the store's own verification: the actor must sit in the
+/// same root tree as the item's lead and must not be the assignee. Nothing
+/// here adds a second verification rule; the route only gives the owner
+/// queue a door onto the action that already existed as an agent tool.
+pub(crate) async fn verify_task_item(
+    State(state): State<AppState>,
+    AxumPath(item_id): AxumPath<String>,
+    Json(input): Json<VerifyTaskItemRequest>,
+) -> Response {
+    match state
+        .store
+        .verify_task_item(input.root_agent_id, item_id, input.decision, input.notes)
+        .await
+    {
         Ok(Some(item)) => Json(item).into_response(),
         Ok(None) => api_error(
             StatusCode::NOT_FOUND,

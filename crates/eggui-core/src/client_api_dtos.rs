@@ -4677,3 +4677,41 @@ pub struct SetCapabilityPolicyRequest {
     pub capability: String,
     pub mode: String,
 }
+
+/// A014: one work item in the owner's bounded, subtree-scoped queue. The row
+/// joins the existing task tables; it stores nothing of its own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct OwnerWorkItem {
+    pub id: String,
+    pub title: String,
+    pub goal_summary: String,
+    pub group_id: String,
+    pub group_name: String,
+    pub group_lead_agent_id: String,
+    pub group_lead_agent_name: String,
+    pub assignee_agent_id: Option<String>,
+    pub assignee_name: Option<String>,
+    pub state: String,
+    pub budget_spent_tokens: i64,
+    pub budget_remaining_tokens: i64,
+    pub deadline_ms: Option<i64>,
+    pub verification: String,
+    pub result_summary: Option<String>,
+    pub result_claim_count: i64,
+    pub result_artifact_count: i64,
+    pub result_evidence_count: i64,
+    pub artifact_library_asset_id: Option<String>,
+    pub artifact_attachment_id: Option<String>,
+    pub artifact_coding_artifact_id: Option<String>,
+    pub open_question_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_projection: Option<serde_json::Value>,
+    pub updated_at_ms: i64,
+}
+
+/// A014: one bounded page of the owner's work queue.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct OwnerWorkItemsResponse {
+    pub items: Vec<OwnerWorkItem>,
+    pub next_cursor: Option<String>,
+}

@@ -849,6 +849,8 @@ export interface EggUIClientAPISharedWireTypes {
   owner_lifecycle_action: OwnerLifecycleAction;
   owner_lifecycle_request: OwnerLifecycleRequest;
   owner_queue_item: OwnerQueueItem;
+  owner_work_item: OwnerWorkItem;
+  owner_work_items_response: OwnerWorkItemsResponse;
   page: Page;
   page_asset: PageAsset;
   page_chat_summary: PageChatSummary;
@@ -3098,6 +3100,7 @@ export interface EggUIClientAPIInlineDTOInventory {
   unread_notification_count_response: ApiUnreadNotificationCountResponse;
   update_organization_request: ApiUpdateOrganizationRequest;
   upload_error_payload: ApiUploadErrorPayload;
+  verify_task_item_request: ApiVerifyTaskItemRequest;
   waive_task_item_request: ApiWaiveTaskItemRequest;
   web_search_request: ApiWebSearchRequest;
   web_search_response: ApiWebSearchResponse;
@@ -3731,6 +3734,20 @@ export interface ApiUpdateOrganizationRequest {
  */
 export interface ApiUploadErrorPayload {
   message?: string | null;
+  [k: string]: unknown;
+}
+/**
+ * A014: the owner verifies a work item from the queue. The actor is the owner
+ * root agent; the store keeps the rule that the assignee never verifies its
+ * own item and that only the parent tree may verify a child's result.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "ApiVerifyTaskItemRequest".
+ */
+export interface ApiVerifyTaskItemRequest {
+  decision: string;
+  notes: string;
+  root_agent_id: string;
   [k: string]: unknown;
 }
 /**
@@ -4490,6 +4507,51 @@ export interface OwnerQueueItem {
   scope?: string | null;
   server_id?: string | null;
   title?: string | null;
+  [k: string]: unknown;
+}
+/**
+ * A014: one work item in the owner's bounded, subtree-scoped queue. The row
+ * joins the existing task tables; it stores nothing of its own.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "OwnerWorkItem".
+ */
+export interface OwnerWorkItem {
+  artifact_attachment_id: string | null;
+  artifact_coding_artifact_id: string | null;
+  artifact_library_asset_id: string | null;
+  assignee_agent_id: string | null;
+  assignee_name: string | null;
+  budget_remaining_tokens: number;
+  budget_spent_tokens: number;
+  deadline_ms: number | null;
+  goal_summary: string;
+  group_id: string;
+  group_lead_agent_id: string;
+  group_lead_agent_name: string;
+  group_name: string;
+  id: string;
+  open_question_count: number;
+  result_artifact_count: number;
+  result_claim_count: number;
+  result_evidence_count: number;
+  result_projection?: unknown;
+  result_summary: string | null;
+  state: string;
+  title: string;
+  updated_at_ms: number;
+  verification: string;
+  [k: string]: unknown;
+}
+/**
+ * A014: one bounded page of the owner's work queue.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "OwnerWorkItemsResponse".
+ */
+export interface OwnerWorkItemsResponse {
+  items: OwnerWorkItem[];
+  next_cursor: string | null;
   [k: string]: unknown;
 }
 /**

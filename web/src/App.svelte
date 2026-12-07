@@ -6,6 +6,7 @@
   import AgentsPage from './lib/components/agents/AgentsPage.svelte';
   import GroupBoard from './lib/components/agents/GroupBoard.svelte';
   import OwnerQueue from './lib/components/agents/OwnerQueue.svelte';
+  import WorkItemsPage from './lib/components/tasks/WorkItemsPage.svelte';
   import ConnectionsPage from './lib/components/connections/ConnectionsPage.svelte';
   import SpacePage from './lib/components/space/SpacePage.svelte';
   import CommandPalette from './lib/components/layout/CommandPalette.svelte';
@@ -43,6 +44,8 @@
           ? 'Group board · EggUI'
         : router.route.name === 'queue'
           ? 'Owner queue · EggUI'
+        : router.route.name === 'tasks'
+          ? 'Work items · EggUI'
         : router.route.name === 'agents'
           ? 'Agents · EggUI'
         : projectRoute
@@ -121,6 +124,8 @@
         <GroupBoard groupId={router.route.groupId} />
       {:else if router.route.name === 'queue'}
         <OwnerQueue />
+      {:else if router.route.name === 'tasks'}
+        <WorkItemsPage />
       {:else if router.route.name === 'agents'}
         <AgentsPage agentId={router.route.agentId} />
       {:else if projectRoute}

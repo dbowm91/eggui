@@ -8,6 +8,7 @@ export type Route =
   | { name: 'agents'; agentId: string | null }
   | { name: 'groups'; groupId: string | null }
   | { name: 'queue' }
+  | { name: 'tasks' }
   | { name: 'login' };
 
 function decodeSegment(raw: string): string {
@@ -57,6 +58,8 @@ export function parseHash(hash: string): Route {
     return { name: 'groups', groupId: parts[1] ? decodeSegment(parts[1]) : null };
   }
   if (parts[0] === 'queue') return { name: 'queue' };
+  // A014: the owner's work queue over the agent tree.
+  if (parts[0] === 'tasks') return { name: 'tasks' };
   // H001: the sign-in screen lives outside the app shell.
   if (parts[0] === 'login') return { name: 'login' };
   if (parts[0] === 'connections') return { name: 'connections' };
@@ -102,6 +105,7 @@ export function routePath(route: Route): string {
   if (route.name === 'agents') return route.agentId ? `/agents/${encodeURIComponent(route.agentId)}` : '/agents';
   if (route.name === 'groups') return route.groupId ? `/groups/${encodeURIComponent(route.groupId)}` : '/groups';
   if (route.name === 'queue') return '/queue';
+  if (route.name === 'tasks') return '/tasks';
   if (route.name === 'login') return '/login';
   if (route.name === 'project') return `/project/${encodeURIComponent(route.folderId)}`;
   if (route.name === 'connections') return '/connections';

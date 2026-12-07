@@ -1413,6 +1413,7 @@ fn app(state: AppState) -> Router {
             patch(patch_folder).delete(delete_folder),
         )
         .route("/api/v1/owner-queue", get(agents::owner_queue))
+        .route("/api/v1/work-items", get(agents::owner_work_items))
         .route("/api/v1/agents/teams", get(agents::list_agent_teams))
         .route(
             "/api/v1/agents/{id}/activity",
@@ -1566,6 +1567,12 @@ fn app(state: AppState) -> Router {
         .route(
             "/api/v1/task-items/{id}/waive",
             post(agents::waive_task_item),
+        )
+        // A014: the owner queue verifies through the existing verification
+        // semantics; the route only gives the queue a door onto them.
+        .route(
+            "/api/v1/task-items/{id}/verify",
+            post(agents::verify_task_item),
         )
         .route("/api/v1/bots", get(bots::list_bots).post(bots::create_bot))
         .route(

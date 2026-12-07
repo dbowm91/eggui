@@ -2557,6 +2557,26 @@
       },
       "type": "object"
     },
+    "ApiVerifyTaskItemRequest": {
+      "description": "A014: the owner verifies a work item from the queue. The actor is the owner\nroot agent; the store keeps the rule that the assignee never verifies its\nown item and that only the parent tree may verify a child's result.",
+      "properties": {
+        "decision": {
+          "type": "string"
+        },
+        "notes": {
+          "type": "string"
+        },
+        "root_agent_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "root_agent_id",
+        "decision",
+        "notes"
+      ],
+      "type": "object"
+    },
     "ApiWaiveTaskItemRequest": {
       "properties": {
         "notes": {
@@ -5687,6 +5707,9 @@
         "upload_error_payload": {
           "$ref": "#/$defs/ApiUploadErrorPayload"
         },
+        "verify_task_item_request": {
+          "$ref": "#/$defs/ApiVerifyTaskItemRequest"
+        },
         "waive_task_item_request": {
           "$ref": "#/$defs/ApiWaiveTaskItemRequest"
         },
@@ -5753,6 +5776,7 @@
         "promote_memory_quarantine_request",
         "reject_memory_quarantine_request",
         "waive_task_item_request",
+        "verify_task_item_request",
         "bot_capability_request",
         "temporary_bot_budget_request",
         "apply_memory_proposal_request",
@@ -11293,6 +11317,158 @@
       ],
       "type": "object"
     },
+    "OwnerWorkItem": {
+      "description": "A014: one work item in the owner's bounded, subtree-scoped queue. The row\njoins the existing task tables; it stores nothing of its own.",
+      "properties": {
+        "artifact_attachment_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "artifact_coding_artifact_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "artifact_library_asset_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "assignee_agent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "assignee_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "budget_remaining_tokens": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "budget_spent_tokens": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "deadline_ms": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "goal_summary": {
+          "type": "string"
+        },
+        "group_id": {
+          "type": "string"
+        },
+        "group_lead_agent_id": {
+          "type": "string"
+        },
+        "group_lead_agent_name": {
+          "type": "string"
+        },
+        "group_name": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "open_question_count": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "result_artifact_count": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "result_claim_count": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "result_evidence_count": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "result_projection": true,
+        "result_summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updated_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "verification": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "goal_summary",
+        "group_id",
+        "group_name",
+        "group_lead_agent_id",
+        "group_lead_agent_name",
+        "assignee_agent_id",
+        "assignee_name",
+        "state",
+        "budget_spent_tokens",
+        "budget_remaining_tokens",
+        "deadline_ms",
+        "verification",
+        "result_summary",
+        "result_claim_count",
+        "result_artifact_count",
+        "result_evidence_count",
+        "artifact_library_asset_id",
+        "artifact_attachment_id",
+        "artifact_coding_artifact_id",
+        "open_question_count",
+        "updated_at_ms"
+      ],
+      "type": "object"
+    },
+    "OwnerWorkItemsResponse": {
+      "description": "A014: one bounded page of the owner's work queue.",
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/OwnerWorkItem"
+          },
+          "type": "array"
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "items",
+        "next_cursor"
+      ],
+      "type": "object"
+    },
     "Page": {
       "properties": {
         "archived_at_ms": {
@@ -15680,6 +15856,12 @@
     "owner_queue_item": {
       "$ref": "#/$defs/OwnerQueueItem"
     },
+    "owner_work_item": {
+      "$ref": "#/$defs/OwnerWorkItem"
+    },
+    "owner_work_items_response": {
+      "$ref": "#/$defs/OwnerWorkItemsResponse"
+    },
     "page": {
       "$ref": "#/$defs/Page"
     },
@@ -16218,6 +16400,8 @@
     "capability_policy_entry",
     "capability_policy",
     "set_capability_policy_request",
+    "owner_work_item",
+    "owner_work_items_response",
     "pet_record",
     "conversation_summary",
     "conversation_list_entry",
