@@ -621,6 +621,9 @@ pub(crate) async fn request_invocation_approval(
             eggui_store::BOT_MCP_GLOBAL_DISABLED.into(),
         ));
     }
+    // Bots M029: the policy runs before an approval row exists, so a blocked
+    // capability refuses without writing one.
+    super::policy::enforce_capability_policy(state, bot_id, run_id, tool, arguments).await?;
     let (arguments_json, arguments_hash) = mcp::canonical_arguments(arguments);
     let now = mcp::now_ms();
     state

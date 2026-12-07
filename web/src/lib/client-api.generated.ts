@@ -723,6 +723,8 @@ export interface EggUIClientAPISharedWireTypes {
   bundle_claim: BundleClaim;
   bundle_coverage: BundleCoverage;
   bundle_source: BundleSource;
+  capability_policy: CapabilityPolicy;
+  capability_policy_entry: CapabilityPolicyEntry;
   coding_artifact_kind: CodingArtifactKind;
   coding_artifact_part: CodingArtifactPart;
   coding_delegation_settings: CodingDelegationSettings;
@@ -905,6 +907,7 @@ export interface EggUIClientAPISharedWireTypes {
   scheduled_task_state: ScheduledTaskState;
   scheduled_task_trigger: ScheduledTaskTrigger;
   search_result: SearchResult;
+  set_capability_policy_request: SetCapabilityPolicyRequest;
   task_group_detail: TaskGroupDetail;
   task_group_patch: TaskGroupPatch;
   task_group_record: TaskGroupRecord;
@@ -2253,6 +2256,35 @@ export interface BundleSource {
   role: string;
   title: string;
   url: string;
+  [k: string]: unknown;
+}
+/**
+ * M029: the whole policy of one bot.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "CapabilityPolicy".
+ */
+export interface CapabilityPolicy {
+  bot_id: string;
+  capabilities: CapabilityPolicyEntry[];
+  [k: string]: unknown;
+}
+/**
+ * M029: one capability row in a bot's policy. "mode" is the owner's
+ * decision for that capability; "allow_available" says whether the owner
+ * may choose "allow" for it at all.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "CapabilityPolicyEntry".
+ */
+export interface CapabilityPolicyEntry {
+  allow_available: boolean;
+  allow_disabled_reason?: string | null;
+  capability: string;
+  capability_class: string;
+  granted: boolean;
+  mode: string;
+  updated_at_ms?: number | null;
   [k: string]: unknown;
 }
 /**
@@ -5146,6 +5178,17 @@ export interface SearchResult {
   message_id: string;
   role: string;
   snippet: string;
+  [k: string]: unknown;
+}
+/**
+ * M029: the payload of a policy mode change.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "SetCapabilityPolicyRequest".
+ */
+export interface SetCapabilityPolicyRequest {
+  capability: string;
+  mode: string;
   [k: string]: unknown;
 }
 /**

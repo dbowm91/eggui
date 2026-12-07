@@ -1594,6 +1594,10 @@ fn app(state: AppState) -> Router {
         .route("/api/v1/bots/{id}/autonomy", post(bots::mcp::set_autonomy))
         .route("/api/v1/bots/{id}/mcp-grants", post(bots::mcp::grant_tool))
         .route(
+            "/api/v1/bots/{id}/capability-policy",
+            get(bots::policy::capability_policy).patch(bots::policy::set_capability_policy),
+        )
+        .route(
             "/api/v1/bots/{id}/mcp-grants/{grant_id}",
             delete(bots::mcp::revoke_tool),
         )
@@ -15668,20 +15672,28 @@ async fn handle_mcp_tool(
                 ));
             }
             Err(error) => {
-                let _ = state
-                    .store
-                    .record_bot_mcp_audit(eggui_store::BotMcpAuditRequest {
-                        bot_id,
-                        server_id: Some(tool.server_id.clone()),
-                        tool_name: tool.tool_name.clone(),
-                        arguments_hash: Some(arguments_hash),
-                        run_id: Some(run.id.clone()),
-                        decision: "denied".into(),
-                        reason: "approval_request_rejected".into(),
-                        now_ms: mcp::now_ms(),
-                    })
-                    .await;
-                let (code, message) = if error.0 == eggui_store::BOT_MCP_GRANT_INVALID {
+                // A blocked capability already wrote its own denial audit.
+                if error.0 != crate::bots::policy::CAPABILITY_BLOCKED {
+                    let _ = state
+                        .store
+                        .record_bot_mcp_audit(eggui_store::BotMcpAuditRequest {
+                            bot_id,
+                            server_id: Some(tool.server_id.clone()),
+                            tool_name: tool.tool_name.clone(),
+                            arguments_hash: Some(arguments_hash),
+                            run_id: Some(run.id.clone()),
+                            decision: "denied".into(),
+                            reason: "approval_request_rejected".into(),
+                            now_ms: mcp::now_ms(),
+                        })
+                        .await;
+                }
+                let (code, message) = if error.0 == crate::bots::policy::CAPABILITY_BLOCKED {
+                    (
+                        "capability_blocked",
+                        "This capability is blocked by the bot's capability policy.",
+                    )
+                } else if error.0 == eggui_store::BOT_MCP_GRANT_INVALID {
                     (
                         "mcp_not_approved",
                         "This bot's MCP grant or capability state changed; the call was denied.",

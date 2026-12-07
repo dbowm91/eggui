@@ -182,6 +182,8 @@ import type {
   BotMcpAudit,
   BotMcpCapabilities,
   BotMcpExecution,
+  CapabilityPolicy,
+  CapabilityPolicyEntry,
   BotUsageDay,
   ResearchAudit,
   ResearchPaperExport,
@@ -1126,6 +1128,20 @@ export async function approveBotMcpApproval(id: string, approvalId: string): Pro
 }
 export async function denyBotMcpApproval(id: string, approvalId: string): Promise<{ status: string }> {
   return request('/api/v1/bots/' + encodeURIComponent(id) + '/mcp-approvals/' + encodeURIComponent(approvalId) + '/deny', { method: 'POST' });
+}
+/** Bots M029: the per-bot capability policy (allow / ask / block). */
+export async function botCapabilityPolicy(id: string): Promise<CapabilityPolicy> {
+  return request('/api/v1/bots/' + encodeURIComponent(id) + '/capability-policy');
+}
+export async function setBotCapabilityPolicy(
+  id: string,
+  capability: string,
+  mode: CapabilityPolicyEntry['mode']
+): Promise<CapabilityPolicy> {
+  return request('/api/v1/bots/' + encodeURIComponent(id) + '/capability-policy', {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ capability, mode })
+  });
 }
 
 export async function mcpList(): Promise<McpPayload> { return request('/api/v1/mcp'); }

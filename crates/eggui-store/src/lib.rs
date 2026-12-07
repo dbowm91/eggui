@@ -76,7 +76,7 @@ pub use portable::{
     PortableTaskGroupCost, PortableTaskItem, TaskGroupArchive,
 };
 
-pub const SCHEMA_VERSION: i64 = 66;
+pub const SCHEMA_VERSION: i64 = 67;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -16420,6 +16420,11 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
                 }
             }
             migrated = 66;
+        }
+        if migrated == 66 {
+            transaction
+                .execute_batch(include_str!("../migrations/0067_bot_capability_policy.sql"))?;
+            migrated = 67;
         }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(

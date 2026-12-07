@@ -29,6 +29,7 @@ pub(crate) mod dream;
 pub(crate) mod mcp;
 pub(crate) mod memory_harness;
 pub(crate) mod memory_harness_development;
+pub(crate) mod policy;
 pub(crate) mod program;
 pub(crate) mod program_run;
 pub(crate) mod summary_model;

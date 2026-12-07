@@ -6,6 +6,8 @@
     type BotCapabilitySummary, type BotMcpAvailableTool, type BotMcpCapabilities, type BotMcpExecution, type BotMcpToolGrant, type BotRecord
   } from '../../api';
   import Button from '../ui/Button.svelte';
+  import BotCapabilityPolicyPanel from './BotCapabilityPolicyPanel.svelte';
+  import type { ExistingCapability } from '../../bot-capability-policy';
 
   export let bot: BotRecord;
   let state: BotMcpCapabilities | null = null;
@@ -27,6 +29,15 @@
     !(state?.grants ?? []).some(grant => grant.server_id === tool.server_id
       && grant.tool_name === tool.tool_name && grant.metadata_hash === tool.metadata_hash)
   );
+
+  // Bots M029: the capability policy lists the same MCP tools, so the parent
+  // hands the panel the capabilities it has already loaded.
+  $: policyCapabilities = (state?.available_tools ?? []).map(tool => ({
+    capability: 'mcp_tool:' + tool.server_id + ':' + tool.tool_name,
+    capability_class: 'third_leg',
+    granted: (state?.grants ?? []).some(grant => grant.server_id === tool.server_id
+      && grant.tool_name === tool.tool_name && grant.revoked_at_ms == null)
+  })) as ExistingCapability[];
 
   async function refresh() {
     loading = true;
@@ -182,6 +193,8 @@
         </ul>
       {:else}<p class="hint">No MCP tools are granted to this bot.</p>{/if}
     </div>
+
+    <BotCapabilityPolicyPanel botId={bot.id} capabilities={policyCapabilities} />
 
     <div class="subsection">
       <h5>Pending owner approvals ({state.pending_approvals.length})</h5>

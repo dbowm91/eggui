@@ -5429,6 +5429,66 @@
       ],
       "type": "object"
     },
+    "CapabilityPolicy": {
+      "description": "M029: the whole policy of one bot.",
+      "properties": {
+        "bot_id": {
+          "type": "string"
+        },
+        "capabilities": {
+          "items": {
+            "$ref": "#/$defs/CapabilityPolicyEntry"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "bot_id",
+        "capabilities"
+      ],
+      "type": "object"
+    },
+    "CapabilityPolicyEntry": {
+      "description": "M029: one capability row in a bot's policy. \"mode\" is the owner's\ndecision for that capability; \"allow_available\" says whether the owner\nmay choose \"allow\" for it at all.",
+      "properties": {
+        "allow_available": {
+          "type": "boolean"
+        },
+        "allow_disabled_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "capability": {
+          "type": "string"
+        },
+        "capability_class": {
+          "type": "string"
+        },
+        "granted": {
+          "type": "boolean"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "updated_at_ms": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "capability",
+        "capability_class",
+        "granted",
+        "mode",
+        "allow_available"
+      ],
+      "type": "object"
+    },
     "ClientApiInlineTypeCatalog": {
       "description": "Schema root for every anonymous wire shape present in api.ts.",
       "properties": {
@@ -13892,6 +13952,22 @@
       ],
       "type": "object"
     },
+    "SetCapabilityPolicyRequest": {
+      "description": "M029: the payload of a policy mode change.",
+      "properties": {
+        "capability": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "capability",
+        "mode"
+      ],
+      "type": "object"
+    },
     "TaskGroupDetail": {
       "properties": {
         "events": {
@@ -15226,6 +15302,12 @@
     "bundle_source": {
       "$ref": "#/$defs/BundleSource"
     },
+    "capability_policy": {
+      "$ref": "#/$defs/CapabilityPolicy"
+    },
+    "capability_policy_entry": {
+      "$ref": "#/$defs/CapabilityPolicyEntry"
+    },
     "coding_artifact_kind": {
       "$ref": "#/$defs/CodingArtifactKind"
     },
@@ -15772,6 +15854,9 @@
     "search_result": {
       "$ref": "#/$defs/SearchResult"
     },
+    "set_capability_policy_request": {
+      "$ref": "#/$defs/SetCapabilityPolicyRequest"
+    },
     "task_group_detail": {
       "$ref": "#/$defs/TaskGroupDetail"
     },
@@ -16130,6 +16215,9 @@
     "login_request",
     "password_change_request",
     "logout_response",
+    "capability_policy_entry",
+    "capability_policy",
+    "set_capability_policy_request",
     "pet_record",
     "conversation_summary",
     "conversation_list_entry",

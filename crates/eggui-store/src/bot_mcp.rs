@@ -92,6 +92,146 @@ struct AuditInsert<'a> {
 }
 
 impl Store {
+    /// Lists explicit capability policy overrides for one bot. Missing rows are
+    /// intentionally not materialized so upgrades preserve the old behavior.
+    pub async fn list_bot_capability_policy(
+        &self,
+        bot_id: String,
+    ) -> Result<Vec<(String, String, i64)>, StoreError> {
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT capability, mode, updated_at_ms FROM bot_capability_policy WHERE bot_id=?1 ORDER BY capability",
+            )?;
+            statement
+                .query_map([bot_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Returns the effective policy mode. The grant bit is supplied by the
+    /// caller because policy can never create a grant.
+    pub async fn get_bot_capability_policy_mode(
+        &self,
+        bot_id: String,
+        capability: String,
+        granted: bool,
+    ) -> Result<String, StoreError> {
+        if !granted {
+            return Ok("block".into());
+        }
+        self.call(move |connection| {
+            let table_exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='bot_capability_policy')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !table_exists {
+                return Ok(if granted { "ask" } else { "block" }.into());
+            }
+            let mode: Option<String> = connection
+                .query_row(
+                    "SELECT mode FROM bot_capability_policy WHERE bot_id=?1 AND capability=?2",
+                    params![bot_id, capability],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(mode.unwrap_or_else(|| if granted { "ask" } else { "block" }.into()))
+        })
+        .await
+    }
+
+    /// Writes a mode and, when blocking, invalidates its pending MCP approvals
+    /// in the same immediate transaction.
+    pub async fn set_bot_capability_policy_mode(
+        &self,
+        bot_id: String,
+        capability: String,
+        mode: String,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        if !["allow", "ask", "block"].contains(&mode.as_str()) {
+            return Err(StoreError("Invalid bot capability policy mode.".into()));
+        }
+        if capability.is_empty() || capability.len() > 256 {
+            return Err(StoreError(
+                "Invalid bot capability policy capability.".into(),
+            ));
+        }
+        self.call(move |connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let bot_exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bots WHERE id=?1)",
+                [&bot_id],
+                |row| row.get(0),
+            )?;
+            if !bot_exists {
+                return Err(StoreError(BOT_NOT_FOUND.into()));
+            }
+            tx.execute(
+                "INSERT INTO bot_capability_policy(bot_id,capability,mode,updated_at_ms) VALUES(?1,?2,?3,?4) ON CONFLICT(bot_id,capability) DO UPDATE SET mode=excluded.mode,updated_at_ms=excluded.updated_at_ms",
+                params![bot_id, capability, mode, now_ms],
+            )?;
+            if mode == "block" {
+                if capability == "mcp.invoke" {
+                    revoke_pending_tx(
+                        &tx,
+                        Some(&bot_id),
+                        None,
+                        None,
+                        now_ms,
+                        "capability_policy_blocked",
+                    )?;
+                } else if let Some((server_id, tool_name)) = policy_mcp_tool_parts(&capability) {
+                    revoke_pending_tx(
+                        &tx,
+                        Some(&bot_id),
+                        Some(server_id),
+                        Some(tool_name),
+                        now_ms,
+                        "capability_policy_blocked",
+                    )?;
+                }
+            }
+            let (server_id, tool_name) = policy_mcp_tool_parts(&capability)
+                .map(|(server, tool)| (Some(server), tool))
+                .unwrap_or((None, capability.as_str()));
+            let reason = format!("policy_changed;capability={capability};mode={mode}");
+            insert_audit(
+                &tx,
+                AuditInsert {
+                    bot_id: &bot_id,
+                    server_id,
+                    tool_name,
+                    arguments_hash: None,
+                    run_id: None,
+                    approval_id: None,
+                    decision: "allowed",
+                    reason: &reason,
+                    now_ms,
+                },
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Adds mode/capability context to the existing hash-only MCP audit record.
+    pub async fn record_bot_capability_policy_audit(
+        &self,
+        mut request: BotMcpAuditRequest,
+        capability: String,
+        mode: String,
+    ) -> Result<(), StoreError> {
+        request.reason = format!(
+            "policy_capability={capability};mode={mode};{}",
+            request.reason
+        );
+        self.record_bot_mcp_audit(request).await
+    }
+
     pub async fn bot_capabilities_paused(&self, bot_id: String) -> Result<bool, StoreError> {
         self.call(move |connection| {
             connection
@@ -574,6 +714,12 @@ impl Store {
     }
 }
 
+fn policy_mcp_tool_parts(capability: &str) -> Option<(&str, &str)> {
+    let value = capability.strip_prefix("mcp_tool:")?;
+    let (server_id, tool_name) = value.split_once(':')?;
+    (!server_id.is_empty() && !tool_name.is_empty()).then_some((server_id, tool_name))
+}
+
 fn validate_hash(value: &str) -> Result<(), StoreError> {
     if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(StoreError(BOT_MCP_APPROVAL_INVALID.into()));
@@ -701,6 +847,322 @@ fn row_audit(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotMcpAuditRecord> {
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    async fn create_capability_policy_table(store: &Store) {
+        store.call(|connection| {
+            connection.execute_batch("CREATE TABLE IF NOT EXISTS bot_capability_policy (bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE, capability TEXT NOT NULL, mode TEXT NOT NULL CHECK(mode IN ('allow','ask','block')), updated_at_ms INTEGER NOT NULL, UNIQUE(bot_id,capability)); CREATE INDEX IF NOT EXISTS bot_capability_policy_bot_id ON bot_capability_policy(bot_id);")?;
+            Ok(())
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn capability_policy_absent_rows_keep_legacy_defaults_for_existing_bots() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("store.sqlite3"))
+            .await
+            .unwrap();
+        let bot_id = store
+            .create_bot(Some("Legacy bot".into()))
+            .await
+            .unwrap()
+            .id;
+        create_capability_policy_table(&store).await;
+        assert_eq!(
+            store
+                .get_bot_capability_policy_mode(bot_id.clone(), "mcp.invoke".into(), true)
+                .await
+                .unwrap(),
+            "ask"
+        );
+        assert_eq!(
+            store
+                .get_bot_capability_policy_mode(bot_id.clone(), "mcp.invoke".into(), false)
+                .await
+                .unwrap(),
+            "block"
+        );
+        for mode in ["allow", "ask", "block"] {
+            store
+                .set_bot_capability_policy_mode(
+                    bot_id.clone(),
+                    "mcp.invoke".into(),
+                    mode.into(),
+                    10,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                store
+                    .get_bot_capability_policy_mode(bot_id.clone(), "mcp.invoke".into(), false)
+                    .await
+                    .unwrap(),
+                "block"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn capability_policy_round_trip_and_block_invalidate_pending_approval() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("store.sqlite3"))
+            .await
+            .unwrap();
+        let bot_id = store
+            .create_bot(Some("Policy bot".into()))
+            .await
+            .unwrap()
+            .id;
+        create_capability_policy_table(&store).await;
+        let metadata_hash = "d".repeat(64);
+        store
+            .observe_mcp_tool("server".into(), "write".into(), metadata_hash.clone(), 1)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .approve_mcp_tool("server".into(), "write".into(), metadata_hash.clone(), 2)
+                .await
+                .unwrap()
+        );
+        store
+            .grant_bot_mcp_tool(
+                bot_id.clone(),
+                "server".into(),
+                "write".into(),
+                metadata_hash.clone(),
+                3,
+            )
+            .await
+            .unwrap();
+        let arguments_json = r#"{"secret":"never put arguments in audit"}"#.to_owned();
+        let arguments_hash = format!("{:x}", Sha256::digest(arguments_json.as_bytes()));
+        store
+            .request_bot_mcp_approval(BotMcpApprovalRequest {
+                bot_id: bot_id.clone(),
+                server_id: "server".into(),
+                tool_name: "write".into(),
+                metadata_hash,
+                arguments_json,
+                arguments_hash: arguments_hash.clone(),
+                run_id: "run-pending".into(),
+                now_ms: 10,
+                expires_at_ms: 10_000,
+            })
+            .await
+            .unwrap();
+        store
+            .set_bot_capability_policy_mode(
+                bot_id.clone(),
+                "mcp_tool:server:write".into(),
+                "allow".into(),
+                11,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_bot_capability_policy_mode(
+                    bot_id.clone(),
+                    "mcp_tool:server:write".into(),
+                    true
+                )
+                .await
+                .unwrap(),
+            "allow"
+        );
+        assert_eq!(
+            store
+                .list_bot_capability_policy(bot_id.clone())
+                .await
+                .unwrap(),
+            vec![("mcp_tool:server:write".into(), "allow".into(), 11)]
+        );
+        store
+            .set_bot_capability_policy_mode(
+                bot_id.clone(),
+                "mcp_tool:server:write".into(),
+                "block".into(),
+                12,
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .list_bot_mcp_approvals(bot_id.clone(), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let audit = store.list_bot_mcp_audit(bot_id, 20).await.unwrap();
+        assert!(audit.iter().any(|row| row.decision == "revoked"
+            && row.run_id.as_deref() == Some("run-pending")
+            && row.arguments_hash.as_deref() == Some(arguments_hash.as_str())));
+        assert!(
+            !serde_json::to_string(&audit)
+                .unwrap()
+                .contains("never put arguments in audit")
+        );
+    }
+
+    #[tokio::test]
+    async fn capability_policy_audit_failure_rolls_back_mode_and_approval_invalidation() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("store.sqlite3"))
+            .await
+            .unwrap();
+        let bot_id = store
+            .create_bot(Some("Atomic policy bot".into()))
+            .await
+            .unwrap()
+            .id;
+        create_capability_policy_table(&store).await;
+        let metadata_hash = "e".repeat(64);
+        store
+            .observe_mcp_tool("server".into(), "write".into(), metadata_hash.clone(), 1)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .approve_mcp_tool("server".into(), "write".into(), metadata_hash.clone(), 2)
+                .await
+                .unwrap()
+        );
+        store
+            .grant_bot_mcp_tool(
+                bot_id.clone(),
+                "server".into(),
+                "write".into(),
+                metadata_hash.clone(),
+                3,
+            )
+            .await
+            .unwrap();
+        let arguments_json = "{}".to_owned();
+        let arguments_hash = format!("{:x}", Sha256::digest(arguments_json.as_bytes()));
+        store
+            .request_bot_mcp_approval(BotMcpApprovalRequest {
+                bot_id: bot_id.clone(),
+                server_id: "server".into(),
+                tool_name: "write".into(),
+                metadata_hash,
+                arguments_json,
+                arguments_hash,
+                run_id: "run-atomic".into(),
+                now_ms: 10,
+                expires_at_ms: 10_000,
+            })
+            .await
+            .unwrap();
+        store.call(|connection| {
+            connection.execute_batch("CREATE TRIGGER reject_policy_audit BEFORE INSERT ON bot_mcp_audit WHEN NEW.reason LIKE 'policy_changed;%' BEGIN SELECT RAISE(ABORT, 'injected policy audit failure'); END;")?;
+            Ok(())
+        }).await.unwrap();
+        assert!(
+            store
+                .set_bot_capability_policy_mode(
+                    bot_id.clone(),
+                    "mcp_tool:server:write".into(),
+                    "block".into(),
+                    11
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .get_bot_capability_policy_mode(
+                    bot_id.clone(),
+                    "mcp_tool:server:write".into(),
+                    true
+                )
+                .await
+                .unwrap(),
+            "ask"
+        );
+        assert_eq!(
+            store
+                .list_bot_mcp_approvals(bot_id, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn capability_policy_audit_records_changes_denials_skips_and_only_argument_hashes() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("store.sqlite3"))
+            .await
+            .unwrap();
+        let bot_id = store
+            .create_bot(Some("Policy audit bot".into()))
+            .await
+            .unwrap()
+            .id;
+        create_capability_policy_table(&store).await;
+        store
+            .set_bot_capability_policy_mode(
+                bot_id.clone(),
+                "mcp_tool:server:write".into(),
+                "allow".into(),
+                1,
+            )
+            .await
+            .unwrap();
+        let raw_arguments = "private-argument-value";
+        let argument_hash = format!("{:x}", Sha256::digest(raw_arguments.as_bytes()));
+        for (decision, reason, run_id, mode) in [
+            ("denied", "capability_blocked", "run-blocked", "block"),
+            ("allowed", "approval_card_skipped", "run-skipped", "allow"),
+        ] {
+            store
+                .record_bot_capability_policy_audit(
+                    BotMcpAuditRequest {
+                        bot_id: bot_id.clone(),
+                        server_id: Some("server".into()),
+                        tool_name: "write".into(),
+                        arguments_hash: Some(argument_hash.clone()),
+                        run_id: Some(run_id.into()),
+                        decision: decision.into(),
+                        reason: reason.into(),
+                        now_ms: 2,
+                    },
+                    "mcp_tool:server:write".into(),
+                    mode.into(),
+                )
+                .await
+                .unwrap();
+        }
+        let audit = store.list_bot_mcp_audit(bot_id.clone(), 20).await.unwrap();
+        assert!(
+            audit
+                .iter()
+                .any(|row| row.reason.contains("policy_changed")
+                    && row.reason.contains("mode=allow"))
+        );
+        for row in audit.iter().filter(|row| row.run_id.is_some()) {
+            assert_eq!(row.bot_id, bot_id);
+            assert_eq!(row.capability, "mcp.invoke");
+            assert!(
+                row.reason
+                    .contains("policy_capability=mcp_tool:server:write")
+            );
+            assert!(row.reason.contains("mode="));
+            assert_eq!(row.arguments_hash.as_deref(), Some(argument_hash.as_str()));
+        }
+        assert!(audit.iter().any(|row| row.run_id.as_deref() == Some("run-blocked") && row.decision == "denied"));
+        assert!(
+            audit.iter().any(
+                |row| row.run_id.as_deref() == Some("run-skipped") && row.decision == "allowed"
+            )
+        );
+        assert!(
+            !serde_json::to_string(&audit)
+                .unwrap()
+                .contains(raw_arguments)
+        );
+    }
 
     #[tokio::test]
     async fn expired_approvals_are_scrubbed_before_pending_limit() {

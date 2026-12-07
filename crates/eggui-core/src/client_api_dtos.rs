@@ -4647,3 +4647,33 @@ pub struct PasswordChangeRequest {
 pub struct LogoutResponse {
     pub revoked: bool,
 }
+
+/// M029: one capability row in a bot's policy. "mode" is the owner's
+/// decision for that capability; "allow_available" says whether the owner
+/// may choose "allow" for it at all.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CapabilityPolicyEntry {
+    pub capability: String,
+    pub capability_class: String,
+    pub granted: bool,
+    pub mode: String,
+    pub allow_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_disabled_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
+}
+
+/// M029: the whole policy of one bot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CapabilityPolicy {
+    pub bot_id: String,
+    pub capabilities: Vec<CapabilityPolicyEntry>,
+}
+
+/// M029: the payload of a policy mode change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SetCapabilityPolicyRequest {
+    pub capability: String,
+    pub mode: String,
+}
