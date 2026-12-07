@@ -22,6 +22,15 @@ The private SQLite database is `eggui.sqlite3` under `$EGGUI_DATA_DIR`, `$XDG_DA
 
 The listener accepts only loopback socket addresses. Every request must carry the exact Host authority of that listener. State-changing methods additionally require the matching same-origin HTTP Origin; requests with bodies require `application/json`. CORS is not enabled. CSP permits only same-origin scripts/styles/connections, disallows objects, and keeps `frame-ancestors 'none'`; when plugins are configured it allows exactly one loopback frame origin (see below). Provider key values stay in the server environment and are never returned to the browser.
 
+
+## Hosted deployment boundary
+
+At startup the server takes an exclusive lock for its data directory before opening the control database; a second process using the same directory exits. The [systemd](../deploy/systemd/eggui.service) and [launchd](../deploy/launchd/io.eggui.server.plist) examples supervise the loopback listener and pass explicit data/config paths.
+
+A future hosted topology places a TLS-terminating reverse proxy in front of EggUI; the proxy owns TLS/certificates and forwards plain HTTP over a private interface. The binary in this tree still binds loopback only and validates Host/Origin against its listener. It has no --public-url or --trust-proxy option and does not honor forwarded headers, so the public-URL/trusted-proxy model is not yet implemented and the proxy snippets are not a supported public-access path.
+
+GET /api/v1/healthz is the current health endpoint. There is no GET /api/v1/readyz readiness endpoint in this binary. These limits do not change the supported local-loopback installation. See [hosting deployment](../docs/hosting-deployment.md) for the deployment status and operator steps.
+
 ## Coding runtime boundary
 
 Coding does not run in this process. The router exposes four metadata routes —

@@ -149,3 +149,12 @@ eggui doctor
 ```
 
 The doctor checks directory permissions, embedded web assets, SQLite integrity, attachment files, provider configuration, required environment variables, memory index consistency, and the Eggsearch endpoint configuration. It does not make network requests or modify data. A new installation with no database or provider connection is healthy.
+
+
+## Supervised hosting and remote-access status
+
+EggUI now acquires an exclusive lock for each data directory before opening its stores, so a second server using the same directory exits rather than sharing schedulers or databases. This is implemented in the binary. The service examples in [hosting deployment](hosting-deployment.md) supervise a loopback listener; they do not make the current build suitable for Internet exposure.
+
+Hosted deployments are intended to put a TLS-terminating reverse proxy in front of EggUI, with the proxy owning certificates and forwarding to the app over private HTTP. The current binary still accepts only loopback binds, does not accept --public-url or --trust-proxy, and does not trust forwarded headers. The planned public-URL/trusted-proxy contract is not yet implemented. Keep the existing local usage above unchanged.
+
+GET /api/v1/healthz is available for health/liveness; GET /api/v1/readyz is not implemented, so there is no readiness endpoint yet. The example service units are deploy/systemd/eggui.service and deploy/launchd/io.eggui.server.plist; use them only for loopback supervision with this binary.

@@ -1,0 +1,24 @@
+[Unit]
+Description=EggUI server (loopback)
+After=network.target
+
+[Service]
+Type=simple
+User=eggui
+Group=eggui
+WorkingDirectory=/var/lib/eggui/data
+EnvironmentFile=/etc/eggui/eggui.env
+ExecStart=/usr/local/bin/eggui serve --bind 127.0.0.1:4173 --data-dir /var/lib/eggui/data --config-dir /var/lib/eggui/config
+Restart=always
+RestartSec=5s
+TimeoutStopSec=30s
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/eggui
+
+[Install]
+WantedBy=multi-user.target

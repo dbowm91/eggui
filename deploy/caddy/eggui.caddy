@@ -1,0 +1,19 @@
+# Replace the example hostname with a DNS name pointed at this proxy.
+# Caddy terminates HTTPS and manages its certificate separately from EggUI.
+http://eggui.example.com {
+    redir https://eggui.example.com{uri} permanent
+}
+
+https://eggui.example.com {
+    reverse_proxy 127.0.0.1:4173 {
+        header_up Host {http.request.host}
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Forwarded-Host {http.request.host}
+        header_up X-Forwarded-For {http.request.remote.host}
+        # reverse_proxy handles WebSocket upgrades; this flushes SSE promptly.
+        flush_interval -1
+        transport http {
+            read_timeout 1h
+        }
+    }
+}
