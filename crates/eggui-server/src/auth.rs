@@ -251,11 +251,12 @@ pub async fn require_session(
     }
     let method = request.method().as_str().to_owned();
     let Some(policy) = crate::permissions::policy_for(&method, &path) else {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "This route has no authorization policy.",
-        );
+        // A path with no declared policy is not a production route. The gate
+        // answers it like the router does, with the not-found fallback, so a
+        // traversal attempt reads as a missing route rather than as a
+        // forbidden one. `permissions::every_production_route_has_a_declared_policy`
+        // keeps every real route covered by a policy.
+        return next.run(request).await;
     };
     if policy == crate::permissions::Policy::Public {
         return next.run(request).await;
@@ -1111,6 +1112,28 @@ mod tests {
             .unwrap();
         assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
         assert_eq!(body_json(blocked).await["code"], "password_change_required");
+    }
+
+    #[tokio::test]
+    async fn a_path_without_a_declared_policy_is_a_missing_route_not_a_forbidden_one() {
+        let (state, store, _directory) = state().await;
+        bootstrap(&store).await.unwrap();
+        let router = router(state);
+        // H003: a path with no declared policy is not a production route, so
+        // the gate must answer it with the not-found fallback instead of a
+        // forbidden answer. A traversal attempt is a missing route.
+        for path in ["/api/etc/passwd", "/api/v1/no-such-route"] {
+            let response = router
+                .clone()
+                .oneshot(request("GET", path, None, None))
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "{path} must read as a missing route"
+            );
+        }
     }
 
     #[tokio::test]
