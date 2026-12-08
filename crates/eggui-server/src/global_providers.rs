@@ -462,12 +462,9 @@ pub async fn granted_picker_connections(state: &AppState) -> Vec<serde_json::Val
     };
     let mut result = Vec::new();
     for provider in providers {
-        if resolve_global_connection(state, &provider.id)
-            .await
-            .is_err()
-        {
+        let Ok(connection) = resolve_global_connection(state, &provider.id).await else {
             continue;
-        }
+        };
         let Ok(models) = manager.models(&provider.id).await else {
             continue;
         };
@@ -479,7 +476,7 @@ pub async fn granted_picker_connections(state: &AppState) -> Vec<serde_json::Val
             "name":format!("Server · {}",provider.name),
             "base_url":"",
             "models_url":null,
-            "authentication_configured":true,
+            "authentication_configured": (connection.api_key.is_some() || connection.api_key_env.is_some()),
             "send_opencode_session":false,
             "provider_origin":"global",
         }));

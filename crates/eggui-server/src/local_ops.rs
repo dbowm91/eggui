@@ -170,6 +170,20 @@ pub fn backup(data_dir: &Path, archive_path: &Path) -> Result<(), String> {
                 &mut sequence,
             )?;
         }
+        let global_provider_secrets = data_dir.join("global-providers.toml");
+        if path_exists(&global_provider_secrets)? {
+            if control_database.is_none() {
+                return Err("Global provider secrets require a control database.".into());
+            }
+            require_regular_file(&global_provider_secrets, "Global provider secrets file")?;
+            add_archive_file(
+                &global_provider_secrets,
+                "global-providers.toml",
+                &scratch,
+                &mut payloads,
+                &mut sequence,
+            )?;
+        }
         if control_database.is_none() && account_roots.is_empty() && legacy_schema.is_none() {
             return Err(format!(
                 "Conversation database was not found at {}.",
@@ -1078,6 +1092,7 @@ pub fn doctor_with_hosting(
     } else {
         println!("ok  no provider configuration; add connections in the UI");
     }
+    doctor_global_provider_secrets(data_dir, &mut failures);
     let endpoint = std::env::var("EGGUI_EGGSEARCH_URL").ok();
     if endpoint.as_deref().is_some_and(crate::is_disabled_endpoint) {
         println!("ok  optional Eggsearch integration is disabled");
@@ -1104,6 +1119,132 @@ pub fn doctor_with_hosting(
             .collect::<Vec<_>>()
             .join("; ");
         Err(format!("EggUI doctor found problems: {details}"))
+    }
+}
+
+#[derive(Deserialize)]
+struct DoctorGlobalProviderCatalog {
+    #[serde(default = "default_global_provider_catalog_version")]
+    version: u32,
+    #[serde(default)]
+    connections: Vec<eggui_integrations::catalog::ProviderConnection>,
+}
+
+fn default_global_provider_catalog_version() -> u32 {
+    1
+}
+
+/// Verify that enabled global-provider metadata has a matching private
+/// credential entry. Never print credential values; environment variable names
+/// are safe to identify because they are configuration keys, not secrets.
+fn doctor_global_provider_secrets(data_dir: &Path, failures: &mut Vec<String>) {
+    let control_path = data_dir.join("control.sqlite3");
+    let secrets_path = data_dir.join("global-providers.toml");
+    let control_exists = match path_exists(&control_path) {
+        Ok(exists) => exists,
+        Err(error) => {
+            failures.push(format!(
+                "global provider metadata could not be checked: {error}"
+            ));
+            return;
+        }
+    };
+    let secrets_exist = match path_exists(&secrets_path) {
+        Ok(exists) => exists,
+        Err(error) => {
+            failures.push(format!(
+                "global provider secrets could not be checked: {error}"
+            ));
+            return;
+        }
+    };
+    if !control_exists {
+        if secrets_exist {
+            failures.push("global-providers.toml exists without control.sqlite3; remedy: restore the matching private control database or remove the orphaned secrets file.".into());
+        }
+        return;
+    }
+    let connection = match Connection::open_with_flags(
+        &control_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) {
+        Ok(connection) => connection,
+        Err(_) => {
+            failures.push("global provider metadata could not be read; remedy: restore control.sqlite3 and rerun doctor.".into());
+            return;
+        }
+    };
+    if !table_exists(&connection, "global_providers") {
+        if secrets_exist {
+            failures.push("global-providers.toml exists but the control database has no global provider table; remedy: restore the matching control database.".into());
+        }
+        return;
+    }
+    let providers = match connection
+        .prepare("SELECT id, enabled FROM global_providers ORDER BY id")
+        .and_then(|mut statement| {
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        }) {
+        Ok(providers) => providers,
+        Err(_) => {
+            failures.push("global provider metadata could not be read; remedy: restore a valid control.sqlite3.".into());
+            return;
+        }
+    };
+    if secrets_exist {
+        check_private_file(&secrets_path, failures);
+    }
+    let catalog = if secrets_exist {
+        let regular_file = fs::symlink_metadata(&secrets_path)
+            .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink());
+        if !regular_file {
+            None
+        } else {
+            match fs::read_to_string(&secrets_path)
+                .ok()
+                .and_then(|text| toml::from_str::<DoctorGlobalProviderCatalog>(&text).ok())
+            {
+                Some(catalog) if catalog.version == 1 => Some(catalog),
+                _ => {
+                    failures.push("global provider secrets are not a valid provider catalog; remedy: restore global-providers.toml or re-enter credentials in Admin → Providers.".into());
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
+    for (id, enabled) in providers {
+        if !enabled {
+            continue;
+        }
+        let Some(provider) = catalog
+            .as_ref()
+            .and_then(|catalog| catalog.connections.iter().find(|entry| entry.id == id))
+        else {
+            failures.push(format!("global provider {id} has no credential entry in global-providers.toml; remedy: restore that private file or re-enter the credential in Admin → Providers."));
+            continue;
+        };
+        let has_inline_key = provider
+            .api_key
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty());
+        let env_name = provider
+            .api_key_env
+            .as_deref()
+            .filter(|name| !name.trim().is_empty());
+        if !has_inline_key && env_name.is_none() {
+            failures.push(format!("global provider {id} has no configured credential; remedy: add a key or disable the provider in Admin → Providers."));
+        } else if let Some(name) = env_name
+            && std::env::var_os(name).is_none()
+        {
+            eprintln!(
+                "warning  global provider {id} secret environment variable {name} is not set"
+            );
+        }
     }
 }
 
@@ -1277,7 +1418,12 @@ fn supported_archive_file(path: &Path) -> bool {
     if parts.len() == 1 {
         return matches!(
             parts[0],
-            "control.sqlite3" | "eggui.sqlite3" | "providers.toml" | "mcp.toml" | "plugins.toml"
+            "control.sqlite3"
+                | "eggui.sqlite3"
+                | "providers.toml"
+                | "global-providers.toml"
+                | "mcp.toml"
+                | "plugins.toml"
         );
     }
     if parts.first() == Some(&"accounts") {
@@ -1413,6 +1559,8 @@ fn validate_layout_paths(
         }
         let parts = path.split('/').collect::<Vec<_>>();
         let is_control = path == "control.sqlite3" && layout.control_database.is_some();
+        let is_global_provider_secrets =
+            path == "global-providers.toml" && layout.control_database.is_some();
         let is_account = parts.first() == Some(&"accounts")
             && parts
                 .get(1)
@@ -1427,7 +1575,12 @@ fn validate_layout_paths(
                 parts.first(),
                 Some(&"attachments" | &"coding" | &"library" | &"space" | &"exports")
             ) && (parts.len() >= 2 || directories.contains(path)));
-        if !(is_control || is_account || is_accounts_parent || is_legacy) {
+        if !(is_control
+            || is_global_provider_secrets
+            || is_account
+            || is_accounts_parent
+            || is_legacy)
+        {
             return Err("Backup manifest contains an unclassified payload path.".into());
         }
     }
@@ -2575,7 +2728,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn backup_contains_control_database_and_two_account_roots() {
+    async fn backup_contains_control_accounts_and_private_global_provider_secrets() {
         let root = tempfile::tempdir().unwrap();
         let data = root.path().join("data");
         let control = ControlStore::open(data.join("control.sqlite3"))
@@ -2583,6 +2736,7 @@ mod tests {
             .unwrap();
         create_test_account(&control, &data, "account-one").await;
         create_test_account(&control, &data, "account-two").await;
+        drop(control);
         fs::write(
             data.join("accounts/account-one/providers.toml"),
             r#"[[connections]]
@@ -2591,6 +2745,13 @@ api_key = "sk-backup-secret"
 "#,
         )
         .unwrap();
+        let global_provider_path = data.join("global-providers.toml");
+        fs::write(
+            &global_provider_path,
+            "version = 1\n[[connections]]\nid = \"global-one\"\nname = \"Global one\"\nbase_url = \"https://example.test/v1\"\napi_key = \"sk-global-backup-secret\"\n",
+        )
+        .unwrap();
+        set_private(&File::open(&global_provider_path).unwrap()).unwrap();
 
         let archive = root.path().join("accounts.tar.gz");
         backup(&data, &archive).unwrap();
@@ -2602,6 +2763,28 @@ api_key = "sk-backup-secret"
         let provider_copy =
             String::from_utf8(entries["accounts/account-one/providers.toml"].clone()).unwrap();
         assert!(!provider_copy.contains("sk-backup-secret"));
+        let global_provider_copy =
+            String::from_utf8(entries["global-providers.toml"].clone()).unwrap();
+        assert!(global_provider_copy.contains("sk-global-backup-secret"));
+
+        let restored_dir = root.path().join("restored-global-provider");
+        restore(&archive, &restored_dir).unwrap();
+        assert_eq!(
+            fs::read_to_string(restored_dir.join("global-providers.toml")).unwrap(),
+            global_provider_copy
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(restored_dir.join("global-providers.toml"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
     }
 
     #[tokio::test]
@@ -2688,6 +2871,52 @@ api_key = "sk-backup-secret"
         );
         drop(first);
         second.try_lock_exclusive().unwrap();
+    }
+
+    #[tokio::test]
+    async fn doctor_names_enabled_global_providers_missing_private_credentials() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let config = root.path().join("config");
+        fs::create_dir(&config).unwrap();
+        set_private_dir(&config).unwrap();
+        let control = ControlStore::open(data.join("control.sqlite3"))
+            .await
+            .unwrap();
+        create_test_account(&control, &data, "doctor-admin").await;
+        control
+            .save_global_provider(
+                eggui_control::provider_access::GlobalProvider {
+                    id: "doctor-global-provider".into(),
+                    name: "Doctor global provider".into(),
+                    kind: "openai-compatible".into(),
+                    base_url: "https://example.test/v1".into(),
+                    discovery_url: None,
+                    enabled: true,
+                    created_by: Some("doctor-admin".into()),
+                    created_at_ms: now_ms(),
+                    updated_at_ms: now_ms(),
+                },
+                Some("doctor-admin"),
+                None,
+            )
+            .await
+            .unwrap();
+        drop(control);
+
+        let missing = doctor(&data, &config, true).unwrap_err();
+        assert!(missing.contains("doctor-global-provider"));
+        assert!(missing.contains("global-providers.toml"));
+        assert!(!missing.contains("sk-global-doctor-secret"));
+
+        let secret_path = data.join("global-providers.toml");
+        fs::write(
+            &secret_path,
+            "version = 1\n[[connections]]\nid = \"doctor-global-provider\"\nname = \"Doctor global provider\"\nbase_url = \"https://example.test/v1\"\napi_key = \"sk-global-doctor-secret\"\n",
+        )
+        .unwrap();
+        set_private(&File::open(&secret_path).unwrap()).unwrap();
+        doctor(&data, &config, true).expect("the matching private secret catalog passes doctor");
     }
 
     #[tokio::test]
