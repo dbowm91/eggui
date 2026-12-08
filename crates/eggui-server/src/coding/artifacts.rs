@@ -157,6 +157,8 @@ pub enum ArtifactError {
     InvalidKind,
     NoFile,
     Unreadable,
+    QuotaExceeded,
+    QuotaUnavailable,
 }
 
 impl ArtifactError {
@@ -177,6 +179,10 @@ impl ArtifactError {
             Self::InvalidKind => "declares an unknown kind",
             Self::NoFile => "has no file",
             Self::Unreadable => "could not be read",
+            Self::QuotaExceeded => "was refused by the storage_bytes quota",
+            Self::QuotaUnavailable => {
+                "was refused because the storage_bytes quota could not be checked"
+            }
         }
     }
 }
@@ -780,7 +786,7 @@ async fn capture_one(
 ) -> Result<CodingArtifact, ArtifactError> {
     let bytes = read_confined(root, &deliverable.relative_path)?;
     let sha256 = format!("{:x}", Sha256::digest(&bytes));
-
+    let storage_lock = crate::quotas::lock_storage(state).await;
     // Idempotency: a retry, a replayed event or an identical rebuild reuses the
     // live row. The attachment and Library asset may have been unlinked by a
     // purge; repair what is missing rather than creating a second row.
@@ -794,11 +800,61 @@ async fn capture_one(
         .await
         .map_err(|_| ArtifactError::Unreadable)?
     {
+        let attachment_exists = match existing.attachment_id.as_deref() {
+            Some(id) => state
+                .store
+                .attachment_meta(id.to_owned())
+                .await
+                .ok()
+                .flatten()
+                .is_some(),
+            None => false,
+        };
+        let library_exists = match existing.library_asset_id.as_deref() {
+            Some(id) => state
+                .store
+                .get_library_asset(id.to_owned())
+                .await
+                .ok()
+                .flatten()
+                .is_some(),
+            None => false,
+        };
+        if attachment_exists && library_exists {
+            return Ok(existing);
+        }
+        let additional = if attachment_exists {
+            16 * 1024
+        } else {
+            (bytes.len() as u64).saturating_add(16 * 1024)
+        };
+        let _storage_guard =
+            crate::quotas::reserve_storage_locked(state, storage_lock, additional, 0)
+                .await
+                .map_err(|refusal| match refusal {
+                    crate::quotas::StorageQuotaRefusal::Exceeded => ArtifactError::QuotaExceeded,
+                    crate::quotas::StorageQuotaRefusal::Unavailable
+                    | crate::quotas::StorageQuotaRefusal::Unbounded => {
+                        ArtifactError::QuotaUnavailable
+                    }
+                })?;
         return repair_existing(state, run_id, conversation_id, root, deliverable, existing).await;
     }
+    let _storage_guard = crate::quotas::reserve_storage_locked(
+        state,
+        storage_lock,
+        (bytes.len() as u64).saturating_add(16 * 1024),
+        0,
+    )
+    .await
+    .map_err(|refusal| match refusal {
+        crate::quotas::StorageQuotaRefusal::Exceeded => ArtifactError::QuotaExceeded,
+        crate::quotas::StorageQuotaRefusal::Unavailable
+        | crate::quotas::StorageQuotaRefusal::Unbounded => ArtifactError::QuotaUnavailable,
+    })?;
 
     let attachment = put_artifact_attachment(state, &bytes, deliverable).await?;
-    let library_asset = library::capture_generated_asset_with_row(
+    let library_asset = library::capture_generated_asset_with_row_reserved(
         state,
         run_id,
         conversation_id,
@@ -869,7 +925,7 @@ async fn repair_existing(
     let library_asset_id = match (library_ok, attachment_id.as_deref()) {
         (true, _) => existing.library_asset_id.clone(),
         (false, Some(attachment)) => {
-            match library::capture_generated_asset_with_row(
+            match library::capture_generated_asset_with_row_reserved(
                 state,
                 run_id,
                 conversation_id,

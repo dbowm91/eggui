@@ -71,6 +71,7 @@ pub enum WorkspaceError {
     Busy,
     Exists,
     Limit,
+    QuotaExceeded,
     RuntimeNotReady,
     InvalidTitle(String),
     InvalidPath(String),
@@ -85,6 +86,7 @@ impl WorkspaceError {
             Self::Busy => "workspace_busy",
             Self::Exists => "workspace_exists",
             Self::Limit => "workspace_limit",
+            Self::QuotaExceeded => "quota_exceeded",
             Self::RuntimeNotReady => "runtime_not_ready",
             Self::InvalidTitle(_) => "invalid_workspace_title",
             Self::InvalidPath(_) => "invalid_workspace_path",
@@ -105,6 +107,7 @@ impl WorkspaceError {
                 "The coding workspace limit is reached. Stop or delete a workspace first."
                     .to_owned()
             }
+            Self::QuotaExceeded => "The coding_workspaces quota has been reached.".to_owned(),
             Self::RuntimeNotReady => {
                 "The coding runtime is not installed yet. Set it up in Settings → Coding."
                     .to_owned()
@@ -592,6 +595,14 @@ impl WorkspaceSupervisor {
             .coding_max_workspaces()
             .await
             .map_err(|_| internal())?;
+        if self
+            .inner
+            .store
+            .coding_workspace_quota()
+            .is_some_and(|limit| live.len() as i64 >= limit)
+        {
+            return Err(WorkspaceError::QuotaExceeded);
+        }
         if live.len() as u64 >= max {
             return Err(WorkspaceError::Limit);
         }
@@ -668,6 +679,14 @@ impl WorkspaceSupervisor {
             .coding_max_workspaces()
             .await
             .map_err(|_| internal())?;
+        if self
+            .inner
+            .store
+            .coding_workspace_quota()
+            .is_some_and(|limit| live.len() as i64 >= limit)
+        {
+            return Err(WorkspaceError::QuotaExceeded);
+        }
         if live.len() as u64 >= max {
             return Err(WorkspaceError::Limit);
         }
@@ -697,6 +716,9 @@ impl WorkspaceSupervisor {
                 let text = error.to_string();
                 if text.contains("already has a coding workspace") {
                     return Err(WorkspaceError::Exists);
+                }
+                if text == eggui_store::CODING_WORKSPACE_QUOTA_EXCEEDED {
+                    return Err(WorkspaceError::QuotaExceeded);
                 }
                 return Err(WorkspaceError::Runtime(
                     "The coding workspace could not be created.".to_owned(),
@@ -1119,6 +1141,14 @@ impl WorkspaceSupervisor {
             .coding_max_workspaces()
             .await
             .map_err(|_| internal())?;
+        if self
+            .inner
+            .store
+            .coding_workspace_quota()
+            .is_some_and(|limit| live.len() as i64 >= limit)
+        {
+            return Err(WorkspaceError::QuotaExceeded);
+        }
         if live.len() as u64 >= max {
             return Err(WorkspaceError::Limit);
         }
@@ -1145,8 +1175,11 @@ impl WorkspaceSupervisor {
             .await
         {
             Ok(workspace) => workspace,
-            Err(_) => {
+            Err(error) => {
                 let _ = layout.remove();
+                if error.0 == eggui_store::CODING_WORKSPACE_QUOTA_EXCEEDED {
+                    return Err(WorkspaceError::QuotaExceeded);
+                }
                 return Err(check_workspace_error());
             }
         };
@@ -1647,6 +1680,29 @@ impl WorkspaceSupervisor {
         let read = tools::read_file(&operation.guard, relative, offset, limit)?;
         self.touch_or_fail(id).await?;
         Ok(read)
+    }
+
+    pub(crate) async fn existing_write_file_size(
+        &self,
+        id: &str,
+        relative: &str,
+        mode: tools::WriteMode,
+    ) -> Result<Option<u64>, WorkspaceToolError> {
+        let operation = self.begin_file_operation(id).await?;
+        tools::existing_write_file_size(&operation.guard, relative, mode)
+    }
+
+    pub(crate) async fn preview_workspace_edit_sizes(
+        &self,
+        id: &str,
+        relative: &str,
+        old: &str,
+        new: &str,
+        replace_all: bool,
+        max_bytes: usize,
+    ) -> Result<(u64, u64), WorkspaceToolError> {
+        let operation = self.begin_file_operation(id).await?;
+        tools::preview_edit_sizes(&operation.guard, relative, old, new, replace_all, max_bytes)
     }
 
     pub(crate) async fn write_workspace_file(

@@ -67,6 +67,10 @@ pub(crate) enum CheckError {
     WorkspaceUnavailable,
     CodingUnavailable,
     Busy,
+    QuotaExceeded,
+    QuotaUnavailable,
+    StorageQuotaExceeded,
+    StorageQuotaUnavailable,
     Store(StoreError),
 }
 
@@ -84,6 +88,8 @@ impl CheckError {
             Self::WorkspaceUnavailable => "check_workspace_unavailable",
             Self::CodingUnavailable => "coding_unavailable",
             Self::Busy => "bot_check_busy",
+            Self::QuotaExceeded | Self::StorageQuotaExceeded => "quota_exceeded",
+            Self::QuotaUnavailable | Self::StorageQuotaUnavailable => "quota_unavailable",
             Self::Store(_) => "storage_error",
         }
     }
@@ -94,6 +100,10 @@ impl CheckError {
             Self::Invalid(_) => StatusCode::BAD_REQUEST,
             Self::WorkspaceUnavailable | Self::CodingUnavailable | Self::Busy => {
                 StatusCode::CONFLICT
+            }
+            Self::QuotaExceeded | Self::StorageQuotaExceeded => StatusCode::FORBIDDEN,
+            Self::QuotaUnavailable | Self::StorageQuotaUnavailable => {
+                StatusCode::SERVICE_UNAVAILABLE
             }
             Self::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -113,6 +123,16 @@ impl CheckError {
                 "The coding runtime is not available. Set it up in Settings → Coding.".to_owned()
             }
             Self::Busy => "This check is already running. Wait for it to finish.".to_owned(),
+            Self::QuotaExceeded => "The coding_workspaces quota has been reached.".to_owned(),
+            Self::QuotaUnavailable => {
+                "The coding_workspaces quota could not be checked safely; this write was refused."
+                    .to_owned()
+            }
+            Self::StorageQuotaExceeded => "The storage_bytes quota has been reached.".to_owned(),
+            Self::StorageQuotaUnavailable => {
+                "The storage_bytes quota could not be checked or enforced safely; this operation was refused."
+                    .to_owned()
+            }
             Self::Store(error) => error.0.clone(),
         }
     }
@@ -214,19 +234,84 @@ fn validate_script(script: &str) -> Result<(), CheckError> {
 // The check workspace
 // ---------------------------------------------------------------------------
 
+fn storage_quota_error(refusal: crate::quotas::StorageQuotaRefusal) -> CheckError {
+    match refusal {
+        crate::quotas::StorageQuotaRefusal::Exceeded => CheckError::StorageQuotaExceeded,
+        crate::quotas::StorageQuotaRefusal::Unavailable
+        | crate::quotas::StorageQuotaRefusal::Unbounded => CheckError::StorageQuotaUnavailable,
+    }
+}
+
 async fn ensure_workspace(
     state: &AppState,
     bot: &BotRecord,
 ) -> Result<CodingWorkspace, CheckError> {
+    crate::quotas::refresh_coding_workspace_quota(state)
+        .await
+        .map_err(|_| CheckError::QuotaUnavailable)?;
+    if let Some(mapping) = state.store.bot_check_workspace(bot.id.clone()).await?
+        && mapping.workspace.deleted_at_ms.is_none()
+    {
+        return Ok(mapping.workspace);
+    }
+
+    let storage_lock = crate::quotas::lock_storage(state).await;
+    if let Some(mapping) = state.store.bot_check_workspace(bot.id.clone()).await?
+        && mapping.workspace.deleted_at_ms.is_none()
+    {
+        return Ok(mapping.workspace);
+    }
+    let _storage_guard = crate::quotas::reserve_storage_locked(state, storage_lock, 64 * 1024, 0)
+        .await
+        .map_err(storage_quota_error)?;
     state
         .coding_workspaces
         .ensure_check_workspace(&bot.id, &bot.name)
         .await
         .map_err(|error| match error {
+            WorkspaceError::QuotaExceeded => CheckError::QuotaExceeded,
             WorkspaceError::Limit | WorkspaceError::Busy => CheckError::WorkspaceUnavailable,
             WorkspaceError::RuntimeNotReady => CheckError::CodingUnavailable,
             _ => CheckError::WorkspaceUnavailable,
         })
+}
+
+fn storage_file_size(path: &Path) -> Result<u64, CheckError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Err(CheckError::WorkspaceUnavailable),
+        Ok(metadata) => Ok(metadata.len()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(_) => Err(CheckError::WorkspaceUnavailable),
+    }
+}
+
+async fn write_script_with_storage_quota(
+    state: &AppState,
+    workspace: &CodingWorkspace,
+    script_path: &str,
+    script: &str,
+    replaced_script_path: Option<&str>,
+) -> Result<crate::quotas::StorageQuotaGuard, CheckError> {
+    validate_script(script)?;
+    let storage_lock = crate::quotas::lock_storage(state).await;
+    let target = Path::new(&workspace.root_path).join(script_path);
+    let mut replaced = storage_file_size(&target)?;
+    if let Some(replaced_script_path) = replaced_script_path {
+        let previous = Path::new(&workspace.root_path).join(replaced_script_path);
+        if previous != target {
+            replaced = replaced.saturating_add(storage_file_size(&previous)?);
+        }
+    }
+    let storage_guard = crate::quotas::reserve_storage_locked(
+        state,
+        storage_lock,
+        (script.len() as u64).saturating_add(16 * 1024),
+        replaced,
+    )
+    .await
+    .map_err(storage_quota_error)?;
+    write_script(workspace, script_path, script)?;
+    Ok(storage_guard)
 }
 
 /// Read at most 32 KiB of the check's script. The path is the store's derived
@@ -249,6 +334,7 @@ fn write_script(
     script_path: &str,
     script: &str,
 ) -> Result<(), CheckError> {
+    validate_script(script)?;
     let target = Path::new(&workspace.root_path).join(script_path);
     let Some(parent) = target.parent() else {
         return Err(CheckError::WorkspaceUnavailable);
@@ -388,7 +474,8 @@ async fn create_check_with_modes(
     let workspace = ensure_workspace(state, bot).await?;
     let id = Uuid::new_v4().to_string();
     let script_path = format!("checks/{id}{}", language.suffix());
-    write_script(&workspace, &script_path, script)?;
+    let storage_guard =
+        write_script_with_storage_quota(state, &workspace, &script_path, script, None).await?;
     let now = now_ms();
     let created = match state
         .store
@@ -411,6 +498,7 @@ async fn create_check_with_modes(
             return Err(CheckError::Store(error));
         }
     };
+    drop(storage_guard);
     Ok(build_view(state, bot, created).await)
 }
 
@@ -475,11 +563,21 @@ pub(crate) async fn update_check(
     } else {
         current.script_path.clone()
     };
-    if let Some(script) = patch.script.as_deref() {
+    let (script_workspace, storage_guard) = if let Some(script) = patch.script.as_deref() {
         validate_script(script)?;
         let workspace = ensure_workspace(state, bot).await?;
-        write_script(&workspace, &script_path, script)?;
-    }
+        let storage_guard = write_script_with_storage_quota(
+            state,
+            &workspace,
+            &script_path,
+            script,
+            Some(&current.script_path),
+        )
+        .await?;
+        (Some(workspace), Some(storage_guard))
+    } else {
+        (None, None)
+    };
     let now = now_ms();
     let interval_seconds = patch.interval_seconds.unwrap_or(current.interval_seconds);
     let resuming = patch.state.as_deref() == Some("active");
@@ -512,9 +610,10 @@ pub(crate) async fn update_check(
             },
         )
         .await?;
-    if language_changed && let Ok(workspace) = ensure_workspace(state, bot).await {
+    if language_changed && let Some(workspace) = script_workspace.as_ref() {
         let _ = std::fs::remove_file(Path::new(&workspace.root_path).join(&current.script_path));
     }
+    drop(storage_guard);
     Ok(build_view(state, bot, updated).await)
 }
 
@@ -629,6 +728,18 @@ async fn execute_check(
                 None,
             )
             .await;
+            return Ok(());
+        }
+    };
+    let _storage_guard = match crate::quotas::reserve_unbounded_storage(state).await {
+        Ok(guard) => guard,
+        Err(refusal) => {
+            let error = storage_quota_error(refusal);
+            if matches!(mode, RunMode::Forced) {
+                return Err(error);
+            }
+            let message = error.sentence();
+            record_skipped(state, check, now, error.code(), &message, None).await;
             return Ok(());
         }
     };
@@ -1587,6 +1698,145 @@ mod tests {
             .unwrap()
             .unwrap()
             .workspace
+    }
+
+    #[tokio::test]
+    async fn storage_cap_reuses_workspace_but_blocks_script_writes_and_guest_runs() {
+        let (directory, state) = test_state().await;
+        let bot = bot(&state, "Alpha").await;
+        let shell = create_check(&state, &bot, "Shell", "echo original\n", 600, "always")
+            .await
+            .unwrap();
+        let python = create_check_with_modes(
+            &state,
+            &bot,
+            "Python",
+            "print('original')\n",
+            600,
+            "always",
+            CheckModes {
+                language: CheckLanguage::Python,
+                network: NetworkMode::None,
+            },
+        )
+        .await
+        .unwrap();
+        let workspace = check_workspace(&state, &bot.id).await;
+
+        let admin_role = state
+            .auth
+            .control
+            .list_roles()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|role| role.name == "admin")
+            .unwrap();
+        let now = now_ms();
+        state
+            .auth
+            .control
+            .insert_account(&eggui_control::Account {
+                id: state.account_id.clone(),
+                username: state.account_id.clone(),
+                display_name: "Local".into(),
+                password_hash: "test-hash".into(),
+                role: "admin".into(),
+                role_id: admin_role.id,
+                state: "active".into(),
+                data_root: directory
+                    .path()
+                    .join("accounts/local")
+                    .to_string_lossy()
+                    .into_owned(),
+                disabled_at_ms: None,
+                must_change_password: false,
+                created_at_ms: now,
+                updated_at_ms: now,
+                last_login_at_ms: None,
+            })
+            .await
+            .unwrap();
+
+        state
+            .auth
+            .control
+            .set_account_quota(
+                &state.account_id,
+                eggui_control::provider_access::AccountQuota {
+                    storage_bytes: Some(0),
+                    ..Default::default()
+                },
+                None,
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            ensure_workspace(&state, &bot).await.unwrap().id,
+            workspace.id,
+            "an existing check workspace does not pay the 64 KiB allocation reservation"
+        );
+
+        let script_path = Path::new(&workspace.root_path).join(&shell.script_path);
+        let update_error = update_check(
+            &state,
+            &bot,
+            &shell.id,
+            &CheckPatchRequest {
+                script: Some("echo replacement\n".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(update_error.code(), "quota_exceeded");
+        assert_eq!(update_error.status(), StatusCode::FORBIDDEN);
+        assert!(update_error.sentence().contains("storage_bytes"));
+        assert_eq!(
+            std::fs::read_to_string(script_path).unwrap(),
+            "echo original\n",
+            "a refused atomic update leaves the old script intact"
+        );
+
+        let new_bot = self::bot(&state, "New bot").await;
+        let create_error = create_check(&state, &new_bot, "New check", "echo new\n", 600, "always")
+            .await
+            .unwrap_err();
+        assert_eq!(create_error.code(), "quota_exceeded");
+        assert_eq!(create_error.status(), StatusCode::FORBIDDEN);
+        assert!(create_error.sentence().contains("storage_bytes"));
+        assert!(
+            state
+                .store
+                .bot_check_workspace(new_bot.id.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        for check in [&shell, &python] {
+            let run_error = run_now(&state, &bot, &check.id).await.unwrap_err();
+            assert_eq!(run_error.code(), "quota_unavailable");
+            assert_eq!(run_error.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(run_error.sentence().contains("storage_bytes"));
+            assert!(
+                state
+                    .store
+                    .list_bot_check_runs(check.id.clone(), 10)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "a refused guest run creates no execution row"
+            );
+        }
+        assert!(
+            CheckError::QuotaExceeded
+                .sentence()
+                .contains("coding_workspaces")
+        );
     }
 
     #[tokio::test]

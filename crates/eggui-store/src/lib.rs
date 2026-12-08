@@ -110,6 +110,7 @@ const MAX_RESEARCH_BUNDLE_QUESTION_BYTES: usize = 2_000;
 const MAX_RESEARCH_BUNDLE_JSON_BYTES: usize = 48 * 1024;
 const MAX_RESEARCH_BUNDLE_PART_BYTES: usize = 8_000;
 const MAX_WIDGET_SNAPSHOT_BYTES: usize = 256 * 1024;
+pub const MAX_WEB_EVIDENCE_SNAPSHOT_CHARS: usize = 12_000;
 const MAX_WIDGET_SNAPSHOT_ROWS: usize = 2_000;
 const MAX_WIDGET_SNAPSHOT_COLUMNS: usize = 64;
 const MAX_WIDGET_SNAPSHOT_ROW_COUNT: i64 = 10_000_000;
@@ -14292,6 +14293,11 @@ impl Store {
         sha256: String,
         fetched_at_ms: i64,
     ) -> Result<bool, StoreError> {
+        if content.chars().count() > MAX_WEB_EVIDENCE_SNAPSHOT_CHARS {
+            return Err(StoreError(
+                "Fetched source text exceeds the 12,000-character storage limit.".into(),
+            ));
+        }
         self.call(move |connection| Ok(connection.execute("UPDATE web_evidence SET content_snapshot=?3,snapshot_sha256=?4,fetched_at_ms=?5 WHERE conversation_id=?1 AND id=?2", params![conversation_id,id,content,sha256,fetched_at_ms])? == 1)).await
     }
 
@@ -21946,6 +21952,40 @@ mod tests {
         let run_sources = store.run_web_evidence(started.run.id).await.unwrap();
         assert_eq!(run_sources.len(), 1);
         assert_eq!(run_sources[0].id, "source-1");
+    }
+
+    #[tokio::test]
+    async fn fetched_web_evidence_is_bounded_at_the_store_boundary() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        store
+            .save_web_evidence(vec![WebEvidence {
+                id: "bounded-source".into(),
+                conversation_id: conversation.id.clone(),
+                title: "Bounded source".into(),
+                url: "https://example.test/bounded".into(),
+                snippet: "A bounded source.".into(),
+                trust: "external_untrusted".into(),
+                content_snapshot: None,
+                snapshot_sha256: None,
+                created_at_ms: 1,
+                fetched_at_ms: None,
+            }])
+            .await
+            .unwrap();
+        let error = store
+            .fetch_web_evidence(
+                conversation.id.clone(),
+                "bounded-source".into(),
+                "x".repeat(MAX_WEB_EVIDENCE_SNAPSHOT_CHARS + 1),
+                "hash".into(),
+                2,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.0.contains("12,000-character"));
+        let listed = store.list_web_evidence(conversation.id).await.unwrap();
+        assert!(listed[0].content_snapshot.is_none());
     }
 
     #[tokio::test]

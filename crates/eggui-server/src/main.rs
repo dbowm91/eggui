@@ -65,6 +65,7 @@ mod coding;
 mod deep_research;
 mod global_providers;
 mod hosting;
+mod quotas;
 // Bots M030: turn a completed run into a playbook draft.
 mod demonstration_capture;
 #[cfg(feature = "documents")]
@@ -662,6 +663,8 @@ struct AccountScopedServices {
     document_parts: CodingResults,
     questions: questions::QuestionRegistry,
     agent_questions: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<Option<String>>>>>,
+    global_token_quota_lock: Arc<tokio::sync::Mutex<()>>,
+    storage_quota_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Clone)]
@@ -678,6 +681,10 @@ struct AppState {
     providers: ProviderManager,
     /// Host-wide provider catalog; its private TOML file is outside account roots.
     global_provider_manager: Arc<tokio::sync::OnceCell<ProviderManager>>,
+    /// Serializes request claims within one account's global-token allowance.
+    global_token_quota_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes quota measurement with bounded writes in one account.
+    storage_quota_lock: Arc<tokio::sync::Mutex<()>>,
     store: Store,
     attachments: AttachmentStore,
     remote_assets: RemoteAssets,
@@ -803,6 +810,8 @@ impl AppState {
         self.document_parts = services.document_parts;
         self.questions = services.questions;
         self.agent_questions = services.agent_questions;
+        self.global_token_quota_lock = services.global_token_quota_lock;
+        self.storage_quota_lock = services.storage_quota_lock;
         self.workers = self.workers.for_account(account_id);
         self.previews = self.previews.for_account(account_id);
     }
@@ -965,6 +974,8 @@ impl AppState {
             host_allowlist,
             providers,
             global_provider_manager: Arc::new(tokio::sync::OnceCell::new()),
+            global_token_quota_lock: local_services.global_token_quota_lock.clone(),
+            storage_quota_lock: local_services.storage_quota_lock.clone(),
             store,
             auth,
             attachments,
@@ -1344,6 +1355,14 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     }
     state.auth.rate_limiter.set_limits(configured_rate_limits);
     state.auth.accounts = Some(registry.clone());
+    // H004: a crash between a global provider's metadata write and its
+    // private catalog write leaves a pending journal. It is replayed here,
+    // before any request is served, so the pair is never half-written.
+    global_providers::replay_pending_global_provider_writes(&state)
+        .await
+        .map_err(|error| {
+            format!("the pending global provider write could not be replayed: {error}")
+        })?;
     // Warm the search contract at boot. Readiness starts empty, so without
     // this the first search-enabled run after every restart has to establish
     // it while the owner is waiting for an answer.
@@ -1384,6 +1403,8 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
             "the default administrator account was created; change its password before exposing this server"
         );
     }
+    // H005: the shutdown sequence needs the state after the router takes it.
+    let shutdown_state = state.clone();
     let app = app(state);
     tracing::info!(%bound, "EggUI listening");
     let runtime = RuntimeConfig::builder()
@@ -1407,9 +1428,95 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     shutdown_signal().await;
     // Stop accepting first, then settle/cancel helpers while the server drains.
     handle.shutdown();
-    coding_delegate.shutdown().await;
+    // H005: an in-flight run is a detached task, so the process would
+    // otherwise end with its answer uncommitted. The run gets a bounded
+    // settle window; when it expires the remaining runs are cancelled so the
+    // data-directory lock is released instead of hanging on a stuck stream.
+    // The bound stays under the service unit stop timeout.
+    if tokio::time::timeout(
+        SHUTDOWN_SETTLE_BOUND,
+        wait_for_runs_to_settle(&shutdown_state),
+    )
+    .await
+    .is_err()
+    {
+        tracing::warn!(
+            settle_seconds = SHUTDOWN_SETTLE_BOUND.as_secs(),
+            "in-flight runs did not settle within the shutdown window; cancelling them"
+        );
+        cancel_inflight_runs(&shutdown_state);
+    }
+    // The coding helpers stop one at a time, so the step is bounded too: the
+    // settle window plus this bound stay inside the service unit stop
+    // timeout, and a helper that ignores its grace is left to the process
+    // exit rather than to the supervisor's kill.
+    if tokio::time::timeout(CODING_SHUTDOWN_BOUND, coding_delegate.shutdown())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            bound_seconds = CODING_SHUTDOWN_BOUND.as_secs(),
+            "coding helpers did not stop within the shutdown window"
+        );
+    }
     handle.wait().await;
     Ok(())
+}
+
+/// H005: the window an in-flight run may use to finish and commit its
+/// answer after the listener stopped accepting. It stays under the systemd
+/// unit stop timeout, so the process still exits on its own.
+const SHUTDOWN_SETTLE_BOUND: Duration = Duration::from_secs(10);
+
+/// H005: the window the coding helpers may use to stop. The settle window
+/// and this bound together stay under the service unit stop timeout.
+const CODING_SHUTDOWN_BOUND: Duration = Duration::from_secs(10);
+
+/// The number of dispatched runs that are still in flight across accounts.
+fn inflight_run_count(state: &AppState) -> usize {
+    state
+        .account_services
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .values()
+        .map(|services| {
+            services
+                .cancellations
+                .lock()
+                .expect("cancel map poisoned")
+                .len()
+        })
+        .sum()
+}
+
+/// Resolves once no dispatched run is in flight.
+async fn wait_for_runs_to_settle(state: &AppState) {
+    while inflight_run_count(state) > 0 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Cancels every run that is still in flight. The run's own cancel path
+/// commits what it has, so a cancelled run is never left half-written.
+fn cancel_inflight_runs(state: &AppState) {
+    let senders: Vec<tokio::sync::watch::Sender<bool>> = state
+        .account_services
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .values()
+        .flat_map(|services| {
+            services
+                .cancellations
+                .lock()
+                .expect("cancel map poisoned")
+                .values()
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    for sender in senders {
+        let _ = sender.send(true);
+    }
 }
 
 /// H002: the per-request state.
@@ -3116,6 +3223,22 @@ async fn persist_extraction(
         error_code: output.error_code,
         extracted_at_ms: now_ms(),
     };
+    let additional = quotas::storage_write_estimate(std::iter::once(document.text.len()).chain(
+        chunks.iter().flat_map(|chunk| {
+            [
+                chunk.text.len(),
+                chunk.text.len(), // attachment_chunks_fts duplicates chunk text
+                chunk.heading.as_ref().map_or(0, String::len),
+                chunk.heading.as_ref().map_or(0, String::len),
+            ]
+        }),
+    ))
+    .map_err(ExtractionFailure::Quota)?;
+    // Re-extraction replacement is not subtracted: reserving the full derived
+    // payload is conservative and cannot admit a write beyond the account cap.
+    let _storage_guard = quotas::reserve_storage(state, additional)
+        .await
+        .map_err(ExtractionFailure::Quota)?;
     state
         .store
         .replace_attachment_document(document, chunks)
@@ -3134,6 +3257,7 @@ enum ExtractionFailure {
     NotFound,
     NotExtractable,
     Store,
+    Quota(quotas::StorageQuotaRefusal),
 }
 
 impl ExtractionFailure {
@@ -3150,6 +3274,7 @@ impl ExtractionFailure {
                 "Images are not extracted; they stay provider-native attachments.",
             ),
             Self::Store => store_error(),
+            Self::Quota(refusal) => refusal.response(),
         }
     }
 }
@@ -3402,6 +3527,15 @@ async fn attachment_context_for_run(
 }
 
 async fn upload_attachment(state: AppState, headers: HeaderMap, body: bytes::Bytes) -> Response {
+    let _storage_guard = match quotas::reserve_storage(
+        &state,
+        (body.len() as u64).saturating_add(16 * 1024),
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err(refusal) => return refusal.response(),
+    };
     let data_dir = state.store.path().parent().unwrap_or(Path::new("."));
     let _barrier = match local_ops::lock_attachments_async(data_dir, false).await {
         Ok(lock) => lock,
@@ -3439,6 +3573,9 @@ async fn upload_attachment(state: AppState, headers: HeaderMap, body: bytes::Byt
                 let _ = state.attachments.delete(&record.id).await;
                 return store_error();
             }
+            // The upload reservation covered the object and its registration.
+            // Release it before extraction takes its own derived-storage claim.
+            drop(_storage_guard);
             // Extraction is local and bounded. It runs after the object is
             // durable and never turns a successful upload into an error; a
             // failure is reported as the attachment's extraction state.
@@ -4394,6 +4531,13 @@ async fn handle_page_tool_call(
                 .await;
             }
             let page_id = Uuid::new_v4().to_string();
+            let _storage_guard = match reserve_page_storage(state, &[title, body], &[]).await {
+                Ok(guard) => guard,
+                Err(refusal) => {
+                    return page_tool_failure(state, run, call, refusal.code(), refusal.message())
+                        .await;
+                }
+            };
             match state
                 .store
                 .create_page(
@@ -4506,6 +4650,29 @@ async fn handle_page_tool_call(
                 format!("{}{}", char::from(10), char::from(10))
             };
             let updated_body = format!("{}{separator}{body}", page.body_md);
+            let _storage_guard = if page.revision == expected_revision {
+                match reserve_page_storage(
+                    state,
+                    &[&page.title, &updated_body],
+                    &[&page.title, &page.body_md],
+                )
+                .await
+                {
+                    Ok(guard) => Some(guard),
+                    Err(refusal) => {
+                        return page_tool_failure(
+                            state,
+                            run,
+                            call,
+                            refusal.code(),
+                            refusal.message(),
+                        )
+                        .await;
+                    }
+                }
+            } else {
+                None
+            };
             match state
                 .store
                 .update_page_with_attribution(
@@ -4619,6 +4786,29 @@ async fn handle_page_tool_call(
                     .await;
                 }
             };
+            let _storage_guard = if page.revision == expected_revision {
+                match reserve_page_storage(
+                    state,
+                    &[&page.title, &updated_body],
+                    &[&page.title, &page.body_md],
+                )
+                .await
+                {
+                    Ok(guard) => Some(guard),
+                    Err(refusal) => {
+                        return page_tool_failure(
+                            state,
+                            run,
+                            call,
+                            refusal.code(),
+                            refusal.message(),
+                        )
+                        .await;
+                    }
+                }
+            } else {
+                None
+            };
             match state
                 .store
                 .update_page_with_attribution(
@@ -4689,6 +4879,34 @@ async fn handle_page_tool_call(
                 }
                 Err(error) => {
                     return page_tool_store_failure(state, run, call, page_id, error).await;
+                }
+            };
+            let reservation = quotas::lock_storage(state).await;
+            let assets = match state.store.list_page_assets(page_id.to_owned()).await {
+                Ok(assets) => assets,
+                Err(error) => {
+                    return page_tool_store_failure(state, run, call, page_id, error).await;
+                }
+            };
+            let already_attached = assets
+                .iter()
+                .any(|asset| asset.attachment_id == library.attachment_id);
+            let storage_guard = if already_attached {
+                Ok(reservation)
+            } else {
+                reserve_page_storage_locked(
+                    state,
+                    reservation,
+                    &[page_id, library.attachment_id.as_str()],
+                    &[],
+                )
+                .await
+            };
+            let _storage_guard = match storage_guard {
+                Ok(guard) => guard,
+                Err(refusal) => {
+                    return page_tool_failure(state, run, call, refusal.code(), refusal.message())
+                        .await;
                 }
             };
             match state
@@ -4850,6 +5068,7 @@ async fn handle_page_proposal_tool_call(
             .await;
         }
     };
+    let reservation = quotas::lock_storage(state).await;
     let page = match state.store.get_page(page_id.clone()).await {
         Ok(Some(page)) => page,
         Ok(None) => {
@@ -4877,6 +5096,7 @@ async fn handle_page_proposal_tool_call(
         )
         .await;
     }
+    // Identical content only updates refresh metadata; it does not grow page storage.
     if page.body_md == body_md {
         let refreshed_at = now_ms();
         if state
@@ -4901,6 +5121,23 @@ async fn handle_page_proposal_tool_call(
         return page_tool_result(state, run, call, payload, "refresh found no change").await;
     }
     let rationale = page_refresh_rationale(rationale, &tools.documents.page_refresh_source_gaps);
+    let mut additional = vec![title, body_md];
+    if let Some(rationale) = rationale.as_deref() {
+        additional.push(rationale);
+    }
+    if page.auto_apply && page.revision == base_revision {
+        // Auto-apply stores a second copy as the new page revision.
+        additional.push(title);
+        additional.push(body_md);
+    }
+    let _storage_guard = match reserve_page_storage_locked(state, reservation, &additional, &[])
+        .await
+    {
+        Ok(guard) => guard,
+        Err(refusal) => {
+            return page_tool_failure(state, run, call, refusal.code(), refusal.message()).await;
+        }
+    };
     let proposal = match state
         .store
         .create_page_proposal(
@@ -5311,14 +5548,72 @@ async fn list_pages(state: AppState, Query(params): Query<HashMap<String, String
     }
 }
 
+const PAGE_STORAGE_WRITE_OVERHEAD_BYTES: u64 = 16 * 1024;
+
+fn page_storage_estimate(
+    parts: &[&str],
+    overhead: u64,
+) -> Result<u64, quotas::StorageQuotaRefusal> {
+    parts.iter().try_fold(overhead, |total, part| {
+        let bytes =
+            u64::try_from(part.len()).map_err(|_| quotas::StorageQuotaRefusal::Unavailable)?;
+        total
+            .checked_add(bytes)
+            .ok_or(quotas::StorageQuotaRefusal::Unavailable)
+    })
+}
+
+async fn reserve_page_storage_locked(
+    state: &AppState,
+    reservation: quotas::StorageQuotaGuard,
+    additional: &[&str],
+    replaced: &[&str],
+) -> Result<quotas::StorageQuotaGuard, quotas::StorageQuotaRefusal> {
+    let additional = page_storage_estimate(additional, PAGE_STORAGE_WRITE_OVERHEAD_BYTES)?;
+    let replaced = page_storage_estimate(replaced, 0)?;
+    quotas::reserve_storage_locked(state, reservation, additional, replaced).await
+}
+
+async fn reserve_page_storage(
+    state: &AppState,
+    additional: &[&str],
+    replaced: &[&str],
+) -> Result<quotas::StorageQuotaGuard, quotas::StorageQuotaRefusal> {
+    let reservation = quotas::lock_storage(state).await;
+    reserve_page_storage_locked(state, reservation, additional, replaced).await
+}
+
+const PAGE_STORAGE_MAX_TITLE_UTF8_BYTES: u64 = 160 * 4;
+const PAGE_STORAGE_MAX_BODY_UTF8_BYTES: u64 = 131_072 * 4;
+
+async fn reserve_page_storage_max_revision_locked(
+    state: &AppState,
+    reservation: quotas::StorageQuotaGuard,
+    replaced: &[&str],
+) -> Result<quotas::StorageQuotaGuard, quotas::StorageQuotaRefusal> {
+    // A retained revision 1 may fall outside the Store's 50-row read window.
+    // Reserve its maximum valid UTF-8 size rather than guessing its contents.
+    let additional = PAGE_STORAGE_WRITE_OVERHEAD_BYTES
+        .checked_add(PAGE_STORAGE_MAX_TITLE_UTF8_BYTES)
+        .and_then(|bytes| bytes.checked_add(PAGE_STORAGE_MAX_BODY_UTF8_BYTES))
+        .ok_or(quotas::StorageQuotaRefusal::Unavailable)?;
+    let replaced = page_storage_estimate(replaced, 0)?;
+    quotas::reserve_storage_locked(state, reservation, additional, replaced).await
+}
+
 async fn create_page(state: AppState, Json(input): Json<client_dto::CreatePageInput>) -> Response {
+    let body_md = input.body_md.unwrap_or_default();
+    let _storage_guard = match reserve_page_storage(&state, &[&input.title, &body_md], &[]).await {
+        Ok(guard) => guard,
+        Err(refusal) => return refusal.response(),
+    };
     match state
         .store
         .create_page(
             Uuid::new_v4().to_string(),
             input.parent_id,
             input.title,
-            input.body_md.unwrap_or_default(),
+            body_md,
         )
         .await
     {
@@ -5411,9 +5706,56 @@ async fn add_page_source(
     } else {
         input.reference
     };
+    let kind = input.kind;
+    let label = input.label;
+    let reservation = quotas::lock_storage(&state).await;
+    let sources = match state.store.list_page_sources(id.clone()).await {
+        Ok(sources) => sources,
+        Err(error) => return page_store_error_response(&state, &id, error).await,
+    };
+    let existing = sources
+        .iter()
+        .find(|source| source.kind == kind && source.reference == reference);
+    let storage_guard = match existing {
+        Some(source) if source.label.as_deref() == label.as_deref() => Ok(reservation),
+        Some(source) => {
+            reserve_page_storage_locked(
+                &state,
+                reservation,
+                &[
+                    kind.as_str(),
+                    reference.as_str(),
+                    label.as_deref().unwrap_or(""),
+                ],
+                &[
+                    source.kind.as_str(),
+                    source.reference.as_str(),
+                    source.label.as_deref().unwrap_or(""),
+                ],
+            )
+            .await
+        }
+        None => {
+            reserve_page_storage_locked(
+                &state,
+                reservation,
+                &[
+                    kind.as_str(),
+                    reference.as_str(),
+                    label.as_deref().unwrap_or(""),
+                ],
+                &[],
+            )
+            .await
+        }
+    };
+    let _storage_guard = match storage_guard {
+        Ok(guard) => guard,
+        Err(refusal) => return refusal.response(),
+    };
     match state
         .store
-        .add_page_source(id.clone(), input.kind, reference, input.label)
+        .add_page_source(id.clone(), kind, reference, label)
         .await
     {
         Ok(source) => (StatusCode::CREATED, Json(page_source_to_dto(source))).into_response(),
@@ -5421,6 +5763,7 @@ async fn add_page_source(
     }
 }
 
+// Source removal is cleanup and remains available when storage is full.
 async fn remove_page_source(
     state: AppState,
     AxumPath((id, kind, reference)): AxumPath<(String, String, String)>,
@@ -5478,9 +5821,40 @@ async fn apply_page_proposal(
     AxumPath((id, pid)): AxumPath<(String, String)>,
     Json(input): Json<client_dto::ApplyPageProposalInput>,
 ) -> Response {
-    if let Err(response) = page_proposal_for_route(&state, &id, &pid).await {
-        return response;
-    }
+    let reservation = quotas::lock_storage(&state).await;
+    let proposal = match page_proposal_for_route(&state, &id, &pid).await {
+        Ok(proposal) => proposal,
+        Err(response) => return response,
+    };
+    let page = match state.store.get_page(id.clone()).await {
+        Ok(Some(page)) => page,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "page_not_found",
+                "Page was not found.",
+            );
+        }
+        Err(error) => return page_store_error_response(&state, &id, error).await,
+    };
+    let storage_guard = if proposal.status == "pending"
+        && proposal.base_revision == page.revision
+        && page.revision == input.expected_revision
+    {
+        reserve_page_storage_locked(
+            &state,
+            reservation,
+            &[&proposal.title, &proposal.body_md],
+            &[&page.title, &page.body_md],
+        )
+        .await
+    } else {
+        Ok(reservation)
+    };
+    let _storage_guard = match storage_guard {
+        Ok(guard) => guard,
+        Err(refusal) => return refusal.response(),
+    };
     match state
         .store
         .apply_page_proposal(pid, input.expected_revision)
@@ -5494,6 +5868,7 @@ async fn apply_page_proposal(
     }
 }
 
+// Rejection only closes an existing proposal, so it needs no storage reservation.
 async fn reject_page_proposal(
     state: AppState,
     AxumPath((id, pid)): AxumPath<(String, String)>,
@@ -5515,30 +5890,83 @@ async fn patch_page(
     AxumPath(id): AxumPath<String>,
     Json(input): Json<client_dto::UpdatePageInput>,
 ) -> Response {
+    if input.parent_id.is_some() && (input.title.is_some() || input.body_md.is_some()) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "page_invalid",
+            "Move a page separately from editing its title or body.",
+        );
+    }
     let auto_apply = input.auto_apply;
-    let result = if let Some(parent_id) = input.parent_id {
-        if input.title.is_some() || input.body_md.is_some() {
+    // Auto-apply is metadata-only; serialize it with page writes but do not reserve bytes.
+    if input.parent_id.is_none()
+        && input.title.is_none()
+        && input.body_md.is_none()
+        && let Some(enabled) = auto_apply
+    {
+        let _storage_guard = quotas::lock_storage(&state).await;
+        return match state.store.set_page_auto_apply(id.clone(), enabled).await {
+            Ok(page) => Json(page_to_dto(page)).into_response(),
+            Err(error) => page_store_error_response(&state, &id, error).await,
+        };
+    }
+    let parent_id = input.parent_id;
+    let title = input.title;
+    let body_md = input.body_md;
+    let expected_revision = input.expected_revision;
+    let reservation = quotas::lock_storage(&state).await;
+    let current = match state.store.get_page(id.clone()).await {
+        Ok(Some(page)) => page,
+        Ok(None) => {
             return api_error(
-                StatusCode::BAD_REQUEST,
-                "page_invalid",
-                "Move a page separately from editing its title or body.",
+                StatusCode::NOT_FOUND,
+                "page_not_found",
+                "Page was not found.",
             );
         }
+        Err(error) => return page_store_error_response(&state, &id, error).await,
+    };
+    let storage_guard = if current.revision == expected_revision {
+        if let Some(new_parent_id) = parent_id.as_ref() {
+            if current.parent_id.as_deref() == new_parent_id.as_deref() {
+                Ok(reservation)
+            } else {
+                reserve_page_storage_locked(
+                    &state,
+                    reservation,
+                    &[&current.title, &current.body_md],
+                    &[],
+                )
+                .await
+            }
+        } else {
+            reserve_page_storage_locked(
+                &state,
+                reservation,
+                &[
+                    title.as_deref().unwrap_or(&current.title),
+                    body_md.as_deref().unwrap_or(&current.body_md),
+                ],
+                &[&current.title, &current.body_md],
+            )
+            .await
+        }
+    } else {
+        Ok(reservation)
+    };
+    let _storage_guard = match storage_guard {
+        Ok(guard) => guard,
+        Err(refusal) => return refusal.response(),
+    };
+    let result = if let Some(parent_id) = parent_id {
         state
             .store
-            .move_page(id.clone(), parent_id, input.expected_revision)
+            .move_page(id.clone(), parent_id, expected_revision)
             .await
     } else {
         state
             .store
-            .update_page(
-                id.clone(),
-                input.expected_revision,
-                input.title,
-                input.body_md,
-                None,
-                None,
-            )
+            .update_page(id.clone(), expected_revision, title, body_md, None, None)
             .await
     };
     match result {
@@ -5556,6 +5984,7 @@ async fn patch_page(
     }
 }
 
+// Lifecycle archive/restore operations stay available even though Store snapshots pages.
 async fn archive_page(
     state: AppState,
     AxumPath(id): AxumPath<String>,
@@ -5607,6 +6036,48 @@ async fn restore_page_revision(
     AxumPath((id, revision)): AxumPath<(String, i64)>,
     Json(input): Json<client_dto::RestorePageRevisionInput>,
 ) -> Response {
+    let reservation = quotas::lock_storage(&state).await;
+    let current = match state.store.get_page(id.clone()).await {
+        Ok(Some(page)) => page,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "page_not_found",
+                "Page was not found.",
+            );
+        }
+        Err(error) => return page_store_error_response(&state, &id, error).await,
+    };
+    let storage_guard = if current.revision == input.expected_revision {
+        let revisions = match state.store.list_page_revisions(id.clone(), 50).await {
+            Ok(revisions) => revisions,
+            Err(error) => return page_store_error_response(&state, &id, error).await,
+        };
+        if let Some(target) = revisions.iter().find(|item| item.revision == revision) {
+            reserve_page_storage_locked(
+                &state,
+                reservation,
+                &[&target.title, &target.body_md],
+                &[&current.title, &current.body_md],
+            )
+            .await
+        } else if revision == 1 {
+            reserve_page_storage_max_revision_locked(
+                &state,
+                reservation,
+                &[&current.title, &current.body_md],
+            )
+            .await
+        } else {
+            Ok(reservation)
+        }
+    } else {
+        Ok(reservation)
+    };
+    let _storage_guard = match storage_guard {
+        Ok(guard) => guard,
+        Err(refusal) => return refusal.response(),
+    };
     match state
         .store
         .restore_page_revision(id.clone(), revision, input.expected_revision)
@@ -5622,6 +6093,33 @@ async fn attach_page_asset(
     AxumPath(id): AxumPath<String>,
     Json(input): Json<client_dto::AttachPageAssetInput>,
 ) -> Response {
+    let reservation = quotas::lock_storage(&state).await;
+    let assets = match state.store.list_page_assets(id.clone()).await {
+        Ok(assets) => assets,
+        Err(error) => return page_store_error_response(&state, &id, error).await,
+    };
+    let already_attached = assets
+        .iter()
+        .any(|asset| asset.attachment_id == input.attachment_id);
+    let storage_guard = if already_attached {
+        Ok(reservation)
+    } else {
+        reserve_page_storage_locked(
+            &state,
+            reservation,
+            &[
+                id.as_str(),
+                input.attachment_id.as_str(),
+                input.caption.as_deref().unwrap_or(""),
+            ],
+            &[],
+        )
+        .await
+    };
+    let _storage_guard = match storage_guard {
+        Ok(guard) => guard,
+        Err(refusal) => return refusal.response(),
+    };
     match state
         .store
         .attach_page_asset(
@@ -5691,12 +6189,36 @@ async fn list_page_chats(
 }
 
 async fn create_page_chat(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
+    let reservation = quotas::lock_storage(&state).await;
+    match state.store.get_page(id.clone()).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "page_not_found",
+                "Page was not found.",
+            );
+        }
+        Err(error) => return page_store_error_response(&state, &id, error).await,
+    }
+    let _storage_guard = match reserve_page_storage_locked(
+        &state,
+        reservation,
+        &[id.as_str(), "New conversation", "Main"],
+        &[],
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err(refusal) => return refusal.response(),
+    };
     match state.store.create_page_chat(id.clone()).await {
         Ok(chat) => (StatusCode::CREATED, Json(page_chat_to_dto(chat))).into_response(),
         Err(error) => page_store_error_response(&state, &id, error).await,
     }
 }
 
+// Detaching an existing asset is cleanup and remains available at quota limits.
 async fn detach_page_asset(
     state: AppState,
     AxumPath((id, attachment_id)): AxumPath<(String, String)>,
@@ -5764,6 +6286,19 @@ struct WidgetSnapshotRequest {
     rows: serde_json::Value,
     row_count: i64,
     truncated: bool,
+}
+
+fn widget_snapshot_payload_bytes(
+    columns: &serde_json::Value,
+    rows: &serde_json::Value,
+) -> Result<usize, quotas::StorageQuotaRefusal> {
+    let columns =
+        serde_json::to_vec(columns).map_err(|_| quotas::StorageQuotaRefusal::Unavailable)?;
+    let rows = serde_json::to_vec(rows).map_err(|_| quotas::StorageQuotaRefusal::Unavailable)?;
+    columns
+        .len()
+        .checked_add(rows.len())
+        .ok_or(quotas::StorageQuotaRefusal::Unavailable)
 }
 
 async fn create_widget_snapshot(
@@ -5850,6 +6385,41 @@ async fn create_widget_snapshot(
             "The snapshot source attachment is not referenced by this branch.",
         );
     }
+    let reservation = quotas::lock_storage(&state).await;
+    let existing_snapshots = match state
+        .store
+        .message_widget_snapshots(message.id.clone())
+        .await
+    {
+        Ok(snapshots) => snapshots,
+        Err(_) => return store_error(),
+    };
+    let replaced = match existing_snapshots
+        .iter()
+        .find(|snapshot| snapshot.widget_id == input.widget_id)
+    {
+        Some(snapshot) => match widget_snapshot_payload_bytes(&snapshot.columns, &snapshot.rows) {
+            Ok(bytes) => match u64::try_from(bytes) {
+                Ok(bytes) => bytes,
+                Err(_) => return quotas::StorageQuotaRefusal::Unavailable.response(),
+            },
+            Err(refusal) => return refusal.response(),
+        },
+        None => 0,
+    };
+    let payload_bytes = match widget_snapshot_payload_bytes(&input.columns, &input.rows) {
+        Ok(bytes) => bytes,
+        Err(refusal) => return refusal.response(),
+    };
+    let additional = match quotas::storage_write_estimate([payload_bytes]) {
+        Ok(bytes) => bytes,
+        Err(refusal) => return refusal.response(),
+    };
+    let _storage_guard =
+        match quotas::reserve_storage_locked(&state, reservation, additional, replaced).await {
+            Ok(guard) => guard,
+            Err(refusal) => return refusal.response(),
+        };
     match state
         .store
         .upsert_widget_snapshot(NewWidgetSnapshot {
@@ -5972,17 +6542,32 @@ async fn health() -> Json<HealthResponse> {
 }
 
 async fn readyz(state: AppState) -> Response {
-    match state.auth.control.account_count().await {
-        Ok(account_count) => Json(hosting::readiness_payload(
-            account_count,
-            hosting::MigrationState::Current,
-        ))
-        .into_response(),
-        Err(_) => api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "readiness_unavailable",
-            "The control plane is not ready.",
-        ),
+    let account_count = match state.auth.control.account_count().await {
+        Ok(account_count) => account_count,
+        Err(_) => {
+            return api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "readiness_unavailable",
+                "The control plane is not ready.",
+            );
+        }
+    };
+    let schema_version = match state.auth.control.schema_version().await {
+        Ok(version) => version,
+        Err(_) => {
+            return api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "readiness_unavailable",
+                "The control plane is not ready.",
+            );
+        }
+    };
+    let migration_state = hosting::migration_state_for_schema_version(schema_version);
+    let payload = hosting::readiness_payload(schema_version, account_count, migration_state);
+    if migration_state == hosting::MigrationState::Current {
+        Json(payload).into_response()
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, Json(payload)).into_response()
     }
 }
 
@@ -7467,7 +8052,7 @@ async fn web_search(
         }
     };
     let now = current_time_ms();
-    let records = items
+    let records: Vec<WebEvidence> = items
         .into_iter()
         .map(|item| WebEvidence {
             id: item.id,
@@ -7482,6 +8067,12 @@ async fn web_search(
             fetched_at_ms: None,
         })
         .collect();
+    // The route write is a durable growth of the account root, so it takes
+    // the same storage reservation as the tool paths that save evidence.
+    let _storage_guard = match reserve_web_evidence_records(&state, &records).await {
+        Ok(guard) => guard,
+        Err(refusal) => return refusal.response(),
+    };
     if let Err(error) = state.store.save_web_evidence(records).await {
         return if error.0.contains("FOREIGN KEY") {
             api_error(
@@ -7543,6 +8134,21 @@ async fn fetch_web_evidence(
             );
         }
     };
+    let _storage_guard =
+        match reserve_existing_evidence_snapshot(&state, &conversation_id, &evidence_id, &content)
+            .await
+        {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                return api_error(
+                    StatusCode::NOT_FOUND,
+                    "evidence_not_found",
+                    "That source was not found in this conversation.",
+                );
+            }
+            Err(EvidenceStorageReservationError::Quota(refusal)) => return refusal.response(),
+            Err(EvidenceStorageReservationError::Store) => return store_error(),
+        };
     if !state
         .store
         .fetch_web_evidence(
@@ -8580,6 +9186,11 @@ async fn start_run(
     if let Err(response) = validate_provider_selection(&state, &input.model_connection_id).await {
         return response;
     }
+    if let Err(refusal) =
+        quotas::preflight_global_token_quota(&state, &input.model_connection_id).await
+    {
+        return quotas::token_quota_response(refusal);
+    }
     if let Some(level) = input.thinking_level.as_deref()
         && !eggui_integrations::openai::is_canonical_thinking_level(level)
     {
@@ -8840,6 +9451,11 @@ async fn dispatch_message_generation(
 ) -> Response {
     if let Err(response) = validate_provider_selection(&state, &input.model_connection_id).await {
         return response;
+    }
+    if let Err(refusal) =
+        quotas::preflight_global_token_quota(&state, &input.model_connection_id).await
+    {
+        return quotas::token_quota_response(refusal);
     }
     if let Some(level) = input.thinking_level.as_deref()
         && !eggui_integrations::openai::is_canonical_thinking_level(level)
@@ -10349,6 +10965,14 @@ fn is_generation_terminal(kind: &GenerationEventKind) -> bool {
 }
 
 async fn append_run_event(state: &AppState, event: GenerationEvent) -> Result<(), ()> {
+    append_run_event_with_global_usage_claim(state, event, None).await
+}
+
+async fn append_run_event_with_global_usage_claim(
+    state: &AppState,
+    event: GenerationEvent,
+    claim_id: Option<&str>,
+) -> Result<(), ()> {
     let deferred = CONCURRENT_TOOL_CONTEXT
         .try_with(|context| {
             if matches!(event.event, GenerationEventKind::ToolActivity { .. }) {
@@ -10402,10 +11026,21 @@ async fn append_run_event(state: &AppState, event: GenerationEvent) -> Result<()
             .collect(),
         None => Vec::new(),
     };
-    state
-        .store
-        .append_event_with_parts(event, pending_parts)
-        .await
+    let appended = match claim_id {
+        Some(claim_id) => {
+            state
+                .store
+                .append_global_provider_usage_event(event, claim_id.to_owned())
+                .await
+        }
+        None => {
+            state
+                .store
+                .append_event_with_parts(event, pending_parts)
+                .await
+        }
+    };
+    appended
         .map(|_| state.event_notify.notify_waiters())
         .map_err(|_| ())?;
     if let Some((run_id, call_index, input_tokens, output_tokens)) = agent_usage
@@ -11510,6 +12145,49 @@ fn finalize_round_event(
 async fn persist_and_drain_provider_events(
     state: AppState,
     run_id: String,
+    events: tokio::sync::mpsc::Receiver<GenerationEvent>,
+    cancelled: tokio::sync::watch::Receiver<bool>,
+    removal: RunCancelRemoval,
+    report_context: Option<ResearchReportContext>,
+    gaps: Vec<String>,
+    fail_on_completed: bool,
+    bot_charge: Option<bots::budget::BotChargeContext>,
+    bot_sink: bots::budget::BotUsageSink,
+    global_usage_claim: Option<quotas::GlobalTokenQuotaClaim>,
+) -> Result<ProviderDrainOutcome, ()> {
+    let mut usage_is_durable = false;
+    let outcome = persist_and_drain_provider_events_inner(
+        state.clone(),
+        run_id,
+        events,
+        cancelled,
+        removal,
+        report_context,
+        gaps,
+        fail_on_completed,
+        bot_charge,
+        bot_sink,
+        global_usage_claim.as_ref(),
+        &mut usage_is_durable,
+    )
+    .await;
+    if let Some(claim) = global_usage_claim.as_ref()
+        && !usage_is_durable
+    {
+        // A pending claim is already fail-closed. This transition is a
+        // diagnostic improvement when the Store remains available.
+        let _ = state
+            .store
+            .mark_global_provider_usage_unknown(claim.id().to_owned())
+            .await;
+    }
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn persist_and_drain_provider_events_inner(
+    state: AppState,
+    run_id: String,
     mut events: tokio::sync::mpsc::Receiver<GenerationEvent>,
     mut cancelled: tokio::sync::watch::Receiver<bool>,
     _removal: RunCancelRemoval,
@@ -11518,6 +12196,8 @@ async fn persist_and_drain_provider_events(
     fail_on_completed: bool,
     bot_charge: Option<bots::budget::BotChargeContext>,
     bot_sink: bots::budget::BotUsageSink,
+    global_usage_claim: Option<&quotas::GlobalTokenQuotaClaim>,
+    usage_is_durable: &mut bool,
 ) -> Result<ProviderDrainOutcome, ()> {
     let mut round_text = String::new();
     loop {
@@ -11593,16 +12273,21 @@ async fn persist_and_drain_provider_events(
             .await;
         }
         let kind = finalize_round_event(kind, &round_text, gaps.clone());
-        append_run_event(
-            &state,
-            GenerationEvent {
-                version: event.version,
-                run_id: event.run_id,
-                sequence: event.sequence,
-                event: kind.clone(),
-            },
-        )
-        .await?;
+        let persisted_event = GenerationEvent {
+            version: event.version,
+            run_id: event.run_id,
+            sequence: event.sequence,
+            event: kind.clone(),
+        };
+        if matches!(&kind, GenerationEventKind::Usage { .. })
+            && let Some(claim) = global_usage_claim
+        {
+            append_run_event_with_global_usage_claim(&state, persisted_event, Some(claim.id()))
+                .await?;
+            *usage_is_durable = true;
+        } else {
+            append_run_event(&state, persisted_event).await?;
+        }
         // Bots M002: the charge uses the exact numbers the durable event
         // carries, and the event sequence is the idempotent call key.
         if let Some(context) = bot_charge.as_ref()
@@ -12085,13 +12770,20 @@ async fn finish_deep_report(
     .await
     {
         Ok(stored) => stored,
-        Err(()) => {
-            tracing::warn!(run_id = %run_id, "research PDF attachment failed");
+        Err(error) => {
+            let (code, message) = match error {
+                ReportAttachmentStoreError::Quota(refusal) => (refusal.code(), refusal.message()),
+                ReportAttachmentStoreError::Storage => (
+                    "attachment_store_failed",
+                    "The PDF attachment could not be stored.",
+                ),
+            };
+            tracing::warn!(run_id = %run_id, code, "research report attachment unavailable");
             append_activity(
                 &state,
                 &run_id,
                 "error",
-                "Deep research · PDF attachment failed; showing the report inline",
+                &format!("Deep research · {code}: {message} Showing the report inline."),
             )
             .await?;
             return complete_without_paper(
@@ -12201,6 +12893,12 @@ struct StoredReportAttachments {
     markdown_failed: bool,
 }
 
+#[derive(Debug)]
+enum ReportAttachmentStoreError {
+    Quota(quotas::StorageQuotaRefusal),
+    Storage,
+}
+
 impl StoredReportAttachments {
     fn records(&self) -> Vec<&AttachmentRecord> {
         let mut records = vec![&self.pdf];
@@ -12237,7 +12935,16 @@ async fn store_report_attachments(
     generated_at_ms: i64,
     pdf: &[u8],
     markdown: &str,
-) -> Result<StoredReportAttachments, ()> {
+) -> Result<StoredReportAttachments, ReportAttachmentStoreError> {
+    // One reservation covers both generated files and remains held across both
+    // writes, so concurrent account writes cannot invalidate the measurement.
+    let additional = u64::try_from(pdf.len())
+        .unwrap_or(u64::MAX)
+        .saturating_add(u64::try_from(markdown.len()).unwrap_or(u64::MAX))
+        .saturating_add(2 * 16 * 1024);
+    let _storage_guard = quotas::reserve_storage(state, additional)
+        .await
+        .map_err(ReportAttachmentStoreError::Quota)?;
     let pdf = state
         .attachments
         .put(
@@ -12246,7 +12953,7 @@ async fn store_report_attachments(
             pdf,
         )
         .await
-        .map_err(|_| ())?;
+        .map_err(|_| ReportAttachmentStoreError::Storage)?;
     if state
         .store
         .register_attachment(
@@ -12261,7 +12968,7 @@ async fn store_report_attachments(
         .is_err()
     {
         let _ = state.attachments.delete(&pdf.id).await;
-        return Err(());
+        return Err(ReportAttachmentStoreError::Storage);
     }
     let markdown = match state
         .attachments
@@ -14435,6 +15142,62 @@ fn sha256_hex(bytes: &[u8]) -> String {
     digest.iter().map(|byte| format!("{:02x}", *byte)).collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EvidenceStorageReservationError {
+    Quota(quotas::StorageQuotaRefusal),
+    Store,
+}
+
+pub(crate) async fn reserve_existing_evidence_snapshot(
+    state: &AppState,
+    conversation_id: &str,
+    evidence_id: &str,
+    content: &str,
+) -> Result<Option<quotas::StorageQuotaGuard>, EvidenceStorageReservationError> {
+    let reservation = quotas::lock_storage(state).await;
+    let evidence = state
+        .store
+        .list_web_evidence(conversation_id.to_owned())
+        .await
+        .map_err(|_| EvidenceStorageReservationError::Store)?
+        .into_iter()
+        .find(|item| item.id == evidence_id);
+    let Some(evidence) = evidence else {
+        return Ok(None);
+    };
+    let additional = quotas::storage_write_estimate([content.len()])
+        .map_err(EvidenceStorageReservationError::Quota)?;
+    let replaced = evidence
+        .content_snapshot
+        .as_ref()
+        .map(|snapshot| u64::try_from(snapshot.len()))
+        .transpose()
+        .map_err(|_| {
+            EvidenceStorageReservationError::Quota(quotas::StorageQuotaRefusal::Unavailable)
+        })?
+        .unwrap_or(0);
+    quotas::reserve_storage_locked(state, reservation, additional, replaced)
+        .await
+        .map(Some)
+        .map_err(EvidenceStorageReservationError::Quota)
+}
+
+pub(crate) async fn reserve_web_evidence_records(
+    state: &AppState,
+    records: &[eggui_store::WebEvidence],
+) -> Result<quotas::StorageQuotaGuard, quotas::StorageQuotaRefusal> {
+    let additional = quotas::storage_write_estimate(records.iter().flat_map(|record| {
+        [
+            record.id.len(),
+            record.conversation_id.len(),
+            record.title.len(),
+            record.url.len(),
+            record.snippet.len(),
+        ]
+    }))?;
+    quotas::reserve_storage(state, additional).await
+}
+
 async fn persist_fetched_source(
     state: &AppState,
     run_id: &str,
@@ -14443,6 +15206,14 @@ async fn persist_fetched_source(
     content: String,
     sha256: String,
 ) -> Result<String, &'static str> {
+    let _storage_guard =
+        match reserve_existing_evidence_snapshot(state, conversation_id, &hit.id, &content).await {
+            Ok(Some(guard)) => guard,
+            Ok(None) | Err(EvidenceStorageReservationError::Store) => {
+                return Err("Could not persist fetched content.");
+            }
+            Err(EvidenceStorageReservationError::Quota(refusal)) => return Err(refusal.message()),
+        };
     if !state
         .store
         .fetch_web_evidence(
@@ -17946,6 +18717,19 @@ async fn execute_tool_calls_sequential(
                     .cloned()
                     .map(|ev| evidence_to_web(ev, conversation_id.clone(), now))
                     .collect();
+                let _storage_guard = match reserve_web_evidence_records(state, &records).await {
+                    Ok(guard) => guard,
+                    Err(refusal) => {
+                        out.push(tool_message(
+                            &call,
+                            format!(
+                                "Could not persist degraded search results: {}",
+                                refusal.message()
+                            ),
+                        ));
+                        continue;
+                    }
+                };
                 if state.store.save_web_evidence(records).await.is_err() {
                     out.push(tool_message(
                         &call,
@@ -18007,6 +18791,16 @@ async fn execute_tool_calls_sequential(
                     .cloned()
                     .map(|ev| evidence_to_web(ev, conversation_id.clone(), now))
                     .collect();
+                let _storage_guard = match reserve_web_evidence_records(state, &records).await {
+                    Ok(guard) => guard,
+                    Err(refusal) => {
+                        out.push(tool_message(
+                            &call,
+                            format!("Could not persist search results: {}", refusal.message()),
+                        ));
+                        continue;
+                    }
+                };
                 if state.store.save_web_evidence(records).await.is_err() {
                     out.push(tool_message(&call, "Could not persist search results."));
                     continue;
@@ -18219,6 +19013,19 @@ async fn execute_tool_calls_sequential(
                 .iter()
                 .map(|row| evidence_to_web(row.evidence.clone(), conversation_id.clone(), now))
                 .collect();
+            let _storage_guard = match reserve_web_evidence_records(state, &records).await {
+                Ok(guard) => guard,
+                Err(refusal) => {
+                    out.push(tool_message(
+                        &call,
+                        format!(
+                            "Could not persist the knowledge brief results: {}",
+                            refusal.message()
+                        ),
+                    ));
+                    continue;
+                }
+            };
             if state.store.save_web_evidence(records).await.is_err() {
                 out.push(tool_message(
                     &call,
@@ -18279,7 +19086,18 @@ async fn execute_tool_calls_sequential(
                 }
                 let hit = fetched_url_evidence(&url);
                 let record = evidence_to_web(hit.clone(), conversation_id.clone(), now);
-                if state.store.save_web_evidence(vec![record]).await.is_err() {
+                let records = vec![record];
+                let _storage_guard = match reserve_web_evidence_records(state, &records).await {
+                    Ok(guard) => guard,
+                    Err(refusal) => {
+                        errors.push((
+                            url,
+                            format!("Could not persist the fetch source: {}", refusal.message()),
+                        ));
+                        continue;
+                    }
+                };
+                if state.store.save_web_evidence(records).await.is_err() {
                     errors.push((url, "Could not persist the fetch source.".into()));
                     continue;
                 }
@@ -19238,7 +20056,7 @@ async fn dispatch_run(state: AppState, mut run: eggui_core::RunRecord) -> Result
             "The provider connection for this run is no longer available.",
         ))
     };
-    let (connection, provider_manager, provider_origin) = match resolved_provider {
+    let (mut connection, provider_manager, provider_origin) = match resolved_provider {
         Ok(resolved) => resolved,
         Err((code, message)) => {
             let event = GenerationEvent {
@@ -20172,30 +20990,47 @@ async fn dispatch_run(state: AppState, mut run: eggui_core::RunRecord) -> Result
                             .cloned()
                             .map(|ev| evidence_to_web(ev, run.conversation_id.clone(), now))
                             .collect();
-                        let _ = state.store.save_web_evidence(records).await;
-                        for ev in &outcome.evidence {
-                            if let Ok(parsed) = url::Url::parse(&ev.url) {
-                                let key = canonical_http_url(&parsed);
-                                tool_state.search_hits.insert(key.clone(), ev.clone());
-                                tool_state.resolver_hits.insert(key, ev.clone());
+                        // Resolver evidence is a durable write, so it takes the
+                        // same storage reservation as every other evidence path.
+                        // A refused reservation stores nothing and links no run
+                        // evidence; the gap is reported instead.
+                        match reserve_web_evidence_records(&state, &records).await {
+                            Ok(_storage_guard) => {
+                                let _ = state.store.save_web_evidence(records).await;
+                                for ev in &outcome.evidence {
+                                    if let Ok(parsed) = url::Url::parse(&ev.url) {
+                                        let key = canonical_http_url(&parsed);
+                                        tool_state.search_hits.insert(key.clone(), ev.clone());
+                                        tool_state.resolver_hits.insert(key, ev.clone());
+                                    }
+                                    tool_state
+                                        .evidence_meta
+                                        .insert(ev.id.clone(), ev.metadata.clone());
+                                    let _ = state
+                                        .store
+                                        .insert_run_evidence(
+                                            run.id.clone(),
+                                            run.conversation_id.clone(),
+                                            ev.id.clone(),
+                                        )
+                                        .await;
+                                }
+                                selected_evidence = state
+                                    .store
+                                    .run_web_evidence(run.id.clone())
+                                    .await
+                                    .unwrap_or_default();
                             }
-                            tool_state
-                                .evidence_meta
-                                .insert(ev.id.clone(), ev.metadata.clone());
-                            let _ = state
-                                .store
-                                .insert_run_evidence(
-                                    run.id.clone(),
-                                    run.conversation_id.clone(),
-                                    ev.id.clone(),
-                                )
-                                .await;
+                            Err(refusal) => {
+                                push_gap(
+                                    &mut tool_state.gaps,
+                                    format!(
+                                        "Resolver evidence was not persisted: {}",
+                                        refusal.message()
+                                    ),
+                                );
+                            }
                         }
-                        selected_evidence = state
-                            .store
-                            .run_web_evidence(run.id.clone())
-                            .await
-                            .unwrap_or_default();
                     }
                     if outcome.multi_artifact
                         && tool_state.max_tier == SearchTier::Thorough
@@ -20832,7 +21667,53 @@ async fn dispatch_run(state: AppState, mut run: eggui_core::RunRecord) -> Result
         // One bounded retry for transient provider failures. The retry waits
         // 250ms, is cancellable, and never starts after the clock runs out.
         let mut retried = false;
+        let mut global_usage_claim = None;
         let receiver = loop {
+            if provider_origin == "global" {
+                // H004: grants and provider enablement are checked on every
+                // upstream request, not only when the run is first dispatched.
+                connection = match global_providers::resolve_global_connection(
+                    &state,
+                    &run.model_connection_id,
+                )
+                .await
+                {
+                    Ok(connection) => connection,
+                    Err(refusal) => {
+                        let message = match refusal {
+                            eggui_control::provider_access::ProviderAccessRefusal::AccountInactive => {
+                                "The account is not active for global provider access."
+                            }
+                            eggui_control::provider_access::ProviderAccessRefusal::ProviderDisabled => {
+                                "That global provider is disabled."
+                            }
+                            eggui_control::provider_access::ProviderAccessRefusal::ProviderNotAllowed => {
+                                "This account is not allowed to use that global provider."
+                            }
+                        };
+                        append_run_failed(
+                            &state,
+                            &run.id,
+                            global_providers::refusal_code(refusal),
+                            message,
+                        )
+                        .await?;
+                        drop(removal);
+                        return Ok(());
+                    }
+                };
+                match quotas::claim_global_token_quota(&state, &run.id, &run.model_connection_id)
+                    .await
+                {
+                    Ok(claim) => global_usage_claim = Some(claim),
+                    Err(refusal) => {
+                        append_run_failed(&state, &run.id, refusal.code(), refusal.message())
+                            .await?;
+                        drop(removal);
+                        return Ok(());
+                    }
+                }
+            }
             match provider_manager.backend.stream_chat(
                 connection.clone(),
                 request.clone(),
@@ -20841,6 +21722,21 @@ async fn dispatch_run(state: AppState, mut run: eggui_core::RunRecord) -> Result
             ) {
                 Ok(receiver) => break receiver,
                 Err(error) => {
+                    if let Some(claim) = global_usage_claim.take()
+                        && quotas::discard_unstarted_global_token_claim(&state, claim)
+                            .await
+                            .is_err()
+                    {
+                        append_run_failed(
+                            &state,
+                            &run.id,
+                            "quota_unavailable",
+                            "The global_daily_token_budget quota could not be checked safely.",
+                        )
+                        .await?;
+                        drop(removal);
+                        return Ok(());
+                    }
                     let can_retry = !retried
                         && is_retryable_provider_error(&error)
                         && !*cancel_rx.borrow()
@@ -20901,6 +21797,7 @@ async fn dispatch_run(state: AppState, mut run: eggui_core::RunRecord) -> Result
             fail_on_completed,
             bot_charge.clone(),
             bot_sink.clone(),
+            global_usage_claim,
         );
         let remaining =
             provider_round_budget(clock.as_ref().map(BudgetClock::remaining), provider_timeout);
@@ -23143,6 +24040,54 @@ mod tests {
         (directory, state)
     }
 
+    async fn set_test_storage_quota(state: &AppState, storage_bytes: i64) {
+        let admin_role = state
+            .auth
+            .control
+            .list_roles()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|role| role.name == "admin")
+            .unwrap();
+        let now = now_ms();
+        state
+            .auth
+            .control
+            .insert_account(&eggui_control::Account {
+                id: "local".into(),
+                username: "local".into(),
+                display_name: "Local".into(),
+                password_hash: "test-hash".into(),
+                role: "admin".into(),
+                role_id: admin_role.id,
+                state: "active".into(),
+                data_root: "local".into(),
+                disabled_at_ms: None,
+                must_change_password: false,
+                created_at_ms: now,
+                updated_at_ms: now,
+                last_login_at_ms: None,
+            })
+            .await
+            .unwrap();
+        state
+            .auth
+            .control
+            .set_account_quota(
+                "local",
+                eggui_control::provider_access::AccountQuota {
+                    storage_bytes: Some(storage_bytes),
+                    ..Default::default()
+                },
+                None,
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn workspace_resolution_prefers_agent_binding_and_preserves_chat_fallback() {
         let (_directory, state) = test_state().await;
@@ -24707,6 +25652,81 @@ mod tests {
                 .unwrap()
                 .objects,
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn research_report_refuses_storage_quota_before_storing_attachments() {
+        let (_directory, state) = test_state().await;
+        let admin_role = state
+            .auth
+            .control
+            .list_roles()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|role| role.name == "admin")
+            .unwrap();
+        let now = now_ms();
+        state
+            .auth
+            .control
+            .insert_account(&eggui_control::Account {
+                id: "local".into(),
+                username: "local".into(),
+                display_name: "Local".into(),
+                password_hash: "test-hash".into(),
+                role: "admin".into(),
+                role_id: admin_role.id,
+                state: "active".into(),
+                data_root: "local".into(),
+                disabled_at_ms: None,
+                must_change_password: false,
+                created_at_ms: now,
+                updated_at_ms: now,
+                last_login_at_ms: None,
+            })
+            .await
+            .unwrap();
+        state
+            .auth
+            .control
+            .set_account_quota(
+                "local",
+                eggui_control::provider_access::AccountQuota {
+                    storage_bytes: Some(0),
+                    ..Default::default()
+                },
+                None,
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+
+        match store_report_attachments(
+            &state,
+            "Over-quota report",
+            0,
+            b"%PDF-1.4\n%%EOF\n",
+            "# Report\n",
+        )
+        .await
+        {
+            Err(ReportAttachmentStoreError::Quota(refusal)) => {
+                assert_eq!(refusal.code(), "quota_exceeded");
+                assert!(refusal.message().contains("storage_bytes"));
+            }
+            _ => panic!("the storage quota must refuse both report writes"),
+        }
+        assert_eq!(
+            state
+                .store
+                .attachment_storage_summary()
+                .await
+                .unwrap()
+                .objects,
+            0,
         );
     }
 
@@ -27359,6 +28379,292 @@ Body text.
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
+    #[tokio::test]
+    async fn attachment_upload_refuses_when_account_storage_quota_is_exhausted() {
+        let (_directory, state) = test_state().await;
+        let admin_role = state
+            .auth
+            .control
+            .list_roles()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|role| role.name == "admin")
+            .unwrap();
+        let now = now_ms();
+        state
+            .auth
+            .control
+            .insert_account(&eggui_control::Account {
+                id: "local".into(),
+                username: "local".into(),
+                display_name: "Local".into(),
+                password_hash: "test-hash".into(),
+                role: "admin".into(),
+                role_id: admin_role.id,
+                state: "active".into(),
+                data_root: "local".into(),
+                disabled_at_ms: None,
+                must_change_password: false,
+                created_at_ms: now,
+                updated_at_ms: now,
+                last_login_at_ms: None,
+            })
+            .await
+            .unwrap();
+        state
+            .auth
+            .control
+            .set_account_quota(
+                "local",
+                eggui_control::provider_access::AccountQuota {
+                    storage_bytes: Some(0),
+                    ..Default::default()
+                },
+                None,
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+
+        let response = app(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/attachments")
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .header(header::CONTENT_TYPE, "text/plain")
+                    .header("x-eggui-filename", "over-quota.txt")
+                    .body(Body::from("blocked"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = response_json(response).await;
+        assert_eq!(body["code"], "quota_exceeded");
+        assert!(body["message"].as_str().unwrap().contains("storage_bytes"));
+    }
+
+    #[tokio::test]
+    async fn attachment_extraction_route_refuses_when_storage_quota_is_exhausted() {
+        let (_directory, state) = test_state().await;
+        let attachment =
+            put_test_attachment(&state, "notes.txt", b"extract this bounded text").await;
+        set_test_storage_quota(&state, 0).await;
+        let response = app(state.clone())
+            .oneshot(memory_http(
+                Method::POST,
+                format!("/api/v1/attachments/{}/extract", attachment.id),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = response_json(response).await;
+        assert_eq!(body["code"], "quota_exceeded");
+        assert!(
+            state
+                .store
+                .attachment_extraction(attachment.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn page_storage_quota_blocks_growth_but_unlimited_storage_allows_it() {
+        let (_directory, state) = test_state().await;
+        let page = state
+            .store
+            .create_page(
+                "quota-page".into(),
+                None,
+                "Quota page".into(),
+                "original body".into(),
+            )
+            .await
+            .unwrap();
+        let admin_role = state
+            .auth
+            .control
+            .list_roles()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|role| role.name == "admin")
+            .unwrap();
+        let now = now_ms();
+        state
+            .auth
+            .control
+            .insert_account(&eggui_control::Account {
+                id: "local".into(),
+                username: "local".into(),
+                display_name: "Local".into(),
+                password_hash: "test-hash".into(),
+                role: "admin".into(),
+                role_id: admin_role.id,
+                state: "active".into(),
+                data_root: "local".into(),
+                disabled_at_ms: None,
+                must_change_password: false,
+                created_at_ms: now,
+                updated_at_ms: now,
+                last_login_at_ms: None,
+            })
+            .await
+            .unwrap();
+        state
+            .auth
+            .control
+            .set_account_quota(
+                "local",
+                eggui_control::provider_access::AccountQuota {
+                    storage_bytes: Some(0),
+                    ..Default::default()
+                },
+                None,
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+        let router = app(state.clone());
+        let pages_before = response_json(
+            router
+                .clone()
+                .oneshot(library_request(
+                    Method::GET,
+                    "/api/v1/pages",
+                    serde_json::json!({}),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(pages_before.as_array().unwrap().len(), 1);
+
+        let create = router
+            .clone()
+            .oneshot(library_request(
+                Method::POST,
+                "/api/v1/pages",
+                serde_json::json!({
+                    "title": "Blocked page",
+                    "body_md": "would grow storage"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(create.status(), StatusCode::FORBIDDEN);
+        let create_error = response_json(create).await;
+        assert_eq!(create_error["code"], "quota_exceeded");
+        assert!(
+            create_error["message"]
+                .as_str()
+                .unwrap()
+                .contains("storage_bytes")
+        );
+        let pages_after = response_json(
+            router
+                .clone()
+                .oneshot(library_request(
+                    Method::GET,
+                    "/api/v1/pages",
+                    serde_json::json!({}),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(pages_after, pages_before);
+
+        let before = state
+            .store
+            .get_page(page.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let update = router
+            .clone()
+            .oneshot(library_request(
+                Method::PATCH,
+                &format!("/api/v1/pages/{}", page.id),
+                serde_json::json!({
+                    "body_md": "expanded body",
+                    "expected_revision": before.revision
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(update.status(), StatusCode::FORBIDDEN);
+        let update_error = response_json(update).await;
+        assert_eq!(update_error["code"], "quota_exceeded");
+        assert!(
+            update_error["message"]
+                .as_str()
+                .unwrap()
+                .contains("storage_bytes")
+        );
+        let after = state
+            .store
+            .get_page(page.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.body_md, before.body_md);
+        assert_eq!(after.revision, before.revision);
+
+        state
+            .auth
+            .control
+            .set_account_quota(
+                "local",
+                eggui_control::provider_access::AccountQuota::default(),
+                None,
+                None,
+                now_ms(),
+            )
+            .await
+            .unwrap();
+        let unlimited_create = router
+            .clone()
+            .oneshot(library_request(
+                Method::POST,
+                "/api/v1/pages",
+                serde_json::json!({ "title": "Allowed page", "body_md": "allowed" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unlimited_create.status(), StatusCode::CREATED);
+        let unlimited_update = router
+            .oneshot(library_request(
+                Method::PATCH,
+                &format!("/api/v1/pages/{}", page.id),
+                serde_json::json!({
+                    "body_md": "unlimited update",
+                    "expected_revision": before.revision
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unlimited_update.status(), StatusCode::OK);
+        assert_eq!(
+            state
+                .store
+                .get_page(page.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .body_md,
+            "unlimited update"
+        );
+    }
+
     fn library_request(
         method: Method,
         uri: &str,
@@ -29460,6 +30766,44 @@ Body text.
             parse_widget_bind(None, "127.0.0.1:65535".parse().unwrap()).is_err(),
             "no port can default past 65535"
         );
+    }
+
+    #[tokio::test]
+    async fn the_shutdown_window_settles_a_finished_run_and_cancels_the_rest() {
+        let (_directory, state) = test_state().await;
+        assert_eq!(inflight_run_count(&state), 0);
+
+        // A run that finishes before the window empties the registry.
+        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+        state
+            .cancellations
+            .lock()
+            .expect("cancel map poisoned")
+            .insert("run-settled".into(), cancel_tx);
+        assert_eq!(inflight_run_count(&state), 1);
+        state
+            .cancellations
+            .lock()
+            .expect("cancel map poisoned")
+            .remove("run-settled");
+        tokio::time::timeout(Duration::from_secs(2), wait_for_runs_to_settle(&state))
+            .await
+            .expect("the settle wait must return once no run is in flight");
+        assert_eq!(inflight_run_count(&state), 0);
+
+        // A run that does not finish is cancelled when the window expires.
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        state
+            .cancellations
+            .lock()
+            .expect("cancel map poisoned")
+            .insert("run-stuck".into(), cancel_tx);
+        cancel_inflight_runs(&state);
+        assert!(
+            *cancel_rx.borrow(),
+            "an unsettled run must be cancelled at the end of the window"
+        );
+        assert_eq!(inflight_run_count(&state), 1);
     }
 
     #[tokio::test]
@@ -33386,6 +34730,179 @@ Body text.
             .next()
             .unwrap();
         (message.id, widget)
+    }
+
+    #[tokio::test]
+    async fn widget_snapshot_route_refuses_when_storage_quota_is_exhausted() {
+        let (_directory, state) = test_state().await;
+        let conversation = state.store.create_conversation().await.unwrap();
+        let attachment =
+            put_test_attachment(&state, "sales.csv", b"month,revenue\n2026-01-01,12000\n").await;
+        let (message_id, widget) =
+            chart_run(&state, &conversation.id, &attachment.id, &attachment.id).await;
+        set_test_storage_quota(&state, 0).await;
+        let body = serde_json::json!({
+            "widget_id": widget.widget_id,
+            "spec_sha256": widget.spec_sha256.unwrap(),
+            "columns": ["month", "revenue"],
+            "rows": [{"month": "2026-01-01", "revenue": 12000}],
+            "row_count": 1,
+            "truncated": false
+        });
+        let response = app(state)
+            .oneshot(memory_http(
+                Method::POST,
+                format!("/api/v1/messages/{message_id}/widget-snapshots"),
+                Some(body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = response_json(response).await;
+        assert_eq!(body["code"], "quota_exceeded");
+        assert!(body["message"].as_str().unwrap().contains("storage_bytes"));
+    }
+
+    #[tokio::test]
+    async fn fetch_evidence_route_refuses_when_storage_quota_is_exhausted() {
+        let (endpoint, _) = recording_eggsearch(
+            vec!["web_search", "fetch"],
+            vec![(
+                "fetch",
+                serde_json::json!({"structuredContent": {"results": [{
+                    "ok": true,
+                    "label": "https://example.test/source",
+                    "response": {
+                        "fetched": true,
+                        "final_url": "https://example.test/source",
+                        "text": "Fetched source text"
+                    }
+                }]}}),
+            )],
+        )
+        .await;
+        let (_directory, mut state) = test_state().await;
+        state.eggsearch = Some(EggsearchClient::new(&endpoint).unwrap());
+        let conversation = state.store.create_conversation().await.unwrap();
+        state
+            .store
+            .save_web_evidence(vec![eggui_store::WebEvidence {
+                id: "source-1".into(),
+                conversation_id: conversation.id.clone(),
+                title: "Source".into(),
+                url: "https://example.test/source".into(),
+                snippet: "A source.".into(),
+                trust: "external_untrusted".into(),
+                content_snapshot: None,
+                snapshot_sha256: None,
+                created_at_ms: now_ms(),
+                fetched_at_ms: None,
+            }])
+            .await
+            .unwrap();
+        set_test_storage_quota(&state, 0).await;
+        let response = app(state.clone())
+            .oneshot(memory_http(
+                Method::POST,
+                format!(
+                    "/api/v1/conversations/{}/evidence/source-1/fetch",
+                    conversation.id
+                ),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = response_json(response).await;
+        assert_eq!(body["code"], "quota_exceeded");
+        let evidence = state
+            .store
+            .list_web_evidence(conversation.id)
+            .await
+            .unwrap();
+        assert!(evidence[0].content_snapshot.is_none());
+    }
+
+    #[tokio::test]
+    async fn web_search_route_refuses_when_storage_quota_is_exhausted() {
+        let (endpoint, _) = recording_eggsearch(
+            vec!["web_search", "fetch"],
+            vec![(
+                "web_search",
+                serde_json::json!({"structuredContent": {"results": [{
+                    "id": "src-quota-1",
+                    "title": "Quota source",
+                    "url": "https://example.test/quota",
+                    "snippet": "A source that must not be stored.",
+                    "trust_markers": {"text_framed": false}
+                }]}}),
+            )],
+        )
+        .await;
+        let (_directory, mut state) = test_state().await;
+        state.eggsearch = Some(EggsearchClient::new(&endpoint).unwrap());
+        let conversation = state.store.create_conversation().await.unwrap();
+        set_test_storage_quota(&state, 0).await;
+        let response = app(state.clone())
+            .oneshot(memory_http(
+                Method::POST,
+                format!("/api/v1/conversations/{}/web-search", conversation.id),
+                Some(serde_json::json!({"query": "storage quota"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = response_json(response).await;
+        assert_eq!(body["code"], "quota_exceeded");
+        assert!(body["message"].as_str().unwrap().contains("storage_bytes"));
+        let evidence = state
+            .store
+            .list_web_evidence(conversation.id)
+            .await
+            .unwrap();
+        assert!(
+            evidence.is_empty(),
+            "a refused web search must store no evidence"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_tool_persists_no_evidence_when_storage_quota_is_exhausted() {
+        let (endpoint, _) = recording_eggsearch(vec!["web_search", "fetch"], vec![]).await;
+        let (_directory, mut state) = test_state().await;
+        state.eggsearch = Some(EggsearchClient::new(&endpoint).unwrap());
+        let run = m004_run(&state, Vec::new()).await;
+        let mut tools =
+            worker_tool_state(ResearchBudget::standard(Duration::from_secs(180)), false);
+        set_test_storage_quota(&state, 0).await;
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let calls = vec![eggui_core::ToolCallReady {
+            id: "call-1".into(),
+            name: "fetch".into(),
+            arguments: serde_json::json!({"urls": ["https://example.test/source"]}).to_string(),
+        }];
+        let messages = execute_tool_calls(&state, &run, calls, &mut tools, None, &cancel_rx)
+            .await
+            .unwrap();
+        let text = messages
+            .iter()
+            .filter(|message| message.role == "tool")
+            .map(|message| message.content.as_str().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("storage_bytes"),
+            "the refusal must name the quota dimension: {text}"
+        );
+        let evidence = state
+            .store
+            .list_web_evidence(run.conversation_id.clone())
+            .await
+            .unwrap();
+        assert!(
+            evidence.is_empty(),
+            "a refused fetch must store no evidence"
+        );
     }
 
     #[tokio::test]
@@ -43186,6 +44703,107 @@ Body text.
         assert_eq!(history.len(), 1, "no schedule means no successor");
     }
 
+    /// Fixture backend that pauses the first provider round of every run so
+    /// access can be revoked or disabled before dispatch starts the next round.
+    struct GlobalAccessRevalidationBackend {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        calls_by_run: std::sync::Arc<std::sync::Mutex<HashMap<String, usize>>>,
+        first_request: mpsc::UnboundedSender<String>,
+        release_first: std::sync::Arc<tokio::sync::Semaphore>,
+    }
+
+    impl eggui_integrations::ModelBackend for GlobalAccessRevalidationBackend {
+        fn list_models<'a>(
+            &'a self,
+            _connection: &'a eggui_integrations::catalog::ProviderConnection,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<ModelDescriptor>, ProviderError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn stream_chat(
+            &self,
+            _connection: eggui_integrations::catalog::ProviderConnection,
+            request: ChatRequest,
+            run_id: String,
+            _conversation_id: String,
+        ) -> Result<mpsc::Receiver<GenerationEvent>, ProviderError> {
+            let first_sequence = request.next_sequence.unwrap_or(1);
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let first_for_run = {
+                let mut calls = self.calls_by_run.lock().unwrap();
+                let count = calls.entry(run_id.clone()).or_default();
+                let first = *count == 0;
+                *count = (*count).saturating_add(1);
+                first
+            };
+            let (sender, receiver) = mpsc::channel(8);
+            if first_for_run {
+                let _ = self.first_request.send(run_id.clone());
+                let release = self.release_first.clone();
+                tokio::spawn(async move {
+                    let Ok(permit) = release.acquire_owned().await else {
+                        return;
+                    };
+                    permit.forget();
+                    let events = vec![
+                        GenerationEventKind::Usage {
+                            input_tokens: Some(1),
+                            output_tokens: Some(1),
+                        },
+                        GenerationEventKind::ToolCallsReady {
+                            calls: vec![ToolCallReady {
+                                id: "revalidation-call".into(),
+                                name: "unsupported_fixture_tool".into(),
+                                arguments: "{}".into(),
+                            }],
+                        },
+                    ];
+                    for (offset, event) in events.into_iter().enumerate() {
+                        if sender
+                            .send(GenerationEvent {
+                                version: eggui_core::GENERATION_EVENT_VERSION,
+                                run_id: run_id.clone(),
+                                sequence: first_sequence.saturating_add(offset as u64),
+                                event,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            } else {
+                let events = [
+                    GenerationEventKind::TextDelta {
+                        text: "unexpected second provider request".into(),
+                    },
+                    GenerationEventKind::Completed {
+                        finish_reason: Some("stop".into()),
+                        final_text: Some("unexpected second provider request".into()),
+                        research_paper: None,
+                        gaps: vec![],
+                    },
+                ];
+                for (offset, event) in events.into_iter().enumerate() {
+                    let _ = sender.try_send(GenerationEvent {
+                        version: eggui_core::GENERATION_EVENT_VERSION,
+                        run_id: run_id.clone(),
+                        sequence: first_sequence.saturating_add(offset as u64),
+                        event,
+                    });
+                }
+            }
+            Ok(receiver)
+        }
+    }
+
     /// Fixture backend for the bot-budget dispatch test. The first provider
     /// call spends more than the allowance and asks for one harmless tool call;
     /// the second call must never happen.
@@ -45291,6 +46909,243 @@ Body text.
         assert_eq!(budget.used_today, 60, "overshoot is bounded by one call");
         let usage = store.list_bot_usage(bot.id, 1).await.unwrap();
         assert_eq!(usage[0].model_calls, 1);
+    }
+
+    #[tokio::test]
+    async fn global_provider_access_is_revalidated_before_each_upstream_request() {
+        let (directory, mut state) = test_state().await;
+        let roles = state.auth.control.list_roles().await.unwrap();
+        let role = roles
+            .iter()
+            .find(|role| role.name == "admin")
+            .or_else(|| roles.first())
+            .expect("the control store has a built-in role");
+        let account_id = "global-revalidation-test".to_owned();
+        state
+            .auth
+            .control
+            .insert_account(&eggui_control::Account {
+                id: account_id.clone(),
+                username: account_id.clone(),
+                display_name: "Global revalidation test".into(),
+                password_hash: "test-hash".into(),
+                role: role.name.clone(),
+                role_id: role.id.clone(),
+                state: "active".into(),
+                data_root: directory
+                    .path()
+                    .join("accounts/global-revalidation-test")
+                    .to_string_lossy()
+                    .into_owned(),
+                disabled_at_ms: None,
+                must_change_password: false,
+                created_at_ms: now_ms(),
+                updated_at_ms: now_ms(),
+                last_login_at_ms: None,
+            })
+            .await
+            .unwrap();
+        state.account_id = account_id.clone();
+        state.role = role.name.clone();
+        state.bind_account_services(&account_id);
+
+        let (first_request, mut first_requests) = mpsc::unbounded_channel();
+        let release_first = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let opened_global = ProviderManager::open(directory.path().join("global-providers.toml"))
+            .await
+            .unwrap();
+        let backend_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let global_manager = ProviderManager {
+            catalog: opened_global.catalog,
+            backend: std::sync::Arc::new(GlobalAccessRevalidationBackend {
+                calls: backend_calls.clone(),
+                calls_by_run: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+                first_request,
+                release_first: release_first.clone(),
+            }),
+        };
+        let provider = global_manager
+            .create(eggui_integrations::catalog::ConnectionInput {
+                name: "Global fixture".into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                models_url: None,
+                api_key_env: None,
+                api_key: None,
+                clear_credentials: false,
+                clear_models_url: false,
+                send_opencode_session: None,
+            })
+            .await
+            .unwrap();
+        let provider_id = provider.id.clone();
+        let now = now_ms();
+        state
+            .auth
+            .control
+            .save_global_provider(
+                eggui_control::provider_access::GlobalProvider {
+                    id: provider_id.clone(),
+                    name: provider.name.clone(),
+                    kind: "openai-compatible".into(),
+                    base_url: provider.base_url.clone(),
+                    discovery_url: provider.models_url.clone(),
+                    enabled: true,
+                    created_by: None,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let grant = state
+            .auth
+            .control
+            .create_provider_grant(&provider_id, "account", &account_id, None, None, now)
+            .await
+            .unwrap();
+        assert!(state.global_provider_manager.set(global_manager).is_ok());
+        assert!(
+            state
+                .auth
+                .control
+                .resolve_global_provider(&account_id, &provider_id)
+                .await
+                .is_ok()
+        );
+        let configured = state
+            .global_provider_manager()
+            .await
+            .unwrap()
+            .connection(&provider_id)
+            .await
+            .expect("the global provider catalog contains its connection");
+        assert_eq!(configured.name, "Global fixture");
+        global_providers::resolve_global_connection(&state, &provider_id)
+            .await
+            .unwrap_or_else(|refusal| panic!("global provider fixture was refused: {refusal:?}"));
+
+        let conversation = state.store.create_conversation().await.unwrap();
+        let started = state
+            .store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: conversation.id,
+                user_content: "first provider round".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: provider_id.clone(),
+                model_id: "fixture-model".into(),
+            })
+            .await
+            .unwrap();
+        let run_id = started.run.id.clone();
+        let dispatch = {
+            let state = state.clone();
+            let run = started.run.clone();
+            tokio::spawn(async move { dispatch_run(state, run).await })
+        };
+        let first_signal =
+            tokio::time::timeout(Duration::from_secs(5), first_requests.recv()).await;
+        if first_signal.is_err() {
+            let terminal = state
+                .store
+                .run_terminal_event(run_id.clone())
+                .await
+                .unwrap();
+            panic!("dispatch never reached the global backend; terminal={terminal:?}");
+        }
+        assert_eq!(first_signal.unwrap().as_deref(), Some(run_id.as_str()));
+        assert!(
+            state
+                .auth
+                .control
+                .revoke_provider_grant(&provider_id, &grant.id, None, None, now_ms())
+                .await
+                .unwrap()
+        );
+        release_first.add_permits(1);
+        dispatch.await.unwrap().unwrap();
+
+        assert_eq!(
+            state
+                .store
+                .run_terminal_event(run_id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .event,
+            GenerationEventKind::Failed {
+                code: "provider_not_allowed".into(),
+                message: "This account is not allowed to use that global provider.".into(),
+            }
+        );
+
+        let _grant = state
+            .auth
+            .control
+            .create_provider_grant(&provider_id, "account", &account_id, None, None, now_ms())
+            .await
+            .unwrap();
+        let conversation = state.store.create_conversation().await.unwrap();
+        let started = state
+            .store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: conversation.id,
+                user_content: "second provider round".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: provider_id.clone(),
+                model_id: "fixture-model".into(),
+            })
+            .await
+            .unwrap();
+        let run_id = started.run.id.clone();
+        let dispatch = {
+            let state = state.clone();
+            let run = started.run.clone();
+            tokio::spawn(async move { dispatch_run(state, run).await })
+        };
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), first_requests.recv())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(run_id.as_str())
+        );
+        assert!(
+            state
+                .auth
+                .control
+                .set_global_provider_enabled(&provider_id, false, None, None, now_ms())
+                .await
+                .unwrap()
+        );
+        release_first.add_permits(1);
+        dispatch.await.unwrap().unwrap();
+        let terminal = state
+            .store
+            .run_terminal_event(run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            terminal.event,
+            GenerationEventKind::Failed {
+                code: "provider_disabled".into(),
+                message: "That global provider is disabled.".into(),
+            }
+        );
+
+        assert_eq!(
+            backend_calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "revocation and disablement prevent another upstream request"
+        );
     }
 
     #[tokio::test]

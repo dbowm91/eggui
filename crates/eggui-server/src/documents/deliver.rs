@@ -67,6 +67,10 @@ pub async fn deliver(
         DocumentFormat::Md => StoredKind::Text,
     };
     let name = file_name(title, format);
+    let _storage_guard =
+        crate::quotas::reserve_storage(state, (bytes.len() as u64).saturating_add(16 * 1024))
+            .await
+            .map_err(|refusal| DocumentError::new(refusal.code(), refusal.message()))?;
     let record = state
         .attachments
         .persist(name, stored_kind, bytes)
@@ -105,7 +109,7 @@ pub async fn deliver(
         ));
     }
     let library_kind = eggui_store::library_kind_for(&media_type, &record.name);
-    let library_asset = match library::capture_generated_asset_with_row(
+    let library_asset = match library::capture_generated_asset_with_row_reserved(
         state,
         run_id,
         conversation_id,

@@ -252,11 +252,58 @@ impl ConnectionCatalog {
             .cloned()
     }
 
-    pub async fn create(&self, input: ConnectionInput) -> Result<ConnectionSummary, String> {
+    pub fn prepare_create(input: ConnectionInput) -> Result<ProviderConnection, String> {
         if input.clear_models_url {
             return Err("Cannot clear a model discovery URL when creating a connection.".into());
         }
-        let connection = ProviderConnection::from_input(input)?;
+        ProviderConnection::from_input(input)
+    }
+
+    /// Prepares an update without persisting it, for callers that must durably
+    /// journal the complete target before changing the catalog.
+    pub async fn prepare_update(
+        &self,
+        id: &str,
+        input: ConnectionInput,
+    ) -> Result<Option<ProviderConnection>, String> {
+        let connections = self.connections.read().await;
+        let Some(existing) = connections.iter().find(|entry| entry.id == id) else {
+            return Ok(None);
+        };
+        prepare_updated_connection(existing, id, input).map(Some)
+    }
+
+    /// Idempotently inserts or replaces the fully prepared connection with this
+    /// stable id. Validation and persistence complete before memory is changed.
+    pub async fn upsert_by_id(&self, connection: ProviderConnection) -> Result<(), String> {
+        connection.validate()?;
+        if connection.id.trim().is_empty()
+            || connection.id.len() > 128
+            || connection.id.chars().any(char::is_control)
+        {
+            return Err("Connection id is invalid.".into());
+        }
+        let mut connections = self.connections.write().await;
+        let matches = connections
+            .iter()
+            .filter(|entry| entry.id == connection.id)
+            .count();
+        if matches > 1 {
+            return Err("Provider catalog contains duplicate connection ids.".into());
+        }
+        let mut next = connections.clone();
+        if let Some(existing) = next.iter_mut().find(|entry| entry.id == connection.id) {
+            *existing = connection;
+        } else {
+            next.push(connection);
+        }
+        self.persist(&next).await?;
+        *connections = next;
+        Ok(())
+    }
+
+    pub async fn create(&self, input: ConnectionInput) -> Result<ConnectionSummary, String> {
+        let connection = Self::prepare_create(input)?;
         let mut connections = self.connections.write().await;
         let mut next = connections.clone();
         next.push(connection.clone());
@@ -270,35 +317,17 @@ impl ConnectionCatalog {
         id: &str,
         input: ConnectionInput,
     ) -> Result<Option<ConnectionSummary>, String> {
-        let mut connection = ProviderConnection::from_input(input.clone())?;
         let mut connections = self.connections.write().await;
-        let mut next = connections.clone();
-        let Some(existing) = next.iter_mut().find(|entry| entry.id == id) else {
+        let Some(existing) = connections.iter().find(|entry| entry.id == id).cloned() else {
             return Ok(None);
         };
-        connection.id = id.to_owned();
-        if input.clear_models_url {
-            if input.models_url.is_some() {
-                return Err(
-                    "Clear the model discovery URL or provide a replacement, not both.".into(),
-                );
-            }
-            connection.models_url = None;
-        } else if connection.models_url.is_none() {
-            connection.models_url = existing.models_url.clone();
-        }
-        if input.send_opencode_session.is_none() {
-            connection.send_opencode_session = existing.send_opencode_session;
-        }
-        if input.clear_credentials {
-            if input.api_key.is_some() || input.api_key_env.is_some() {
-                return Err("Clear credentials or provide a replacement, not both.".into());
-            }
-        } else if connection.api_key.is_none() && connection.api_key_env.is_none() {
-            connection.api_key = existing.api_key.clone();
-            connection.api_key_env = existing.api_key_env.clone();
-        }
-        *existing = connection.clone();
+        let connection = prepare_updated_connection(&existing, id, input)?;
+        let mut next = connections.clone();
+        let target = next
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .ok_or_else(|| "Provider catalog changed while updating a connection.".to_owned())?;
+        *target = connection.clone();
         self.persist(&next).await?;
         *connections = next;
         Ok(Some(connection.summary()))
@@ -353,6 +382,36 @@ impl ConnectionCatalog {
             .map_err(|_| "Cannot atomically replace provider settings.".to_owned())?;
         Ok(())
     }
+}
+
+fn prepare_updated_connection(
+    existing: &ProviderConnection,
+    id: &str,
+    input: ConnectionInput,
+) -> Result<ProviderConnection, String> {
+    let mut connection = ProviderConnection::from_input(input.clone())?;
+    connection.id = id.to_owned();
+    if input.clear_models_url {
+        if input.models_url.is_some() {
+            return Err("Clear the model discovery URL or provide a replacement, not both.".into());
+        }
+        connection.models_url = None;
+    } else if connection.models_url.is_none() {
+        connection.models_url = existing.models_url.clone();
+    }
+    if input.send_opencode_session.is_none() {
+        connection.send_opencode_session = existing.send_opencode_session;
+    }
+    if input.clear_credentials {
+        if input.api_key.is_some() || input.api_key_env.is_some() {
+            return Err("Clear credentials or provide a replacement, not both.".into());
+        }
+    } else if connection.api_key.is_none() && connection.api_key_env.is_none() {
+        connection.api_key = existing.api_key.clone();
+        connection.api_key_env = existing.api_key_env.clone();
+    }
+    connection.validate()?;
+    Ok(connection)
 }
 
 fn normalize_api_key(value: Option<String>) -> Result<Option<String>, String> {
@@ -488,6 +547,47 @@ mod tests {
         assert_eq!(public["authentication_configured"], true);
         assert!(public.get("api_key_env").is_none());
         assert!(!public.to_string().contains("LOCAL_MODEL_KEY"));
+    }
+
+    #[tokio::test]
+    async fn prepared_connection_upsert_preserves_stable_id_and_validates_before_mutation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("providers.toml");
+        let catalog = ConnectionCatalog::open(&path).await.unwrap();
+        let prepared = ConnectionCatalog::prepare_create(ConnectionInput {
+            name: "Prepared provider".into(),
+            base_url: "http://127.0.0.1:9988/v1".into(),
+            models_url: None,
+            api_key_env: None,
+            api_key: Some("sk-prepared-test-key".into()),
+            clear_credentials: false,
+            clear_models_url: false,
+            send_opencode_session: Some(true),
+        })
+        .unwrap();
+        let stable_id = prepared.id.clone();
+        catalog.upsert_by_id(prepared.clone()).await.unwrap();
+
+        let mut replacement = prepared;
+        replacement.name = "Prepared provider updated".into();
+        catalog.upsert_by_id(replacement.clone()).await.unwrap();
+
+        assert_eq!(replacement.id, stable_id);
+        assert_eq!(catalog.list().await.len(), 1);
+        assert_eq!(catalog.get(&stable_id).await, Some(replacement.clone()));
+        assert_eq!(
+            ConnectionCatalog::open(&path)
+                .await
+                .unwrap()
+                .get(&stable_id)
+                .await,
+            Some(replacement.clone())
+        );
+
+        let mut invalid = replacement.clone();
+        invalid.name.clear();
+        assert!(catalog.upsert_by_id(invalid).await.is_err());
+        assert_eq!(catalog.get(&stable_id).await, Some(replacement));
     }
 
     #[tokio::test]

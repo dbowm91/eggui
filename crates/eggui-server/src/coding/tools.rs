@@ -150,6 +150,8 @@ pub(crate) enum WorkspaceToolError {
     Ambiguous,
     Argument(String),
     Budget(&'static str),
+    QuotaExceeded,
+    QuotaUnavailable,
     Failed(String),
     ExecFailed(String),
 }
@@ -168,6 +170,8 @@ impl WorkspaceToolError {
             Self::Ambiguous => "edit_ambiguous",
             Self::Argument(_) => "argument_invalid",
             Self::Budget(_) => "budget_exhausted",
+            Self::QuotaExceeded => "quota_exceeded",
+            Self::QuotaUnavailable => "quota_unavailable",
             Self::Failed(_) => "workspace_failed",
             Self::ExecFailed(_) => "exec_failed",
         }
@@ -197,6 +201,11 @@ impl WorkspaceToolError {
                     .to_owned()
             }
             Self::Budget(message) => (*message).to_owned(),
+            Self::QuotaExceeded => "The storage_bytes quota has been reached.".to_owned(),
+            Self::QuotaUnavailable => {
+                "The storage_bytes quota could not be measured or bounded safely; this write was refused."
+                    .to_owned()
+            }
         }
     }
 }
@@ -563,6 +572,26 @@ pub(crate) fn edit_file(
     replace_all: bool,
     max_bytes: usize,
 ) -> Result<FileEdit, WorkspaceToolError> {
+    let target = readable_file(guard, relative)?;
+    let bytes = std::fs::read(&target).map_err(|_| WorkspaceToolError::NotFound)?;
+    let (_before, after, matches) = edit_contents(&bytes, old, new, replace_all, max_bytes)?;
+    let after_bytes = after.as_bytes();
+    write_atomic(&target, after_bytes)?;
+    Ok(FileEdit {
+        replacements: matches,
+        before_sha256: sha256_hex(&bytes),
+        after_sha256: sha256_hex(after_bytes),
+        bytes_written: after_bytes.len() as u64,
+    })
+}
+
+fn edit_contents(
+    bytes: &[u8],
+    old: &str,
+    new: &str,
+    replace_all: bool,
+    max_bytes: usize,
+) -> Result<(String, String, usize), WorkspaceToolError> {
     if old.is_empty() {
         return Err(WorkspaceToolError::Argument(
             "`old` must not be empty.".to_owned(),
@@ -571,8 +600,6 @@ pub(crate) fn edit_file(
     if old.len().saturating_add(new.len()) > MAX_EDIT_OPS_CHARS {
         return Err(WorkspaceToolError::TooLarge);
     }
-    let target = readable_file(guard, relative)?;
-    let bytes = std::fs::read(&target).map_err(|_| WorkspaceToolError::NotFound)?;
     if bytes.len() as u64 > MAX_EDIT_FILE_BYTES {
         return Err(WorkspaceToolError::TooLarge);
     }
@@ -580,7 +607,7 @@ pub(crate) fn edit_file(
     if sniff.contains(&0) {
         return Err(WorkspaceToolError::Binary);
     }
-    let before = String::from_utf8_lossy(&bytes).into_owned();
+    let before = String::from_utf8_lossy(bytes).into_owned();
     let matches = before.matches(old).count();
     if matches == 0 {
         return Err(WorkspaceToolError::NoMatch);
@@ -593,21 +620,71 @@ pub(crate) fn edit_file(
     } else {
         before.replacen(old, new, 1)
     };
-    let after_bytes = after.as_bytes();
-    // The run's write budget is exact: refuse before touching the file rather
-    // than report exhaustion after a successful write.
-    if after_bytes.len() > max_bytes {
+    if after.len() > max_bytes {
         return Err(WorkspaceToolError::Budget(
             "This run has used its 4 MiB workspace write budget.",
         ));
     }
-    write_atomic(&target, after_bytes)?;
-    Ok(FileEdit {
-        replacements: matches,
-        before_sha256: sha256_hex(&bytes),
-        after_sha256: sha256_hex(after_bytes),
-        bytes_written: after_bytes.len() as u64,
-    })
+    Ok((before, after, matches))
+}
+
+pub(crate) fn preview_edit_sizes(
+    guard: &WorkspacePaths,
+    relative: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+    max_bytes: usize,
+) -> Result<(u64, u64), WorkspaceToolError> {
+    let target = readable_file(guard, relative)?;
+    let bytes = std::fs::read(&target).map_err(|_| WorkspaceToolError::NotFound)?;
+    let (_, after, _) = edit_contents(&bytes, old, new, replace_all, max_bytes)?;
+    Ok((bytes.len() as u64, after.len() as u64))
+}
+
+pub(crate) fn existing_write_file_size(
+    guard: &WorkspacePaths,
+    relative: &str,
+    mode: WriteMode,
+) -> Result<Option<u64>, WorkspaceToolError> {
+    if relative.trim().is_empty() {
+        return Err(WorkspaceToolError::Argument(
+            "`path` is required.".to_owned(),
+        ));
+    }
+    let target = match guard.resolve(relative) {
+        Ok(path) => path,
+        Err(PathError::NotFound) => return Ok(None),
+        Err(error) => return Err(path_error(error)),
+    };
+    if target == guard.root() {
+        return Err(WorkspaceToolError::InvalidPath(
+            "A workspace path must stay inside the workspace.".to_owned(),
+        ));
+    }
+    let metadata = match std::fs::symlink_metadata(&target) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(WorkspaceToolError::Failed(
+                "That file could not be inspected.".to_owned(),
+            ));
+        }
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(WorkspaceToolError::InvalidPath(
+            "That path is a symbolic link, so it cannot be written.".to_owned(),
+        ));
+    }
+    if metadata.is_dir() {
+        return Err(WorkspaceToolError::InvalidPath(
+            "That path is a directory.".to_owned(),
+        ));
+    }
+    if mode == WriteMode::Create {
+        return Err(WorkspaceToolError::Exists);
+    }
+    Ok(Some(metadata.len()))
 }
 
 /// Resolve a write target: refuse a symlinked final component, create missing
@@ -1294,6 +1371,31 @@ pub(crate) async fn dispatch(
                 )
                 .into());
             }
+            let storage_lock = crate::quotas::lock_storage(state).await;
+            let existing_size = state
+                .coding_workspaces
+                .existing_write_file_size(workspace_id, &path, mode)
+                .await
+                .map_err(DispatchError::Tool)?;
+            let replaced = if mode == WriteMode::Overwrite {
+                existing_size.unwrap_or(0)
+            } else {
+                0
+            };
+            let _storage_guard = crate::quotas::reserve_storage_locked(
+                state,
+                storage_lock,
+                (content.len() as u64).saturating_add(16 * 1024),
+                replaced,
+            )
+            .await
+            .map_err(|refusal| match refusal {
+                crate::quotas::StorageQuotaRefusal::Exceeded => WorkspaceToolError::QuotaExceeded,
+                crate::quotas::StorageQuotaRefusal::Unavailable
+                | crate::quotas::StorageQuotaRefusal::Unbounded => {
+                    WorkspaceToolError::QuotaUnavailable
+                }
+            })?;
             let write = state
                 .coding_workspaces
                 .write_workspace_file(workspace_id, &path, content.as_bytes(), mode)
@@ -1321,6 +1423,33 @@ pub(crate) async fn dispatch(
             let new = string_argument(&arguments, "new")?;
             let replace_all = boolean_argument(&arguments, "replace_all")?;
             let remaining = budget.write_allowance()?;
+            let storage_lock = crate::quotas::lock_storage(state).await;
+            let (existing_size, new_size) = state
+                .coding_workspaces
+                .preview_workspace_edit_sizes(
+                    workspace_id,
+                    &path,
+                    &old,
+                    &new,
+                    replace_all,
+                    remaining,
+                )
+                .await
+                .map_err(DispatchError::Tool)?;
+            let _storage_guard = crate::quotas::reserve_storage_locked(
+                state,
+                storage_lock,
+                new_size.saturating_add(16 * 1024),
+                existing_size,
+            )
+            .await
+            .map_err(|refusal| match refusal {
+                crate::quotas::StorageQuotaRefusal::Exceeded => WorkspaceToolError::QuotaExceeded,
+                crate::quotas::StorageQuotaRefusal::Unavailable
+                | crate::quotas::StorageQuotaRefusal::Unbounded => {
+                    WorkspaceToolError::QuotaUnavailable
+                }
+            })?;
             let edit = state
                 .coding_workspaces
                 .edit_workspace_file(workspace_id, &path, &old, &new, replace_all, remaining)
@@ -1380,8 +1509,20 @@ pub(crate) async fn dispatch(
             if *cancel.borrow() {
                 return Err(DispatchError::Cancelled);
             }
+            let storage_guard = crate::quotas::reserve_unbounded_storage(state)
+                .await
+                .map_err(|refusal| match refusal {
+                    crate::quotas::StorageQuotaRefusal::Exceeded => {
+                        WorkspaceToolError::QuotaExceeded
+                    }
+                    crate::quotas::StorageQuotaRefusal::Unavailable
+                    | crate::quotas::StorageQuotaRefusal::Unbounded => {
+                        WorkspaceToolError::QuotaUnavailable
+                    }
+                })?;
             budget.execs = budget.execs.saturating_add(1);
             let timeout = request.timeout.min(allowance);
+            drop(storage_guard);
             let output = state
                 .coding_workspaces
                 .run_command_once(workspace_id, &request.argv, &request.cwd, timeout, cancel)

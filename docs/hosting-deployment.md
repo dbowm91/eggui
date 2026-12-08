@@ -122,6 +122,17 @@ sudo -u eggui /usr/local/bin/eggui doctor --data-dir /var/lib/eggui/data --confi
 Use the same stop/restore/start sequence with launchctl on macOS. Keep archives
 encrypted at rest and test restores on a separate stopped instance.
 
+## Stopping the server
+
+SIGTERM (systemd `systemctl stop`, launchd `launchctl bootout`) stops the
+listener first, so no new request is accepted. In-flight runs then get 10
+seconds to finish and commit their answer; the runs that are still running
+after that window are cancelled through the same path the owner cancel uses.
+Coding helpers get their own 10-second window to stop. The sequence stays
+inside the systemd unit's `TimeoutStopSec=30`, so the process ends on its
+own; a request that is still draining when the supervisor's timeout expires is
+ended by the supervisor's kill.
+
 ## Limits, health, and readiness
 
 The login limiter allows five failed attempts per normalized username/source

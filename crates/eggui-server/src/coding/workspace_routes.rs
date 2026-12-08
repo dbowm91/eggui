@@ -23,6 +23,7 @@ fn workspace_error(error: WorkspaceError) -> Response {
         | WorkspaceError::Exists
         | WorkspaceError::Limit
         | WorkspaceError::RuntimeNotReady => StatusCode::CONFLICT,
+        WorkspaceError::QuotaExceeded => StatusCode::FORBIDDEN,
         WorkspaceError::InvalidTitle(_)
         | WorkspaceError::InvalidPath(_)
         | WorkspaceError::InvalidConversation => StatusCode::UNPROCESSABLE_ENTITY,
@@ -74,6 +75,16 @@ pub async fn create_coding_workspace(
     state: AppState,
     Json(input): Json<CreateWorkspaceRequest>,
 ) -> Response {
+    let _storage_guard = match crate::quotas::reserve_storage(&state, 64 * 1024).await {
+        Ok(guard) => guard,
+        Err(refusal) => return refusal.response(),
+    };
+    if crate::quotas::refresh_coding_workspace_quota(&state)
+        .await
+        .is_err()
+    {
+        return crate::quotas::WorkspaceQuotaUnavailable.response();
+    }
     match state
         .coding_workspaces
         .create(input.title.as_deref(), input.conversation_id.as_deref())

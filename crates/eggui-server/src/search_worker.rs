@@ -857,6 +857,14 @@ impl Worker {
             .cloned()
             .map(|evidence| crate::evidence_to_web(evidence, self.run.conversation_id.clone(), now))
             .collect();
+        let _storage_guard = match crate::reserve_web_evidence_records(&self.state, &records).await
+        {
+            Ok(guard) => guard,
+            Err(_) => {
+                self.push_warning("Could not persist research sources within the storage quota.");
+                return;
+            }
+        };
         if self.state.store.save_web_evidence(records).await.is_err() {
             self.push_warning("Could not persist research sources for citations.");
         }
@@ -967,7 +975,23 @@ impl Worker {
             candidate.fetched_at_ms = Some(crate::current_time_ms());
         }
         let snapshot: String = document.text.chars().take(MAX_SNAPSHOT_CHARS).collect();
-        let _ = self
+        let _storage_guard = match crate::reserve_existing_evidence_snapshot(
+            &self.state,
+            &self.run.conversation_id,
+            &evidence.id,
+            &snapshot,
+        )
+        .await
+        {
+            Ok(Some(guard)) => guard,
+            Ok(None) | Err(_) => {
+                self.push_warning(
+                    "Fetched source text could not be stored within the account quota.",
+                );
+                return;
+            }
+        };
+        if !self
             .state
             .store
             .fetch_web_evidence(
@@ -977,7 +1001,12 @@ impl Worker {
                 document.sha256.clone(),
                 crate::current_time_ms(),
             )
-            .await;
+            .await
+            .unwrap_or(false)
+        {
+            self.push_warning("Fetched source text could not be stored locally.");
+            return;
+        }
         let _ = self
             .state
             .store
@@ -1086,8 +1115,47 @@ impl Worker {
         let now = crate::current_time_ms();
         let record =
             crate::evidence_to_web(evidence.clone(), self.run.conversation_id.clone(), now);
-        let _ = self.state.store.save_web_evidence(vec![record]).await;
-        let _ = self
+        {
+            let _storage_guard = match crate::reserve_web_evidence_records(
+                &self.state,
+                std::slice::from_ref(&record),
+            )
+            .await
+            {
+                Ok(guard) => guard,
+                Err(_) => {
+                    self.push_warning(
+                        "Repository evidence could not be stored within the account quota.",
+                    );
+                    return;
+                }
+            };
+            if self
+                .state
+                .store
+                .save_web_evidence(vec![record])
+                .await
+                .is_err()
+            {
+                self.push_warning("Repository evidence could not be stored locally.");
+                return;
+            }
+        }
+        let _storage_guard = match crate::reserve_existing_evidence_snapshot(
+            &self.state,
+            &self.run.conversation_id,
+            &evidence.id,
+            &snapshot,
+        )
+        .await
+        {
+            Ok(Some(guard)) => guard,
+            Ok(None) | Err(_) => {
+                self.push_warning("Repository text could not be stored within the account quota.");
+                return;
+            }
+        };
+        if !self
             .state
             .store
             .fetch_web_evidence(
@@ -1097,7 +1165,12 @@ impl Worker {
                 sha256,
                 now,
             )
-            .await;
+            .await
+            .unwrap_or(false)
+        {
+            self.push_warning("Repository text could not be stored locally.");
+            return;
+        }
         let _ = self
             .state
             .store

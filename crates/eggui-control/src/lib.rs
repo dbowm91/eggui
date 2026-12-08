@@ -176,6 +176,15 @@ impl ControlStore {
         .await
     }
 
+    /// The schema version currently stored in the control database.
+    pub async fn schema_version(&self) -> Result<i64, ControlError> {
+        self.call(|connection| {
+            let version = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            Ok(version)
+        })
+        .await
+    }
+
     /// Every account, oldest first.
     pub async fn list_accounts(&self) -> Result<Vec<Account>, ControlError> {
         self.call(|connection| {
@@ -815,6 +824,10 @@ mod tests {
     async fn a_fresh_database_has_no_accounts_and_reports_its_schema_version() {
         let (store, _directory) = store().await;
         assert_eq!(store.account_count().await.unwrap(), 0);
+        assert_eq!(
+            store.schema_version().await.unwrap(),
+            CONTROL_SCHEMA_VERSION
+        );
         let connection = Connection::open(store.path()).unwrap();
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))

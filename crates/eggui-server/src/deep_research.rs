@@ -2073,6 +2073,19 @@ async fn persist_discovery(state: &AppState, run: &RunRecord, discovery: &mut Di
         .iter()
         .map(|source| super::evidence_to_web(source.evidence.clone(), conversation_id.clone(), now))
         .collect();
+    let _storage_guard = match crate::reserve_web_evidence_records(state, &records).await {
+        Ok(guard) => guard,
+        Err(_) => {
+            let _ = activity(
+                state,
+                run,
+                "error",
+                "Deep research · evidence exceeded the account storage quota",
+            )
+            .await;
+            return false;
+        }
+    };
     // One transaction stores the whole set. If the store refuses it, the rows
     // are stored one at a time, so a single malformed source cannot cost the
     // whole run; a source that still cannot be stored cannot be linked.
@@ -2220,18 +2233,28 @@ async fn read_sources(
                         continue;
                     };
                     let fetched_at_ms = current_time_ms();
-                    if state
-                        .store
-                        .fetch_web_evidence(
-                            run.conversation_id.clone(),
-                            source.evidence.id.clone(),
-                            document.text.clone(),
-                            document.sha256,
-                            fetched_at_ms,
-                        )
-                        .await
-                        .unwrap_or(false)
+                    let stored = match crate::reserve_existing_evidence_snapshot(
+                        state,
+                        &run.conversation_id,
+                        &source.evidence.id,
+                        &document.text,
+                    )
+                    .await
                     {
+                        Ok(Some(_storage_guard)) => state
+                            .store
+                            .fetch_web_evidence(
+                                run.conversation_id.clone(),
+                                source.evidence.id.clone(),
+                                document.text.clone(),
+                                document.sha256,
+                                fetched_at_ms,
+                            )
+                            .await
+                            .unwrap_or(false),
+                        Ok(None) | Err(_) => false,
+                    };
+                    if stored {
                         result.fetched += 1;
                         result
                             .text_by_id
@@ -3166,6 +3189,19 @@ async fn run_legacy(
         .cloned()
         .map(|source| super::evidence_to_web(source, conversation_id.clone(), now))
         .collect();
+    let _storage_guard = match crate::reserve_web_evidence_records(state, &records).await {
+        Ok(guard) => guard,
+        Err(_) => {
+            let _ = activity(
+                state,
+                run,
+                "error",
+                "Deep research · evidence exceeded the account storage quota",
+            )
+            .await;
+            return failed("Deep research sources could not be stored within the account quota.");
+        }
+    };
     if state.store.save_web_evidence(records).await.is_err() {
         let _ = activity(
             state,
@@ -3182,6 +3218,7 @@ async fn run_legacy(
             .insert_run_evidence(run.id.clone(), conversation_id.clone(), source.id.clone())
             .await;
     }
+    drop(_storage_guard);
 
     let targets = legacy_fetch_targets(&report, &sources);
     let mut fetched = 0;
@@ -3203,19 +3240,33 @@ async fn run_legacy(
                     let Some(source) = source_for_url(&sources, &document.url) else {
                         continue;
                     };
-                    if state
-                        .store
-                        .fetch_web_evidence(
-                            conversation_id.clone(),
-                            source.id.clone(),
-                            document.text,
-                            document.sha256,
-                            current_time_ms(),
-                        )
-                        .await
-                        .unwrap_or(false)
+                    let stored = match crate::reserve_existing_evidence_snapshot(
+                        state,
+                        &conversation_id,
+                        &source.id,
+                        &document.text,
+                    )
+                    .await
                     {
+                        Ok(Some(_storage_guard)) => state
+                            .store
+                            .fetch_web_evidence(
+                                conversation_id.clone(),
+                                source.id.clone(),
+                                document.text,
+                                document.sha256,
+                                current_time_ms(),
+                            )
+                            .await
+                            .unwrap_or(false),
+                        Ok(None) | Err(_) => false,
+                    };
+                    if stored {
                         fetched += 1;
+                    } else {
+                        fetch_warnings.push(
+                            "A fetched source could not be stored within the account quota.".into(),
+                        );
                     }
                 }
             }

@@ -359,6 +359,46 @@ fn edit_requires_exactly_one_match_and_writes_nothing_on_failure() {
 }
 
 #[test]
+fn storage_preflight_sizes_replacements_without_mutating_files() {
+    let root = root();
+    tools::write_file(&root.guard, "target.txt", b"old", WriteMode::Create).unwrap();
+    assert_eq!(
+        tools::existing_write_file_size(&root.guard, "target.txt", WriteMode::Overwrite).unwrap(),
+        Some(3)
+    );
+    assert_eq!(
+        tools::existing_write_file_size(&root.guard, "target.txt", WriteMode::Append).unwrap(),
+        Some(3)
+    );
+    assert_eq!(
+        tools::existing_write_file_size(&root.guard, "new/deep.txt", WriteMode::Create).unwrap(),
+        None
+    );
+    assert_eq!(
+        tools::existing_write_file_size(&root.guard, "target.txt", WriteMode::Create).unwrap_err(),
+        WorkspaceToolError::Exists
+    );
+
+    assert_eq!(
+        tools::preview_edit_sizes(
+            &root.guard,
+            "target.txt",
+            "old",
+            "replacement",
+            false,
+            MAX_WRITE_BYTES_PER_RUN,
+        )
+        .unwrap(),
+        (3, 11)
+    );
+    assert_eq!(
+        std::fs::read(root.path.join("target.txt")).unwrap(),
+        b"old",
+        "quota preflight must not mutate the file"
+    );
+}
+
+#[test]
 fn edit_refuses_before_writing_when_the_run_budget_is_short() {
     let root = root();
     tools::write_file(&root.guard, "budget.txt", b"one", WriteMode::Create).unwrap();

@@ -160,6 +160,10 @@ pub(crate) async fn save_asset(state: AppState, Json(input): Json<SaveAssetReque
             source_run_id: None,
         },
     };
+    let _storage_guard = match crate::quotas::reserve_storage(&state, 16 * 1024).await {
+        Ok(guard) => guard,
+        Err(refusal) => return refusal.response(),
+    };
     match state.store.register_library_asset(input).await {
         Ok((asset, created)) => {
             let status = if created {
@@ -327,6 +331,40 @@ pub(crate) async fn capture_generated_asset(
 /// Library row id for its card and its `coding_artifacts` reference. The
 /// existing best-effort wrapper keeps the research path unchanged.
 pub(crate) async fn capture_generated_asset_with_row(
+    state: &AppState,
+    run_id: &str,
+    conversation_id: &str,
+    attachment_id: &str,
+    title: &str,
+    kind: &str,
+) -> Result<eggui_store::LibraryAsset, ()> {
+    let storage_lock = crate::quotas::lock_storage(state).await;
+    match state
+        .store
+        .library_asset_for_attachment(attachment_id.to_owned())
+        .await
+    {
+        Ok(Some(asset)) => return Ok(asset),
+        Ok(None) => {}
+        Err(_) => return Err(()),
+    }
+    let _storage_guard = crate::quotas::reserve_storage_locked(state, storage_lock, 16 * 1024, 0)
+        .await
+        .map_err(|_| ())?;
+    capture_generated_asset_with_row_reserved(
+        state,
+        run_id,
+        conversation_id,
+        attachment_id,
+        title,
+        kind,
+    )
+    .await
+}
+
+/// Register a generated Library row when the caller already holds the
+/// account storage reservation for the enclosing attachment delivery.
+pub(crate) async fn capture_generated_asset_with_row_reserved(
     state: &AppState,
     run_id: &str,
     conversation_id: &str,

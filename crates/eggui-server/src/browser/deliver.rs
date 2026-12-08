@@ -5,7 +5,7 @@
 //! refuse HTML, XHTML and SVG outright — a downloaded page never becomes an
 //! inline-executable asset.
 
-use crate::library::capture_generated_asset_with_row;
+use crate::library::capture_generated_asset_with_row_reserved;
 use crate::{AppState, AttachmentFailure, StoredKind};
 
 /// A stored browser file. Ids are opaque and no host path is returned.
@@ -37,6 +37,13 @@ impl DeliveryError {
         Self {
             code: "attachment_too_large",
             message: "The file is larger than the attachment limit.",
+        }
+    }
+
+    fn quota(refusal: crate::quotas::StorageQuotaRefusal) -> Self {
+        Self {
+            code: refusal.code(),
+            message: refusal.message(),
         }
     }
 }
@@ -81,6 +88,10 @@ pub(crate) async fn deliver_file(
     title: &str,
     bytes: &[u8],
 ) -> Result<DeliveredFile, DeliveryError> {
+    let _storage_guard =
+        crate::quotas::reserve_storage(state, (bytes.len() as u64).saturating_add(16 * 1024))
+            .await
+            .map_err(DeliveryError::quota)?;
     let record = state
         .attachments
         .persist(name, kind, bytes)
@@ -104,7 +115,7 @@ pub(crate) async fn deliver_file(
         return Err(DeliveryError::storage());
     }
     let library_kind = eggui_store::library_kind_for(&record.media_type, &record.name);
-    let asset = match capture_generated_asset_with_row(
+    let asset = match capture_generated_asset_with_row_reserved(
         state,
         run_id,
         conversation_id,
@@ -152,6 +163,10 @@ pub(crate) async fn deliver_download(
         .first_raw()
         .unwrap_or("application/octet-stream")
         .to_owned();
+    let _storage_guard =
+        crate::quotas::reserve_storage(state, (bytes.len() as u64).saturating_add(16 * 1024))
+            .await
+            .map_err(DeliveryError::quota)?;
     let record = state
         .attachments
         .put(file_name, declared, bytes)
@@ -175,7 +190,7 @@ pub(crate) async fn deliver_download(
         return Err(DeliveryError::storage());
     }
     let library_kind = eggui_store::library_kind_for(&record.media_type, &record.name);
-    let asset = match capture_generated_asset_with_row(
+    let asset = match capture_generated_asset_with_row_reserved(
         state,
         run_id,
         conversation_id,

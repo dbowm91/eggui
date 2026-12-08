@@ -364,9 +364,23 @@ pub struct ReadinessPayload {
     pub migration_state: MigrationState,
 }
 
-pub fn readiness_payload(account_count: i64, migration_state: MigrationState) -> ReadinessPayload {
+pub fn migration_state_for_schema_version(version: i64) -> MigrationState {
+    if version == eggui_control::CONTROL_SCHEMA_VERSION {
+        MigrationState::Current
+    } else {
+        // Migrations are completed transactionally before the listener starts.
+        // A mismatch while serving therefore means the control plane is not ready.
+        MigrationState::Failed
+    }
+}
+
+pub fn readiness_payload(
+    control_schema_version: i64,
+    account_count: i64,
+    migration_state: MigrationState,
+) -> ReadinessPayload {
     ReadinessPayload {
-        control_schema_version: eggui_control::CONTROL_SCHEMA_VERSION,
+        control_schema_version,
         account_count,
         migration_state,
     }
@@ -393,6 +407,22 @@ pub fn graceful_shutdown_sequence(settle_bound: Duration) -> [GracefulShutdownSt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readiness_migration_state_tracks_the_persisted_schema_version() {
+        assert_eq!(
+            migration_state_for_schema_version(eggui_control::CONTROL_SCHEMA_VERSION),
+            MigrationState::Current
+        );
+        assert_eq!(
+            migration_state_for_schema_version(eggui_control::CONTROL_SCHEMA_VERSION - 1),
+            MigrationState::Failed
+        );
+        assert_eq!(
+            migration_state_for_schema_version(eggui_control::CONTROL_SCHEMA_VERSION + 1),
+            MigrationState::Failed
+        );
+    }
 
     fn config(bind: &str, public_url: Option<&str>, trust_proxy: Option<&str>) -> PublicConfig {
         PublicConfig {
@@ -556,7 +586,12 @@ mod tests {
 
     #[test]
     fn readiness_contains_only_version_aggregate_count_and_migration_state() {
-        let body = serde_json::to_value(readiness_payload(3, MigrationState::Current)).unwrap();
+        let body = serde_json::to_value(readiness_payload(
+            eggui_control::CONTROL_SCHEMA_VERSION,
+            3,
+            MigrationState::Current,
+        ))
+        .unwrap();
         assert_eq!(
             body["control_schema_version"],
             eggui_control::CONTROL_SCHEMA_VERSION

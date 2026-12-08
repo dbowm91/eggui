@@ -12,6 +12,16 @@ use eggui_store::{
 use serde::Deserialize;
 
 fn agent_error(error: StoreError) -> Response {
+    if let Some((code, message)) = error.0.split_once(':') {
+        let status = match code {
+            "quota_exceeded" => Some(StatusCode::FORBIDDEN),
+            "quota_unavailable" => Some(StatusCode::SERVICE_UNAVAILABLE),
+            _ => None,
+        };
+        if let Some(status) = status {
+            return api_error(status, code, message.trim());
+        }
+    }
     let (status, code) = match error.0.as_str() {
         eggui_store::AGENT_UNKNOWN => (StatusCode::NOT_FOUND, "agent_unknown"),
         eggui_store::AGENT_LIMIT_REACHED => (StatusCode::CONFLICT, "agent_limit_reached"),
@@ -3314,6 +3324,15 @@ fn memory_harness_log_entry(row: &eggui_store::MemoryHarnessEdit) -> serde_json:
     })
 }
 
+fn delegated_workspace_allocation_message(error: &crate::coding::WorkspaceError) -> String {
+    let detail = error.message();
+    if error.code().starts_with("quota_") {
+        format!("{}: {}", error.code(), detail)
+    } else {
+        format!("Workspace allocation refused: {detail}")
+    }
+}
+
 async fn handle_delegate_agent(
     state: &AppState,
     run: &eggui_core::RunRecord,
@@ -3359,6 +3378,28 @@ async fn handle_delegate_agent(
     if !matches!(workspace_mode.as_str(), "own" | "share" | "none") {
         return super::tool_message(call, "workspace_mode must be own, share or none.");
     }
+    let _workspace_storage_guard = if workspace_mode == "own" {
+        if crate::quotas::refresh_coding_workspace_quota(state)
+            .await
+            .is_err()
+        {
+            return super::tool_message(
+                call,
+                "quota_unavailable: the coding_workspaces quota could not be checked safely.",
+            );
+        }
+        match crate::quotas::reserve_storage(state, 64 * 1024).await {
+            Ok(guard) => Some(guard),
+            Err(refusal) => {
+                return super::tool_message(
+                    call,
+                    format!("{}: {}", refusal.code(), refusal.message()),
+                );
+            }
+        }
+    } else {
+        None
+    };
     let workspace = if workspace_mode == "own" {
         match state
             .coding_workspaces
@@ -3367,10 +3408,7 @@ async fn handle_delegate_agent(
         {
             Ok(workspace) => Some(workspace),
             Err(error) => {
-                return super::tool_message(
-                    call,
-                    format!("Workspace allocation refused: {}", error.message()),
-                );
+                return super::tool_message(call, delegated_workspace_allocation_message(&error));
             }
         }
     } else {
@@ -4716,13 +4754,27 @@ async fn set_agent_workspace_mode(
     } else {
         false
     };
+    let _workspace_storage_guard = if workspace_mode == "own" && !has_live_own_workspace {
+        crate::quotas::refresh_coding_workspace_quota(state)
+            .await
+            .map_err(|_| StoreError("quota_unavailable:coding_workspaces".into()))?;
+        Some(
+            crate::quotas::reserve_storage(state, 64 * 1024)
+                .await
+                .map_err(|refusal| {
+                    StoreError(format!("{}: {}", refusal.code(), refusal.message()))
+                })?,
+        )
+    } else {
+        None
+    };
     let descriptor = if workspace_mode == "own" && !has_live_own_workspace {
         Some(
             state
                 .coding_workspaces
                 .prepare_agent_workspace(&target.name)
                 .await
-                .map_err(|error| StoreError(error.message()))?,
+                .map_err(|error| StoreError(format!("{}: {}", error.code(), error.message())))?,
         )
     } else {
         None
@@ -6067,6 +6119,16 @@ mod tests {
         http::{Request, header},
     };
     use tower::ServiceExt;
+
+    #[test]
+    fn delegated_workspace_quota_refusal_keeps_code_and_dimension() {
+        let message =
+            delegated_workspace_allocation_message(&crate::coding::WorkspaceError::QuotaExceeded);
+        assert_eq!(
+            message,
+            "quota_exceeded: The coding_workspaces quota has been reached."
+        );
+    }
 
     async fn harness() -> (tempfile::TempDir, eggui_store::Store, axum::Router) {
         let directory = tempfile::tempdir().unwrap();

@@ -4,6 +4,8 @@ use fs2::FileExt;
 use rusqlite::{Connection, OptionalExtension, backup::Backup};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
@@ -93,6 +95,14 @@ pub fn backup(data_dir: &Path, archive_path: &Path) -> Result<(), String> {
     if archive_path.exists() {
         return Err("Backup destination already exists; choose a new path.".into());
     }
+    // The provider pair is snapshotted under the same cross-process lock the
+    // provider write path holds, so a backup never catches a half-written
+    // global provider. The in-process mutation mutex cannot do this: the
+    // backup command runs in its own process.
+    let _global_provider_barrier = crate::global_providers::GlobalProviderFileLock::acquire(
+        &crate::global_providers::global_provider_lock_path_in_data_dir(data_dir),
+    )
+    .map_err(|error| format!("{error} Retry the private backup."))?;
     let _attachment_barrier = lock_attachments(data_dir, true)?;
     let token = Uuid::new_v4();
     let scratch = parent.join(format!(".eggui-snapshot-{token}"));
@@ -179,6 +189,21 @@ pub fn backup(data_dir: &Path, archive_path: &Path) -> Result<(), String> {
             add_archive_file(
                 &global_provider_secrets,
                 "global-providers.toml",
+                &scratch,
+                &mut payloads,
+                &mut sequence,
+            )?;
+        }
+        let global_provider_journal =
+            data_dir.join(crate::global_providers::GLOBAL_PROVIDER_JOURNAL_FILENAME);
+        if path_exists(&global_provider_journal)? {
+            if control_database.is_none() {
+                return Err("Global provider recovery journal requires a control database.".into());
+            }
+            require_regular_file(&global_provider_journal, "Global provider recovery journal")?;
+            add_archive_file(
+                &global_provider_journal,
+                crate::global_providers::GLOBAL_PROVIDER_JOURNAL_FILENAME,
                 &scratch,
                 &mut payloads,
                 &mut sequence,
@@ -1140,6 +1165,31 @@ fn default_global_provider_catalog_version() -> u32 {
 fn doctor_global_provider_secrets(data_dir: &Path, failures: &mut Vec<String>) {
     let control_path = data_dir.join("control.sqlite3");
     let secrets_path = data_dir.join("global-providers.toml");
+    let journal_path = data_dir.join(crate::global_providers::GLOBAL_PROVIDER_JOURNAL_FILENAME);
+    match path_exists(&journal_path) {
+        Ok(false) => {}
+        Ok(true) => {
+            let readable = match fs::symlink_metadata(&journal_path) {
+                Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+                    #[cfg(unix)]
+                    let private = metadata.permissions().mode() & 0o777 == 0o600;
+                    #[cfg(not(unix))]
+                    let private = true;
+                    private && File::open(&journal_path).is_ok()
+                }
+                _ => false,
+            };
+            let state = if readable { "is pending" } else { "is unreadable" };
+            failures.push(format!(
+                "global provider write-ahead journal {} {state}; remedy: restart EggUI to replay it; if it remains, restore the matching private server backup or repair the provider in Admin → Providers.",
+                crate::global_providers::GLOBAL_PROVIDER_JOURNAL_FILENAME
+            ));
+        }
+        Err(_) => failures.push(format!(
+            "global provider write-ahead journal {} could not be inspected; remedy: repair data-directory permissions and rerun doctor.",
+            crate::global_providers::GLOBAL_PROVIDER_JOURNAL_FILENAME
+        )),
+    }
     let control_exists = match path_exists(&control_path) {
         Ok(exists) => exists,
         Err(error) => {
@@ -1181,10 +1231,18 @@ fn doctor_global_provider_secrets(data_dir: &Path, failures: &mut Vec<String>) {
         return;
     }
     let providers = match connection
-        .prepare("SELECT id, enabled FROM global_providers ORDER BY id")
+        .prepare(
+            "SELECT id, name, base_url, discovery_url, enabled FROM global_providers ORDER BY id",
+        )
         .and_then(|mut statement| {
             let rows = statement.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, i64>(4)? != 0,
+                ))
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
         }) {
@@ -1217,7 +1275,18 @@ fn doctor_global_provider_secrets(data_dir: &Path, failures: &mut Vec<String>) {
     } else {
         None
     };
-    for (id, enabled) in providers {
+    let metadata_ids = providers
+        .iter()
+        .map(|(id, _, _, _, _)| id.clone())
+        .collect::<BTreeSet<_>>();
+    if let Some(catalog) = catalog.as_ref() {
+        for provider in &catalog.connections {
+            if !metadata_ids.contains(&provider.id) {
+                failures.push(format!("global provider secret entry {} has no control metadata row; remedy: restore the matching control database or remove the stale private entry.", provider.id));
+            }
+        }
+    }
+    for (id, name, base_url, discovery_url, enabled) in providers {
         if !enabled {
             continue;
         }
@@ -1228,6 +1297,13 @@ fn doctor_global_provider_secrets(data_dir: &Path, failures: &mut Vec<String>) {
             failures.push(format!("global provider {id} has no credential entry in global-providers.toml; remedy: restore that private file or re-enter the credential in Admin → Providers."));
             continue;
         };
+        if provider.name != name
+            || provider.base_url != base_url
+            || provider.models_url != discovery_url
+        {
+            failures.push(format!("global provider {id} metadata does not match its private catalog entry; remedy: restore the matching private file or update the provider in Admin → Providers."));
+            continue;
+        }
         let has_inline_key = provider
             .api_key
             .as_deref()
@@ -1422,6 +1498,7 @@ fn supported_archive_file(path: &Path) -> bool {
                 | "eggui.sqlite3"
                 | "providers.toml"
                 | "global-providers.toml"
+                | "global-providers.pending.json"
                 | "mcp.toml"
                 | "plugins.toml"
         );
@@ -1561,6 +1638,9 @@ fn validate_layout_paths(
         let is_control = path == "control.sqlite3" && layout.control_database.is_some();
         let is_global_provider_secrets =
             path == "global-providers.toml" && layout.control_database.is_some();
+        let is_global_provider_journal = path
+            == crate::global_providers::GLOBAL_PROVIDER_JOURNAL_FILENAME
+            && layout.control_database.is_some();
         let is_account = parts.first() == Some(&"accounts")
             && parts
                 .get(1)
@@ -1577,6 +1657,7 @@ fn validate_layout_paths(
             ) && (parts.len() >= 2 || directories.contains(path)));
         if !(is_control
             || is_global_provider_secrets
+            || is_global_provider_journal
             || is_account
             || is_accounts_parent
             || is_legacy)
@@ -2728,6 +2809,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn backup_refuses_while_a_global_provider_write_holds_the_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let control = ControlStore::open(data.join("control.sqlite3"))
+            .await
+            .unwrap();
+        create_test_account(&control, &data, "account-one").await;
+        drop(control);
+        let lock = crate::global_providers::GlobalProviderFileLock::acquire(
+            &crate::global_providers::global_provider_lock_path_in_data_dir(&data),
+        )
+        .unwrap();
+
+        let archive = root.path().join("accounts.tar.gz");
+        let error = backup(&data, &archive).unwrap_err();
+        assert!(
+            error.contains("being updated by another process"),
+            "the backup must refuse while a provider write holds the lock: {error}"
+        );
+        assert!(!archive.exists(), "a refused backup publishes no archive");
+
+        drop(lock);
+        backup(&data, &archive).unwrap();
+        assert!(archive.exists());
+    }
+
+    #[tokio::test]
     async fn backup_contains_control_accounts_and_private_global_provider_secrets() {
         let root = tempfile::tempdir().unwrap();
         let data = root.path().join("data");
@@ -2752,6 +2860,10 @@ api_key = "sk-backup-secret"
         )
         .unwrap();
         set_private(&File::open(&global_provider_path).unwrap()).unwrap();
+        let journal_path = data.join(crate::global_providers::GLOBAL_PROVIDER_JOURNAL_FILENAME);
+        let journal_bytes = b"{\"api_key\":\"sk-pending-backup-secret\"}";
+        fs::write(&journal_path, journal_bytes).unwrap();
+        set_private(&File::open(&journal_path).unwrap()).unwrap();
 
         let archive = root.path().join("accounts.tar.gz");
         backup(&data, &archive).unwrap();
@@ -2766,6 +2878,9 @@ api_key = "sk-backup-secret"
         let global_provider_copy =
             String::from_utf8(entries["global-providers.toml"].clone()).unwrap();
         assert!(global_provider_copy.contains("sk-global-backup-secret"));
+        let journal_copy =
+            entries[crate::global_providers::GLOBAL_PROVIDER_JOURNAL_FILENAME].clone();
+        assert!(String::from_utf8_lossy(&journal_copy).contains("sk-pending-backup-secret"));
 
         let restored_dir = root.path().join("restored-global-provider");
         restore(&archive, &restored_dir).unwrap();
@@ -2773,11 +2888,22 @@ api_key = "sk-backup-secret"
             fs::read_to_string(restored_dir.join("global-providers.toml")).unwrap(),
             global_provider_copy
         );
+        let restored_journal_path =
+            restored_dir.join(crate::global_providers::GLOBAL_PROVIDER_JOURNAL_FILENAME);
+        assert_eq!(fs::read(&restored_journal_path).unwrap(), journal_copy);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
                 fs::metadata(restored_dir.join("global-providers.toml"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&restored_journal_path)
                     .unwrap()
                     .permissions()
                     .mode()
@@ -2891,7 +3017,7 @@ api_key = "sk-backup-secret"
                     name: "Doctor global provider".into(),
                     kind: "openai-compatible".into(),
                     base_url: "https://example.test/v1".into(),
-                    discovery_url: None,
+                    discovery_url: Some("https://example.test/models".into()),
                     enabled: true,
                     created_by: Some("doctor-admin".into()),
                     created_at_ms: now_ms(),
@@ -2904,19 +3030,60 @@ api_key = "sk-backup-secret"
             .unwrap();
         drop(control);
 
+        let journal_path = data.join(crate::global_providers::GLOBAL_PROVIDER_JOURNAL_FILENAME);
+        fs::write(
+            &journal_path,
+            b"malformed pending journal sk-doctor-journal-secret",
+        )
+        .unwrap();
+        set_private(&File::open(&journal_path).unwrap()).unwrap();
+        let journal_problem = doctor(&data, &config, true).unwrap_err();
+        assert!(journal_problem.contains("global provider write-ahead journal"));
+        assert!(journal_problem.contains("restart EggUI to replay it"));
+        assert!(!journal_problem.contains("sk-doctor-journal-secret"));
+        fs::remove_file(&journal_path).unwrap();
+
         let missing = doctor(&data, &config, true).unwrap_err();
         assert!(missing.contains("doctor-global-provider"));
         assert!(missing.contains("global-providers.toml"));
         assert!(!missing.contains("sk-global-doctor-secret"));
 
         let secret_path = data.join("global-providers.toml");
-        fs::write(
-            &secret_path,
-            "version = 1\n[[connections]]\nid = \"doctor-global-provider\"\nname = \"Doctor global provider\"\nbase_url = \"https://example.test/v1\"\napi_key = \"sk-global-doctor-secret\"\n",
-        )
-        .unwrap();
+        let matching_catalog = "version = 1\n[[connections]]\nid = \"doctor-global-provider\"\nname = \"Doctor global provider\"\nbase_url = \"https://example.test/v1\"\nmodels_url = \"https://example.test/models\"\napi_key = \"sk-global-doctor-secret\"\n";
+        fs::write(&secret_path, matching_catalog).unwrap();
         set_private(&File::open(&secret_path).unwrap()).unwrap();
         doctor(&data, &config, true).expect("the matching private secret catalog passes doctor");
+
+        for (stored, drifted) in [
+            (
+                "name = \"Doctor global provider\"",
+                "name = \"Drifted provider name\"",
+            ),
+            (
+                "base_url = \"https://example.test/v1\"",
+                "base_url = \"https://drifted.example.test/v1\"",
+            ),
+            (
+                "models_url = \"https://example.test/models\"",
+                "models_url = \"https://drifted.example.test/models\"",
+            ),
+        ] {
+            fs::write(&secret_path, matching_catalog.replace(stored, drifted)).unwrap();
+            set_private(&File::open(&secret_path).unwrap()).unwrap();
+            let drift = doctor(&data, &config, true).unwrap_err();
+            assert!(drift.contains("doctor-global-provider"));
+            assert!(drift.contains("metadata does not match"));
+            assert!(!drift.contains("sk-global-doctor-secret"));
+        }
+
+        let catalog_with_orphan = format!(
+            "{matching_catalog}\n[[connections]]\nid = \"orphan-global-secret\"\nname = \"Orphan\"\nbase_url = \"https://orphan.example.test/v1\"\napi_key = \"sk-orphan-secret\"\n"
+        );
+        fs::write(&secret_path, catalog_with_orphan).unwrap();
+        set_private(&File::open(&secret_path).unwrap()).unwrap();
+        let orphan = doctor(&data, &config, true).unwrap_err();
+        assert!(orphan.contains("orphan-global-secret"));
+        assert!(!orphan.contains("sk-orphan-secret"));
     }
 
     #[tokio::test]
