@@ -9,6 +9,8 @@ pub mod paths;
 pub mod registry;
 pub mod runtime;
 
+#[cfg(test)]
+mod isolation;
 pub use adoption::adopt_legacy_data;
 pub use paths::AccountError;
 pub use registry::{AccountRegistry, ActiveAccount};

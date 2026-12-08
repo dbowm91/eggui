@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use eggui_control::{Account, ControlStore};
+use tokio::sync::Mutex as AsyncMutex;
 
 use super::paths::{AccountError, AccountPaths};
 use super::runtime::AccountRuntime;
@@ -36,6 +37,11 @@ struct Inner {
     data_dir: PathBuf,
     limit: usize,
     state: Mutex<State>,
+    /// One opening lock per account. The content store runs its schema
+    /// migration when the database is opened, so two callers that open one
+    /// account at the same time would race that migration and one of them
+    /// would fail. The lock makes the opening of an account single-flight.
+    opens: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
 }
 
 /// The open account runtimes.
@@ -52,6 +58,7 @@ impl AccountRegistry {
                 data_dir: data_dir.into(),
                 limit: MAX_OPEN_ACCOUNTS,
                 state: Mutex::new(State::default()),
+                opens: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -97,17 +104,16 @@ impl AccountRegistry {
 
     /// The account's runtime, opening it when it is not open yet.
     pub async fn runtime(&self, account_id: &str) -> Result<Arc<AccountRuntime>, AccountError> {
-        {
-            let mut state = self
-                .inner
-                .state
-                .lock()
-                .map_err(|_| AccountError("The account registry is not available.".into()))?;
-            if let Some(entry) = state.entries.get(account_id) {
-                let runtime = entry.runtime.clone();
-                touch(&mut state, account_id);
-                return Ok(runtime);
-            }
+        if let Some(runtime) = self.open_runtime(account_id)? {
+            return Ok(runtime);
+        }
+        // The account is not open yet. Only one caller opens it: the store
+        // migrates the account database when it opens it, and two
+        // concurrent migrations on one file make one of them fail.
+        let opening = self.open_lock(account_id);
+        let _opening = opening.lock().await;
+        if let Some(runtime) = self.open_runtime(account_id)? {
+            return Ok(runtime);
         }
         let paths = self.paths(account_id)?;
         let runtime = Arc::new(AccountRuntime::open(account_id, paths).await?);
@@ -164,6 +170,36 @@ impl AccountRegistry {
             account_id: account_id.to_owned(),
         }
     }
+
+    /// The open runtime for an account, if it is already open.
+    fn open_runtime(&self, account_id: &str) -> Result<Option<Arc<AccountRuntime>>, AccountError> {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| AccountError("The account registry is not available.".into()))?;
+        let Some(entry) = state.entries.get(account_id) else {
+            return Ok(None);
+        };
+        let runtime = entry.runtime.clone();
+        touch(&mut state, account_id);
+        Ok(Some(runtime))
+    }
+
+    /// The lock that makes the opening of one account single-flight.
+    fn open_lock(&self, account_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = match self.inner.opens.lock() {
+            Ok(locks) => locks,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        // A lock nobody waits for any more is dropped: the map holds its
+        // last reference, so the count tells us that it is free.
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        locks
+            .entry(account_id.to_owned())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
 }
 
 /// A pinned account runtime. Dropping it releases the pin.
@@ -211,5 +247,64 @@ fn evict_over_limit(state: &mut State, limit: usize) {
         };
         state.entries.remove(&victim);
         state.order.retain(|id| id != &victim);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::Barrier;
+
+    fn registry(directory: &std::path::Path) -> AccountRegistry {
+        let control = Arc::new(
+            ControlStore::open_sync(directory.join("control.sqlite3"))
+                .expect("the control store opens"),
+        );
+        AccountRegistry::new(control, directory.join("data"))
+    }
+
+    #[tokio::test]
+    async fn one_account_opens_once_under_concurrent_callers() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry = Arc::new(registry(directory.path()));
+        let callers = 8;
+        let barrier = Arc::new(Barrier::new(callers));
+        let mut handles = Vec::new();
+        for _ in 0..callers {
+            let registry = registry.clone();
+            let barrier = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                registry.runtime("tenant-a").await
+            }));
+        }
+        let mut runtimes = Vec::new();
+        for handle in handles {
+            runtimes.push(
+                handle
+                    .await
+                    .expect("the task joins")
+                    .expect("the account opens"),
+            );
+        }
+        // Every caller gets the same runtime, and the account was opened
+        // once: the store migrates the account database when it opens it,
+        // so a second concurrent open would race that migration.
+        for runtime in &runtimes[1..] {
+            assert!(Arc::ptr_eq(&runtimes[0], runtime));
+        }
+        assert_eq!(registry.open_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_closed_account_opens_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry = registry(directory.path());
+        let first = registry.runtime("tenant-a").await.unwrap();
+        registry.close("tenant-a").await.unwrap();
+        assert_eq!(registry.open_count(), 0);
+        let second = registry.runtime("tenant-a").await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(registry.open_count(), 1);
     }
 }

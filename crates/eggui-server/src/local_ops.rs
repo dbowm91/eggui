@@ -1,7 +1,7 @@
 use eggui_store::SCHEMA_VERSION;
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use fs2::FileExt;
-use rusqlite::{Connection, backup::Backup};
+use rusqlite::{Connection, OptionalExtension, backup::Backup};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -23,6 +23,17 @@ struct Manifest {
     schema_version: i64,
     created_at_ms: i64,
     files: BTreeMap<String, FileRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout: Option<ArchiveLayout>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    directories: BTreeSet<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ArchiveLayout {
+    control_database: Option<String>,
+    account_roots: BTreeMap<String, String>,
+    legacy_root: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -77,13 +88,6 @@ pub fn backup(data_dir: &Path, archive_path: &Path) -> Result<(), String> {
     if data_meta.file_type().is_symlink() || !data_meta.is_dir() {
         return Err("Local data directory must be a real directory.".into());
     }
-    let database = data_dir.join("eggui.sqlite3");
-    if !database.is_file() {
-        return Err(format!(
-            "Conversation database was not found at {}.",
-            database.display()
-        ));
-    }
     let parent = parent_or_dot(archive_path);
     fs::create_dir_all(parent).map_err(|_| "Backup destination directory could not be created.")?;
     if archive_path.exists() {
@@ -91,109 +95,88 @@ pub fn backup(data_dir: &Path, archive_path: &Path) -> Result<(), String> {
     }
     let _attachment_barrier = lock_attachments(data_dir, true)?;
     let token = Uuid::new_v4();
-    let snapshot = parent.join(format!(".eggui-snapshot-{token}.sqlite3"));
+    let scratch = parent.join(format!(".eggui-snapshot-{token}"));
     let temp_archive = parent.join(format!(".eggui-backup-{token}.tmp"));
+    fs::create_dir(&scratch).map_err(|_| "Database snapshot directory could not be created.")?;
+    set_private_dir(&scratch)?;
+
     let result = (|| {
-        let source = Connection::open_with_flags(
-            &database,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|_| "Conversation database could not be opened for backup.")?;
-        source
-            .busy_timeout(Duration::from_secs(10))
-            .map_err(|_| "Database busy timeout could not be set.")?;
-        let mut destination =
-            Connection::open(&snapshot).map_err(|_| "Database snapshot could not be created.")?;
-        let backup = Backup::new(&source, &mut destination)
-            .map_err(|_| "Consistent database snapshot could not be started.")?;
-        backup
-            .run_to_completion(128, Duration::from_millis(25), None)
-            .map_err(|_| "Consistent database snapshot failed.")?;
-        drop(backup);
-        drop(destination);
+        let mut payloads = BTreeMap::<String, PathBuf>::new();
+        let mut directories = BTreeSet::new();
+        let mut account_roots = BTreeMap::new();
+        let mut sequence = 0usize;
+        let control_path = data_dir.join("control.sqlite3");
+        let mut adopted_account = None;
+        let control_database = if path_exists(&control_path)? {
+            require_regular_file(&control_path, "Control database")?;
+            let snapshot = scratch.join("control.sqlite3");
+            snapshot_database(
+                &control_path,
+                &snapshot,
+                eggui_control::CONTROL_SCHEMA_VERSION,
+                false,
+            )?;
+            adopted_account = read_adopted_account(&snapshot)?;
+            payloads.insert("control.sqlite3".into(), snapshot);
+            Some("control.sqlite3".into())
+        } else {
+            None
+        };
 
-        let snapshot_db = Connection::open_with_flags(
-            &snapshot,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|_| "Database snapshot could not be verified.")?;
-        let integrity: String = snapshot_db
-            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
-            .map_err(|_| "Database integrity check failed.")?;
-        if integrity != "ok" {
-            return Err("Database integrity check failed.".into());
-        }
-        let schema_version: i64 = snapshot_db
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .map_err(|_| "Database schema version could not be read.")?;
-        if schema_version > SCHEMA_VERSION {
-            return Err("Database schema is newer than this EggUI backup tool supports.".into());
-        }
-        // Integration M015: MCP tool metadata is local approval state, exactly
-        // like the 0600 `mcp.toml` that lives outside the archived data
-        // directory. A restore therefore starts every tool quarantined and the
-        // owner re-approves; no approval travels with an archive.
-        let has_mcp_metadata: bool = snapshot_db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='mcp_tool_metadata')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|_| "Database schema could not be inspected.")?;
-        if has_mcp_metadata {
-            // VACUUM rewrites the snapshot so the deleted rows do not linger in
-            // free pages; the archive carries neither the table nor its bytes.
-            snapshot_db
-                .execute_batch("DELETE FROM mcp_tool_metadata; VACUUM;")
-                .map_err(|_| "MCP metadata could not be removed from the snapshot.")?;
-        }
-        // Bot MCP grants and one-use approvals are machine-local capability
-        // state. A restore starts them paused and requires the owner to grant
-        // tools again; pending argument payloads are removed from free pages.
-        let has_bot_mcp_state: bool = snapshot_db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='bot_mcp_tool_grants')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|_| "Database schema could not be inspected.")?;
-        if has_bot_mcp_state {
-            snapshot_db
-                .execute_batch("DELETE FROM bot_mcp_tool_grants; DELETE FROM bot_mcp_approvals; UPDATE bot_capability_settings SET capabilities_paused=1; VACUUM;")
-                .map_err(|_| "Bot MCP capability state could not be removed from the snapshot.")?;
-        }
-        // A006: agent grants and the per-root MCP switch are also machine-local
-        // capability state. A restored tree has no MCP grant and remains paused
-        // until the owner explicitly designates access again.
-        let has_agent_grants: bool = snapshot_db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_grants')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|_| "Database schema could not be inspected.")?;
-        if has_agent_grants {
-            snapshot_db
-                .execute_batch("DELETE FROM agent_grants; UPDATE app_settings SET value='0' WHERE key GLOB 'mcp.agent_root.*.enabled'; INSERT OR REPLACE INTO app_settings(key,value) SELECT 'mcp.agent_root.' || id || '.enabled','0' FROM agents WHERE kind='main' AND parent_agent_id IS NULL; VACUUM;")
-                .map_err(|_| "Agent MCP capability state could not be removed from the snapshot.")?;
-        }
-        let ids = referenced_ids(&snapshot_db)?;
-        drop(snapshot_db);
-
-        let mut payloads = BTreeMap::from([("eggui.sqlite3".to_owned(), snapshot.clone())]);
-        for id in ids {
-            if Uuid::parse_str(&id).is_err() {
-                return Err("Database contains an invalid attachment reference.".into());
+        let accounts_dir = data_dir.join("accounts");
+        if path_exists(&accounts_dir)? {
+            require_real_directory(&accounts_dir, "Accounts directory")?;
+            let entries =
+                fs::read_dir(&accounts_dir).map_err(|_| "Account roots could not be scanned.")?;
+            for entry in entries {
+                let entry = entry.map_err(|_| "Account root could not be inspected.")?;
+                let id = entry.file_name().to_string_lossy().into_owned();
+                let root = entry.path();
+                require_real_directory(&root, "Account root")?;
+                crate::accounts::paths::AccountPaths::new(data_dir, &id)
+                    .map_err(|_| format!("Account root {id} has an invalid id."))?;
+                let prefix = format!("accounts/{id}");
+                collect_tree(
+                    &root,
+                    &prefix,
+                    &scratch,
+                    &mut payloads,
+                    &mut directories,
+                    &mut sequence,
+                )?;
+                account_roots.insert(id, prefix);
             }
-            validate_attachment(data_dir, &id).map_err(|e| {
-                format!("Referenced attachment {id} is invalid ({e}); backup was not published.")
-            })?;
-            for extension in ["blob", "json"] {
-                let name = format!("{id}.{extension}");
-                let path = data_dir.join("attachments").join(&name);
-                payloads.insert(format!("attachments/{name}"), path);
+            if !account_roots.is_empty() {
+                directories.insert("accounts".into());
             }
         }
+
+        let adoption_verified = adopted_account.as_deref().is_some_and(|id| {
+            account_roots.get(id).is_some_and(|prefix| {
+                let database = data_dir.join(prefix).join("eggui.sqlite3");
+                fs::symlink_metadata(&database)
+                    .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
+            })
+        });
+        let has_legacy_content = legacy_content_exists(data_dir)?;
+        let legacy_root = has_legacy_content && !adoption_verified;
+        let mut legacy_schema = None;
+        if legacy_root {
+            legacy_schema = collect_legacy_root(
+                data_dir,
+                &scratch,
+                &mut payloads,
+                &mut directories,
+                &mut sequence,
+            )?;
+        }
+        if control_database.is_none() && account_roots.is_empty() && legacy_schema.is_none() {
+            return Err(format!(
+                "Conversation database was not found at {}.",
+                data_dir.join("eggui.sqlite3").display()
+            ));
+        }
+
         let files = payloads
             .iter()
             .map(|(name, path)| {
@@ -204,9 +187,15 @@ pub fn backup(data_dir: &Path, archive_path: &Path) -> Result<(), String> {
         let manifest = Manifest {
             format_version: FORMAT_VERSION,
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
-            schema_version,
+            schema_version: legacy_schema.unwrap_or(SCHEMA_VERSION),
             created_at_ms: now_ms(),
             files,
+            layout: Some(ArchiveLayout {
+                control_database,
+                account_roots,
+                legacy_root,
+            }),
+            directories,
         };
 
         let mut output = OpenOptions::new()
@@ -255,11 +244,596 @@ pub fn backup(data_dir: &Path, archive_path: &Path) -> Result<(), String> {
         sync_directory(parent);
         Ok(())
     })();
-    let _ = fs::remove_file(&snapshot);
+    let _ = fs::remove_dir_all(&scratch);
     if result.is_err() {
         let _ = fs::remove_file(&temp_archive);
     }
     result
+}
+
+fn doctor_control_accounts(data_dir: &Path, failures: &mut Vec<String>, reports: &mut Vec<String>) {
+    let control_path = data_dir.join("control.sqlite3");
+    let mut accounts = BTreeSet::new();
+    if !control_path.exists() {
+        failures.push(
+            "control schema version unavailable: control.sqlite3 is missing; remedy: restore the control database or complete account provisioning.".into(),
+        );
+    } else if let Err(error) = require_regular_file(&control_path, "Control database") {
+        failures.push(format!(
+            "control schema version unavailable: {error}; remedy: restore a regular control.sqlite3."
+        ));
+    } else {
+        check_private_file(&control_path, failures);
+        match Connection::open_with_flags(&control_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        {
+            Ok(connection) => {
+                let mut read_accounts = true;
+                match connection
+                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                {
+                    Ok(version) if version > eggui_control::CONTROL_SCHEMA_VERSION => {
+                        let failure = format!(
+                            "control schema version v{version} is newer than this binary (supports v{}); remedy: run a binary that supports this control schema.",
+                            eggui_control::CONTROL_SCHEMA_VERSION
+                        );
+                        println!("error  {failure}");
+                        failures.push(failure);
+                        reports.push(format!("control schema version v{version}"));
+                        println!(
+                            "ok  account count unavailable because the control schema is newer"
+                        );
+                        read_accounts = false;
+                    }
+                    Ok(version) => {
+                        let report = format!("control schema version v{version}");
+                        println!(
+                            "ok  {report}; binary supports v{}",
+                            eggui_control::CONTROL_SCHEMA_VERSION
+                        );
+                        reports.push(report);
+                        if version < eggui_control::CONTROL_SCHEMA_VERSION {
+                            println!("ok  control schema migration will run at startup");
+                        }
+                    }
+                    Err(_) => {
+                        failures.push(
+                            "control schema version could not be read; remedy: restore a readable control.sqlite3.".into(),
+                        );
+                        read_accounts = false;
+                    }
+                }
+                if read_accounts {
+                    let result = connection
+                        .prepare("SELECT id FROM accounts ORDER BY id")
+                        .and_then(|mut statement| {
+                            statement
+                                .query_map([], |row| row.get::<_, String>(0))?
+                                .collect::<Result<Vec<_>, _>>()
+                        });
+                    match result {
+                        Ok(ids) => {
+                            accounts = ids.into_iter().collect();
+                            let report = format!("control account count: {}", accounts.len());
+                            println!("ok  {report}");
+                            reports.push(report);
+                        }
+                        Err(_) => failures.push(
+                            "control account count could not be read; remedy: repair or restore control.sqlite3.".into(),
+                        ),
+                    }
+                }
+            }
+            Err(_) => failures.push(
+                "control database could not be opened; remedy: restore a readable control.sqlite3."
+                    .into(),
+            ),
+        }
+    }
+
+    let accounts_dir = data_dir.join("accounts");
+    let mut disk_roots = BTreeSet::new();
+    if accounts_dir.exists() {
+        match require_real_directory(&accounts_dir, "Accounts directory") {
+            Ok(()) => match fs::read_dir(&accounts_dir) {
+                Ok(entries) => {
+                    for entry in entries {
+                        match entry {
+                            Ok(entry) => {
+                                let id = entry.file_name().to_string_lossy().into_owned();
+                                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                                    disk_roots.insert(id);
+                                }
+                            }
+                            Err(_) => failures.push(
+                                "an account root could not be inspected; remedy: repair the accounts directory permissions.".into(),
+                            ),
+                        }
+                    }
+                }
+                Err(_) => failures.push(
+                    "account roots could not be scanned; remedy: repair the accounts directory permissions.".into(),
+                ),
+            },
+            Err(error) => failures.push(format!(
+                "account roots are unavailable: {error}; remedy: replace accounts with a real directory."
+            )),
+        }
+    }
+    let bound = crate::accounts::registry::MAX_OPEN_ACCOUNTS;
+    let report = format!(
+        "account runtime bound: {bound}; on-disk account roots: {} (live open count is not observable by doctor)",
+        disk_roots.len()
+    );
+    println!("ok  {report}");
+    reports.push(report);
+    if disk_roots.len() > bound {
+        failures.push(format!(
+            "on-disk account roots exceed the open-runtime bound ({}/{bound}); remedy: reduce provisioned roots or raise the configured host bound.",
+            disk_roots.len()
+        ));
+    }
+    for id in &accounts {
+        if crate::accounts::paths::AccountPaths::new(data_dir, id).is_err() {
+            failures.push(format!(
+                "account {id} has an invalid id; remedy: repair its control-plane account record."
+            ));
+            continue;
+        }
+        let root = data_dir.join("accounts").join(id);
+        if let Err(error) = require_real_directory(&root, "Account root") {
+            failures.push(format!(
+                "account {id} failed to open: {error}; remedy: restore its account root."
+            ));
+            continue;
+        }
+        let database = root.join("eggui.sqlite3");
+        if let Err(error) = require_regular_file(&database, "Account database") {
+            failures.push(format!(
+                "account {id} failed to open: {error}; remedy: restore its content database."
+            ));
+            continue;
+        }
+        match Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            Ok(connection) => {
+                match connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)) {
+                    Ok(version) => {
+                        let report = format!("account {id} content schema version v{version}");
+                        println!("ok  {report}");
+                        reports.push(report);
+                        if version != SCHEMA_VERSION {
+                            let remedy = if version < SCHEMA_VERSION {
+                                "restart EggUI to apply the supported content migrations"
+                            } else {
+                                "run a binary that supports this newer content schema"
+                            };
+                            failures.push(format!(
+                                "account {id} content schema version v{version} does not match supported v{SCHEMA_VERSION}; remedy: {remedy}."
+                            ));
+                        }
+                    }
+                    Err(_) => failures.push(format!(
+                        "account {id} content schema version could not be read; remedy: restore a readable account database."
+                    )),
+                }
+                match connection.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0)) {
+                    Ok(integrity) if integrity == "ok" => {}
+                    _ => failures.push(format!(
+                        "account {id} database integrity check failed; remedy: restore the account from a verified backup."
+                    )),
+                }
+            }
+            Err(_) => failures.push(format!(
+                "account {id} failed to open: database is unreadable; remedy: restore its content database."
+            )),
+        }
+    }
+    for id in disk_roots.difference(&accounts) {
+        failures.push(format!(
+            "account root {id} is not registered in control.sqlite3; remedy: reconcile the root with the control-plane account records."
+        ));
+    }
+}
+
+fn path_exists(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err("Local data path could not be inspected.".into()),
+    }
+}
+
+fn require_real_directory(path: &Path, label: &str) -> Result<(), String> {
+    let meta =
+        fs::symlink_metadata(path).map_err(|_| format!("{label} could not be inspected."))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!("{label} must be a real directory."));
+    }
+    Ok(())
+}
+
+fn require_regular_file(path: &Path, label: &str) -> Result<(), String> {
+    let meta =
+        fs::symlink_metadata(path).map_err(|_| format!("{label} could not be inspected."))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!("{label} must be a regular file."));
+    }
+    Ok(())
+}
+
+fn snapshot_database(
+    source_path: &Path,
+    snapshot_path: &Path,
+    max_schema: i64,
+    scrub_mcp_state: bool,
+) -> Result<i64, String> {
+    let source = Connection::open_with_flags(
+        source_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| "Database could not be opened for backup.")?;
+    source
+        .busy_timeout(Duration::from_secs(10))
+        .map_err(|_| "Database busy timeout could not be set.")?;
+    let mut destination =
+        Connection::open(snapshot_path).map_err(|_| "Database snapshot could not be created.")?;
+    let backup = Backup::new(&source, &mut destination)
+        .map_err(|_| "Consistent database snapshot could not be started.")?;
+    backup
+        .run_to_completion(128, Duration::from_millis(25), None)
+        .map_err(|_| "Consistent database snapshot failed.")?;
+    drop(backup);
+    drop(destination);
+
+    let snapshot_db = Connection::open_with_flags(
+        snapshot_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| "Database snapshot could not be verified.")?;
+    let integrity: String = snapshot_db
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|_| "Database integrity check failed.")?;
+    if integrity != "ok" {
+        return Err("Database integrity check failed.".into());
+    }
+    let schema: i64 = snapshot_db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|_| "Database schema version could not be read.")?;
+    if schema > max_schema {
+        return Err("Database schema is newer than this EggUI binary supports.".into());
+    }
+    if scrub_mcp_state {
+        scrub_snapshot_mcp_state(&snapshot_db)?;
+    }
+    drop(snapshot_db);
+    set_private(
+        &File::open(snapshot_path).map_err(|_| "Database snapshot could not be secured.")?,
+    )?;
+    Ok(schema)
+}
+
+fn scrub_snapshot_mcp_state(snapshot_db: &Connection) -> Result<(), String> {
+    // Approval rows are machine-local capability state and must not survive a restore.
+    let has_mcp_metadata: bool = snapshot_db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='mcp_tool_metadata')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| "Database schema could not be inspected.")?;
+    if has_mcp_metadata {
+        snapshot_db
+            .execute_batch("DELETE FROM mcp_tool_metadata; VACUUM;")
+            .map_err(|_| "MCP metadata could not be removed from the snapshot.")?;
+    }
+    let has_bot_mcp_state: bool = snapshot_db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='bot_mcp_tool_grants')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| "Database schema could not be inspected.")?;
+    if has_bot_mcp_state {
+        snapshot_db
+            .execute_batch("DELETE FROM bot_mcp_tool_grants; DELETE FROM bot_mcp_approvals; UPDATE bot_capability_settings SET capabilities_paused=1; VACUUM;")
+            .map_err(|_| "Bot MCP capability state could not be removed from the snapshot.")?;
+    }
+    let has_agent_grants: bool = snapshot_db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_grants')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| "Database schema could not be inspected.")?;
+    if has_agent_grants {
+        snapshot_db
+            .execute_batch("DELETE FROM agent_grants; UPDATE app_settings SET value='0' WHERE key GLOB 'mcp.agent_root.*.enabled'; INSERT OR REPLACE INTO app_settings(key,value) SELECT 'mcp.agent_root.' || id || '.enabled','0' FROM agents WHERE kind='main' AND parent_agent_id IS NULL; VACUUM;")
+            .map_err(|_| "Agent MCP capability state could not be removed from the snapshot.")?;
+    }
+    Ok(())
+}
+
+fn read_adopted_account(control_database: &Path) -> Result<Option<String>, String> {
+    let connection =
+        Connection::open_with_flags(control_database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|_| "Control database snapshot could not be read.")?;
+    if !table_exists(&connection, "server_settings") {
+        return Ok(None);
+    }
+    connection
+        .query_row(
+            "SELECT value FROM server_settings WHERE key = 'adopted_account'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| "Adoption status could not be read from the control database.".into())
+}
+
+fn legacy_content_exists(data_dir: &Path) -> Result<bool, String> {
+    for name in [
+        "eggui.sqlite3",
+        "providers.toml",
+        "mcp.toml",
+        "plugins.toml",
+        "attachments",
+        "coding",
+        "library",
+        "space",
+        "exports",
+    ] {
+        if path_exists(&data_dir.join(name))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn collect_legacy_root(
+    data_dir: &Path,
+    scratch: &Path,
+    payloads: &mut BTreeMap<String, PathBuf>,
+    directories: &mut BTreeSet<String>,
+    sequence: &mut usize,
+) -> Result<Option<i64>, String> {
+    let database = data_dir.join("eggui.sqlite3");
+    let mut schema = None;
+    let mut attachment_ids = BTreeSet::new();
+    if path_exists(&database)? {
+        require_regular_file(&database, "Legacy conversation database")?;
+        let (version, ids) = add_content_database(
+            &database,
+            data_dir,
+            "eggui.sqlite3",
+            scratch,
+            payloads,
+            sequence,
+        )?;
+        schema = Some(version);
+        attachment_ids = ids;
+    }
+    for name in ["providers.toml", "mcp.toml", "plugins.toml"] {
+        let path = data_dir.join(name);
+        if path_exists(&path)? {
+            require_regular_file(&path, "Legacy configuration file")?;
+            add_archive_file(&path, name, scratch, payloads, sequence)?;
+        }
+    }
+    for name in ["coding", "library", "space", "exports"] {
+        let path = data_dir.join(name);
+        if path_exists(&path)? {
+            collect_tree(&path, name, scratch, payloads, directories, sequence)?;
+        }
+    }
+    let attachment_dir = data_dir.join("attachments");
+    if path_exists(&attachment_dir)? {
+        require_real_directory(&attachment_dir, "Legacy attachment directory")?;
+        directories.insert("attachments".into());
+        if schema.is_none() {
+            collect_tree(
+                &attachment_dir,
+                "attachments",
+                scratch,
+                payloads,
+                directories,
+                sequence,
+            )?;
+        } else {
+            for id in attachment_ids {
+                validate_attachment(data_dir, &id).map_err(|error| {
+                    format!(
+                        "Referenced attachment {id} is invalid ({error}); backup was not published."
+                    )
+                })?;
+                for extension in ["blob", "json"] {
+                    let filename = format!("{id}.{extension}");
+                    let path = attachment_dir.join(&filename);
+                    add_archive_file(
+                        &path,
+                        &format!("attachments/{filename}"),
+                        scratch,
+                        payloads,
+                        sequence,
+                    )?;
+                }
+            }
+        }
+    } else if !attachment_ids.is_empty() {
+        return Err("Referenced attachment directory is missing; backup was not published.".into());
+    }
+    Ok(schema)
+}
+
+fn collect_tree(
+    root: &Path,
+    archive_prefix: &str,
+    scratch: &Path,
+    payloads: &mut BTreeMap<String, PathBuf>,
+    directories: &mut BTreeSet<String>,
+    sequence: &mut usize,
+) -> Result<(), String> {
+    require_real_directory(root, "Content directory")?;
+    directories.insert(archive_prefix.to_owned());
+    collect_tree_entries(
+        root,
+        root,
+        archive_prefix,
+        scratch,
+        payloads,
+        directories,
+        sequence,
+    )
+}
+
+fn collect_tree_entries(
+    root: &Path,
+    directory: &Path,
+    archive_prefix: &str,
+    scratch: &Path,
+    payloads: &mut BTreeMap<String, PathBuf>,
+    directories: &mut BTreeSet<String>,
+    sequence: &mut usize,
+) -> Result<(), String> {
+    let entries = fs::read_dir(directory).map_err(|_| "Content directory could not be scanned.")?;
+    for entry in entries {
+        let entry = entry.map_err(|_| "Content entry could not be inspected.")?;
+        let path = entry.path();
+        let meta =
+            fs::symlink_metadata(&path).map_err(|_| "Content entry could not be inspected.")?;
+        if meta.file_type().is_symlink() {
+            return Err("Backup input contains a symbolic link.".into());
+        }
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| "Content path escaped its root.")?;
+        let relative = archive_relative_path(relative)?;
+        let archive_name = format!("{archive_prefix}/{relative}");
+        if meta.is_dir() {
+            directories.insert(archive_name.clone());
+            collect_tree_entries(
+                root,
+                &path,
+                archive_prefix,
+                scratch,
+                payloads,
+                directories,
+                sequence,
+            )?;
+        } else if meta.is_file() {
+            let root_database = relative == "eggui.sqlite3";
+            if root_database {
+                let _ =
+                    add_content_database(&path, root, &archive_name, scratch, payloads, sequence)?;
+            } else if !is_sqlite_sidecar(&relative) {
+                add_archive_file(&path, &archive_name, scratch, payloads, sequence)?;
+            }
+        } else {
+            return Err("Backup input contains a non-regular file.".into());
+        }
+    }
+    Ok(())
+}
+
+fn archive_relative_path(path: &Path) -> Result<String, String> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(value) => {
+                let value = value
+                    .to_str()
+                    .ok_or_else(|| "Backup input path is not valid UTF-8.".to_owned())?;
+                if value.contains('\\') || value.is_empty() {
+                    return Err("Backup input contains an unsafe path.".into());
+                }
+                parts.push(value);
+            }
+            _ => return Err("Backup input contains an unsafe path.".into()),
+        }
+    }
+    if parts.is_empty() {
+        return Err("Backup input contains an empty path.".into());
+    }
+    Ok(parts.join("/"))
+}
+
+fn is_sqlite_sidecar(relative: &str) -> bool {
+    matches!(
+        relative,
+        "eggui.sqlite3-wal" | "eggui.sqlite3-shm" | "eggui.sqlite3-journal"
+    )
+}
+
+fn add_content_database(
+    source: &Path,
+    data_root: &Path,
+    archive_name: &str,
+    scratch: &Path,
+    payloads: &mut BTreeMap<String, PathBuf>,
+    sequence: &mut usize,
+) -> Result<(i64, BTreeSet<String>), String> {
+    let snapshot = scratch.join(format!("content-db-{}.sqlite3", *sequence));
+    *sequence += 1;
+    let schema = snapshot_database(source, &snapshot, SCHEMA_VERSION, true)?;
+    let connection =
+        Connection::open_with_flags(&snapshot, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|_| "Database snapshot could not be inspected.")?;
+    let ids = referenced_ids(&connection)?;
+    drop(connection);
+    for id in &ids {
+        if Uuid::parse_str(id).is_err() {
+            return Err("Database contains an invalid attachment reference.".into());
+        }
+        validate_attachment(data_root, id).map_err(|error| {
+            format!("Referenced attachment {id} is invalid ({error}); backup was not published.")
+        })?;
+    }
+    payloads.insert(archive_name.to_owned(), snapshot);
+    Ok((schema, ids))
+}
+
+fn add_archive_file(
+    source: &Path,
+    archive_name: &str,
+    scratch: &Path,
+    payloads: &mut BTreeMap<String, PathBuf>,
+    sequence: &mut usize,
+) -> Result<(), String> {
+    require_regular_file(source, "Backup input file")?;
+    let archived_path = if Path::new(archive_name)
+        .file_name()
+        .is_some_and(|name| name == "providers.toml")
+    {
+        let output = scratch.join(format!("providers-{}.toml", *sequence));
+        *sequence += 1;
+        scrub_provider_file(source, &output)?;
+        output
+    } else {
+        source.to_path_buf()
+    };
+    payloads.insert(archive_name.to_owned(), archived_path);
+    Ok(())
+}
+
+fn scrub_provider_file(source: &Path, destination: &Path) -> Result<(), String> {
+    let text =
+        fs::read_to_string(source).map_err(|_| "Provider configuration could not be read.")?;
+    let mut value: toml::Value = toml::from_str(&text)
+        .map_err(|_| "Provider configuration could not be safely scrubbed.")?;
+    if let Some(connections) = value
+        .get_mut("connections")
+        .and_then(toml::Value::as_array_mut)
+    {
+        for connection in connections {
+            if let Some(fields) = connection.as_table_mut() {
+                fields.remove("api_key");
+            }
+        }
+    }
+    let scrubbed = toml::to_string_pretty(&value)
+        .map_err(|_| "Provider configuration could not be safely scrubbed.")?;
+    fs::write(destination, scrubbed)
+        .map_err(|_| "Provider configuration snapshot could not be created.")?;
+    set_private(&File::open(destination).map_err(|_| "Provider snapshot could not be secured.")?)?;
+    Ok(())
 }
 
 pub fn restore(archive_path: &Path, data_dir: &Path) -> Result<PathBuf, String> {
@@ -315,6 +889,7 @@ pub fn restore(archive_path: &Path, data_dir: &Path) -> Result<PathBuf, String> 
 
 pub fn doctor(data_dir: &Path, config_dir: &Path, bundled_assets: bool) -> Result<(), String> {
     let mut failures = Vec::new();
+    let mut reports = Vec::new();
     check_dir(data_dir, "data directory", &mut failures);
     check_dir(config_dir, "config directory", &mut failures);
     if bundled_assets {
@@ -322,86 +897,93 @@ pub fn doctor(data_dir: &Path, config_dir: &Path, bundled_assets: bool) -> Resul
     } else {
         failures.push("compiled web assets are missing from this binary".into());
     }
-    let database = data_dir.join("eggui.sqlite3");
-    if database.exists() {
-        match Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) {
-            Ok(connection) => {
-                check_private_file(&database, &mut failures);
-                match connection
-                    .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
-                {
-                    Ok(result) if result == "ok" => println!("ok  database integrity"),
-                    _ => failures.push("database integrity check failed".into()),
-                }
-                let version =
-                    connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0));
-                match &version {
-                    Ok(version) if *version > SCHEMA_VERSION => {
-                        failures.push("database schema is newer than this EggUI version".into())
+    if data_dir.join("control.sqlite3").exists() || data_dir.join("accounts").exists() {
+        doctor_control_accounts(data_dir, &mut failures, &mut reports);
+    } else {
+        let database = data_dir.join("eggui.sqlite3");
+        if database.exists() {
+            match Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            {
+                Ok(connection) => {
+                    check_private_file(&database, &mut failures);
+                    match connection
+                        .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                    {
+                        Ok(result) if result == "ok" => println!("ok  database integrity"),
+                        _ => failures.push("database integrity check failed".into()),
                     }
-                    Ok(version) if *version < SCHEMA_VERSION => println!(
-                        "ok  database schema v{version}; supported migrations will run at startup"
-                    ),
-                    Ok(_) => {}
-                    Err(_) => failures.push("database schema version could not be read".into()),
-                }
-                if version
-                    .as_ref()
-                    .is_ok_and(|version| (10..=SCHEMA_VERSION).contains(version))
-                {
-                    let memories: i64 = connection
-                        .query_row("SELECT count(*) FROM memories", [], |row| row.get(0))
-                        .unwrap_or(-1);
-                    let jobs: i64 = connection
-                        .query_row(
-                            "SELECT count(*) FROM memory_jobs WHERE state IN ('queued','running','failed')",
-                            [],
-                            |row| row.get(0),
-                        )
-                        .unwrap_or(-1);
-                    let indexed: i64 = connection
-                        .query_row("SELECT count(*) FROM memory_fts", [], |row| row.get(0))
-                        .unwrap_or(-1);
-                    if memories < 0 || jobs < 0 {
-                        failures.push("memory diagnostics could not be read".into());
-                    } else {
-                        println!(
-                            "ok  {memories} memory item(s); {jobs} pending or failed extraction job(s)"
-                        );
-                        if memories != indexed {
-                            failures.push(
-                                "memory index is out of sync; rebuild it from Settings → Memory"
-                                    .into(),
+                    let version = connection
+                        .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0));
+                    match &version {
+                        Ok(version) if *version > SCHEMA_VERSION => {
+                            failures.push("database schema is newer than this EggUI version".into())
+                        }
+                        Ok(version) if *version < SCHEMA_VERSION => println!(
+                            "ok  database schema v{version}; supported migrations will run at startup"
+                        ),
+                        Ok(_) => {}
+                        Err(_) => failures.push("database schema version could not be read".into()),
+                    }
+                    if version
+                        .as_ref()
+                        .is_ok_and(|version| (10..=SCHEMA_VERSION).contains(version))
+                    {
+                        let memories: i64 = connection
+                            .query_row("SELECT count(*) FROM memories", [], |row| row.get(0))
+                            .unwrap_or(-1);
+                        let jobs: i64 = connection
+                            .query_row(
+                                "SELECT count(*) FROM memory_jobs WHERE state IN ('queued','running','failed')",
+                                [],
+                                |row| row.get(0),
+                            )
+                            .unwrap_or(-1);
+                        let indexed: i64 = connection
+                            .query_row("SELECT count(*) FROM memory_fts", [], |row| row.get(0))
+                            .unwrap_or(-1);
+                        if memories < 0 || jobs < 0 {
+                            failures.push("memory diagnostics could not be read".into());
+                        } else {
+                            println!(
+                                "ok  {memories} memory item(s); {jobs} pending or failed extraction job(s)"
                             );
+                            if memories != indexed {
+                                failures.push(
+                                    "memory index is out of sync; rebuild it from Settings → Memory"
+                                        .into(),
+                                );
+                            }
                         }
                     }
-                }
-                if version
-                    .as_ref()
-                    .is_ok_and(|version| (4..=SCHEMA_VERSION).contains(version))
-                {
-                    match referenced_ids(&connection) {
-                        Ok(ids) => {
-                            for id in ids {
-                                match validate_attachment(data_dir, &id) {
-                                    Ok(()) => println!("ok  attachment {id}"),
-                                    Err(reason) => {
-                                        failures.push(format!("attachment {id}: {reason}"))
+                    if version
+                        .as_ref()
+                        .is_ok_and(|version| (4..=SCHEMA_VERSION).contains(version))
+                    {
+                        match referenced_ids(&connection) {
+                            Ok(ids) => {
+                                for id in ids {
+                                    match validate_attachment(data_dir, &id) {
+                                        Ok(()) => println!("ok  attachment {id}"),
+                                        Err(reason) => {
+                                            failures.push(format!("attachment {id}: {reason}"))
+                                        }
                                     }
                                 }
                             }
+                            Err(_) => {
+                                failures.push("attachment references could not be read".into())
+                            }
                         }
-                        Err(_) => failures.push("attachment references could not be read".into()),
                     }
                 }
+                Err(_) => failures.push("database could not be opened".into()),
             }
-            Err(_) => failures.push("database could not be opened".into()),
+        } else {
+            println!(
+                "ok  first run; database will be created at {}",
+                database.display()
+            );
         }
-    } else {
-        println!(
-            "ok  first run; database will be created at {}",
-            database.display()
-        );
     }
     let providers = config_dir.join("providers.toml");
     if providers.exists() {
@@ -451,10 +1033,15 @@ pub fn doctor(data_dir: &Path, config_dir: &Path, bundled_assets: bool) -> Resul
         println!("EggUI doctor: all checks passed");
         Ok(())
     } else {
-        for failure in failures {
+        for failure in &failures {
             eprintln!("error  {failure}");
         }
-        Err("EggUI doctor found problems; see the diagnostics above.".into())
+        let details = reports
+            .into_iter()
+            .chain(failures)
+            .collect::<Vec<_>>()
+            .join("; ");
+        Err(format!("EggUI doctor found problems: {details}"))
     }
 }
 
@@ -480,11 +1067,7 @@ fn extract_archive(archive_path: &Path, stage: &Path) -> Result<(), String> {
             return Err("Backup archive contains an unsafe path.".into());
         }
         let name = path.to_string_lossy().to_string();
-        if name != "manifest.json"
-            && name != "eggui.sqlite3"
-            && !(name.starts_with("attachments/")
-                && (name.ends_with(".blob") || name.ends_with(".json")))
-        {
+        if name != "manifest.json" && !supported_archive_file(&path) {
             return Err("Backup archive contains an unsupported file.".into());
         }
         if !seen.insert(name.clone()) {
@@ -496,8 +1079,8 @@ fn extract_archive(archive_path: &Path, stage: &Path) -> Result<(), String> {
         total = total.saturating_add(entry.size());
         count += 1;
         if total > MAX_ARCHIVE_BYTES
-            || count > 600
-            || (name == "manifest.json" && entry.size() > 4 * 1024 * 1024)
+            || count > 100_000
+            || (name == "manifest.json" && entry.size() > 32 * 1024 * 1024)
         {
             return Err("Backup archive exceeds the restore limits.".into());
         }
@@ -511,6 +1094,30 @@ fn extract_archive(archive_path: &Path, stage: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn supported_archive_file(path: &Path) -> bool {
+    let parts = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if parts.len() == 1 {
+        return matches!(
+            parts[0],
+            "control.sqlite3" | "eggui.sqlite3" | "providers.toml" | "mcp.toml" | "plugins.toml"
+        );
+    }
+    if parts.first() == Some(&"accounts") {
+        return parts.len() >= 3
+            && crate::accounts::paths::AccountPaths::new(Path::new("."), parts[1]).is_ok();
+    }
+    matches!(
+        parts.first(),
+        Some(&"attachments" | &"coding" | &"library" | &"space" | &"exports")
+    )
+}
+
 fn validate_staged(stage: &Path) -> Result<(), String> {
     let manifest: Manifest = serde_json::from_slice(
         &fs::read(stage.join("manifest.json")).map_err(|_| "Backup manifest is missing.")?,
@@ -521,39 +1128,281 @@ fn validate_staged(stage: &Path) -> Result<(), String> {
             "Backup format or database schema is not supported by this EggUI version.".into(),
         );
     }
-    let expected: BTreeSet<String> = manifest.files.keys().cloned().collect();
-    let mut actual = BTreeSet::from(["eggui.sqlite3".to_owned()]);
-    let attachments = stage.join("attachments");
-    if attachments.exists() {
-        for entry in
-            fs::read_dir(&attachments).map_err(|_| "Restored attachments could not be scanned.")?
-        {
-            let entry = entry.map_err(|_| "Restored attachment could not be inspected.")?;
-            actual.insert(format!(
-                "attachments/{}",
-                entry.file_name().to_string_lossy()
-            ));
+    if let Some(layout) = &manifest.layout {
+        validate_layout_paths(layout, &manifest.files, &manifest.directories)?;
+        for directory in &manifest.directories {
+            let path = safe_stage_path(stage, directory)?;
+            fs::create_dir_all(&path)
+                .map_err(|_| "Restored content directory could not be created.")?;
+            set_private_dir(&path)?;
+        }
+        let (actual_files, actual_directories) = staged_tree(stage)?;
+        let expected_files: BTreeSet<String> = manifest.files.keys().cloned().collect();
+        let mut expected_directories = manifest.directories.clone();
+        for path in expected_files.iter().chain(manifest.directories.iter()) {
+            add_parent_directories(path, &mut expected_directories);
+        }
+        if actual_files != expected_files || actual_directories != expected_directories {
+            return Err("Backup manifest does not match archive contents.".into());
+        }
+        for (relative, record) in &manifest.files {
+            let path = safe_stage_path(stage, relative)?;
+            require_regular_file(&path, "Restored backup file")?;
+            let (size, hash) = file_digest(&path)?;
+            if size != record.size || hash != record.sha256 {
+                return Err(format!("Backup checksum failed for {relative}."));
+            }
+            set_private(&File::open(&path).map_err(|_| "Restored file could not be secured.")?)?;
+        }
+        validate_new_layout(stage, layout, &manifest)?;
+        for directory in expected_directories {
+            set_private_dir(&safe_stage_path(stage, &directory)?)?;
+        }
+    } else {
+        // Older archives have only one implicit legacy root and no layout table.
+        let expected: BTreeSet<String> = manifest.files.keys().cloned().collect();
+        let (actual, _) = staged_tree(stage)?;
+        if actual != expected {
+            return Err("Backup manifest does not match archive contents.".into());
+        }
+        let database = stage.join("eggui.sqlite3");
+        let connection =
+            Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|_| "Restored database could not be opened.")?;
+        let schema =
+            validate_database_connection(&connection, manifest.schema_version, SCHEMA_VERSION)?;
+        if schema != manifest.schema_version {
+            return Err("Backup manifest and database schema do not match.".into());
+        }
+        let ids = referenced_ids(&connection)?;
+        let mut required = BTreeSet::from(["eggui.sqlite3".to_owned()]);
+        for id in &ids {
+            if Uuid::parse_str(id).is_err() {
+                return Err("Database contains an invalid attachment reference.".into());
+            }
+            required.insert(format!("attachments/{id}.blob"));
+            required.insert(format!("attachments/{id}.json"));
+            validate_attachment(stage, id)?;
+        }
+        let attachment_files: BTreeSet<String> = expected
+            .iter()
+            .filter(|name| name.starts_with("attachments/"))
+            .cloned()
+            .collect();
+        let required_attachments: BTreeSet<String> = required
+            .iter()
+            .filter(|name| name.starts_with("attachments/"))
+            .cloned()
+            .collect();
+        if attachment_files != required_attachments {
+            return Err(
+                "Backup attachment objects do not match referenced database attachments.".into(),
+            );
+        }
+        for (relative, record) in &manifest.files {
+            let path = safe_stage_path(stage, relative)?;
+            let (size, hash) = file_digest(&path)?;
+            if size != record.size || hash != record.sha256 {
+                return Err(format!("Backup checksum failed for {relative}."));
+            }
+            set_private(&File::open(&path).map_err(|_| "Restored file could not be secured.")?)?;
+        }
+        if stage.join("attachments").exists() {
+            set_private_dir(&stage.join("attachments"))?;
         }
     }
-    if actual != expected {
-        return Err("Backup manifest does not match archive contents.".into());
+    Ok(())
+}
+
+fn validate_layout_paths(
+    layout: &ArchiveLayout,
+    files: &BTreeMap<String, FileRecord>,
+    directories: &BTreeSet<String>,
+) -> Result<(), String> {
+    if let Some(control) = &layout.control_database
+        && control != "control.sqlite3"
+    {
+        return Err("Backup manifest names an unsupported control database path.".into());
     }
-    for (relative, record) in &manifest.files {
-        let path = stage.join(relative);
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|_| "Backup file listed in manifest is missing.")?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
+    if layout.control_database.is_some() != files.contains_key("control.sqlite3") {
+        return Err("Backup manifest does not match its control database.".into());
+    }
+    for (id, root) in &layout.account_roots {
+        crate::accounts::paths::AccountPaths::new(Path::new("."), id)
+            .map_err(|_| "Backup manifest contains an invalid account id.")?;
+        if root != &format!("accounts/{id}") || !directories.contains(root) {
+            return Err("Backup manifest contains an invalid account root.".into());
+        }
+    }
+    for path in files.keys().chain(directories.iter()) {
+        let parsed = Path::new(path);
+        if archive_relative_path(parsed)? != *path || path == "manifest.json" {
+            return Err("Backup manifest contains an unsafe path.".into());
+        }
+        let parts = path.split('/').collect::<Vec<_>>();
+        let is_control = path == "control.sqlite3" && layout.control_database.is_some();
+        let is_account = parts.first() == Some(&"accounts")
+            && parts
+                .get(1)
+                .is_some_and(|id| layout.account_roots.contains_key(*id))
+            && (parts.len() >= 3 || (parts.len() == 2 && directories.contains(path)));
+        let is_accounts_parent = path == "accounts" && !layout.account_roots.is_empty();
+        let is_legacy = layout.legacy_root
+            && (matches!(
+                parts.first(),
+                Some(&"eggui.sqlite3" | &"providers.toml" | &"mcp.toml" | &"plugins.toml")
+            ) || matches!(
+                parts.first(),
+                Some(&"attachments" | &"coding" | &"library" | &"space" | &"exports")
+            ) && (parts.len() >= 2 || directories.contains(path)));
+        if !(is_control || is_account || is_accounts_parent || is_legacy) {
+            return Err("Backup manifest contains an unclassified payload path.".into());
+        }
+    }
+    Ok(())
+}
+
+fn safe_stage_path(stage: &Path, relative: &str) -> Result<PathBuf, String> {
+    let path = Path::new(relative);
+    if archive_relative_path(path)? != relative {
+        return Err("Backup manifest contains an unsafe path.".into());
+    }
+    Ok(stage.join(path))
+}
+
+fn add_parent_directories(path: &str, directories: &mut BTreeSet<String>) {
+    let mut parent = Path::new(path).parent();
+    while let Some(path) = parent {
+        if path.as_os_str().is_empty() {
+            break;
+        }
+        directories.insert(path.to_string_lossy().replace('\\', "/"));
+        parent = path.parent();
+    }
+}
+
+fn staged_tree(stage: &Path) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
+    let mut files = BTreeSet::new();
+    let mut directories = BTreeSet::new();
+    collect_staged_tree(stage, stage, &mut files, &mut directories)?;
+    Ok((files, directories))
+}
+
+fn collect_staged_tree(
+    root: &Path,
+    directory: &Path,
+    files: &mut BTreeSet<String>,
+    directories: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    for entry in fs::read_dir(directory).map_err(|_| "Restored data could not be scanned.")? {
+        let entry = entry.map_err(|_| "Restored path could not be inspected.")?;
+        let path = entry.path();
+        let meta =
+            fs::symlink_metadata(&path).map_err(|_| "Restored path could not be inspected.")?;
+        if meta.file_type().is_symlink() {
             return Err("Backup contains a non-regular file.".into());
         }
-        let (size, hash) = file_digest(&path)?;
-        if size != record.size || hash != record.sha256 {
-            return Err(format!("Backup checksum failed for {relative}."));
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| "Restored path escaped its staging directory.")?;
+        let relative = archive_relative_path(relative)?;
+        if relative == "manifest.json" {
+            continue;
+        }
+        if meta.is_dir() {
+            directories.insert(relative);
+            collect_staged_tree(root, &path, files, directories)?;
+        } else if meta.is_file() {
+            files.insert(relative);
+        } else {
+            return Err("Backup contains a non-regular file.".into());
         }
     }
-    let database = stage.join("eggui.sqlite3");
-    let connection =
-        Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|_| "Restored database could not be opened.")?;
+    Ok(())
+}
+
+fn validate_new_layout(
+    stage: &Path,
+    layout: &ArchiveLayout,
+    manifest: &Manifest,
+) -> Result<(), String> {
+    if let Some(control) = &layout.control_database {
+        let connection = Connection::open_with_flags(
+            stage.join(control),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(|_| "Restored control database could not be opened.")?;
+        validate_database_connection(
+            &connection,
+            eggui_control::CONTROL_SCHEMA_VERSION,
+            eggui_control::CONTROL_SCHEMA_VERSION,
+        )?;
+    }
+    for (id, root) in &layout.account_roots {
+        let root_path = stage.join(root);
+        let database = root_path.join("eggui.sqlite3");
+        if !database.exists() {
+            continue;
+        }
+        require_regular_file(&database, "Restored account database")?;
+        let connection =
+            Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|_| format!("Restored account {id} database could not be opened."))?;
+        validate_database_connection(&connection, SCHEMA_VERSION, SCHEMA_VERSION)
+            .map_err(|error| format!("Restored account {id}: {error}"))?;
+        for attachment_id in referenced_ids(&connection)? {
+            if Uuid::parse_str(&attachment_id).is_err() {
+                return Err(format!(
+                    "Account {id} contains an invalid attachment reference."
+                ));
+            }
+            validate_attachment(&root_path, &attachment_id).map_err(|error| {
+                format!("Account {id} referenced attachment {attachment_id} is invalid ({error}).")
+            })?;
+        }
+    }
+    if layout.legacy_root {
+        let database = stage.join("eggui.sqlite3");
+        if database.exists() {
+            let connection =
+                Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .map_err(|_| "Restored legacy database could not be opened.")?;
+            let schema = validate_database_connection(&connection, SCHEMA_VERSION, SCHEMA_VERSION)?;
+            if schema != manifest.schema_version {
+                return Err("Backup manifest and legacy database schema do not match.".into());
+            }
+            let ids = referenced_ids(&connection)?;
+            let mut required = BTreeSet::new();
+            for id in ids {
+                if Uuid::parse_str(&id).is_err() {
+                    return Err("Database contains an invalid attachment reference.".into());
+                }
+                validate_attachment(stage, &id)?;
+                required.insert(format!("attachments/{id}.blob"));
+                required.insert(format!("attachments/{id}.json"));
+            }
+            let present: BTreeSet<String> = manifest
+                .files
+                .keys()
+                .filter(|name| name.starts_with("attachments/"))
+                .cloned()
+                .collect();
+            if present != required {
+                return Err(
+                    "Backup attachment objects do not match referenced database attachments."
+                        .into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_database_connection(
+    connection: &Connection,
+    max_schema: i64,
+    supported_schema: i64,
+) -> Result<i64, String> {
     let integrity: String = connection
         .query_row("PRAGMA integrity_check", [], |row| row.get(0))
         .map_err(|_| "Restored database integrity check failed.")?;
@@ -563,37 +1412,10 @@ fn validate_staged(stage: &Path) -> Result<(), String> {
     let schema: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|_| "Restored database schema could not be read.")?;
-    if schema != manifest.schema_version || schema > SCHEMA_VERSION {
-        return Err("Backup manifest and database schema do not match.".into());
+    if schema > max_schema || schema > supported_schema {
+        return Err("Restored database schema is newer than this EggUI binary supports.".into());
     }
-    let ids = referenced_ids(&connection)?;
-    let mut required = BTreeSet::from(["eggui.sqlite3".to_owned()]);
-    for id in &ids {
-        if Uuid::parse_str(id).is_err() {
-            return Err("Database contains an invalid attachment reference.".into());
-        }
-        required.insert(format!("attachments/{id}.blob"));
-        required.insert(format!("attachments/{id}.json"));
-        validate_attachment(stage, id)?;
-        set_private(
-            &File::open(stage.join("attachments").join(format!("{id}.blob")))
-                .map_err(|_| "Restored attachment could not be secured.")?,
-        )?;
-        set_private(
-            &File::open(stage.join("attachments").join(format!("{id}.json")))
-                .map_err(|_| "Restored attachment metadata could not be secured.")?,
-        )?;
-    }
-    if expected != required {
-        return Err(
-            "Backup attachment objects do not match referenced database attachments.".into(),
-        );
-    }
-    set_private(&File::open(&database).map_err(|_| "Restored database could not be secured.")?)?;
-    if attachments.exists() {
-        set_private_dir(&attachments)?;
-    }
-    Ok(())
+    Ok(schema)
 }
 
 /// Every attachment the backup must include. Coding M004 unions three
@@ -829,6 +1651,7 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eggui_control::{Account, ControlStore};
     use eggui_store::{BeginRun, Store};
 
     fn tamper_database_payload(source: &Path, output: &Path) {
@@ -1539,5 +2362,172 @@ mod tests {
             restored.bot_capabilities_paused(bot_id).await.unwrap(),
             "restored bots start with MCP capabilities paused"
         );
+    }
+
+    async fn create_test_account(control: &ControlStore, data_dir: &Path, id: &str) {
+        let now = now_ms();
+        control
+            .insert_account(&Account {
+                id: id.into(),
+                username: format!("{id}@example.test"),
+                display_name: id.into(),
+                password_hash: "test-hash".into(),
+                role: "admin".into(),
+                state: "active".into(),
+                data_root: String::new(),
+                disabled_at_ms: None,
+                must_change_password: false,
+                created_at_ms: now,
+                updated_at_ms: now,
+                last_login_at_ms: None,
+            })
+            .await
+            .unwrap();
+        let paths = crate::accounts::paths::AccountPaths::new(data_dir, id).unwrap();
+        let store = Store::open(paths.database()).await.unwrap();
+        drop(store);
+    }
+
+    fn unpack_archive(archive_path: &Path) -> BTreeMap<String, Vec<u8>> {
+        let mut archive = tar::Archive::new(GzDecoder::new(File::open(archive_path).unwrap()));
+        let mut entries = BTreeMap::new();
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let name = entry.path().unwrap().to_string_lossy().into_owned();
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            entries.insert(name, bytes);
+        }
+        entries
+    }
+
+    #[tokio::test]
+    async fn backup_contains_control_database_and_two_account_roots() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let control = ControlStore::open(data.join("control.sqlite3"))
+            .await
+            .unwrap();
+        create_test_account(&control, &data, "account-one").await;
+        create_test_account(&control, &data, "account-two").await;
+        fs::write(
+            data.join("accounts/account-one/providers.toml"),
+            r#"[[connections]]
+id = "one"
+api_key = "sk-backup-secret"
+"#,
+        )
+        .unwrap();
+
+        let archive = root.path().join("accounts.tar.gz");
+        backup(&data, &archive).unwrap();
+        let entries = unpack_archive(&archive);
+
+        assert!(entries.contains_key("control.sqlite3"));
+        assert!(entries.contains_key("accounts/account-one/eggui.sqlite3"));
+        assert!(entries.contains_key("accounts/account-two/eggui.sqlite3"));
+        let provider_copy =
+            String::from_utf8(entries["accounts/account-one/providers.toml"].clone()).unwrap();
+        assert!(!provider_copy.contains("sk-backup-secret"));
+    }
+
+    #[tokio::test]
+    async fn restore_returns_both_account_roots_and_their_control_records() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let control = ControlStore::open(data.join("control.sqlite3"))
+            .await
+            .unwrap();
+        create_test_account(&control, &data, "restore-one").await;
+        create_test_account(&control, &data, "restore-two").await;
+        drop(control);
+
+        let archive = root.path().join("restore.tar.gz");
+        backup(&data, &archive).unwrap();
+        let restored_dir = root.path().join("restored");
+        restore(&archive, &restored_dir).unwrap();
+
+        let restored_control = ControlStore::open(restored_dir.join("control.sqlite3"))
+            .await
+            .unwrap();
+        let accounts = restored_control.list_accounts().await.unwrap();
+        assert_eq!(
+            accounts
+                .iter()
+                .map(|account| account.id.as_str())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["restore-one", "restore-two"])
+        );
+        for id in ["restore-one", "restore-two"] {
+            assert!(
+                restored_dir
+                    .join("accounts")
+                    .join(id)
+                    .join("eggui.sqlite3")
+                    .is_file()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn backup_excludes_legacy_root_after_adoption_is_recorded() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let control = ControlStore::open(data.join("control.sqlite3"))
+            .await
+            .unwrap();
+        create_test_account(&control, &data, "adopted-one").await;
+        control
+            .set_server_setting("adopted_account", "adopted-one")
+            .await
+            .unwrap();
+        let legacy = Store::open(data.join("eggui.sqlite3")).await.unwrap();
+        legacy.create_conversation().await.unwrap();
+        drop(legacy);
+        fs::write(
+            data.join("providers.toml"),
+            "connections = []
+",
+        )
+        .unwrap();
+        drop(control);
+
+        let archive = root.path().join("adopted.tar.gz");
+        backup(&data, &archive).unwrap();
+        let entries = unpack_archive(&archive);
+
+        assert!(entries.contains_key("control.sqlite3"));
+        assert!(entries.contains_key("accounts/adopted-one/eggui.sqlite3"));
+        assert!(!entries.contains_key("eggui.sqlite3"));
+        assert!(!entries.contains_key("providers.toml"));
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_control_schema_account_count_and_account_schema_remedy() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let config = root.path().join("config");
+        fs::create_dir(&config).unwrap();
+        set_private_dir(&config).unwrap();
+        let control = ControlStore::open(data.join("control.sqlite3"))
+            .await
+            .unwrap();
+        create_test_account(&control, &data, "doctor-one").await;
+        drop(control);
+        let account_database = data.join("accounts/doctor-one/eggui.sqlite3");
+        let db = Connection::open(&account_database).unwrap();
+        db.pragma_update(None, "user_version", SCHEMA_VERSION - 1)
+            .unwrap();
+        drop(db);
+
+        let error = doctor(&data, &config, true).unwrap_err();
+
+        assert!(error.contains(&format!(
+            "control schema version v{}",
+            eggui_control::CONTROL_SCHEMA_VERSION
+        )));
+        assert!(error.contains("control account count: 1"));
+        assert!(error.contains("doctor-one content schema version"));
+        assert!(error.contains("remedy: restart EggUI to apply the supported content migrations"));
     }
 }
