@@ -1,8 +1,8 @@
 # Bots M030 — Demonstration capture into playbook drafts
 
-Status: **closed** (2026-12-07). Implemented with no schema and no export change.
-Closure record: [closure record](../../closure/bots/030-status.md). Baseline `7c58094` plus the uncommitted
-Integration M019 tree; preserve it.
+Status: **conditionally closed** (2026-12-08). Implemented with no schema and no export change; acceptance item 1 is met only on the per-step-evidence path, while fallback tool-call steps carry no evidence and deterministic admission refuses the draft. The browser gate `web/e2e/bots-m030.spec.ts` captures a completed run as a draft from the bot memory panel and shows that the capture never promotes it. Closure record: [closure record](../../closure/bots/030-status.md).
+
+Baseline `7c58094` plus the uncommitted Integration M019 tree; preserve it.
 
 Source roadmap: [bots roadmap](../../subsystems/bots-roadmap.md) and
 [bot memory roadmap](../../subsystems/bot-memory-roadmap.md).

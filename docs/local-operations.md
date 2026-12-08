@@ -117,7 +117,7 @@ Create a local backup while EggUI is running or stopped:
 eggui backup ./eggui-$(date +%Y%m%d).tar.gz
 ```
 
-A backup contains a consistent SQLite snapshot and the attachment files referenced by that snapshot. It excludes provider configuration, environment variables, logs, and unrelated files. Backups are not encrypted, and an existing destination is not overwritten. Store them somewhere private and encrypt them before copying them to removable or remote storage.
+A backup contains a consistent SQLite snapshot and the attachment files referenced by that snapshot. It excludes environment variables, logs, and unrelated files. It does include the global provider secret file (`global-providers.toml`) and its recovery journal, because a full-server restore needs them: treat a backup as sensitive as the provider keys it carries. Backups are not encrypted, and an existing destination is not overwritten. Store them somewhere private and encrypt them before copying them to removable or remote storage.
 
 A portable conversation export is not a full backup. It does not include provider keys, attachment bytes, scheduled tasks, or notifications.
 

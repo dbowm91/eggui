@@ -1,8 +1,8 @@
 # H005 — Hosted daemon and remote access
 
-Status: **blocked on H001 and H002 closure** (2026-12-07), planning only. No
-bind, TLS, route or deployment change is implemented. Baseline `7c58094` plus
-the uncommitted Integration M019 tree; preserve it.
+Status: **conditionally closed** (2026-12-08). Implemented and gated. The public-URL browser gate ran and passed 4/4 over real HTTPS through an ephemeral tunnel in front of a local proxy, and the committed systemd unit booted in a Linux guest and was still active after a real reboot with the installed file byte-identical to the committed one. The committed launchd unit was never booted — this host cannot create the account the plist requires — so §10 item 9 is half met. Closure record: [closure record](../../closure/hosting/005-status.md).
+
+Baseline `7c58094` plus the uncommitted Integration M019 tree; preserve it.
 
 Source roadmap: [hosting roadmap](../../subsystems/hosting-roadmap.md).
 Decision: [ADR-0042](../../adrs/ADR-0042-remote-exposure-accounts-and-sessions.md)

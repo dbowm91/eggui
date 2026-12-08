@@ -1,26 +1,31 @@
 # Bots M030 — Demonstration capture into playbook drafts: closure record
 
-Status: **closed**, 2026-12-07. No schema and no export field. Seven of the eight acceptance items are
-met as written; item 3 is met, and the admission preview is deliberately conservative, as recorded
-below. A completed, successful run becomes a bounded, redacted playbook **draft**. Nothing is
-executed, no model is called, and the draft is never promoted: the deterministic admission check stays
-the only path that can promote it.
+Status: **conditionally closed**, 2026-12-08. No database migration and no export field. Item 1 is met
+for captures backed by verified work items, but not for the fallback tool-call steps: those steps have
+no per-step evidence and deterministic admission refuses them. Item 8 is met for M030's own gates — the
+milestone now has its own browser gate, `web/e2e/bots-m030.spec.ts` — but the store performance gate is
+still failing for a reason that predates this milestone. Conditions are stated in the recommendation below.
 
 Plan: [030-demonstration-capture](../../implementation/bots/030-demonstration-capture.md).
 Source roadmap: [bots roadmap](../../subsystems/bots-roadmap.md), [bot memory roadmap](../../subsystems/bot-memory-roadmap.md).
 Authority: [ADR-0031](../../adrs/ADR-0031-long-running-bot-memory-and-bounded-harness-self-improvement.md),
-[ADR-0027](../../adrs/ADR-0027-agent-memory-retention-and-autonomous-writes.md). No new ADR: the plan
-reuses the playbook tables and the existing admission route.
+[ADR-0027](../../adrs/ADR-0027-agent-memory-retention-and-autonomous-writes.md). No new ADR.
 
-Baseline: `7c58094` plus the committed Integration M019 tree (`aa21f0f`).
+Baseline: 7c58094 (2026-12-07), with the Integration M019 tree at aa21f0f (2026-12-07).
+
+Implementation history (git log for crates/eggui-server/src/demonstration_capture.rs):
+- dd71d57 (2026-12-07), feat(bots): demonstration capture into playbook drafts (M030) — original implementation.
+- 2ac3d30 (2026-12-08), feat(memory): give every captured step its own stored evidence — changed capture from a baseline-only evidence map to per-step task-result evidence.
+- The path history also includes 578478f (2026-12-07), feat(hosting): the account boundary, per-account runtimes and the admin users surface (H002); this is not an M030 implementation commit.
 
 ## What changed
 
 | Area | Change |
 |---|---|
-| Capture service | New `crates/eggui-server/src/demonstration_capture.rs`: the owner/subtree check, a bounded read of the run's events and tool calls, a deterministic draft rendering, conservative redaction, a baseline-only evidence map and process-local idempotence. |
-| Route | `POST /api/v1/runs/{id}/playbook-draft`; DTOs `CapturePlaybookDraftRequest`, `CaptureOmission`, `CaptureAdmissionPreview`, `CapturePreview` and `CapturePlaybookDraftResponse`; schema and generated client regenerated. |
-| Web | `web/src/lib/demo-capture.ts` (the client and the preview helpers), `components/bots/DemonstrationCapturePanel.svelte` and `components/bots/BotDemonstrationCapture.svelte`, mounted in the agent memory panel beside the bot's last completed run. |
+| Capture service | crates/eggui-server/src/demonstration_capture.rs: owner/subtree checks, bounded run-event and verified-work-item reads, redacted tool-call fallback, per-step evidence when a run has verified task results, draft rendering and admission preview. |
+| Route and store | POST /api/v1/runs/{id}/playbook-draft is registered at crates/eggui-server/src/main.rs:2221-2222. Store support resolves stored evidence and creates/reuses a draft; capture evaluates admission but does not call the mutating admission operation. |
+| Web | web/src/lib/demo-capture.ts, web/src/lib/components/bots/BotDemonstrationCapture.svelte and DemonstrationCapturePanel.svelte: memory-panel entry, capture request, summary, omissions and admission outcome. The requested DemonstrationCapture.svelte path is not present; these are the matching current components. |
+| Persistence/export | No database migration/schema-version change and no export field. The original commit added generated client/API contract schema files for the route, not a database schema change. |
 
 ## Requirements-to-evidence matrix
 
@@ -28,19 +33,58 @@ Baseline: `7c58094` plus the committed Integration M019 tree (`aa21f0f`).
 
 | # | Criterion | Status and evidence |
 |---|---|---|
-| 1 | A completed successful run produces a draft with at most 40 steps and 16 KiB, and every step names its evidence | **met** — the capture is bounded at 32 steps (the playbook store's own limit) and 16 KiB, and each step is paired with the evidence reference admission expects. |
-| 2 | A secret-bearing run produces a draft with the secret absent from the row, the response and the rendered text | **met** — argument values are never copied; only a redacted one-line summary, the byte count and the shape of the result are kept. The existing memory secret detector decides whether an argument is credential-shaped, and the count is reported in the preview. |
-| 3 | A draft is never promoted by capture; admission is the only path and its refusal reasons are shown | **met** — capture writes a draft and never calls the promotion route; the panel shows the admission outcome and the server's reason. The admission preview is conservative: the capture reports the outcome it could evaluate and says plainly when it could not evaluate it, rather than implying a promotion. |
-| 4 | Capturing an in-flight or failed run is refused with a stable code | **met** — the capture refuses a run that is not a completed, successful run with the stable code `run_not_capturable`. |
-| 5 | A second capture of the same run returns the same draft | **met** — the draft is found again by its capture note and returned with `reused` set. The uniqueness guarantee is process-local: the store has no unique capture key, so a second *process* could write a second draft for the same run. That is a known limit, not a claim of cross-process uniqueness. |
-| 6 | The UI action is available only to the owner/subtree and shows the preview and outcome | **met** — the server refuses a viewer that is not the owner root or is outside the subtree with `capture_forbidden`; the panel shows the step count, the withheld bytes, the redaction count and the admission outcome. |
-| 7 | No model call and no token spend occur | **met** — the capture service reads the store and writes the draft. It never calls a provider. |
-| 8 | All gates pass, including the redaction and browser tests | **met** — `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, the server and store suites, `npm run check`, `npm run test`, `npm run build` and the Playwright suite. |
+| 1 | Successful run, at most 40 steps and 16 KiB, every step names evidence | **Met on the verified-work-item path; not met on fallback.** collect_verified_work_items only collects run-linked items assigned to the captured agent that are done and verified (demonstration_capture.rs:629-697); plan_capture pairs each usable item with a task_result reference at its step index and holds the last successful item for a distinct baseline (:446-498). The integration test a_captured_run_maps_each_verified_work_item_to_its_own_evidence proves a mapped step, distinct baseline and admitted outcome (:1233-1271). If there is no usable item, plan_capture turns tool calls into steps with evidence: None and keeps only an unmapped owner-instruction reference (:508-560); evaluate_admission_tx reports missing step coverage as steps_unmapped (crates/eggui-store/src/memory_playbooks.rs:328-342). a_run_without_verified_work_items_is_captured_without_a_verified_outcome proves refusal with 0/1 steps mapped and the step_outcome_not_verified omission (:1297-1377). Shipped caps are **32 steps** (:37, enforced :968-972), **16 KiB** (:40, :963-978), **32 evidence entries** (:38, :968-972) and **200 expected characters** (:46; store validation eggui-store/src/memory_playbooks.rs:144-146). The numeric step/byte caps are inside the plan's 40/16 KiB criterion. The byte calculation is the measured name/goal/precondition text plus serialized steps/evidence, not a serialization of every byte of the complete row. |
+| 2 | Secret absent from row, response and rendered text | **Met by the capture dataflow.** extract_capture never copies argument values: it emits a one-line tool-name summary, counts withheld argument bytes and reports credential-shaped argument count (demonstration_capture.rs:78-83,295-323). expected_subset retains only bounded scalar result fields and removes credential-shaped fields/values (:345-383). capture_steps_never_copy_argument_values_or_field_names asserts the synthetic secret, api_key and argument value are absent from rendered text (:1379-1401); the_expected_subset_drops_credential_shaped_fields_and_values covers stored result content (:1424-1433). Raw arguments are not placed in the draft DTO/row. The first test is a pure extraction test, not a separate database-row/API-response secret assertion. |
+| 3 | Capture never promotes; admission is sole promotion path and reasons show | **Met.** Capture creates a draft and calls evaluate_agent_playbook_admission via evaluate_capture_admission (demonstration_capture.rs:779-800,981-1000; store evaluator memory_playbooks.rs:648-679). It does not call admit_agent_playbook (:681-704), which is the mutating admission path. The panel renders admission.reason and named omissions (DemonstrationCapturePanel.svelte:48-76). The successful synthetic capture returns admitted; the fallback returns false and steps_unmapped coverage. |
+| 4 | In-flight/failed run refused with stable run_not_capturable | **Handler behavior met; no focused rejection test was found in the inspected capture tests.** not_capturable returns HTTP 409 with stable code run_not_capturable (demonstration_capture.rs:762-763). The handler rejects non-completed status and a missing/mismatched completed terminal event (:850-868). main.rs:2221-2222 registers this handler. |
+| 5 | Second capture returns same draft | **Met for repeat capture; no unique capture-key constraint.** a_captured_run_maps_each_verified_work_item_to_its_own_evidence recaptures and asserts reused=true and the same draft_id (demonstration_capture.rs:1281-1294). The server searches the persisted captured_from_run marker (:904-929) and the store repeats the lookup/insert inside an immediate SQLite transaction (memory_playbooks.rs:559-642), whose comment says it serializes calls across store handles. There is no unique capture-key constraint. Thus the old “process-local only” wording is not exact for callers sharing this SQLite store, but no deployment-wide guarantee across independent stores/databases is established. |
+| 6 | UI action owner/subtree only; preview and outcome shown | **Met by request authorization and panel behavior.** The handler requires a main/root viewer and can_view_agent_memory for the target subtree; either failure returns capture_forbidden (demonstration_capture.rs:827-850). BotDemonstrationCapture.svelte:18-44 supplies the root and selected run; DemonstrationCapturePanel.svelte:20-76 shows step/withheld-byte/redaction summary, admission outcome and omissions. The server is the authorization boundary; UI enablement alone is not authorization. |
+| 7 | No model call or token spend | **Met.** The route reads run/task/evidence rows, writes a draft and evaluates deterministic admission; it makes no provider/model call (main.rs:2218-2222, demonstration_capture.rs:803-1000). |
+| 8 | All gates pass, including redaction and browser tests | **Met for M030's own gates; the aggregate store suite is still not green.** The redaction tests pass (item 2 above), and `web/e2e/bots-m030.spec.ts` is the M030 browser gate: it captures a completed run as a draft from the bot memory panel, shows the summary and the admission verdict, and asserts that every playbook the owner agent holds is still a `draft` — capture never promotes. Exact results are below. |
 
-## Known limits
+### Evidence provenance and admission limits
 
-- The capture cannot use the tool result metadata the run does not carry, so the evidence map is
-  baseline-only: the run's work-item result, a verified task result or the owner instruction that
-  started the run. The preview reports that the result metadata is unavailable instead of guessing.
-- The draft's uniqueness is process-local. A cross-process guarantee needs a store constraint.
+- plan_capture decides whether a step gets evidence. On the per-step path the reference ID is copied from a run-linked stored task item, with a step index and expected subset derived from that item's stored result (demonstration_capture.rs:446-498). collect_verified_work_items deduplicates task-item IDs (:659-680) and checks the matching run event, assignee, done state and verified status (:672-696). The last successful item is reserved as a baseline, not reused by capture as a step (:453-466).
+- Store evidence_text resolves task_result by querying the actual task row and requiring matching agent/folder plus done/verified (eggui-store/src/memory_playbooks.rs:215-239). Admission resolves it again and checks the expected scalar subset against the stored result (:376-427). A missing/foreign ID is refused (missing_and_foreign_step_evidence_are_unresolved, :1119-1199); a mismatched expected value is refused (mismatched_expected_value_keeps_draft, :1202-1237).
+- The capture path does not reuse one task-result ID across its steps, but the general store input validator does not enforce unique IDs among step references (memory_playbooks.rs:132-153); admission resolves each reference independently and could let one matching result satisfy multiple mapped steps (:376-427). The distinct-baseline check only prevents a baseline ID from aliasing a mapped step (`crates/eggui-store/src/memory_playbooks.rs:429-438`; test `a_baseline_that_aliases_a_mapped_step_result_keeps_draft`, `crates/eggui-store/src/memory_playbooks.rs:1351-1389`). Therefore the strict one-stored-result-per-step guarantee is true for capture-generated plans, not arbitrary playbook input. The task-result must exist, be verified and match expected data, but the store does not prove semantic correspondence between a step's prose and the result beyond capture's same-item pairing.
+- The store accepts a verified_tool evidence kind by querying tool_result_verified (memory_playbooks.rs:227), but a repository-wide search found no writer for that audit kind. M030 does not invent or use such a producer; it captures task_result evidence.
+
+## Verification gates
+
+Every row below was run in this session on the tree at HEAD `62defdf`; the Rust and web gates ran on `6f93b14`, and the only later commit, `62defdf`, adds this milestone's own browser gate and its screenshots and changes no product code.
+
+| Command | Recorded result |
+|---|---|
+| cargo fmt --all -- --check | pass |
+| cargo clippy --workspace --all-targets -- -D warnings | pass |
+| cargo test -p eggui-server --bin eggui -- --test-threads=2 | 1288 passed, 0 failed, 10 ignored (511.50s, exit 0) on an otherwise quiet machine. An earlier run under heavy load failed only `memory_eval::long_horizon::long_horizon_standard`, a load-sensitive timing guard. |
+| cargo test -p eggui-store -- --test-threads=4 | 397 passed, 1 failed: tests::retrieval_p95_stays_within_host_noise_bound_at_five_thousand_memories (name also recorded at plans/closure/hosting/005-status.md:199). Re-run on a quiet machine: the same 397 passed, 1 failed, the same guard (205.76s, exit 101, target/store-rerun-quiet.log). Load-sensitive performance guard; it also failed at pre-hosting baseline bb163f4 (391 passed, 2 failed), so this predates M030. The suite is not green. |
+| npm --prefix web run check | 0 errors, 0 warnings |
+| npm --prefix web run test | 1199 passed across 129 files |
+| npm --prefix web run build | pass |
+| npx playwright test bots-m030.spec.ts | pass (6.9s), and pass again in the focused re-run (2.5s, `target/e2e-focus.log`): the M030 browser gate. It runs one turn in the bot's own conversation, waits for the completed run, opens the bot memory panel in Settings, saves the run as a playbook draft, and asserts the outcome is shown while every playbook the owner agent holds is still a `draft` — the capture never admits, activates or promotes it. The spec is new in this milestone (`web/e2e/bots-m030.spec.ts`). |
+| npm --prefix web run test:e2e (aggregate) | **not green** — 229 passed, 15 failed, 1 skipped (25.9m), exit 1 (`target/e2e-final.log`). 14 of the 15 failures are a pre-existing web-app defect that predates this milestone; the 15th is a load-sensitive timeout that passes in isolation; see Known limits. |
+
+Browser evidence: the M030 browser gate writes `plans/closure/bots/030/screenshots/01-capture-outcome.png`
+(the capture outcome with its step count, withheld argument bytes, credential-shaped count and the
+admission verdict) and `02-capture-draft-listed.png` (the same settings page after the capture).
+The checked source's screenshot at web/e2e/bot-memory-line.spec.ts:239 is created by the explicitly
+M027-named test at :179, and the artifact exists at
+plans/closure/memory/027/screenshots/01-playbook-draft-step-evidence.png. It visually shows a partially
+mapped draft and its missing-step state; it is evidence for stored step-evidence rendering, not for the
+M030 “Save as draft” action. The same spec's M027 admission test writes 02-playbook-admitted.png at :339.
+
+## Known limits and risks
+
+- Fallback tool-call steps carry no evidence and admission refuses them; item 1 is not met on that path.
+- The capture route's run_not_capturable checks are visible in code, but no focused in-flight/failed capture rejection test was found in the inspected tests.
+- Store validation does not prevent a manually submitted task-result ID from mapping multiple steps; capture-generated steps do use distinct run-linked task items.
+- Idempotency has a persisted marker and immediate transaction, but no unique capture-key constraint for independent stores/databases.
+- The M030 browser gate exercises the **fallback** path: the captured run's tool call becomes a step without stored evidence, so the deterministic admission refuses the draft with `steps_unmapped`. The per-step-evidence path is covered by the server-side tests (`a_captured_run_maps_each_verified_work_item_to_its_own_evidence`), not by a browser test: a run that carries a verified work item needs the owner task queue, which the browser gate does not drive.
+- The capture panel resolves the run it offers through `GET /api/v1/conversations/{id}/latest-run`, which only returns runs on the conversation's **selected branch**. A bot's wake runs on the conversation's background branch, so a wake is not a capture candidate; only a turn in the bot's own conversation is.
 - Continuous capture, desktop recording and playbook execution are not delivered.
+- The aggregate browser suite is not green: 15 of 245 tests failed (`229 passed, 15 failed, 1 skipped`). One of them is a load-sensitive timeout that passes in isolation; the other 14 are a pre-existing web-app defect that sends an owner message to a new conversation when the app has not yet applied the `#/chat/<id>` route, so the bot never receives it and its wakes are skipped with `no_model`. The same case was reproduced at the pre-hosting baseline `bb163f4` and the code on that path has no diff since, so the failure predates this milestone and belongs to a corrective Chat plan.
+
+## Recommendation
+
+**conditionally closed.** The capture, its redaction, its no-model-call guarantee, its refusal of in-flight runs and its refusal to promote are enforced and tested, and the milestone now has its own browser gate. The closure stays conditional because acceptance item 1 is met only on the per-step-evidence path — fallback tool-call steps carry no evidence and deterministic admission refuses them — and because two shared gates are still red for reasons that predate this milestone: the store suite's load-sensitive p95 guard, and the aggregate browser suite, whose 15 failures are a pre-existing web-app defect reproduced at the pre-hosting baseline `bb163f4`. Keep M030 in closing/active status in the roadmap/registry until the fallback is corrected or item 1's accepted behavior is re-worded.

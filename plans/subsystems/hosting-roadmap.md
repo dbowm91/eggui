@@ -2,9 +2,18 @@
 
 Status: **accepted direction**, 2026-12-07. [ADR-0042](../adrs/ADR-0042-remote-exposure-accounts-and-sessions.md)
 and [ADR-0043](../adrs/ADR-0043-tenant-isolation-control-plane-and-per-account-data.md)
-are **accepted** by owner decision. H001 is **ready**; H002–H005 are drafted and
-registered, each blocked on its predecessor's closure rather than on an ADR. No
-code, schema or route change exists yet.
+are **accepted** by owner decision. H001–H003 are **closed**; H004 and H005 are
+**conditionally closed** (2026-12-08) with closure records. The H004 store-suite
+load-sensitive p95 guard failed, as it did at pre-hosting baseline `bb163f4`;
+H005's public-URL browser gate ran and passed over real HTTPS in front of a
+local proxy, and the committed systemd unit booted in a Linux guest and was
+still active after a real reboot, but the committed launchd unit was never
+booted, because this host cannot create the account the plist requires. The
+aggregate browser suite is not green either: 14 of its 15 failures are a
+pre-existing web-app defect that reproduces at the same baseline `bb163f4`, and
+the 15th is a load-sensitive timeout that passes in isolation. Both shared gates
+precede this milestone line, so they are recorded as known limits rather than
+claimed as green.
 
 Baseline `7c58094` plus the uncommitted Integration M019 working tree.
 
@@ -66,22 +75,37 @@ revocation, the audit view and the complete `#/admin` surface. See
 [H003](../implementation/hosting/003-roles-permissions-audit-and-admin-console.md).
 
 **H004 — Provider access: per-account BYO, global providers and quotas**
-(capability; blocked on H002). Per-account `providers.toml`; an admin-managed
-global provider catalogue whose secrets live only in a private server file;
-account and role grants; resolution and refusal at dispatch; model-picker
-labelling; usage attribution; a daily token cap over granted global-provider use
-only, plus admin-settable storage and coding-workspace limits. A BYO provider
-stays unlimited. See
-[H004](../implementation/hosting/004-provider-access-byo-global-and-quotas.md).
+(capability; **conditionally closed**, 2026-12-08; control schema version 4).
+Delivered per-account `providers.toml`; an admin-managed global provider
+catalogue whose secrets live only in a private server file; account and role
+grants enforced at dispatch; model-picker labelling; usage attribution; a daily
+token cap over granted global-provider use only; and admin-settable storage and
+coding-workspace limits. BYO providers stay unlimited. The store-suite
+load-sensitive p95 guard failed, as it did at pre-hosting baseline `bb163f4`.
+A concurrent-upload deadlock that this milestone's storage-quota work
+introduced was found by running the gates and fixed, with a regression test. The
+aggregate browser suite is not green either: 14 of its 15 failures are a
+pre-existing web-app defect reproduced at the same baseline, and the 15th is a
+load-sensitive timeout that passes in isolation.
+Hard: H002 closed. See [H004](../implementation/hosting/004-provider-access-byo-global-and-quotas.md)
+and the [closure record](../closure/hosting/004-status.md).
 
-**H005 — Hosted daemon and remote access** (operations; blocked on H001 and
-H002). Non-loopback bind behind an HTTPS public URL with a trusted
-TLS-terminating proxy, cloud load balancer or WAF, and no built-in TLS in this
-line; origin and Host allowlists; secure cookies and HSTS; login and API
-rate limits; a data-directory process lock; systemd and launchd units; health
-and readiness; device-session management; upgrade, backup and restore
-documentation; `eggui doctor` checks. See
-[H005](../implementation/hosting/005-hosted-daemon-and-remote-access.md).
+**H005 — Hosted daemon and remote access** (operations; **conditionally
+closed**, 2026-12-08; no content-schema change). Delivered non-loopback bind
+behind an HTTPS public URL and trusted TLS-terminating proxy; origin and Host
+allowlists; secure cookies and HSTS; login and API rate limits; a data-directory
+process lock; systemd and launchd units; health and readiness; device-session
+management; upgrade, backup and restore documentation; and `eggui doctor`
+checks. The public-URL browser gate ran and passed 4/4 over real HTTPS through
+an ephemeral tunnel in front of a local proxy, and the committed systemd unit
+booted in a Linux guest and was still active after a real reboot with the
+installed file byte-identical to the committed one. The committed launchd unit
+was never booted, so §10 item 9 is half met. The aggregate browser suite is not
+green either: 14 of its 15 failures are a pre-existing web-app defect reproduced
+at the same baseline, and the 15th is a load-sensitive timeout that passes in
+isolation. Hard: H001 and H002 closed. See
+[H005](../implementation/hosting/005-hosted-daemon-and-remote-access.md) and the
+[closure record](../closure/hosting/005-status.md).
 
 ## The close-first items outside this subsystem
 
@@ -94,8 +118,14 @@ the hosting line and can land on the single-tenant tree:
   weakening ADR-0020. Ready.
 - **Demonstration capture** —
   [Bots M030](../implementation/bots/030-demonstration-capture.md): an
-  owner-chosen run becomes a playbook **draft** that still passes deterministic
-  admission. Ready.
+  owner-chosen run becomes a bounded, redacted playbook **draft** without a
+  model call. **Conditionally closed** (2026-12-08; [closure record](../closure/bots/030-status.md)).
+  A browser gate captures a completed run as a draft from the bot memory panel
+  and shows that the capture never promotes it. Acceptance item 1 is met only
+  on the per-step-evidence path; fallback
+  tool-call steps carry no evidence and deterministic admission refuses the
+  draft. The store suite's p95 guard and the aggregate browser suite are not
+  green, for reasons that predate this milestone.
 - **Owner task queue** —
   [Autonomy A014](../implementation/autonomy/014-owner-task-queue.md): a
   read-only items view with status, assignee, budget, verification and

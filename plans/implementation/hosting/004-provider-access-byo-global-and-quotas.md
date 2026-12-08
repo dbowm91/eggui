@@ -1,8 +1,8 @@
 # H004 — Provider access: per-account BYO, global providers and quotas
 
-Status: **blocked on H002 closure** (2026-12-07), planning only. No schema,
-route or provider change is implemented. Baseline `7c58094` plus the
-uncommitted Integration M019 tree; preserve it.
+Status: **conditionally closed** (2026-12-08). Implemented at control schema 4; the store suite's load-sensitive p95 guard failed, as it also did at pre-hosting baseline `bb163f4`. A concurrent-upload deadlock that this milestone's storage-quota work introduced was found by running the gates and fixed, with a regression test. Closure record: [closure record](../../closure/hosting/004-status.md).
+
+Baseline `7c58094` plus the uncommitted Integration M019 tree; preserve it.
 
 Source roadmap: [hosting roadmap](../../subsystems/hosting-roadmap.md).
 Decisions: [ADR-0042](../../adrs/ADR-0042-remote-exposure-accounts-and-sessions.md)
