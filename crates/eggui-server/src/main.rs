@@ -3573,6 +3573,17 @@ async fn upload_attachment(state: AppState, headers: HeaderMap, body: bytes::Byt
                 let _ = state.attachments.delete(&record.id).await;
                 return store_error();
             }
+            // H004: the barrier covers the object write and its registration,
+            // so a backup never sees a registered attachment without its
+            // bytes. The derived extraction takes its own storage claim, and
+            // waiting for that claim while the barrier is held would invert
+            // the lock order: one upload would hold the barrier while
+            // another held the storage mutex and waited for the barrier, and
+            // the two would wait for each other forever. The barrier is
+            // released first. The derived rows live in the database, which a
+            // backup snapshots atomically, so releasing the barrier cannot
+            // hand a backup a torn database.
+            drop(_barrier);
             // The upload reservation covered the object and its registration.
             // Release it before extraction takes its own derived-storage claim.
             drop(_storage_guard);
@@ -26700,6 +26711,37 @@ Body text.
             serde_json::from_str(data_messages[0].content.as_str().unwrap()).unwrap();
         assert!(parsed.is_object());
         assert!(serde_json::to_vec(&messages).unwrap().len() < MAX_CHAT_CONTEXT_BYTES);
+    }
+
+    /// H004: the upload path takes the storage-quota mutex and then the
+    /// attachment barrier. The derived extraction needs the storage mutex
+    /// again, so it must not run while the barrier is held: one upload
+    /// holding the barrier while another holds the storage mutex and waits
+    /// for the barrier would wait for each other forever.
+    #[tokio::test]
+    async fn concurrent_uploads_do_not_wait_for_each_other() {
+        let (_directory, state) = test_state().await;
+        let mut tasks = Vec::new();
+        for index in 0..3 {
+            let state = state.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut headers = HeaderMap::new();
+                headers.insert(header::CONTENT_TYPE, "text/plain".parse().unwrap());
+                headers.insert(
+                    "x-eggui-filename",
+                    format!("note-{index}.txt").parse().unwrap(),
+                );
+                let body = bytes::Bytes::from(format!("Budget note {index}.\n"));
+                upload_attachment(state, headers, body).await.status()
+            }));
+        }
+        for task in tasks {
+            let status = tokio::time::timeout(Duration::from_secs(30), task)
+                .await
+                .expect("a concurrent upload waited for another upload")
+                .expect("a concurrent upload panicked");
+            assert_eq!(status, StatusCode::CREATED);
+        }
     }
 
     #[tokio::test]
