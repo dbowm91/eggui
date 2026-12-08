@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -78,7 +79,7 @@ pub use portable::{
 };
 pub use work_items::OwnerWorkItemRow;
 
-pub const SCHEMA_VERSION: i64 = 68;
+pub const SCHEMA_VERSION: i64 = 69;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -563,6 +564,7 @@ pub struct CodingWorkspace {
 pub const CODING_WORKSPACE_KINDS: [&str; 2] = ["coding", "check"];
 pub const CODING_WORKSPACE_KIND: &str = "coding";
 pub const CHECK_WORKSPACE_KIND: &str = "check";
+pub const CODING_WORKSPACE_QUOTA_EXCEEDED: &str = "Coding workspace quota exceeded.";
 
 /// The states a coding workspace may occupy.
 pub const CODING_WORKSPACE_STATES: [&str; 6] = [
@@ -2665,6 +2667,7 @@ impl McpToolMetadataRow {
 #[derive(Debug, Clone)]
 pub struct Store {
     path: PathBuf,
+    coding_workspace_quota: Arc<Mutex<Option<i64>>>,
 }
 
 impl Store {
@@ -2683,7 +2686,10 @@ impl Store {
             .map_err(|_| StoreError("Store initialization task failed.".into()))??;
         set_private_file(&path)
             .map_err(|_| StoreError("Cannot secure conversation database.".into()))?;
-        let store = Self { path };
+        let store = Self {
+            path,
+            coding_workspace_quota: Arc::new(Mutex::new(None)),
+        };
         store.recover_incomplete_runs().await?;
         // Bots M011: a check run row outlives a crash, so startup turns every
         // unfinished row into one failed/interrupted result. The update is
@@ -2695,6 +2701,22 @@ impl Store {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The account's active workspace limit. The server refreshes this from
+    /// its control store before workspace creation; clones share the setting.
+    pub fn coding_workspace_quota(&self) -> Option<i64> {
+        *self
+            .coding_workspace_quota
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn set_coding_workspace_quota(&self, limit: Option<i64>) {
+        *self
+            .coding_workspace_quota
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = limit;
     }
 
     pub async fn integrity_check(&self) -> Result<bool, StoreError> {
@@ -3034,9 +3056,21 @@ impl Store {
         if !CODING_WORKSPACE_KINDS.contains(&kind) {
             return Err(StoreError("Unsupported coding workspace kind.".into()));
         }
+        let quota = self.coding_workspace_quota();
         self.call(move |connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(limit) = quota {
+                let active: i64 = transaction.query_row(
+                    "SELECT COUNT(*) FROM coding_workspaces \
+                     WHERE deleted_at_ms IS NULL AND state <> 'deleted'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if limit < 0 || active >= limit {
+                    return Err(StoreError(CODING_WORKSPACE_QUOTA_EXCEEDED.into()));
+                }
+            }
             let workspace = insert_coding_workspace_row(&transaction, &input, kind, "creating")?;
             transaction.commit()?;
             Ok(workspace)
@@ -14608,7 +14642,175 @@ impl Store {
                 "Unsupported or invalid generation event.".into(),
             ));
         }
-        self.call(move |connection| append_event_tx(connection, event, &parts))
+        self.call(move |connection| append_event_tx(connection, event, &parts, None))
+            .await
+    }
+
+    /// Reserve a global-provider call before dispatch. A pending claim remains
+    /// quota-visible after a crash until durable usage is recorded.
+    pub async fn begin_global_provider_usage_claim(
+        &self,
+        id: String,
+        run_id: String,
+        provider_id: String,
+        started_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        if id.trim().is_empty()
+            || id.len() > 128
+            || run_id.trim().is_empty()
+            || run_id.len() > 128
+            || provider_id.trim().is_empty()
+            || provider_id.len() > 128
+        {
+            return Err(StoreError("Invalid global provider usage claim.".into()));
+        }
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let run_exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1)",
+                [&run_id],
+                |row| row.get(0),
+            )?;
+            if !run_exists {
+                return Err(StoreError("Generation run was not found.".into()));
+            }
+            transaction.execute(
+                "INSERT INTO global_provider_usage_claims(id,run_id,provider_id,started_at_ms,status) VALUES(?1,?2,?3,?4,'pending')",
+                params![id, run_id, provider_id, started_at_ms],
+            )?;
+            transaction.commit()?;
+            Ok(())
+        }).await
+    }
+
+    /// Remove a claim only when the provider backend rejected the request
+    /// synchronously, before returning a stream that could reach upstream.
+    pub async fn discard_global_provider_usage_claim(
+        &self,
+        claim_id: String,
+    ) -> Result<(), StoreError> {
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let deleted = transaction.execute(
+                "DELETE FROM global_provider_usage_claims\n                 WHERE id=?1 AND status='pending'\n                   AND NOT EXISTS(SELECT 1 FROM global_provider_usage_events WHERE claim_id=?1)",
+                [&claim_id],
+            )?;
+            if deleted != 1 {
+                return Err(StoreError("Global provider usage claim was not pending.".into()));
+            }
+            transaction.commit()?;
+            Ok(())
+        }).await
+    }
+
+    /// The UTC-day token total for global-provider calls. None means at least
+    /// one call is pending, unreported, partial, or outside the durable counter
+    /// range, so the caller must fail closed as quota unavailable.
+    pub async fn global_provider_tokens_since(
+        &self,
+        since_ms: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT c.status,e.sequence,e.input_tokens,e.output_tokens
+                 FROM global_provider_usage_claims c
+                 LEFT JOIN global_provider_usage_events e ON e.claim_id=c.id
+                 WHERE c.started_at_ms>=?1
+                 ORDER BY c.started_at_ms,c.id,e.sequence",
+            )?;
+            let rows = statement.query_map([since_ms], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            })?;
+            let mut total = 0_i64;
+            for row in rows {
+                let (status, sequence, input_tokens, output_tokens) = row?;
+                if status != "reported" || sequence.is_none() {
+                    return Ok(None);
+                }
+                let (Some(input_tokens), Some(output_tokens)) = (input_tokens, output_tokens)
+                else {
+                    return Ok(None);
+                };
+                let Some(next) = total
+                    .checked_add(input_tokens)
+                    .and_then(|sum| sum.checked_add(output_tokens))
+                else {
+                    return Ok(None);
+                };
+                total = next;
+            }
+            Ok(Some(total))
+        })
+        .await
+    }
+
+    /// Mark a completed global-provider request unknown when it produced no
+    /// durable Usage event. Its claim blocks further limited calls for that day.
+    pub async fn mark_global_provider_usage_unknown(
+        &self,
+        claim_id: String,
+    ) -> Result<(), StoreError> {
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute(
+                "UPDATE global_provider_usage_claims SET status='unknown' WHERE id=?1 AND status='pending'",
+                [&claim_id],
+            )?;
+            let status: Option<String> = transaction.query_row(
+                "SELECT status FROM global_provider_usage_claims WHERE id=?1",
+                [&claim_id],
+                |row| row.get(0),
+            ).optional()?;
+            match status.as_deref() {
+                Some("unknown") | Some("reported") => {
+                    transaction.commit()?;
+                    Ok(())
+                }
+                _ => Err(StoreError("Global provider usage claim was not found.".into())),
+            }
+        }).await
+    }
+
+    /// Append the provider Usage event and its account-local quota ledger row
+    /// in one SQLite transaction, preserving the request claim through a crash.
+    pub async fn append_global_provider_usage_event(
+        &self,
+        event: GenerationEvent,
+        claim_id: String,
+    ) -> Result<AppendResult, StoreError> {
+        let (input_tokens, output_tokens) = match &event.event {
+            GenerationEventKind::Usage {
+                input_tokens,
+                output_tokens,
+            } => (
+                input_tokens.and_then(|value| i64::try_from(value).ok()),
+                output_tokens.and_then(|value| i64::try_from(value).ok()),
+            ),
+            _ => {
+                return Err(StoreError(
+                    "A global usage claim requires a Usage event.".into(),
+                ));
+            }
+        };
+        if event.version != GENERATION_EVENT_VERSION
+            || event.sequence == 0
+            || claim_id.trim().is_empty()
+        {
+            return Err(StoreError(
+                "Unsupported or invalid generation event.".into(),
+            ));
+        }
+        let usage = GlobalProviderUsageAttribution {
+            claim_id,
+            input_tokens,
+            output_tokens,
+        };
+        self.call(move |connection| append_event_tx(connection, event, &[], Some(usage)))
             .await
     }
 
@@ -16453,6 +16655,11 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
                 .execute_batch(include_str!("../migrations/0068_run_provider_origin.sql"))?;
             migrated = 68;
         }
+        if migrated == 68 {
+            transaction
+                .execute_batch(include_str!("../migrations/0069_global_provider_usage.sql"))?;
+            migrated = 69;
+        }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
                 "No migration path exists for this database schema.".into(),
@@ -16627,10 +16834,17 @@ fn max_event_bytes(event: &GenerationEventKind) -> usize {
     }
 }
 
+struct GlobalProviderUsageAttribution {
+    claim_id: String,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+}
+
 fn append_event_tx(
     connection: &mut Connection,
     event: GenerationEvent,
     extra_parts: &[serde_json::Value],
+    global_usage: Option<GlobalProviderUsageAttribution>,
 ) -> Result<AppendResult, StoreError> {
     if event.run_id.is_empty() || event.run_id.len() > 128 {
         return Err(StoreError("Invalid run identifier.".into()));
@@ -16692,6 +16906,38 @@ fn append_event_tx(
     }
     let terminal = is_terminal_event(&event.event);
     insert_event(&transaction, &event, terminal)?;
+
+    if let Some(usage) = global_usage {
+        let (run_id, status): (String, String) = transaction
+            .query_row(
+                "SELECT run_id,status FROM global_provider_usage_claims WHERE id=?1",
+                [&usage.claim_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError("Global provider usage claim was not found.".into()))?;
+        if run_id != event.run_id || !matches!(status.as_str(), "pending" | "reported" | "unknown")
+        {
+            return Err(StoreError(
+                "Global provider usage claim does not match the run.".into(),
+            ));
+        }
+        transaction.execute(
+            "INSERT INTO global_provider_usage_events(run_id,sequence,claim_id,input_tokens,output_tokens) VALUES(?1,?2,?3,?4,?5)",
+            params![event.run_id, event.sequence as i64, usage.claim_id, usage.input_tokens, usage.output_tokens],
+        )?;
+        let next_usage_status =
+            if status == "unknown" || usage.input_tokens.is_none() || usage.output_tokens.is_none()
+            {
+                "unknown"
+            } else {
+                "reported"
+            };
+        transaction.execute(
+            "UPDATE global_provider_usage_claims SET status=?2 WHERE id=?1",
+            params![usage.claim_id, next_usage_status],
+        )?;
+    }
 
     let next_status = match event.event {
         GenerationEventKind::Completed { .. } => RunStatus::Completed,
@@ -20998,6 +21244,104 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(attributed, ("global".into(), "provider-global-1".into()));
+    }
+
+    #[tokio::test]
+    async fn global_provider_usage_claims_are_durable_and_unknown_counts_fail_closed() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let started = begin(&store, &conversation.id).await;
+        store
+            .begin_global_provider_usage_claim(
+                "claim-known".into(),
+                started.run.id.clone(),
+                "provider-global".into(),
+                1_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.global_provider_tokens_since(0).await.unwrap(), None);
+
+        let first_usage = event(
+            &started.run.id,
+            1,
+            GenerationEventKind::Usage {
+                input_tokens: Some(12),
+                output_tokens: Some(8),
+            },
+        );
+        store
+            .append_global_provider_usage_event(first_usage.clone(), "claim-known".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.global_provider_tokens_since(0).await.unwrap(),
+            Some(20)
+        );
+        store
+            .append_global_provider_usage_event(first_usage, "claim-known".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.global_provider_tokens_since(0).await.unwrap(),
+            Some(20)
+        );
+
+        store
+            .begin_global_provider_usage_claim(
+                "claim-unknown".into(),
+                started.run.id.clone(),
+                "provider-global".into(),
+                2_000,
+            )
+            .await
+            .unwrap();
+        store
+            .append_global_provider_usage_event(
+                event(
+                    &started.run.id,
+                    2,
+                    GenerationEventKind::Usage {
+                        input_tokens: Some(3),
+                        output_tokens: None,
+                    },
+                ),
+                "claim-unknown".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.global_provider_tokens_since(0).await.unwrap(), None);
+        assert_eq!(
+            store.global_provider_tokens_since(3_000).await.unwrap(),
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_global_provider_claim_stays_fail_closed_after_restart() {
+        let (directory, store) = new_store().await;
+        let database_path = store.path().to_path_buf();
+        let conversation = store.create_conversation().await.unwrap();
+        let started = begin(&store, &conversation.id).await;
+        store
+            .begin_global_provider_usage_claim(
+                "claim-pending-restart".into(),
+                started.run.id,
+                "provider-global".into(),
+                1_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.global_provider_tokens_since(0).await.unwrap(), None);
+
+        drop(store);
+        let reopened = Store::open(database_path).await.unwrap();
+        assert_eq!(
+            reopened.global_provider_tokens_since(0).await.unwrap(),
+            None
+        );
+        drop(reopened);
+        drop(directory);
     }
 
     async fn completed_assistant(store: &Store, conversation_id: &str, text: &str) -> String {
@@ -31655,6 +31999,59 @@ mod tests {
             vec!["ws-2".to_owned()]
         );
         assert_eq!(store.list_coding_workspaces(true).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn coding_workspace_quota_counts_both_kinds_and_serializes_creation() {
+        let (_directory, store) = new_store().await;
+        let workspace = |id: &str| NewCodingWorkspace {
+            id: id.into(),
+            title: id.into(),
+            conversation_id: None,
+            root_path: format!("/tmp/{id}/root"),
+            home_path: format!("/tmp/{id}/home.ext4"),
+            runtime_version: None,
+        };
+        store.set_coding_workspace_quota(Some(1));
+        store
+            .create_coding_workspace(workspace("quota-coding"))
+            .await
+            .unwrap();
+        let refused = store
+            .create_check_workspace(workspace("quota-check-refused"))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.0, CODING_WORKSPACE_QUOTA_EXCEEDED);
+
+        assert!(
+            store
+                .soft_delete_coding_workspace("quota-coding".into(), now_ms())
+                .await
+                .unwrap()
+        );
+        let check = store
+            .create_check_workspace(workspace("quota-check"))
+            .await
+            .unwrap();
+        assert_eq!(check.kind, CHECK_WORKSPACE_KIND);
+        assert!(
+            store
+                .soft_delete_coding_workspace("quota-check".into(), now_ms())
+                .await
+                .unwrap()
+        );
+
+        let (first, second) = tokio::join!(
+            store.create_coding_workspace(workspace("quota-race-coding")),
+            store.create_check_workspace(workspace("quota-race-check")),
+        );
+        assert_eq!(usize::from(first.is_ok()) + usize::from(second.is_ok()), 1);
+        let refused = if let Err(error) = first {
+            error
+        } else {
+            second.unwrap_err()
+        };
+        assert_eq!(refused.0, CODING_WORKSPACE_QUOTA_EXCEEDED);
     }
 
     #[tokio::test]
