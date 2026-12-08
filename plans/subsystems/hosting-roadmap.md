@@ -75,7 +75,7 @@ revocation, the audit view and the complete `#/admin` surface. See
 [H003](../implementation/hosting/003-roles-permissions-audit-and-admin-console.md).
 
 **H004 — Provider access: per-account BYO, global providers and quotas**
-(capability; **conditionally closed**, 2026-12-08; control schema version 4).
+(capability; **conditionally closed**, 2026-12-08; control schema version 4, plus the content-store migrations 0068 and 0069 that this plan's §8 does not anticipate).
 Delivered per-account `providers.toml`; an admin-managed global provider
 catalogue whose secrets live only in a private server file; account and role
 grants enforced at dispatch; model-picker labelling; usage attribution; a daily

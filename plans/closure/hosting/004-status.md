@@ -113,7 +113,7 @@ The two-account H004 Playwright spec creates an admin-managed provider, directly
 
 Control schema version 4 adds global_providers, provider_grants and account_quotas (crates/eggui-control/src/lib.rs:20; crates/eggui-control/migrations/0004_control.sql:1-22).
 
-The content store is also migrated, contrary to the H004 plan's §8 statement that its schema is untouched: migration 0068 adds runs.provider_origin and runs.provider_id and backfills the latter from model_connection_id (crates/eggui-store/migrations/0068_run_provider_origin.sql:1-5). Migration 0069 creates global_provider_usage_claims and global_provider_usage_events and uses IF NOT EXISTS for replay idempotency (crates/eggui-store/migrations/0069_global_provider_usage.sql:1-25). The schema divergence is recorded here; the plan and roadmap were not edited.
+The content store is also migrated, contrary to the H004 plan's §8 statement that its schema is untouched: migration 0068 adds runs.provider_origin and runs.provider_id and backfills the latter from model_connection_id (crates/eggui-store/migrations/0068_run_provider_origin.sql:1-5). Migration 0069 creates global_provider_usage_claims and global_provider_usage_events and uses IF NOT EXISTS for replay idempotency (crates/eggui-store/migrations/0069_global_provider_usage.sql:1-25). The schema divergence is recorded here rather than reconciled in place: the H004 plan's §8 still reads "The content schema is untouched", and the plan's status line and the roadmap's H004 entry were updated for this closure without amending that §8 statement.
 
 ## Gates
 

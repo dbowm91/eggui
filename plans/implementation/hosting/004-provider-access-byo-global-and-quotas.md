@@ -1,6 +1,6 @@
 # H004 — Provider access: per-account BYO, global providers and quotas
 
-Status: **conditionally closed** (2026-12-08). Implemented at control schema 4; the store suite's load-sensitive p95 guard failed, as it also did at pre-hosting baseline `bb163f4`. A concurrent-upload deadlock that this milestone's storage-quota work introduced was found by running the gates and fixed, with a regression test. Closure record: [closure record](../../closure/hosting/004-status.md).
+Status: **conditionally closed** (2026-12-08). Implemented at control schema 4, and the content store is also migrated by 0068 and 0069, contrary to this plan's §8 statement that the content schema is untouched; the store suite's load-sensitive p95 guard failed, as it also did at pre-hosting baseline `bb163f4`. A concurrent-upload deadlock that this milestone's storage-quota work introduced was found by running the gates and fixed, with a regression test. Closure record: [closure record](../../closure/hosting/004-status.md).
 
 Baseline `7c58094` plus the uncommitted Integration M019 tree; preserve it.
 
