@@ -1,7 +1,7 @@
 -- H004: persist one accounting claim for each global-provider request.
 -- A claim remains pending until durable provider usage is appended; pending or
 -- incomplete claims make the daily total unavailable rather than undercounting.
-CREATE TABLE global_provider_usage_claims (
+CREATE TABLE IF NOT EXISTS global_provider_usage_claims (
     id TEXT PRIMARY KEY NOT NULL,
     run_id TEXT NOT NULL,
     provider_id TEXT NOT NULL,
@@ -9,10 +9,10 @@ CREATE TABLE global_provider_usage_claims (
     status TEXT NOT NULL CHECK (status IN ('pending', 'reported', 'unknown'))
 );
 
-CREATE INDEX global_provider_usage_claims_day
+CREATE INDEX IF NOT EXISTS global_provider_usage_claims_day
     ON global_provider_usage_claims(started_at_ms, status);
 
-CREATE TABLE global_provider_usage_events (
+CREATE TABLE IF NOT EXISTS global_provider_usage_events (
     run_id TEXT NOT NULL,
     sequence INTEGER NOT NULL CHECK (sequence > 0),
     claim_id TEXT NOT NULL REFERENCES global_provider_usage_claims(id),
@@ -21,7 +21,7 @@ CREATE TABLE global_provider_usage_events (
     PRIMARY KEY (run_id, sequence)
 );
 
-CREATE INDEX global_provider_usage_events_claim
+CREATE INDEX IF NOT EXISTS global_provider_usage_events_claim
     ON global_provider_usage_events(claim_id);
 
 PRAGMA user_version=69;
