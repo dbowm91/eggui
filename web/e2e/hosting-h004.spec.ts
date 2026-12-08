@@ -250,11 +250,20 @@ test('H004 grants a shared provider to one account and refuses guessed or revoke
     expect(quotaRead.status()).toBe(200);
     const quotaReadText = await assertRedacted(quotaRead, sentinelCredential, 'GET /api/v1/admin/quotas/{account_id}');
     expect((JSON.parse(quotaReadText) as { account_id: string }).account_id).toBe(recipientAccountId);
+    await page.getByLabel('Global daily token budget').fill('0');
+    await page.getByLabel('Storage bytes').fill('0');
+    await page.getByLabel('Coding workspaces').fill('0');
     const quotaWritePromise = page.waitForResponse(response => pathIs(response, 'PUT', quotaPath));
     await page.getByRole('button', { name: 'Save quotas', exact: true }).click();
     const quotaWrite = await quotaWritePromise;
     expect(quotaWrite.status()).toBe(200);
-    await assertRedacted(quotaWrite, sentinelCredential, 'PUT /api/v1/admin/quotas/{account_id}');
+    const quotaWriteText = await assertRedacted(quotaWrite, sentinelCredential, 'PUT /api/v1/admin/quotas/{account_id}');
+    expect(JSON.parse(quotaWriteText)).toMatchObject({
+      account_id: recipientAccountId,
+      global_daily_token_budget: 0,
+      storage_bytes: 0,
+      coding_workspaces: 0
+    });
     await expect(page.getByRole('status')).toHaveText('Account quotas updated.');
 
     // The administrator knows the id, but creation is not an access grant.
