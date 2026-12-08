@@ -1,6 +1,6 @@
 # H005 — Hosted daemon and remote access
 
-Status: **conditionally closed** (2026-12-08). Implemented and gated. The public-URL browser gate ran and passed 4/4 over real HTTPS through an ephemeral tunnel in front of a local proxy, and the committed systemd unit booted in a Linux guest and was still active after a real reboot with the installed file byte-identical to the committed one. The committed launchd unit was never booted — this host cannot create the account the plist requires — so §10 item 9 is half met. Closure record: [closure record](../../closure/hosting/005-status.md).
+Status: **conditionally closed** (2026-12-08). Implemented and gated. The public-URL browser gate ran and passed 4/4 over real HTTPS through an ephemeral tunnel in front of a local proxy, and the committed systemd unit booted in a Linux guest and was still active after a real reboot with the installed file byte-identical to the committed one. The committed launchd unit was never booted — this host cannot create the account the plist requires — so §10 item 9 is half met. The trusted proxy stays loopback-only by owner decision (2026-12-08), so the proxy and the app are assumed to run on the same host. Closure record: [closure record](../../closure/hosting/005-status.md).
 
 Baseline `7c58094` plus the uncommitted Integration M019 tree; preserve it.
 

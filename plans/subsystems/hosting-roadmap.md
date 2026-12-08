@@ -100,7 +100,10 @@ checks. The public-URL browser gate ran and passed 4/4 over real HTTPS through
 an ephemeral tunnel in front of a local proxy, and the committed systemd unit
 booted in a Linux guest and was still active after a real reboot with the
 installed file byte-identical to the committed one. The committed launchd unit
-was never booted, so §10 item 9 is half met. The aggregate browser suite is not
+was never booted, so §10 item 9 is half met. The trusted proxy is the loopback peer, and
+the owner confirmed on 2026-12-08 that it stays loopback-only rather than gaining a
+non-loopback allowlist, so the proxy and the app are assumed to share a host. The
+aggregate browser suite is not
 green either: 14 of its 15 failures are a pre-existing web-app defect reproduced
 at the same baseline, and the 15th is a load-sensitive timeout that passes in
 isolation. Hard: H001 and H002 closed. See

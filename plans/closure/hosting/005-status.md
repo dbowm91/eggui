@@ -87,7 +87,8 @@ that the forwarded proto/host/address headers are applied only for the configure
 ignored for every other peer. `hosting::is_trusted_proxy` (`hosting.rs:273`) compares the peer
 address, which is the address `request_peer` now reads from the transport connection
 (`main.rs:23406`). The trusted peer is loopback only; there is no allowlist for a non-loopback
-proxy address, so a proxy on another host is not supported.
+proxy address, so a proxy on another host is not supported. The owner confirmed on 2026-12-08 that
+loopback-only is the accepted behaviour.
 
 ## Public-URL browser gate
 
@@ -244,7 +245,10 @@ the public-URL browser gate or the service units — is touched by that defect.
 
 - The upstream proxy owns TLS. The app ships no TLS listener, no certificate issuance and no ACME.
 - The trusted proxy address is the loopback peer. A proxy on another host is not supported; the
-  deployment therefore assumes the proxy and the app run on the same machine.
+  deployment therefore assumes the proxy and the app run on the same machine. **This is the
+  owner's decision, not an open gap**: on 2026-12-08 the owner was asked whether to widen the
+  trust to an explicit non-loopback IP/CIDR allowlist and chose to keep loopback-only, matching
+  the plan's boolean `--trust-proxy` and the hardcoded `127.0.0.1:0` trusted peer.
 - The public-URL gate ran through an ephemeral quick tunnel, not a host EggUI operates.
 - The launchd unit was never booted.
 - The aggregate browser suite is not green: 15 of 245 tests failed (`229 passed, 15 failed, 1 skipped`). One of them is a load-sensitive timeout that passes in isolation; the other 14 are a pre-existing web-app defect that sends an owner message to a new conversation when the app has not yet applied the `#/chat/<id>` route, so the bot never receives it and its wakes are skipped with `no_model`. The same case was reproduced at the pre-hosting baseline `bb163f4` and the code on that path has no diff since, so the failure predates this milestone and belongs to a corrective Chat plan.
