@@ -1099,7 +1099,12 @@ export interface AdminRoleResponse {
  * via the `definition` "AdminServerSettings".
  */
 export interface AdminServerSettings {
+  account_burst: number;
+  account_requests_per_minute: number;
+  address_burst: number;
+  address_requests_per_minute: number;
   control_schema_version: number;
+  max_sse_streams_per_account: number;
   public_url: string | null;
   registration_policy: string;
   [k: string]: unknown;
@@ -5645,6 +5650,11 @@ export interface UpdateAccountRequest {
  * via the `definition` "UpdateAdminServerSettingsRequest".
  */
 export interface UpdateAdminServerSettingsRequest {
+  account_burst: number | null;
+  account_requests_per_minute: number | null;
+  address_burst: number | null;
+  address_requests_per_minute: number | null;
+  max_sse_streams_per_account: number | null;
   public_url: string | null;
   registration_policy: string | null;
   [k: string]: unknown;

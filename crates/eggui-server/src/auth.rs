@@ -95,6 +95,12 @@ impl AccountContext {
 #[derive(Debug, Clone, Copy)]
 pub struct PeerAddr(pub Option<SocketAddr>);
 
+/// Request transport properties established by the outer admission middleware.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RequestSecurity {
+    pub secure_cookies: bool,
+}
+
 impl<S> FromRequestParts<S> for PeerAddr
 where
     S: Send + Sync,
@@ -121,6 +127,8 @@ pub struct AuthState {
     pub control: Arc<ControlStore>,
     /// The failed-login counter.
     pub limiter: Arc<LoginLimiter>,
+    /// Process-wide API and SSE budgets shared with request admission.
+    pub rate_limiter: crate::rate_limit::RateLimiter,
     /// The cookie carries the Secure flag only when the owner says the
     /// session really is encrypted in transit. A reverse proxy that
     /// terminates TLS sets it; the server itself never guesses from a
@@ -145,6 +153,7 @@ impl AuthState {
         Self {
             control,
             limiter: Arc::new(LoginLimiter::new()),
+            rate_limiter: crate::rate_limit::RateLimiter::new(),
             secure_cookies: secure_cookies_from_env(),
             accounts: None,
             enforce: !cfg!(test),
@@ -288,6 +297,9 @@ pub async fn require_session(
     if account.state != "active" {
         return account_disabled("This account is disabled.");
     }
+    if let Err(refusal) = state.rate_limiter.check_account_request(&account.id) {
+        return rate_limited(Duration::from_secs(refusal.retry_after_seconds));
+    }
     if !matches!(
         policy,
         crate::permissions::Policy::Public | crate::permissions::Policy::Session
@@ -348,8 +360,12 @@ pub async fn require_session(
 pub async fn login(
     State(state): State<AuthState>,
     PeerAddr(peer): PeerAddr,
+    security: Option<Extension<RequestSecurity>>,
     Json(payload): Json<client_dto::LoginRequest>,
 ) -> Response {
+    let secure_cookies = security
+        .map(|Extension(security)| security.secure_cookies)
+        .unwrap_or(state.secure_cookies);
     let username = payload.username.trim().to_owned();
     let source = source_of(peer);
     // The lock is checked before the hash comparison, so a locked account
@@ -381,7 +397,7 @@ pub async fn login(
         return account_disabled("This account is disabled.");
     }
     state.limiter.reset(&username, &source);
-    match issue_session(&state, &account, source).await {
+    match issue_session(&state, &account, source, secure_cookies).await {
         Ok(response) => response,
         Err(error) => control_failure(&error),
     }
@@ -392,6 +408,7 @@ pub async fn login(
 pub async fn logout(
     State(state): State<AuthState>,
     PeerAddr(peer): PeerAddr,
+    security: Option<Extension<RequestSecurity>>,
     headers: HeaderMap,
 ) -> Response {
     let mut revoked = false;
@@ -418,10 +435,10 @@ pub async fn logout(
         }
     }
     let body = client_dto::LogoutResponse { revoked };
-    clear_session_cookie(
-        (StatusCode::OK, Json(body)).into_response(),
-        state.secure_cookies,
-    )
+    let secure_cookies = security
+        .map(|Extension(security)| security.secure_cookies)
+        .unwrap_or(state.secure_cookies);
+    clear_session_cookie((StatusCode::OK, Json(body)).into_response(), secure_cookies)
 }
 
 /// `GET /api/v1/auth/me`
@@ -449,10 +466,14 @@ pub async fn me(
 pub async fn change_password(
     State(state): State<AuthState>,
     PeerAddr(peer): PeerAddr,
+    security: Option<Extension<RequestSecurity>>,
     Extension(context): Extension<AccountContext>,
     headers: HeaderMap,
     Json(payload): Json<client_dto::PasswordChangeRequest>,
 ) -> Response {
+    let secure_cookies = security
+        .map(|Extension(security)| security.secure_cookies)
+        .unwrap_or(state.secure_cookies);
     if let Err(reason) = validate_new_password(&payload.new_password) {
         return weak_password(&reason);
     }
@@ -486,7 +507,15 @@ pub async fn change_password(
         must_change_password: false,
         ..account
     };
-    match issue_session_with_agent(&state, &updated, user_agent(&headers), Some(source)).await {
+    match issue_session_with_agent(
+        &state,
+        &updated,
+        user_agent(&headers),
+        Some(source),
+        secure_cookies,
+    )
+    .await
+    {
         Ok(response) => response,
         Err(error) => control_failure(&error),
     }
@@ -613,8 +642,9 @@ async fn issue_session(
     state: &AuthState,
     account: &Account,
     source: String,
+    secure_cookies: bool,
 ) -> Result<Response, ControlError> {
-    issue_session_with_agent(state, account, None, Some(source)).await
+    issue_session_with_agent(state, account, None, Some(source), secure_cookies).await
 }
 
 /// Create a session for an account and answer with the session cookie.
@@ -623,6 +653,7 @@ async fn issue_session_with_agent(
     account: &Account,
     agent: Option<String>,
     source: Option<String>,
+    secure_cookies: bool,
 ) -> Result<Response, ControlError> {
     let permissions = state.control.permissions_for_account(&account.id).await?;
     let now = eggui_control::now_ms();
@@ -662,7 +693,7 @@ async fn issue_session_with_agent(
     Ok(set_session_cookie(
         (StatusCode::OK, Json(body)).into_response(),
         &raw_token,
-        state.secure_cookies,
+        secure_cookies,
     ))
 }
 
@@ -801,7 +832,12 @@ fn rate_limited(wait: Duration) -> Response {
         "Too many failed logins. Try again in a moment.",
     );
     error.retry_after_ms = Some(wait.as_millis() as u64);
-    (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response()
+    let mut response = (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response();
+    let retry_after = crate::rate_limit::retry_after_seconds(wait).to_string();
+    if let Ok(value) = HeaderValue::from_str(&retry_after) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
 }
 
 /// The control plane could not answer.
@@ -1274,13 +1310,19 @@ mod tests {
                 public += 1;
                 continue;
             }
-            let request = Request::builder()
+            let mut request = Request::builder()
                 .method(method.as_str())
                 .uri(concrete_path(path))
                 .header(header::HOST, "127.0.0.1:1")
                 .header(header::ORIGIN, "http://127.0.0.1:1")
                 .body(Body::empty())
                 .unwrap();
+            // Each route gets a distinct synthetic peer so the address-budget
+            // middleware does not exhaust one bucket during this auth-only sweep.
+            let peer_ip = std::net::Ipv4Addr::from(0x0a00_0000_u32 + closed as u32);
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::new(peer_ip.into(), 0)));
             let response = router.clone().oneshot(request).await.unwrap();
             assert_eq!(
                 response.status(),

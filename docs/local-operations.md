@@ -24,7 +24,7 @@ cargo build --locked --release -p eggui-server
 ./target/release/eggui serve
 ```
 
-The server listens on `127.0.0.1:4173` by default. The optional `--bind` value must be a loopback IP address. Non-loopback addresses are rejected.
+The server listens on `127.0.0.1:4173` by default. Non-loopback `--bind` addresses are accepted only with an HTTPS `--public-url`, explicit `--trust-proxy`, and a changed bootstrap password. See [Hosted deployment and remote access](hosting-deployment.md) for the required proxy and security configuration.
 
 ```sh
 eggui serve
@@ -153,8 +153,8 @@ The doctor checks directory permissions, embedded web assets, SQLite integrity, 
 
 ## Supervised hosting and remote-access status
 
-EggUI now acquires an exclusive lock for each data directory before opening its stores, so a second server using the same directory exits rather than sharing schedulers or databases. This is implemented in the binary. The service examples in [hosting deployment](hosting-deployment.md) supervise a loopback listener; they do not make the current build suitable for Internet exposure.
+EggUI acquires an exclusive lock for each data directory before opening its stores; a second server using that directory exits with `data_dir_in_use` instead of sharing schedulers or databases. The server also supports non-loopback binds when an HTTPS `--public-url` and `--trust-proxy` are explicitly configured. CLI options override `EGGUI_PUBLIC_URL` / `EGGUI_TRUST_PROXY`, which override `public_url` / `trust_proxy` in the config file. The app does not terminate TLS; keep it behind the TLS-terminating proxy and change the bootstrap password before remote exposure.
 
-Hosted deployments are intended to put a TLS-terminating reverse proxy in front of EggUI, with the proxy owning certificates and forwarding to the app over private HTTP. The current binary still accepts only loopback binds, does not accept --public-url or --trust-proxy, and does not trust forwarded headers. The planned public-URL/trusted-proxy contract is not yet implemented. Keep the existing local usage above unchanged.
+Forwarded headers are honored only from the configured trusted peer (loopback by default). Host/Origin validation, HTTPS Secure cookies and HSTS are enabled for hosted requests. The Server tab controls the account and source-address request budgets and the per-account SSE cap; request counters are in memory and reset on restart.
 
-GET /api/v1/healthz is available for health/liveness; GET /api/v1/readyz is not implemented, so there is no readiness endpoint yet. The example service units are deploy/systemd/eggui.service and deploy/launchd/io.eggui.server.plist; use them only for loopback supervision with this binary.
+GET /api/v1/healthz is the minimal liveness endpoint. Public GET /api/v1/readyz reports control schema, account count, and migration state without account data. `eggui doctor` reports exposure settings, password state, control schema/account count, data-directory permissions, lock availability, disk headroom, and the open-runtime/descriptor bound, with remedies. The service and proxy examples remain unverified: no systemd or launchd boot, real TLS proxy host, or public-URL browser test was run.

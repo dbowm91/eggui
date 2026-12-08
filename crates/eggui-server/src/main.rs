@@ -63,6 +63,8 @@ mod browser;
 mod client_api_contract;
 mod coding;
 mod deep_research;
+mod global_providers;
+mod hosting;
 // Bots M030: turn a completed run into a playbook draft.
 mod demonstration_capture;
 #[cfg(feature = "documents")]
@@ -82,6 +84,7 @@ mod playbooks;
 mod plugins;
 mod query_terms;
 mod questions;
+mod rate_limit;
 mod remote_assets;
 mod research_audit;
 mod research_paper;
@@ -670,8 +673,11 @@ struct AppState {
     account_services: Arc<Mutex<HashMap<String, AccountScopedServices>>>,
     /// H002: the account's role. H003 turns it into a permission set.
     role: String,
-    allowed_host: Arc<str>,
+    hosting_config: Arc<hosting::PublicConfig>,
+    host_allowlist: Arc<hosting::HostOriginAllowlist>,
     providers: ProviderManager,
+    /// Host-wide provider catalog; its private TOML file is outside account roots.
+    global_provider_manager: Arc<tokio::sync::OnceCell<ProviderManager>>,
     store: Store,
     attachments: AttachmentStore,
     remote_assets: RemoteAssets,
@@ -899,6 +905,21 @@ impl AppState {
         store: Store,
         control: Arc<ControlStore>,
     ) -> Self {
+        let allowed_host = allowed_host.into();
+        let bind = allowed_host.parse::<SocketAddr>().unwrap_or_else(|_| {
+            "127.0.0.1:4173"
+                .parse()
+                .expect("static loopback socket address")
+        });
+        let hosting_config = hosting::PublicConfig {
+            bind,
+            public_url: None,
+            trust_proxy: None,
+        };
+        let host_allowlist = Arc::new(
+            hosting::HostOriginAllowlist::from_config(&hosting_config)
+                .expect("local listener produces a valid Host allowlist"),
+        );
         let attachments = AttachmentStore::new(
             store
                 .path()
@@ -940,8 +961,10 @@ impl AppState {
             account_id: "local".into(),
             account_services,
             role: "admin".into(),
-            allowed_host: allowed_host.into(),
+            hosting_config: Arc::new(hosting_config),
+            host_allowlist,
             providers,
+            global_provider_manager: Arc::new(tokio::sync::OnceCell::new()),
             store,
             auth,
             attachments,
@@ -977,6 +1000,20 @@ impl AppState {
             #[cfg(feature = "test-fixtures")]
             test_stream_cancel_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
+    }
+
+    pub(crate) async fn global_provider_manager(&self) -> Result<ProviderManager, String> {
+        let path = self
+            .auth
+            .control
+            .path()
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join("global-providers.toml");
+        self.global_provider_manager
+            .get_or_try_init(|| async move { ProviderManager::open(path).await })
+            .await
+            .cloned()
     }
 
     fn queue_eggsearch_probe(&self) {
@@ -1034,6 +1071,16 @@ impl AppState {
             plugins::app_csp(plugins.widget_origin().as_deref(), Some(preview.as_str())).into();
         self.plugins = plugins;
         self
+    }
+
+    /// Apply the validated listener and proxy policy to every derived state.
+    fn attach_hosting(
+        mut self,
+        config: hosting::PublicConfig,
+    ) -> Result<Self, hosting::StartupRefusal> {
+        self.host_allowlist = Arc::new(hosting::HostOriginAllowlist::from_config(&config)?);
+        self.hosting_config = Arc::new(config);
+        Ok(self)
     }
 
     /// Integration M015: attach the MCP host once the config directory is
@@ -1127,10 +1174,25 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     let options = parse_cli(&arguments)?;
     let data_dir = data_directory(options.data_dir.as_deref());
     let config_dir = config_directory(options.config_dir.as_deref());
+    let public_config = if matches!(&options.command, Command::Serve | Command::Doctor) {
+        Some(
+            resolve_hosting_config(&options)
+                .map_err(|error| format!("hosting configuration: {error}"))?,
+        )
+    } else {
+        None
+    };
     match options.command {
         Command::Doctor => {
-            return local_ops::doctor(&data_dir, &config_dir, Assets::iter().next().is_some())
-                .map_err(Into::into);
+            return local_ops::doctor_with_hosting(
+                &data_dir,
+                &config_dir,
+                Assets::iter().next().is_some(),
+                public_config
+                    .as_ref()
+                    .expect("doctor resolves hosted configuration"),
+            )
+            .map_err(Into::into);
         }
         Command::Backup { archive } => {
             return local_ops::backup(&data_dir, &archive).map_err(Into::into);
@@ -1149,35 +1211,16 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Serve => {}
     }
-    let configured_bind = options
-        .config_file
-        .as_ref()
-        .map(|path| {
-            std::fs::read_to_string(path)
-                .map_err(|error| format!("cannot read config {}: {error}", path.display()))
-        })
-        .transpose()?
-        .map(|raw| {
-            toml::from_str::<FileConfig>(&raw)
-                .map_err(|error| format!("invalid config file: {error}"))
-        })
-        .transpose()?
-        .and_then(|file| file.bind);
-    let env_bind = std::env::var("EGGUI_BIND").ok();
-    let addr = parse_bind(
-        options
-            .bind
-            .as_deref()
-            .or(env_bind.as_deref())
-            .or(configured_bind.as_deref()),
-    )?;
+    let public_config = public_config.expect("serve resolves hosted configuration");
+    let addr = public_config.bind;
+    hosting::validate_startup(&public_config, false).map_err(startup_refusal_message)?;
     ensure_private_directory(&data_dir)?;
     ensure_private_directory(&config_dir)?;
     ensure_private_directory(&data_dir.join("attachments"))?;
     let _server_lock = local_ops::server_lock(&data_dir)?;
     _server_lock
         .try_lock_exclusive()
-        .map_err(|_| "Another EggUI server is using this data directory.")?;
+        .map_err(|_| "data_dir_in_use: Another EggUI server is using this data directory.")?;
     let _attachment_lock = local_ops::lock_attachments_async(&data_dir, false).await?;
     // H002: the control plane opens before the content database, because
     // the account names the data root that holds the content.
@@ -1185,9 +1228,19 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         ControlStore::open_sync(data_dir.join("control.sqlite3"))
             .map_err(|error| format!("the control database could not be opened: {error}"))?,
     );
+    let configured_rate_limits = rate_limit::load_settings(&control)
+        .await
+        .map_err(|error| format!("server rate-limit settings could not be loaded: {error}"))?;
     let bootstrap = auth::bootstrap(&control)
         .await
         .map_err(|error| format!("the control plane could not be prepared: {error}"))?;
+    hosting::validate_startup(&public_config, bootstrap.must_change_password)
+        .map_err(startup_refusal_message)?;
+    auth::ensure_bind_allowed(addr, bootstrap.must_change_password).map_err(|reason| {
+        format!(
+            "public_bind_bootstrap_password_unchanged: {reason}; remedy: sign in as admin and change the bootstrap password before remote exposure"
+        )
+    })?;
     // H002: an existing single-owner install is adopted by copy into the
     // bootstrap account's data root. The legacy files stay untouched, so the
     // rollback is a directory rename.
@@ -1275,7 +1328,13 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     // worse than refusing to run.
     // H002: the state serves the bootstrap account. Every other account
     // gets its own runtime through the registry when its session arrives.
+    let hosted_config = hosting::PublicConfig {
+        bind: bound,
+        ..public_config.clone()
+    };
     let mut state = AppState::for_account(allowed_host, &runtime, control.clone())
+        .attach_hosting(hosted_config)
+        .map_err(startup_refusal_message)?
         .attach_previews(previews)
         .attach_plugins(plugins);
     // The bootstrap account's own role decides what the default state may do
@@ -1283,6 +1342,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     if let Ok(Some(account)) = control.account_by_id(&bootstrap.account_id).await {
         state.role = account.role;
     }
+    state.auth.rate_limiter.set_limits(configured_rate_limits);
     state.auth.accounts = Some(registry.clone());
     // Warm the search contract at boot. Readiness starts empty, so without
     // this the first search-enabled run after every restart has to establish
@@ -1324,8 +1384,6 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
             "the default administrator account was created; change its password before exposing this server"
         );
     }
-    auth::ensure_bind_allowed(addr, bootstrap.must_change_password)
-        .map_err(|reason| format!("refusing to listen on {addr}: {reason}"))?;
     let app = app(state);
     tracing::info!(%bound, "EggUI listening");
     let runtime = RuntimeConfig::builder()
@@ -1347,10 +1405,9 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         ))
         .await?;
     shutdown_signal().await;
-    // No coding helper survives the server. Stop every host client and VM
-    // before the HTTP server closes so a restart starts from a clean slate.
-    coding_delegate.shutdown().await;
+    // Stop accepting first, then settle/cancel helpers while the server drains.
     handle.shutdown();
+    coding_delegate.shutdown().await;
     handle.wait().await;
     Ok(())
 }
@@ -1416,6 +1473,7 @@ fn app(state: AppState) -> Router {
         .layer(DefaultBodyLimit::max(256 * 1024));
     let router = Router::new()
         .route("/api/v1/healthz", get(health))
+        .route("/api/v1/readyz", get(readyz))
         // H001: the account boundary. These four routes are the only ones
         // that answer without a session; every other route stays closed
         // until a session exists.
@@ -1640,6 +1698,28 @@ fn app(state: AppState) -> Router {
         )
         .route("/api/v1/connections/{id}/models", get(list_models))
         .route("/api/v1/connections/{id}/test", post(test_connection))
+        .route(
+            "/api/v1/admin/providers",
+            get(global_providers::list_admin_providers)
+                .post(global_providers::create_admin_provider),
+        )
+        .route(
+            "/api/v1/admin/providers/{id}",
+            put(global_providers::update_admin_provider)
+                .patch(global_providers::set_admin_provider_enabled),
+        )
+        .route(
+            "/api/v1/admin/providers/{id}/grants",
+            post(global_providers::create_admin_grant),
+        )
+        .route(
+            "/api/v1/admin/providers/{id}/grants/{grant_id}",
+            delete(global_providers::revoke_admin_grant),
+        )
+        .route(
+            "/api/v1/admin/quotas/{account_id}",
+            get(global_providers::get_admin_quota).put(global_providers::set_admin_quota),
+        )
         .route(
             "/api/v1/conversations",
             get(list_conversations).post(create_conversation),
@@ -5891,6 +5971,21 @@ async fn health() -> Json<HealthResponse> {
     })
 }
 
+async fn readyz(state: AppState) -> Response {
+    match state.auth.control.account_count().await {
+        Ok(account_count) => Json(hosting::readiness_payload(
+            account_count,
+            hosting::MigrationState::Current,
+        ))
+        .into_response(),
+        Err(_) => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "readiness_unavailable",
+            "The control plane is not ready.",
+        ),
+    }
+}
+
 fn validate_attachment_capabilities(value: &serde_json::Value) -> Result<String, &'static str> {
     let object = value
         .as_object()
@@ -7482,6 +7577,47 @@ async fn fetch_web_evidence(
     }
 }
 
+async fn validate_provider_selection(
+    state: &AppState,
+    provider_id: &str,
+) -> Result<bool, Response> {
+    if state.providers.connection(provider_id).await.is_some() {
+        return Ok(false);
+    }
+    if !global_providers::has_global_provider(state, provider_id).await {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            "connection_not_found",
+            "That provider connection was not found.",
+        ));
+    }
+    global_providers::resolve_global_connection(state, provider_id)
+        .await
+        .map(|_| true)
+        .map_err(provider_access_refusal)
+}
+
+fn provider_access_refusal(
+    refusal: eggui_control::provider_access::ProviderAccessRefusal,
+) -> Response {
+    let message = match refusal {
+        eggui_control::provider_access::ProviderAccessRefusal::AccountInactive => {
+            "The account is not active for global provider access."
+        }
+        eggui_control::provider_access::ProviderAccessRefusal::ProviderDisabled => {
+            "That global provider is disabled."
+        }
+        eggui_control::provider_access::ProviderAccessRefusal::ProviderNotAllowed => {
+            "This account is not allowed to use that global provider."
+        }
+    };
+    api_error(
+        StatusCode::FORBIDDEN,
+        global_providers::refusal_code(refusal),
+        message,
+    )
+}
+
 fn current_time_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -7490,10 +7626,16 @@ fn current_time_ms() -> i64 {
         .min(i64::MAX as u128) as i64
 }
 
-async fn list_connections(
-    state: AppState,
-) -> Json<Vec<eggui_integrations::catalog::ConnectionSummary>> {
-    Json(state.providers.list().await)
+async fn list_connections(state: AppState) -> Json<Vec<serde_json::Value>> {
+    let mut connections = state
+        .providers
+        .list()
+        .await
+        .into_iter()
+        .filter_map(|connection| serde_json::to_value(connection).ok())
+        .collect::<Vec<_>>();
+    connections.extend(global_providers::granted_picker_connections(&state).await);
+    Json(connections)
 }
 
 async fn create_connection(state: AppState, Json(input): Json<ConnectionInput>) -> Response {
@@ -7570,53 +7712,69 @@ async fn list_models(
     state: AppState,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
-    if state.providers.connection(&id).await.is_none() {
+    let models = if state.providers.connection(&id).await.is_some() {
+        state.providers.models(&id).await
+    } else if global_providers::has_global_provider(&state, &id).await {
+        if let Err(refusal) = global_providers::resolve_global_connection(&state, &id).await {
+            return provider_access_refusal(refusal);
+        }
+        let manager = match state.global_provider_manager().await {
+            Ok(manager) => manager,
+            Err(_) => {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "provider_access_unavailable",
+                    "Provider access settings are temporarily unavailable.",
+                );
+            }
+        };
+        manager.models(&id).await
+    } else {
         return api_error(
             StatusCode::NOT_FOUND,
             "connection_not_found",
             "That provider connection was not found.",
         );
-    }
+    };
+    let models = match models {
+        Ok(models) => models,
+        Err(error) => return provider_error_response(error),
+    };
     let capabilities_json = state
         .store
         .attachment_capabilities_json()
         .await
         .unwrap_or_else(|_| "{}".into());
-    match state.providers.models(&id).await {
-        Ok(models) => {
-            let payload = models
-                .into_iter()
-                .map(|model| {
-                    let resolved = resolve_image_capability_from(
-                        &capabilities_json,
-                        &id,
-                        &model.id,
-                        vision_model_is_qualified(&id, &model.id),
-                        provider_image_capability(&model),
-                    );
-                    let mut value = serde_json::json!({
-                        "id": model.id,
-                        "owned_by": model.owned_by,
-                        "image_capability": resolved.capability.as_str(),
-                        "capability_source": resolved.source
-                    });
-                    if let Some(modalities) = model.input_modalities {
-                        value["input_modalities"] = serde_json::json!(modalities);
-                    }
-                    if let Some(thinking) = model.thinking {
-                        value["thinking"] = serde_json::json!({
-                            "levels": thinking.levels,
-                            "default": thinking.default,
-                            "source": thinking.source,
-                        });
-                    }
-                    value
-                })
-                .collect::<Vec<_>>();
-            Json(payload).into_response()
-        }
-        Err(error) => provider_error_response(error),
-    }
+    let payload = models
+        .into_iter()
+        .map(|model| {
+            let resolved = resolve_image_capability_from(
+                &capabilities_json,
+                &id,
+                &model.id,
+                vision_model_is_qualified(&id, &model.id),
+                provider_image_capability(&model),
+            );
+            let mut value = serde_json::json!({
+                "id": model.id,
+                "owned_by": model.owned_by,
+                "image_capability": resolved.capability.as_str(),
+                "capability_source": resolved.source
+            });
+            if let Some(modalities) = model.input_modalities {
+                value["input_modalities"] = serde_json::json!(modalities);
+            }
+            if let Some(thinking) = model.thinking {
+                value["thinking"] = serde_json::json!({
+                    "levels": thinking.levels,
+                    "default": thinking.default,
+                    "source": thinking.source,
+                });
+            }
+            value
+        })
+        .collect::<Vec<_>>();
+    Json(payload).into_response()
 }
 
 #[derive(serde::Serialize)]
@@ -8419,17 +8577,8 @@ async fn start_run(
     if input.user_content.len() > MAX_USER_MESSAGE_BYTES {
         return message_too_large_response();
     }
-    if state
-        .providers
-        .connection(&input.model_connection_id)
-        .await
-        .is_none()
-    {
-        return api_error(
-            StatusCode::NOT_FOUND,
-            "connection_not_found",
-            "That provider connection was not found.",
-        );
+    if let Err(response) = validate_provider_selection(&state, &input.model_connection_id).await {
+        return response;
     }
     if let Some(level) = input.thinking_level.as_deref()
         && !eggui_integrations::openai::is_canonical_thinking_level(level)
@@ -8689,17 +8838,8 @@ async fn dispatch_message_generation(
     input: GenerateMessageRequest,
     regenerate: bool,
 ) -> Response {
-    if state
-        .providers
-        .connection(&input.model_connection_id)
-        .await
-        .is_none()
-    {
-        return api_error(
-            StatusCode::NOT_FOUND,
-            "connection_not_found",
-            "That provider connection was not found.",
-        );
+    if let Err(response) = validate_provider_selection(&state, &input.model_connection_id).await {
+        return response;
     }
     if let Some(level) = input.thinking_level.as_deref()
         && !eggui_integrations::openai::is_canonical_thinking_level(level)
@@ -19067,19 +19207,62 @@ async fn dispatch_run(state: AppState, mut run: eggui_core::RunRecord) -> Result
         workers: state.workers.clone(),
         run_id: run.id.clone(),
     };
-    let Some(connection) = state.providers.connection(&run.model_connection_id).await else {
-        let event = GenerationEvent {
-            version: eggui_core::GENERATION_EVENT_VERSION,
-            run_id: run.id.clone(),
-            sequence: 1,
-            event: GenerationEventKind::Failed {
-                code: "connection_not_found".into(),
-                message: "The provider connection for this run is no longer available.".into(),
+    let resolved_provider = if let Some(connection) =
+        state.providers.connection(&run.model_connection_id).await
+    {
+        Ok((connection, state.providers.clone(), "own"))
+    } else if global_providers::has_global_provider(&state, &run.model_connection_id).await {
+        match global_providers::resolve_global_connection(&state, &run.model_connection_id).await {
+            Ok(connection) => match state.global_provider_manager().await {
+                Ok(manager) => Ok((connection, manager, "global")),
+                Err(_) => Err(("provider_disabled", "That global provider is unavailable.")),
             },
-        };
-        state.store.append_event(event).await.map_err(|_| ())?;
-        return Ok(());
+            Err(refusal) => Err((
+                global_providers::refusal_code(refusal),
+                match refusal {
+                    eggui_control::provider_access::ProviderAccessRefusal::AccountInactive => {
+                        "The account is not active for global provider access."
+                    }
+                    eggui_control::provider_access::ProviderAccessRefusal::ProviderDisabled => {
+                        "That global provider is disabled."
+                    }
+                    eggui_control::provider_access::ProviderAccessRefusal::ProviderNotAllowed => {
+                        "This account is not allowed to use that global provider."
+                    }
+                },
+            )),
+        }
+    } else {
+        Err((
+            "connection_not_found",
+            "The provider connection for this run is no longer available.",
+        ))
     };
+    let (connection, provider_manager, provider_origin) = match resolved_provider {
+        Ok(resolved) => resolved,
+        Err((code, message)) => {
+            let event = GenerationEvent {
+                version: eggui_core::GENERATION_EVENT_VERSION,
+                run_id: run.id.clone(),
+                sequence: 1,
+                event: GenerationEventKind::Failed {
+                    code: code.into(),
+                    message: message.into(),
+                },
+            };
+            state.store.append_event(event).await.map_err(|_| ())?;
+            return Ok(());
+        }
+    };
+    state
+        .store
+        .record_run_provider_origin(
+            run.id.clone(),
+            provider_origin.into(),
+            run.model_connection_id.clone(),
+        )
+        .await
+        .map_err(|_| ())?;
     let conversation = state
         .store
         .get_conversation(run.conversation_id.clone())
@@ -20650,7 +20833,7 @@ async fn dispatch_run(state: AppState, mut run: eggui_core::RunRecord) -> Result
         // 250ms, is cancellable, and never starts after the clock runs out.
         let mut retried = false;
         let receiver = loop {
-            match state.providers.backend.stream_chat(
+            match provider_manager.backend.stream_chat(
                 connection.clone(),
                 request.clone(),
                 run.id.clone(),
@@ -22043,6 +22226,14 @@ async fn run_events(
             "That generation run was not found.",
         );
     }
+    let permit = match state
+        .auth
+        .rate_limiter
+        .acquire_sse_stream(&state.account_id)
+    {
+        Ok(permit) => permit,
+        Err(refusal) => return rate_limit_response(refusal),
+    };
     let after = query.after.unwrap_or(0);
     let stream = futures_util::stream::unfold(
         (state.store, id, after, false, state.event_notify.clone()),
@@ -22108,7 +22299,10 @@ async fn run_events(
             }
             None
         },
-    );
+    )
+    .inspect(move |_| {
+        let _ = &permit;
+    });
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream")
@@ -22293,43 +22487,66 @@ fn is_worker_asset(path: &str) -> bool {
         .is_some_and(|name| name.starts_with("data-worker-") && name.ends_with(".js"))
 }
 
-async fn admission(state: AppState, request: Request, next: Next) -> Response {
-    let host_ok = request
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        == Some(&state.allowed_host);
-    if !host_ok {
-        return with_security_headers(
+async fn admission(state: AppState, mut request: Request, next: Next) -> Response {
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|info| info.0)
+        .unwrap_or_else(|| {
+            SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+        });
+    let effective = hosting::effective_request(peer, request.headers(), &state.hosting_config);
+    let security = auth::RequestSecurity {
+        secure_cookies: hosting::session_cookie_secure(&effective.scheme),
+    };
+    if let Err(refusal) = state
+        .auth
+        .rate_limiter
+        .check_address_request(effective.client_addr)
+    {
+        return with_security_headers_for_scheme(
+            &state,
+            rate_limit_response(refusal),
+            &effective.scheme,
+        );
+    }
+
+    if !state.host_allowlist.is_host_allowed(&effective.host) {
+        return with_security_headers_for_scheme(
             &state,
             api_error(
                 StatusCode::MISDIRECTED_REQUEST,
                 "invalid_host",
-                "Request host does not match the local listener.",
+                "Request host is not in the configured Host allowlist.",
             ),
+            &effective.scheme,
         );
     }
 
-    if !matches!(
+    let safe_method = matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
-    ) {
-        let expected_origin = format!("http://{}", state.allowed_host);
-        let origin_ok = request
-            .headers()
-            .get(header::ORIGIN)
-            .and_then(|v| v.to_str().ok())
-            == Some(expected_origin.as_str());
-        if !origin_ok {
-            return with_security_headers(
-                &state,
-                api_error(
-                    StatusCode::FORBIDDEN,
-                    "invalid_origin",
-                    "Cross-origin requests are not accepted.",
-                ),
-            );
-        }
+    );
+    let origin_ok = match request.headers().get(header::ORIGIN) {
+        Some(origin) => origin
+            .to_str()
+            .ok()
+            .is_some_and(|origin| state.host_allowlist.is_origin_allowed(origin)),
+        None => safe_method,
+    };
+    if !origin_ok {
+        return with_security_headers_for_scheme(
+            &state,
+            api_error(
+                StatusCode::FORBIDDEN,
+                "invalid_origin",
+                "Request Origin is not in the configured origin allowlist.",
+            ),
+            &effective.scheme,
+        );
+    }
+
+    if !safe_method {
         let body_declared = request
             .headers()
             .get(header::CONTENT_LENGTH)
@@ -22352,23 +22569,45 @@ async fn admission(state: AppState, request: Request, next: Next) -> Response {
             ("/api/v1/attachments", &Method::POST) | ("/api/v1/pets", &Method::POST)
         );
         if body_declared && content_type != "application/json" && !is_raw_upload {
-            return with_security_headers(
+            return with_security_headers_for_scheme(
                 &state,
                 api_error(
                     StatusCode::UNSUPPORTED_MEDIA_TYPE,
                     "invalid_content_type",
                     "State-changing requests must use application/json.",
                 ),
+                &effective.scheme,
             );
         }
     }
-    with_security_headers(&state, next.run(request).await)
+    request.extensions_mut().insert(security);
+    with_security_headers_for_scheme(&state, next.run(request).await, &effective.scheme)
+}
+
+fn rate_limit_response(refusal: rate_limit::RateLimitRefusal) -> Response {
+    let mut response = api_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limited",
+        "The request budget is exhausted. Retry after the indicated delay.",
+    );
+    if let Ok(value) = HeaderValue::from_str(&refusal.retry_after_header_value()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
 }
 
 #[derive(Clone, Copy)]
 struct FrameableDocument;
 
-fn with_security_headers(state: &AppState, mut response: Response) -> Response {
+fn with_security_headers(state: &AppState, response: Response) -> Response {
+    with_security_headers_for_scheme(state, response, "http")
+}
+
+fn with_security_headers_for_scheme(
+    state: &AppState,
+    mut response: Response,
+    scheme: &str,
+) -> Response {
     let frameable_document = response.extensions().get::<FrameableDocument>().is_some();
     let headers = response.headers_mut();
     headers.insert(
@@ -22388,6 +22627,14 @@ fn with_security_headers(state: &AppState, mut response: Response) -> Response {
             .unwrap_or_else(|_| HeaderValue::from_static(plugins::BASE_APP_CSP))
     };
     headers.insert(header::CONTENT_SECURITY_POLICY, csp);
+    if let Some(value) = hosting::hsts_header_value(scheme) {
+        headers.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static(value),
+        );
+    } else {
+        headers.remove(header::STRICT_TRANSPORT_SECURITY);
+    }
     response
 }
 
@@ -22510,14 +22757,84 @@ fn parse_widget_bind(value: Option<&str>, app: SocketAddr) -> Result<SocketAddr,
     }
 }
 
+fn resolve_hosting_config(options: &CliOptions) -> Result<hosting::PublicConfig, String> {
+    let file_config = options
+        .config_file
+        .as_ref()
+        .map(|path| {
+            std::fs::read_to_string(path)
+                .map_err(|error| format!("cannot read config {}: {error}", path.display()))
+        })
+        .transpose()?
+        .map(|raw| {
+            toml::from_str::<FileConfig>(&raw)
+                .map_err(|error| format!("invalid config file: {error}"))
+        })
+        .transpose()?;
+    let env_bind = std::env::var("EGGUI_BIND").ok();
+    let bind = parse_bind(
+        options
+            .bind
+            .as_deref()
+            .or(env_bind.as_deref())
+            .or_else(|| file_config.as_ref().and_then(|file| file.bind.as_deref())),
+    )
+    .map_err(str::to_owned)?;
+    let env_public_url = std::env::var("EGGUI_PUBLIC_URL").ok();
+    let public_url = options
+        .public_url
+        .as_deref()
+        .or(env_public_url.as_deref())
+        .or_else(|| {
+            file_config
+                .as_ref()
+                .and_then(|file| file.public_url.as_deref())
+        })
+        .map(str::to_owned);
+    let env_trust_proxy = std::env::var("EGGUI_TRUST_PROXY")
+        .ok()
+        .map(|value| parse_bool(&value).map_err(str::to_owned))
+        .transpose()?;
+    let trust_proxy_enabled = if options.trust_proxy {
+        true
+    } else {
+        env_trust_proxy
+            .or_else(|| file_config.as_ref().and_then(|file| file.trust_proxy))
+            .unwrap_or(false)
+    };
+    Ok(hosting::PublicConfig {
+        bind,
+        public_url,
+        trust_proxy: trust_proxy_enabled.then(|| {
+            "127.0.0.1:0"
+                .parse()
+                .expect("static trusted proxy socket address")
+        }),
+    })
+}
+
+fn parse_bool(value: &str) -> Result<bool, &'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err("EGGUI_TRUST_PROXY must be a boolean"),
+    }
+}
+
+fn startup_refusal_message(refusal: hosting::StartupRefusal) -> String {
+    format!(
+        "{}: {}; remedy: {}",
+        refusal.code(),
+        refusal.message(),
+        refusal.remedy_message()
+    )
+}
+
 fn parse_bind(value: Option<&str>) -> Result<SocketAddr, &'static str> {
     let addr = value
         .unwrap_or("127.0.0.1:4173")
         .parse::<SocketAddr>()
         .map_err(|_| "bind must be an IP socket address")?;
-    if !addr.ip().is_loopback() {
-        return Err("non-loopback bind addresses are disabled");
-    }
     Ok(addr)
 }
 
@@ -22538,6 +22855,8 @@ fn ensure_private_directory(path: &Path) -> Result<(), Box<dyn std::error::Error
 #[derive(Deserialize, Default)]
 struct FileConfig {
     bind: Option<String>,
+    public_url: Option<String>,
+    trust_proxy: Option<bool>,
 }
 
 enum Command {
@@ -22551,6 +22870,8 @@ struct CliOptions {
     command: Command,
     config_file: Option<PathBuf>,
     bind: Option<String>,
+    public_url: Option<String>,
+    trust_proxy: bool,
     widget_port: Option<String>,
     data_dir: Option<PathBuf>,
     config_dir: Option<PathBuf>,
@@ -22558,7 +22879,7 @@ struct CliOptions {
 
 fn print_help() {
     println!(
-        "Usage:\n  eggui serve [--config PATH] [--bind LOOPBACK_IP:PORT] [--widget-port PORT] [--data-dir PATH] [--config-dir PATH]\n  eggui doctor [--data-dir PATH] [--config-dir PATH]\n  eggui backup ARCHIVE.tar.gz [--data-dir PATH]\n  eggui restore ARCHIVE.tar.gz [--data-dir PATH]\n\nThe server binds to loopback only. The widget sandbox defaults to app port + 1 and can be set with --widget-port or EGGUI_WIDGET_PORT. CLI paths override EGGUI_DATA_DIR/EGGUI_CONFIG_DIR, which override XDG defaults."
+        "Usage:\n  eggui serve [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--widget-port PORT] [--data-dir PATH] [--config-dir PATH]\n  eggui doctor [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--data-dir PATH] [--config-dir PATH]\n  eggui backup ARCHIVE.tar.gz [--data-dir PATH]\n  eggui restore ARCHIVE.tar.gz [--data-dir PATH]\n\nRemote binds require an HTTPS public URL and --trust-proxy; EggUI does not terminate TLS. EGGUI_BIND, EGGUI_PUBLIC_URL and EGGUI_TRUST_PROXY are overridden by CLI, which overrides the config file. The widget sandbox defaults to app port + 1 and can be set with --widget-port or EGGUI_WIDGET_PORT. CLI paths override EGGUI_DATA_DIR/EGGUI_CONFIG_DIR, which override XDG defaults."
     );
 }
 
@@ -22624,6 +22945,8 @@ fn parse_cli(arguments: &[String]) -> Result<CliOptions, &'static str> {
         command,
         config_file: None,
         bind: None,
+        public_url: None,
+        trust_proxy: false,
         widget_port: None,
         data_dir: None,
         config_dir: None,
@@ -22649,13 +22972,20 @@ fn parse_cli(arguments: &[String]) -> Result<CliOptions, &'static str> {
     while index < arguments.len() {
         let flag = arguments[index].as_str();
         index += 1;
+        if flag == "--trust-proxy" && matches!(options.command, Command::Serve | Command::Doctor) {
+            options.trust_proxy = true;
+            continue;
+        }
         let value = arguments.get(index).ok_or("option needs a value")?;
         match flag {
-            "--config" if matches!(options.command, Command::Serve) => {
+            "--config" if matches!(options.command, Command::Serve | Command::Doctor) => {
                 options.config_file = Some(PathBuf::from(value))
             }
-            "--bind" if matches!(options.command, Command::Serve) => {
+            "--bind" if matches!(options.command, Command::Serve | Command::Doctor) => {
                 options.bind = Some(value.clone())
+            }
+            "--public-url" if matches!(options.command, Command::Serve | Command::Doctor) => {
+                options.public_url = Some(value.clone())
             }
             "--widget-port" if matches!(options.command, Command::Serve) => {
                 options.widget_port = Some(value.clone())
@@ -22664,7 +22994,7 @@ fn parse_cli(arguments: &[String]) -> Result<CliOptions, &'static str> {
             "--config-dir" if matches!(options.command, Command::Serve | Command::Doctor) => {
                 options.config_dir = Some(PathBuf::from(value))
             }
-            _ => return Err("unsupported option for this command"),
+            _ => return Err("unknown option"),
         }
         index += 1;
     }
@@ -25101,6 +25431,11 @@ Body text.
                 .to_str()
                 .unwrap(),
             "frame-ancestors 'self'"
+        );
+        let https = with_security_headers_for_scheme(&state, Response::new(Body::empty()), "https");
+        assert_eq!(
+            https.headers()[header::STRICT_TRANSPORT_SECURITY],
+            "max-age=31536000; includeSubDomains"
         );
     }
 
@@ -29127,15 +29462,35 @@ Body text.
         );
     }
 
-    #[test]
-    fn bind_is_loopback_only() {
-        assert_eq!(parse_bind(None).unwrap(), "127.0.0.1:4173".parse().unwrap());
-        assert!(parse_bind(Some("0.0.0.0:4173")).is_err());
-        assert!(parse_bind(Some("192.168.1.2:4173")).is_err());
+    #[tokio::test]
+    async fn rate_limit_response_has_error_code_and_retry_after_header() {
+        let response = rate_limit_response(rate_limit::RateLimitRefusal {
+            retry_after_seconds: 3,
+        });
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "3");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["code"], "rate_limited");
     }
 
     #[test]
-    fn cli_and_config_select_bind_without_allowing_remote_addresses() {
+    fn bind_parser_accepts_loopback_and_public_addresses() {
+        assert_eq!(parse_bind(None).unwrap(), "127.0.0.1:4173".parse().unwrap());
+        assert_eq!(
+            parse_bind(Some("0.0.0.0:4173")).unwrap(),
+            "0.0.0.0:4173".parse().unwrap()
+        );
+        assert_eq!(
+            parse_bind(Some("192.168.1.2:4173")).unwrap(),
+            "192.168.1.2:4173".parse().unwrap()
+        );
+    }
+
+    #[test]
+    fn cli_and_config_select_bind() {
         let args = vec![
             "serve".to_string(),
             "--config".to_string(),
@@ -29152,7 +29507,10 @@ Body text.
         assert_eq!(with_widget.widget_port.as_deref(), Some("5001"));
         let file: FileConfig = toml::from_str(r#"bind = "127.0.0.1:4173""#).unwrap();
         assert_eq!(file.bind.as_deref(), Some("127.0.0.1:4173"));
-        assert!(parse_bind(Some("0.0.0.0:4173")).is_err());
+        assert_eq!(
+            parse_bind(Some("0.0.0.0:4173")).unwrap(),
+            "0.0.0.0:4173".parse().unwrap()
+        );
     }
 
     #[test]

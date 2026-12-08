@@ -12,7 +12,7 @@ use eggui_core::client_api_dtos as client_dto;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::{AppState, api_error, auth};
+use crate::{AppState, api_error, auth, rate_limit};
 
 const ACCOUNT_STATES: &[&str] = &["active", "disabled"];
 
@@ -552,12 +552,18 @@ pub async fn get_server(
         Ok(v) => v.unwrap_or_else(|| "closed".into()),
         Err(e) => return control_failure(&e),
     };
+    let limits = state.auth.rate_limiter.limits();
     (
         StatusCode::OK,
         Json(client_dto::AdminServerSettings {
             public_url,
             registration_policy,
             control_schema_version: eggui_control::CONTROL_SCHEMA_VERSION,
+            account_requests_per_minute: limits.account_requests_per_minute,
+            account_burst: limits.account_burst,
+            address_requests_per_minute: limits.address_requests_per_minute,
+            address_burst: limits.address_burst,
+            max_sse_streams_per_account: limits.max_sse_streams_per_account,
         }),
     )
         .into_response()
@@ -571,7 +577,14 @@ pub async fn patch_server(
     if let Some(r) = refuse_permission(&context, "server.manage") {
         return r;
     }
-    if q.public_url.is_none() && q.registration_policy.is_none() {
+    if q.public_url.is_none()
+        && q.registration_policy.is_none()
+        && q.account_requests_per_minute.is_none()
+        && q.account_burst.is_none()
+        && q.address_requests_per_minute.is_none()
+        && q.address_burst.is_none()
+        && q.max_sse_streams_per_account.is_none()
+    {
         return bad_request("empty_update", "At least one server setting is required.");
     }
     if q.public_url.as_ref().is_some_and(|v| {
@@ -591,11 +604,45 @@ pub async fn patch_server(
             "Registration policy must be closed, invite_only or open.",
         );
     }
+    let current_limits = state.auth.rate_limiter.limits();
+    let new_limits = rate_limit::Limits {
+        account_requests_per_minute: q
+            .account_requests_per_minute
+            .unwrap_or(current_limits.account_requests_per_minute),
+        account_burst: q.account_burst.unwrap_or(current_limits.account_burst),
+        address_requests_per_minute: q
+            .address_requests_per_minute
+            .unwrap_or(current_limits.address_requests_per_minute),
+        address_burst: q.address_burst.unwrap_or(current_limits.address_burst),
+        max_sse_streams_per_account: q
+            .max_sse_streams_per_account
+            .unwrap_or(current_limits.max_sse_streams_per_account),
+    };
+    if rate_limit::validate_limits(new_limits).is_err() {
+        return bad_request(
+            "invalid_rate_limit",
+            "Request budgets must be 1–60000 per minute, bursts 1–10000, and SSE streams 1–128.",
+        );
+    }
     let source = peer.map(|p| p.ip().to_string());
     let now = eggui_control::now_ms();
     for (key, value) in [
         ("public_url", q.public_url),
         ("registration_policy", q.registration_policy),
+        (
+            "account_requests_per_minute",
+            q.account_requests_per_minute.map(|v| v.to_string()),
+        ),
+        ("account_burst", q.account_burst.map(|v| v.to_string())),
+        (
+            "address_requests_per_minute",
+            q.address_requests_per_minute.map(|v| v.to_string()),
+        ),
+        ("address_burst", q.address_burst.map(|v| v.to_string())),
+        (
+            "max_sse_streams_per_account",
+            q.max_sse_streams_per_account.map(|v| v.to_string()),
+        ),
     ] {
         if let Some(value) = value {
             let outcome = state
@@ -614,6 +661,7 @@ pub async fn patch_server(
             }
         }
     }
+    state.auth.rate_limiter.set_limits(new_limits);
     (
         StatusCode::OK,
         Json(client_dto::AdminRevokeResponse {

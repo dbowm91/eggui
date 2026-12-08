@@ -51,7 +51,7 @@ fn validate_role(name: &str, permissions: &[String]) -> Result<(), ControlError>
     Ok(())
 }
 
-fn audit(c: &rusqlite::Connection, e: &AuditEntry) -> Result<(), ControlError> {
+pub(super) fn audit(c: &rusqlite::Connection, e: &AuditEntry) -> Result<(), ControlError> {
     c.execute("INSERT INTO audit_log(id,actor_account_id,action,target,result,detail_json,source_addr,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)", rusqlite::params![e.id,e.actor_account_id,e.action,e.target,e.result,e.detail_json,e.source_addr,e.created_at_ms])?;
     Ok(())
 }

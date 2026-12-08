@@ -112,6 +112,11 @@ const ROUTE_POLICY_TABLE: &[RouteRule] = &[
         policy: Policy::Public,
     },
     RouteRule {
+        method: Some("GET"),
+        prefix: "/api/v1/readyz",
+        policy: Policy::Public,
+    },
+    RouteRule {
         method: Some("POST"),
         prefix: "/api/v1/auth/login",
         policy: Policy::Public,
@@ -130,6 +135,41 @@ const ROUTE_POLICY_TABLE: &[RouteRule] = &[
         method: Some("POST"),
         prefix: "/api/v1/auth/password",
         policy: Policy::Session,
+    },
+    RouteRule {
+        method: Some("GET"),
+        prefix: "/api/v1/admin/providers",
+        policy: need(Permission::ProvidersGlobalRead),
+    },
+    RouteRule {
+        method: Some("GET"),
+        prefix: "/api/v1/admin/quotas/",
+        policy: need(Permission::ProvidersGlobalRead),
+    },
+    RouteRule {
+        method: Some("POST"),
+        prefix: "/api/v1/admin/providers",
+        policy: need(Permission::ProvidersGlobalWrite),
+    },
+    RouteRule {
+        method: Some("PUT"),
+        prefix: "/api/v1/admin/providers/",
+        policy: need(Permission::ProvidersGlobalWrite),
+    },
+    RouteRule {
+        method: Some("PATCH"),
+        prefix: "/api/v1/admin/providers/",
+        policy: need(Permission::ProvidersGlobalWrite),
+    },
+    RouteRule {
+        method: Some("DELETE"),
+        prefix: "/api/v1/admin/providers/",
+        policy: need(Permission::ProvidersGlobalWrite),
+    },
+    RouteRule {
+        method: Some("PUT"),
+        prefix: "/api/v1/admin/quotas/",
+        policy: need(Permission::ProvidersGlobalWrite),
     },
     RouteRule {
         method: Some("GET"),

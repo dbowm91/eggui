@@ -8,6 +8,7 @@
   import AdminSessions from './AdminSessions.svelte';
   import AdminAudit from './AdminAudit.svelte';
   import AdminServer from './AdminServer.svelte';
+  import AdminProviders from './AdminProviders.svelte';
 
   const activeTab = $derived(adminTabFor(router.route.name === 'admin' ? router.route.section : null));
   const sessionPermissions = $derived(app.session?.account.permissions ?? []);
@@ -46,6 +47,8 @@
           <AdminSessions />
         {:else if activeTab === 'audit'}
           <AdminAudit />
+        {:else if activeTab === 'providers'}
+          <AdminProviders />
         {:else}
           <AdminServer />
         {/if}

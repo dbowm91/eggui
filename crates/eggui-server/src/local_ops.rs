@@ -933,7 +933,22 @@ pub fn restore(archive_path: &Path, data_dir: &Path) -> Result<PathBuf, String> 
     result
 }
 
+#[cfg(test)]
 pub fn doctor(data_dir: &Path, config_dir: &Path, bundled_assets: bool) -> Result<(), String> {
+    let config = crate::hosting::PublicConfig {
+        bind: "127.0.0.1:4173".parse().expect("static loopback address"),
+        public_url: None,
+        trust_proxy: None,
+    };
+    doctor_with_hosting(data_dir, config_dir, bundled_assets, &config)
+}
+
+pub fn doctor_with_hosting(
+    data_dir: &Path,
+    config_dir: &Path,
+    bundled_assets: bool,
+    hosting: &crate::hosting::PublicConfig,
+) -> Result<(), String> {
     let mut failures = Vec::new();
     let mut reports = Vec::new();
     check_dir(data_dir, "data directory", &mut failures);
@@ -1075,6 +1090,7 @@ pub fn doctor(data_dir: &Path, config_dir: &Path, bundled_assets: bool) -> Resul
             Err(error) => failures.push(format!("Eggsearch configuration: {error}")),
         }
     }
+    doctor_hosting(data_dir, hosting, &mut failures);
     if failures.is_empty() {
         println!("EggUI doctor: all checks passed");
         Ok(())
@@ -1088,6 +1104,116 @@ pub fn doctor(data_dir: &Path, config_dir: &Path, bundled_assets: bool) -> Resul
             .collect::<Vec<_>>()
             .join("; ");
         Err(format!("EggUI doctor found problems: {details}"))
+    }
+}
+
+const MIN_DOCTOR_DISK_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
+
+fn doctor_hosting(
+    data_dir: &Path,
+    config: &crate::hosting::PublicConfig,
+    failures: &mut Vec<String>,
+) {
+    let control_path = data_dir.join("control.sqlite3");
+    let must_change_password = if control_path.exists() {
+        Connection::open_with_flags(&control_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()
+            .and_then(|connection| {
+                connection
+                    .query_row(
+                        "SELECT COUNT(*) FROM accounts WHERE must_change_password != 0",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .ok()
+            })
+            .map(|count| count > 0)
+    } else {
+        // A fresh install creates the default administrator with a forced change.
+        Some(true)
+    };
+    let password_must_change = must_change_password.unwrap_or(true);
+    let url = config.public_url.as_deref().unwrap_or("not configured");
+    println!(
+        "ok  hosted bind configuration: {} ; public URL: {}; trusted proxy: {}",
+        config.bind,
+        url,
+        if config.trust_proxy.is_some() {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
+    if let Some(must_change) = must_change_password {
+        if must_change {
+            println!("warning  bootstrap administrator password change is still required");
+        } else {
+            println!("ok  bootstrap administrator password has been changed");
+        }
+    } else {
+        failures.push(
+            "bootstrap password state could not be read; remedy: repair or restore control.sqlite3 before enabling remote access.".into(),
+        );
+    }
+    if let Err(refusal) = crate::hosting::validate_startup(config, password_must_change) {
+        failures.push(format!(
+            "hosting startup {}: {}; remedy: {}.",
+            refusal.code(),
+            refusal.message(),
+            refusal.remedy_message()
+        ));
+    }
+
+    match server_lock(data_dir) {
+        Ok(lock) => match lock.try_lock_exclusive() {
+            Ok(()) => {
+                println!("ok  data-directory server lock is available");
+                drop(lock);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => failures.push(
+                "data_dir_in_use: another server holds the data-directory lock; remedy: stop that server before running maintenance or starting another instance.".into(),
+            ),
+            Err(_) => failures.push(
+                "data-directory lock state could not be checked; remedy: repair permissions on the lock-file parent directory.".into(),
+            ),
+        },
+        Err(_) => failures.push(
+            "data-directory lock file could not be opened; remedy: make the lock-file parent directory writable by the EggUI user.".into(),
+        ),
+    }
+
+    match std::process::Command::new("df")
+        .arg("-Pk")
+        .arg(data_dir)
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            let available_kib = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .last()
+                .and_then(|line| line.split_whitespace().nth(3))
+                .and_then(|value| value.parse::<u64>().ok());
+            match available_kib {
+                Some(kib) => {
+                    let available = kib.saturating_mul(1024);
+                    println!(
+                        "ok  disk headroom: {} MiB available (recommended minimum: 1024 MiB)",
+                        available / (1024 * 1024)
+                    );
+                    if available < MIN_DOCTOR_DISK_HEADROOM_BYTES {
+                        failures.push(
+                            "disk headroom is below 1024 MiB; remedy: free space or move the data directory to a filesystem with at least 1 GiB available.".into(),
+                        );
+                    }
+                }
+                None => failures.push(
+                    "disk headroom could not be parsed; remedy: verify that df -Pk reports filesystem availability for the data directory.".into(),
+                ),
+            }
+        }
+        _ => failures.push(
+            "disk headroom could not be measured; remedy: install or restore the POSIX df utility and rerun doctor.".into(),
+        ),
     }
 }
 
@@ -2547,6 +2673,21 @@ api_key = "sk-backup-secret"
         assert!(entries.contains_key("accounts/adopted-one/eggui.sqlite3"));
         assert!(!entries.contains_key("eggui.sqlite3"));
         assert!(!entries.contains_key("providers.toml"));
+    }
+
+    #[test]
+    fn server_lock_is_exclusive_and_released_on_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let first = server_lock(&data).unwrap();
+        first.try_lock_exclusive().unwrap();
+        let second = server_lock(&data).unwrap();
+        assert_eq!(
+            second.try_lock_exclusive().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(first);
+        second.try_lock_exclusive().unwrap();
     }
 
     #[tokio::test]

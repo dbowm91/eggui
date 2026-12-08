@@ -4893,12 +4893,22 @@ pub struct AdminServerSettings {
     pub public_url: Option<String>,
     pub registration_policy: String,
     pub control_schema_version: i64,
+    pub account_requests_per_minute: u32,
+    pub account_burst: u32,
+    pub address_requests_per_minute: u32,
+    pub address_burst: u32,
+    pub max_sse_streams_per_account: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UpdateAdminServerSettingsRequest {
     pub public_url: Option<String>,
     pub registration_policy: Option<String>,
+    pub account_requests_per_minute: Option<u32>,
+    pub account_burst: Option<u32>,
+    pub address_requests_per_minute: Option<u32>,
+    pub address_burst: Option<u32>,
+    pub max_sse_streams_per_account: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

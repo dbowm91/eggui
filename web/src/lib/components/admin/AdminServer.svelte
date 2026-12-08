@@ -14,6 +14,11 @@
   let settings = $state<AdminServerSettings | null>(null);
   let publicUrlDraft = $state('');
   let registrationPolicyDraft = $state('closed');
+  let accountRequestsDraft = $state(600);
+  let accountBurstDraft = $state(60);
+  let addressRequestsDraft = $state(600);
+  let addressBurstDraft = $state(60);
+  let sseStreamsDraft = $state(8);
   let loading = $state(true);
   let loadError = $state('');
   let actionError = $state('');
@@ -32,6 +37,11 @@
       settings = await getAdminServerSettings();
       publicUrlDraft = settings.public_url ?? '';
       registrationPolicyDraft = settings.registration_policy;
+      accountRequestsDraft = settings.account_requests_per_minute;
+      accountBurstDraft = settings.account_burst;
+      addressRequestsDraft = settings.address_requests_per_minute;
+      addressBurstDraft = settings.address_burst;
+      sseStreamsDraft = settings.max_sse_streams_per_account;
     } catch (cause) {
       loadError = adminErrorText(cause, 'Server settings could not be loaded.');
     } finally {
@@ -45,9 +55,17 @@
     const normalizedUrl = publicUrlDraft.trim();
     const input: UpdateAdminServerSettingsRequest = {
       public_url: normalizedUrl !== (settings.public_url ?? '') ? normalizedUrl : null,
-      registration_policy: registrationPolicyDraft !== settings.registration_policy ? registrationPolicyDraft : null
+      registration_policy: registrationPolicyDraft !== settings.registration_policy ? registrationPolicyDraft : null,
+      account_requests_per_minute: accountRequestsDraft !== settings.account_requests_per_minute ? accountRequestsDraft : null,
+      account_burst: accountBurstDraft !== settings.account_burst ? accountBurstDraft : null,
+      address_requests_per_minute: addressRequestsDraft !== settings.address_requests_per_minute ? addressRequestsDraft : null,
+      address_burst: addressBurstDraft !== settings.address_burst ? addressBurstDraft : null,
+      max_sse_streams_per_account: sseStreamsDraft !== settings.max_sse_streams_per_account ? sseStreamsDraft : null
     };
-    if (input.public_url === null && input.registration_policy === null) {
+    if (input.public_url === null && input.registration_policy === null &&
+      input.account_requests_per_minute === null && input.account_burst === null &&
+      input.address_requests_per_minute === null && input.address_burst === null &&
+      input.max_sse_streams_per_account === null) {
       notice = 'No changes to save.';
       actionError = '';
       return;
@@ -109,6 +127,30 @@
               {/each}
             </select>
           </label>
+          <fieldset class="admin-server-limits">
+            <legend>Request and stream budgets</legend>
+            <label class="field">
+              <span>Per-account API requests per minute</span>
+              <input class="input" type="number" name="account_requests_per_minute" min={1} max={60000} step={1} bind:value={accountRequestsDraft} />
+            </label>
+            <label class="field">
+              <span>Per-account API burst</span>
+              <input class="input" type="number" name="account_burst" min={1} max={10000} step={1} bind:value={accountBurstDraft} />
+            </label>
+            <label class="field">
+              <span>Per-address API requests per minute</span>
+              <input class="input" type="number" name="address_requests_per_minute" min={1} max={60000} step={1} bind:value={addressRequestsDraft} />
+            </label>
+            <label class="field">
+              <span>Per-address API burst</span>
+              <input class="input" type="number" name="address_burst" min={1} max={10000} step={1} bind:value={addressBurstDraft} />
+            </label>
+            <label class="field">
+              <span>Concurrent SSE streams per account</span>
+              <input class="input" type="number" name="max_sse_streams_per_account" min={1} max={128} step={1} bind:value={sseStreamsDraft} />
+            </label>
+            <p>Allowed: 1–60000 requests/minute, bursts 1–10000, and 1–128 streams.</p>
+          </fieldset>
           <div class="admin-server-schema">
             <span>Control-plane schema version</span>
             <strong>{settings.control_schema_version}</strong>
@@ -121,6 +163,9 @@
         <dl class="admin-server-readonly">
           <div><dt>Public URL</dt><dd>{settings.public_url || 'Not configured'}</dd></div>
           <div><dt>Registration policy</dt><dd>{settings.registration_policy}</dd></div>
+          <div><dt>Per-account API budget</dt><dd>{settings.account_requests_per_minute}/min, burst {settings.account_burst}</dd></div>
+          <div><dt>Per-address API budget</dt><dd>{settings.address_requests_per_minute}/min, burst {settings.address_burst}</dd></div>
+          <div><dt>Concurrent SSE streams per account</dt><dd>{settings.max_sse_streams_per_account}</dd></div>
           <div><dt>Control-plane schema version</dt><dd>{settings.control_schema_version}</dd></div>
         </dl>
         <p class="admin-server-permission-note">Editing requires the server.manage permission.</p>
@@ -136,6 +181,9 @@
   .admin-tab-header p, .admin-server-empty, .admin-server-permission-note { margin: .35rem 0 0; color: var(--muted); }
   .admin-server-details { display: grid; gap: 1rem; }
   .admin-server-form { display: grid; gap: 1rem; max-width: 44rem; }
+  .admin-server-limits { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: .75rem 1rem; margin: 0; padding: 1rem; border: 1px solid var(--border, #ccc); border-radius: .5rem; }
+  .admin-server-limits legend { padding: 0 .35rem; font-weight: 600; }
+  .admin-server-limits > p { grid-column: 1 / -1; margin: 0; color: var(--muted); }
   .admin-server-form small { display: block; margin-top: .35rem; color: var(--muted); }
   .admin-server-schema { display: flex; justify-content: space-between; gap: 1rem; max-width: 26rem; }
   .admin-server-readonly { display: grid; gap: .75rem; margin: 0; }

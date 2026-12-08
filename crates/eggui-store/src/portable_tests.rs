@@ -1187,7 +1187,7 @@ async fn schema_63_migration_creates_pages_with_no_foreign_key_violations() {
         store
             .call(|connection| {
                 connection.execute_batch(
-                    "DROP TABLE page_assets; DROP TABLE page_revisions; DROP TABLE pages; PRAGMA user_version=63;",
+                    "DROP TABLE page_assets; DROP TABLE page_revisions; DROP TABLE pages; ALTER TABLE runs DROP COLUMN provider_id; ALTER TABLE runs DROP COLUMN provider_origin; PRAGMA user_version=63;",
                 )?;
                 Ok(())
             })
@@ -2233,6 +2233,8 @@ async fn schema_65_fixture_migrates_to_the_current_schema_with_clean_foreign_key
                      ALTER TABLE pages DROP COLUMN last_refresh_at_ms;
                      ALTER TABLE pages DROP COLUMN auto_apply;
                      ALTER TABLE scheduled_tasks DROP COLUMN page_id;
+                     ALTER TABLE runs DROP COLUMN provider_id;
+                     ALTER TABLE runs DROP COLUMN provider_origin;
                      PRAGMA user_version=65;
                      PRAGMA foreign_keys=ON;",
                 )?;
@@ -2280,6 +2282,7 @@ async fn schema_65_fixture_migrates_to_the_current_schema_with_clean_foreign_key
     let reopened = Store::open(path).await.unwrap();
     let (version, violations): (i64, i64) = reopened
         .call(|connection| {
+            connection.execute_batch("ALTER TABLE runs DROP COLUMN provider_id; ALTER TABLE runs DROP COLUMN provider_origin;")?;
             connection.pragma_update(None, "user_version", 65)?;
             Ok((
                 connection.pragma_query_value(None, "user_version", |row| row.get(0))?,
@@ -2306,7 +2309,7 @@ async fn schema_65_fixture_migrates_to_the_current_schema_with_clean_foreign_key
             })
             .await
             .unwrap(),
-        66
+        crate::SCHEMA_VERSION
     );
 }
 
@@ -2433,7 +2436,7 @@ async fn schema_64_fixture_migrates_to_the_current_schema_without_foreign_key_vi
         store
             .call(|connection| {
                 connection.execute_batch(
-                    "DROP INDEX conversations_page; ALTER TABLE conversations DROP COLUMN page_id; ALTER TABLE page_revisions DROP COLUMN source_run_id; ALTER TABLE runs DROP COLUMN page_context_snapshot; PRAGMA user_version=64;",
+                    "DROP INDEX conversations_page; ALTER TABLE conversations DROP COLUMN page_id; ALTER TABLE page_revisions DROP COLUMN source_run_id; ALTER TABLE runs DROP COLUMN page_context_snapshot; ALTER TABLE runs DROP COLUMN provider_id; ALTER TABLE runs DROP COLUMN provider_origin; PRAGMA user_version=64;",
                 )?;
                 Ok(())
             })

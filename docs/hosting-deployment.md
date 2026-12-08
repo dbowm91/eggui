@@ -1,26 +1,28 @@
 # Hosted deployment and remote access
 
-> **Status: not ready for public exposure.** These artifacts supervise a
-> loopback-only EggUI process and provide reverse-proxy examples, but the
-> current binary does not implement the hosted public-URL/trusted-proxy
-> contract. Do not expose this build to the Internet through these examples.
+> **Hosted access is implemented, but not operationally verified here.** EggUI
+> can bind a non-loopback address only when configured with an HTTPS public URL
+> and explicit proxy trust. Do not treat the checked-in service or proxy examples
+> as evidence that a systemd/launchd boot or a real public proxy deployment passed.
 
 ## Implemented now versus operator steps
 
-The binary currently accepts `--bind` (loopback addresses only), `--widget-port`,
-`--config`, `--data-dir`, and `--config-dir`. It rejects non-loopback binds. It does
-**not** accept `--public-url` or `--trust-proxy`; both are **not yet implemented**.
-Consequently, the planned startup contract—refuse remote bind unless an HTTPS
-public URL and trusted forwarding peer are configured—does not exist yet.
-There is no public-URL setting and forwarded headers are not trusted. The app
-also checks the request Host and Origin against its listener origin, so the
-examples below cannot make this build work at an external HTTPS origin.
+`eggui serve` accepts `--public-url https://host[:port]` and `--trust-proxy`, as
+well as `EGGUI_PUBLIC_URL` / `EGGUI_TRUST_PROXY` and file-config keys
+`public_url` / `trust_proxy`. CLI overrides environment, which overrides the
+config file. A non-loopback bind without both settings is refused with a named
+startup error; HTTP public URLs are refused, and remote binding is also blocked
+while the bootstrap password still needs changing. `--tls-cert` is not a
+supported option. The app has no TLS listener or certificate handling.
 
-EggUI has no TLS listener. TLS termination and certificate issuance/renewal are
-operator responsibilities of nginx, Caddy, a load balancer, or a WAF. The
-service units bind to `127.0.0.1:4173` and use only flags accepted by this
-binary. Install the units for supervised **local** operation, not as evidence
-that public access is supported.
+When proxy trust is enabled, forwarded proto/host/address headers are accepted
+only from the configured trusted peer (loopback by default); headers from other
+peers are ignored. Host and Origin are checked against the public URL and bind
+allowlists before handlers, including event streams. HTTPS requests receive
+Secure session cookies and one-year HSTS. The upstream proxy/load balancer/WAF
+owns TLS termination and certificate issuance/renewal. Configure its upstream
+address to match the app bind and keep the app port inaccessible to untrusted
+clients.
 
 ## Service units and users
 
@@ -68,17 +70,16 @@ needs to update provider settings.
 See the [nginx](../deploy/nginx/eggui.conf) and
 [Caddy](../deploy/caddy/eggui.caddy) examples. The nginx file is standalone and
 uses placeholder certificate paths. Caddy's example relies on Caddy's own
-automatic HTTPS/ACME. In both cases, the proxy is a separate service that owns
-TLS; EggUI remains plain HTTP on loopback. That is not EggUI built-in TLS or
-ACME, and forwarded headers do not become trusted by the current binary merely
-because the proxy sends them.
+automatic HTTPS/ACME. Both are examples only; neither a real proxy host nor its
+TLS configuration was exercised for this milestone. EggUI remains plain HTTP
+between the app and proxy; that is not built-in TLS or ACME.
 
-For a future supported hosted deployment, allow inbound HTTPS (TCP 443) only to
-the TLS proxy; allow HTTP (TCP 80) only if it is needed for redirect or
-certificate validation. Do not open EggUI's port 4173 to the network. Restrict
-SSH/administration to the operator's management network. Keep the app upstream
-on loopback or a private interface accessible only to the proxy. These firewall
-rules are operator actions, not app-enforced network policy.
+Allow inbound HTTPS (TCP 443) only to the TLS proxy; allow HTTP (TCP 80) only
+if needed for redirect or certificate validation. Do not expose EggUI's port
+4173 to untrusted clients. Restrict SSH/administration to the operator's
+management network. Keep the app upstream on loopback or a private interface
+accessible only to the proxy. These firewall rules are operator actions, not
+app-enforced network policy.
 
 ## First login and password rotation
 
@@ -123,26 +124,29 @@ encrypted at rest and test restores on a separate stopped instance.
 
 ## Limits, health, and readiness
 
-The implemented login limiter allows five failed attempts per normalized
-username/source-address pair in a rolling 15-minute window. It returns HTTP 429
-with rate_limited and retry_after_ms. The counter is in memory and resets on
-restart. Its fixed constants live in the server auth code; this build has no
-administrator setting for the limit. The planned general API budget, global
-address budget, and per-account SSE stream cap are not yet implemented and are
-not configurable.
+The login limiter allows five failed attempts per normalized username/source
+address pair in a rolling 15-minute window. In addition, the Server tab controls
+per-account API requests/minute and burst, global per-source-address
+requests/minute and burst, and concurrent SSE streams per account. Defaults are
+600/minute, burst 60, and 8 streams. Limits are persisted in the control
+database, applied immediately, and reset only when changed; request buckets are
+in memory and reset on restart. Exceeded budgets return HTTP 429, `rate_limited`,
+and `Retry-After`. Editable bounds are 1–60000 requests/minute, bursts
+1–10000, and 1–128 streams.
 
-GET /api/v1/healthz is the implemented public liveness/health endpoint. There
-is no GET /api/v1/readyz readiness endpoint in this binary; do not claim
-migration/account readiness checks or configure a readiness probe against a
-nonexistent route. The server's eggui doctor checks local directories, embedded
-assets, database integrity/schema, attachments, provider settings, provider
-environment variables, and Eggsearch configuration; it is not a remote
-readiness API.
+GET /api/v1/healthz remains a minimal public liveness endpoint. Public
+GET /api/v1/readyz reports control schema version, aggregate account count, and
+migration state without account details. `eggui doctor` checks hosted bind and
+public-URL consistency, proxy trust, bootstrap-password state, control schema
+and account count, data/config directory permissions, server-lock availability,
+disk headroom, and the existing open-runtime/descriptor bound, alongside its
+local storage and provider checks. Doctor output names remedies for failures.
 
 ## Not delivered
 
-This artifact/documentation change does not deliver Windows service units,
-built-in TLS or ACME in EggUI, a messaging bridge, push notifications, or a
-multi-node cluster. It also does not implement public-URL/trusted-proxy support
-or a readiness endpoint in the binary. The responsive web app remains the UI;
-no offline service worker or push service is added.
+Windows service units, built-in TLS or ACME in EggUI, a messaging bridge, push
+notifications, and a multi-node cluster remain out of scope. The responsive web
+app remains the UI; no offline service worker or push service is added. This
+milestone did not verify a systemd boot, a launchd boot, a real TLS proxy host,
+or a public-URL browser login/SSE run; those require external deployment hosts
+and a reachable public URL.

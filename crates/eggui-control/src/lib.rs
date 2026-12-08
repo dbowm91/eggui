@@ -7,6 +7,7 @@
 //! migrate 91 content tables.
 
 pub mod password;
+pub mod provider_access;
 mod role_audit;
 pub mod token;
 
@@ -16,7 +17,7 @@ use rusqlite::{Connection, OptionalExtension};
 use tokio::task;
 
 /// The control schema version this binary understands.
-pub const CONTROL_SCHEMA_VERSION: i64 = 3;
+pub const CONTROL_SCHEMA_VERSION: i64 = 4;
 
 /// The maximum number of live sessions one account may hold.
 pub const MAX_SESSIONS_PER_ACCOUNT: usize = 10;
@@ -590,7 +591,7 @@ impl ControlStore {
         .await
     }
 
-    async fn call<T, F>(&self, operation: F) -> Result<T, ControlError>
+    pub(crate) async fn call<T, F>(&self, operation: F) -> Result<T, ControlError>
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, ControlError> + Send + 'static,
@@ -716,6 +717,11 @@ fn initialize_for_version(path: &Path, supported_version: i64) -> Result<(), Con
         if version < 3 && supported_version >= 3 {
             transaction
                 .execute_batch(include_str!("../migrations/0003_control.sql"))
+                .map_err(|error| ControlError(format!("Control migration failed: {error}")))?;
+        }
+        if version < 4 && supported_version >= 4 {
+            transaction
+                .execute_batch(include_str!("../migrations/0004_control.sql"))
                 .map_err(|error| ControlError(format!("Control migration failed: {error}")))?;
         }
         transaction.commit().map_err(|error| {
@@ -865,8 +871,8 @@ mod tests {
         drop(connection);
         let refused = ControlStore::open(path).await.unwrap_err();
         assert!(refused.to_string().contains("newer"));
-        assert!(refused.to_string().contains("schema version 4"));
-        assert!(refused.to_string().contains("supports up to 3"));
+        assert!(refused.to_string().contains("schema version 5"));
+        assert!(refused.to_string().contains("supports up to 4"));
     }
 
     #[tokio::test]
@@ -921,7 +927,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         let sessions: i64 = connection
             .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
             .unwrap();
@@ -1182,12 +1188,12 @@ mod tests {
     }
 
     #[test]
-    fn schema_three_is_refused_by_a_version_two_binary() {
+    fn schema_four_is_refused_by_a_version_two_binary() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("control.sqlite3");
         let _store = ControlStore::open_sync(path.clone()).unwrap();
         let refused = initialize_for_version(&path, 2).unwrap_err();
-        assert!(refused.to_string().contains("schema version 3"));
+        assert!(refused.to_string().contains("schema version 4"));
         assert!(refused.to_string().contains("supports up to 2"));
     }
 
@@ -1223,7 +1229,9 @@ mod tests {
         // builtin role, not an empty set: the console reads them per request.
         let admin_permissions = store.permissions_for_account(&admin.id).await.unwrap();
         assert!(
-            admin_permissions.iter().any(|value| value == "accounts.read"),
+            admin_permissions
+                .iter()
+                .any(|value| value == "accounts.read"),
             "the migrated administrator lost the accounts permission: {admin_permissions:?}"
         );
         assert!(

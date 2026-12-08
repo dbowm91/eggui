@@ -3,7 +3,8 @@ export const adminTabs = [
   { id: 'roles', label: 'Roles' },
   { id: 'sessions', label: 'Sessions' },
   { id: 'audit', label: 'Audit' },
-  { id: 'server', label: 'Server' }
+  { id: 'server', label: 'Server' },
+  { id: 'providers', label: 'Providers' }
 ] as const;
 
 export type AdminTab = (typeof adminTabs)[number];

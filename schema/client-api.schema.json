@@ -292,8 +292,33 @@
     },
     "AdminServerSettings": {
       "properties": {
+        "account_burst": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "account_requests_per_minute": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "address_burst": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "address_requests_per_minute": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "control_schema_version": {
           "format": "int64",
+          "type": "integer"
+        },
+        "max_sse_streams_per_account": {
+          "format": "uint",
+          "minimum": 0,
           "type": "integer"
         },
         "public_url": {
@@ -309,7 +334,12 @@
       "required": [
         "public_url",
         "registration_policy",
-        "control_schema_version"
+        "control_schema_version",
+        "account_requests_per_minute",
+        "account_burst",
+        "address_requests_per_minute",
+        "address_burst",
+        "max_sse_streams_per_account"
       ],
       "type": "object"
     },
@@ -15330,6 +15360,46 @@
     },
     "UpdateAdminServerSettingsRequest": {
       "properties": {
+        "account_burst": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "account_requests_per_minute": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "address_burst": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "address_requests_per_minute": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_sse_streams_per_account": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "public_url": {
           "type": [
             "string",
@@ -15345,7 +15415,12 @@
       },
       "required": [
         "public_url",
-        "registration_policy"
+        "registration_policy",
+        "account_requests_per_minute",
+        "account_burst",
+        "address_requests_per_minute",
+        "address_burst",
+        "max_sse_streams_per_account"
       ],
       "type": "object"
     },

@@ -30,11 +30,12 @@ use eggui_store::{
     SCHEDULED_TASK_INACTIVE_MS, SCHEDULED_TASK_MAX_CONCURRENT_RUNS, SCHEDULED_TASK_RUN_RETENTION,
     ScheduledTask, ScheduledTaskRun, ScheduledTaskRunFinish,
 };
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::schedule::{self, ScheduleRequest};
-use crate::{AppState, api_error, now_ms, spawn_dispatch_run, store_error};
+use crate::{AppState, api_error, now_ms, rate_limit_response, spawn_dispatch_run, store_error};
 
 /// One scheduler tick. Fifteen seconds is short enough for an hourly minimum
 /// and long enough that the loop is invisible in a local process.
@@ -1808,6 +1809,14 @@ pub(crate) async fn delete_notification(
 /// the source of truth, so a reconnect refetches. No database connection is
 /// held while waiting.
 pub(crate) async fn notification_events(state: AppState) -> Response {
+    let permit = match state
+        .auth
+        .rate_limiter
+        .acquire_sse_stream(&state.account_id)
+    {
+        Ok(permit) => permit,
+        Err(refusal) => return rate_limit_response(refusal),
+    };
     let notify = state.workspace_notify.clone();
     let stream = futures_util::stream::unfold((notify, true), |(notify, first)| async move {
         if first {
@@ -1828,6 +1837,9 @@ pub(crate) async fn notification_events(state: AppState) -> Response {
                 (notify, false),
             )),
         }
+    })
+    .inspect(move |_| {
+        let _ = &permit;
     });
     Response::builder()
         .status(StatusCode::OK)

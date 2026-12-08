@@ -78,7 +78,7 @@ pub use portable::{
 };
 pub use work_items::OwnerWorkItemRow;
 
-pub const SCHEMA_VERSION: i64 = 67;
+pub const SCHEMA_VERSION: i64 = 68;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -14421,6 +14421,26 @@ impl Store {
         .await
     }
 
+    /// Persist the source and identity of the provider used for this run.
+    pub async fn record_run_provider_origin(
+        &self,
+        run_id: String,
+        provider_origin: String,
+        provider_id: String,
+    ) -> Result<(), StoreError> {
+        self.call(move |connection| {
+            let changed = connection.execute(
+                "UPDATE runs SET provider_origin=?1,provider_id=?2 WHERE id=?3",
+                params![provider_origin, provider_id, run_id],
+            )?;
+            if changed == 0 {
+                return Err(StoreError("run not found".into()));
+            }
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn begin_run(&self, request: BeginRun) -> Result<StartedRun, StoreError> {
         self.begin_run_with_thinking_level(request, None).await
     }
@@ -16427,6 +16447,11 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
             transaction
                 .execute_batch(include_str!("../migrations/0067_bot_capability_policy.sql"))?;
             migrated = 67;
+        }
+        if migrated == 67 {
+            transaction
+                .execute_batch(include_str!("../migrations/0068_run_provider_origin.sql"))?;
+            migrated = 68;
         }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
@@ -20935,6 +20960,44 @@ mod tests {
             })
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn run_provider_origin_and_id_are_persisted() {
+        let (_directory, store) = new_store().await;
+        let conversation = store.create_conversation().await.unwrap();
+        let started = begin(&store, &conversation.id).await;
+        let run_id = started.run.id.clone();
+
+        let legacy_run_id = run_id.clone();
+        let legacy: (String, Option<String>) = store
+            .call(move |connection| {
+                Ok(connection.query_row(
+                    "SELECT provider_origin,provider_id FROM runs WHERE id=?1",
+                    [&legacy_run_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(legacy, ("own".into(), None));
+
+        store
+            .record_run_provider_origin(run_id.clone(), "global".into(), "provider-global-1".into())
+            .await
+            .unwrap();
+        let attributed_run_id = run_id;
+        let attributed: (String, String) = store
+            .call(move |connection| {
+                Ok(connection.query_row(
+                    "SELECT provider_origin,provider_id FROM runs WHERE id=?1",
+                    [&attributed_run_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(attributed, ("global".into(), "provider-global-1".into()));
     }
 
     async fn completed_assistant(store: &Store, conversation_id: &str, text: &str) -> String {
@@ -35020,6 +35083,8 @@ mod tests {
                     "ALTER TABLE bots DROP COLUMN wake_consecutive_failures;
                      ALTER TABLE bots DROP COLUMN wake_paused_until_ms;
                      ALTER TABLE bots DROP COLUMN wake_notice_at_ms;
+                     ALTER TABLE runs DROP COLUMN provider_id;
+                     ALTER TABLE runs DROP COLUMN provider_origin;
                      PRAGMA user_version=59;",
                 )?;
                 Ok(())
@@ -35077,6 +35142,8 @@ mod tests {
                      DROP TRIGGER memory_episodes_fts_update;
                      DROP TRIGGER memory_episodes_fts_delete;
                      DROP TABLE memory_episode_fts;
+                     ALTER TABLE runs DROP COLUMN provider_id;
+                     ALTER TABLE runs DROP COLUMN provider_origin;
                      PRAGMA user_version=60;",
                 )?;
                 Ok(())
