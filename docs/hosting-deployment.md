@@ -52,12 +52,19 @@ On Linux, create the service paths and protect them:
 
 ~~~sh
 sudo useradd --system --home-dir /var/lib/eggui --shell /usr/sbin/nologin eggui
-sudo install -d -o eggui -g eggui -m 0700 /var/lib/eggui/data /var/lib/eggui/config
+sudo install -d -o eggui -g eggui -m 0700 /var/lib/eggui /var/lib/eggui/data /var/lib/eggui/config
 sudo install -d -o root -g root -m 0700 /etc/eggui
 # Create /etc/eggui/eggui.env with a protected editor or secret manager.
 sudo chown root:root /etc/eggui/eggui.env
 sudo chmod 0600 /etc/eggui/eggui.env
 ~~~
+
+List /var/lib/eggui itself in that install command: `install -d` applies
+its ownership only to the last path component, so the service home has to be
+created and owned by the service user explicitly. EggUI keeps the data-directory
+lock file next to the data directory (/var/lib/eggui/.data.server.lock), so the
+service home must be writable by that user or the server exits at startup with
+"Local operation lock file could not be opened."
 
 Keep the data directory at mode 0700, database files at 0600, and secret files
 (including the EnvironmentFile) at 0600. EggUI creates private directories and
