@@ -23,7 +23,9 @@ export const CHANGED_PASSWORD =
   process.env.EGGUI_E2E_CHANGED_ADMIN_PASSWORD ?? 'e2e-admin-password-changed';
 
 /** Where the global setup writes the session for the browser contexts. */
-export const STATE_PATH = resolve(here, '.auth/state.json');
+export const STATE_PATH = process.env.EGGUI_E2E_STATE_PATH
+  ? resolve(process.env.EGGUI_E2E_STATE_PATH)
+  : resolve(here, '.auth/state.json');
 
 /** The origin the e2e server answers on. */
 export function origin(): string {

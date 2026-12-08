@@ -6,6 +6,7 @@ const mockPort = process.env.EGGUI_MOCK_PROVIDER_PORT ?? '4174';
 const widgetPort = process.env.EGGUI_WIDGET_PORT ?? '4175';
 const pluginPort = process.env.EGGUI_FIXTURE_PLUGIN_PORT ?? '4176';
 const pluginOrigin = `http://127.0.0.1:${pluginPort}`;
+const authStatePath = process.env.EGGUI_E2E_STATE_PATH ?? './e2e/.auth/state.json';
 process.env.EGGUI_MOCK_PROVIDER_URL ??= `http://127.0.0.1:${mockPort}/v1`;
 process.env.EGGUI_E2E_PLUGIN_ORIGIN ??= pluginOrigin;
 
@@ -21,7 +22,7 @@ export default defineConfig({
   use: {
     baseURL: origin,
     trace: 'retain-on-failure',
-    storageState: './e2e/.auth/state.json'
+    storageState: authStatePath
   },
   projects: [
     { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
