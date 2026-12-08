@@ -23384,14 +23384,40 @@ fn is_worker_asset(path: &str) -> bool {
         .is_some_and(|name| name.starts_with("data-worker-") && name.ends_with(".js"))
 }
 
-async fn admission(state: AppState, mut request: Request, next: Next) -> Response {
-    let peer = request
+/// The peer address the proxy trust and the rate-limit budgets may use.
+///
+/// H005: the server runs on `eggserve`, not on axum's own listener, so
+/// axum's `ConnectInfo` is never inserted and the peer of every request
+/// used to be the unspecified address. The transport-authenticated
+/// connection metadata the server does attach carries the real peer, and it
+/// is the only source these decisions may use: a forwarded header is never
+/// trusted on its own.
+fn request_peer(request: &Request) -> SocketAddr {
+    let transport_peer = request
+        .extensions()
+        .get::<eggserve_server::interop::ConnectionInfoExt>()
+        .and_then(|info| info.0.remote_addr);
+    let framework_peer = request
         .extensions()
         .get::<axum::extract::ConnectInfo<SocketAddr>>()
-        .map(|info| info.0)
-        .unwrap_or_else(|| {
-            SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
-        });
+        .map(|info| info.0);
+    resolve_peer(transport_peer, framework_peer)
+}
+
+/// The peer address of a request. The transport connection wins over the
+/// framework's own metadata, and an unknown peer stays the unspecified
+/// address so it can never match a trusted proxy.
+fn resolve_peer(
+    transport_peer: Option<SocketAddr>,
+    framework_peer: Option<SocketAddr>,
+) -> SocketAddr {
+    transport_peer.or(framework_peer).unwrap_or_else(|| {
+        SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+    })
+}
+
+async fn admission(state: AppState, mut request: Request, next: Next) -> Response {
+    let peer = request_peer(&request);
     let effective = hosting::effective_request(peer, request.headers(), &state.hosting_config);
     let security = auth::RequestSecurity {
         secure_cookies: hosting::session_cookie_secure(&effective.scheme),
@@ -31618,6 +31644,22 @@ Body text.
             );
         }
         provider_task.abort();
+    }
+
+    #[test]
+    fn the_request_peer_is_the_transport_connection_address() {
+        let transport: SocketAddr = "127.0.0.1:8081".parse().unwrap();
+        let framework: SocketAddr = "127.0.0.1:45678".parse().unwrap();
+        // The transport-authenticated peer wins: it is the address the
+        // connection actually came from.
+        assert_eq!(resolve_peer(Some(transport), Some(framework)), transport);
+        assert_eq!(resolve_peer(None, Some(framework)), framework);
+        // An unknown peer stays the unspecified address, which never matches
+        // a trusted proxy.
+        assert_eq!(
+            resolve_peer(None, None).ip(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+        );
     }
 
     #[tokio::test]
