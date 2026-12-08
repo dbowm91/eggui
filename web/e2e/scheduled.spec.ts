@@ -78,6 +78,10 @@ async function newChat(page: Page) {
   expect(created.status()).toBe(201);
   const conversation = await created.json() as { id: string };
   await page.goto(`/#/chat/${conversation.id}`);
+  // The client binds the conversation only after it has applied the route.
+  // A message sent before that lands on a conversation the client makes for
+  // itself, so wait for the header that marks the route as applied.
+  await expect(page.locator('.chat-header')).toBeVisible({ timeout: 30_000 });
   return conversation.id;
 }
 
