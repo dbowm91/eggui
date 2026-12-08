@@ -314,6 +314,200 @@ fn stored_outcome_failed(value: &serde_json::Value) -> bool {
         .any(|value| value.is_object() && stored_outcome_failed(value))
 }
 
+struct AdmissionEvaluation {
+    admission: PlaybookAdmission,
+    result: Option<serde_json::Value>,
+}
+
+/// Run the deterministic admission checks without changing the playbook or its history.
+fn evaluate_admission_tx(
+    tx: &Transaction<'_>,
+    playbook: &AgentPlaybook,
+    allow_owner_instruction: bool,
+) -> Result<AdmissionEvaluation, StoreError> {
+    let steps_total = playbook.steps.len();
+    let steps_mapped = (0..steps_total)
+        .filter(|step| {
+            playbook
+                .evidence
+                .iter()
+                .any(|reference| reference.step == Some(*step))
+        })
+        .count();
+    let steps_unmapped = steps_total - steps_mapped;
+    let first_missing_step = (0..steps_total).find(|step| {
+        !playbook
+            .evidence
+            .iter()
+            .any(|reference| reference.step == Some(*step))
+    });
+
+    if playbook.status == "active" {
+        return Ok(AdmissionEvaluation {
+            admission: PlaybookAdmission {
+                playbook: playbook.clone(),
+                admitted: true,
+                reason: "Already admitted; replay is idempotent.".into(),
+                step_coverage: steps_mapped,
+                steps_mapped,
+                steps_unmapped,
+                steps_total,
+                first_missing_step,
+                fixture_id: None,
+            },
+            result: None,
+        });
+    }
+    if playbook.status != "draft" {
+        return Err(StoreError(PLAYBOOK_REPLAY_REFUSED.into()));
+    }
+
+    let mut reason = if first_missing_step.is_some() {
+        "steps_unmapped"
+    } else {
+        "outcome_mismatch"
+    };
+    let mut with_outcome = "not_evaluated";
+    let mut without_outcome = "unknown";
+    let mut fixture_id = None;
+    let mut resolved_step_refs: Vec<(PlaybookEvidenceRef, String)> = Vec::new();
+    if first_missing_step.is_none() {
+        let mut unresolved = false;
+        for reference in playbook
+            .evidence
+            .iter()
+            .filter(|reference| reference.step.is_some())
+        {
+            match evidence_text(
+                tx,
+                &playbook.agent_id,
+                &playbook.folder_id,
+                std::slice::from_ref(reference),
+                allow_owner_instruction,
+            ) {
+                Ok(mut resolved) => resolved_step_refs.append(&mut resolved),
+                Err(_) => {
+                    unresolved = true;
+                    break;
+                }
+            }
+        }
+        if unresolved {
+            reason = "evidence_unresolved";
+        } else {
+            let mut satisfied = vec![false; steps_total];
+            let mut expected_ok = true;
+            for (reference, body) in &resolved_step_refs {
+                let expected_valid = reference
+                    .expected
+                    .as_ref()
+                    .is_some_and(|value| !value.trim().is_empty() && value.chars().count() <= 200);
+                if !expected_valid {
+                    expected_ok = false;
+                    continue;
+                }
+                if ["task_result", "owner_instruction"].contains(&reference.kind.as_str()) {
+                    let matches = expected_matches(reference, body);
+                    if !matches {
+                        expected_ok = false;
+                    } else if let Some(step) = reference.step.filter(|step| *step < steps_total) {
+                        satisfied[step] = true;
+                    } else {
+                        expected_ok = false;
+                    }
+                }
+            }
+            if playbook
+                .evidence
+                .iter()
+                .any(|reference| reference.step.is_some_and(|step| step >= steps_total))
+            {
+                expected_ok = false;
+            }
+            if expected_ok && satisfied.iter().all(|matched| *matched) {
+                with_outcome = "success";
+                let baseline_ref = playbook
+                    .evidence
+                    .iter()
+                    .find(|reference| reference.kind == "task_result" && reference.step.is_none())
+                    .filter(|baseline| {
+                        !playbook.evidence.iter().any(|reference| {
+                            reference.kind == "task_result"
+                                && reference.step.is_some()
+                                && reference.id == baseline.id
+                        })
+                    });
+                let baseline = if let Some(reference) = baseline_ref {
+                    match evidence_text(
+                        tx,
+                        &playbook.agent_id,
+                        &playbook.folder_id,
+                        std::slice::from_ref(reference),
+                        false,
+                    ) {
+                        Ok(mut resolved) => resolved.pop().map(|(_, body)| body),
+                        Err(_) => {
+                            reason = "evidence_unresolved";
+                            None
+                        }
+                    }
+                } else {
+                    reason = "fixture_failed";
+                    None
+                };
+                if reason != "evidence_unresolved" {
+                    if let Some(body) = baseline {
+                        fixture_id = baseline_ref.map(|reference| reference.id.clone());
+                        let value =
+                            serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
+                        if stored_outcome_failed(&value) {
+                            without_outcome = "failure";
+                            reason = "fixture_failed";
+                        } else {
+                            without_outcome = "success";
+                            reason = "admitted";
+                        }
+                    } else if reason != "fixture_failed" {
+                        reason = "outcome_mismatch";
+                    }
+                }
+            } else {
+                with_outcome = "mismatch";
+                reason = "outcome_mismatch";
+            }
+        }
+    }
+    let admitted = reason == "admitted";
+    let result = serde_json::json!({
+        "method": "per_step_stored_evidence_v1",
+        "steps_total": steps_total,
+        "steps_mapped": steps_mapped,
+        "steps_unmapped": steps_unmapped,
+        "first_missing_step": first_missing_step,
+        "with_outcome": with_outcome,
+        "without_outcome": without_outcome,
+        "fixture_id": fixture_id.clone(),
+        "admitted": admitted,
+        "provider_called": false,
+        "executed": false,
+        "reason": reason
+    });
+    Ok(AdmissionEvaluation {
+        admission: PlaybookAdmission {
+            playbook: playbook.clone(),
+            admitted,
+            reason: reason.into(),
+            step_coverage: steps_mapped,
+            steps_mapped,
+            steps_unmapped,
+            steps_total,
+            first_missing_step,
+            fixture_id,
+        },
+        result: Some(result),
+    })
+}
+
 impl Store {
     pub async fn list_agent_playbooks(
         &self,
@@ -362,6 +556,128 @@ impl Store {
             let p=tx.query_row(&format!("SELECT {PLAYBOOK_COLUMNS} FROM memory_playbooks WHERE id=?1"),[id],row_playbook)?;tx.commit()?;Ok(p)
         }).await
     }
+    /// Atomically reuse or create a captured draft keyed by its persisted run marker.
+    /// SQLite's immediate transaction serializes concurrent callers across store handles.
+    pub async fn create_or_get_agent_playbook_capture(
+        &self,
+        agent_id: String,
+        run_id: String,
+        input: NewAgentPlaybook,
+        now: i64,
+    ) -> Result<(AgentPlaybook, bool), StoreError> {
+        validate_input(&input)?;
+        if input.run_id.as_deref() != Some(run_id.as_str())
+            || (input.evidence.iter().any(|e| e.kind == "owner_instruction")
+                && input.creator_agent_id.is_some())
+        {
+            return Err(StoreError(PLAYBOOK_INVALID.into()));
+        }
+        let marker = format!("captured_from_run={run_id}");
+        if !input
+            .preconditions
+            .iter()
+            .any(|condition| condition == &marker)
+        {
+            return Err(StoreError(PLAYBOOK_INVALID.into()));
+        }
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if !actor_is_owner_or_subject(
+                &tx,
+                &agent_id,
+                input.creator_agent_id.as_deref(),
+                Some(&run_id),
+            )? {
+                return Err(StoreError(PLAYBOOK_FORBIDDEN.into()));
+            }
+            let (folder, _) = agent_folder(&tx, &agent_id)?;
+            let _ = evidence_text(
+                &tx,
+                &agent_id,
+                &folder,
+                &input.evidence,
+                input.creator_agent_id.is_none(),
+            )?;
+            let existing = {
+                let mut query = tx.prepare(&format!(
+                    "SELECT {PLAYBOOK_COLUMNS} FROM memory_playbooks WHERE agent_id=?1 AND name=?2 AND goal=?3 ORDER BY created_at_ms,id"
+                ))?;
+                query
+                    .query_map(params![agent_id, input.name.trim(), input.goal.trim()], row_playbook)?
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .find(|playbook| playbook.preconditions.iter().any(|value| value == &marker))
+            };
+            if let Some(playbook) = existing {
+                tx.commit()?;
+                return Ok((playbook, true));
+            }
+            let version: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(version),0)+1 FROM memory_playbooks WHERE agent_id=?1 AND name=?2",
+                params![agent_id, input.name.trim()],
+                |row| row.get(0),
+            )?;
+            let id = Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO memory_playbooks(id,agent_id,folder_id,name,goal,preconditions_json,steps_json,evidence_json,version,status,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'draft',?10,?10)",
+                params![
+                    id,
+                    agent_id,
+                    folder,
+                    input.name.trim(),
+                    input.goal.trim(),
+                    serde_json::to_string(&input.preconditions).unwrap_or_default(),
+                    serde_json::to_string(&input.steps).unwrap_or_default(),
+                    serde_json::to_string(&input.evidence).unwrap_or_default(),
+                    version,
+                    now
+                ],
+            )?;
+            let playbook = tx.query_row(
+                &format!("SELECT {PLAYBOOK_COLUMNS} FROM memory_playbooks WHERE id=?1"),
+                [id],
+                row_playbook,
+            )?;
+            tx.commit()?;
+            Ok((playbook, false))
+        })
+        .await
+    }
+
+    /// Evaluate admission without writing replay history or changing the draft.
+    pub async fn evaluate_agent_playbook_admission(
+        &self,
+        id: String,
+        actor_agent_id: Option<String>,
+        run_id: Option<String>,
+    ) -> Result<Option<PlaybookAdmission>, StoreError> {
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let Some(playbook) = tx
+                .query_row(
+                    &format!("SELECT {PLAYBOOK_COLUMNS} FROM memory_playbooks WHERE id=?1"),
+                    [&id],
+                    row_playbook,
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            if !actor_is_owner_or_subject(
+                &tx,
+                &playbook.agent_id,
+                actor_agent_id.as_deref(),
+                run_id.as_deref(),
+            )? {
+                return Err(StoreError(PLAYBOOK_FORBIDDEN.into()));
+            }
+            let evaluation = evaluate_admission_tx(&tx, &playbook, actor_agent_id.is_none())?;
+            tx.commit()?;
+            Ok(Some(evaluation.admission))
+        })
+        .await
+    }
+
     pub async fn admit_agent_playbook(
         &self,
         id: String,
@@ -370,122 +686,78 @@ impl Store {
         now: i64,
     ) -> Result<Option<PlaybookAdmission>, StoreError> {
         self.call(move |c| {
-            let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let Some(mut p)=tx.query_row(&format!("SELECT {PLAYBOOK_COLUMNS} FROM memory_playbooks WHERE id=?1"),[&id],row_playbook).optional()? else {return Ok(None)};
-            if !actor_is_owner_or_subject(&tx,&p.agent_id,actor_agent_id.as_deref(),run_id.as_deref())? {return Err(StoreError(PLAYBOOK_FORBIDDEN.into()));}
-
-            let steps_total=p.steps.len();
-            let steps_mapped=(0..steps_total).filter(|step|p.evidence.iter().any(|reference|reference.step==Some(*step))).count();
-            let steps_unmapped=steps_total-steps_mapped;
-            let first_missing_step=(0..steps_total).find(|step|!p.evidence.iter().any(|reference|reference.step==Some(*step)));
-            if p.status=="active" {
-                return Ok(Some(PlaybookAdmission{playbook:p,admitted:true,reason:"Already admitted; replay is idempotent.".into(),step_coverage:steps_mapped,steps_mapped,steps_unmapped,steps_total,first_missing_step,fixture_id:None}));
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some(playbook) = tx
+                .query_row(
+                    &format!("SELECT {PLAYBOOK_COLUMNS} FROM memory_playbooks WHERE id=?1"),
+                    [&id],
+                    row_playbook,
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            if !actor_is_owner_or_subject(
+                &tx,
+                &playbook.agent_id,
+                actor_agent_id.as_deref(),
+                run_id.as_deref(),
+            )? {
+                return Err(StoreError(PLAYBOOK_FORBIDDEN.into()));
             }
-            if p.status!="draft" {return Err(StoreError(PLAYBOOK_REPLAY_REFUSED.into()));}
-
-            let mut reason=if first_missing_step.is_some(){"steps_unmapped"}else{"outcome_mismatch"};
-            let mut with_outcome="not_evaluated";
-            let mut without_outcome="unknown";
-            let mut fixture_id=None;
-            let mut resolved_step_refs:Vec<(PlaybookEvidenceRef,String)>=Vec::new();
-            if first_missing_step.is_none() {
-                let mut unresolved=false;
-                for reference in p.evidence.iter().filter(|reference|reference.step.is_some()) {
-                    match evidence_text(&tx,&p.agent_id,&p.folder_id,std::slice::from_ref(reference),actor_agent_id.is_none()) {
-                        Ok(mut resolved)=>resolved_step_refs.append(&mut resolved),
-                        Err(_)=>{unresolved=true;break;}
-                    }
-                }
-                if unresolved {
-                    reason="evidence_unresolved";
+            let evaluation = evaluate_admission_tx(&tx, &playbook, actor_agent_id.is_none())?;
+            if playbook.status == "active" {
+                return Ok(Some(evaluation.admission));
+            }
+            let result = evaluation.result.ok_or_else(|| {
+                StoreError("The deterministic admission result was unavailable.".into())
+            })?;
+            let result_json = result.to_string();
+            let evidence_json = serde_json::to_string(&playbook.evidence).unwrap_or_default();
+            let key_material = serde_json::json!({
+                "playbook_id": id.as_str(),
+                "evidence_json": evidence_json,
+                "result": result
+            })
+            .to_string();
+            let digest = format!("admission:{}", hex_digest(key_material.as_bytes()));
+            let outcome = if evaluation.admission.admitted { "success" } else { "failure" };
+            tx.execute(
+                "INSERT OR IGNORE INTO memory_playbook_runs(id,playbook_id,run_id,episode_id,outcome,evidence_json,idempotency_key,created_at_ms) VALUES(?1,?2,NULL,NULL,?3,?4,?5,?6)",
+                params![Uuid::new_v4().to_string(), id, outcome, result_json, digest, now],
+            )?;
+            if tx.changes() == 1 {
+                if evaluation.admission.admitted {
+                    tx.execute(
+                        "UPDATE memory_playbooks SET success_count=success_count+1 WHERE id=?1",
+                        [&id],
+                    )?;
                 } else {
-                    let mut satisfied=vec![false;steps_total];
-                    let mut expected_ok=true;
-                    for (reference,body) in &resolved_step_refs {
-                        let expected_valid=reference.expected.as_ref().is_some_and(|value|!value.trim().is_empty()&&value.chars().count()<=200);
-                        if !expected_valid {
-                            expected_ok=false;
-                            continue;
-                        }
-                        if ["task_result","owner_instruction"].contains(&reference.kind.as_str()) {
-                            let matches=expected_matches(reference,body);
-                            if !matches {
-                                expected_ok=false;
-                            } else if let Some(step)=reference.step.filter(|step|*step<steps_total) {
-                                satisfied[step]=true;
-                            } else {
-                                expected_ok=false;
-                            }
-                        }
-                    }
-                    if p.evidence.iter().any(|reference|reference.step.is_some_and(|step|step>=steps_total)) {
-                        expected_ok=false;
-                    }
-                    let all_steps_satisfied=satisfied.iter().all(|matched|*matched);
-                    if expected_ok&&all_steps_satisfied {
-                        with_outcome="success";
-                        // The without-candidate baseline is the stored task result that
-                        // carries no step mapping. A step-mapped result is the "with"
-                        // evidence, so it can never stand in for the baseline, and the
-                        // same stored row may not be submitted twice under both roles.
-                        let baseline_ref=p.evidence.iter().find(|reference|reference.kind=="task_result"&&reference.step.is_none())
-                            .filter(|baseline|!p.evidence.iter().any(|reference|reference.kind=="task_result"&&reference.step.is_some()&&reference.id==baseline.id));
-                        let baseline=if let Some(reference)=baseline_ref {
-                            match evidence_text(&tx,&p.agent_id,&p.folder_id,std::slice::from_ref(reference),false) {
-                                Ok(mut resolved)=>resolved.pop().map(|(_,body)|body),
-                                Err(_)=>{reason="evidence_unresolved";None}
-                            }
-                        } else {
-                            reason="fixture_failed";
-                            None
-                        };
-                        if reason!="evidence_unresolved" {
-                            if let Some(body)=baseline {
-                                fixture_id=baseline_ref.map(|reference|reference.id.clone());
-                                let value=serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
-                                if stored_outcome_failed(&value) {
-                                    without_outcome="failure";
-                                    reason="fixture_failed";
-                                } else {
-                                    without_outcome="success";
-                                    reason="admitted";
-                                }
-                            } else if reason!="fixture_failed" {
-                                reason="outcome_mismatch";
-                            }
-                        }
-                    } else {
-                        with_outcome="mismatch";
-                        reason="outcome_mismatch";
-                    }
+                    tx.execute(
+                        "UPDATE memory_playbooks SET failure_count=failure_count+1 WHERE id=?1",
+                        [&id],
+                    )?;
                 }
             }
-            let admitted=reason=="admitted";
-            let result=serde_json::json!({
-                "method":"per_step_stored_evidence_v1",
-                "steps_total":steps_total,
-                "steps_mapped":steps_mapped,
-                "steps_unmapped":steps_unmapped,
-                "first_missing_step":first_missing_step,
-                "with_outcome":with_outcome,
-                "without_outcome":without_outcome,
-                "fixture_id":fixture_id,
-                "admitted":admitted,
-                "provider_called":false,
-                "executed":false,
-                "reason":reason
-            });
-            let result_json=result.to_string();
-            let evidence_json=serde_json::to_string(&p.evidence).unwrap_or_default();
-            let key_material=serde_json::json!({"playbook_id":id.as_str(),"evidence_json":evidence_json,"result":result}).to_string();
-            let digest=format!("admission:{}",hex_digest(key_material.as_bytes()));
-            let outcome=if admitted{"success"}else{"failure"};
-            tx.execute("INSERT OR IGNORE INTO memory_playbook_runs(id,playbook_id,run_id,episode_id,outcome,evidence_json,idempotency_key,created_at_ms) VALUES(?1,?2,NULL,NULL,?3,?4,?5,?6)",params![Uuid::new_v4().to_string(),id,outcome,result_json,digest,now])?;
-            if tx.changes()==1 {if admitted {tx.execute("UPDATE memory_playbooks SET success_count=success_count+1 WHERE id=?1",[&id])?;} else {tx.execute("UPDATE memory_playbooks SET failure_count=failure_count+1 WHERE id=?1",[&id])?;}}
-            tx.execute("UPDATE memory_playbooks SET status=?2,last_verified_at_ms=CASE WHEN ?2='active' THEN ?3 ELSE last_verified_at_ms END,replay_result_json=?4,updated_at_ms=?3 WHERE id=?1",params![id,if admitted{"active"}else{"draft"},now,result_json])?;
-            p=tx.query_row(&format!("SELECT {PLAYBOOK_COLUMNS} FROM memory_playbooks WHERE id=?1"),[&id],row_playbook)?;
-            tx.commit()?;Ok(Some(PlaybookAdmission{playbook:p,admitted,reason:reason.into(),step_coverage:steps_mapped,steps_mapped,steps_unmapped,steps_total,first_missing_step,fixture_id}))
-        }).await
+            tx.execute(
+                "UPDATE memory_playbooks SET status=?2,last_verified_at_ms=CASE WHEN ?2='active' THEN ?3 ELSE last_verified_at_ms END,replay_result_json=?4,updated_at_ms=?3 WHERE id=?1",
+                params![
+                    id,
+                    if evaluation.admission.admitted { "active" } else { "draft" },
+                    now,
+                    result_json
+                ],
+            )?;
+            let mut admission = evaluation.admission;
+            admission.playbook = tx.query_row(
+                &format!("SELECT {PLAYBOOK_COLUMNS} FROM memory_playbooks WHERE id=?1"),
+                [&id],
+                row_playbook,
+            )?;
+            tx.commit()?;
+            Ok(Some(admission))
+        })
+        .await
     }
     pub async fn record_agent_playbook_run(
         &self,
