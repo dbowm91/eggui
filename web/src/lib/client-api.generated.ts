@@ -649,6 +649,15 @@ export interface EggUIClientAPISharedWireTypes {
   admin_account: AdminAccount;
   admin_account_list: AdminAccountList;
   admin_account_response: AdminAccountResponse;
+  admin_audit_list: AdminAuditList;
+  admin_audit_row: AdminAuditRow;
+  admin_revoke_response: AdminRevokeResponse;
+  admin_role: AdminRole;
+  admin_role_list: AdminRoleList;
+  admin_role_response: AdminRoleResponse;
+  admin_server_settings: AdminServerSettings;
+  admin_session: AdminSession;
+  admin_session_list: AdminSessionList;
   agent_activity_entry: AgentActivityEntry;
   agent_audit_entry: AgentAuditEntry;
   agent_detail: AgentDetail;
@@ -771,6 +780,7 @@ export interface EggUIClientAPISharedWireTypes {
   create_agent_note: CreateAgentNote;
   create_blackboard_entry: CreateBlackboardEntry;
   create_page_input: CreatePageInput;
+  create_role_request: CreateRoleRequest;
   cut_decision_request: CutDecisionRequest;
   cut_plan_request: CutPlanRequest;
   cut_request: CutRequest;
@@ -935,9 +945,11 @@ export interface EggUIClientAPISharedWireTypes {
   tool_surface_budget: ToolSurfaceBudget;
   tool_surface_name: ToolSurfaceName;
   update_account_request: UpdateAccountRequest;
+  update_admin_server_settings_request: UpdateAdminServerSettingsRequest;
   update_agent_note: UpdateAgentNote;
   update_blackboard_entry: UpdateBlackboardEntry;
   update_page_input: UpdatePageInput;
+  update_role_request: UpdateRoleRequest;
   web_evidence: WebEvidence;
   web_search_tier: WebSearchTier;
   widget_part: WidgetPart;
@@ -1016,6 +1028,106 @@ export interface AdminAccountList {
  */
 export interface AdminAccountResponse {
   account: AdminAccount;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "AdminAuditList".
+ */
+export interface AdminAuditList {
+  rows: AdminAuditRow[];
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "AdminAuditRow".
+ */
+export interface AdminAuditRow {
+  action: string;
+  actor_account_id: string | null;
+  created_at_ms: number;
+  detail_json: string | null;
+  id: string;
+  result: string;
+  source_addr: string | null;
+  target: string | null;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "AdminRevokeResponse".
+ */
+export interface AdminRevokeResponse {
+  revoked: boolean;
+  revoked_count: number;
+  [k: string]: unknown;
+}
+/**
+ * H003: a control-plane role and its effective membership.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "AdminRole".
+ */
+export interface AdminRole {
+  builtin: boolean;
+  created_at_ms: number;
+  id: string;
+  member_count: number;
+  name: string;
+  permissions: string[];
+  updated_at_ms: number;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "AdminRoleList".
+ */
+export interface AdminRoleList {
+  roles: AdminRole[];
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "AdminRoleResponse".
+ */
+export interface AdminRoleResponse {
+  role: AdminRole;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "AdminServerSettings".
+ */
+export interface AdminServerSettings {
+  control_schema_version: number;
+  public_url: string | null;
+  registration_policy: string;
+  [k: string]: unknown;
+}
+/**
+ * H003: safe session metadata; no token or token hash is exposed.
+ *
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "AdminSession".
+ */
+export interface AdminSession {
+  account_id: string;
+  created_at_ms: number;
+  current: boolean;
+  expires_at_ms: number;
+  id: string;
+  last_seen_at_ms: number;
+  source_addr: string | null;
+  user_agent: string | null;
+  username: string;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "AdminSessionList".
+ */
+export interface AdminSessionList {
+  sessions: AdminSession[];
   [k: string]: unknown;
 }
 /**
@@ -1757,6 +1869,10 @@ export interface AuthAccount {
   display_name: string;
   id: string;
   must_change_password: boolean;
+  /**
+   * Effective permissions of this account's role, resolved from the control plane.
+   */
+  permissions: string[];
   role: string;
   username: string;
   [k: string]: unknown;
@@ -2838,6 +2954,15 @@ export interface CreatePageInput {
   body_md?: string | null;
   parent_id?: string | null;
   title: string;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "CreateRoleRequest".
+ */
+export interface CreateRoleRequest {
+  name: string;
+  permissions: string[];
   [k: string]: unknown;
 }
 /**
@@ -5517,6 +5642,15 @@ export interface UpdateAccountRequest {
 }
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "UpdateAdminServerSettingsRequest".
+ */
+export interface UpdateAdminServerSettingsRequest {
+  public_url: string | null;
+  registration_policy: string | null;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "UpdateAgentNote".
  */
 export interface UpdateAgentNote {
@@ -5548,6 +5682,16 @@ export interface UpdatePageInput {
   expected_revision: number;
   parent_id: string | null;
   title?: string | null;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "UpdateRoleRequest".
+ */
+export interface UpdateRoleRequest {
+  name: string;
+  permissions: string[];
+  updated_at_ms: number;
   [k: string]: unknown;
 }
 /**

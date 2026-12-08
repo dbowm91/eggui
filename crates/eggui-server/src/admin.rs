@@ -1,39 +1,30 @@
-//! Hosting H002: the account provisioning API.
-//!
-//! The three routes answer with control-plane fields only. An administrator
-//! can list, create, disable, enable and re-role accounts. No route here can
-//! read another account's content: the control plane holds identity only.
+//! H003 administration API. Responses are restricted to control-plane metadata.
+use std::collections::HashMap;
 
 use axum::{
     Json,
-    extract::{Extension, Path as AxumPath},
+    extract::{Extension, Path as AxumPath, Query},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use eggui_control::Account;
+use eggui_control::{Account, Role};
 use eggui_core::client_api_dtos as client_dto;
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{AppState, api_error, auth};
 
-/// The roles H002 supports. H003 adds custom roles.
-const BUILTIN_ROLES: &[&str] = &["admin", "user"];
-
-/// The account states H002 supports.
 const ACCOUNT_STATES: &[&str] = &["active", "disabled"];
 
-/// `GET /api/v1/admin/accounts`
 pub async fn list_accounts(
     state: AppState,
     Extension(context): Extension<auth::AccountContext>,
 ) -> Response {
-    if let Some(denied) = refuse_non_admin(&context) {
-        return denied;
+    if let Some(r) = refuse_permission(&context, "accounts.read") {
+        return r;
     }
     match state.auth.control.list_accounts().await {
         Ok(accounts) => {
-            // H002: the administrator sees which runtimes are open and how
-            // close the registry is to its bound.
             let (limit, count, open) = match state.auth.accounts.as_ref() {
                 Some(registry) => (
                     registry.limit(),
@@ -44,7 +35,7 @@ pub async fn list_accounts(
             };
             let accounts = accounts
                 .iter()
-                .map(|account| account_dto(account, open.contains(&account.id)))
+                .map(|a| account_dto(a, open.contains(&a.id)))
                 .collect();
             (
                 StatusCode::OK,
@@ -56,18 +47,18 @@ pub async fn list_accounts(
             )
                 .into_response()
         }
-        Err(error) => control_failure(&error),
+        Err(e) => control_failure(&e),
     }
 }
 
-/// `POST /api/v1/admin/accounts`
 pub async fn create_account(
     state: AppState,
     Extension(context): Extension<auth::AccountContext>,
+    auth::PeerAddr(peer): auth::PeerAddr,
     Json(payload): Json<client_dto::CreateAccountRequest>,
 ) -> Response {
-    if let Some(denied) = refuse_non_admin(&context) {
-        return denied;
+    if let Some(r) = refuse_permission(&context, "accounts.write") {
+        return r;
     }
     let username = payload.username.trim().to_owned();
     if !valid_username(&username) {
@@ -76,23 +67,24 @@ pub async fn create_account(
             "The username must be 3 to 32 letters, digits, dots, dashes or underscores.",
         );
     }
-    let role = payload.role.clone().unwrap_or_else(|| "user".to_owned());
-    if !BUILTIN_ROLES.contains(&role.as_str()) {
-        return bad_request("invalid_role", "The role must be admin or user.");
+    let role = payload.role.clone().unwrap_or_else(|| "user".into());
+    let roles = match state.auth.control.list_roles().await {
+        Ok(v) => v,
+        Err(e) => return control_failure(&e),
+    };
+    if !roles.iter().any(|r| r.name == role) {
+        return bad_request("invalid_role", "The selected role does not exist.");
     }
     if let Err(reason) = auth::validate_new_password(&payload.password) {
         return bad_request("weak_password", &reason);
     }
-    let control = &state.auth.control;
-    match control.account_by_username(&username).await {
-        Ok(Some(_)) => {
-            return bad_request("username_taken", "That username is already taken.");
-        }
+    match state.auth.control.account_by_username(&username).await {
+        Ok(Some(_)) => return bad_request("username_taken", "That username is already taken."),
         Ok(None) => {}
-        Err(error) => return control_failure(&error),
+        Err(e) => return control_failure(&e),
     }
     let hash = match eggui_control::password::hash_password(&payload.password) {
-        Ok(hash) => hash,
+        Ok(v) => v,
         Err(_) => {
             return api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -107,35 +99,36 @@ pub async fn create_account(
         username: username.clone(),
         display_name: payload
             .display_name
-            .clone()
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| username.clone()),
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or(username),
         password_hash: hash,
+        role_id: String::new(),
         role,
-        state: "active".to_owned(),
-        // H002: a created account changes its password at the next login.
+        state: "active".into(),
+        data_root: String::new(),
+        disabled_at_ms: None,
         must_change_password: true,
         created_at_ms: now,
         updated_at_ms: now,
         last_login_at_ms: None,
-        data_root: String::new(),
-        disabled_at_ms: None,
     };
-    if let Err(error) = control.insert_account(&account).await {
-        return control_failure(&error);
+    if let Err(e) = state
+        .auth
+        .control
+        .insert_account_audited(
+            &account,
+            Some(&context.account_id),
+            peer.map(|p| p.ip().to_string()).as_deref(),
+        )
+        .await
+    {
+        return control_failure(&e);
     }
-    // The account's data root exists before the account can sign in.
-    if let Some(registry) = state.auth.accounts.as_ref() {
-        match registry.paths(&account.id) {
-            Ok(paths) => {
-                if let Err(error) = paths.ensure() {
-                    tracing::error!(error = %error, "the account directory could not be created");
-                }
-            }
-            Err(error) => {
-                tracing::error!(error = %error, "the account directory could not be resolved");
-            }
-        }
+    if let Some(registry) = state.auth.accounts.as_ref()
+        && let Ok(paths) = registry.paths(&account.id)
+        && let Err(e) = paths.ensure()
+    {
+        tracing::error!(error=%e,"account directory could not be created");
     }
     (
         StatusCode::CREATED,
@@ -146,70 +139,61 @@ pub async fn create_account(
         .into_response()
 }
 
-/// `PATCH /api/v1/admin/accounts/{id}`
 pub async fn update_account(
     state: AppState,
     Extension(context): Extension<auth::AccountContext>,
+    auth::PeerAddr(peer): auth::PeerAddr,
     AxumPath(account_id): AxumPath<String>,
     Json(payload): Json<client_dto::UpdateAccountRequest>,
 ) -> Response {
-    if let Some(denied) = refuse_non_admin(&context) {
-        return denied;
+    if let Some(r) = refuse_permission(&context, "accounts.write") {
+        return r;
     }
     let control = &state.auth.control;
-    let mut account = match control.account_by_id(&account_id).await {
-        Ok(Some(account)) => account,
-        Ok(None) => {
-            return api_error(
-                StatusCode::NOT_FOUND,
-                "account_not_found",
-                "That account does not exist.",
-            );
-        }
-        Err(error) => return control_failure(&error),
+    let existing = match control.account_by_id(&account_id).await {
+        Ok(Some(a)) => a,
+        Ok(None) => return not_found("account_not_found", "That account does not exist."),
+        Err(e) => return control_failure(&e),
     };
+    if let Some(ref role) = payload.role {
+        let roles = match control.list_roles().await {
+            Ok(v) => v,
+            Err(e) => return control_failure(&e),
+        };
+        if !roles.iter().any(|r| r.name == *role) {
+            return bad_request("invalid_role", "The selected role does not exist.");
+        }
+    }
+    if let Some(ref requested) = payload.state
+        && !ACCOUNT_STATES.contains(&requested.as_str())
+    {
+        return bad_request("invalid_state", "The state must be active or disabled.");
+    }
+    if let Some(ref password) = payload.password
+        && let Err(reason) = auth::validate_new_password(password)
+    {
+        return bad_request("weak_password", &reason);
+    }
     let now = eggui_control::now_ms();
-    if let Some(role) = payload.role.clone() {
-        if !BUILTIN_ROLES.contains(&role.as_str()) {
-            return bad_request("invalid_role", "The role must be admin or user.");
+    let source = peer.map(|p| p.ip().to_string());
+    if payload.role.is_some() || payload.state.is_some() {
+        let outcome = control
+            .update_account_audited(
+                &account_id,
+                payload.role.as_deref(),
+                payload.state.as_deref(),
+                Some(&context.account_id),
+                source.as_deref(),
+                now,
+            )
+            .await;
+        if let Err(e) = outcome {
+            return control_failure(&e);
         }
-        if let Err(error) = control.set_role(&account_id, &role, now).await {
-            return control_failure(&error);
-        }
-        account.role = role;
     }
-    if let Some(requested) = payload.state.clone() {
-        if !ACCOUNT_STATES.contains(&requested.as_str()) {
-            return bad_request("invalid_state", "The state must be active or disabled.");
-        }
-        if let Err(error) = control.set_state(&account_id, &requested, now).await {
-            return control_failure(&error);
-        }
-        if requested == "disabled" {
-            // A disabled account keeps its transcript and loses its sessions.
-            if let Err(error) = control.revoke_account_sessions(&account_id, now).await {
-                return control_failure(&error);
-            }
-            // The runtime is closed so the account holds no file handles while
-            // it is disabled. A pinned runtime stays open until its run ends.
-            if let Some(registry) = state.auth.accounts.as_ref()
-                && let Err(error) = registry.close(&account_id).await
-            {
-                tracing::warn!(
-                    account_id = %account_id,
-                    error = %error,
-                    "the disabled account runtime could not be closed"
-                );
-            }
-        }
-        account.state = requested;
-    }
-    if let Some(password) = payload.password.clone() {
-        if let Err(reason) = auth::validate_new_password(&password) {
-            return bad_request("weak_password", &reason);
-        }
-        let hash = match eggui_control::password::hash_password(&password) {
-            Ok(hash) => hash,
+    if let Some(password) = payload.password.as_deref() {
+        let hash = match eggui_control::password::hash_password(password) {
+            Ok(v) => v,
             Err(_) => {
                 return api_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -218,73 +202,584 @@ pub async fn update_account(
                 );
             }
         };
-        if let Err(error) = control.set_password(&account_id, &hash, true, now).await {
-            return control_failure(&error);
+        if let Err(e) = control
+            .reset_password_audited(
+                &account_id,
+                &hash,
+                Some(&context.account_id),
+                source.as_deref(),
+                now,
+            )
+            .await
+        {
+            return control_failure(&e);
         }
-        // A reset revokes the sessions: the old cookies stop working.
-        if let Err(error) = control.revoke_account_sessions(&account_id, now).await {
-            return control_failure(&error);
-        }
-        account.must_change_password = true;
     }
+    if payload.state.as_deref() == Some("disabled") {
+        if let Err(e) = control
+            .revoke_account_sessions_audited(
+                &account_id,
+                Some(&context.account_id),
+                source.as_deref(),
+                now,
+            )
+            .await
+        {
+            return control_failure(&e);
+        }
+        if let Some(registry) = state.auth.accounts.as_ref()
+            && let Err(e) = registry.close(&account_id).await
+        {
+            tracing::warn!(account_id=%account_id,error=%e,"disabled account runtime could not be closed");
+        }
+    }
+    let account = match control.account_by_id(&account_id).await {
+        Ok(Some(a)) => a,
+        Ok(None) => return not_found("account_not_found", "That account does not exist."),
+        Err(e) => return control_failure(&e),
+    };
+    let _ = existing;
     Json(client_dto::AdminAccountResponse {
         account: account_dto(&account, state.account_runtime_open(&account.id)),
     })
     .into_response()
 }
 
-/// The account as the administrator sees it. The password hash, the session
-/// tokens and the data root never appear in a response.
-fn account_dto(account: &Account, open_runtime: bool) -> client_dto::AdminAccount {
+pub async fn list_roles(
+    state: AppState,
+    Extension(context): Extension<auth::AccountContext>,
+) -> Response {
+    if let Some(r) = refuse_permission(&context, "roles.read") {
+        return r;
+    }
+    match state.auth.control.list_roles().await {
+        Ok(roles) => (
+            StatusCode::OK,
+            Json(client_dto::AdminRoleList {
+                roles: roles.iter().map(role_dto).collect(),
+            }),
+        )
+            .into_response(),
+        Err(e) => control_failure(&e),
+    }
+}
+pub async fn create_role(
+    state: AppState,
+    Extension(context): Extension<auth::AccountContext>,
+    auth::PeerAddr(peer): auth::PeerAddr,
+    Json(payload): Json<client_dto::CreateRoleRequest>,
+) -> Response {
+    if let Some(r) = refuse_permission(&context, "roles.write") {
+        return r;
+    }
+    if let Some(e) = validate_permission_names(&payload.permissions) {
+        return e;
+    }
+    let roles = match state.auth.control.list_roles().await {
+        Ok(v) => v,
+        Err(e) => return control_failure(&e),
+    };
+    if roles.iter().any(|r| r.name == payload.name) {
+        return bad_request("role_name_taken", "A role with that name already exists.");
+    }
+    let now = eggui_control::now_ms();
+    let role = Role {
+        id: Uuid::new_v4().to_string(),
+        name: payload.name,
+        permissions: payload.permissions,
+        builtin: false,
+        created_at_ms: now,
+        updated_at_ms: now,
+        member_count: 0,
+    };
+    if let Err(e) = state
+        .auth
+        .control
+        .create_role(
+            role.clone(),
+            Some(&context.account_id),
+            peer.map(|p| p.ip().to_string()).as_deref(),
+        )
+        .await
+    {
+        return control_failure(&e);
+    }
+    (
+        StatusCode::CREATED,
+        Json(client_dto::AdminRoleResponse {
+            role: role_dto(&role),
+        }),
+    )
+        .into_response()
+}
+pub async fn update_role(
+    state: AppState,
+    Extension(context): Extension<auth::AccountContext>,
+    auth::PeerAddr(peer): auth::PeerAddr,
+    AxumPath(id): AxumPath<String>,
+    Json(payload): Json<client_dto::UpdateRoleRequest>,
+) -> Response {
+    if let Some(r) = refuse_permission(&context, "roles.write") {
+        return r;
+    }
+    if let Some(e) = validate_permission_names(&payload.permissions) {
+        return e;
+    }
+    let now = eggui_control::now_ms();
+    match state
+        .auth
+        .control
+        .update_role(
+            &id,
+            &payload.name,
+            payload.permissions,
+            payload.updated_at_ms,
+            now,
+            Some(&context.account_id),
+            peer.map(|p| p.ip().to_string()).as_deref(),
+        )
+        .await
+    {
+        Ok(()) => match state.auth.control.list_roles().await {
+            Ok(roles) => match roles.iter().find(|r| r.id == id) {
+                Some(role) => Json(client_dto::AdminRoleResponse {
+                    role: role_dto(role),
+                })
+                .into_response(),
+                None => not_found("role_not_found", "That role does not exist."),
+            },
+            Err(e) => control_failure(&e),
+        },
+        Err(e) => control_failure(&e),
+    }
+}
+pub async fn delete_role(
+    state: AppState,
+    Extension(context): Extension<auth::AccountContext>,
+    auth::PeerAddr(peer): auth::PeerAddr,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Some(r) = refuse_permission(&context, "roles.write") {
+        return r;
+    }
+    match state
+        .auth
+        .control
+        .delete_role(
+            &id,
+            Some(&context.account_id),
+            peer.map(|p| p.ip().to_string()).as_deref(),
+            eggui_control::now_ms(),
+        )
+        .await
+    {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(client_dto::AdminRevokeResponse {
+                revoked: true,
+                revoked_count: 0,
+            }),
+        )
+            .into_response(),
+        Err(e) => control_failure(&e),
+    }
+}
+
+pub async fn list_sessions(
+    state: AppState,
+    Extension(context): Extension<auth::AccountContext>,
+) -> Response {
+    if let Some(r) = refuse_permission(&context, "sessions.read") {
+        return r;
+    }
+    let sessions = match state.auth.control.list_live_sessions().await {
+        Ok(v) => v,
+        Err(e) => return control_failure(&e),
+    };
+    let accounts = match state.auth.control.list_accounts().await {
+        Ok(v) => v,
+        Err(e) => return control_failure(&e),
+    };
+    let names: HashMap<String, String> = accounts.into_iter().map(|a| (a.id, a.username)).collect();
+    let sessions = sessions
+        .into_iter()
+        .filter_map(|s| {
+            Some(client_dto::AdminSession {
+                id: s.id.clone(),
+                account_id: s.account_id.clone(),
+                username: names.get(&s.account_id)?.clone(),
+                current: s.id == context.session_id,
+                created_at_ms: s.created_at_ms,
+                last_seen_at_ms: s.last_seen_at_ms,
+                expires_at_ms: s.expires_at_ms,
+                user_agent: s.user_agent,
+                source_addr: s.source_addr,
+            })
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        Json(client_dto::AdminSessionList { sessions }),
+    )
+        .into_response()
+}
+pub async fn revoke_session(
+    state: AppState,
+    Extension(context): Extension<auth::AccountContext>,
+    auth::PeerAddr(peer): auth::PeerAddr,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Some(r) = refuse_permission(&context, "sessions.revoke") {
+        return r;
+    }
+    match state
+        .auth
+        .control
+        .revoke_session_audited(
+            &id,
+            Some(&context.account_id),
+            peer.map(|p| p.ip().to_string()).as_deref(),
+            eggui_control::now_ms(),
+        )
+        .await
+    {
+        Ok(revoked) => (
+            StatusCode::OK,
+            Json(client_dto::AdminRevokeResponse {
+                revoked,
+                revoked_count: usize::from(revoked),
+            }),
+        )
+            .into_response(),
+        Err(e) => control_failure(&e),
+    }
+}
+pub async fn revoke_account_sessions(
+    state: AppState,
+    Extension(context): Extension<auth::AccountContext>,
+    auth::PeerAddr(peer): auth::PeerAddr,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Some(r) = refuse_permission(&context, "sessions.revoke") {
+        return r;
+    }
+    match state
+        .auth
+        .control
+        .revoke_account_sessions_audited(
+            &id,
+            Some(&context.account_id),
+            peer.map(|p| p.ip().to_string()).as_deref(),
+            eggui_control::now_ms(),
+        )
+        .await
+    {
+        Ok(n) => (
+            StatusCode::OK,
+            Json(client_dto::AdminRevokeResponse {
+                revoked: n > 0,
+                revoked_count: n as usize,
+            }),
+        )
+            .into_response(),
+        Err(e) => control_failure(&e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AuditQuery {
+    pub action: Option<String>,
+    pub actor: Option<String>,
+    pub since: Option<i64>,
+    pub limit: Option<usize>,
+}
+pub async fn list_audit(
+    state: AppState,
+    Extension(context): Extension<auth::AccountContext>,
+    Query(q): Query<AuditQuery>,
+) -> Response {
+    if let Some(r) = refuse_permission(&context, "audit.read") {
+        return r;
+    }
+    match state
+        .auth
+        .control
+        .list_audit(
+            q.action,
+            q.actor,
+            q.since,
+            q.limit.unwrap_or(100).clamp(1, 500),
+        )
+        .await
+    {
+        Ok(rows) => {
+            let rows = rows
+                .into_iter()
+                .map(|e| client_dto::AdminAuditRow {
+                    id: e.id,
+                    actor_account_id: e.actor_account_id,
+                    action: e.action,
+                    target: e.target,
+                    result: e.result,
+                    detail_json: e.detail_json,
+                    source_addr: e.source_addr,
+                    created_at_ms: e.created_at_ms,
+                })
+                .collect();
+            (StatusCode::OK, Json(client_dto::AdminAuditList { rows })).into_response()
+        }
+        Err(e) => control_failure(&e),
+    }
+}
+
+pub async fn get_server(
+    state: AppState,
+    Extension(context): Extension<auth::AccountContext>,
+) -> Response {
+    if let Some(r) = refuse_permission(&context, "server.read") {
+        return r;
+    }
+    let public_url = match state.auth.control.server_setting("public_url").await {
+        Ok(v) => v,
+        Err(e) => return control_failure(&e),
+    };
+    let registration_policy = match state
+        .auth
+        .control
+        .server_setting("registration_policy")
+        .await
+    {
+        Ok(v) => v.unwrap_or_else(|| "closed".into()),
+        Err(e) => return control_failure(&e),
+    };
+    (
+        StatusCode::OK,
+        Json(client_dto::AdminServerSettings {
+            public_url,
+            registration_policy,
+            control_schema_version: eggui_control::CONTROL_SCHEMA_VERSION,
+        }),
+    )
+        .into_response()
+}
+pub async fn patch_server(
+    state: AppState,
+    Extension(context): Extension<auth::AccountContext>,
+    auth::PeerAddr(peer): auth::PeerAddr,
+    Json(q): Json<client_dto::UpdateAdminServerSettingsRequest>,
+) -> Response {
+    if let Some(r) = refuse_permission(&context, "server.manage") {
+        return r;
+    }
+    if q.public_url.is_none() && q.registration_policy.is_none() {
+        return bad_request("empty_update", "At least one server setting is required.");
+    }
+    if q.public_url.as_ref().is_some_and(|v| {
+        v.len() > 2048 || (!v.is_empty() && !v.starts_with("https://") && !v.starts_with("http://"))
+    }) {
+        return bad_request(
+            "invalid_public_url",
+            "The public URL must be an HTTP(S) URL under 2048 bytes.",
+        );
+    }
+    if q.registration_policy
+        .as_deref()
+        .is_some_and(|v| !matches!(v, "closed" | "invite_only" | "open"))
+    {
+        return bad_request(
+            "invalid_registration_policy",
+            "Registration policy must be closed, invite_only or open.",
+        );
+    }
+    let source = peer.map(|p| p.ip().to_string());
+    let now = eggui_control::now_ms();
+    for (key, value) in [
+        ("public_url", q.public_url),
+        ("registration_policy", q.registration_policy),
+    ] {
+        if let Some(value) = value {
+            let outcome = state
+                .auth
+                .control
+                .set_server_setting_audited(
+                    key,
+                    &value,
+                    Some(&context.account_id),
+                    source.as_deref(),
+                    now,
+                )
+                .await;
+            if let Err(e) = outcome {
+                return control_failure(&e);
+            }
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(client_dto::AdminRevokeResponse {
+            revoked: true,
+            revoked_count: 0,
+        }),
+    )
+        .into_response()
+}
+
+fn validate_permission_names(values: &[String]) -> Option<Response> {
+    for value in values {
+        if value.parse::<crate::permissions::Permission>().is_err() {
+            return Some(bad_request(
+                "unknown_permission",
+                "The role contains an unknown permission.",
+            ));
+        }
+    }
+    None
+}
+fn role_dto(role: &Role) -> client_dto::AdminRole {
+    client_dto::AdminRole {
+        id: role.id.clone(),
+        name: role.name.clone(),
+        builtin: role.builtin,
+        permissions: role.permissions.clone(),
+        member_count: role.member_count,
+        created_at_ms: role.created_at_ms,
+        updated_at_ms: role.updated_at_ms,
+    }
+}
+fn account_dto(a: &Account, open_runtime: bool) -> client_dto::AdminAccount {
     client_dto::AdminAccount {
-        id: account.id.clone(),
-        username: account.username.clone(),
-        display_name: account.display_name.clone(),
-        role: account.role.clone(),
-        state: account.state.clone(),
-        must_change_password: account.must_change_password,
-        created_at_ms: account.created_at_ms,
-        last_login_at_ms: account.last_login_at_ms,
-        disabled_at_ms: account.disabled_at_ms,
+        id: a.id.clone(),
+        username: a.username.clone(),
+        display_name: a.display_name.clone(),
+        role: a.role.clone(),
+        state: a.state.clone(),
+        must_change_password: a.must_change_password,
+        created_at_ms: a.created_at_ms,
+        last_login_at_ms: a.last_login_at_ms,
+        disabled_at_ms: a.disabled_at_ms,
         open_runtime,
     }
 }
-
-/// Only an administrator may use the provisioning routes.
-fn refuse_non_admin(context: &auth::AccountContext) -> Option<Response> {
-    if context.is_admin() {
-        return None;
+fn refuse_permission(context: &auth::AccountContext, permission: &str) -> Option<Response> {
+    if context.has_permission(permission) {
+        None
+    } else {
+        Some(api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "This action is not permitted for the current role.",
+        ))
     }
-    Some(api_error(
-        StatusCode::FORBIDDEN,
-        "forbidden",
-        "This action needs the administrator role.",
-    ))
 }
-
-/// A username stays a plain token: it is a directory-safe identity and it
-/// appears in a session row.
 fn valid_username(username: &str) -> bool {
-    let length = username.chars().count();
-    if !(3..=32).contains(&length) {
-        return false;
-    }
-    username
-        .chars()
-        .all(|character| character.is_ascii_alphanumeric() || "._-".contains(character))
+    let n = username.chars().count();
+    (3..=32).contains(&n)
+        && username
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
-
-/// A refusal with a code the web client can render.
 fn bad_request(code: &str, message: &str) -> Response {
     api_error(StatusCode::BAD_REQUEST, code, message)
 }
-
-/// The control plane could not answer.
+fn not_found(code: &str, message: &str) -> Response {
+    api_error(StatusCode::NOT_FOUND, code, message)
+}
 fn control_failure(error: &eggui_control::ControlError) -> Response {
-    tracing::error!(error = %error, "the control plane could not answer");
-    api_error(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "control_plane_error",
-        "The control plane could not answer.",
-    )
+    let (status, code, message) = match error.0.as_str() {
+        "unknown_permission" => (
+            StatusCode::BAD_REQUEST,
+            "unknown_permission",
+            "The role contains an unknown permission.",
+        ),
+        "invalid_role_name" => (
+            StatusCode::BAD_REQUEST,
+            "invalid_role_name",
+            "The role name is invalid.",
+        ),
+        "conflict" => (
+            StatusCode::CONFLICT,
+            "conflict",
+            "The role changed since it was loaded; reload and retry.",
+        ),
+        "last_admin" => (
+            StatusCode::CONFLICT,
+            "last_enabled_admin",
+            "The last enabled administrator cannot be changed.",
+        ),
+        "role_has_members" => (
+            StatusCode::CONFLICT,
+            "role_has_members",
+            "A role with members cannot be deleted.",
+        ),
+        "builtin_role_immutable" => (
+            StatusCode::CONFLICT,
+            "builtin_role_immutable",
+            "Builtin roles cannot be changed or deleted.",
+        ),
+        "role_not_found" => (
+            StatusCode::NOT_FOUND,
+            "role_not_found",
+            "That role does not exist.",
+        ),
+        "account_not_found" => (
+            StatusCode::NOT_FOUND,
+            "account_not_found",
+            "That account does not exist.",
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "control_plane_error",
+            "The control plane could not answer.",
+        ),
+    };
+    if status.is_server_error() {
+        tracing::error!(error=%error,"control plane operation failed");
+    }
+    api_error(status, code, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admin_account_and_session_projections_hide_authentication_storage() {
+        let account = Account {
+            id: "account-1".into(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            password_hash: "secret-password-hash".into(),
+            role: "admin".into(),
+            role_id: "admin".into(),
+            state: "active".into(),
+            data_root: "/private/account-root".into(),
+            disabled_at_ms: None,
+            must_change_password: false,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            last_login_at_ms: None,
+        };
+        let account_json = serde_json::to_value(account_dto(&account, false)).unwrap();
+        for field in ["password_hash", "role_id", "data_root"] {
+            assert!(
+                account_json.get(field).is_none(),
+                "account projection exposed {field}"
+            );
+        }
+
+        let session = client_dto::AdminSession {
+            id: "session-1".into(),
+            account_id: "account-1".into(),
+            username: "alice".into(),
+            current: false,
+            created_at_ms: 1,
+            last_seen_at_ms: 1,
+            expires_at_ms: 2,
+            user_agent: None,
+            source_addr: None,
+        };
+        let session_json = serde_json::to_value(session).unwrap();
+        assert!(session_json.get("token").is_none());
+        assert!(session_json.get("token_hash").is_none());
+    }
 }

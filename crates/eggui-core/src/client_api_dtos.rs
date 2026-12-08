@@ -4617,6 +4617,8 @@ pub struct AuthAccount {
     pub username: String,
     pub display_name: String,
     pub role: String,
+    /// Effective permissions of this account's role, resolved from the control plane.
+    pub permissions: Vec<String>,
     pub must_change_password: bool,
 }
 
@@ -4813,4 +4815,94 @@ pub struct UpdateAccountRequest {
     pub role: Option<String>,
     pub state: Option<String>,
     pub password: Option<String>,
+}
+
+/// H003: a control-plane role and its effective membership.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdminRole {
+    pub id: String,
+    pub name: String,
+    pub builtin: bool,
+    pub permissions: Vec<String>,
+    pub member_count: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdminRoleList {
+    pub roles: Vec<AdminRole>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdminRoleResponse {
+    pub role: AdminRole,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CreateRoleRequest {
+    pub name: String,
+    pub permissions: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UpdateRoleRequest {
+    pub name: String,
+    pub permissions: Vec<String>,
+    pub updated_at_ms: i64,
+}
+
+/// H003: safe session metadata; no token or token hash is exposed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdminSession {
+    pub id: String,
+    pub account_id: String,
+    pub username: String,
+    pub current: bool,
+    pub created_at_ms: i64,
+    pub last_seen_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub user_agent: Option<String>,
+    pub source_addr: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdminSessionList {
+    pub sessions: Vec<AdminSession>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdminAuditRow {
+    pub id: String,
+    pub actor_account_id: Option<String>,
+    pub action: String,
+    pub target: Option<String>,
+    pub result: String,
+    pub detail_json: Option<String>,
+    pub source_addr: Option<String>,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdminAuditList {
+    pub rows: Vec<AdminAuditRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdminServerSettings {
+    pub public_url: Option<String>,
+    pub registration_policy: String,
+    pub control_schema_version: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UpdateAdminServerSettingsRequest {
+    pub public_url: Option<String>,
+    pub registration_policy: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdminRevokeResponse {
+    pub revoked: bool,
+    pub revoked_count: usize,
 }

@@ -303,6 +303,19 @@ pub struct ClientApiTypeCatalog {
     pub admin_account_response: crate::client_api_dtos::AdminAccountResponse,
     pub create_account_request: crate::client_api_dtos::CreateAccountRequest,
     pub update_account_request: crate::client_api_dtos::UpdateAccountRequest,
+    pub admin_role: crate::client_api_dtos::AdminRole,
+    pub admin_role_list: crate::client_api_dtos::AdminRoleList,
+    pub admin_role_response: crate::client_api_dtos::AdminRoleResponse,
+    pub create_role_request: crate::client_api_dtos::CreateRoleRequest,
+    pub update_role_request: crate::client_api_dtos::UpdateRoleRequest,
+    pub admin_session: crate::client_api_dtos::AdminSession,
+    pub admin_session_list: crate::client_api_dtos::AdminSessionList,
+    pub admin_audit_row: crate::client_api_dtos::AdminAuditRow,
+    pub admin_audit_list: crate::client_api_dtos::AdminAuditList,
+    pub admin_server_settings: crate::client_api_dtos::AdminServerSettings,
+    pub update_admin_server_settings_request:
+        crate::client_api_dtos::UpdateAdminServerSettingsRequest,
+    pub admin_revoke_response: crate::client_api_dtos::AdminRevokeResponse,
     pub pet_record: crate::client_api_dtos::PetRecord,
     pub conversation_summary: crate::ConversationSummary,
     pub conversation_list_entry: crate::ConversationListEntry,
@@ -515,7 +528,7 @@ mod tests {
         // to be regenerated with it.
         assert_eq!(
             aliases.len(),
-            237,
+            239,
             "update the API DTO inventory when api.ts changes (the list now holds {} aliases)",
             aliases.len()
         );

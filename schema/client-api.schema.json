@@ -140,6 +140,246 @@
       ],
       "type": "object"
     },
+    "AdminAuditList": {
+      "properties": {
+        "rows": {
+          "items": {
+            "$ref": "#/$defs/AdminAuditRow"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "rows"
+      ],
+      "type": "object"
+    },
+    "AdminAuditRow": {
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "actor_account_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "created_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "detail_json": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "result": {
+          "type": "string"
+        },
+        "source_addr": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "actor_account_id",
+        "action",
+        "target",
+        "result",
+        "detail_json",
+        "source_addr",
+        "created_at_ms"
+      ],
+      "type": "object"
+    },
+    "AdminRevokeResponse": {
+      "properties": {
+        "revoked": {
+          "type": "boolean"
+        },
+        "revoked_count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "revoked",
+        "revoked_count"
+      ],
+      "type": "object"
+    },
+    "AdminRole": {
+      "description": "H003: a control-plane role and its effective membership.",
+      "properties": {
+        "builtin": {
+          "type": "boolean"
+        },
+        "created_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "member_count": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "permissions": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "updated_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "builtin",
+        "permissions",
+        "member_count",
+        "created_at_ms",
+        "updated_at_ms"
+      ],
+      "type": "object"
+    },
+    "AdminRoleList": {
+      "properties": {
+        "roles": {
+          "items": {
+            "$ref": "#/$defs/AdminRole"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "roles"
+      ],
+      "type": "object"
+    },
+    "AdminRoleResponse": {
+      "properties": {
+        "role": {
+          "$ref": "#/$defs/AdminRole"
+        }
+      },
+      "required": [
+        "role"
+      ],
+      "type": "object"
+    },
+    "AdminServerSettings": {
+      "properties": {
+        "control_schema_version": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "public_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "registration_policy": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "public_url",
+        "registration_policy",
+        "control_schema_version"
+      ],
+      "type": "object"
+    },
+    "AdminSession": {
+      "description": "H003: safe session metadata; no token or token hash is exposed.",
+      "properties": {
+        "account_id": {
+          "type": "string"
+        },
+        "created_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "current": {
+          "type": "boolean"
+        },
+        "expires_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "last_seen_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "source_addr": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "user_agent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "username": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "account_id",
+        "username",
+        "current",
+        "created_at_ms",
+        "last_seen_at_ms",
+        "expires_at_ms",
+        "user_agent",
+        "source_addr"
+      ],
+      "type": "object"
+    },
+    "AdminSessionList": {
+      "properties": {
+        "sessions": {
+          "items": {
+            "$ref": "#/$defs/AdminSession"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "sessions"
+      ],
+      "type": "object"
+    },
     "AgentActivityEntry": {
       "properties": {
         "at_ms": {
@@ -3441,6 +3681,13 @@
         "must_change_password": {
           "type": "boolean"
         },
+        "permissions": {
+          "description": "Effective permissions of this account's role, resolved from the control plane.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "role": {
           "type": "string"
         },
@@ -3453,6 +3700,7 @@
         "username",
         "display_name",
         "role",
+        "permissions",
         "must_change_password"
       ],
       "type": "object"
@@ -7480,6 +7728,24 @@
       },
       "required": [
         "title"
+      ],
+      "type": "object"
+    },
+    "CreateRoleRequest": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "permissions": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "permissions"
       ],
       "type": "object"
     },
@@ -15062,6 +15328,27 @@
       ],
       "type": "object"
     },
+    "UpdateAdminServerSettingsRequest": {
+      "properties": {
+        "public_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "registration_policy": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "public_url",
+        "registration_policy"
+      ],
+      "type": "object"
+    },
     "UpdateAgentNote": {
       "properties": {
         "actor_agent_id": {
@@ -15147,6 +15434,29 @@
       "required": [
         "parent_id",
         "expected_revision"
+      ],
+      "type": "object"
+    },
+    "UpdateRoleRequest": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "permissions": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "updated_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "permissions",
+        "updated_at_ms"
       ],
       "type": "object"
     },
@@ -15533,6 +15843,33 @@
     "admin_account_response": {
       "$ref": "#/$defs/AdminAccountResponse"
     },
+    "admin_audit_list": {
+      "$ref": "#/$defs/AdminAuditList"
+    },
+    "admin_audit_row": {
+      "$ref": "#/$defs/AdminAuditRow"
+    },
+    "admin_revoke_response": {
+      "$ref": "#/$defs/AdminRevokeResponse"
+    },
+    "admin_role": {
+      "$ref": "#/$defs/AdminRole"
+    },
+    "admin_role_list": {
+      "$ref": "#/$defs/AdminRoleList"
+    },
+    "admin_role_response": {
+      "$ref": "#/$defs/AdminRoleResponse"
+    },
+    "admin_server_settings": {
+      "$ref": "#/$defs/AdminServerSettings"
+    },
+    "admin_session": {
+      "$ref": "#/$defs/AdminSession"
+    },
+    "admin_session_list": {
+      "$ref": "#/$defs/AdminSessionList"
+    },
     "agent_activity_entry": {
       "$ref": "#/$defs/AgentActivityEntry"
     },
@@ -15898,6 +16235,9 @@
     },
     "create_page_input": {
       "$ref": "#/$defs/CreatePageInput"
+    },
+    "create_role_request": {
+      "$ref": "#/$defs/CreateRoleRequest"
     },
     "cut_decision_request": {
       "$ref": "#/$defs/CutDecisionRequest"
@@ -16391,6 +16731,9 @@
     "update_account_request": {
       "$ref": "#/$defs/UpdateAccountRequest"
     },
+    "update_admin_server_settings_request": {
+      "$ref": "#/$defs/UpdateAdminServerSettingsRequest"
+    },
     "update_agent_note": {
       "$ref": "#/$defs/UpdateAgentNote"
     },
@@ -16399,6 +16742,9 @@
     },
     "update_page_input": {
       "$ref": "#/$defs/UpdatePageInput"
+    },
+    "update_role_request": {
+      "$ref": "#/$defs/UpdateRoleRequest"
     },
     "web_evidence": {
       "$ref": "#/$defs/WebEvidence"
@@ -16719,6 +17065,18 @@
     "admin_account_response",
     "create_account_request",
     "update_account_request",
+    "admin_role",
+    "admin_role_list",
+    "admin_role_response",
+    "create_role_request",
+    "update_role_request",
+    "admin_session",
+    "admin_session_list",
+    "admin_audit_row",
+    "admin_audit_list",
+    "admin_server_settings",
+    "update_admin_server_settings_request",
+    "admin_revoke_response",
     "pet_record",
     "conversation_summary",
     "conversation_list_entry",

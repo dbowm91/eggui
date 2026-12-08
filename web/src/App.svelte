@@ -24,8 +24,8 @@
   import ConfirmDialog from './lib/components/ui/ConfirmDialog.svelte';
   import ToastRegion from './lib/components/ui/ToastRegion.svelte';
   import { AlertCircle } from '@lucide/svelte';
-  // H002: the administrator console.
-  import AdminUsers from './lib/components/admin/AdminUsers.svelte';
+  // H003: the routed administrator console.
+  import AdminConsole from './lib/components/admin/AdminConsole.svelte';
   import LoginScreen from './lib/components/auth/LoginScreen.svelte';
   import ForcePasswordChange from './lib/components/auth/ForcePasswordChange.svelte';
 
@@ -131,7 +131,7 @@
       {:else if router.route.name === 'tasks'}
         <WorkItemsPage />
       {:else if router.route.name === 'admin'}
-        <AdminUsers />
+        <AdminConsole />
       {:else if router.route.name === 'agents'}
         <AgentsPage agentId={router.route.agentId} />
       {:else if projectRoute}

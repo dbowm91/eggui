@@ -1,102 +1,59 @@
-import { ApiRequestError } from './api';
-import type { ApiError } from './client-api.generated';
+import { adminRequest } from './admin-api';
+import type {
+  AdminAccount as AdminAccountDto,
+  AdminAccountList,
+  AdminAccountResponse,
+  CreateAccountRequest,
+  UpdateAccountRequest
+} from './client-api.generated';
 
-export type AdminAccountRole = 'admin' | 'user';
-export type AdminAccountState = 'active' | 'disabled';
+export type AdminAccount = AdminAccountDto;
+export type AdminAccountRole = string;
+export type AdminAccountState = string;
+export type CreateAdminAccountInput = CreateAccountRequest;
+export type PatchAdminAccountInput = UpdateAccountRequest;
+export type AdminAccountsResponse = AdminAccountList;
 
-/**
- * H002 admin-account DTOs are not in the generated client API types yet, so
- * keep their contract types local until the integrator regenerates the schema.
- */
-export interface AdminAccount {
-  id: string;
-  username: string;
-  display_name: string;
-  role: AdminAccountRole;
-  state: AdminAccountState;
-  must_change_password: boolean;
-  created_at_ms: number;
-  last_login_at_ms: number | null;
-  disabled_at_ms: number | null;
-}
-
-export interface CreateAdminAccountInput {
-  username: string;
-  password: string;
-  display_name?: string;
-  role?: AdminAccountRole;
-}
-
-export interface PatchAdminAccountInput {
-  role?: AdminAccountRole;
-  state?: AdminAccountState;
-  password?: string;
-}
-
-export interface AdminAccountsResponse {
-  accounts: AdminAccount[];
-}
-
-export interface AdminAccountResponse {
-  account: AdminAccount;
-}
-
-/** Return all control-plane account fields visible to an administrator. */
+/** Return control-plane account fields only; this endpoint contains no account content. */
 export async function listAdminAccounts(): Promise<AdminAccountsResponse> {
-  return request<AdminAccountsResponse>('/api/v1/admin/accounts');
+  return adminRequest<AdminAccountsResponse>('/api/v1/admin/accounts');
 }
 
-/** Create an account using the H002 admin API request shape. */
 export async function createAdminAccount(input: CreateAdminAccountInput): Promise<AdminAccountResponse> {
-  return request<AdminAccountResponse>('/api/v1/admin/accounts', {
+  return adminRequest<AdminAccountResponse>('/api/v1/admin/accounts', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(input)
   });
 }
 
-/** Update an account's role, state, or password. */
-export async function patchAdminAccount(
-  id: string,
-  input: PatchAdminAccountInput
-): Promise<AdminAccountResponse> {
-  return request<AdminAccountResponse>('/api/v1/admin/accounts/' + encodeURIComponent(id), {
+export async function patchAdminAccount(id: string, input: PatchAdminAccountInput): Promise<AdminAccountResponse> {
+  return adminRequest<AdminAccountResponse>('/api/v1/admin/accounts/' + encodeURIComponent(id), {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(input)
   });
 }
 
+export async function revokeAdminAccountSessions(id: string) {
+  return adminRequest<import('./client-api.generated').AdminRevokeResponse>(
+    '/api/v1/admin/accounts/' + encodeURIComponent(id) + '/sessions',
+    { method: 'DELETE' }
+  );
+}
+
 export function adminAccountRoleLabel(role: AdminAccountRole): string {
-  return role === 'admin' ? 'Admin' : 'User';
+  if (role === 'admin') return 'Admin';
+  if (role === 'user') return 'User';
+  return role;
 }
 
 export function adminAccountStateLabel(state: AdminAccountState): string {
-  return state === 'active' ? 'Active' : 'Disabled';
+  if (state === 'active') return 'Active';
+  if (state === 'disabled') return 'Disabled';
+  return state;
 }
 
 export function canEnableAdminAccount(account: Pick<AdminAccount, 'state'>): boolean {
   return account.state === 'disabled';
-}
-
-async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, {
-    ...init,
-    headers: { Accept: 'application/json', ...init?.headers }
-  });
-  if (!response.ok) throw await apiErrorFromResponse(response);
-  return response.json() as Promise<T>;
-}
-
-async function apiErrorFromResponse(response: Response): Promise<ApiRequestError> {
-  let code = 'request_failed';
-  let message = 'Admin account request failed (' + response.status + ').';
-  try {
-    const error = await response.json() as ApiError;
-    if (error.code) code = error.code;
-    if (error.message) message = error.message;
-  } catch {
-    // Keep the bounded status fallback when the error body is not JSON.
-  }
-  return new ApiRequestError(response.status, code, message);
 }

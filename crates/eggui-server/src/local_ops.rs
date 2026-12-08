@@ -2373,6 +2373,7 @@ mod tests {
                 display_name: id.into(),
                 password_hash: "test-hash".into(),
                 role: "admin".into(),
+                role_id: "admin".into(),
                 state: "active".into(),
                 data_root: String::new(),
                 disabled_at_ms: None,

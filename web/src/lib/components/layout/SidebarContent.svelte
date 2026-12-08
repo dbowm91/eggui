@@ -450,9 +450,8 @@
       >
         <ClipboardList class="icon-sm" aria-hidden="true" /> Work items
       </button>
-      <!-- H002: the administrator console. The server refuses it for a
-           non-administrator, and the row is hidden for one. -->
-      {#if app.session?.account.role === 'admin'}
+      <!-- H003: show administration only when the session has a console read capability. -->
+      {#if app.session?.account.permissions.some(permission => permission === 'accounts.read' || permission === 'server.read')}
         <button
           class="nav-row"
           class:is-current={router.route.name === 'admin'}

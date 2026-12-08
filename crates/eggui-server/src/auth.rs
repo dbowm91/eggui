@@ -6,14 +6,16 @@
 //! resolves the session cookie, decides whether a route may be reached and
 //! owns the four auth routes.
 //!
-//! The default is closed. A route answers without a session only when it is
-//! named in `PUBLIC_PATHS`; every other route needs a live session. While an
+//! The default is closed. A route answers without a session only when the
+//! permission table in `crate::permissions` declares it public; every other
+//! route needs a live session and the permission the table names. While an
 //! account still has to change its password, only the session read, the
 //! password change and the logout stay reachable.
 
 use std::{
     collections::HashMap,
     net::SocketAddr,
+    str::FromStr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -54,43 +56,6 @@ pub const BOOTSTRAP_PASSWORD: &str = "admin";
 /// write the control database on every request.
 const SESSION_TOUCH_INTERVAL_MS: i64 = 60_000;
 
-/// The paths that answer without a session. Everything else is closed by
-/// default, so a new route stays unreachable until it is named here on
-/// purpose.
-const PUBLIC_PATHS: &[&str] = &[
-    "/api/v1/healthz",
-    "/api/v1/auth/login",
-    "/api/v1/auth/logout",
-];
-
-/// The paths that stay reachable while the account still has to change its
-/// password.
-const SESSION_PATHS: &[&str] = &["/api/v1/auth/me", "/api/v1/auth/password"];
-
-/// What a route needs before it answers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AuthPolicy {
-    /// No session is needed.
-    Public,
-    /// A session is needed, and the route stays reachable while the account
-    /// still has to change its password.
-    Session,
-    /// A session is needed and the route is closed until the account has
-    /// changed its password.
-    SessionAfterChange,
-}
-
-/// The policy of one path.
-pub fn policy_for(path: &str) -> AuthPolicy {
-    if PUBLIC_PATHS.contains(&path) {
-        AuthPolicy::Public
-    } else if SESSION_PATHS.contains(&path) {
-        AuthPolicy::Session
-    } else {
-        AuthPolicy::SessionAfterChange
-    }
-}
-
 /// The account the request belongs to. The middleware inserts it into the
 /// request extensions; a handler reads it with `Extension<AccountContext>`.
 // The account fields are the context the later hosting milestones read; H001
@@ -105,12 +70,19 @@ pub struct AccountContext {
     pub must_change_password: bool,
     pub session_id: String,
     pub session_expires_at_ms: i64,
+    /// Permissions resolved from the current control-plane role on this request.
+    pub permissions: Vec<String>,
     /// H002: the account's content runtime. It is resolved from the
     /// session, so no route ever names an account.
     pub runtime: Option<Arc<crate::accounts::AccountRuntime>>,
 }
 
 impl AccountContext {
+    /// Whether this request's current role holds a permission.
+    pub fn has_permission(&self, permission: &str) -> bool {
+        self.permissions.iter().any(|held| held == permission)
+    }
+
     /// Whether the account holds the administrator role.
     #[allow(dead_code)]
     pub fn is_admin(&self) -> bool {
@@ -277,8 +249,15 @@ pub async fn require_session(
         // load before a session exists.
         return next.run(request).await;
     }
-    let policy = policy_for(&path);
-    if policy == AuthPolicy::Public {
+    let method = request.method().as_str().to_owned();
+    let Some(policy) = crate::permissions::policy_for(&method, &path) else {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "This route has no authorization policy.",
+        );
+    };
+    if policy == crate::permissions::Policy::Public {
         return next.run(request).await;
     }
     let Some(raw_token) = read_session_token(request.headers()) else {
@@ -308,10 +287,37 @@ pub async fn require_session(
     if account.state != "active" {
         return account_disabled("This account is disabled.");
     }
-    if policy == AuthPolicy::SessionAfterChange && account.must_change_password {
+    if !matches!(
+        policy,
+        crate::permissions::Policy::Public | crate::permissions::Policy::Session
+    ) && account.must_change_password
+    {
         return password_change_required(
             "The password must be changed before this route can be used.",
         );
+    }
+    let permissions = match state.control.permissions_for_account(&account.id).await {
+        Ok(values) => values,
+        Err(error) => return control_failure(&error),
+    };
+    if let crate::permissions::Policy::Permission(required) = policy {
+        if !permissions
+            .iter()
+            .all(|value| crate::permissions::Permission::from_str(value).is_ok())
+        {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "The account role contains an invalid permission.",
+            );
+        }
+        if !permissions.iter().any(|value| value == required.as_str()) {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "This action is not permitted for the current role.",
+            );
+        }
     }
     // H002: the account's content runtime. A runtime that cannot be opened
     // fails this account only: the other accounts keep serving.
@@ -331,6 +337,7 @@ pub async fn require_session(
         must_change_password: account.must_change_password,
         session_id: session.id.clone(),
         session_expires_at_ms: session.expires_at_ms,
+        permissions,
         runtime,
     });
     next.run(request).await
@@ -373,7 +380,7 @@ pub async fn login(
         return account_disabled("This account is disabled.");
     }
     state.limiter.reset(&username, &source);
-    match issue_session(&state, &account).await {
+    match issue_session(&state, &account, source).await {
         Ok(response) => response,
         Err(error) => control_failure(&error),
     }
@@ -381,19 +388,32 @@ pub async fn login(
 
 /// `POST /api/v1/auth/logout`. It answers even without a live session, so
 /// a client can always drop its cookie.
-pub async fn logout(State(state): State<AuthState>, headers: HeaderMap) -> Response {
+pub async fn logout(
+    State(state): State<AuthState>,
+    PeerAddr(peer): PeerAddr,
+    headers: HeaderMap,
+) -> Response {
     let mut revoked = false;
     if let Some(raw_token) = read_session_token(&headers) {
         let hash = token::hash_session_token(&raw_token);
-        if let Ok(Some(session)) = state.control.session_by_token_hash(&hash).await
-            && session.revoked_at_ms.is_none()
-            && state
+        let session = match state.control.session_by_token_hash(&hash).await {
+            Ok(found) => found,
+            Err(error) => return control_failure(&error),
+        };
+        if let Some(session) = session.filter(|session| session.revoked_at_ms.is_none()) {
+            match state
                 .control
-                .revoke_session(&session.id, eggui_control::now_ms())
+                .logout_session_audited(
+                    &session.id,
+                    Some(&session.account_id),
+                    Some(&source_of(peer)),
+                    eggui_control::now_ms(),
+                )
                 .await
-                .is_ok()
-        {
-            revoked = true;
+            {
+                Ok(value) => revoked = value,
+                Err(error) => return control_failure(&error),
+            }
         }
     }
     let body = client_dto::LogoutResponse { revoked };
@@ -416,7 +436,7 @@ pub async fn me(
     (
         StatusCode::OK,
         Json(client_dto::AuthSession {
-            account: account_dto(&account),
+            account: account_dto(&account, context.permissions.clone()),
             expires_at_ms: context.session_expires_at_ms,
         }),
     )
@@ -455,25 +475,17 @@ pub async fn change_password(
     let now = eggui_control::now_ms();
     if let Err(error) = state
         .control
-        .set_password(&account.id, &hash, false, now)
+        .change_password_audited(&account.id, &hash, Some(&account.id), Some(&source), now)
         .await
     {
         return control_failure(&error);
     }
-    // The change rotates the session token: every session of the account
-    // goes, and the caller receives a new one.
-    if let Err(error) = state
-        .control
-        .revoke_account_sessions(&account.id, now)
-        .await
-    {
-        return control_failure(&error);
-    }
+    // The change rotates the session token: every session of the account goes.
     let updated = Account {
         must_change_password: false,
         ..account
     };
-    match issue_session_with_agent(&state, &updated, user_agent(&headers)).await {
+    match issue_session_with_agent(&state, &updated, user_agent(&headers), Some(source)).await {
         Ok(response) => response,
         Err(error) => control_failure(&error),
     }
@@ -533,6 +545,7 @@ pub async fn bootstrap(control: &ControlStore) -> Result<Bootstrap, ControlError
         display_name: "Administrator".to_owned(),
         password_hash: hash,
         role: "admin".to_owned(),
+        role_id: "admin".to_owned(),
         state: "active".to_owned(),
         must_change_password,
         created_at_ms: now,
@@ -595,8 +608,12 @@ fn user_agent(headers: &HeaderMap) -> Option<String> {
 }
 
 /// Create a session for an account and answer with the session cookie.
-async fn issue_session(state: &AuthState, account: &Account) -> Result<Response, ControlError> {
-    issue_session_with_agent(state, account, None).await
+async fn issue_session(
+    state: &AuthState,
+    account: &Account,
+    source: String,
+) -> Result<Response, ControlError> {
+    issue_session_with_agent(state, account, None, Some(source)).await
 }
 
 /// Create a session for an account and answer with the session cookie.
@@ -604,7 +621,9 @@ async fn issue_session_with_agent(
     state: &AuthState,
     account: &Account,
     agent: Option<String>,
+    source: Option<String>,
 ) -> Result<Response, ControlError> {
+    let permissions = state.control.permissions_for_account(&account.id).await?;
     let now = eggui_control::now_ms();
     let raw_token = token::generate_session_token();
     let session = Session {
@@ -616,9 +635,12 @@ async fn issue_session_with_agent(
         expires_at_ms: now + DEFAULT_SESSION_TTL_MS,
         revoked_at_ms: None,
         user_agent: agent,
-        source_addr: None,
+        source_addr: source.clone(),
     };
-    state.control.insert_session(&session).await?;
+    state
+        .control
+        .insert_session_audited(&session, source.as_deref())
+        .await?;
     // The per-account cap evicts the oldest sessions.
     let live = state.control.active_session_count(&account.id).await?;
     let cap = MAX_SESSIONS_PER_ACCOUNT as i64;
@@ -632,9 +654,8 @@ async fn issue_session_with_agent(
             state.control.revoke_session(&stale.id, now).await?;
         }
     }
-    state.control.touch_last_login(&account.id, now).await?;
     let body = client_dto::AuthSession {
-        account: account_dto(account),
+        account: account_dto(account, permissions),
         expires_at_ms: session.expires_at_ms,
     };
     Ok(set_session_cookie(
@@ -656,12 +677,13 @@ async fn touch_session(state: &AuthState, session: &Session, now: i64) {
 }
 
 /// The account as the client sees it.
-fn account_dto(account: &Account) -> client_dto::AuthAccount {
+fn account_dto(account: &Account, permissions: Vec<String>) -> client_dto::AuthAccount {
     client_dto::AuthAccount {
         id: account.id.clone(),
         username: account.username.clone(),
         display_name: account.display_name.clone(),
         role: account.role.clone(),
+        permissions,
         must_change_password: account.must_change_password,
     }
 }
@@ -894,14 +916,32 @@ mod tests {
 
     #[test]
     fn the_public_paths_are_the_only_ones_without_a_session() {
-        assert_eq!(policy_for("/api/v1/healthz"), AuthPolicy::Public);
-        assert_eq!(policy_for("/api/v1/auth/login"), AuthPolicy::Public);
-        assert_eq!(policy_for("/api/v1/auth/logout"), AuthPolicy::Public);
-        assert_eq!(policy_for("/api/v1/auth/me"), AuthPolicy::Session);
-        assert_eq!(policy_for("/api/v1/auth/password"), AuthPolicy::Session);
+        use crate::permissions::Policy;
         assert_eq!(
-            policy_for("/api/v1/conversations"),
-            AuthPolicy::SessionAfterChange
+            crate::permissions::policy_for("GET", "/api/v1/healthz"),
+            Some(Policy::Public)
+        );
+        assert_eq!(
+            crate::permissions::policy_for("POST", "/api/v1/auth/login"),
+            Some(Policy::Public)
+        );
+        assert_eq!(
+            crate::permissions::policy_for("POST", "/api/v1/auth/logout"),
+            Some(Policy::Public)
+        );
+        // The session read and the password change stay reachable while the
+        // account still has to change its password.
+        assert_eq!(
+            crate::permissions::policy_for("GET", "/api/v1/auth/me"),
+            Some(Policy::Session)
+        );
+        assert_eq!(
+            crate::permissions::policy_for("POST", "/api/v1/auth/password"),
+            Some(Policy::Session)
+        );
+        assert_eq!(
+            crate::permissions::policy_for("GET", "/api/v1/conversations"),
+            Some(Policy::Permission(crate::permissions::Permission::ChatUse))
         );
     }
 
@@ -1184,7 +1224,7 @@ mod tests {
 
     /// The route inventory is the gate: every route the server publishes
     /// answers `unauthenticated` without a session, and the only routes
-    /// that do not are the ones named in `PUBLIC_PATHS`.
+    /// that do not are the ones the permission table declares public.
     #[tokio::test]
     async fn every_route_without_a_session_is_closed() {
         let directory = tempfile::tempdir().unwrap();
@@ -1202,9 +1242,13 @@ mod tests {
         let router = crate::app(state);
         let routes = crate::client_api_contract::production_routes();
         let mut closed = 0usize;
+        let mut public = 0usize;
         for (method, path) in &routes {
             let path = path.as_str();
-            if PUBLIC_PATHS.contains(&path) {
+            if crate::permissions::policy_for(method.as_str(), path)
+                == Some(crate::permissions::Policy::Public)
+            {
+                public += 1;
                 continue;
             }
             let request = Request::builder()
@@ -1224,7 +1268,7 @@ mod tests {
             assert_eq!(body["code"], "unauthenticated", "{method} {path}");
             closed += 1;
         }
-        assert_eq!(closed, routes.len() - PUBLIC_PATHS.len());
+        assert_eq!(closed, routes.len() - public);
     }
 
     /// The public routes answer without a session, and the login route never
@@ -1282,5 +1326,168 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn revoking_a_named_session_takes_effect_on_the_next_request() {
+        let (state, store, _directory) = state().await;
+        bootstrap(&store).await.unwrap();
+        let router = router(state);
+        let login = login_call(&router, BOOTSTRAP_USERNAME, BOOTSTRAP_PASSWORD).await;
+        let raw_token = session_cookie_of(&login).expect("the login sets the session cookie");
+        let token_hash = token::hash_session_token(&raw_token);
+        let session = store
+            .session_by_token_hash(&token_hash)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .revoke_session_audited(
+                &session.id,
+                Some(&session.account_id),
+                Some("127.0.0.1"),
+                eggui_control::now_ms(),
+            )
+            .await
+            .unwrap();
+        let response = router
+            .clone()
+            .oneshot(request(
+                "GET",
+                "/api/v1/auth/me",
+                None,
+                Some(&format!("{SESSION_COOKIE}={raw_token}")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(body_json(response).await["code"], "unauthenticated");
+    }
+
+    #[tokio::test]
+    async fn auth_sessions_report_role_permissions_without_secrets() {
+        let (state, store, _directory) = state().await;
+        bootstrap(&store).await.unwrap();
+        let router = router(state);
+
+        let admin_login = login_call(&router, BOOTSTRAP_USERNAME, BOOTSTRAP_PASSWORD).await;
+        assert_eq!(admin_login.status(), StatusCode::OK);
+        let admin_cookie =
+            session_cookie_of(&admin_login).expect("the login sets the session cookie");
+        let admin = store
+            .account_by_username(BOOTSTRAP_USERNAME)
+            .await
+            .unwrap()
+            .unwrap();
+        let admin_permissions = store.permissions_for_account(&admin.id).await.unwrap();
+        assert!(!admin_permissions.is_empty());
+        let admin_body = body_json(admin_login).await;
+        assert_eq!(
+            admin_body["account"]["permissions"],
+            serde_json::json!(admin_permissions)
+        );
+
+        let admin_me = router
+            .clone()
+            .oneshot(request(
+                "GET",
+                "/api/v1/auth/me",
+                None,
+                Some(&format!("{SESSION_COOKIE}={admin_cookie}")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(admin_me.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(admin_me).await["account"]["permissions"],
+            serde_json::json!(admin_permissions)
+        );
+
+        let created_at_ms = eggui_control::now_ms();
+        let user_password = "test-user-password-123";
+        let user = Account {
+            id: "plain-user-id".into(),
+            username: "plain-user".into(),
+            display_name: "Plain User".into(),
+            password_hash: password::hash_password(user_password).unwrap(),
+            role: "user".into(),
+            role_id: String::new(),
+            state: "active".into(),
+            data_root: String::new(),
+            disabled_at_ms: None,
+            must_change_password: false,
+            created_at_ms,
+            updated_at_ms: created_at_ms,
+            last_login_at_ms: None,
+        };
+        store.insert_account(&user).await.unwrap();
+        let user_login = login_call(&router, &user.username, user_password).await;
+        assert_eq!(user_login.status(), StatusCode::OK);
+        let user_cookie =
+            session_cookie_of(&user_login).expect("the login sets the session cookie");
+        let user_permissions = store.permissions_for_account(&user.id).await.unwrap();
+        assert!(
+            !user_permissions.is_empty(),
+            "the builtin user keeps its content permissions"
+        );
+        assert!(user_permissions.iter().all(|permission| {
+            !matches!(
+                permission.as_str(),
+                "server.read"
+                    | "server.manage"
+                    | "accounts.read"
+                    | "accounts.write"
+                    | "roles.read"
+                    | "roles.write"
+                    | "sessions.read"
+                    | "sessions.revoke"
+                    | "audit.read"
+                    | "providers.global.read"
+                    | "providers.global.write"
+                    | "providers.global.use"
+            )
+        }));
+        let user_body = body_json(user_login).await;
+        assert_eq!(
+            user_body["account"]["permissions"],
+            serde_json::json!(user_permissions)
+        );
+        for secret in ["hash", "token", "key"] {
+            assert!(
+                user_body["account"]["permissions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|value| {
+                        !value
+                            .as_str()
+                            .unwrap()
+                            .to_ascii_lowercase()
+                            .contains(secret)
+                    })
+            );
+            assert!(
+                !user_body["account"]
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains(secret)
+            );
+        }
+
+        let user_me = router
+            .clone()
+            .oneshot(request(
+                "GET",
+                "/api/v1/auth/me",
+                None,
+                Some(&format!("{SESSION_COOKIE}={user_cookie}")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(user_me.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(user_me).await["account"]["permissions"],
+            serde_json::json!(user_permissions)
+        );
     }
 }

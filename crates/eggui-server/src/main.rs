@@ -76,6 +76,7 @@ mod memory;
 mod memory_eval;
 mod memory_quote;
 mod memory_worker;
+mod permissions;
 mod pets;
 mod playbooks;
 mod plugins;
@@ -1618,6 +1619,25 @@ fn app(state: AppState) -> Router {
             get(admin::list_accounts).post(admin::create_account),
         )
         .route("/api/v1/admin/accounts/{id}", patch(admin::update_account))
+        .route(
+            "/api/v1/admin/accounts/{id}/sessions",
+            delete(admin::revoke_account_sessions),
+        )
+        .route(
+            "/api/v1/admin/roles",
+            get(admin::list_roles).post(admin::create_role),
+        )
+        .route(
+            "/api/v1/admin/roles/{id}",
+            patch(admin::update_role).delete(admin::delete_role),
+        )
+        .route("/api/v1/admin/sessions", get(admin::list_sessions))
+        .route("/api/v1/admin/sessions/{id}", delete(admin::revoke_session))
+        .route("/api/v1/admin/audit", get(admin::list_audit))
+        .route(
+            "/api/v1/admin/server",
+            get(admin::get_server).patch(admin::patch_server),
+        )
         .route("/api/v1/work-items", get(agents::owner_work_items))
         .route("/api/v1/agents/teams", get(agents::list_agent_teams))
         .route(

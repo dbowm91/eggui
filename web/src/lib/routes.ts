@@ -10,7 +10,7 @@ export type Route =
   | { name: 'queue' }
   | { name: 'tasks' }
   | { name: 'login' }
-  | { name: 'admin' };
+  | { name: 'admin'; section: string | null };
 
 function decodeSegment(raw: string): string {
   try {
@@ -63,8 +63,8 @@ export function parseHash(hash: string): Route {
   if (parts[0] === 'tasks') return { name: 'tasks' };
   // H001: the sign-in screen lives outside the app shell.
   if (parts[0] === 'login') return { name: 'login' };
-  // H002: the administrator console.
-  if (parts[0] === 'admin') return { name: 'admin' };
+  // H003: routed administration tabs. Unknown sections fall back to Users in the console.
+  if (parts[0] === 'admin') return { name: 'admin', section: parts[1] ? decodeSegment(parts[1]) : null };
   if (parts[0] === 'connections') return { name: 'connections' };
   if (parts[0] === 'space') {
     if (parts[1] === 'files') {
@@ -110,7 +110,7 @@ export function routePath(route: Route): string {
   if (route.name === 'queue') return '/queue';
   if (route.name === 'tasks') return '/tasks';
   if (route.name === 'login') return '/login';
-  if (route.name === 'admin') return '/admin';
+  if (route.name === 'admin') return route.section ? `/admin/${encodeURIComponent(route.section)}` : '/admin';
   if (route.name === 'project') return `/project/${encodeURIComponent(route.folderId)}`;
   if (route.name === 'connections') return '/connections';
   if (route.name === 'space') {
