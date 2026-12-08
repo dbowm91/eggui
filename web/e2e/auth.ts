@@ -27,10 +27,30 @@ export const STATE_PATH = process.env.EGGUI_E2E_STATE_PATH
   ? resolve(process.env.EGGUI_E2E_STATE_PATH)
   : resolve(here, '.auth/state.json');
 
-/** The origin the e2e server answers on. */
+/**
+ * The origin the e2e server answers on.
+ *
+ * H005: `EGGUI_E2E_BASE_URL` points the gate at a server that is already
+ * running somewhere else, such as a deployment behind a TLS-terminating
+ * proxy. The harness then talks to that origin instead of the loopback
+ * server it starts itself, and every same-origin header carries the public
+ * origin the server's allowlist expects.
+ */
 export function origin(): string {
+  const base = process.env.EGGUI_E2E_BASE_URL;
+  if (base) return base.replace(/\/+$/, '');
   const port = process.env.EGGUI_E2E_PORT ?? '4173';
   return `http://127.0.0.1:${port}`;
+}
+
+/** The host the session cookie belongs to. */
+export function cookieDomain(): string {
+  return new URL(origin()).hostname;
+}
+
+/** Whether the origin is served over TLS. */
+export function secureOrigin(): boolean {
+  return new URL(origin()).protocol === 'https:';
 }
 
 /** The session cookie value a login response set, if any. */
@@ -48,13 +68,15 @@ export function sessionCookie(response: APIResponse): string | null {
 }
 
 /**
- * Log in as the administrator and return the session cookie value.
+ * Log in as the administrator and return the response that carried the
+ * session.
  *
  * The account is found with one of the candidate passwords. A candidate
  * that still carries the forced change is changed first, and the next
- * candidate logs in with the new password.
+ * candidate logs in with the new password. The response is returned so a
+ * gate can read the headers the server set, not only the cookie value.
  */
-export async function loginAsAdmin(request: APIRequestContext): Promise<string> {
+export async function adminLoginResponse(request: APIRequestContext): Promise<APIResponse> {
   const attempts: Array<{ password: string; change: boolean }> = [
     { password: ADMIN_PASSWORD, change: true },
     { password: 'admin', change: true },
@@ -81,11 +103,19 @@ export async function loginAsAdmin(request: APIRequestContext): Promise<string> 
       }
       continue;
     }
-    const cookie = sessionCookie(response);
-    if (!cookie) throw new Error('the login did not set a session cookie');
-    return cookie;
+    return response;
   }
   throw new Error(`the administrator could not be logged in (${last})`);
+}
+
+/**
+ * Log in as the administrator and return the session cookie value.
+ */
+export async function loginAsAdmin(request: APIRequestContext): Promise<string> {
+  const response = await adminLoginResponse(request);
+  const cookie = sessionCookie(response);
+  if (!cookie) throw new Error('the login did not set a session cookie');
+  return cookie;
 }
 
 /** The session cookie the global setup stored, if there is one. */

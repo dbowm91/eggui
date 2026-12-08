@@ -2,6 +2,9 @@ import { defineConfig, devices } from '@playwright/test';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
+// H005: a gate against a deployment that is already running. The harness
+// targets that origin and does not start a server of its own.
+const remoteBaseUrl = process.env.EGGUI_E2E_BASE_URL?.replace(/\/+$/, '');
 const mockPort = process.env.EGGUI_MOCK_PROVIDER_PORT ?? '4174';
 const widgetPort = process.env.EGGUI_WIDGET_PORT ?? '4175';
 const pluginPort = process.env.EGGUI_FIXTURE_PLUGIN_PORT ?? '4176';
@@ -20,9 +23,19 @@ export default defineConfig({
   // once and every spec starts with that session.
   globalSetup: './e2e/global-setup.ts',
   use: {
-    baseURL: origin,
+    baseURL: remoteBaseUrl ?? origin,
     trace: 'retain-on-failure',
-    storageState: authStatePath
+    storageState: authStatePath,
+    // A gate against a deployment whose certificate the machine does not
+    // trust yet still has to reach the server. The flag is opt-in.
+    ignoreHTTPSErrors: process.env.EGGUI_E2E_IGNORE_HTTPS_ERRORS === '1',
+    launchOptions: {
+      // A deployment is reached by its public name. A local gate resolves
+      // that name to the loopback proxy instead of a public resolver.
+      args: process.env.EGGUI_E2E_HOST_RESOLVER_RULES
+        ? ['--host-resolver-rules=' + process.env.EGGUI_E2E_HOST_RESOLVER_RULES]
+        : []
+    }
   },
   projects: [
     { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
@@ -46,7 +59,9 @@ export default defineConfig({
       reuseExistingServer: !process.env.CI,
       timeout: 10_000
     },
-    {
+    ...(remoteBaseUrl
+      ? []
+      : [{
       command: `cargo run -p eggui-server --features test-fixtures -- serve --bind 127.0.0.1:${port}`,
       cwd: '..',
       env: {
@@ -69,6 +84,6 @@ export default defineConfig({
       // A cold `cargo run` build of the server can exceed two minutes on a
       // busy machine, so the server gets a longer budget than the fixtures.
       timeout: 300_000
-    }
+    }])
   ]
 });
