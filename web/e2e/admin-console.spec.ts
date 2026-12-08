@@ -110,7 +110,11 @@ test('effective permissions reach only the permitted admin surface; a plain user
     await expect(readerPage.getByText('Control-plane schema version')).toBeVisible();
 
     await readerPage.goto('/#/admin/users');
-    await expect(readerPage.getByRole('alert')).toContainText('forbidden:');
+    // The console shows the refusal in its own error card, and the shell also
+    // raises a toast for the same failure. Name the card, not every alert.
+    await expect(
+      readerPage.getByRole('alert').filter({ hasText: 'forbidden:' })
+    ).toBeVisible();
 
     const user = await createAccountSession(request, adminCookie, userName, 'user');
     accountIds.push(user.id);

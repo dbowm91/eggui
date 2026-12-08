@@ -1219,6 +1219,17 @@ mod tests {
             (admin.role.as_str(), admin.role_id.as_str()),
             ("admin", "admin")
         );
+        // The migrated administrator keeps the effective permissions of the
+        // builtin role, not an empty set: the console reads them per request.
+        let admin_permissions = store.permissions_for_account(&admin.id).await.unwrap();
+        assert!(
+            admin_permissions.iter().any(|value| value == "accounts.read"),
+            "the migrated administrator lost the accounts permission: {admin_permissions:?}"
+        );
+        assert!(
+            admin_permissions.iter().any(|value| value == "server.read"),
+            "the migrated administrator lost the server permission: {admin_permissions:?}"
+        );
         assert_eq!(
             (user.role.as_str(), user.role_id.as_str()),
             ("user", "user")
