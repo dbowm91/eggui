@@ -3,10 +3,12 @@ import { adminAuditQuery } from '../../admin-control';
 import { adminPermissionOptions, adminTabFor, adminTabs } from '../../admin-tabs';
 
 describe('admin console navigation and contracts', () => {
-  it('provides the five routed administration tabs in order', () => {
-    expect(adminTabs.map(tab => tab.id)).toEqual(['users', 'roles', 'sessions', 'audit', 'server']);
+  it('provides the routed administration tabs in order', () => {
+    expect(adminTabs.map(tab => tab.id))
+      .toEqual(['users', 'roles', 'sessions', 'audit', 'server', 'providers']);
     expect(adminTabFor(null)).toBe('users');
     expect(adminTabFor('roles')).toBe('roles');
+    expect(adminTabFor('providers')).toBe('providers');
     expect(adminTabFor('not-a-tab')).toBe('users');
   });
 
