@@ -11,6 +11,8 @@ pub mod runtime;
 
 #[cfg(test)]
 mod isolation;
+#[cfg(test)]
+mod leak_matrix;
 pub use adoption::adopt_legacy_data;
 pub use paths::AccountError;
 pub use registry::{AccountRegistry, ActiveAccount};

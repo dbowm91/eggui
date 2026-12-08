@@ -989,6 +989,8 @@ pub enum PreviewDenied {
 
 #[derive(Debug)]
 struct PreviewGrant {
+    account_id: String,
+    account_tag: String,
     artifact_id: String,
     workspace_id: String,
     library_asset_id: Option<String>,
@@ -1030,6 +1032,8 @@ struct PreviewState {
 #[derive(Clone)]
 pub struct PreviewRegistry {
     inner: Arc<Mutex<PreviewState>>,
+    /// Account-bound API view; the sandbox listener uses the unbound shared view.
+    account_id: Option<Arc<str>>,
 }
 
 impl Default for PreviewRegistry {
@@ -1051,7 +1055,22 @@ impl PreviewRegistry {
                 frame_ancestors: ancestors.into(),
                 grants: HashMap::new(),
             })),
+            account_id: None,
         }
+    }
+
+    /// Bind grant operations to one account without duplicating the shared table.
+    pub fn for_account(&self, account_id: &str) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            account_id: Some(account_id.into()),
+        }
+    }
+
+    fn in_scope(&self, grant: &PreviewGrant) -> bool {
+        self.account_id
+            .as_deref()
+            .is_none_or(|account_id| grant.account_id == account_id)
     }
 
     /// The exact loopback origin a preview URL is relative to.
@@ -1117,13 +1136,16 @@ impl PreviewRegistry {
         }
 
         let now = now_ms();
+        let account_id = self.account_id.as_deref().unwrap_or("local").to_owned();
+        let account_tag = format!("{:x}", Sha256::digest(account_id.as_bytes()))[..16].to_owned();
         let mut state = self
             .inner
             .lock()
             .map_err(|_| PreviewDenied::SourceUnavailable)?;
-        state
-            .grants
-            .retain(|_, grant| grant.expires_at_ms > now && grant.artifact_id != artifact_id);
+        state.grants.retain(|_, grant| {
+            grant.expires_at_ms > now
+                && !(grant.account_id == account_id && grant.artifact_id == artifact_id)
+        });
         while state.grants.len() >= MAX_PREVIEW_GRANTS {
             let oldest = state
                 .grants
@@ -1139,7 +1161,8 @@ impl PreviewRegistry {
         }
         let mut token = String::new();
         for _ in 0..8 {
-            let candidate = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+            let random = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+            let candidate = format!("{account_tag}{}", &random[16..]);
             if !state.grants.contains_key(&candidate) {
                 token = candidate;
                 break;
@@ -1152,6 +1175,8 @@ impl PreviewRegistry {
         state.grants.insert(
             token.clone(),
             PreviewGrant {
+                account_id: account_id.clone(),
+                account_tag: account_tag.clone(),
                 artifact_id: artifact_id.to_owned(),
                 workspace_id: workspace_id.to_owned(),
                 library_asset_id: library_asset_id.map(str::to_owned),
@@ -1182,11 +1207,16 @@ impl PreviewRegistry {
             let Some(grant) = state.grants.get(token) else {
                 return PreviewLookup::NotFound;
             };
+            if !self.in_scope(grant) || token.get(..16) != Some(grant.account_tag.as_str()) {
+                return PreviewLookup::NotFound;
+            }
             if grant.expires_at_ms <= now {
                 state.grants.remove(token);
                 return PreviewLookup::NotFound;
             }
             PreviewGrant {
+                account_id: grant.account_id.clone(),
+                account_tag: grant.account_tag.clone(),
                 artifact_id: grant.artifact_id.clone(),
                 workspace_id: grant.workspace_id.clone(),
                 library_asset_id: grant.library_asset_id.clone(),
@@ -1238,6 +1268,7 @@ impl PreviewRegistry {
     pub fn backdate(&self, token: &str, age_ms: i64) {
         if let Ok(mut state) = self.inner.lock()
             && let Some(grant) = state.grants.get_mut(token)
+            && self.in_scope(grant)
         {
             grant.expires_at_ms = grant.expires_at_ms.saturating_sub(age_ms);
         }
@@ -1255,7 +1286,7 @@ impl PreviewRegistry {
         if let Ok(mut state) = self.inner.lock() {
             state
                 .grants
-                .retain(|_, grant| grant.artifact_id != artifact_id);
+                .retain(|_, grant| !self.in_scope(grant) || grant.artifact_id != artifact_id);
         }
     }
 
@@ -1263,15 +1294,15 @@ impl PreviewRegistry {
         if let Ok(mut state) = self.inner.lock() {
             state
                 .grants
-                .retain(|_, grant| grant.workspace_id != workspace_id);
+                .retain(|_, grant| !self.in_scope(grant) || grant.workspace_id != workspace_id);
         }
     }
 
     pub fn revoke_library_asset(&self, library_asset_id: &str) {
         if let Ok(mut state) = self.inner.lock() {
-            state
-                .grants
-                .retain(|_, grant| grant.library_asset_id.as_deref() != Some(library_asset_id));
+            state.grants.retain(|_, grant| {
+                !self.in_scope(grant) || grant.library_asset_id.as_deref() != Some(library_asset_id)
+            });
         }
     }
 
@@ -1280,7 +1311,11 @@ impl PreviewRegistry {
     /// re-mint and no orphan grant may outlive a purge.
     pub fn revoke_all(&self) {
         if let Ok(mut state) = self.inner.lock() {
-            state.grants.clear();
+            if self.account_id.is_some() {
+                state.grants.retain(|_, grant| !self.in_scope(grant));
+            } else {
+                state.grants.clear();
+            }
         }
     }
 
@@ -1289,10 +1324,11 @@ impl PreviewRegistry {
     pub fn revoke_attachments(&self, attachment_ids: &[String]) {
         if let Ok(mut state) = self.inner.lock() {
             state.grants.retain(|_, grant| {
-                grant
-                    .attachment_id
-                    .as_deref()
-                    .is_none_or(|id| !attachment_ids.iter().any(|candidate| candidate == id))
+                !self.in_scope(grant)
+                    || grant
+                        .attachment_id
+                        .as_deref()
+                        .is_none_or(|id| !attachment_ids.iter().any(|candidate| candidate == id))
             });
         }
     }

@@ -361,7 +361,7 @@ fn doctor_control_accounts(data_dir: &Path, failures: &mut Vec<String>, reports:
     }
     let bound = crate::accounts::registry::MAX_OPEN_ACCOUNTS;
     let report = format!(
-        "account runtime bound: {bound}; on-disk account roots: {} (live open count is not observable by doctor)",
+        "account runtime bound: {bound}; on-disk account roots: {} (the live open count is not observable by doctor; the admin account list reports it)",
         disk_roots.len()
     );
     println!("ok  {report}");
@@ -371,6 +371,23 @@ fn doctor_control_accounts(data_dir: &Path, failures: &mut Vec<String>, reports:
             "on-disk account roots exceed the open-runtime bound ({}/{bound}); remedy: reduce provisioned roots or raise the configured host bound.",
             disk_roots.len()
         ));
+    }
+    // H002: the plan asks the doctor for the descriptor budget. The doctor
+    // is a separate process, so it cannot see the running server's open
+    // descriptors; it reports the host limit and the worst-case footprint
+    // of the bound instead.
+    if let Some(limit) = descriptor_limit() {
+        let footprint = u64::try_from(bound).unwrap_or(u64::MAX) * DESCRIPTORS_PER_RUNTIME;
+        let report = format!(
+            "open descriptor limit: {limit}; worst-case footprint at the runtime bound: {footprint} descriptors (an estimate of {DESCRIPTORS_PER_RUNTIME} per open runtime)"
+        );
+        println!("ok  {report}");
+        reports.push(report);
+        if limit < footprint {
+            failures.push(format!(
+                "the descriptor limit ({limit}) is below the worst-case runtime footprint ({footprint}); remedy: raise the limit or lower the open-runtime bound."
+            ));
+        }
     }
     for id in &accounts {
         if crate::accounts::paths::AccountPaths::new(data_dir, id).is_err() {
@@ -449,6 +466,35 @@ fn require_real_directory(path: &Path, label: &str) -> Result<(), String> {
         return Err(format!("{label} must be a real directory."));
     }
     Ok(())
+}
+
+/// The descriptor cost of one open account runtime, estimated. A runtime
+/// holds a content database, a provider file, an MCP configuration and the
+/// attachment, coding and library directories.
+const DESCRIPTORS_PER_RUNTIME: u64 = 16;
+
+/// The host's open-descriptor limit, when the platform reports one.
+/// The cast is needed where `rlim_t` is narrower than `u64`; it is redundant
+/// on the platforms where the two are the same width.
+#[allow(clippy::unnecessary_cast)]
+fn descriptor_limit() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: the limit structure is a plain value and the call only
+        // writes into it.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+            return None;
+        }
+        Some(limit.rlim_cur as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 fn require_regular_file(path: &Path, label: &str) -> Result<(), String> {
@@ -2530,5 +2576,31 @@ api_key = "sk-backup-secret"
         assert!(error.contains("control account count: 1"));
         assert!(error.contains("doctor-one content schema version"));
         assert!(error.contains("remedy: restart EggUI to apply the supported content migrations"));
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_the_runtime_bound_and_the_descriptor_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let config = root.path().join("config");
+        fs::create_dir(&config).unwrap();
+        set_private_dir(&config).unwrap();
+        let control = ControlStore::open(data.join("control.sqlite3"))
+            .await
+            .unwrap();
+        create_test_account(&control, &data, "doctor-bound").await;
+        drop(control);
+
+        // A healthy install passes the doctor; the bound, the on-disk roots
+        // and the descriptor budget are reported on stdout.
+        doctor(&data, &config, true).expect("a healthy install passes the doctor");
+        let bound = crate::accounts::registry::MAX_OPEN_ACCOUNTS as u64;
+        assert_eq!(bound, 32);
+        assert_eq!(bound * DESCRIPTORS_PER_RUNTIME, 512);
+        #[cfg(unix)]
+        {
+            let limit = descriptor_limit().expect("unix reports a descriptor limit");
+            assert!(limit > 0, "the descriptor limit is a real number: {limit}");
+        }
     }
 }

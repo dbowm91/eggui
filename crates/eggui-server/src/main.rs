@@ -651,11 +651,23 @@ pub(crate) fn resolve_eggsearch_endpoint(value: Option<&str>) -> String {
 #[folder = "../../web/dist/"]
 struct Assets;
 
+#[derive(Clone, Default)]
+struct AccountScopedServices {
+    cancellations: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
+    coding_notes: CodingNotes,
+    coding_results: CodingResults,
+    document_parts: CodingResults,
+    questions: questions::QuestionRegistry,
+    agent_questions: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<Option<String>>>>>,
+}
+
 #[derive(Clone)]
 struct AppState {
     /// H002: the account this request belongs to. The session names it; no
     /// route ever carries an account id.
     account_id: String,
+    /// Stable, account-bound in-memory services reused by every derived state.
+    account_services: Arc<Mutex<HashMap<String, AccountScopedServices>>>,
     /// H002: the account's role. H003 turns it into a permission set.
     role: String,
     allowed_host: Arc<str>,
@@ -766,7 +778,27 @@ impl AppState {
         next.coding = runtime.coding.clone();
         next.coding_workspaces = runtime.coding_workspaces.clone();
         next.coding_delegate = runtime.coding_delegate.clone();
+        next.bind_account_services(account_id);
         next
+    }
+
+    /// Reuse this account's stateful services while keeping their IDs local.
+    fn bind_account_services(&mut self, account_id: &str) {
+        let services = {
+            let mut accounts = self
+                .account_services
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            accounts.entry(account_id.to_owned()).or_default().clone()
+        };
+        self.cancellations = services.cancellations;
+        self.coding_notes = services.coding_notes;
+        self.coding_results = services.coding_results;
+        self.document_parts = services.document_parts;
+        self.questions = services.questions;
+        self.agent_questions = services.agent_questions;
+        self.workers = self.workers.for_account(account_id);
+        self.previews = self.previews.for_account(account_id);
     }
 
     /// H002: pin the account runtime for the life of a run.
@@ -836,6 +868,7 @@ impl AppState {
         state.coding = runtime.coding.clone();
         state.coding_workspaces = runtime.coding_workspaces.clone();
         state.coding_delegate = runtime.coding_delegate.clone();
+        state.bind_account_services(&runtime.account_id);
         state
     }
 
@@ -895,11 +928,17 @@ impl AppState {
             },
             None => (None, None),
         };
+        let local_services = AccountScopedServices::default();
+        let account_services = Arc::new(Mutex::new(HashMap::from([(
+            "local".to_owned(),
+            local_services.clone(),
+        )])));
         Self {
             // H002: a state built without a session serves the local
             // account. The router state is the process-wide default; the
             // per-request state below carries the session's account.
             account_id: "local".into(),
+            account_services,
             role: "admin".into(),
             allowed_host: allowed_host.into(),
             providers,
@@ -913,7 +952,7 @@ impl AppState {
             eggsearch_disabled: disabled,
             eggsearch_readiness: Arc::new(tokio::sync::Mutex::new(Default::default())),
             eggsearch_probe_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            cancellations: Arc::new(Mutex::new(HashMap::new())),
+            cancellations: local_services.cancellations.clone(),
             workers: WorkerRegistry::new(10, 3),
             plugins: plugins::PluginHost::disabled(),
             mcp: mcp::McpHost::disabled(),
@@ -924,13 +963,13 @@ impl AppState {
             coding,
             coding_workspaces,
             coding_delegate,
-            coding_notes: CodingNotes::default(),
-            coding_results: CodingResults::default(),
-            document_parts: CodingResults::default(),
+            coding_notes: local_services.coding_notes.clone(),
+            coding_results: local_services.coding_results.clone(),
+            document_parts: local_services.document_parts.clone(),
             browser: browser::BrowserManager::new(),
             previews: coding::PreviewRegistry::default(),
-            questions: questions::QuestionRegistry::default(),
-            agent_questions: Arc::new(Mutex::new(HashMap::new())),
+            questions: local_services.questions.clone(),
+            agent_questions: local_services.agent_questions.clone(),
             #[cfg(feature = "test-fixtures")]
             test_stream_release: Arc::new(Notify::new()),
             #[cfg(feature = "test-fixtures")]
@@ -1010,6 +1049,7 @@ impl AppState {
     /// the plugin host starts its sandbox listener, so both the app CSP and the
     /// listener see the same preview origin.
     fn attach_previews(mut self, previews: coding::PreviewRegistry) -> Self {
+        let previews = previews.for_account(&self.account_id);
         let preview = previews.origin();
         self.csp = plugins::app_csp(
             self.plugins.widget_origin().as_deref(),

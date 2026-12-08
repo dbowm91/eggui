@@ -6,9 +6,9 @@
 //! `await`. A 100 ms notification backstop keeps a released permit from being
 //! missed between a waiter's limit check and its `Notify` registration.
 //!
-//! [`WorkerRegistry`] owns the process-wide gate and a lazily created per-run
-//! gate. The server applies Settings limits at dispatch start and removes the
-//! per-run gate when the run ends.
+//! [`WorkerRegistry`] owns a process-wide aggregate gate and lazily created
+//! per-account, per-run gates. The server applies Settings limits at dispatch
+//! start and removes the scoped gate when the run ends.
 
 use std::{
     collections::HashMap,
@@ -109,13 +109,17 @@ impl Drop for ConcurrencyPermit {
     }
 }
 
-/// Process-wide and per-run worker gates. The per-run gate is created on
-/// first use and removed when the dispatch run ends.
+type RunKey = (String, String);
+type RunGates = HashMap<RunKey, Arc<ConcurrencyGate>>;
+
+/// A process-wide aggregate gate plus account-scoped per-run worker gates.
+/// The per-run gate is created on first use and removed when its run ends.
 #[derive(Clone)]
 pub struct WorkerRegistry {
     pub global: Arc<ConcurrencyGate>,
     per_run_limit: Arc<AtomicUsize>,
-    runs: Arc<Mutex<HashMap<String, Arc<ConcurrencyGate>>>>,
+    runs: Arc<Mutex<RunGates>>,
+    account_id: Option<Arc<str>>,
 }
 
 impl WorkerRegistry {
@@ -126,7 +130,22 @@ impl WorkerRegistry {
                 per_run_limit.clamp(1, MAX_PER_RUN_WORKERS),
             )),
             runs: Arc::new(Mutex::new(HashMap::new())),
+            account_id: None,
         }
+    }
+
+    /// Bind lookups to one account while retaining the shared aggregate gate.
+    pub fn for_account(&self, account_id: &str) -> Self {
+        let mut registry = self.clone();
+        registry.account_id = Some(account_id.into());
+        registry
+    }
+
+    fn run_key(&self, run_id: &str) -> (String, String) {
+        (
+            self.account_id.as_deref().unwrap_or_default().to_owned(),
+            run_id.to_owned(),
+        )
     }
 
     /// Applies Settings limits. Global is clamped to 1–20 and per-run to 1–5.
@@ -144,7 +163,7 @@ impl WorkerRegistry {
     pub fn per_run(&self, run_id: &str) -> Arc<ConcurrencyGate> {
         let limit = self.per_run_limit.load(Ordering::SeqCst);
         let mut runs = self.runs.lock().expect("worker registry poisoned");
-        runs.entry(run_id.to_owned())
+        runs.entry(self.run_key(run_id))
             .or_insert_with(|| ConcurrencyGate::new(limit))
             .clone()
     }
@@ -154,7 +173,7 @@ impl WorkerRegistry {
         self.runs
             .lock()
             .expect("worker registry poisoned")
-            .remove(run_id);
+            .remove(&self.run_key(run_id));
     }
 
     #[cfg(test)]
