@@ -276,7 +276,13 @@
 
   {#if agentsState.tree.length > 0}
     <section class="owner-queue" aria-labelledby="owner-queue-heading">
-      <div class="owner-queue-title"><h2 id="owner-queue-heading">Owner queue</h2><a href="#/queue">Open owner queue</a></div>
+      <div class="owner-queue-title">
+        <h2 id="owner-queue-heading">Owner queue</h2>
+        <div class="owner-queue-links">
+          <a href="#/queue">Open owner queue</a>
+          <a href="#/tasks">View all work items</a>
+        </div>
+      </div>
       {#if queueRows.length}
         <ul class="owner-queue-list">
           {#each queueRows as row (row.rootAgentId + ':' + row.item.kind + ':' + row.item.id)}
@@ -358,8 +364,9 @@
   .retired-agent-copy small { display: inline-block; margin-top: .35rem; color: var(--muted); }
   .agent-state { display: inline-block; padding: .15rem .5rem; border: 1px solid currentColor; border-radius: 999px; font-size: .8rem; text-transform: capitalize; }
   .agent-state[data-state='archived'], .agent-state[data-state='retired'] { color: var(--muted); }
-  .owner-queue-title { display: flex; justify-content: space-between; align-items: center; gap: .75rem; }
+  .owner-queue-title { display: flex; justify-content: space-between; align-items: center; gap: .75rem; flex-wrap: wrap; }
   .owner-queue-title h2 { margin: 0 0 .75rem; }
+  .owner-queue-links { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem; }
   .owner-queue-list { margin: 0; padding: 0; list-style: none; }
   .owner-queue-row { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .85rem 0; border-top: 1px solid var(--border, #d5d5d5); }
   .owner-queue-copy { min-width: 0; }

@@ -47,6 +47,16 @@ afterEach(() => {
 });
 
 describe('sidebar chrome', () => {
+  it('keeps work items navigation separate from owner attention', async () => {
+    const startingHash = window.location.hash;
+    render(SidebarContent);
+
+    expect(screen.getByRole('button', { name: 'Owner queue' })).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: 'Work items' }));
+    expect(window.location.hash).toBe('#/tasks');
+    window.location.hash = startingHash;
+  });
+
   it('places the primary band ahead of the navigation in the scrollport', () => {
     const { container } = render(SidebarContent);
     const body = container.querySelector('.sidebar-body');

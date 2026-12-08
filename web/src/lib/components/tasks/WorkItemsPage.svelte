@@ -37,6 +37,11 @@
     Math.ceil((listScrollTop + LIST_VIEWPORT_HEIGHT) / ROW_HEIGHT) + OVERSCAN
   ));
   const visibleRows = $derived(rows.slice(firstVisible, endVisible));
+  const activeDescendantId = $derived(
+    selectedId && visibleRows.some(item => item.id === selectedId)
+      ? 'work-item-option-' + selectedId
+      : undefined
+  );
   const topSpacer = $derived(firstVisible * ROW_HEIGHT);
   const bottomSpacer = $derived(Math.max(0, (rows.length - endVisible) * ROW_HEIGHT));
 
@@ -218,7 +223,7 @@
     <div class="work-items-layout">
       <section class="work-items-list-section" aria-labelledby="work-items-list-heading">
         <h2 id="work-items-list-heading">Work items <span>({rows.length}{#if nextCursor}+{/if})</span></h2>
-        <div class="work-items-list" bind:this={listElement} role="listbox" aria-label="Work items" tabindex="0" aria-activedescendant={selectedId ? 'work-item-option-' + selectedId : undefined} onscroll={onListScroll} onkeydown={onListKeydown}>
+        <div class="work-items-list" bind:this={listElement} role="listbox" aria-label="Work items" tabindex="0" aria-activedescendant={activeDescendantId} onscroll={onListScroll} onkeydown={onListKeydown}>
           {#if topSpacer}<div class="work-item-spacer" style={'height: ' + topSpacer + 'px'} aria-hidden="true"></div>{/if}
           {#each visibleRows as item, index (item.id)}
             <div class="work-item-slot" style={'height: ' + ROW_HEIGHT + 'px'}>

@@ -181,6 +181,16 @@ describe('AgentsPage', () => {
     expect(api.manageAgentLifecycle).toHaveBeenCalledWith('retired-root', expect.objectContaining({ action: 'restore' }));
   });
 
+  it('links to all work items without changing the owner queue destination', async () => {
+    vi.mocked(api.agentTree).mockResolvedValue([node('root', 'Root agent', 0)]);
+    render(AgentsPage, { props: { agentId: null } });
+
+    const heading = await screen.findByRole('heading', { name: 'Owner queue' });
+    const section = heading.closest('section');
+    expect(section?.querySelector('a[href="#/queue"]')?.textContent).toBe('Open owner queue');
+    expect(section?.querySelector('a[href="#/tasks"]')?.textContent).toBe('View all work items');
+  });
+
   it('shows explicit empty and retryable error states', async () => {
     vi.mocked(api.agentTree).mockResolvedValueOnce([]).mockRejectedValueOnce(new Error('Server offline'));
     const view = render(AgentsPage, { props: { agentId: null } });

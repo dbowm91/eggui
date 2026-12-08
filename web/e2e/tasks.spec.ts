@@ -71,9 +71,23 @@ test('the owner task queue lists a work item and opens its detail', async ({ pag
   expect(itemResponse.status()).toBe(201);
   const item = await itemResponse.json() as ItemRecord;
 
-  await page.goto(origin + '/#/tasks');
+  await page.goto(origin + '/#/agents');
+  await expect(page.getByRole('heading', { name: 'Owner queue' })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Open owner queue' })).toHaveAttribute('href', '#/queue');
+  const allWorkItems = page.getByRole('link', { name: 'View all work items' });
+  await expect(allWorkItems).toHaveAttribute('href', '#/tasks');
+  await allWorkItems.click();
+  await expect(page).toHaveURL(origin + '/#/tasks');
   await expect(page.getByRole('heading', { name: 'Tasks' })).toBeVisible();
   await expect(page.getByText('A014 queued work item').first()).toBeVisible({ timeout: 15_000 });
+
+  const listbox = page.getByRole('listbox', { name: 'Work items' });
+  await listbox.focus();
+  await listbox.press('ArrowDown');
+  const activeOptionId = await listbox.getAttribute('aria-activedescendant');
+  expect(activeOptionId).toBe('work-item-option-' + item.id);
+  await expect(page.locator('#' + activeOptionId)).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('heading', { name: 'A014 queued work item' })).toBeVisible();
 
   const results = await new AxeBuilder({ page }).include('main').analyze();
   const violations = results.violations.flatMap(violation =>

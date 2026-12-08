@@ -1,0 +1,82 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, screen, waitFor, render } from '@testing-library/svelte';
+
+vi.mock('../../api', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../api')>();
+  return { ...actual, agentTree: vi.fn(), waiveTaskItem: vi.fn() };
+});
+vi.mock('../../work-items', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../work-items')>();
+  return { ...actual, cancelWorkItem: vi.fn(), listOwnerWorkItems: vi.fn(), verifyWorkItem: vi.fn() };
+});
+
+import * as api from '../../api';
+import { listOwnerWorkItems, type OwnerWorkItemRow } from '../../work-items';
+import WorkItemsPage from './WorkItemsPage.svelte';
+
+function workItem(index: number): OwnerWorkItemRow {
+  return {
+    id: 'item-' + index,
+    title: 'Work item ' + index,
+    goal_summary: 'Goal ' + index,
+    group_id: 'group-1',
+    group_name: 'Release group',
+    group_lead_agent_id: 'lead-1',
+    group_lead_agent_name: 'Release lead',
+    state: 'queued',
+    assignee_agent_id: null,
+    assignee_name: null,
+    budget_tokens: 1000,
+    budget_spent_tokens: 0,
+    budget_remaining_tokens: 1000,
+    deadline_ms: null,
+    verification: 'unverified',
+    updated_at_ms: index,
+    result_summary: null,
+    result_claim_count: 0,
+    result_artifact_count: 0,
+    result_evidence_count: 0,
+    artifact_library_asset_id: null,
+    artifact_attachment_id: null,
+    artifact_coding_artifact_id: null,
+    open_question_count: 0,
+    result_projection: null
+  } as OwnerWorkItemRow;
+}
+
+beforeEach(() => {
+  vi.mocked(api.agentTree).mockReset().mockResolvedValue([]);
+  vi.mocked(api.waiveTaskItem).mockReset();
+  vi.mocked(listOwnerWorkItems).mockReset().mockResolvedValue({
+    items: Array.from({ length: 25 }, (_, index) => workItem(index + 1)),
+    next_cursor: null
+  });
+});
+afterEach(() => cleanup());
+
+describe('WorkItemsPage listbox', () => {
+  it('keeps keyboard active descendants mounted across virtualized scrolling', async () => {
+    render(WorkItemsPage);
+    const listbox = await screen.findByRole('listbox', { name: 'Work items' });
+    await waitFor(() => expect(listbox.getAttribute('aria-activedescendant')).toBe('work-item-option-item-1'));
+
+    await fireEvent.keyDown(listbox, { key: 'ArrowDown' });
+    expect(listbox.getAttribute('aria-activedescendant')).toBe('work-item-option-item-2');
+    expect(document.getElementById('work-item-option-item-2')?.getAttribute('aria-selected')).toBe('true');
+
+    await fireEvent.scroll(listbox, { target: { scrollTop: 1000 } });
+    expect(listbox.hasAttribute('aria-activedescendant')).toBe(false);
+    expect(document.getElementById('work-item-option-item-2')).toBeNull();
+
+    await fireEvent.keyDown(listbox, { key: 'ArrowDown' });
+    expect(listbox.getAttribute('aria-activedescendant')).toBe('work-item-option-item-3');
+    expect(document.getElementById('work-item-option-item-3')?.getAttribute('aria-selected')).toBe('true');
+
+    await fireEvent.keyDown(listbox, { key: 'End' });
+    expect(listbox.getAttribute('aria-activedescendant')).toBe('work-item-option-item-25');
+    expect(document.getElementById('work-item-option-item-25')?.getAttribute('aria-posinset')).toBe('25');
+    await fireEvent.keyDown(listbox, { key: 'Home' });
+    expect(listbox.getAttribute('aria-activedescendant')).toBe('work-item-option-item-1');
+    expect(document.getElementById('work-item-option-item-1')?.getAttribute('aria-selected')).toBe('true');
+  });
+});
