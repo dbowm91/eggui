@@ -16,7 +16,15 @@ use eggui_control::{ControlError, ControlStore};
 /// Sustained requests per minute for both API token buckets.
 pub const REQUESTS_PER_MINUTE: u32 = 600;
 /// Initial and maximum request burst for both API token buckets.
-pub const REQUEST_BURST: u32 = 60;
+///
+/// The burst allowance is one minute of budget, so a client may spend its
+/// whole minute at once but not more than the sustained rate on average. A
+/// smaller ceiling refused ordinary work: one page load issues its API
+/// calls in parallel, and the agents, notifications and event surfaces poll
+/// behind them, so a single screen could exceed a sixty-request burst and be
+/// answered with `rate_limited` even though the client was well inside its
+/// per-minute allowance.
+pub const REQUEST_BURST: u32 = 600;
 /// Maximum simultaneous server-sent-event streams per account.
 pub const MAX_SSE_STREAMS_PER_ACCOUNT: usize = 8;
 /// Maximum tracked account/address keys in each rate-limit table.

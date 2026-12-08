@@ -67,19 +67,20 @@ async function contextWithCookie(browser: Browser, cookie: string): Promise<Brow
   return context;
 }
 
-test('the admin console has five directly routable tabs', async ({ page }) => {
+test('the admin console has six directly routable tabs', async ({ page }) => {
   const tabs = [
-    { id: 'users', label: 'Users' },
-    { id: 'roles', label: 'Roles' },
-    { id: 'sessions', label: 'Sessions' },
-    { id: 'audit', label: 'Audit' },
-    { id: 'server', label: 'Server' }
+    { id: 'users', label: 'Users', heading: 'Users' },
+    { id: 'roles', label: 'Roles', heading: 'Roles' },
+    { id: 'sessions', label: 'Sessions', heading: 'Sessions' },
+    { id: 'audit', label: 'Audit', heading: 'Audit' },
+    { id: 'server', label: 'Server', heading: 'Server' },
+    { id: 'providers', label: 'Providers', heading: 'Global providers' }
   ];
 
   for (const tab of tabs) {
     await page.goto('/#/admin/' + tab.id);
     await expect(page.getByRole('tab', { name: tab.label })).toHaveAttribute('aria-selected', 'true');
-    await expect(page.getByRole('heading', { name: tab.label, exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: tab.heading, exact: true })).toBeVisible();
   }
 });
 
