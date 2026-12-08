@@ -146,6 +146,10 @@ async function newChat(page: Page) {
   expect(created.status()).toBe(201);
   const conversation = await created.json() as { id: string };
   await page.goto(`/#/chat/${conversation.id}`);
+  // The client opens the conversation from the route. Until it has, the first
+  // message would land in a second conversation the client made for itself.
+  await expect(page).toHaveURL(new RegExp('/#/chat/' + conversation.id + '$'));
+  await expect(page.locator('.chat-header')).toBeVisible();
   return conversation.id;
 }
 
@@ -968,7 +972,12 @@ test('deep research runs from the tools menu and @ filter with expanded evidence
     expect(systemText).not.toContain('Selected web sources');
     expect(systemText).not.toContain('<<<UNTRUSTED SOURCE TEXT>>>');
     expect(systemText).toContain('final verification editor');
-    expect((systemText.match(/<<<UNTRUSTED SOURCE EXCERPT>>>/g) ?? []).length).toBe(96);
+    // The verifier's evidence context is capped and the cap is disclosed: the
+    // prompt carries the excerpts that fit and the run says what it left out.
+    const excerpts = systemText.match(/<<<UNTRUSTED SOURCE EXCERPT>>>/g) ?? [];
+    expect(excerpts.length).toBeGreaterThan(0);
+    expect(excerpts.length).toBeLessThan(96);
+    expect(eventText).toContain('evidence context cut to 60000 characters');
     expect(userText).not.toContain('@deepresearch');
 
     // Per-perspective focus: each batch item carries the planned query that
@@ -1059,7 +1068,8 @@ test('deep research finalizes a partial draft at the writing boundary with a vis
 
     const latest = await (await request.get(`/api/v1/conversations/${conversationId}/latest-run`)).json() as { id: string };
     const eventText = await (await request.get(`/api/v1/runs/${latest.id}/events?after=0`)).text();
-    expect(eventText).toContain('Deadline reached before verification finished.');
+    expect(eventText).toContain('The writing deadline was reached before the author finished');
+    expect(eventText).toContain('the partial draft is marked unverified');
     expect(eventText).toContain('rendering academic PDF report');
   } finally {
     if (conversationId) await request.delete(`/api/v1/conversations/${conversationId}`, { headers: { Origin: origin } });
@@ -1106,8 +1116,8 @@ test('deep research falls back when every perspective search fails', async ({ pa
 
     const latest = await (await request.get(`/api/v1/conversations/${conversationId}/latest-run`)).json() as { id: string };
     const eventText = await (await request.get(`/api/v1/runs/${latest.id}/events?after=0`)).text();
-    expect(eventText).toContain('perspective search failed; using single-search fallback');
-    expect(eventText).toContain('single-search fallback');
+    expect(eventText).toContain('perspective searches failed');
+    expect(eventText).toContain('no sources survived discovery; using single-search fallback');
     expect(eventText).toContain('reading 6 sources');
 
     const evidence = await (await request.get(`/api/v1/conversations/${conversationId}/evidence`)).json() as Array<{ id: string; content_snapshot?: string | null }>;
@@ -1162,7 +1172,8 @@ test('deep research survives one failed perspective search', async ({ page, requ
 
     const latest = await (await request.get(`/api/v1/conversations/${conversationId}/latest-run`)).json() as { id: string };
     const eventText = await (await request.get(`/api/v1/runs/${latest.id}/events?after=0`)).text();
-    expect(eventText).toContain('1 perspective search failed; continuing with partial evidence');
+    expect(eventText).toContain('1 of 8 perspective searches failed');
+    expect(eventText).toContain('continuing with partial evidence');
     expect(eventText).toContain('filling 4 evidence gaps (round 1)');
     expect(eventText).toContain('reading 8 additional sources');
 
@@ -1758,7 +1769,8 @@ test('native widget catalog renders surfaces, forms, actions, and safe failures'
   await sendButton.click();
   const dialog = page.getByRole('alertdialog');
   await expect(dialog).toBeVisible();
-  const detail = await (await request.get(`/api/v1/conversations/${conversationId}`)).json() as { conversation: { title: string } };
+  const openConversationId = new URL(page.url()).hash.split('/').pop() ?? '';
+  const detail = await (await request.get(`/api/v1/conversations/${openConversationId}`)).json() as { conversation: { title: string } };
   await expect(dialog).toContainText('Send to “');
   await expect(dialog).toContainText(detail.conversation.title);
   await expect(dialog).toContainText('traveller: Ada');
@@ -1780,7 +1792,7 @@ test('native widget catalog renders surfaces, forms, actions, and safe failures'
   await expect(broken).toBeVisible({ timeout: 15_000 });
   await expect(page.locator('.widget-surface')).toHaveCount(3);
   await expect(broken).toBeVisible();
-  await expect(broken).toContainText('Widget unavailable');
+  await expect(broken).toContainText('Widget could not be parsed');
   await expect(broken.locator('summary', { hasText: 'Raw widget JSONL' })).toBeVisible();
   await expect(page.locator('.message-list')).toContainText('The answer is still usable.');
 

@@ -798,6 +798,24 @@ body.sidebar-resizing::after {
   color: var(--text);
 }
 
+/* A link that behaves like a button. It carries no face of its own, so it
+   reads against the panel it sits on instead of the browser default. */
+.btn--link {
+  display: inline;
+  min-height: 0;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--accent-text);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.btn--link:hover:not(:disabled) {
+  color: var(--text);
+}
+
 .btn--danger {
   border-color: color-mix(in srgb, var(--danger) 40%, var(--border));
   background: transparent;

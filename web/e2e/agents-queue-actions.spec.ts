@@ -395,8 +395,11 @@ test('A007 owner resolves capability requests, promotes and rejects quarantined 
     const waiverButtons = page.getByRole('button', { name: 'Waive review item', exact: true });
     await expect(waiverButtons).toHaveCount(reviewRows.length);
     await waiverButtons.nth(waiverIndex).click();
-    const afterWaiver = await (await request.get('/api/v1/task-groups/' + group!.id)).json() as { items: TaskItem[] };
-    expect(afterWaiver.items.find(item => item.id === waiverTask.id)).toMatchObject({ state: 'done', waived_by_owner: true });
+    // The click posts the waiver; the read model reports it a moment later.
+    await expect.poll(async () => {
+      const afterWaiver = await (await request.get('/api/v1/task-groups/' + group!.id)).json() as { items: TaskItem[] };
+      return afterWaiver.items.find(item => item.id === waiverTask.id);
+    }, { timeout: 10_000 }).toMatchObject({ state: 'done', waived_by_owner: true });
 
     await page.goto('/#/groups/' + group!.id);
     await expect(page.getByRole('heading', { name: group!.title, exact: true })).toBeVisible();
