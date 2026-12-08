@@ -568,6 +568,7 @@ mod tests {
         let (_, limiter) = test_limiter();
         let limiter = Arc::new(limiter);
         let workers = 16;
+        let attempts_per_worker = REQUEST_BURST as usize / workers + 1;
         let barrier = Arc::new(Barrier::new(workers));
         let mut handles = Vec::new();
         for _ in 0..workers {
@@ -575,7 +576,7 @@ mod tests {
             let barrier = Arc::clone(&barrier);
             handles.push(thread::spawn(move || {
                 barrier.wait();
-                (0..10)
+                (0..attempts_per_worker)
                     .filter(|_| {
                         limiter
                             .check_address_request(IpAddr::V4(Ipv4Addr::LOCALHOST))
@@ -589,6 +590,11 @@ mod tests {
             .map(|handle| handle.join().unwrap())
             .sum();
         assert_eq!(allowed, REQUEST_BURST as usize);
+        assert!(
+            limiter
+                .check_address_request(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .is_err()
+        );
     }
 
     #[test]
