@@ -29,6 +29,13 @@ class Router {
       return;
     }
     window.location.hash = normalized;
+    // Chat M021: publish the route now, not when the hashchange event
+    // arrives. The address bar already holds the new path, so a caller that
+    // reads router.route straight after navigating must see the route it
+    // asked for. Waiting for the event left the app briefly reading the
+    // previous route, and a send in that window used to leave a conversation
+    // it had not yet left.
+    this.sync();
   }
 
   private sync = () => {

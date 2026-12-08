@@ -1256,8 +1256,25 @@ class AppState {
       this.booting = false;
       return;
     }
+    // Chat M021: bind the conversation the page was opened at before the
+    // shell renders. The composer is usable as soon as the session resolves,
+    // but the route effect only runs once the whole workspace has loaded, so a
+    // first message sent in that window used to land in a second conversation
+    // the client made for itself.
+    await this.applyInitialRoute();
     this.authResolved = true;
     await this.loadWorkspace();
+  }
+
+  /**
+   * Bind the conversation the page was opened at. The route effect waits for
+   * the whole workspace, which leaves a window in which the composer is live
+   * and the route is not yet applied.
+   */
+  async applyInitialRoute() {
+    const route = router.route;
+    if (route.name !== 'chat' || !route.conversationId) return;
+    await this.selectConversation(route.conversationId);
   }
 
   /** Load the workspace content. The session is already resolved. */
@@ -3555,19 +3572,37 @@ class AppState {
     try {
       if (!this.selectedConversationId) {
         const draft = this.messageDraft;
-        const created = await createConversation(
-          this.draftFolderId ?? undefined,
-          this.mcpConsent
-        );
-        this.draftFolderId = null;
-        this.conversations = [created, ...this.conversations];
-        await this.selectConversation(created.id);
-        router.navigate(`/chat/${encodeURIComponent(created.id)}`);
-        this.messageDraft = draft;
-        // Uploads made before the first message belong to this new chat.
-        this.pendingAttachments = pending;
-        this.persistPendingAttachments();
-        this.removeStorage('eggui.attachments.draft');
+        // Chat M021: the route is the authority on which conversation the
+        // owner is sending into. If it names one that the app has not bound
+        // yet, bind it instead of making a second conversation for itself.
+        // A folder draft is an explicit "new chat" and always makes one.
+        const routed = this.draftFolderId
+          ? ''
+          : router.route.name === 'chat'
+            ? (router.route.conversationId ?? '')
+            : '';
+        if (routed) {
+          await this.selectConversation(routed);
+          this.messageDraft = draft;
+          // Uploads made before the first message belong to this chat.
+          this.pendingAttachments = pending;
+          this.persistPendingAttachments();
+          this.removeStorage('eggui.attachments.draft');
+        } else {
+          const created = await createConversation(
+            this.draftFolderId ?? undefined,
+            this.mcpConsent
+          );
+          this.draftFolderId = null;
+          this.conversations = [created, ...this.conversations];
+          await this.selectConversation(created.id);
+          router.navigate(`/chat/${encodeURIComponent(created.id)}`);
+          this.messageDraft = draft;
+          // Uploads made before the first message belong to this new chat.
+          this.pendingAttachments = pending;
+          this.persistPendingAttachments();
+          this.removeStorage('eggui.attachments.draft');
+        }
       }
       let run: Run;
       if (this.editingMessageId) {
