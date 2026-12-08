@@ -36,8 +36,29 @@ Baseline: `7c58094` plus the committed Integration M019 tree (`aa21f0f`).
 | 3 | The detail drawer shows the 12 KiB projection and the artifact links | **met** — the projection is capped at 12 KiB (`work_items_result_projection_stays_within_12_kibibytes`) and the drawer renders the library, attachment and coding artifact refs. |
 | 4 | Verify, waive and cancel work from the queue and refresh the row | **met** — waive calls `POST /api/v1/task-items/{id}/waive`, cancel calls the existing `PATCH /api/v1/task-items/{id}` with `state=cancelled`, verify calls the new `POST /api/v1/task-items/{id}/verify`, which runs the store's existing verification. Each action reloads the page from the returned state. |
 | 5 | The 1,000-item fixture meets the documented latency bound | **met** — `work_items_stay_bounded_and_fast_with_a_thousand_items` seeds 1,000 items and 10,000 events and asserts that a 25-row page answers inside 750 ms and that a 100-row request is capped at 100. |
-| 6 | The browser gate passes at desktop and mobile widths with keyboard access | **met** — `web/e2e/tasks.spec.ts` runs in the `chromium` and the `chromium-mobile` projects, proves the row and the detail render, and runs an axe scan over the page. The list keeps its keyboard handling. |
+| 6 | The browser gate passes at desktop and mobile widths with keyboard access | **met, after the correction below** — `web/e2e/tasks.spec.ts` runs in the `chromium` and the `chromium-mobile` projects, proves the row and the detail render, and runs an axe scan over the page. The list keeps its keyboard handling. |
 | 7 | No schema, event or export change is present in the diff | **met** — the plan adds no migration, no event kind and no export field. |
+
+## Correction (2026-12-08): the browser gate was recorded without a run
+
+This record originally reported acceptance item 6 as met. The spec had never been run against a
+server, and it could not pass: three defects in its own fixture made the run fail before the
+queue was ever rendered.
+
+1. The spec created the lead agent with `daily_token_budget: 0` and then asked for a group of
+   20,000 tokens. The store refuses a group whose budget exceeds its lead's daily token budget
+   (`agent_budget_exceeded`, 409); the rule comes from `a2ad5e3` and was unchanged when A014
+   landed. The lead now carries a 20,000-token budget.
+2. The item payload omitted `budget_tokens`, which `NewTaskItem` requires. Axum's JSON extractor
+   answers 422 for the missing field. The item now carries a 1,000-token budget.
+3. The item assertion never ran because the group request failed first, so neither the row, the
+   detail drawer nor the axe scan was ever exercised.
+
+With the fixture repaired, the gate passes: `web/e2e/tasks.spec.ts` — 2 passed (Chromium and
+Chromium-mobile, 6.7 s) on a fresh data directory.
+
+The rest of this record stands: the store, server, DTO and web changes are unchanged, and the Rust
+gates are unaffected by a browser fixture.
 
 ## Known limits
 

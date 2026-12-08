@@ -66,7 +66,7 @@ test('the owner task queue lists a work item and opens its detail', async ({ pag
 
   const itemResponse = await request.post('/api/v1/task-groups/' + group.id + '/items', {
     headers,
-    data: { title: 'A014 queued work item', goal: 'Prove the queue', acceptance: 'The row renders' }
+    data: { title: 'A014 queued work item', goal: 'Prove the queue', acceptance: 'The row renders', budget_tokens: 1_000 }
   });
   expect(itemResponse.status()).toBe(201);
   const item = await itemResponse.json() as ItemRecord;
