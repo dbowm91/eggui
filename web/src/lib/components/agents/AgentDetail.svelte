@@ -55,7 +55,7 @@
       <div><dt>Tree</dt><dd>{workspace.title ?? 'No workspace assigned'}</dd></div>
       <div><dt>State</dt><dd>{workspace.state ?? (workspace.mode === 'none' ? 'Unavailable' : 'Not allocated')}</dd></div>
     </dl>
-    <button type="button" onclick={openWorkspace}>{workspace.id ? 'Manage workspace' : 'Open workspace manager'}</button>
+    <button class="btn btn--secondary" type="button" onclick={openWorkspace}>{workspace.id ? 'Manage workspace' : 'Open workspace manager'}</button>
   </section>
 
   {#if detail.delegation_refusals.length > 0}

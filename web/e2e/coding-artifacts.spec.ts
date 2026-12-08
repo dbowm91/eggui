@@ -278,7 +278,7 @@ test('renders the artifact card, previews lazily, downloads, focuses Library and
     .toHaveValue('Continue editing Pizza Flappy Bird in its workspace: ');
 
   await card.getByRole('link', { name: 'Open in Library' }).click();
-  await expect(page).toHaveURL(/#\/library\?asset=lib_fixture$/);
+  await expect(page).toHaveURL(/#\/space\/files\?asset=lib_fixture$/);
   const focusedRow = page.locator('[data-library-asset-id="lib_fixture"]');
   await expect(focusedRow).toHaveAttribute('data-focused', 'true', { timeout: 20_000 });
   await expect(focusedRow.locator('.library-card-open')).toHaveAttribute('aria-current', 'true');

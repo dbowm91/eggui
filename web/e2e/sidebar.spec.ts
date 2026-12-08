@@ -288,10 +288,11 @@ test('fresh sidebars hide empty sections and keep destinations under search', as
   const emptyProjects = page.locator('section[aria-label="Projects"]');
   await expect(emptyProjects.getByLabel('Project name')).toBeVisible();
 
-  // Library, Scheduled, Notifications and Show archive sit between search and the sections.
+  // Pages (the Space line replaced the old Library destination), Scheduled,
+  // Notifications and Show archive sit between search and the sections.
   const nav = page.locator('.sidebar-nav');
   const search = page.locator('.sidebar-search');
-  await expect(nav.getByRole('button', { name: 'Library', exact: true })).toBeVisible();
+  await expect(nav.getByRole('button', { name: 'Pages', exact: true })).toBeVisible();
   await expect(nav.getByRole('button', { name: 'Scheduled', exact: true })).toBeVisible();
   await expect(nav.getByRole('button', { name: /^Notifications/ })).toBeVisible();
   await expect(nav.getByRole('button', { name: 'Show archive', exact: true })).toBeVisible();

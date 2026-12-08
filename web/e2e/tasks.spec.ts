@@ -37,7 +37,9 @@ test('the owner task queue lists a work item and opens its detail', async ({ pag
       lifetime: 'persistent',
       name: 'A014 lead',
       slot_budget: 2,
-      daily_token_budget: 0
+      // The lead must be able to fund the group below: a group's budget may
+      // not exceed its lead agent's daily token budget.
+      daily_token_budget: 20_000
     }
   });
   expect(leadResponse.status()).toBe(201);
