@@ -1,6 +1,6 @@
 <script lang="ts">
   import { app } from '../../app-state.svelte';
-  import { adminTabFor, type AdminTabId } from '../../admin-tabs';
+  import { adminTabFor, adminTabsForPermissions, type AdminTabId } from '../../admin-tabs';
   import { router } from '../../router.svelte';
   import AdminTabs from './AdminTabs.svelte';
   import AdminUsers from './AdminUsers.svelte';
@@ -10,8 +10,12 @@
   import AdminServer from './AdminServer.svelte';
   import AdminProviders from './AdminProviders.svelte';
 
-  const activeTab = $derived(adminTabFor(router.route.name === 'admin' ? router.route.section : null));
   const sessionPermissions = $derived(app.session?.account.permissions ?? []);
+  const availableTabs = $derived(adminTabsForPermissions(sessionPermissions));
+  const activeTab = $derived(adminTabFor(
+    router.route.name === 'admin' ? router.route.section : null,
+    availableTabs
+  ));
   const canReachConsole = $derived(
     sessionPermissions.includes('accounts.read') || sessionPermissions.includes('server.read')
   );
@@ -37,7 +41,7 @@
           <p>Manage accounts and server control-plane settings. Account content is not shown here.</p>
         </div>
       </header>
-      <AdminTabs active={activeTab} onselect={selectTab} />
+      <AdminTabs tabs={availableTabs} active={activeTab} onselect={selectTab} />
       <div id="admin-panel" class="admin-panel" role="tabpanel" aria-labelledby={'admin-tab-' + activeTab} tabindex="0">
         {#if activeTab === 'users'}
           <AdminUsers />

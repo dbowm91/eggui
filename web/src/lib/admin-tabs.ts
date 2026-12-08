@@ -10,8 +10,17 @@ export const adminTabs = [
 export type AdminTab = (typeof adminTabs)[number];
 export type AdminTabId = AdminTab['id'];
 
-export function adminTabFor(section: string | null): AdminTabId {
-  return adminTabs.find(tab => tab.id === section)?.id ?? 'users';
+export function adminTabsForPermissions(permissions: readonly string[]): AdminTab[] {
+  return adminTabs.filter(tab =>
+    tab.id !== 'providers' || permissions.includes('providers.global.write')
+  );
+}
+
+export function adminTabFor(
+  section: string | null,
+  availableTabs: readonly AdminTab[] = adminTabs
+): AdminTabId {
+  return availableTabs.find(tab => tab.id === section)?.id ?? availableTabs[0]?.id ?? 'users';
 }
 
 /** Friendly labels for the server-owned permission catalogue. The permission keys are sent only as role values. */

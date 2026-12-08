@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { adminTabs, type AdminTabId } from '../../admin-tabs';
+  import type { AdminTab, AdminTabId } from '../../admin-tabs';
 
-  let { active, onselect }: {
+  let { tabs, active, onselect }: {
+    tabs: readonly AdminTab[];
     active: AdminTabId;
     onselect: (tab: AdminTabId) => void;
   } = $props();
@@ -13,25 +14,25 @@
 
   function onTabKeydown(event: KeyboardEvent) {
     const current = (event.target as HTMLElement).dataset.tab as AdminTabId | undefined;
-    const index = adminTabs.findIndex(tab => tab.id === current);
+    const index = tabs.findIndex(tab => tab.id === current);
     if (index < 0) return;
 
     let next = index;
-    if (event.key === 'ArrowRight') next = (index + 1) % adminTabs.length;
-    else if (event.key === 'ArrowLeft') next = (index + adminTabs.length - 1) % adminTabs.length;
+    if (event.key === 'ArrowRight') next = (index + 1) % tabs.length;
+    else if (event.key === 'ArrowLeft') next = (index + tabs.length - 1) % tabs.length;
     else if (event.key === 'Home') next = 0;
-    else if (event.key === 'End') next = adminTabs.length - 1;
+    else if (event.key === 'End') next = tabs.length - 1;
     else return;
 
     event.preventDefault();
-    const target = adminTabs[next];
+    const target = tabs[next];
     onselect(target.id);
     document.getElementById('admin-tab-' + target.id)?.focus();
   }
 </script>
 
 <div class="settings-tabs admin-tabs" role="tablist" aria-label="Administration sections" tabindex="-1" onkeydown={onTabKeydown}>
-  {#each adminTabs as tab (tab.id)}
+  {#each tabs as tab (tab.id)}
     <button
       id={'admin-tab-' + tab.id}
       type="button"
