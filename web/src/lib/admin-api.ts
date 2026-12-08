@@ -8,6 +8,7 @@ export async function adminRequest<T>(url: string, init?: RequestInit): Promise<
     headers: { Accept: 'application/json', ...init?.headers }
   });
   if (!response.ok) throw await errorFromResponse(response);
+  if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
 }
 

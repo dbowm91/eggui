@@ -16,6 +16,7 @@ const cookieHeaders = (cookie: string) => ({
 const secretFieldName = /"(?:api[_-]?key(?:_env)?|secret|secrets|authorization|credentials?|password|headers)"\s*:/i;
 
 async function assertRedacted(response: APIResponse | Response, sentinel: string, label: string): Promise<string> {
+  if (response.status() === 204) return '';
   const body = await response.text();
   // Assert booleans only: a regression must not echo the credential in test output.
   expect(body.includes(sentinel), label + ' must redact credential material').toBe(false);
@@ -107,6 +108,13 @@ async function expectQuotaExceeded(response: APIResponse, dimension: QuotaDimens
   expect(typeof body.message === 'string' && body.message.includes(dimension)).toBe(true);
 }
 
+async function expectQuotaUnavailable(response: APIResponse, dimension: QuotaDimension): Promise<void> {
+  expect(response.status()).toBe(503);
+  const body = await response.json() as { code?: unknown; message?: unknown };
+  expect(body.code).toBe('quota_unavailable');
+  expect(typeof body.message === 'string' && body.message.includes(dimension)).toBe(true);
+}
+
 test('H004 grants a shared provider to one account and refuses guessed or revoked access', async ({ page, browser, request }) => {
   test.setTimeout(180_000);
   const adminCookie = await loginAsAdmin(request);
@@ -169,10 +177,10 @@ test('H004 grants a shared provider to one account and refuses guessed or revoke
     await assertRedacted(await initialProviderList, sentinelCredential, 'GET /api/v1/admin/providers (initial)');
 
     let providerName = 'H004 mock provider ' + suffix;
-    await page.getByLabel('Name').fill(providerName);
+    await page.getByLabel('Name', { exact: true }).fill(providerName);
     await page.getByLabel('Provider type').fill('openai-compatible');
     await page.getByLabel('Base URL').fill(mockProviderUrl);
-    await page.getByLabel('API key').fill(sentinelCredential);
+    await page.getByLabel('API key', { exact: true }).fill(sentinelCredential);
     const createResponsePromise = page.waitForResponse(response => pathIs(response, 'POST', '/api/v1/admin/providers'));
     const createListResponsePromise = page.waitForResponse(response => pathIs(response, 'GET', '/api/v1/admin/providers'));
     await page.getByRole('button', { name: 'Create provider', exact: true }).click();
@@ -189,7 +197,7 @@ test('H004 grants a shared provider to one account and refuses guessed or revoke
     let providerCard = page.getByRole('heading', { name: providerName, exact: false }).locator('xpath=..');
     await providerCard.getByRole('button', { name: 'Edit', exact: true }).click();
     const updatedProviderName = providerName + ' updated';
-    await page.getByLabel('Name').fill(updatedProviderName);
+    await page.getByLabel('Name', { exact: true }).fill(updatedProviderName);
     const providerPath = '/api/v1/admin/providers/' + encodeURIComponent(currentProviderId);
     const updateResponsePromise = page.waitForResponse(response => pathIs(response, 'PUT', providerPath));
     await page.getByRole('button', { name: 'Save provider', exact: true }).click();
@@ -265,6 +273,9 @@ test('H004 grants a shared provider to one account and refuses guessed or revoke
       coding_workspaces: 0
     });
     await expect(page.getByRole('status')).toHaveText('Account quotas updated.');
+    await setAccountQuota(request, adminHeaders, recipientAccountId, {
+      global_daily_token_budget: null, storage_bytes: null, coding_workspaces: null
+    });
 
     // The administrator knows the id, but creation is not an access grant.
     const adminConversation = await request.post('/api/v1/conversations', {
@@ -320,6 +331,17 @@ test('H004 grants a shared provider to one account and refuses guessed or revoke
     });
     expect(recipientConversation.status()).toBe(201);
     recipientConversationId = (await recipientConversation.json() as { id: string }).id;
+    await setAccountQuota(request, adminHeaders, recipientAccountId, {
+      global_daily_token_budget: 0, storage_bytes: null, coding_workspaces: null
+    });
+    const zeroBudgetRefusal = await request.post('/api/v1/conversations/' + recipientConversationId + '/runs', {
+      headers: recipientRequestHeaders,
+      data: { user_content: 'Check the zero global-token budget before any provider call.', model_connection_id: currentProviderId, model_id: 'fixture-model' }
+    });
+    await expectQuotaExceeded(zeroBudgetRefusal, 'global_daily_token_budget');
+    await setAccountQuota(request, adminHeaders, recipientAccountId, {
+      global_daily_token_budget: null, storage_bytes: null, coding_workspaces: null
+    });
     await recipientPage.goto('/#/chat/' + recipientConversationId);
     await expect(recipientPage.locator('.chat-header')).toBeVisible({ timeout: 30_000 });
     const dispatchResponsePromise = recipientPage.waitForResponse(response =>
@@ -362,7 +384,7 @@ test('H004 grants a shared provider to one account and refuses guessed or revoke
       headers: recipientRequestHeaders,
       data: { user_content: 'Check the global token boundary.', model_connection_id: currentProviderId, model_id: 'fixture-model' }
     });
-    await expectQuotaExceeded(tokenQuotaRefusal, 'global_daily_token_budget');
+    await expectQuotaUnavailable(tokenQuotaRefusal, 'global_daily_token_budget');
 
     await setAccountQuota(request, adminHeaders, recipientAccountId, {
       global_daily_token_budget: null, storage_bytes: 0, coding_workspaces: null
