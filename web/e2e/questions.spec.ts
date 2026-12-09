@@ -7,6 +7,7 @@ const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
 const headers = { Origin: origin, 'Content-Type': 'application/json' };
 const evidence = resolve(process.cwd(), '../plans/closure/chat/010/screenshots');
+const evidence022 = resolve(process.cwd(), '../plans/closure/chat/022/screenshots');
 
 test.describe.configure({ timeout: 120_000 });
 
@@ -93,4 +94,40 @@ test('a question can be skipped and the agent continues', async ({ page, request
 
   await expect(page.locator('.question-card')).toHaveCount(0, { timeout: 30_000 });
   await expect(page.locator('.message--assistant').last()).toContainText('Thanks for the answers.', { timeout: 30_000 });
+});
+
+test('a free-form question survives a reload and can still be answered', async ({ page, request }) => {
+  await mkdir(evidence022, { recursive: true });
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const connection = await createConnection(request);
+  await page.goto('/');
+  await newChat(page);
+  await chooseModel(page, connection.name, 'freeform-question-model');
+
+  await page.locator('#message-draft').fill('Set up the release plan.');
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+
+  // The agent asks a question with no choices, so the card is free-form.
+  const card = page.locator('.question-card');
+  await expect(card).toBeVisible({ timeout: 30_000 });
+  await expect(card).toContainText('What would you like to call me?');
+  await expect(card.locator('.question-option')).toHaveCount(0);
+
+  // A reload must find the card again. The server omits the empty options
+  // list from the payload and the card reads that key.
+  await page.reload();
+  await expect(page.locator('.question-card')).toBeVisible({ timeout: 30_000 });
+  await expect(page.locator('.question-card')).toContainText('What would you like to call me?');
+  await expect(page.locator('.question-card textarea.question-input')).toBeVisible();
+  await page.screenshot({ path: resolve(evidence022, '01-freeform-question-after-reload.png'), fullPage: false });
+
+  await page.locator('.question-card textarea.question-input').fill('Call me Pip.');
+  await page.getByRole('button', { name: 'Send answer', exact: true }).click();
+
+  // The answer wakes the run and the agent continues with it.
+  await expect(page.locator('.question-card')).toHaveCount(0, { timeout: 30_000 });
+  await expect(page.locator('.message--assistant').last()).toContainText('Pip', { timeout: 30_000 });
+  expect(errors).toEqual([]);
+  await page.screenshot({ path: resolve(evidence022, '02-freeform-question-answered.png'), fullPage: false });
 });

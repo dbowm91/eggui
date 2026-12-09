@@ -4231,7 +4231,16 @@ class AppState {
     const next = { ...this.pendingQuestions };
     let changed = false;
     for (const set of sets) {
-      next[set.id] = set;
+      // The server omits an empty options list, so a free-form question
+      // arrives without the key the card reads. The live-event path
+      // normalizes it too, so both paths hand the card the same shape.
+      next[set.id] = {
+        ...set,
+        questions: (set.questions ?? []).map(question => ({
+          ...question,
+          options: question.options ?? []
+        }))
+      };
       changed = true;
     }
     if (changed) this.pendingQuestions = next;
