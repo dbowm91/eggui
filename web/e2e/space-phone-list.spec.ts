@@ -13,7 +13,9 @@ import { expect, test, type APIRequestContext } from '@playwright/test';
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = 'http://127.0.0.1:' + port;
 const headers = { Origin: origin, 'Content-Type': 'application/json' };
-const evidence = resolve(process.cwd(), '../plans/closure/chat/028/screenshots');
+// M029: the frames belong to the milestone that last changed this gate, so a
+// re-run does not overwrite the M028 record's own evidence.
+const evidence = resolve(process.cwd(), '../plans/closure/chat/029/screenshots');
 
 const seeded = 17;
 
@@ -61,6 +63,30 @@ test('the phone shows the page list instead of an empty canvas', async ({ page, 
   expect(box!.width, 'the list must use the phone width, not a narrow rail').toBeGreaterThan(300);
   await expect(list.locator('.space-inline-pages-head h2')).toHaveText('Pages');
   await expect(list.locator('.space-inline-pages-head > span')).not.toHaveText('0');
+
+  // M029: the list uses the height the toolbar and the Pages control gave
+  // back. What is under it is the page's own padding and the content's own
+  // border, and nothing else.
+  const edge = await page.evaluate(() => {
+    const spacePage = document.querySelector('.space-page');
+    const content = document.querySelector('.space-content');
+    const inline = document.querySelector('.space-inline-pages');
+    if (!spacePage || !content || !inline) return null;
+    const spaceStyle = getComputedStyle(spacePage);
+    const contentStyle = getComputedStyle(content);
+    return {
+      listBottom: inline.getBoundingClientRect().bottom,
+      pageBottom: spacePage.getBoundingClientRect().bottom,
+      pagePaddingBottom: parseFloat(spaceStyle.paddingBottom),
+      contentBorderBottom: parseFloat(contentStyle.borderBottomWidth),
+      contentPaddingBottom: parseFloat(contentStyle.paddingBottom)
+    };
+  });
+  expect(edge, 'the phone list must be laid out').not.toBeNull();
+  const slack = edge!.pageBottom - edge!.pagePaddingBottom
+    - (edge!.listBottom + edge!.contentBorderBottom + edge!.contentPaddingBottom);
+  expect(slack, 'the list must reach the content edge, with no band under it').toBeLessThanOrEqual(1);
+  expect(slack, 'the list must not reach past the content edge').toBeGreaterThanOrEqual(-1);
 
   // The new-page action is where the owner is looking, and it is the only
   // one on the phone: the toolbar's copy is hidden while no page is open.
@@ -187,13 +213,22 @@ test.describe('the list scrolls under a finger', () => {
 });
 
 test('the desktop keeps its column and shows no phone list', async ({ page, request }) => {
-  await seedPages(request, Date.now().toString(36));
+  const run = Date.now().toString(36);
+  await seedPages(request, run);
   for (const width of [641, 1000, 1440]) {
     await page.setViewportSize({ width, height: 900 });
     await page.goto('/#/space/pages');
-    await expect(page.locator('.space-tree-panel'), 'the tree must stay in its column at ' + width + 'px').toBeVisible();
+    const panel = page.locator('.space-tree-panel');
+    await expect(panel, 'the tree must stay in its column at ' + width + 'px').toBeVisible();
     await expect(page.locator('.space-inline-pages'), 'the phone list must stay out of the desktop at ' + width + 'px').toBeHidden();
     await expect(page.locator('.space-editor'), 'the desktop keeps its editor at ' + width + 'px').toBeVisible();
+    // M029: the tree fills from the store after the page has loaded, so the
+    // column is only evidence once the pages it seeded are in it. The frame
+    // the gate takes must show them, not an empty tree.
+    await expect(
+      panel.locator('.space-tree-item').filter({ hasText: title(run, 1) }).first(),
+      'the tree must hold the pages it seeded at ' + width + 'px'
+    ).toBeVisible();
     if (width === 1440) {
       await page.screenshot({ path: resolve(evidence, 'space-desktop-1440.png'), fullPage: false });
     }

@@ -527,6 +527,11 @@
     .space-page.no-page-open .space-toolbar { display: none; }
     .space-page.no-page-open .space-pages-bar { display: none; }
     .space-page.no-page-open :global(.space-editor) { display: none; }
+    /* M029: the toolbar and the Pages control give back 112 pixels while no
+       page is open, so the list takes the height they freed. The content
+       fills the page instead of keeping the fixed height it had when both
+       were on the phone, and the with-a-page state keeps its own. */
+    .space-page.no-page-open .space-content { height: auto; flex: 1; }
     /* The phone's list is the primary target, so its rows meet the house
        44-pixel target the desktop column does not have to meet. */
     .space-inline-pages :global(.space-tree-item) { min-height: 44px; }
