@@ -159,6 +159,29 @@ where the 29 tree-row findings are gone and nothing is added. The implementation
 `d726938`. See [the M027 plan](../implementation/chat/027-space-phone-page-list.md) and [its closure
 record](../closure/chat/027-status.md).
 
+- **M028 — On a phone the page list is the page** (corrective; closed; no schema). The owner's
+2026-12-09 instruction was to *'walk me through the pages on mobile - why have a blank canvas area
+that says to select a page or select new? seems like wasted space, when that could immediately show
+the list of pages. the user doesn't need to be directed to find the new button - and pages are more
+largely for agents/chats to produce and for users to interact with anyway. seems like that could be
+polished slightly more.'* Chat M027 moved the page list out of the phone's page flow and behind a
+**Pages** control that opened a full-screen sheet, but it left the Space page's own no-page state as
+the editor's **empty canvas** — *Pages / Select a page or create a new one* — a blank canvas that told
+the owner to go and find the new-page button while the pages themselves were not on the page at all.
+With no page open the phone now shows the **page list itself**, in the page's own flow, with the count,
+the **New page** action and the Archived filter in the list's own header; the empty canvas, the toolbar
+and the **Pages** control step aside while no page is open and come back with the page. Measured on the
+live instance at 390 by 844: the list is **368.81** pixels wide with **17 rows** of 346.44 by **44**,
+exactly **one** visible **New page** action, and the editor back at **300.97** with a page open. The
+rows meet the house 44-pixel target because on a phone the list is now the primary target; the
+**New page** button keeps the app's standard 32 pixels, which passes WCAG 2.5.8's 24-pixel AA minimum.
+The desktop keeps its column. The new gate fails without the correction (6 of its 7 cases), and the
+matched-pair audit differs only in the Space page on the two phone widths, where the 14 toolbar-button
+findings are gone and nothing is added. The milestone **supersedes M027's known risk** *'choosing a
+page takes two taps'*: on a phone the list is on the page, so choosing a page takes one. The
+implementation is committed at `6f7a5ad`. See [the M028 plan](../implementation/chat/028-space-phone-inline-page-list.md)
+and its [closure record](../closure/chat/028-status.md).
+
 - **M015 — Sidebar row menus: keyboard focus, portal parity, and honest evidence** (corrective; ready; no schema). Opening a sidebar row menu moves focus into it, but closing it with `Escape` leaves focus nowhere; the project and bot rows still render their menus inside the clipped `ContentStatic` popover, so only the conversation rows are portalled; the M011 after-header screenshot was never captured; and the row-menu test was softened to accept either geometry, which is how a clipped menu passed. Both project and bot rows get the portal, and M011's acceptance item 5 is amended to "fully inside the viewport and does not overlap the footer", because a menu that flips upward is correct for a last-row trigger. See [the M015 plan](../implementation/chat/015-sidebar-row-menu-focus-and-portal-parity.md).
 
 ## User-visible exit / risks

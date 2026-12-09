@@ -11,6 +11,13 @@ order at all**; the sheet rendered in place while the body scroll lock set `poin
 on `<body>`, so **the rows were drawn and dead to the finger**; and the sheet had to be reachable
 by a tap, not only by a keyboard. The desktop is untouched.
 
+Later milestones move parts of this page's subject: [Chat M028](028-status.md) makes the page list
+the phone's Space page when no page is open. The **Pages** control and the full-screen sheet are
+still there once a page is open, and the desktop is unchanged, but the no-page state is no longer
+the editor's empty canvas: the list stands in the page's own flow, with its own count, its own
+**New page** action and its own Archived filter. This record's known risk — *'choosing a page takes
+two taps'* — is superseded: on a phone the list is on the page, so choosing a page takes one.
+
 Owner instruction (2026-12-09): *'rework the mobile view for pages - it's very jumbled
 together and you can only see 2 pages listed there out of 17 which is a large usability issue to
 select a page for a user.'*
