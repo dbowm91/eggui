@@ -144,6 +144,15 @@ test('the Space tree is not squeezed into a rail on a phone', async ({ page }) =
   expect(editor!.y, 'the editor must sit below the tree at 390px').toBeGreaterThanOrEqual(rail!.y + rail!.height - 1);
   expect(rail!.width, 'the tree must use the phone width, not a narrow rail').toBeGreaterThan(300);
 
+  // Capture from the top of the tree, so the frame shows the tree using
+  // the phone width rather than a scrolled view of it.
+  await page.evaluate(() => {
+    for (const el of Array.from(document.querySelectorAll('*'))) {
+      if (el.scrollTop) el.scrollTop = 0;
+    }
+    window.scrollTo(0, 0);
+  });
+  await page.waitForTimeout(500);
   await page.screenshot({ path: resolve(evidence, 'space-tree-390.png'), fullPage: false });
 });
 
