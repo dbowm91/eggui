@@ -303,6 +303,9 @@
   .work-items-page { width: min(100%, 86rem); margin: 0 auto; padding: 1.5rem clamp(1rem, 4vw, 3rem) 3rem; }
   .work-items-header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
   .work-items-header h1 { margin: .5rem 0 .25rem; }
+  /* The queue link is a standalone target beside the heading, not a link
+     inside a sentence, so it carries the 24-pixel AA minimum height. */
+  .work-items-header > a { display: inline-flex; align-items: center; min-height: 24px; }
   .work-items-header p, .work-item-muted { color: var(--muted); }
   .work-item-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); align-items: end; gap: .75rem; margin: 1rem 0; padding: 1rem; border: 1px solid var(--border, #d5d5d5); border-radius: .75rem; }
   .work-item-filters label { display: grid; gap: .35rem; }

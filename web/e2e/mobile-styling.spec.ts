@@ -146,3 +146,18 @@ test('the Space tree is not squeezed into a rail on a phone', async ({ page }) =
 
   await page.screenshot({ path: resolve(evidence, 'space-tree-390.png'), fullPage: false });
 });
+
+test('the Work items header link meets the AA minimum target size', async ({ page }) => {
+  await mkdir(evidence, { recursive: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/#/tasks');
+  const link = page.getByRole('link', { name: 'Open owner attention queue' });
+  await expect(link).toBeVisible();
+  const box = await link.boundingBox();
+  expect(box, 'the header link must be laid out').not.toBeNull();
+  // The link sits beside the heading rather than inside a sentence, so the
+  // inline exception does not apply to it.
+  expect(box!.height, 'the header link must meet the 24-pixel AA minimum height').toBeGreaterThanOrEqual(24);
+
+  await page.screenshot({ path: resolve(evidence, 'tasks-link-390.png'), fullPage: false });
+});
