@@ -576,7 +576,8 @@
   .scheduled-link {
     border: none;
     background: none;
-    padding: 0;
+    padding: 2px 0;
+    min-height: 24px;
     font: inherit;
     color: var(--accent);
     cursor: pointer;

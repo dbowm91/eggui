@@ -3165,10 +3165,16 @@ body.sidebar-resizing::after {
 }
 
 .message-actions .btn {
-  width: 28px;
+  color: var(--muted);
+}
+
+/* Only the icon-only actions are square. A button that carries a visible
+   label keeps its own width so the glyph and the text cannot overlap. */
+.message-actions .btn.btn--icon {
+  width: 36px;
+  min-width: 36px;
   min-height: 28px;
   padding: 0;
-  color: var(--muted);
 }
 
 .message-actions .btn:hover,
