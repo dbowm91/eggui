@@ -127,7 +127,7 @@ conversation ends with no run and a second conversation the client made for itse
 | `npx playwright test chat-m021.spec.ts` | **3 passed** (1.4s, 1.6s, 1.2s), exit 0 (`target/e2e-m021-corrected.log`). With both source files at the pre-fix commit `e86c3c5`: **2 failed \| 1 passed** (exit 1, `target/e2e-m021-nofix.log`) — the routed conversation got no run and the bot never adopted a model; the new-chat case passes either way. |
 | the same browser gate at the pre-hosting baseline `aa21f0f` | **2 failed \| 1 passed** (2.1m), exit 1 (`target/e2e-prehost-browser.log`): `ids=[<routed> <second>] status=none` and `ids=[<second>] model=none`. The new-chat case passes there too, so the baseline's failure is the defect and not the harness. |
 | `npx playwright test bots.spec.ts pets.spec.ts m018-context-bound.spec.ts` | **30 passed** (7.3m), exit 0 (`target/e2e-m021-specs.log`). No harness wait was added to any of them. |
-| `npm --prefix web run test:e2e` (aggregate) | **green** — 248 tests: 247 passed, 1 skipped, 0 failed (16.4m), exit 0 (`target/e2e-m021-final.log`). The skip is `web/e2e/live-eggsearch.spec.ts:29`, which needs a live Eggsearch the gate does not run. |
+| `npx playwright test --reporter=list` (aggregate) | **green** — 248 tests: 247 passed, 1 skipped, 0 failed (16.4m), exit 0 (`target/e2e-m021-final.log`). The skip is `web/e2e/live-eggsearch.spec.ts:29`, which needs a live Eggsearch the gate does not run. The exact command, with its ports and its fresh data and config directories, is recorded in the H005 closure record's Aggregate browser suite section. |
 
 ## Browser evidence
 

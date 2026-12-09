@@ -131,17 +131,21 @@ adds the M030 browser gate and its screenshots and changes no product code.
 | npm --prefix web run test | 1199 passed across 129 files |
 | npm --prefix web run build | pass |
 | npx playwright test hosting-h004.spec.ts | pass (the two-account H004 gate, including the quota boundaries and the revoke flow) |
-| npm --prefix web run test:e2e (aggregate) | **green** — 248 tests: 247 passed, 1 skipped, 0 failed (16.4m), exit 0 (`target/e2e-m021-final.log`), on the tree that carries [Chat M021](../../implementation/chat/021-route-bound-first-message.md). The fourteen failures the routing defect caused are cured by that plan; the skip is `web/e2e/live-eggsearch.spec.ts:29`, which needs a live Eggsearch. See Aggregate browser suite. |
+| npx playwright test --reporter=list (aggregate) | **green** — 248 tests: 247 passed, 1 skipped, 0 failed (16.4m), exit 0 (`target/e2e-m021-final.log`), on the tree that carries [Chat M021](../../implementation/chat/021-route-bound-first-message.md). The fourteen failures the routing defect caused are cured by that plan; the skip is `web/e2e/live-eggsearch.spec.ts:29`, which needs a live Eggsearch. See Aggregate browser suite. |
 
 ### Aggregate browser suite
 
-The whole browser suite was run in this session against the tree at HEAD, with fresh data and
+The whole browser suite was run in this session against the tree that carries
+[Chat M021](../../implementation/chat/021-route-bound-first-message.md), with fresh data and
 config directories:
 
 ~~~sh
 cd web
-EGGUI_E2E_DATA_DIR=target/e2e-data-final EGGUI_E2E_CONFIG_DIR=target/e2e-config-final \
-  npx playwright test --reporter=list
+EGGUI_E2E_PORT=4680 EGGUI_MOCK_PROVIDER_PORT=4681 EGGUI_WIDGET_PORT=4682 \
+EGGUI_FIXTURE_PLUGIN_PORT=4683 \
+EGGUI_E2E_DATA_DIR=target/e2e-data-m021final EGGUI_E2E_CONFIG_DIR=target/e2e-config-m021final \
+  npx playwright test --reporter=list > ../target/e2e-m021-final.log 2>&1
+echo "AGGREGATE_EXIT=$?" >> ../target/e2e-m021-final.log
 ~~~
 
 Result: **247 passed, 1 skipped, 0 failed (16.4m), exit 0** (`target/e2e-m021-final.log`) — 248
