@@ -27,7 +27,16 @@ M016, and approved M016's shape the same day. **M016 was implemented on 2026-12-
 is closed**: the three extension blocks now sit behind one list of three live summary
 rows, the tab measures **644 pixels**, and M014's acceptance item 2 and M012's
 acceptance item 4 are met. M013 and M015 are **ready** and unstarted. No schema, no API,
-no event and no export change.
+no event and no export change. Chat M022, the corrective milestone for the free-form
+question crash that the 2026-12-09 live-provider run against `muse-spark-1.3-contributor`
+found, is **closed**: an agent that asks a question without choices left the server omitting
+the empty options list from the payload, the reload path stored that payload as it arrived,
+and the card read a missing key — so the chat threw `TypeError: Cannot read properties of
+undefined (reading 'length')`, no answer card rendered, and the run waited for an answer the
+owner could not give. The reload path now normalizes the omitted key the way the live-event
+path already did, the unit gate and the browser gate both fail without the change, and the
+aggregate browser suite is green (249 tests, 248 passed, 1 skipped, 0 failed). No schema, no
+API, no event, no export change. The implementation is committed at `725618f`.
 Refs: `plans/000-long-term-specification.md`, `plans/001-terminology-and-domain-model.md`, ADR-0001, ADR-0003, ADR-0012.
 
 ## Purpose / owner
@@ -90,6 +99,8 @@ M016 re-planned those three blocks behind the same disclosure pattern the catalo
   web unit suite passes (122 files / 1160 tests), and the theme-sensitive browser suites pass (50). No
   schema, API, event, export or CSP change. The implementation is committed at `82b555c`. See [the M020 plan](../implementation/chat/020-ink-palettes-and-off-white-dark-text.md)
   and [its closure record](../closure/chat/020-status.md).
+
+- **M022 — A pending question must survive a reload** (corrective; closed; no schema). An agent that asks a question **without choices** left the server omitting the empty options list from the payload — the wire type carries it with `skip_serializing_if = "Vec::is_empty"` — and the client read the missing key: the live-event path normalized it, but the reload path stored the payload as it arrived, so the card read `current.options.length` on `undefined` and the chat threw `TypeError: Cannot read properties of undefined (reading 'length')`. No answer card rendered and the run waited for an answer the owner could not give. The defect was found by the **live-provider run** of 2026-12-09 against `muse-spark-1.3-contributor`, whose model asked three free-form questions; the mock fixture could not have found it, because it always offered choices. The reload path now normalizes the omitted key the way the live-event path already did, one line and one client-side change. The new unit gate and the new browser case both **fail without the change** — the unit gate with the exact TypeError at `QuestionCard.svelte:123` — and the aggregate browser suite is green (249 tests, 248 passed, 1 skipped, 0 failed). See [the M022 plan](../implementation/chat/022-pending-question-after-reload.md) and [its closure record](../closure/chat/022-status.md).
 
 - **M015 — Sidebar row menus: keyboard focus, portal parity, and honest evidence** (corrective; ready; no schema). Opening a sidebar row menu moves focus into it, but closing it with `Escape` leaves focus nowhere; the project and bot rows still render their menus inside the clipped `ContentStatic` popover, so only the conversation rows are portalled; the M011 after-header screenshot was never captured; and the row-menu test was softened to accept either geometry, which is how a clipped menu passed. Both project and bot rows get the portal, and M011's acceptance item 5 is amended to "fully inside the viewport and does not overlap the footer", because a menu that flips upward is correct for a last-row trigger. See [the M015 plan](../implementation/chat/015-sidebar-row-menu-focus-and-portal-parity.md).
 

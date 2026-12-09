@@ -1,8 +1,9 @@
 # Chat M022 — A pending question must survive a reload
 
-Status: **implemented** (2026-12-09). Corrective plan. The implementation lands on
-`feat/reconcile-agent-web-memory-20261122` (base `6316330`) in the commit that carries this plan;
-the closure record names that commit. No schema, no API, no event, no export change.
+Status: **implemented and closed** (2026-12-09,
+[closure record](../../closure/chat/022-status.md)). Corrective plan. The implementation is
+committed at `725618f` on `feat/reconcile-agent-web-memory-20261122` (base `6316330`). No schema,
+no API, no event, no export change.
 Baseline: `6316330` — the branch tip after the Chat M021 corrective line.
 
 Predecessors: [Chat M021](021-route-bound-first-message.md) (the corrective milestone for the
