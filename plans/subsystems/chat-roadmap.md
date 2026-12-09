@@ -124,6 +124,41 @@ desktop-layout claim: the panels now follow the page at every width, not only on
 implementation is committed at `c05a8c4`. See [the M025 plan](../implementation/chat/025-space-reading-order-and-scroll.md)
 and its [closure record](../closure/chat/025-status.md).
 
+- **M026 — An incognito chat must not carry a disclaimer** (corrective; closed; no schema). The owner's
+2026-12-09 instruction was to *'remove the disclaimer at the top of the page for incognito chat.
+it's over-verbose and we need to avoid that, users know what incognito means and doesn't need
+explaining, wastes precious vertical space.'* Turning incognito on raised a toast at the top of the
+page that explained what incognito does in three lines — *"Incognito is on. Future responses will
+not use or create memory; this chat stays saved and searchable."* — measured at `y = 72` and
+**83 pixels** tall at 1440 pixels, and fixed to the bottom of the window over the composer at 390
+pixels. The same explanation appeared twice more: as a paragraph in the Details panel and in the
+toggle's tooltip. All three are gone; the toggle's own pressed state carries the state and the
+Details panel still reads `Off (incognito)`. The Settings page keeps its one line, which is where
+the behaviour is documented. The new browser gate watches the body with a `MutationObserver` — a
+toast lands a moment after the click, so a one-shot count reads the page too early — and fails
+without the correction (2 of 3 cases). The implementation is committed at `3b68ff6`. See [the M026
+plan](../implementation/chat/026-incognito-copy.md) and [its closure record](../closure/chat/026-status.md).
+
+- **M027 — A phone must be able to reach every page** (corrective; closed; no schema). The owner's
+2026-12-09 instruction was to *'rework the mobile view for pages - it's very jumbled together and
+you can only see 2 pages listed there out of 17 which is a large usability issue to select a page
+for a user.'* The Space page put the page tree in a strip above the editor, and on a phone that
+strip was **122 pixels** tall: two or three rows out of seventeen, with the row below them cut in
+half. A strip of seventeen rows needs about 680 pixels, which no phone layout gives above the
+editor, so the tree now leaves the phone's page flow: a **Pages** control carries the count and
+opens the list as a **full-screen sheet** that holds every page. Two further defects came with it
+and are corrected: the tree's roving `tabindex` compared the first row against `roots[0]` by object
+identity and never matched, so with no page open **no row in the tree was in the tab order at all**
+(measured: 0 rows before, 1 after); and the sheet rendered in place while the body scroll lock set
+`pointer-events: none` on `<body>`, so the rows were **drawn and dead to the finger** — the fix is
+`preventScroll={false}`, the way every other dialog in the app does. A tap now opens a page, a real
+touch swipe moves the list from 0 to **687** pixels, and the editor starts at **262** where the
+strip used to hold it. The desktop keeps its column. The new gate fails without the correction (6
+of 10 cases), and the matched-pair audit differs only in the Space page on the two phone widths,
+where the 29 tree-row findings are gone and nothing is added. The implementation is committed at
+`d726938`. See [the M027 plan](../implementation/chat/027-space-phone-page-list.md) and [its closure
+record](../closure/chat/027-status.md).
+
 - **M015 — Sidebar row menus: keyboard focus, portal parity, and honest evidence** (corrective; ready; no schema). Opening a sidebar row menu moves focus into it, but closing it with `Escape` leaves focus nowhere; the project and bot rows still render their menus inside the clipped `ContentStatic` popover, so only the conversation rows are portalled; the M011 after-header screenshot was never captured; and the row-menu test was softened to accept either geometry, which is how a clipped menu passed. Both project and bot rows get the portal, and M011's acceptance item 5 is amended to "fully inside the viewport and does not overlap the footer", because a menu that flips upward is correct for a last-row trigger. See [the M015 plan](../implementation/chat/015-sidebar-row-menu-focus-and-portal-parity.md).
 
 ## User-visible exit / risks

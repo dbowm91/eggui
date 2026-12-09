@@ -19,6 +19,14 @@ and gives the page its own scroll area; the phone order is unchanged, with the t
 the editor at 367. The measurements and the gates recorded here were taken against the source as
 it stood at `c9a9ab6` and remain true of it; the correction is `c05a8c4`.
 
+**Correction (2026-12-09, [Chat M027](../../implementation/chat/027-space-phone-page-list.md)).**
+The phone layout this record measured has changed again, because the page tree no longer sits in the
+phone's flow. The 122-pixel strip above the editor could hold two or three of seventeen pages, so
+Chat M027 took the tree out of the phone's layout and replaced it with a **Pages** control that
+opens the list as a full-screen sheet. The editor now starts at **262** pixels rather than the 367
+this record measured, and the tree rows are no longer beside it on a phone. The desktop layout, the
+document order and the panels' own measurements are unchanged.
+
 Owner instruction (2026-12-09): *'work on refining the frontend styling and verifying mobile
 optimization. use web browser tool as you go for iteration and improvement. design needs to stay
 clean and usable, don't add verbosity where it's not needed.'*

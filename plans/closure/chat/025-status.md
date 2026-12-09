@@ -12,6 +12,12 @@ scroll area. The visual order on a phone is unchanged: the tree still starts at 
 the editor at **367**. The matched-pair audit is byte-for-byte identical before and after,
 and no control is left under WCAG 2.5.8's 24-pixel AA minimum.
 
+Later milestones move parts of this page's subject: [Chat M027](027-status.md) takes the page tree out
+of the phone's flow — it was a 122-pixel strip that held two or three of seventeen pages — and
+replaces it with a **Pages** control and a full-screen list. The editor now starts at **262** pixels
+on a phone rather than the 367 this record measured, and the tree rows are no longer beside it.
+The document order, the desktop layout and the panels' own measurements are unchanged.
+
 Owner instruction (2026-12-09): *'work on refining the frontend styling and verifying mobile
 optimization. use web browser tool as you go for iteration and improvement. design needs to stay
 clean and usable, don't add verbosity where it's not needed.'*

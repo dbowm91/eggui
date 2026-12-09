@@ -9,7 +9,11 @@ apart from the three surfaces that were corrected, and no control is left under 
 
 Later milestones move parts of this page's subject: [Chat M025](025-status.md) puts the Space page's
 per-page panels below the page content at every width, so the Space page's desktop arrangement is no
-longer the one this record measured. The claims here describe the corrections this milestone made.
+longer the one this record measured. [Chat M027](027-status.md) goes further on the phone: the Space
+page's tree leaves the phone's flow below 640 pixels and is reached through a **Pages** control and
+a full-screen list, so the phone geometry this record measured — the tree beside the editor, with the
+title in full — is now the geometry of that list. The claims here describe the corrections this
+milestone made.
 
 Owner instruction (2026-12-09): *'work on refining the frontend styling and verifying mobile
 optimization. use web browser tool as you go for iteration and improvement. design needs to stay
