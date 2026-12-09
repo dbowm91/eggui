@@ -331,33 +331,6 @@
     {#if actionError}<p class="space-action-message" role="status">{actionError}</p>{/if}
     {#if spaceState.error && !spaceState.conflict}<p class="space-action-message" role="alert">{spaceState.error}</p>{/if}
 
-    {#if spaceState.current}
-      <div class="page-living-grid">
-        <PageRefreshControls page={spaceState.current} autoApplyBusy={spaceState.autoApplyBusy} onAutoApply={enabled => spaceState.setAutoApply(enabled)} />
-        <PageSources
-          pageId={spaceState.current.id}
-          sources={spaceState.sources}
-          loading={spaceState.loadingSources}
-          adding={spaceState.addingSource}
-          error={spaceState.sourcesError}
-          onAdd={(input, context) => spaceState.addPageSource(input, context)}
-          onRemove={source => spaceState.removePageSource(source)}
-        />
-        <PageProposalInbox
-          page={spaceState.current}
-          proposals={spaceState.proposals}
-          baseRevisions={spaceState.proposalBaseRevisions}
-          loading={spaceState.loadingProposals}
-          applyingId={spaceState.applyingProposalId}
-          rejectingId={spaceState.rejectingProposalId}
-          error={spaceState.proposalsError}
-          onReload={() => void spaceState.loadPageProposals()}
-          onApply={proposalId => spaceState.applyPageProposal(proposalId)}
-          onReject={proposalId => spaceState.rejectPageProposal(proposalId)}
-        />
-      </div>
-    {/if}
-
     <div class="space-content">
       <aside class="space-tree-panel" aria-label="Pages">
         <div class="space-panel-heading"><h2>Pages</h2><span>{spaceState.pages.length}</span></div>
@@ -403,11 +376,38 @@
         onRemoveAsset={id => void spaceState.removeAsset(id)}
       />
     </div>
+
+    {#if spaceState.current}
+      <div class="page-living-grid">
+        <PageRefreshControls page={spaceState.current} autoApplyBusy={spaceState.autoApplyBusy} onAutoApply={enabled => spaceState.setAutoApply(enabled)} />
+        <PageSources
+          pageId={spaceState.current.id}
+          sources={spaceState.sources}
+          loading={spaceState.loadingSources}
+          adding={spaceState.addingSource}
+          error={spaceState.sourcesError}
+          onAdd={(input, context) => spaceState.addPageSource(input, context)}
+          onRemove={source => spaceState.removePageSource(source)}
+        />
+        <PageProposalInbox
+          page={spaceState.current}
+          proposals={spaceState.proposals}
+          baseRevisions={spaceState.proposalBaseRevisions}
+          loading={spaceState.loadingProposals}
+          applyingId={spaceState.applyingProposalId}
+          rejectingId={spaceState.rejectingProposalId}
+          error={spaceState.proposalsError}
+          onReload={() => void spaceState.loadPageProposals()}
+          onApply={proposalId => spaceState.applyPageProposal(proposalId)}
+          onReject={proposalId => spaceState.rejectPageProposal(proposalId)}
+        />
+      </div>
+    {/if}
   {/if}
 </section>
 
 <style>
-  .space-page { display: flex; flex-direction: column; gap: .75rem; min-width: 0; min-height: 0; padding: 1rem; }
+  .space-page { display: flex; flex: 1; flex-direction: column; gap: .75rem; min-width: 0; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 1rem; }
   .space-page-header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
   .space-page-header h1 { margin: 0; font-size: 1.45rem; }
   .space-refresh-summary { margin: .2rem 0 0; color: var(--text-muted, #888); font-size: .75rem; }
@@ -437,5 +437,5 @@
   @media (max-width: 1200px) { .page-living-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .page-living-grid > :global(.page-proposals) { grid-column: 1 / -1; } }
   @media (max-width: 1000px) { .space-content { grid-template-columns: minmax(10rem, 12rem) minmax(0, 1fr); } .space-content > :global(.space-details) { display: none; } }
   @media (max-width: 700px) { .page-living-grid { grid-template-columns: 1fr; } .page-living-grid > :global(.page-proposals) { grid-column: auto; } }
-  @media (max-width: 640px) { .space-page { padding: .6rem; } .space-content { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(6rem, 32%) minmax(0, 1fr); height: calc(100dvh - 11rem); min-height: 24rem; } .space-tree-panel { padding: .4rem; border-right: 0; border-bottom: 1px solid var(--border, rgba(127,127,127,.22)); } .space-toolbar { gap: .25rem; } .space-toolbar :global(.btn) { padding-inline: .45rem; font-size: .75rem; } .space-archived-toggle { margin-left: 0; } .space-move-form { align-items: flex-start; flex-direction: column; } .space-content { order: 0; } .page-living-grid { order: 1; } }
+  @media (max-width: 640px) { .space-page { padding: .6rem; } .space-content { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(6rem, 32%) minmax(0, 1fr); height: calc(100dvh - 11rem); min-height: 24rem; } .space-tree-panel { padding: .4rem; border-right: 0; border-bottom: 1px solid var(--border, rgba(127,127,127,.22)); } .space-toolbar { gap: .25rem; } .space-toolbar :global(.btn) { padding-inline: .45rem; font-size: .75rem; } .space-archived-toggle { margin-left: 0; } .space-move-form { align-items: flex-start; flex-direction: column; } }
 </style>
