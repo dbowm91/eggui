@@ -16,11 +16,14 @@ import { expect, test } from '@playwright/test';
 
 const evidence = resolve(process.cwd(), '../plans/closure/chat/024/screenshots');
 
-test('the Space tree and editor stay above the fold on a phone', async ({ page }) => {
+test('the page the owner opened stays above the fold on a phone', async ({ page }) => {
   await mkdir(evidence, { recursive: true });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/#/space');
-  await expect(page.getByRole('region', { name: 'Page tree' })).toBeVisible();
+
+  // M027: the tree moved into the phone page list, so the page the owner
+  // opens now starts where the tree strip used to be.
+  await expect(page.locator('.space-pages-trigger')).toBeVisible();
 
   // Create and save a page, so the per-page panels are rendered.
   await page.getByRole('button', { name: 'New page', exact: true }).click();
@@ -29,14 +32,12 @@ test('the Space tree and editor stay above the fold on a phone', async ({ page }
   await expect(page.getByText('Saved', { exact: true })).toBeVisible();
   await expect(page.locator('.page-living-grid')).toBeVisible();
 
-  const tree = await page.locator('.space-tree-panel').boundingBox();
   const editor = await page.locator('.space-editor').boundingBox();
   const panels = await page.locator('.page-living-grid').boundingBox();
-  expect(tree, 'the page tree must be laid out').not.toBeNull();
   expect(editor, 'the page editor must be laid out').not.toBeNull();
   expect(panels, 'the per-page panels must be laid out').not.toBeNull();
 
-  // The tree and the editor come before the panels, so the page the owner
+  // The editor comes before the panels, so the page the owner
   // opened is reachable without scrolling past the panels.
   expect(
     editor!.y,

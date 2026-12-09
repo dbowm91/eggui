@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
+  import { FileText } from '@lucide/svelte';
   import type { LibraryAsset } from '../../api';
   import { router } from '../../router.svelte';
   import { libraryState } from '../../library-state.svelte';
@@ -13,6 +14,7 @@
   import PageSources from './PageSources.svelte';
   import PageProposalInbox from './PageProposalInbox.svelte';
   import PageRefreshControls from './PageRefreshControls.svelte';
+  import PageListDialog from './PageListDialog.svelte';
 
   let {
     view = 'pages',
@@ -28,6 +30,7 @@
   let actionError = $state('');
   let creatingPageChat = $state(false);
   let creatingPage = $state(false);
+  let pageListOpen = $state(false);
 
   onMount(() => {
     void spaceState.loadPages();
@@ -68,28 +71,48 @@
     // and only then fall back to the tree itself.
     const deadline = Date.now() + 1000;
     const attempt = () => {
-      const items = Array.from(document.querySelectorAll<HTMLButtonElement>('.space-tree-item[data-page-id]'));
+      // The phone sheet holds a second tree, so only the visible one is
+      // worth focusing. A hidden row would swallow the focus.
+      const items = Array.from(document.querySelectorAll<HTMLButtonElement>('.space-tree-item[data-page-id]'))
+        .filter(item => item.getClientRects().length > 0);
       const target = id ? items.find(item => item.dataset.pageId === id) : undefined;
       if (target) {
         target.focus();
         return;
       }
-      if (id && Date.now() < deadline) {
-        requestAnimationFrame(attempt);
-        return;
-      }
-      const tree = document.querySelector<HTMLElement>('[role="tree"]');
+      const tree = Array.from(document.querySelectorAll<HTMLElement>('[role="tree"]'))
+        .find(element => element.getClientRects().length > 0);
       if (tree) {
+        if (id && Date.now() < deadline) {
+          requestAnimationFrame(attempt);
+          return;
+        }
         tree.tabIndex = -1;
         tree.focus();
+        return;
       }
+      // M027: on a phone the tree is not on the page, so the focus belongs
+      // to the page itself: its title, or the control that opens the page
+      // list when no page is open.
+      const title = document.querySelector<HTMLInputElement>('#space-page-title');
+      if (title) {
+        title.focus();
+        return;
+      }
+      document.querySelector<HTMLElement>('.space-pages-trigger')?.focus();
     };
     requestAnimationFrame(attempt);
   }
 
-  async function selectPage(id: string) {
+  async function selectPage(id: string, source: 'tree' | 'sheet' = 'tree') {
     if (!(await confirmDiscard())) return;
     router.navigate('/space/pages/' + encodeURIComponent(id));
+    if (source === 'sheet') {
+      // The sheet closes and hands the focus back to its trigger. The inline
+      // tree is not part of the phone layout, so there is no row to focus.
+      pageListOpen = false;
+      return;
+    }
     await tick();
     focusTreeItem(id);
   }
@@ -331,6 +354,30 @@
     {#if actionError}<p class="space-action-message" role="status">{actionError}</p>{/if}
     {#if spaceState.error && !spaceState.conflict}<p class="space-action-message" role="alert">{spaceState.error}</p>{/if}
 
+    <div class="space-pages-bar">
+      <button
+        class="space-pages-trigger"
+        type="button"
+        aria-haspopup="dialog"
+        onclick={() => (pageListOpen = true)}
+      >
+        <FileText class="icon-sm" aria-hidden="true" />
+        <span>Pages</span>
+        <span class="space-pages-count">{spaceState.pages.length}</span>
+      </button>
+      <span class="space-pages-current">{spaceState.current?.title ?? 'No page open'}</span>
+    </div>
+
+    <PageListDialog
+      open={pageListOpen}
+      roots={spaceState.tree}
+      selectedId={spaceState.current?.id ?? null}
+      showArchived={spaceState.showArchived}
+      onClose={() => (pageListOpen = false)}
+      onSelect={id => void selectPage(id, 'sheet')}
+      onRestore={id => void spaceState.restore(id)}
+    />
+
     <div class="space-content">
       <aside class="space-tree-panel" aria-label="Pages">
         <div class="space-panel-heading"><h2>Pages</h2><span>{spaceState.pages.length}</span></div>
@@ -437,5 +484,10 @@
   @media (max-width: 1200px) { .page-living-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .page-living-grid > :global(.page-proposals) { grid-column: 1 / -1; } }
   @media (max-width: 1000px) { .space-content { grid-template-columns: minmax(10rem, 12rem) minmax(0, 1fr); } .space-content > :global(.space-details) { display: none; } }
   @media (max-width: 700px) { .page-living-grid { grid-template-columns: 1fr; } .page-living-grid > :global(.page-proposals) { grid-column: auto; } }
-  @media (max-width: 640px) { .space-page { padding: .6rem; } .space-content { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(6rem, 32%) minmax(0, 1fr); height: calc(100dvh - 11rem); min-height: 24rem; } .space-tree-panel { padding: .4rem; border-right: 0; border-bottom: 1px solid var(--border, rgba(127,127,127,.22)); } .space-toolbar { gap: .25rem; } .space-toolbar :global(.btn) { padding-inline: .45rem; font-size: .75rem; } .space-archived-toggle { margin-left: 0; } .space-move-form { align-items: flex-start; flex-direction: column; } }
+  .space-pages-bar { display: none; align-items: center; gap: .5rem; }
+  .space-pages-trigger { display: inline-flex; align-items: center; gap: .4rem; min-height: 44px; padding: 0 .7rem; border: 1px solid var(--border, rgba(127,127,127,.24)); border-radius: .5rem; background: var(--surface, transparent); color: inherit; font: inherit; font-size: .85rem; cursor: pointer; }
+  .space-pages-trigger:focus-visible { outline: 2px solid var(--accent, #6c9fff); outline-offset: 1px; }
+  .space-pages-count { padding: .05rem .4rem; border-radius: 999px; background: var(--surface-hover, rgba(127,127,127,.15)); font-size: .75rem; }
+  .space-pages-current { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted, #888); font-size: .8rem; }
+  @media (max-width: 640px) { .space-page { padding: .6rem; } .space-content { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); height: calc(100dvh - 11rem); min-height: 24rem; } .space-tree-panel { display: none; } .space-pages-bar { display: flex; } .space-toolbar { gap: .25rem; } .space-toolbar :global(.btn) { padding-inline: .45rem; font-size: .75rem; } .space-archived-toggle { margin-left: 0; } .space-move-form { align-items: flex-start; flex-direction: column; } }
 </style>

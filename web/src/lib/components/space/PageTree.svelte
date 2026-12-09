@@ -5,12 +5,14 @@
     roots,
     selectedId,
     showArchived = false,
+    label = 'Page tree',
     onSelect,
     onRestore
   }: {
     roots: PageTreeNode[];
     selectedId: string | null;
     showArchived?: boolean;
+    label?: string;
     onSelect: (id: string) => void;
     onRestore?: (id: string) => void;
   } = $props();
@@ -71,7 +73,7 @@
 
 {#snippet renderNodes(nodes: PageTreeNode[], level: number)}
   <ul class="space-tree-list" role={level === 0 ? 'tree' : 'group'} aria-label={level === 0 ? 'Pages' : undefined} onkeydown={level === 0 ? handleKeydown : undefined}>
-    {#each nodes as node (node.page.id)}
+    {#each nodes as node, index (node.page.id)}
       <li role="none">
         <div class="space-tree-row" style={'--tree-level: ' + level}>
           <button
@@ -83,7 +85,7 @@
             aria-expanded={node.children.length ? expanded(node.page.id) : undefined}
             aria-current={selectedId === node.page.id ? 'page' : undefined}
             aria-selected={selectedId === node.page.id}
-            tabindex={selectedId === node.page.id || (!selectedId && level === 0 && node === roots[0]) ? 0 : -1}
+            tabindex={selectedId === node.page.id || (!selectedId && level === 0 && index === 0) ? 0 : -1}
             onclick={() => onSelect(node.page.id)}
           >
             {#if node.children.length}
@@ -108,7 +110,7 @@
   </ul>
 {/snippet}
 
-<div class="space-tree" bind:this={treeRoot} role="region" aria-label="Page tree">
+<div class="space-tree" bind:this={treeRoot} role="region" aria-label={label}>
   {#if roots.length}
     {@render renderNodes(roots, 0)}
   {:else}

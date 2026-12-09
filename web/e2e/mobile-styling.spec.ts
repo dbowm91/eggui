@@ -119,11 +119,10 @@ test('the labelled action keeps its glyph and its label apart', async ({ page, r
   }
 });
 
-test('the Space tree is not squeezed into a rail on a phone', async ({ page }) => {
+test('the phone page list is not squeezed into a rail', async ({ page }) => {
   await mkdir(evidence, { recursive: true });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/#/space/pages');
-  await expect(page.getByRole('region', { name: 'Page tree' })).toBeVisible();
 
   await page.getByRole('button', { name: 'New page', exact: true }).click();
   const title = 'A mobile page with a long title ' + Date.now().toString(36);
@@ -131,20 +130,18 @@ test('the Space tree is not squeezed into a rail on a phone', async ({ page }) =
   await page.locator('.space-editor-save').getByRole('button', { name: 'Save', exact: true }).click();
   await expect(page.getByText('Saved', { exact: true })).toBeVisible();
 
-  const item = page.locator('.space-tree-item').filter({ hasText: title }).first();
+  // M027: the tree lives in the phone page list, and the list is the phone.
+  await page.locator('.space-pages-trigger').click();
+  const item = page.locator('.space-pages-sheet .space-tree-item').filter({ hasText: title }).first();
   await expect(item).toBeVisible();
   const clipped = await item.locator('.space-tree-title').evaluate(element => element.scrollWidth > element.clientWidth + 1);
-  expect(clipped, 'the page title must not be cut off in the tree at 390px').toBe(false);
+  expect(clipped, 'the page title must not be cut off in the page list at 390px').toBe(false);
 
-  const rail = await page.locator('.space-tree-panel').boundingBox();
-  const editor = await page.locator('.space-editor').boundingBox();
-  expect(rail, 'the page tree must be laid out').not.toBeNull();
-  expect(editor, 'the page editor must be laid out').not.toBeNull();
-  // The tree stacks above the editor instead of sharing the width with it.
-  expect(editor!.y, 'the editor must sit below the tree at 390px').toBeGreaterThanOrEqual(rail!.y + rail!.height - 1);
-  expect(rail!.width, 'the tree must use the phone width, not a narrow rail').toBeGreaterThan(300);
+  const rail = await page.locator('.space-pages-sheet .space-tree').boundingBox();
+  expect(rail, 'the page list must be laid out').not.toBeNull();
+  expect(rail!.width, 'the page list must use the phone width, not a narrow rail').toBeGreaterThan(300);
 
-  // Capture from the top of the tree, so the frame shows the tree using
+  // Capture from the top of the list, so the frame shows the list using
   // the phone width rather than a scrolled view of it.
   await page.evaluate(() => {
     for (const el of Array.from(document.querySelectorAll('*'))) {
@@ -155,7 +152,6 @@ test('the Space tree is not squeezed into a rail on a phone', async ({ page }) =
   await page.waitForTimeout(500);
   await page.screenshot({ path: resolve(evidence, 'space-tree-390.png'), fullPage: false });
 });
-
 test('the Work items header link meets the AA minimum target size', async ({ page }) => {
   await mkdir(evidence, { recursive: true });
   await page.setViewportSize({ width: 390, height: 844 });

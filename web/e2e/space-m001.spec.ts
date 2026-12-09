@@ -32,7 +32,24 @@ for (const viewport of [
 
     await page.setViewportSize({ width: viewport.width, height: viewport.height });
     await page.goto('/#/space/pages');
-    await expect(page.getByRole('region', { name: 'Page tree' })).toBeVisible();
+    // M027: on a phone the tree lives in the full-screen page list, so the
+    // list is opened and closed around the work that needs the tree.
+    const phone = viewport.width === 390;
+    const openTree = async () => {
+      if (!phone) return;
+      if (await page.locator('.space-pages-sheet').count() === 0) {
+        await page.locator('.space-pages-trigger').click();
+      }
+      await expect(page.locator('.space-pages-sheet')).toBeVisible();
+    };
+    const closeTree = async () => {
+      if (!phone) return;
+      if (await page.locator('.space-pages-sheet').count() === 0) return;
+      await page.keyboard.press('Escape');
+      await expect(page.locator('.space-pages-sheet')).toHaveCount(0);
+    };
+    if (phone) await expect(page.locator('.space-pages-trigger')).toBeVisible();
+    else await expect(page.getByRole('region', { name: 'Page tree' })).toBeVisible();
 
     // Create a root page through the toolbar, then edit and save via the OS shortcut.
     const parentUrl = page.url();
@@ -43,19 +60,24 @@ for (const viewport of [
     await expect(page).not.toHaveURL(parentUrl);
     const parentCreatedId = decodeURIComponent(page.url().split('#/space/pages/')[1]?.split(/[?#]/, 1)[0] ?? '');
     expect(parentCreatedId).toBeTruthy();
-    await expect(page.locator('.space-tree-item[data-page-id="' + parentCreatedId + '"]')).toBeFocused();
+    // The focus follows the new page: to its row in the tree, or to its
+    // title on a phone, where the tree is not on the page.
+    if (phone) await expect(page.getByRole('textbox', { name: 'Page title' })).toBeFocused();
+    else await expect(page.locator('.space-tree-item[data-page-id="' + parentCreatedId + '"]')).toBeFocused();
     const titleField = page.getByRole('textbox', { name: 'Page title' });
     const editor = page.getByRole('textbox', { name: 'Markdown editor' });
     await titleField.fill(parentTitle);
     await editor.fill('# Parent first revision');
     await page.keyboard.press(saveShortcut);
     await expect(page.getByText('Saved', { exact: true })).toBeVisible();
+    await openTree();
     const parentItem = page.getByRole('treeitem', { name: parentTitle, exact: true });
     await expect(parentItem).toBeVisible();
     await expect(parentItem).toHaveAttribute('data-page-id', parentCreatedId);
     const tree = page.getByRole('tree', { name: 'Pages' });
     await expect(tree).toBeVisible();
     const parentId = (await parentItem.getAttribute('data-page-id'))!;
+    await closeTree();
 
     // Create and save a child through the UI; expand its parent to expose the row.
     await page.getByRole('button', { name: 'New subpage', exact: true }).click();
@@ -63,6 +85,7 @@ for (const viewport of [
     await editor.fill('# Initial subpage');
     await page.keyboard.press(saveShortcut);
     await expect(page.getByText('Saved', { exact: true })).toBeVisible();
+    await openTree();
     await parentItem.focus();
     await page.keyboard.press('ArrowRight');
     const childItem = page.getByRole('treeitem', { name: childTitle, exact: true });
@@ -100,28 +123,34 @@ for (const viewport of [
     await expect(page).not.toHaveURL(targetUrl);
     const targetCreatedId = decodeURIComponent(page.url().split('#/space/pages/')[1]?.split(/[?#]/, 1)[0] ?? '');
     expect(targetCreatedId).toBeTruthy();
-    await expect(page.locator('.space-tree-item[data-page-id="' + targetCreatedId + '"]')).toBeFocused();
+    if (phone) await expect(page.getByRole('textbox', { name: 'Page title' })).toBeFocused();
+    else await expect(page.locator('.space-tree-item[data-page-id="' + targetCreatedId + '"]')).toBeFocused();
     await titleField.fill(targetTitle);
     await editor.fill('# Move target');
     await page.keyboard.press(saveShortcut);
     await expect(page.getByText('Saved', { exact: true })).toBeVisible();
+    await openTree();
     const targetItem = page.getByRole('treeitem', { name: targetTitle, exact: true });
     await expect(targetItem).toBeVisible();
     await expect(targetItem).toHaveAttribute('data-page-id', targetCreatedId);
 
     // Move the child to the root and back through the Move form; focus should follow it.
+    await openTree();
     await childItem.click();
     await page.getByRole('button', { name: 'Move', exact: true }).click();
     await page.getByLabel('Move to').selectOption('');
     await page.getByRole('button', { name: 'Move page', exact: true }).click();
-    await expect(childItem).toBeFocused();
+    if (phone) await expect(page.getByRole('textbox', { name: 'Page title' })).toBeFocused();
+    else await expect(childItem).toBeFocused();
 
     await page.getByRole('button', { name: 'Move', exact: true }).click();
     await page.getByLabel('Move to').selectOption(parentId);
     await page.getByRole('button', { name: 'Move page', exact: true }).click();
-    await expect(childItem).toBeFocused();
+    if (phone) await expect(page.getByRole('textbox', { name: 'Page title' })).toBeFocused();
+    else await expect(childItem).toBeFocused();
 
     // Exercise ArrowDown/ArrowUp/Home/End and assert the focused tree item changes.
+    await openTree();
     const treeItems = page.getByRole('treeitem');
     const treeItemCount = await treeItems.count();
     expect(treeItemCount).toBeGreaterThan(2);
@@ -136,6 +165,7 @@ for (const viewport of [
     await expect(treeItems.nth(treeItemCount - 1)).toBeFocused();
     await page.keyboard.press('ArrowUp');
     await expect(treeItems.nth(treeItemCount - 2)).toBeFocused();
+    await closeTree();
 
     // Upload a real image via the Library Upload button and its file chooser.
     await page.getByRole('tab', { name: 'Files' }).click();
@@ -168,6 +198,7 @@ for (const viewport of [
     else await expect(assetPanel).not.toBeVisible();
 
     // Export the parent with subpages and verify the actual Markdown download.
+    await openTree();
     await parentItem.click();
     await expect(titleField).toHaveValue(parentTitle);
     const [exported] = await Promise.all([
@@ -184,22 +215,30 @@ for (const viewport of [
     // Archive the parent subtree, assert both tree items leave, then restore it.
     // An archived row carries an "Archived" badge in its accessible name, so
     // the rows are found by their page id instead of by their name.
-    const parentRow = page.locator('.space-tree-item[data-page-id="' + parentId + '"]');
-    const childRow = page.locator('.space-tree-item[data-page-id="' + childId + '"]');
+    // M027: on a phone the row exists in the hidden inline tree as well, so
+    // only the visible copy is asserted on.
+    const parentRow = page.locator('.space-tree-item[data-page-id="' + parentId + '"]:visible');
+    const childRow = page.locator('.space-tree-item[data-page-id="' + childId + '"]:visible');
     page.once('dialog', dialog => dialog.accept());
     await page.getByRole('button', { name: 'Archive', exact: true }).click();
     await expect(parentRow).toHaveCount(0);
     await expect(childRow).toHaveCount(0);
-    await expect(tree).toBeFocused();
+    // On a phone there is no tree on the page, so the focus goes back to
+    // the control that opens the page list.
+    if (phone) await expect(page.locator('.space-pages-trigger')).toBeFocused();
+    else await expect(tree).toBeFocused();
 
     const archivedToggle = page.getByRole('checkbox', { name: 'Archived' });
     await archivedToggle.check();
+    await openTree();
     await expect(parentRow).toBeVisible();
     await expect(childRow).toBeVisible();
     await page.getByRole('button', { name: 'Restore ' + parentTitle, exact: true }).click();
     await expect(parentItem).toBeVisible();
     await expect(childItem).toBeVisible();
+    await closeTree();
     await archivedToggle.uncheck();
+    await openTree();
     await expect(parentItem).toBeVisible();
     await expect(childItem).toBeVisible();
     await childItem.click();
