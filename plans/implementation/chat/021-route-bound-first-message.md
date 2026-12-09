@@ -1,7 +1,9 @@
 # Chat M021 — The owner's first message must reach the conversation the route names
 
-Status: **ready, implementing** (2026-12-08). Corrective plan. No schema, no API, no event, no
-export change.
+Status: **implemented and closed** (2026-12-08,
+[closure record](../../closure/chat/021-status.md)). Corrective plan. The implementation is
+committed at `87e7eb9` and `5938d84` on `feat/reconcile-agent-web-memory-20261122` (base
+`e86c3c5`). No schema, no API, no event, no export change.
 Baseline: `aa21f0f` (2026-12-07), the commit immediately before Hosting H001 — the tree the
 hosting line and every plan on this branch preserve.
 
@@ -32,7 +34,7 @@ This plan fixes the product so a first message can never leave the conversation 
 
 ## 2. Readiness and dependencies
 
-- Hard dependencies: none. The change is three edits in the web app and two tests.
+- Hard dependencies: none. The change is two edits in the web app and two tests.
 - Soft: none. This plan does not touch the hosting line, the bot line, the store or the server.
 - The owner authorised this plan on 2026-12-08 as the corrective work for the defect the H004,
   H005 and Bots M030 closure records name.
@@ -146,16 +148,26 @@ calls `this.sync()` immediately, instead of waiting for the `hashchange` event. 
 fires and `sync()` is idempotent, so nothing changes for a reader that waits; a reader that
 asks immediately now sees the route it asked for.
 
-**5.2 The initial route is applied during boot.** `start()` binds the conversation the page was
-opened at, after the session resolves and before the shell renders. The composer therefore
-appears with its conversation already bound, and the boot window in which the route was
-unapplied closes.
+**5.2 The boot order does not change.** `start()` is untouched: the session resolves, the shell
+renders, the workspace loads, and the route effect applies the route when `booting` clears. The
+conversation the page was opened at is bound by that existing route effect, exactly as before
+this plan. The window in which the composer is live and the route has not been applied yet is
+closed by the send itself — see 5.3.
+
+An earlier implementation of this plan also bound the conversation during the boot, before the
+workspace had loaded. **That was removed.** Binding a conversation before the plugin catalogue
+has loaded renders the conversation's widgets against an empty catalogue, and the widget host
+latches "this widget belongs to a plugin that is not configured": `PluginWidget.setup()` reads
+`app.findPlugin()` after an `await`, so the fallback is not re-evaluated when the catalogue
+arrives. It also broke `hosting-h004.spec.ts`, `plugins.spec.ts` and `ui-milestones.spec.ts`,
+which pass without it.
 
 **5.3 The send binds the routed conversation.** `sendMessage` consults the route when no
 conversation is selected. If the route names one, it is bound and the message goes to it. If the
 route names none, the existing create-a-conversation path runs unchanged. Pending attachments
 made before the first message follow the message into the routed conversation, exactly as they
-follow a newly created one.
+follow a newly created one. This is what closes the boot window: a send that arrives before the
+route effect has applied the route still lands in the conversation the route names.
 
 ## 6. Ordered work packages
 
@@ -163,8 +175,9 @@ follow a newly created one.
 
 **WP2 — The router publishes synchronously.** One call in `web/src/lib/router.svelte.ts`.
 
-**WP3 — The boot binds the initial route.** `applyInitialRoute()` in
-`web/src/lib/app-state.svelte.ts`, called from `start()`.
+**WP3 — The route is applied by the route effect; `start()` is untouched.** An earlier
+implementation bound the conversation during the boot, before the workspace had loaded; §5.2
+records why that was removed.
 
 **WP4 — The send binds the routed conversation.** The `sendMessage` branch in
 `web/src/lib/app-state.svelte.ts`.
@@ -182,7 +195,7 @@ closure records that name the defect.
 
 ## 7. Crash, cancel, error and concurrency semantics
 
-- `applyInitialRoute` runs inside `start()`'s existing error handling. A conversation that
+- The routed send path runs inside `sendMessage`'s existing error handling. A conversation that
   cannot be loaded is reported through the app's ordinary failure path; the app then behaves as
   it does today for a stale hash, and the owner is not stranded.
 - The routed send path awaits the conversation load before it starts the run. A load that fails
@@ -244,7 +257,8 @@ always promised.
 
 1. A message sent before the route is applied lands in the conversation the route names, and no
    second conversation is created for that send.
-2. The route is applied during boot: the composer is usable only with its conversation bound.
+2. The route stays the authority: a send that arrives before the route effect has applied the
+   route still lands in the conversation the route names, and the boot order is unchanged.
 3. `router.route` names the new route immediately after `navigate()` returns.
 4. A genuine new chat (route `#/chat`) still creates the conversation on first send, and the
    draft folder, the stored draft and the pending attachments behave as before.
@@ -259,8 +273,8 @@ always promised.
 
 ## 13. Stop conditions
 
-- If binding the routed conversation during boot changes which model a conversation opens with,
-  stop and report it. The boot order must stay model-neutral.
+- If the boot order changes which model a conversation opens with, stop and report it. The
+  boot order must stay model-neutral and unchanged.
 - If the router's synchronous publish changes the legacy Library redirect or the history
   behaviour, stop and report it.
 - If the routed send path can still create a second conversation, stop and report it.
