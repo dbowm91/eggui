@@ -21,9 +21,9 @@ test('the page the owner opened stays above the fold on a phone', async ({ page 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/#/space');
 
-  // M027: the tree moved into the phone page list, so the page the owner
-  // opens now starts where the tree strip used to be.
-  await expect(page.locator('.space-pages-trigger')).toBeVisible();
+  // M028: on a phone the page list stands in the editor's place until a
+  // page is open, so the page the owner opens starts where the list was.
+  await expect(page.locator('.space-inline-pages')).toBeVisible();
 
   // Create and save a page, so the per-page panels are rendered.
   await page.getByRole('button', { name: 'New page', exact: true }).click();

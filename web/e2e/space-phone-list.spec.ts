@@ -1,0 +1,201 @@
+import { mkdir } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { expect, test, type APIRequestContext } from '@playwright/test';
+
+// Chat M028 browser gate: on a phone the page list is the page.
+//
+// With no page open the Space page drew an empty editor canvas that asked
+// the owner to select a page or create one. The list is the Space page's
+// content, so it stands there now: every page is on screen when the phone
+// opens the Space, the new-page action sits in the list's own header, and
+// the toolbar and the page control step aside while no page is open.
+
+const port = process.env.EGGUI_E2E_PORT ?? '4173';
+const origin = 'http://127.0.0.1:' + port;
+const headers = { Origin: origin, 'Content-Type': 'application/json' };
+const evidence = resolve(process.cwd(), '../plans/closure/chat/028/screenshots');
+
+const seeded = 17;
+
+async function seedPages(request: APIRequestContext, run: string) {
+  for (let index = 1; index <= seeded; index += 1) {
+    const created = await request.post('/api/v1/pages', { headers, data: { title: title(run, index) } });
+    expect([200, 201], 'a seeded page must be accepted').toContain(created.status());
+  }
+}
+
+function title(run: string, index: number): string {
+  return 'M028 page ' + run + ' ' + String(index).padStart(2, '0');
+}
+
+test('the phone shows the page list instead of an empty canvas', async ({ page, request }) => {
+  await mkdir(evidence, { recursive: true });
+  const run = Date.now().toString(36);
+  await seedPages(request, run);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/#/space/pages');
+
+  // The list is on screen...
+  const list = page.locator('.space-inline-pages');
+  await expect(list).toBeVisible();
+  // ...and the empty canvas is not.
+  await expect(page.locator('.space-editor')).toBeHidden();
+  await expect(page.getByText('Select a page or create a new one')).toBeHidden();
+  // The toolbar steps aside: every action in it but the new-page one needs
+  // a page to act on, and the list carries that one.
+  await expect(page.locator('.space-toolbar')).toBeHidden();
+  await expect(page.locator('.space-pages-bar')).toBeHidden();
+
+  // Every page is listed, with its title in full.
+  for (let index = 1; index <= seeded; index += 1) {
+    const name = title(run, index);
+    const item = list.locator('.space-tree-item').filter({ hasText: name }).first();
+    await expect(item, 'the list must show ' + name).toBeVisible();
+    const clipped = await item.locator('.space-tree-title').evaluate(element => element.scrollWidth > element.clientWidth + 1);
+    expect(clipped, 'the page title must not be cut off: ' + name).toBe(false);
+  }
+
+  // The list uses the phone width, and the count in its header is real.
+  const box = await list.boundingBox();
+  expect(box, 'the list must be laid out').not.toBeNull();
+  expect(box!.width, 'the list must use the phone width, not a narrow rail').toBeGreaterThan(300);
+  await expect(list.locator('.space-inline-pages-head h2')).toHaveText('Pages');
+  await expect(list.locator('.space-inline-pages-head > span')).not.toHaveText('0');
+
+  // The new-page action is where the owner is looking, and it is the only
+  // one on the phone: the toolbar's copy is hidden while no page is open.
+  await expect(list.getByRole('button', { name: 'New page', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'New page', exact: true })).toHaveCount(1);
+
+  await page.screenshot({ path: resolve(evidence, 'space-list-390.png'), fullPage: false });
+});
+
+test('a tap in the list opens the page', async ({ page, request }) => {
+  const run = Date.now().toString(36);
+  await seedPages(request, run);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/#/space/pages');
+  const list = page.locator('.space-inline-pages');
+  await expect(list).toBeVisible();
+
+  const name = title(run, 3);
+  await list.locator('.space-tree-item').filter({ hasText: name }).first().click();
+  await expect(page).toHaveURL(/#\/space\/pages\/.+/);
+  await expect(page.getByRole('textbox', { name: 'Page title' })).toHaveValue(name);
+
+  // The list steps aside for the page, and the page's own tools return.
+  await expect(list).toBeHidden();
+  await expect(page.locator('.space-editor')).toBeVisible();
+  await expect(page.locator('.space-toolbar')).toBeVisible();
+  await expect(page.locator('.space-pages-bar')).toBeVisible();
+
+  await page.screenshot({ path: resolve(evidence, 'space-page-open-390.png'), fullPage: false });
+});
+
+test('the list rows meet the house touch target', async ({ page, request }) => {
+  const run = Date.now().toString(36);
+  await seedPages(request, run);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/#/space/pages');
+  const list = page.locator('.space-inline-pages');
+  await expect(list).toBeVisible();
+  // The list is filled by the page load, so the rows are measured once
+  // they are on the page.
+  await expect(list.locator('.space-tree-item').first()).toBeVisible();
+
+  const heights = await list.locator('.space-tree-item').evaluateAll(elements =>
+    elements.map(element => Math.round(element.getBoundingClientRect().height))
+  );
+  expect(heights.length, 'the list must have rows').toBeGreaterThan(1);
+  for (const height of heights) {
+    expect(height, 'every row in the phone list must meet the 44-pixel house target').toBeGreaterThanOrEqual(44);
+  }
+});
+
+test('the list opens a page from the keyboard alone', async ({ page, request }) => {
+  const run = Date.now().toString(36);
+  await seedPages(request, run);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/#/space/pages');
+  const list = page.locator('.space-inline-pages');
+  await expect(list).toBeVisible();
+
+  // The tree keeps its own keyboard handling in the list.
+  const first = list.locator('.space-tree-item').first();
+  await first.focus();
+  await expect(first).toBeFocused();
+  await page.keyboard.press('ArrowDown');
+  await expect(list.locator('.space-tree-item').nth(1)).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page).toHaveURL(/#\/space\/pages\/.+/);
+  await expect(page.locator('.space-editor')).toBeVisible();
+});
+
+test('the list creates a page where the owner is', async ({ page, request }) => {
+  const run = Date.now().toString(36);
+  await seedPages(request, run);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/#/space/pages');
+  const list = page.locator('.space-inline-pages');
+  await expect(list).toBeVisible();
+
+  await list.getByRole('button', { name: 'New page', exact: true }).click();
+  await expect(page.locator('.space-editor')).toBeVisible();
+  await expect(list).toBeHidden();
+  // The focus lands on the page that was just created.
+  await expect(page.getByRole('textbox', { name: 'Page title' })).toBeFocused();
+});
+
+test.describe('the list scrolls under a finger', () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+
+  test('a touch swipe scrolls the list', async ({ page, request }) => {
+    await seedPages(request, Date.now().toString(36));
+    await page.goto('/#/space/pages');
+    const list = page.locator('.space-inline-pages');
+    await expect(list).toBeVisible();
+    await expect(list.locator('.space-tree-item').first()).toBeVisible();
+
+    // The list is taller than the phone, so it has to scroll under a
+    // finger and not under a wheel.
+    const scroller = list.locator('.space-tree');
+    const before = await scroller.evaluate(element => element.scrollTop);
+    expect(before, 'the list starts at the top').toBe(0);
+
+    const box = await scroller.boundingBox();
+    expect(box, 'the list must be laid out').not.toBeNull();
+    const client = await page.context().newCDPSession(page);
+    const x = Math.round(box!.x + box!.width / 2);
+    const fromY = Math.round(box!.y + box!.height - 40);
+    const toY = Math.round(box!.y + 40);
+
+    // A finger moves over time, so the gesture is dispatched the way a
+    // finger makes it: the moves arrive a frame apart. A touch sequence
+    // that lands in a single frame is read as a tap, and a tap scrolls
+    // nothing.
+    await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y: fromY }] });
+    for (let step = 1; step <= 6; step += 1) {
+      const y = Math.round(fromY + (toY - fromY) * (step / 6));
+      await client.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y }] });
+      await page.waitForTimeout(16);
+    }
+    await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await page.waitForTimeout(500);
+    const after = await scroller.evaluate(element => element.scrollTop);
+    expect(after, 'the list must scroll under a finger').toBeGreaterThan(before);
+  });
+});
+
+test('the desktop keeps its column and shows no phone list', async ({ page, request }) => {
+  await seedPages(request, Date.now().toString(36));
+  for (const width of [641, 1000, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto('/#/space/pages');
+    await expect(page.locator('.space-tree-panel'), 'the tree must stay in its column at ' + width + 'px').toBeVisible();
+    await expect(page.locator('.space-inline-pages'), 'the phone list must stay out of the desktop at ' + width + 'px').toBeHidden();
+    await expect(page.locator('.space-editor'), 'the desktop keeps its editor at ' + width + 'px').toBeVisible();
+    if (width === 1440) {
+      await page.screenshot({ path: resolve(evidence, 'space-desktop-1440.png'), fullPage: false });
+    }
+  }
+});

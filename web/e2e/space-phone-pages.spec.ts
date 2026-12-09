@@ -10,6 +10,9 @@ import { expect, test, type APIRequestContext } from '@playwright/test';
 // sheet that holds every page, and the editor takes the room the strip
 // used to take.
 
+// M028: with no page open the phone shows the page list in the page itself,
+// so the control that opens the sheet appears once a page is open.
+
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = 'http://127.0.0.1:' + port;
 const headers = { Origin: origin, 'Content-Type': 'application/json' };
@@ -24,6 +27,13 @@ async function seedPages(request: APIRequestContext) {
   }
 }
 
+async function openAPage(page: import('@playwright/test').Page) {
+  // M028: the phone shows the page list in the page itself until a page is
+  // open, so a page is opened from there.
+  await page.locator('.space-inline-pages .space-tree-item').first().click();
+  await expect(page.locator('.space-editor')).toBeVisible();
+}
+
 test('the phone lists every page in a full-screen sheet', async ({ page, request }) => {
   await mkdir(evidence, { recursive: true });
   await seedPages(request);
@@ -32,6 +42,7 @@ test('the phone lists every page in a full-screen sheet', async ({ page, request
 
   // The 122-pixel strip is gone and a control replaces it.
   await expect(page.locator('.space-tree-panel')).toBeHidden();
+  await openAPage(page);
   const trigger = page.locator('.space-pages-trigger');
   await expect(trigger).toBeVisible();
   await expect(trigger).toContainText('Pages');
@@ -65,6 +76,7 @@ test('a tap in the list opens the page', async ({ page, request }) => {
   await seedPages(request);
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/#/space/pages');
+  await openAPage(page);
   await page.locator('.space-pages-trigger').click();
   const sheet = page.locator('.space-pages-sheet');
   await expect(sheet).toBeVisible();
@@ -86,6 +98,7 @@ test('the page sheet works from the keyboard alone', async ({ page, request }) =
   await seedPages(request);
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/#/space/pages');
+  await openAPage(page);
   const trigger = page.locator('.space-pages-trigger');
   await trigger.click();
   const sheet = page.locator('.space-pages-sheet');

@@ -130,14 +130,17 @@ test('the phone page list is not squeezed into a rail', async ({ page }) => {
   await page.locator('.space-editor-save').getByRole('button', { name: 'Save', exact: true }).click();
   await expect(page.getByText('Saved', { exact: true })).toBeVisible();
 
-  // M027: the tree lives in the phone page list, and the list is the phone.
-  await page.locator('.space-pages-trigger').click();
-  const item = page.locator('.space-pages-sheet .space-tree-item').filter({ hasText: title }).first();
+  // M028: with no page open the phone shows the page list in the page
+  // itself, so the long title has room in the list the owner is looking at.
+  await page.goto('/#/space/pages');
+  const list = page.locator('.space-inline-pages');
+  await expect(list).toBeVisible();
+  const item = list.locator('.space-tree-item').filter({ hasText: title }).first();
   await expect(item).toBeVisible();
   const clipped = await item.locator('.space-tree-title').evaluate(element => element.scrollWidth > element.clientWidth + 1);
   expect(clipped, 'the page title must not be cut off in the page list at 390px').toBe(false);
 
-  const rail = await page.locator('.space-pages-sheet .space-tree').boundingBox();
+  const rail = await list.locator('.space-tree').boundingBox();
   expect(rail, 'the page list must be laid out').not.toBeNull();
   expect(rail!.width, 'the page list must use the phone width, not a narrow rail').toBeGreaterThan(300);
 

@@ -36,7 +36,7 @@ test('the Space page is read in the order it is drawn', async ({ page }) => {
     await page.goto('/#/space');
     if (width === 390) {
       // M027: on a phone the tree lives in the page list, not in the column.
-      await expect(page.locator('.space-pages-trigger')).toBeVisible();
+      await expect(page.locator('.space-inline-pages')).toBeVisible();
     } else {
       await expect(page.getByRole('region', { name: 'Page tree' })).toBeVisible();
     }
@@ -88,7 +88,7 @@ test('the Space page scrolls, so the panels below the fold are reachable', async
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/#/space');
   // M027: on a phone the tree lives in the page list, not in the column.
-  await expect(page.locator('.space-pages-trigger')).toBeVisible();
+  await expect(page.locator('.space-inline-pages')).toBeVisible();
   await openPage(page);
 
   const space = page.locator('.space-page');

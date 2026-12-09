@@ -284,7 +284,7 @@
 
 <svelte:window onkeydown={handleWindowKeydown} onbeforeunload={guardUnload} />
 
-<section class="space-page" aria-label="Space">
+<section class="space-page" class:no-page-open={!spaceState.current} aria-label="Space">
   <header class="space-page-header">
     <div>
       <p class="space-eyebrow">Your local workspace</p>
@@ -379,6 +379,28 @@
     />
 
     <div class="space-content">
+      <!-- M028: on a phone the page list is the page. With no page open the
+           space used to be an empty editor canvas that asked the owner to
+           find the new button, so the list stands there instead. -->
+      {#if !spaceState.current}
+        <section class="space-inline-pages" aria-label="Pages">
+          <div class="space-inline-pages-head">
+            <h2>Pages</h2>
+            <span>{spaceState.pages.length}</span>
+            <Button variant="primary" size="sm" onclick={() => void createPage()}>New page</Button>
+            <label class="space-archived-toggle">
+              <input type="checkbox" bind:checked={showArchived} onchange={() => { spaceState.showArchived = showArchived; void spaceState.loadPages(); }} /> Archived
+            </label>
+          </div>
+          <PageTree
+            roots={spaceState.tree}
+            selectedId={null}
+            showArchived={spaceState.showArchived}
+            onSelect={id => void selectPage(id)}
+            onRestore={id => void spaceState.restore(id)}
+          />
+        </section>
+      {/if}
       <aside class="space-tree-panel" aria-label="Pages">
         <div class="space-panel-heading"><h2>Pages</h2><span>{spaceState.pages.length}</span></div>
         <PageTree
@@ -490,4 +512,23 @@
   .space-pages-count { padding: .05rem .4rem; border-radius: 999px; background: var(--surface-hover, rgba(127,127,127,.15)); font-size: .75rem; }
   .space-pages-current { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted, #888); font-size: .8rem; }
   @media (max-width: 640px) { .space-page { padding: .6rem; } .space-content { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); height: calc(100dvh - 11rem); min-height: 24rem; } .space-tree-panel { display: none; } .space-pages-bar { display: flex; } .space-toolbar { gap: .25rem; } .space-toolbar :global(.btn) { padding-inline: .45rem; font-size: .75rem; } .space-archived-toggle { margin-left: 0; } .space-move-form { align-items: flex-start; flex-direction: column; } }
+
+  /* M028: on a phone the page list is the page. With no page open the
+     editor's empty canvas is replaced by the list, and the toolbar and the
+     page control step aside: every action in the toolbar but the new-page
+     one needs a page to act on. */
+  .space-inline-pages { display: none; min-height: 0; padding: .7rem; overflow: hidden; }
+  .space-inline-pages-head { display: flex; align-items: center; gap: .5rem; padding: .1rem .25rem .6rem; }
+  .space-inline-pages-head h2 { margin: 0; font-size: .9rem; }
+  .space-inline-pages-head > span { color: var(--text-muted, #888); font-size: .75rem; }
+  .space-inline-pages-head :global(.btn) { margin-left: auto; }
+  @media (max-width: 640px) {
+    .space-inline-pages { display: flex; flex-direction: column; }
+    .space-page.no-page-open .space-toolbar { display: none; }
+    .space-page.no-page-open .space-pages-bar { display: none; }
+    .space-page.no-page-open :global(.space-editor) { display: none; }
+    /* The phone's list is the primary target, so its rows meet the house
+       44-pixel target the desktop column does not have to meet. */
+    .space-inline-pages :global(.space-tree-item) { min-height: 44px; }
+  }
 </style>

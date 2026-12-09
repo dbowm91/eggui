@@ -37,8 +37,14 @@ for (const viewport of [
     const phone = viewport.width === 390;
     const openTree = async () => {
       if (!phone) return;
+      // M028: the phone shows the page list in the page itself until a
+      // page is open, so there is no sheet to open while that list is
+      // already on the page.
       if (await page.locator('.space-pages-sheet').count() === 0) {
-        await page.locator('.space-pages-trigger').click();
+        const trigger = page.locator('.space-pages-trigger');
+        if ((await trigger.count()) === 0) return;
+        if (!(await trigger.isVisible())) return;
+        await trigger.click();
       }
       await expect(page.locator('.space-pages-sheet')).toBeVisible();
     };
@@ -48,7 +54,9 @@ for (const viewport of [
       await page.keyboard.press('Escape');
       await expect(page.locator('.space-pages-sheet')).toHaveCount(0);
     };
-    if (phone) await expect(page.locator('.space-pages-trigger')).toBeVisible();
+    // M028: with no page open the phone shows the page list in the page
+    // itself; the page control only appears once a page is open.
+    if (phone) await expect(page.locator('.space-inline-pages')).toBeVisible();
     else await expect(page.getByRole('region', { name: 'Page tree' })).toBeVisible();
 
     // Create a root page through the toolbar, then edit and save via the OS shortcut.
@@ -223,9 +231,9 @@ for (const viewport of [
     await page.getByRole('button', { name: 'Archive', exact: true }).click();
     await expect(parentRow).toHaveCount(0);
     await expect(childRow).toHaveCount(0);
-    // On a phone there is no tree on the page, so the focus goes back to
-    // the control that opens the page list.
-    if (phone) await expect(page.locator('.space-pages-trigger')).toBeFocused();
+    // On a phone the page list stands in for the page, so the focus goes
+    // back to the list that is on the page now.
+    if (phone) await expect(page.locator('.space-inline-pages [role="tree"]')).toBeFocused();
     else await expect(tree).toBeFocused();
 
     const archivedToggle = page.getByRole('checkbox', { name: 'Archived' });
