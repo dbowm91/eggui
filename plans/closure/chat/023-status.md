@@ -179,7 +179,7 @@ would bloat the chrome the owner asked to keep clean.
 |---|---|
 | `plans/closure/chat/023/screenshots/action-row-390.png` | The assistant action row at 390 pixels: the copy icon, the page glyph, the words `Save as page`, the speaker icon and the ellipsis, with the glyph and the label clearly apart. |
 | `plans/closure/chat/023/screenshots/action-row-1440.png` | The same row at 1440 pixels: the label and the glyph are apart there too. |
-| `plans/closure/chat/023/screenshots/space-tree-390.png` | The Space page at 390 pixels, captured from the top: the `Pages` tree spans the phone width (369 pixels) with its titles in full and none clipped, and the editor sits below it. The tree scrolls inside its own row, so a long tree scrolls within it. |
+| `plans/closure/chat/023/screenshots/space-tree-390.png` | The Space page at 390 pixels, captured from the top: the `Pages` tree spans the phone width (369 pixels) with its titles in full and none clipped, and the editor sits below it on the M023 build. The tree scrolls inside its own row, so a long tree scrolls within it. The frame was recaptured on the Chat M028 build, where the phone's no-page state is the list itself, so the editor is not in the picture; the measurement it carries — the tree at the phone's full width, with its titles in full — is unchanged. |
 | `plans/closure/chat/023/screenshots/tasks-link-390.png` | The Work items page at 390 pixels: the header's queue link, the control that measured `202x23` before the correction. |
 
 The desktop view was also driven in the in-app browser during the work: the action row measured

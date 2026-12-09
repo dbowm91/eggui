@@ -139,6 +139,9 @@ diff target/audit-m028-before.txt target/audit-m028-after.txt
 # The phone geometry and a real touch swipe.
 node target/probe-m028.mjs
 node target/probe-m028-touch.mjs
+
+# The desktop's hidden copy of the list: display, accessibility tree, tab order.
+node target/probe-m028-a11y.mjs
 ```
 
 | Command | Result | Log |
@@ -155,6 +158,7 @@ node target/probe-m028-touch.mjs
 | The two audits compared | The difference is exactly the **14** toolbar-button findings on the two phone widths; **no finding was added** anywhere | — |
 | The phone geometry after the correction | The list at 368.81 wide, 17 rows of 346.44 by 44, one **New page** action, the editor hidden; the editor back at 300.97 with a page open | `target/probe-m028.txt` |
 | A real touch swipe in the list | 0 to 147 pixels, against a content height of 748 | `target/probe-m028-touch-final.txt` |
+| The desktop's hidden copy of the list | Computed display `none`, its accessibility node ignored, **0** of 80 Tab stops inside it; on the phone the same element is a region named `Pages` | `target/probe-m028-a11y.txt` |
 
 The matched-pair audit differs this time, and the difference is the point: the toolbar's seven
 buttons are not on the phone while no page is open, so their 14 touch-target findings — seven
@@ -166,8 +170,8 @@ Nothing new appeared on any route.
 
 | Frame | What it shows |
 |---|---|
-| `plans/closure/chat/028/screenshots/space-list-390.png` | The Space page at 390 pixels with no page open: the page list, its own header, and no canvas. |
-| `plans/closure/chat/028/screenshots/space-page-open-390.png` | The same page with a page open: the editor, the toolbar and the **Pages** control are back, and the list is gone. |
+| `plans/closure/chat/028/screenshots/space-list-390.png` | The Space page at 390 pixels with no page open: the page list, its own header, and no canvas. Its header's count is the store's total at the moment of capture, not the case's own seed of 17: it reads **31** here and **48** in the page-open frame, and the next case's own 17 seeded pages account for that difference exactly. The geometry numbers above come from the live instance, which holds 17. |
+| `plans/closure/chat/028/screenshots/space-page-open-390.png` | The same page with a page open: the editor, the toolbar and the **Pages** control are back, and the list is gone. Its **Pages** badge reads **48** for the same reason as the frame above: the shared store's total at capture. |
 | `plans/closure/chat/028/screenshots/space-desktop-1440.png` | The desktop at 1440 pixels: the tree keeps its column and the phone's list is out of the layout. |
 | `plans/closure/chat/023/screenshots/space-tree-390.png` | Chat M023's frame, recaptured from this build: the phone's page list, with a long title in full. |
 
@@ -182,7 +186,8 @@ export change. Nothing is stored differently and nothing is sent differently.
   document on the desktop too, under `display: none`, so the phone's layout rule is one CSS
   query rather than a second source of truth that could disagree with the breakpoint. The cost
   is a second copy of the tree in the document, hidden from the accessibility tree and from
-  the tab order.
+  the tab order. Measured at 1440 pixels on the live instance: the copy's computed display is
+  `none`, its accessibility node is ignored, and 80 Tab presses never landed inside it.
 - **The list's **New page** action is the app's standard 32-pixel button.** It passes WCAG
   2.5.8's 24-pixel AA minimum. The rows around it meet the house 44-pixel target, because on a
   phone the list is now the primary target; the button keeps the size every other button in
