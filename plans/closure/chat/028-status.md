@@ -29,7 +29,7 @@ evidence frames). The branch has no upstream, so nothing was pushed.
 
 ## What changed
 
-One source file, one new gate and six corrected gates. The server, the store, the schema, the
+One source file, one new gate and five corrected gates. The server, the store, the schema, the
 API, the events and the export format are untouched.
 
 | # | File | Change |
@@ -96,22 +96,26 @@ and the second was to find the page in it. The correction removes the first tap.
 
 ## Requirements and evidence
 
+The gate's lines below are the lines in `web/e2e/space-phone-list.spec.ts` **as committed in
+`6f7a5ad`**. Chat M029 amended the same file and moved them; the M029 record cites the
+current ones.
+
 | Requirement | Evidence | Status |
 |---|---|---|
-| With no page open, a phone shows the page list | The gate seeds 17 pages and asserts the list is visible and every one of them is listed with its title in full (`web/e2e/space-phone-list.spec.ts:31`); measured on the live instance: 17 rows, no title clipped. | Implemented |
-| The empty canvas is not on the phone | The gate asserts the editor is hidden and that the empty state's own words are not on the page (`:34`). | Implemented |
-| The **New page** action is in the list's own header, and it is the only one | The gate asserts the list's own button is visible and that exactly one **New page** action is visible on the phone (`:62`); measured: **1**. | Implemented |
-| The toolbar and the **Pages** control step aside | The gate asserts both are hidden with no page open and both are back with a page open (`:35`, `:84`). | Implemented |
-| A tap on a row opens that page | The gate taps a row with a real mouse click and asserts the route and the title field (`:73`). | Implemented |
-| The rows meet the house touch target | The gate measures every row in the phone list (`:93`); measured: 346.44 by **44** pixels. | Implemented |
-| The list opens a page from the keyboard alone | The gate focuses a row, moves with the arrow keys and opens with `Enter` (`:113`). | Implemented |
-| The list creates a page where the owner is | The gate uses the list's own **New page** action and asserts the focus lands on the created page's title (`:132`). | Implemented |
-| The list scrolls under a finger | The gate dispatches a real Chromium touch gesture, CDP `Input.dispatchTouchEvent`, with the moves a frame apart (`:152`); measured on the live instance: the list from **0** to **147** pixels, against a content height of 748 in a 600-pixel scroller. | Proven |
-| The desktop keeps its column | The gate asserts the tree panel is visible, the phone's list is out of the layout and the editor is there at 641, 1000 and 1440 pixels (`:189`). | Implemented |
+| With no page open, a phone shows the page list | The gate seeds 17 pages and asserts the list is visible and every one of them is listed with its title in full (`web/e2e/space-phone-list.spec.ts:40`, `:50`); measured on the live instance: 17 rows, no title clipped. | Implemented |
+| The empty canvas is not on the phone | The gate asserts the editor is hidden and that the empty state's own words are not on the page (`:42`). | Implemented |
+| The **New page** action is in the list's own header, and it is the only one | The gate asserts the list's own button is visible and that exactly one **New page** action is visible on the phone (`:67`, `:68`); measured: **1**. | Implemented |
+| The toolbar and the **Pages** control step aside | The gate asserts both are hidden with no page open and both are back with a page open (`:46`, `:47`, `:89`, `:90`). | Implemented |
+| A tap on a row opens that page | The gate taps a row with a real mouse click and asserts the route and the title field (`:82`). | Implemented |
+| The rows meet the house touch target | The gate measures every row in the phone list (`:106`, `:111`); measured: 346.44 by **44** pixels. | Implemented |
+| The list opens a page from the keyboard alone | The gate focuses a row, moves with the arrow keys and opens with `Enter` (`:127`, `:130`). | Implemented |
+| The list creates a page where the owner is | The gate uses the list's own **New page** action and asserts the focus lands on the created page's title (`:142`, `:146`). | Implemented |
+| The list scrolls under a finger | The gate dispatches a real Chromium touch gesture, CDP `Input.dispatchTouchEvent`, with the moves a frame apart (`:176`); measured on the live instance: the list from **0** to **147** pixels, against a content height of 748 in a 600-pixel scroller. | Proven |
+| The desktop keeps its column | The gate asserts the tree panel is visible, the phone's list is out of the layout and the editor is there at 641, 1000 and 1440 pixels (`:194`). | Implemented |
 | The new gate fails without the correction | With the M028 source reverted and the bundle rebuilt: **14 failed, 9 passed** over the seven affected specs — 6 of the new gate's 7 cases fail, and the corrected Space gates fail with it — `target/e2e-m028-nofix.log`. | Proven |
 | The web unit gates pass | `npm run check` reports 0 errors and 0 warnings; `npm run test` reports 131 files and 1205 tests passed; `npm run build` exits 0. | Passed |
 | The browser suites pass | The M028 and M027 gates with the four corrected Space gates and the M026 gate: **23 tests, 23 passed** (51.8s). The broad set — the M028, M027 and M026 gates, the Space suites, settings, tasks, sidebar, milestones, foundation, scheduled, library and memory: **100 passed, 1 failed** (4.9m); the one failure is the pre-existing intermittent recorded below. | Passed |
-| The broad set's one failure is pre-existing | `foundation.spec.ts:800` — *'sending from the blank composer creates the first conversation'* — renders a server-side **'SQLite operation failed.'** in the chat path, which this correction does not touch. It passes in isolation (twice here), it fails with the rest of the spec on this build, and the whole spec **passes on the pre-M028 build** — `target/e2e-m028-foundation.log` and `target/e2e-m028-foundation-base.log`. The [Chat M022](022-status.md) and [Chat M023](023-status.md) records carry the same case as a pre-existing intermittent. | Pre-existing |
+| The broad set's one failure is pre-existing | `foundation.spec.ts:800` — *'sending from the blank composer creates the first conversation'* — renders a server-side **'SQLite operation failed.'** in the chat path, which this correction does not touch. It fails with the rest of the spec on this build (`target/e2e-m028-foundation.log`: 32 passed, 1 failed) and the whole spec **passes on the pre-M028 build** (`target/e2e-m028-foundation-base.log`: 33 passed). The two logs this record cited before were not isolation runs; the isolation runs are `target/e2e-m029-foundation-iso1.log` and `target/e2e-m029-foundation-iso2.log`, in which all 33 cases pass. The [Chat M022](022-status.md) and [Chat M023](023-status.md) records carry the same case as a pre-existing intermittent. | Pre-existing |
 | The matched-pair audit | The audit was run back to back on the same instance, before and after: **203 findings before, 189 after** over 30 route/viewport pairs. The difference is exactly the **14** toolbar-button findings on the two phone widths; **no finding was added** anywhere. | Passed |
 
 ## Exact commands and results
@@ -170,9 +174,9 @@ Nothing new appeared on any route.
 
 | Frame | What it shows |
 |---|---|
-| `plans/closure/chat/028/screenshots/space-list-390.png` | The Space page at 390 pixels with no page open: the page list, its own header, and no canvas. Its header's count is the store's total at the moment of capture, not the case's own seed of 17: it reads **31** here and **48** in the page-open frame, and the next case's own 17 seeded pages account for that difference exactly. The geometry numbers above come from the live instance, which holds 17. |
+| `plans/closure/chat/028/screenshots/space-list-390.png` | The Space page at 390 pixels with no page open: the page list, its own header, and no canvas. Its header's count is the store's total at the moment of capture, not the case's own seed of 17: it reads **31** here and **48** in the page-open frame, and the next case's own 17 seeded pages account for that difference exactly. The geometry numbers above come from the live instance, which holds 17. **Corrected by M029:** this frame shows M028's layout, with the band under the list that M029 closed; `plans/closure/chat/029/screenshots/space-list-390.png` supersedes it. |
 | `plans/closure/chat/028/screenshots/space-page-open-390.png` | The same page with a page open: the editor, the toolbar and the **Pages** control are back, and the list is gone. Its **Pages** badge reads **48** for the same reason as the frame above: the shared store's total at capture. |
-| `plans/closure/chat/028/screenshots/space-desktop-1440.png` | The desktop at 1440 pixels: the tree keeps its column and the phone's list is out of the layout. |
+| `plans/closure/chat/028/screenshots/space-desktop-1440.png` | The desktop at 1440 pixels: the tree keeps its column and the phone's list is out of the layout. **Corrected by M029:** the gate took this frame before the tree had loaded, so it reads **Pages 0 / No pages yet**. It is evidence that the column is there, not of what is in it, and `plans/closure/chat/029/screenshots/space-desktop-1440.png` supersedes it. |
 | `plans/closure/chat/023/screenshots/space-tree-390.png` | Chat M023's frame, recaptured from this build: the phone's page list, with a long title in full. |
 
 ## Migration impact
@@ -182,6 +186,7 @@ export change. Nothing is stored differently and nothing is sent differently.
 
 ## Known risks
 
+- **The phone's vertical budget was not met, and the milestone did not notice.** The list ended **41.62** pixels above the page's content edge, because `.space-content` kept the fixed height it had when the toolbar and the **Pages** control were still on the phone. Chat M029 closed this: the list takes the height they gave back, and the space under it is the page's own padding.
 - **The list is rendered above 640 pixels as well, and hidden there.** The inline list is in the
   document on the desktop too, under `display: none`, so the phone's layout rule is one CSS
   query rather than a second source of truth that could disagree with the breakpoint. The cost
@@ -205,6 +210,15 @@ export change. Nothing is stored differently and nothing is sent differently.
   stated viewport. No Safari or WebKit run was made, and the in-app browser was not connected
   in this session, so every frame and every measurement come from the Chromium harness the
   repo's own gates use.
+
+## Corrections applied by Chat M029
+
+Chat M029 corrected four statements in this record, each against the artifact it describes. Nothing else in it changed, and its disposition stays **closed**.
+
+1. **The gate count.** This record said *one source file, one new gate and six corrected gates*. The commit `6f7a5ad` touched seven files: one source file, one **new** gate (`web/e2e/space-phone-list.spec.ts`) and **five** corrected gates (`web/e2e/space-phone-pages.spec.ts`, `web/e2e/mobile-styling.spec.ts`, `web/e2e/space-phone-order.spec.ts`, `web/e2e/space-reading-order.spec.ts` and `web/e2e/space-m001.spec.ts`). The count is now five.
+2. **The evidence matrix's line references.** Every row's reference was re-derived from the committed file. Six of the old references pointed at a line that holds no assertion of the kind the row claims — the seed call (`:34`), the viewport (`:35`), the list heading's text (`:62`), the title field (`:84`) and the end of two cases (`:93`, `:113`) — and the other five pointed at a case's declaration rather than at the assertion inside it (`:31`, `:73`, `:132`, `:152`, `:189`). Each row now cites the line that holds its assertion, and the matrix says which version of the file those lines belong to.
+3. **The isolation claim.** This record said the broad set's one failure *passes in isolation (twice here)* and cited `target/e2e-m028-foundation.log` and `target/e2e-m028-foundation-base.log`. The first is the foundation spec **on this build** — 32 passed, 1 failed, and the failure is that same case — and the second is the whole spec on the pre-M028 build, 33 passed. Neither is an isolation run, so the claim had no log behind it. Chat M029 ran the spec in isolation on the same build, twice, and both runs passed all 33 cases: `target/e2e-m029-foundation-iso1.log` and `target/e2e-m029-foundation-iso2.log`. The claim is now sourced, and it is stated for the runs that carry it.
+4. **The desktop frame.** The frame this record cites for the desktop was taken before the tree had loaded, so it reads *Pages 0 / No pages yet*. It is evidence that the column is there, not of what is in it, and the frame table now says so. Chat M029's frame, `plans/closure/chat/029/screenshots/space-desktop-1440.png`, supersedes it: it shows the seeded pages in the column.
 
 ## Recommendation
 
