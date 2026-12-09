@@ -4,6 +4,15 @@ Status: **implemented and closed** (2026-12-09,
 [closure record](../../closure/chat/024-status.md)). Corrective plan. The implementation is
 committed at `c9a9ab6` on `feat/reconcile-agent-web-memory-20261122` (base `1a1bdfd`). No
 schema, no API, no event, no export change.
+
+**Superseded in part by [Chat M025](025-space-reading-order-and-scroll.md)** (2026-12-09): the
+correction below used a CSS `order` rule, which moves a flex child on the screen and leaves the
+document alone, so the panels came first in the document and last on the screen; and the Space page
+had no scroll area of its own, so the panels this correction moved below the fold were
+unreachable. M025 makes the document follow the screen at every width and gives the page its own
+scroll area, so **acceptance item 3 — "the desktop layout above 640 pixels is unchanged" — no
+longer holds**: the panels now follow the page at every width. The defect this plan corrected —
+the opened page buried below the fold — stays fixed.
 Baseline: `1a1bdfd` — the branch tip after the Chat M023 corrective line.
 
 Predecessor: [Chat M023](023-mobile-styling-and-targets.md) (the phone-width styling

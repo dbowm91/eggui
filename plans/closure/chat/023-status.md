@@ -7,6 +7,10 @@ minimum. The desktop layout above 640 pixels is unchanged, the matched-pair audi
 apart from the three surfaces that were corrected, and no control is left under WCAG 2.5.8's
 24-pixel AA minimum.
 
+Later milestones move parts of this page's subject: [Chat M025](025-status.md) puts the Space page's
+per-page panels below the page content at every width, so the Space page's desktop arrangement is no
+longer the one this record measured. The claims here describe the corrections this milestone made.
+
 Owner instruction (2026-12-09): *'work on refining the frontend styling and verifying mobile
 optimization. use web browser tool as you go for iteration and improvement. design needs to stay
 clean and usable, don't add verbosity where it's not needed.'*

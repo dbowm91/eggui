@@ -7,6 +7,18 @@ editor starts at 367 pixels. The layout above 640 pixels is unchanged, the match
 is byte-for-byte identical before and after, and no control is left under WCAG 2.5.8's
 24-pixel AA minimum.
 
+**Correction (2026-12-09, [Chat M025](../../implementation/chat/025-space-reading-order-and-scroll.md)).**
+Two claims in this record are superseded by Chat M025: the requirement "the desktop layout is
+unchanged above 640 pixels" and the known risk "the correction is scoped to the phone". The
+correction below used a CSS `order` rule, which moves a flex child on the screen and leaves the
+document alone, so a keyboard or screen-reader user reached the panels before the page they had
+just opened; and the Space page had no scroll area of its own and its parent clips, so the panels
+this correction moved below the fold ended at 1353 pixels in an 844-pixel viewport — the bottom
+509 pixels of them were unreachable. Chat M025 makes the document follow the screen at every width
+and gives the page its own scroll area; the phone order is unchanged, with the tree still at 245 and
+the editor at 367. The measurements and the gates recorded here were taken against the source as
+it stood at `c9a9ab6` and remain true of it; the correction is `c05a8c4`.
+
 Owner instruction (2026-12-09): *'work on refining the frontend styling and verifying mobile
 optimization. use web browser tool as you go for iteration and improvement. design needs to stay
 clean and usable, don't add verbosity where it's not needed.'*

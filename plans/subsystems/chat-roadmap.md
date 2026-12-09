@@ -106,6 +106,24 @@ M016 re-planned those three blocks behind the same disclosure pattern the catalo
 
 - **M024 — The Space page must not bury the page it opened** (corrective; closed; no schema). The owner's 2026-12-09 instruction was to *'work on refining the frontend styling and verifying mobile optimization. use web browser tool as you go for iteration and improvement. design needs to stay clean and usable, don't add verbosity where it's not needed.'* Chat M023's evidence capture surfaced a defect M023's own gate had missed. The Space page renders its per-page panels — the refresh controls, the sources and the proposals — in a grid **above** the tree and the editor; on a phone those three panels stack into one column that measures **713 pixels**, taller than the 844-pixel viewport itself, so opening a page pushed the tree to **970 pixels** and the editor to **1092 pixels**. The page the owner had just opened was entirely below the fold, and so was the tree they needed to navigate with. The defect **predates M023** — the pre-M023 build measures the same `y = 970` — and the audit reported **0** documents scrolling sideways and **0** clipped elements, which is true: nothing overflowed and nothing was cut off. The defect is **position**, and neither check looks at where the content sits relative to the viewport. M023's gate compared the editor's `y` to the **tree's** `y`, so both being below the fold left the relation between them correct while the page itself was invisible. At 640 pixels and below the tree and the editor now come **before** the panels, so the editor starts at **367 pixels**; the panels keep their content and their height, and the layout above 640 pixels is unchanged — the panels still come first at 1440, 900 and 641 pixels. The new browser gate measures the order and the editor's position and **fails without the correction**; the matched-pair audit is **identical** before and after; and the audit with **unrounded** heights confirms that no standalone control is under WCAG 2.5.8's 24-pixel AA minimum. The implementation is committed at `c9a9ab6`. See [the M024 plan](../implementation/chat/024-space-phone-panel-order.md) and its [closure record](../closure/chat/024-status.md).
 
+- **M025 — The Space page must be read in the order it is drawn** (corrective; closed; no schema).
+Chat M024's correction used a CSS `order` rule to put the tree and the editor ahead of the page's
+per-page panels on a phone. `order` moves a flex child on the screen and leaves the document alone, so
+the panels came **first in the document** and **last on the screen** — the panels' controls sat at
+document index **14** against the page content's **22**, and a keyboard or screen-reader user reached the
+refresh controls, the sources and the proposals before the page they had just opened. The Space page also
+had no scroll area of its own and `.app-content` clips, so the panels M024 moved below the fold ended at
+**1353 pixels** in an **844**-pixel viewport: the bottom **509 pixels** were unreachable, not merely below
+the fold. The correction makes the document follow the screen at every width — the page content, then the
+panels — and gives the page its own scroll area, the way `.agents-page`, `.library-page`,
+`.scheduled-page` and `.group-board` own theirs; the phone order is unchanged, with the tree still at
+**245** and the editor at **367**, and the panels' bottom now at **835** at the bottom of the page. The
+new browser gate fails without the correction, the matched-pair audit is identical before and after, and
+the broad browser set is green (83 tests). The milestone **supersedes M024's acceptance item 3**, its
+desktop-layout claim: the panels now follow the page at every width, not only on a phone. The
+implementation is committed at `c05a8c4`. See [the M025 plan](../implementation/chat/025-space-reading-order-and-scroll.md)
+and its [closure record](../closure/chat/025-status.md).
+
 - **M015 — Sidebar row menus: keyboard focus, portal parity, and honest evidence** (corrective; ready; no schema). Opening a sidebar row menu moves focus into it, but closing it with `Escape` leaves focus nowhere; the project and bot rows still render their menus inside the clipped `ContentStatic` popover, so only the conversation rows are portalled; the M011 after-header screenshot was never captured; and the row-menu test was softened to accept either geometry, which is how a clipped menu passed. Both project and bot rows get the portal, and M011's acceptance item 5 is amended to "fully inside the viewport and does not overlap the footer", because a menu that flips upward is correct for a last-row trigger. See [the M015 plan](../implementation/chat/015-sidebar-row-menu-focus-and-portal-parity.md).
 
 ## User-visible exit / risks
