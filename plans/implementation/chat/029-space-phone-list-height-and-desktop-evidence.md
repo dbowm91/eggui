@@ -42,10 +42,12 @@ with that state, and the record that closed it says three things that are not tr
 3. **The M028 record carries three defects**: it says the commit corrected six gates when it
    corrected five, six of its thirteen evidence rows cite a line that does not hold the cited
    assertion, and it claims the broad set's one failure *"passes in isolation (twice here)"* with
-   no isolation run behind it.
+   no isolation run behind it. The desktop frame it presents as evidence of the column was taken
+   before the tree had loaded and the record does not say so — a fourth statement, corrected with
+   the frame itself.
 
 The correction gives the list the height it freed, makes the desktop case wait for the pages it
-seeded and assert them in the column, and fixes the record's three statements.
+seeded and assert them in the column, and fixes the record's four statements.
 
 ## 2. The measured defect
 
@@ -87,9 +89,9 @@ gate screenshots straight after three visibility assertions. The count is 0 righ
 still 0 after 200 ms. The desktop case asserted visibility and nothing else, so an empty column
 was accepted as evidence that *the column is there*.
 
-**The record's three defects were checked against their artifacts, not against their sources.** The
-gate count, the matrix's line references and the isolation claim were each read back from the
-commit and the logs, and each was wrong.
+**The record's statements were checked against their artifacts, not against their sources.** The
+gate count, the matrix's line references, the isolation claim and the desktop frame's caption were
+each read back from the commit and the logs, and each was wrong.
 
 ## 4. The correction
 
@@ -103,8 +105,9 @@ commit and the logs, and each was wrong.
      viewport bottom is the page's own padding and no more), and
    - the desktop case waits for the pages it seeded and asserts them in the tree column before it
      takes the frame.
-3. **`plans/closure/chat/028-status.md`** — the three record defects, corrected in place: the gate
-   count, the thirteen evidence-matrix line references, and the isolation claim.
+3. **`plans/closure/chat/028-status.md`** — the four statements in the M028 record, corrected in
+   place: the gate count, the thirteen evidence-matrix line references, the isolation claim, and the
+   desktop frame's caption.
 
 ## 5. Files
 
@@ -123,9 +126,9 @@ commit and the logs, and each was wrong.
    page's own padding.
 2. **Make the desktop case load its evidence.** Independently verifiable: the desktop case asserts
    the seeded rows in the tree column, and the frame it takes shows them.
-3. **Correct the M028 record's three statements.** Independently verifiable: the record says five
-   corrected gates, every matrix row cites the line that holds its assertion, and the isolation
-   claim names a run that exists.
+3. **Correct the M028 record's four statements.** Independently verifiable: the record says five
+   corrected gates, every matrix row cites the line that holds its assertion, the isolation claim
+   names a run that exists, and the desktop frame's caption says what the frame carries.
 4. **Re-run the gates and the matched-pair audit.** Independently verifiable: `npm run check`,
    `npm run test` and `npm run build` pass; the M028 and M027 gates with the corrected Space gates
    pass; the audit's findings do not grow.
@@ -150,7 +153,7 @@ the app's standard 32 pixels; the tree's copy on the desktop stays hidden and ou
 
 Non-goals: the empty canvas stays on the desktop; the phone's with-a-page state is not redesigned;
 the audit's touch-target findings are not re-litigated; the M028 closure record's disposition is
-not reopened — M029 corrects three statements inside it and supersedes its known risk on the
+not reopened — M029 corrects four statements inside it and supersedes its known risk on the
 phone's vertical budget.
 
 ## 9. Crash, cancel, error and concurrency semantics
