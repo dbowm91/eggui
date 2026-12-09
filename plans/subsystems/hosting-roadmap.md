@@ -4,16 +4,17 @@ Status: **accepted direction**, 2026-12-07. [ADR-0042](../adrs/ADR-0042-remote-e
 and [ADR-0043](../adrs/ADR-0043-tenant-isolation-control-plane-and-per-account-data.md)
 are **accepted** by owner decision. H001–H003 are **closed**; H004 and H005 are
 **conditionally closed** (2026-12-08) with closure records. The H004 store-suite
-load-sensitive p95 guard failed, as it did at pre-hosting baseline `bb163f4`;
+load-sensitive p95 guard failed, as it did at the pre-hosting baseline `aa21f0f`;
 H005's public-URL browser gate ran and passed over real HTTPS in front of a
 local proxy, and the committed systemd unit booted in a Linux guest and was
 still active after a real reboot, but the committed launchd unit was never
 booted, because this host cannot create the account the plist requires. The
-aggregate browser suite is not green either: 14 of its 15 failures are a
-pre-existing web-app defect that reproduces at the same baseline `bb163f4`, and
-the 15th is a load-sensitive timeout that passes in isolation. Both shared gates
-precede this milestone line, so they are recorded as known limits rather than
-claimed as green.
+aggregate browser suite is green: [Chat M021](../closure/chat/021-status.md)
+corrects, in the product, the owner-message routing defect that 14 of its 15
+failures had exposed, and the suite now runs **248 tests: 247 passed, 1 skipped,
+0 failed** (16.4m, exit 0). That shared gate no longer precedes this milestone
+line; the store suite's p95 guard does, so it is recorded as a known limit rather
+than claimed as green.
 
 Baseline `7c58094` plus the uncommitted Integration M019 working tree.
 
@@ -81,12 +82,11 @@ catalogue whose secrets live only in a private server file; account and role
 grants enforced at dispatch; model-picker labelling; usage attribution; a daily
 token cap over granted global-provider use only; and admin-settable storage and
 coding-workspace limits. BYO providers stay unlimited. The store-suite
-load-sensitive p95 guard failed, as it did at pre-hosting baseline `bb163f4`.
+load-sensitive p95 guard failed, as it did at the pre-hosting baseline `aa21f0f`.
 A concurrent-upload deadlock that this milestone's storage-quota work
 introduced was found by running the gates and fixed, with a regression test. The
-aggregate browser suite is not green either: 14 of its 15 failures are a
-pre-existing web-app defect reproduced at the same baseline, and the 15th is a
-load-sensitive timeout that passes in isolation.
+aggregate browser suite is green with [Chat M021](../closure/chat/021-status.md):
+**248 tests, 247 passed, 1 skipped, 0 failed** (16.4m, exit 0).
 Hard: H002 closed. See [H004](../implementation/hosting/004-provider-access-byo-global-and-quotas.md)
 and the [closure record](../closure/hosting/004-status.md).
 
@@ -103,10 +103,9 @@ installed file byte-identical to the committed one. The committed launchd unit
 was never booted, so §10 item 9 is half met. The trusted proxy is the loopback peer, and
 the owner confirmed on 2026-12-08 that it stays loopback-only rather than gaining a
 non-loopback allowlist, so the proxy and the app are assumed to share a host. The
-aggregate browser suite is not
-green either: 14 of its 15 failures are a pre-existing web-app defect reproduced
-at the same baseline, and the 15th is a load-sensitive timeout that passes in
-isolation. Hard: H001 and H002 closed. See
+aggregate browser suite is green with [Chat M021](../closure/chat/021-status.md):
+**248 tests, 247 passed, 1 skipped, 0 failed** (16.4m, exit 0).
+Hard: H001 and H002 closed. See
 [H005](../implementation/hosting/005-hosted-daemon-and-remote-access.md) and the
 [closure record](../closure/hosting/005-status.md).
 
@@ -127,8 +126,9 @@ the hosting line and can land on the single-tenant tree:
   and shows that the capture never promotes it. Acceptance item 1 is met only
   on the per-step-evidence path; fallback
   tool-call steps carry no evidence and deterministic admission refuses the
-  draft. The store suite's p95 guard and the aggregate browser suite are not
-  green, for reasons that predate this milestone.
+  draft. The store suite's p95 guard is still red, for a reason that predates
+  this milestone; the aggregate browser suite is green with
+  [Chat M021](../closure/chat/021-status.md).
 - **Owner task queue** —
   [Autonomy A014](../implementation/autonomy/014-owner-task-queue.md): a
   read-only items view with status, assignee, budget, verification and

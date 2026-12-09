@@ -189,19 +189,21 @@ started here.
 ## Gates
 
 Every row below was run in this session: the Rust and web gates on the tree at `6f93b14`,
-and the aggregate browser suite at HEAD `62defdf`. The only commit between them, `62defdf`,
-adds the M030 browser gate and its screenshots and changes no product code.
+and the aggregate browser suite on the tree that carries
+[Chat M021](../../implementation/chat/021-route-bound-first-message.md). The commits between them
+add the M030 browser gate and its screenshots, the closure records and Chat M021, and change no
+Rust that the store and server suites measure.
 
 | Gate | Result |
 |---|---|
 | `cargo fmt --all -- --check` | **pass** |
 | `cargo clippy --workspace --all-targets -- -D warnings` | **pass** (exit 0) |
 | `cargo test -p eggui-server --bin eggui -- --test-threads=2` | **1288 passed, 0 failed, 10 ignored** (511.50s, exit 0) on an otherwise quiet machine. An earlier run under heavy load failed only `memory_eval::long_horizon::long_horizon_standard`, a 120-second bound on a load-sensitive timing guard; it passes when the machine is not competing with another build. |
-| `cargo test -p eggui-store -- --test-threads=4` | **397 passed, 1 failed** — `tests::retrieval_p95_stays_within_host_noise_bound_at_five_thousand_memories`. Re-run on a quiet machine: the same 397 passed, 1 failed, the same guard (205.76s, exit 101, `target/store-rerun-quiet.log`). The same test failed at the pre-hosting baseline `bb163f4` (391 passed, 2 failed), so it predates this milestone. The store suite is **not green**. |
+| `cargo test -p eggui-store -- --test-threads=4` | **397 passed, 1 failed** — `tests::retrieval_p95_stays_within_host_noise_bound_at_five_thousand_memories`. Re-run on a quiet machine: the same 397 passed, 1 failed, the same guard (205.76s, exit 101, `target/store-rerun-quiet.log`). The same test failed at the pre-hosting baseline `aa21f0f` (376 passed, 1 failed — the same test; `target/prehost-store.log`) and at `bb163f4` (391 passed, 2 failed), so it predates this milestone. The store suite is **not green**. |
 | `npm --prefix web run check` | **0 errors, 0 warnings** |
 | `npm --prefix web run test` | **1199 passed** across 129 files |
 | `npm --prefix web run build` | **pass** |
-| `npm --prefix web run test:e2e` (aggregate) | **not green** — 229 passed, 15 failed, 1 skipped (25.9m), exit 1 (`target/e2e-final.log`). 14 of the 15 failures are a pre-existing web-app defect that predates this milestone; the 15th is a load-sensitive timeout that passes in isolation; see Aggregate browser suite below. |
+| `npm --prefix web run test:e2e` (aggregate) | **green** — 248 tests: 247 passed, 1 skipped, 0 failed (16.4m), exit 0 (`target/e2e-m021-final.log`), on the tree that carries [Chat M021](../../implementation/chat/021-route-bound-first-message.md). The fourteen failures the routing defect caused are cured by that plan; the skip is `web/e2e/live-eggsearch.spec.ts:29`, which needs a live Eggsearch. See Aggregate browser suite below. |
 | `npx playwright test hosting-h005.spec.ts` over the public origin | **4 passed** (9.6s) |
 
 ## Aggregate browser suite
@@ -215,31 +217,45 @@ EGGUI_E2E_DATA_DIR=target/e2e-data-final EGGUI_E2E_CONFIG_DIR=target/e2e-config-
   npx playwright test --reporter=list
 ~~~
 
-Result: **229 passed, 15 failed, 1 skipped (25.9m), exit 1** (`target/e2e-final.log`). The 15
-failures are 10 in `web/e2e/bots.spec.ts`, 1 in `web/e2e/foundation.spec.ts:382`, 1 in
-`web/e2e/m018-context-bound.spec.ts:213` and 3 in `web/e2e/pets.spec.ts`. A focused re-run of the
-failing files on a quiet machine, with fresh data directories and its own ports
-(`target/e2e-focus.log`), separated load artifacts from real failures:
+Result: **247 passed, 1 skipped, 0 failed (16.4m), exit 0** (`target/e2e-m021-final.log`) — 248
+tests in all, on the tree that carries
+[Chat M021](../../implementation/chat/021-route-bound-first-message.md). The skip is
+`web/e2e/live-eggsearch.spec.ts:29`, which needs a live Eggsearch the gate does not run.
 
-- `web/e2e/foundation.spec.ts:382` **passed** (19.7s) on its own, so its aggregate failure was the
-  load-sensitive timeout the Chat M018 closure record already documents (17.2s in an aggregate
-  run, 17.5s focused).
-- The other 14 reproduce on a quiet machine. They are a **defect in the web app that predates this
-  milestone**: when the owner sends a message before the app has applied the `#/chat/<id>` route,
-  the composer creates a **new** conversation instead of the one the route names. The bot never
-  receives the message, never adopts its model binding, and every wake it schedules is skipped with
-  `no_model`.
+The aggregate at this milestone's own tree was **not green**: **229 passed, 15 failed, 1 skipped
+(25.9m), exit 1** (`target/e2e-final.log`). Fourteen of those failures — 10 in
+`web/e2e/bots.spec.ts`, 1 in `web/e2e/m018-context-bound.spec.ts:213` and 3 in
+`web/e2e/pets.spec.ts` — were **a defect in the web app that predates this milestone**: when the
+owner sends a message before the app has applied the `#/chat/<id>` route, the composer creates a
+**new** conversation instead of the one the route names. The bot never receives the message, never
+adopts its model binding, and every wake it schedules is skipped with `no_model`. The fifteenth
+was a load-sensitive timeout in `web/e2e/foundation.spec.ts:382`. A focused re-run of the failing
+files on a quiet machine, with fresh data directories and its own ports (`target/e2e-focus.log`),
+separated the two: that timeout passed on its own (19.7s), and the other fourteen reproduce on a
+quiet machine, so they were not load artifacts.
 
-The same case reproduces at the pre-hosting baseline `bb163f4`: the bot's conversation keeps only
-the onboarding message, the owner's message lands in a new conversation, `bots.model_connection_id`
-and `bots.model_id` stay NULL, and the wake row reads `skipped`/`no_model`
-(`target/e2e-baseline-db-evidence.txt`, `target/e2e-baseline-bots-one.log`). The code on that path
-has no diff between `bb163f4` and HEAD — the web app's route handling, the store's
-`bot_for_conversation` and `set_bot_model_binding`, the run handler's binding adoption and
-`crates/eggui-server/src/bots/wakes.rs` are unchanged, and this branch's only web changes are the
-administration console and the work-items page. None of H005's own gates — the startup matrix, the
-proxy-trust rule, the rate-limit budgets, the data-directory lock, health and readiness, `doctor`,
-the public-URL browser gate or the service units — is touched by that defect.
+Chat M021 corrects the defect in the product rather than in the harness, and the aggregate is
+green with it. None of H005's own gates — the startup matrix, the proxy-trust rule, the rate-limit
+budgets, the data-directory lock, health and readiness, `doctor`, the public-URL browser gate or the
+service units — is touched by that defect.
+
+The same case reproduces at `bb163f4` and at the pre-hosting baseline `aa21f0f`: the bot's
+conversation keeps only the onboarding message, the owner's message lands in a new conversation,
+`bots.model_connection_id` and `bots.model_id` stay NULL, and the wake row reads
+`skipped`/`no_model` (`target/e2e-baseline-db-evidence.txt`, `target/e2e-baseline-bots-one.log`).
+At `aa21f0f` the Chat M021 browser gate itself fails: the routed conversation ends with no run and
+the bot never adopts a model binding (`target/e2e-prehost-browser.log`). The code on the path that carries the owner's first message is unchanged between `aa21f0f` and this
+branch's hosting line: `sendMessage()` and `selectConversation()` in
+`web/src/lib/app-state.svelte.ts`, `createConversation()` in `web/src/lib/api.ts` and the whole of
+`web/src/lib/router.svelte.ts` are byte-identical between the two refs, `onRouteChange` changed only
+to add H003's routed screens, and the route effect in `web/src/App.svelte` gained only H001's
+`!app.session` guard — the `app.booting` gate that held the route back is unchanged. The store's
+`bot_for_conversation` and `set_bot_model_binding` are byte-identical,
+`crates/eggui-server/src/bots/wakes.rs` is byte-identical, and the run handler's binding adoption in
+`crates/eggui-server/src/main.rs` differs by one added workspace-notification line and nothing else.
+None of H005's own gates — the startup matrix, the proxy-trust rule, the rate-limit budgets, the
+data-directory lock, health and readiness, `doctor`, the public-URL browser gate or the service units
+— is touched by that defect.
 
 ## Known limits
 
@@ -251,7 +267,7 @@ the public-URL browser gate or the service units — is touched by that defect.
   the plan's boolean `--trust-proxy` and the hardcoded `127.0.0.1:0` trusted peer.
 - The public-URL gate ran through an ephemeral quick tunnel, not a host EggUI operates.
 - The launchd unit was never booted.
-- The aggregate browser suite is not green: 15 of 245 tests failed (`229 passed, 15 failed, 1 skipped`). One of them is a load-sensitive timeout that passes in isolation; the other 14 are a pre-existing web-app defect that sends an owner message to a new conversation when the app has not yet applied the `#/chat/<id>` route, so the bot never receives it and its wakes are skipped with `no_model`. The same case was reproduced at the pre-hosting baseline `bb163f4` and the code on that path has no diff since, so the failure predates this milestone and belongs to a corrective Chat plan.
+- The aggregate browser suite is green on this branch: **247 passed, 1 skipped, 0 failed** (`target/e2e-m021-final.log`). It was not green when this milestone closed: 14 of its 15 failures were a pre-existing web-app defect that sent an owner message to a new conversation when the app had not yet applied the `#/chat/<id>` route, so the bot never received it and its wakes were skipped with `no_model`. The case was reproduced at the pre-hosting baseline `aa21f0f`, and the code on that path had no diff between `aa21f0f` and this branch's hosting line, so the defect predated this milestone. [Chat M021](../../implementation/chat/021-route-bound-first-message.md) corrected it in the product, not in the harness.
 - The rate-limit state is in memory and resets on restart, which is acceptable for the
   single-process deployment this plan assumes and is stated in the operations guide.
 - The refusal codes are stable strings, and the remedy text is part of the startup message, so an
@@ -265,8 +281,10 @@ the public-URL browser gate or the service units — is touched by that defect.
 **Conditionally closed.** Every safety rule in the plan is enforced in code and covered by tests;
 the public-URL browser gate ran and passed over real HTTPS; the committed systemd unit boots on
 Linux and survives a real reboot, with the installed file byte-identical to the committed unit.
-The closure stays conditional because the launchd half of §10 item 9 was never performed, the
-public-URL gate used an ephemeral tunnel rather than a host EggUI operates, and two shared gates
-are still red for reasons that predate this milestone: the store suite's load-sensitive p95 guard,
-and the aggregate browser suite, whose 15 failures are a pre-existing web-app defect reproduced at
-the pre-hosting baseline `bb163f4`.
+The closure stays conditional because the launchd half of §10 item 9 was never performed and the
+public-URL gate used an ephemeral tunnel rather than a host EggUI operates, and because the store
+suite is still red for a reason that predates this milestone: its load-sensitive p95 guard failed
+the same way at the pre-hosting baseline `aa21f0f`. The aggregate browser suite is green as well —
+the fourteen failures the pre-existing routing defect caused are cured by
+[Chat M021](../../implementation/chat/021-route-bound-first-message.md), which fixes the product
+rather than the harness.

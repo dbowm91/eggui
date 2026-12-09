@@ -183,13 +183,15 @@ could not resolve. The read-cause text is additive inside an existing activity l
   (§12), so it stays a recorded limitation. The browser test asserts the absence of the false activities
   rather than the presence of the stop activity for exactly this reason.
 - **The app creates a conversation for itself when a message is sent before a route-selected conversation
-  has loaded.** `web/src/lib/app-state.svelte.ts:3433` creates a new conversation when
-  `selectedConversationId` is empty, and `web/src/App.svelte:53-57` applies a route change only after the
-  app has finished booting. This is a pre-existing product race, not M019 behaviour: it was diagnosed
-  while the browser gate flaked and it is untouched by this plan. The M019 fix was made in the test
+  has loaded.** At the M019 baseline, `web/src/lib/app-state.svelte.ts:3433` created a new conversation when
+  `selectedConversationId` was empty, and `web/src/App.svelte:53-57` applied a route change only after the
+  app had finished booting. This was a pre-existing product race, not M019 behaviour: it was diagnosed
+  while the browser gate flaked and it was untouched by this plan. The M019 fix was made in the test
   harness — the specs now wait for the app's boot (`.app-shell[aria-busy="false"]`) and for the
-  conversation load before the first message goes out. An owner who sends a message on a cold, deep-linked
-  conversation can still land it on a different conversation.
+  conversation load before the first message goes out. **Chat M021 corrected the race in the product on
+  2026-12-08**: the router publishes the route synchronously and a send follows the route it names, so
+  an owner who sends a message on a cold, deep-linked conversation no longer lands it on a different
+  conversation. See the [Chat M021 closure record](../chat/021-status.md).
 - **`memory_eval::long_horizon::long_horizon_standard` is load-sensitive.** It is a wall-clock timing
   test in `crates/eggui-server/src/memory_eval/long_horizon.rs`, untouched by this work. Under the
   parallel server test run it took 324.94 s against its 120 s budget and failed; run alone on the same
