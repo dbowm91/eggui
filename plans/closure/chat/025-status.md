@@ -96,11 +96,13 @@ out of reach.
 | The panels are focused after the page content | The gate asserts the first focusable inside the panels follows the last focusable inside the page content (`web/e2e/space-reading-order.spec.ts:61`). | Implemented |
 | The drawn order agrees with the document | The gate asserts the editor is drawn above the panels (`web/e2e/space-reading-order.spec.ts:69`). | Implemented |
 | The Space page owns a scroll area | The gate asserts `scrollHeight > clientHeight` (`web/e2e/space-reading-order.spec.ts:90`) and that a wheel gesture over the Space heading scrolls it (`:93`–`:97`). | Implemented |
+| The keyboard order matches the drawn order | A real traversal — `Tab` pressed from the Space toolbar and the active element recorded at every press — reaches the last control of the page content at step **13** and the first control of the panels at step **14** at 1440 pixels, and at steps **11** and **12** at 390 pixels. The panels are reached after the page, not before it. | Proven |
+| The page scrolls under a touch gesture | A real Chromium touch swipe — CDP `Input.dispatchTouchEvent` — moves the Space page from 0 to **235** pixels and from 0 to **218** pixels at 390 pixels, against a maximum of 518. | Proven |
 | The panels below the fold are reachable | The gate scrolls the page to its bottom and asserts the panels are on screen (`web/e2e/space-reading-order.spec.ts:106`); measured 835 against an 844-pixel viewport. | Implemented |
 | The opened page stays above the fold on a phone | Chat M024's gate still passes: the tree at 245, the editor at 367, both inside the first viewport. | Passed |
 | The new gate fails without the correction | With the source reverted and the bundle rebuilt, both cases fail — `target/e2e-m025-nofix.log`: "the page content must precede the panels in the DOM at 1440px" (expected true, received false) at `:59`, and "the owner must be able to scroll the Space page" (expected > 0, received 0) at `:97`. | Proven |
 | The web unit gates pass | `npm run check` reports 0 errors and 0 warnings; `npm run test` reports 131 files and 1205 tests passed; `npm run build` exits 0. | Passed |
-| The browser suites pass | The Space suites with the M023, M024 and M025 gates: 15 files, **15 passed** (47.8s). The broad set — the M023, M024 and M025 gates, the Space suites, settings, tasks, sidebar, milestones, foundation, scheduled and library: **83 passed** (4.8m), 0 failed. | Passed |
+| The browser suites pass | The Space suites with the M023, M024 and M025 gates: 7 files, **15 tests, 15 passed** (47.8s). The broad set — the M023, M024 and M025 gates, the Space suites, settings, tasks, sidebar, milestones, foundation, scheduled and library: **83 passed** (4.8m), 0 failed. | Passed |
 | The matched-pair audit is unchanged | The audit was run back to back on the same instance, before and after the correction: **identical**, 217 findings over 30 route/viewport pairs, with no `CLIPPED` line and no `document-scrolls-sideways` line in either run — `target/audit-m025-before.txt` and `target/audit-m025-after.txt`. | Passed |
 | No control is under the AA minimum | The audit's 217 findings are the same touch-target findings as before the correction, byte for byte; the fractional-height audit from Chat M024 still holds — 0 standalone targets under 24 pixels. | Passed |
 
@@ -125,6 +127,10 @@ npx playwright test space-reading-order.spec.ts space-phone-order.spec.ts mobile
 node target/mobile-audit.mjs > target/audit-m025-before.txt
 node target/mobile-audit.mjs > target/audit-m025-after.txt
 diff target/audit-m025-before.txt target/audit-m025-after.txt
+
+# A real keyboard traversal and a real touch gesture on the Space page.
+node target/probe-space-tab.mjs
+node target/probe-space-touch.mjs
 ```
 
 | Command | Result | Log |
@@ -138,6 +144,8 @@ diff target/audit-m025-before.txt target/audit-m025-after.txt
 | Mobile audit, before the correction | 217 findings, no clipped element, no sideways scroll | `target/audit-m025-before.txt` |
 | Mobile audit, after the correction | 217 findings, no clipped element, no sideways scroll | `target/audit-m025-after.txt` |
 | The two audits compared | **identical**, no difference | — |
+| A real Tab traversal of the Space page | 22 steps at 1440 pixels and 20 at 390; the panels are reached after the page content in both | `target/probe-space-tab.mjs` |
+| A real touch swipe of the Space page | 0 to 235 pixels and 0 to 218 pixels at 390, against a maximum of 518 | `target/probe-space-touch.mjs` |
 
 The 217 findings are the touch-target findings the Chat M023 audit recorded, plus the six
 Space tree items the probes created on the live instance. The **before** and **after** runs in
@@ -179,7 +187,9 @@ export change. Nothing is stored differently and nothing is sent differently.
   the promise their prop declares — `Promise<boolean>` — instead of `undefined`. The inbox
   awaited them before and still does.
 - **The claims are Chromium measurements.** Every number here comes from a real Chromium at a
-  stated viewport. No Safari or WebKit run was made.
+  stated viewport. No Safari or WebKit run was made, and the in-app browser was not connected
+  in this session, so the desktop frame and every measurement come from the Chromium harness
+  the repo's own gates use.
 
 ## Recommendation
 
