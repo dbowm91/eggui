@@ -1256,25 +1256,8 @@ class AppState {
       this.booting = false;
       return;
     }
-    // Chat M021: bind the conversation the page was opened at before the
-    // shell renders. The composer is usable as soon as the session resolves,
-    // but the route effect only runs once the whole workspace has loaded, so a
-    // first message sent in that window used to land in a second conversation
-    // the client made for itself.
-    await this.applyInitialRoute();
     this.authResolved = true;
     await this.loadWorkspace();
-  }
-
-  /**
-   * Bind the conversation the page was opened at. The route effect waits for
-   * the whole workspace, which leaves a window in which the composer is live
-   * and the route is not yet applied.
-   */
-  async applyInitialRoute() {
-    const route = router.route;
-    if (route.name !== 'chat' || !route.conversationId) return;
-    await this.selectConversation(route.conversationId);
   }
 
   /** Load the workspace content. The session is already resolved. */
