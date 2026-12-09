@@ -2,9 +2,10 @@
 
 Status: **closed**. Three styling defects that a phone exposes — and that a desktop also shows —
 were found by a measured audit, corrected at their source, and covered by a browser gate that
-fails without the corrections. The desktop layout above 640 pixels is unchanged, the matched-pair
-audit is unchanged apart from the two surfaces that were corrected, and no control is left under
-WCAG 2.5.8's 24-pixel AA minimum.
+fails without the corrections. The third of them covers two standalone controls under the AA
+minimum. The desktop layout above 640 pixels is unchanged, the matched-pair audit is unchanged
+apart from the three surfaces that were corrected, and no control is left under WCAG 2.5.8's
+24-pixel AA minimum.
 
 Owner instruction (2026-12-09): *'work on refining the frontend styling and verifying mobile
 optimization. use web browser tool as you go for iteration and improvement. design needs to stay
@@ -12,13 +13,14 @@ clean and usable, don't add verbosity where it's not needed.'*
 
 Plan: [the M023 plan](../../implementation/chat/023-mobile-styling-and-targets.md).
 
-Implementation commit: `69fa9bd` (`fix(web): keep the chat action label clear and the Space tree
-full width on a phone (M023)`), on branch `feat/reconcile-agent-web-memory-20261122` (base
+Implementation commits: `69fa9bd` (`fix(web): keep the chat action label clear and the Space tree
+full width on a phone (M023)`) and `7bd6cff` (`fix(web): give the Work items header link the AA
+minimum target size (M023)`), on branch `feat/reconcile-agent-web-memory-20261122` (base
 `f622dbe`). The branch has no upstream, so nothing was pushed.
 
 ## What changed
 
-Four files. The server, the store, the schema, the API, the events and the export format are
+Five files. The server, the store, the schema, the API, the events and the export format are
 untouched.
 
 | # | File | Change |
@@ -26,7 +28,8 @@ untouched.
 | 1 | `web/src/app.css` | The fixed 28-pixel square moves from `.message-actions .btn` to `.message-actions .btn.btn--icon`, so only the icon-only actions are square and a labelled action keeps the width its own content needs. |
 | 2 | `web/src/lib/components/space/SpacePage.svelte` | At 640 pixels and below the Space grid becomes one column over two rows: the tree stacks above the editor and uses the phone width. |
 | 3 | `web/src/lib/components/scheduled/ScheduledTasksPage.svelte` | `.scheduled-link` gets a 24-pixel minimum height and 2 pixels of vertical padding. |
-| 4 | `web/e2e/mobile-styling.spec.ts` | New browser gate: the labelled action's glyph, label and box are measured at 1440 and 390 pixels, and the Space tree's geometry is measured at 390 pixels. |
+| 4 | `web/src/lib/components/tasks/WorkItemsPage.svelte` | The header's queue link gets a 24-pixel minimum height, because it is a standalone target and not a link inside a sentence. |
+| 5 | `web/e2e/mobile-styling.spec.ts` | New browser gate: the labelled action's glyph, label and box are measured at 1440 and 390 pixels, the Space tree's geometry is measured at 390 pixels, and the Work items header link is measured against the AA minimum. |
 
 ## The defects
 
@@ -50,11 +53,12 @@ input at 115 pixels against a 272-pixel value. After the fix the tree row is the
 (341 pixels of tree items at 375, 378 at 412), the titles measure 213 pixels and are not clipped,
 and the editor header is 369 pixels wide with the title input at 227.
 
-**3. The Scheduled timezone link was under the AA minimum.** `.scheduled-link` was a bare
+**3. Two standalone controls were under the AA minimum.** `.scheduled-link` was a bare
 underlined button with `padding: 0` and measured `157x23` — under WCAG 2.5.8's 24-pixel AA
 minimum. It now measures `157x27`. The `Open owner attention queue` link on the Work items page
-(`202x23`) is an inline link inside a header paragraph, which WCAG 2.5.8 exempts, and it is left
-alone.
+measured `202x23`: it is a direct child of the page header, beside the heading and the summary
+paragraph, so it is a **standalone** target rather than a link inside a sentence, and the inline
+exception does not apply to it. It now measures `202x24`.
 
 ## Why the original tests missed them
 
@@ -75,9 +79,9 @@ alone.
 | The labelled action's glyph and label do not overlap | The new gate measures the geometry at 1440 and 390 pixels and asserts the glyph's right edge is at or before the label's left edge, the label's right edge is inside the button, and `scrollWidth <= clientWidth` (`web/e2e/mobile-styling.spec.ts:91`). | Implemented |
 | The label's tail is clickable again | The label now ends at 837 inside a button that ends at 848, and the glyph's box is 16 pixels wide instead of zero. | Implemented |
 | The Space tree is not squeezed | The new gate asserts the tree is more than 300 pixels wide, that the editor sits below the tree, and that the title is not clipped (`web/e2e/mobile-styling.spec.ts:122`). | Implemented |
-| No control is under the AA minimum | The matched-pair audit lists no target under 24 pixels on any of the 15 routes at either width; the only sub-24-pixel control that was not exempt, the Scheduled link, is now 27 pixels tall. | Implemented |
+| No control is under the AA minimum | The matched-pair audit lists no target under 24 pixels on any of the 15 routes at either width; the two sub-24-pixel controls — the Scheduled link and the Work items header link — are now 27 and 24 pixels tall. | Implemented |
 | No route scrolls sideways and nothing is clipped | The matched-pair audit reports `document-scrolls-sideways` 0 times and `CLIPPED` 0 times over 30 route and viewport pairs, before and after. | Passed |
-| The new gate fails without the corrections | With the three source files reverted and the bundle rebuilt, both cases fail: the action row at `mobile-styling.spec.ts:114` (the button overflows its own content) and the Space tree at `mobile-styling.spec.ts:137` (the page title is cut off) — `target/e2e-m023-newgate-nofix.log`, exit 1. | Proven |
+| The new gate fails without the corrections | With the four source files reverted and the bundle rebuilt, all three cases fail: the action row at `mobile-styling.spec.ts:114` (the button overflows its own content), the Space tree at `mobile-styling.spec.ts:137` (the page title is cut off) and the Work items header link at `mobile-styling.spec.ts:160` (the link is 22.5 pixels tall) — `target/e2e-m023-newgate2-nofix.log`, exit 1. | Proven |
 | The desktop layout is unchanged above 640 pixels | The correction is scoped to `.message-actions .btn.btn--icon` and to a `max-width: 640px` media query; the action row's icon-only buttons keep their 36 by 28 boxes, measured 36 by 28 in the desktop browser at a 2019-pixel viewport. | Passed |
 | The existing suites still pass | The targeted browser set is 76 passed and 3 failed, and all three failures are in `foundation.spec.ts` and are triaged below; the three failures are not caused by this change. | Passed with a triaged failure set |
 | The web unit gates pass | `npm run check` reports 0 errors and 0 warnings; `npm run test` reports 131 files and 1205 tests passed; `npm run build` exits 0. | Passed |
@@ -102,14 +106,15 @@ cd /Users/davidbowman/projects/eggui/web && EGGUI_E2E_PORT=4680 EGGUI_MOCK_PROVI
 | `npm run check` | 0 errors, 0 warnings, exit 0 | `target/gate-webcheck-m023.log` |
 | `npm run test` | 131 files, **1205 passed**, exit 0 | `target/gate-webtest-m023.log` |
 | `npm run build` | exit 0 | `target/gate-webbuild-m023.log` |
-| New gate, with the corrections | **2 passed** (7.7s), exit 0 | `target/e2e-m023-newgate.log` |
-| New gate, **without** the corrections | **2 failed**, exit 1 | `target/e2e-m023-newgate-nofix.log` |
+| New gate, with the corrections | **3 passed** (18.6s), exit 0 | `target/e2e-m023-newgate2-fix.log` |
+| New gate, **without** the corrections | **3 failed**, exit 1 | `target/e2e-m023-newgate2-nofix.log` |
 | Targeted browser set (12 files, 79 tests) | **76 passed**, 3 failed (6.3m) | `target/e2e-m023-targeted.log` |
 | `foundation.spec.ts` in isolation (fresh data dir, fresh fixture provider) | **32 passed**, 1 failed (2.3m) | `target/e2e-m023-foundation-iso.log` |
 | The one isolation failure, alone, on the **pre-fix** build | **1 passed** | `target/e2e-m023-cancel-nofix.log` |
 | The one isolation failure, alone, on the **fixed** build | **1 passed** | `target/e2e-m023-cancel-fix.log` |
 | Mobile audit, matched pair, before the corrections | 211 findings, 0 clipped, 0 sideways scroll | `target/audit-baseline.txt` |
-| Mobile audit, matched pair, after the corrections | 211 findings, 0 clipped, 0 sideways scroll | `target/audit-postfix.txt` |
+| Mobile audit, matched pair, after the corrections | 211 findings, 0 clipped, 0 sideways scroll | `target/audit-postfix2.txt` |
+| `themes.spec.ts` (all ten palettes, axe) | **1 passed** (15.7s), 0 violations | `target/e2e-m023-themes.log` |
 
 ### The three failures in the targeted run, and what they are
 
@@ -149,9 +154,10 @@ and the two reports differ only where the corrections act.
 | Document scrolls sideways | 0 | 0 |
 | Elements clipped rather than scrollable | 0 | 0 |
 | Controls under the house 44-pixel target | 211 | 211 |
-| Controls under WCAG 2.5.8's 24-pixel AA minimum | 2 | 0 (one of the two is an exempt inline link) |
+| Controls under WCAG 2.5.8's 24-pixel AA minimum | 2 | 0 |
 | Space tree items | `101x36`, title clipped | `341x36` at 375 and `378x36` at 412, title not clipped |
 | Scheduled timezone link | `157x23` | `157x27` |
+| Work items header link | `202x23` | `202x24` |
 
 The 211 findings are dominated by 30-to-42-pixel controls — the Settings tab strip, the admin tab
 row, the library filters, the Space toolbar. They pass WCAG 2.5.8's AA minimum of 24 pixels and are
@@ -165,6 +171,7 @@ would bloat the chrome the owner asked to keep clean.
 | `plans/closure/chat/023/screenshots/action-row-390.png` | The assistant action row at 390 pixels: the copy icon, the page glyph, the words `Save as page`, the speaker icon and the ellipsis, with the glyph and the label clearly apart. |
 | `plans/closure/chat/023/screenshots/action-row-1440.png` | The same row at 1440 pixels: the label and the glyph are apart there too. |
 | `plans/closure/chat/023/screenshots/space-tree-390.png` | The Space page at 390 pixels: the `Pages` tree spans the phone width with both titles in full, and the editor sits below it. |
+| `plans/closure/chat/023/screenshots/tasks-link-390.png` | The Work items page at 390 pixels: the header's queue link, the control that measured `202x23` before the correction. |
 
 The desktop view was also driven in the in-app browser during the work: the action row measured
 123 by 32 with the glyph's right edge at 751 and the label from 759 to 837, and `scrollWidth`
@@ -182,7 +189,11 @@ corrections are presentation only.
   asked to keep.
 - **The Space tree stacks above the editor below 640 pixels.** The tree keeps its own vertical
   scroll inside the first grid row, so a long tree scrolls within it; on a short viewport the row
-  can be as small as 6rem. The details panel remains hidden below 1000 pixels, as before.
+  can be as small as 6rem. The details panel remains hidden below 1000 pixels, as before. The
+  editor's title is a text input: at 375 pixels it is 141 pixels wide against a 309-pixel value,
+  and at 412 pixels it is 178 against 306, so a long title is cut inside the input's own
+  horizontal scroll and the value is intact — `input.value` holds all 35 characters. No tree
+  title is clipped at either width.
 - **The action row wraps if a label grows.** At 390 pixels the row's last action ends at
   `x = 249` of a 390-pixel viewport, so the current label fits; a longer future label would
   wrap the row rather than be cut off.
@@ -198,8 +209,9 @@ corrections are presentation only.
 ## Recommendation
 
 **closed**. Each defect was measured before it was corrected, corrected at its only source, and
-covered by a browser gate that fails without the correction. The matched-pair audit shows no
-regression on any of the 15 routes at either width, the desktop layout above 640 pixels is
-unchanged, the web unit gates pass (0 errors, 131 files and 1205 tests), and the three failures in
-the targeted browser run are all in `foundation.spec.ts` and are triaged above as pre-existing or
-order-dependent, none of them touching the styling.
+covered by a browser gate that fails without the correction — all three of its cases. The
+matched-pair audit shows no regression on any of the 15 routes at either width, the desktop
+layout above 640 pixels is unchanged, the web unit gates pass (0 errors, 131 files and 1205
+tests), the theme gate passes with 0 axe violations across all ten palettes, and the three
+failures in the targeted browser run are all in `foundation.spec.ts` and are triaged above as
+pre-existing or order-dependent, none of them touching the styling.

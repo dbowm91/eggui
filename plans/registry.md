@@ -202,12 +202,13 @@ document scrolling sideways and no clipped element, but three real defects: the 
 every button a 28-pixel square, so the one labelled action (`Save as page`) was narrower than its
 own content — its glyph was squeezed to **zero width**, painted over the label, and the tail of the
 label was **not clickable**; the Space page squeezed its tree into a **112-pixel rail** beside the
-editor, so every page title was cut off mid-word; and the Scheduled page's timezone link was a
-`157x23` control, under WCAG 2.5.8's 24-pixel AA minimum. The corrections are one scoped CSS rule,
-one stacked phone grid below 640 pixels and one target height. The new browser gate fails without
-them, the matched-pair audit is unchanged apart from the two corrected surfaces, and the desktop
-layout above 640 pixels is unchanged. No schema, no API, no event, no export change. The
-implementation is committed at `69fa9bd`.
+editor, so every page title was cut off mid-word; and two standalone controls were under
+WCAG 2.5.8's 24-pixel AA minimum — the Scheduled page's timezone link at `157x23` and the Work
+items page's header link at `202x23`. The corrections are one scoped CSS rule, one stacked phone
+grid below 640 pixels and two target heights. The new browser gate fails without them, the
+matched-pair audit is unchanged apart from the three corrected surfaces, and the desktop layout
+above 640 pixels is unchanged. No schema, no API, no event, no export change. The implementation
+is committed at `69fa9bd` and `7bd6cff`.
 
 See its [closure record](closure/chat/023-status.md).
 
@@ -429,7 +430,7 @@ Memory M004/semantic retrieval is not authorized. Memory M007 measured the parap
 | [Library M001](implementation/library/001-asset-capture-and-library.md) | [closure record](closure/library/001-status.md); schema 20, capture/backfill/reference-safety/browser evidence |
 | [Scheduled Tasks M001](implementation/scheduled-tasks/001-schedules-background-runs-and-notifications.md) | [closure record](closure/scheduled-tasks/001-status.md); schema 19, scheduler/restart/tool/browser evidence |
 | [Attachments M002](implementation/attachments/002-attachment-upload-and-capabilities.md) | [closure record](closure/attachments/002-status.md); schema 18, 25 MiB envelope, capability precedence, storage/GC |
-| [Chat M023 — Phone-width styling: the assistant action row, the Space tree, and a measured target audit](implementation/chat/023-mobile-styling-and-targets.md) | [closure record](closure/chat/023-status.md); no schema, the labelled chat action keeps its glyph and its label apart at 1440 and 390 pixels, the Space tree uses the phone width and stacks above the editor, no control is under WCAG 2.5.8's 24-pixel AA minimum, the new browser gate is proven to fail without the corrections, the matched-pair audit is unchanged apart from the two corrected surfaces, and the desktop layout above 640 pixels is unchanged; committed at `69fa9bd` |
+| [Chat M023 — Phone-width styling: the assistant action row, the Space tree, and a measured target audit](implementation/chat/023-mobile-styling-and-targets.md) | [closure record](closure/chat/023-status.md); no schema, the labelled chat action keeps its glyph and its label apart at 1440 and 390 pixels, the Space tree uses the phone width and stacks above the editor, no control is under WCAG 2.5.8's 24-pixel AA minimum, the new browser gate is proven to fail without the corrections, the matched-pair audit is unchanged apart from the three corrected surfaces, and the desktop layout above 640 pixels is unchanged; committed at `69fa9bd` and `7bd6cff` |
 | [Chat M021 — The owner's first message must reach the conversation the route names](implementation/chat/021-route-bound-first-message.md) | [closure record](closure/chat/021-status.md); no schema, the router publishes a route synchronously and a send follows the route, so the first message reaches the conversation the `#/chat/<id>` route names instead of a second conversation the client made for itself; the unit gate and the browser gate pass, both fail without the change, the browser gate fails at the pre-hosting baseline `aa21f0f` where the defect reproduces, the 30 defect-carrying specs pass with no harness wait added, and the aggregate browser suite is green (248 tests: 247 passed, 1 skipped, 0 failed); committed at `87e7eb9` and `5938d84` |
 | [Chat M020 — Ink palettes and an off-white Dark text](implementation/chat/020-ink-palettes-and-off-white-dark-text.md) | [closure record](closure/chat/020-status.md); no schema, four near-black ink palettes whose base hue matches their accent hue (azure, scarlet, magenta, lime), the Dark text moved to the off-white `#e8e8e4`, all six theme-enumerating surfaces updated together, the Chromium gate passes across all ten palettes with 20 axe scans and 0 violations, and the full web unit suite passes (122 files / 1160 tests); committed at `82b555c` |
 | [Chat M019 — Settings on a phone](implementation/chat/019-settings-mobile-viewing.md) | [closure record](closure/chat/019-status.md); no schema, the selected tab is visible on all seven tabs at 390 pixels, the coding digest wraps instead of being clipped, a check-row's hint sits on its own line, the 390-pixel gate is proven to fail without the fix, the desktop layout is unchanged, the aggregate suite's failure set is recorded and triaged, and the implementation is committed at `03650e1` |

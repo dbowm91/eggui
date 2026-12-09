@@ -2,8 +2,8 @@
 
 Status: **implemented and closed** (2026-12-09,
 [closure record](../../closure/chat/023-status.md)). Corrective plan. The implementation is
-committed at `69fa9bd` on `feat/reconcile-agent-web-memory-20261122` (base `f622dbe`). No
-schema, no API, no event, no export change.
+committed at `69fa9bd` and `7bd6cff` on `feat/reconcile-agent-web-memory-20261122` (base
+`f622dbe`). No schema, no API, no event, no export change.
 Baseline: `f622dbe` — the branch tip after the Chat M022 corrective line.
 
 Predecessors: [Chat M019](019-settings-mobile-viewing.md) (the owner-requested Settings mobile
@@ -27,8 +27,8 @@ reported rather than papered over:
    zero width, the glyph painted over the label, and the tail of the label was not clickable.
 2. The Space page squeezed its tree into a 112-pixel rail beside the editor on a phone, so every
    page title was cut off mid-word.
-3. The Scheduled page's timezone link was a 157x23 control, under WCAG 2.5.8's 24-pixel AA
-   minimum for a target size.
+3. Two standalone controls were under WCAG 2.5.8's 24-pixel AA minimum for a target size: the
+   Scheduled page's timezone link at 157x23 and the Work items page's header link at 202x23.
 
 The measured audit that found them swept **15 routes at 375 and 412 pixels** and is kept as the
 regression instrument: it reports, per route and viewport, the elements that overflow the
@@ -80,18 +80,21 @@ at 1440 pixels the label again overflowed the 28-pixel button (`scrollWidth: 56`
 title was clipped (`scrollWidth > clientWidth`), and the editor header was 257 pixels wide with the
 title input at 115 pixels against a 272-pixel value.
 
-**The Scheduled link.** `web/src/lib/components/scheduled/ScheduledTasksPage.svelte:576-584`
-styles `.scheduled-link` as a bare underlined button with `padding: 0`, and the measured box was
-`157x23` — under the 24-pixel AA minimum of WCAG 2.5.8. The `Open owner attention queue` link on
-the Work items page (`WorkItemsPage.svelte:187`) measures `202x23` and is an inline link inside a
-header paragraph, which WCAG 2.5.8 exempts.
+**Two standalone controls were under the AA minimum.**
+`web/src/lib/components/scheduled/ScheduledTasksPage.svelte:576-584` styles `.scheduled-link` as a
+bare underlined button with `padding: 0`, and the measured box was `157x23` — under the 24-pixel AA
+minimum of WCAG 2.5.8. The `Open owner attention queue` link on the Work items page
+(`WorkItemsPage.svelte:187`) measured `202x23`: it is a direct child of the page header, beside the
+heading and the summary paragraph, so it is a **standalone** target and not a link inside a
+sentence — the inline exception does not apply to it, and the audit measured it as a
+sub-24-pixel control.
 
 **The audit that found all three.** `web/target/mobile-audit.mjs` (scratch, untracked) drove a real
 Chromium at 375x667 and 412x915 over 15 routes and reported: **0** documents scrolling sideways,
 **0** elements clipped rather than scrollable, and **211** controls under the house 44-pixel
-target. Of those 211, only **two** were under 24 pixels — the Scheduled link and the exempt
-inline Work items link. The rest are 30-to-42-pixel controls, which pass WCAG 2.5.8's AA
-minimum and are below the house target only.
+target. Of those 211, only **two** were under 24 pixels — the Scheduled link and the Work items
+header link. The rest are 30-to-42-pixel controls, which pass WCAG 2.5.8's AA minimum and are
+below the house target only.
 
 **Why the original tests missed the defects.**
 
@@ -134,7 +137,8 @@ Non-goals:
 | 1 | `web/src/app.css` | The fixed 28-pixel square moves from `.message-actions .btn` to `.message-actions .btn.btn--icon`, so only the icon-only actions are square and a labelled action keeps its own width. |
 | 2 | `web/src/lib/components/space/SpacePage.svelte` | At 640 pixels and below the Space grid becomes one column: the tree stacks above the editor and uses the phone width. |
 | 3 | `web/src/lib/components/scheduled/ScheduledTasksPage.svelte` | `.scheduled-link` gets a 24-pixel minimum height and 2 pixels of vertical padding. |
-| 4 | `web/e2e/mobile-styling.spec.ts` | New browser gate: the labelled action's glyph, label and box are measured at 1440 and 390 pixels, and the Space tree is measured at 390 pixels. |
+| 4 | `web/src/lib/components/tasks/WorkItemsPage.svelte` | The header's queue link gets a 24-pixel minimum height, because it is a standalone target and not a link inside a sentence. |
+| 5 | `web/e2e/mobile-styling.spec.ts` | New browser gate: the labelled action's glyph, label and box are measured at 1440 and 390 pixels, the Space tree is measured at 390 pixels, and the Work items header link is measured against the AA minimum. |
 
 ## 6. Work packages
 
@@ -144,8 +148,10 @@ Non-goals:
    without it.
 3. Give the Scheduled link an AA-minimum target. Independently verifiable: the audit reports
    `157x27` instead of `157x23`, and no control is left under 24 pixels.
-4. Add the browser gate. Independently verifiable: it fails with the corrections reverted.
-5. Re-run the broad gates: `npm run check`, `npm run test`, `npm run build`, the targeted browser
+4. Give the Work items header link the same AA-minimum height. Independently verifiable: the
+   audit reports `202x24` instead of `202x23`.
+5. Add the browser gate. Independently verifiable: it fails with the corrections reverted.
+6. Re-run the broad gates: `npm run check`, `npm run test`, `npm run build`, the targeted browser
    suites and the matched-pair audit.
 
 ## 7. Layout semantics
@@ -158,7 +164,8 @@ Non-goals:
   first row, the editor the second. The tree keeps its own vertical scroll, so a long tree still
   scrolls inside its row instead of growing the page.
 - The Scheduled link keeps its underline, its colour and its place in the sentence; only its
-  target grows.
+  target grows. The Work items header link keeps its place in the header; only its box grows to
+  the AA minimum.
 
 ## 8. Migration and compatibility
 
@@ -169,8 +176,8 @@ The corrections are presentation only.
 
 Focused:
 
-- `web/e2e/mobile-styling.spec.ts` — the labelled action's geometry at 1440 and 390 pixels, and
-  the Space tree's geometry at 390 pixels.
+- `web/e2e/mobile-styling.spec.ts` — the labelled action's geometry at 1440 and 390 pixels, the
+  Space tree's geometry at 390 pixels, and the Work items header link's height at 390 pixels.
 
 Broad: `npm run check`, `npm run test`, `npm run build`, and the browser suites that cover the
 surfaces the corrections touch: `foundation.spec.ts`, `settings-mobile.spec.ts`, `tasks.spec.ts`,
@@ -202,7 +209,8 @@ cd /Users/davidbowman/projects/eggui/web && EGGUI_E2E_PORT=4680 EGGUI_MOCK_PROVI
    label is inside the button's own box.
 2. The Space tree is not a narrow rail on a phone: it uses the phone width, it stacks above the
    editor, and a page title is not cut off.
-3. No control on any audited route is under the 24-pixel WCAG 2.5.8 AA minimum.
+3. No control on any audited route is under the 24-pixel WCAG 2.5.8 AA minimum, including the
+   two standalone links that were under it.
 4. No route scrolls sideways and no element is clipped, at 375 and 412 pixels.
 5. The new browser gate fails without the corrections.
 6. `npm run check`, `npm run test` and `npm run build` pass, and the browser suites that cover the
