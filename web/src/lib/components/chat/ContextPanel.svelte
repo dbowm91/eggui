@@ -480,12 +480,6 @@
             {/if}
           </div>
         {/if}
-        {#if app.currentConversation?.memory_enabled === false}
-          <p class="hint">
-            Incognito is on: nothing is retrieved from memory and nothing new is saved. Tools, attachments,
-            deep research, search, and export keep working.
-          </p>
-        {/if}
         {#if app.conversationDetail && app.conversationDetail.branches.length > 1}
           <label class="field">
             <span>Version</span>

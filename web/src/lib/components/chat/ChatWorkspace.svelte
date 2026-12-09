@@ -206,9 +206,7 @@
               type="button"
               aria-label="Incognito"
               aria-pressed={!conversationMemoryOn}
-              title={conversationMemoryOn
-                ? 'Turn on incognito: memory is off for this chat; tools, attachments, and deep research keep working.'
-                : 'Turn off incognito: future runs may use memory again.'}
+              title={conversationMemoryOn ? 'Turn on incognito' : 'Turn off incognito'}
               disabled={app.isGenerating || app.memoryToggleBusy}
               onclick={() => void app.setConversationMemoryEnabled(!conversationMemoryOn)}
             >

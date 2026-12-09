@@ -2410,10 +2410,10 @@ class AppState {
       return;
     }
     try {
+      // M026: the toggle's pressed state is the feedback. A toast here put
+      // an explanation of incognito at the top of the page, and that copy is
+      // what the owner asked to be dropped.
       await Promise.all([this.refreshCurrentConversation(), this.loadConversationList()]);
-      toasts.success(enabled
-        ? 'Incognito is off. New responses may use eligible memories.'
-        : 'Incognito is on. Future responses will not use or create memory; this chat stays saved and searchable.');
     } catch (cause) {
       this.fail(cause);
     } finally {
