@@ -150,9 +150,12 @@ pair — the pair is identical.
 |---|---|
 | `plans/closure/chat/025/screenshots/space-page-390.png` | The Space page at 390 pixels with a page open: the `Pages` tree and the page's own title and markdown editor are both in the first viewport, and the per-page panels follow below. |
 | `plans/closure/chat/025/screenshots/space-panels-390.png` | The same page scrolled to its bottom: the refresh controls, the sources and the proposals are all on screen. |
+| `plans/closure/chat/025/screenshots/space-desktop-1440.png` | The Space page at 1440 pixels with a page open: the tree, the editor and the details come first, and the refresh controls, the sources and the proposals follow in a row below them. |
 | `plans/closure/chat/024/screenshots/space-open-390.png` | Chat M024's frame, recaptured from this build: the same phone order — tree, editor, then the panels. |
 | `plans/closure/chat/023/screenshots/space-tree-390.png` | Chat M023's frame, recaptured from this build: the tree still uses the phone width and the title is not cut off. |
 | `plans/closure/chat/023/screenshots/tasks-link-390.png` | Chat M023's Work items frame, recaptured from this build; the header link is unchanged. |
+
+At 1440 pixels the content row measures **651** tall — the tree 240 wide, the editor 636 — and the panels row **372**, so the whole page fits a 1200-pixel window without scrolling (`scrollHeight` equals `clientHeight`). On a 1000-pixel window the page scrolls 29 pixels.
 
 ## Migration impact
 
