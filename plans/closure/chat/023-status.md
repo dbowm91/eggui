@@ -81,7 +81,7 @@ exception does not apply to it. It now measures `202x24`.
 | The Space tree is not squeezed | The new gate asserts the tree is more than 300 pixels wide, that the editor sits below the tree, and that the title is not clipped (`web/e2e/mobile-styling.spec.ts:122`). | Implemented |
 | No control is under the AA minimum | The matched-pair audit lists no target under 24 pixels on any of the 15 routes at either width; the two sub-24-pixel controls — the Scheduled link and the Work items header link — are now 27 and 24 pixels tall. | Implemented |
 | No route scrolls sideways and nothing is clipped | The matched-pair audit reports `document-scrolls-sideways` 0 times and `CLIPPED` 0 times over 30 route and viewport pairs, before and after. | Passed |
-| The new gate fails without the corrections | With the four source files reverted and the bundle rebuilt, all three cases fail: the action row at `mobile-styling.spec.ts:114` (the button overflows its own content), the Space tree at `mobile-styling.spec.ts:137` (the page title is cut off) and the Work items header link at `mobile-styling.spec.ts:160` (the link is 22.5 pixels tall) — `target/e2e-m023-newgate2-nofix.log`, exit 1. | Proven |
+| The new gate fails without the corrections | With the four source files reverted to their pre-correction state and the bundle rebuilt, all three cases fail: the action row at `mobile-styling.spec.ts:114` (the button overflows its own content), the Space tree at `mobile-styling.spec.ts:137` (the page title is cut off) and the Work items header link at `mobile-styling.spec.ts:169` (the link is 22.5 pixels tall) — `target/e2e-m023-newgate3-nofix.log`, exit 1. | Proven |
 | The desktop layout is unchanged above 640 pixels | The correction is scoped to `.message-actions .btn.btn--icon` and to a `max-width: 640px` media query; the action row's icon-only buttons keep their 36 by 28 boxes, measured 36 by 28 in the desktop browser at a 2019-pixel viewport. | Passed |
 | The existing suites still pass | The targeted browser set is 76 passed and 3 failed, and all three failures are in `foundation.spec.ts` and are triaged below; the three failures are not caused by this change. | Passed with a triaged failure set |
 | The web unit gates pass | `npm run check` reports 0 errors and 0 warnings; `npm run test` reports 131 files and 1205 tests passed; `npm run build` exits 0. | Passed |
@@ -106,14 +106,15 @@ cd /Users/davidbowman/projects/eggui/web && EGGUI_E2E_PORT=4680 EGGUI_MOCK_PROVI
 | `npm run check` | 0 errors, 0 warnings, exit 0 | `target/gate-webcheck-m023.log` |
 | `npm run test` | 131 files, **1205 passed**, exit 0 | `target/gate-webtest-m023.log` |
 | `npm run build` | exit 0 | `target/gate-webbuild-m023.log` |
-| New gate, with the corrections | **3 passed** (18.6s), exit 0 | `target/e2e-m023-newgate2-fix.log` |
-| New gate, **without** the corrections | **3 failed**, exit 1 | `target/e2e-m023-newgate2-nofix.log` |
+| New gate, with the corrections | **3 passed**, exit 0 (8.6s together with the M024 gate) | `target/e2e-m023-newgate3-fix.log` |
+| New gate, **without** the corrections | **3 failed**, exit 1 | `target/e2e-m023-newgate3-nofix.log` |
 | Targeted browser set (12 files, 79 tests) | **76 passed**, 3 failed (6.3m) | `target/e2e-m023-targeted.log` |
 | `foundation.spec.ts` in isolation (fresh data dir, fresh fixture provider) | **32 passed**, 1 failed (2.3m) | `target/e2e-m023-foundation-iso.log` |
 | The one isolation failure, alone, on the **pre-fix** build | **1 passed** | `target/e2e-m023-cancel-nofix.log` |
 | The one isolation failure, alone, on the **fixed** build | **1 passed** | `target/e2e-m023-cancel-fix.log` |
 | Mobile audit, matched pair, before the corrections | 211 findings, 0 clipped, 0 sideways scroll | `target/audit-baseline.txt` |
 | Mobile audit, matched pair, after the corrections | 211 findings, 0 clipped, 0 sideways scroll | `target/audit-postfix2.txt` |
+| The same audit, re-run with **unrounded** heights | **0** standalone targets under 24 pixels; the only two sub-24-pixel controls are inline links inside running text, which WCAG 2.5.8 exempts | `target/audit-fractional.txt` |
 | `themes.spec.ts` (all ten palettes, axe) | **1 passed** (15.7s), 0 violations | `target/e2e-m023-themes.log` |
 
 ### The three failures in the targeted run, and what they are
@@ -170,7 +171,7 @@ would bloat the chrome the owner asked to keep clean.
 |---|---|
 | `plans/closure/chat/023/screenshots/action-row-390.png` | The assistant action row at 390 pixels: the copy icon, the page glyph, the words `Save as page`, the speaker icon and the ellipsis, with the glyph and the label clearly apart. |
 | `plans/closure/chat/023/screenshots/action-row-1440.png` | The same row at 1440 pixels: the label and the glyph are apart there too. |
-| `plans/closure/chat/023/screenshots/space-tree-390.png` | The Space page at 390 pixels: the `Pages` tree spans the phone width with both titles in full, and the editor sits below it. |
+| `plans/closure/chat/023/screenshots/space-tree-390.png` | The Space page at 390 pixels, captured from the top: the `Pages` tree spans the phone width (369 pixels) with its titles in full and none clipped, and the editor sits below it. The tree scrolls inside its own row, so a long tree scrolls within it. |
 | `plans/closure/chat/023/screenshots/tasks-link-390.png` | The Work items page at 390 pixels: the header's queue link, the control that measured `202x23` before the correction. |
 
 The desktop view was also driven in the in-app browser during the work: the action row measured
