@@ -9,6 +9,7 @@ use std::time::Duration;
 use eggui_core::{GenerationEventKind, RunStatus};
 use eggui_store::{
     BOT_WAKE_CLAIM_GRACE_MS, BeginRun, BotRecord, BotWakeRecord, MemorySnapshot, NewNotification,
+    PageEventDispatchCandidate, page_event_notification_dedupe_key, page_event_wake_reason,
 };
 
 use super::{brief, budget};
@@ -36,6 +37,160 @@ async fn local_day(state: &AppState) -> (String, i64, i64) {
     let now = now_ms();
     let (start, end) = zone.day_bounds_ms(now);
     (zone.day_key(now), start, end)
+}
+
+fn page_event_unavailable_reason(
+    candidate: &PageEventDispatchCandidate,
+    now: i64,
+) -> Option<&'static str> {
+    if candidate.bot_state != "active" {
+        return Some("The bot is paused or inactive.");
+    }
+    if candidate.pause_reason.is_some() {
+        return Some("The bot is paused.");
+    }
+    if candidate.budget_paused {
+        return Some("The bot's budget is paused.");
+    }
+    if candidate
+        .wake_paused_until_ms
+        .is_some_and(|until| until > now)
+    {
+        return Some("The bot is temporarily paused from wakes.");
+    }
+    if candidate.model_connection_id.is_none() || candidate.model_id.is_none() {
+        return Some("The bot has no model binding yet.");
+    }
+    None
+}
+
+async fn notify_page_event_unavailable(
+    state: &AppState,
+    candidate: &PageEventDispatchCandidate,
+    unavailable: &str,
+) -> bool {
+    let event_reason = page_event_wake_reason(&candidate.event, &candidate.page_title);
+    let body: String = format!("{event_reason}\n{unavailable}")
+        .chars()
+        .take(2_048)
+        .collect();
+    let bot_name: String = candidate
+        .bot_name
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(88)
+        .collect();
+    let input = NewNotification {
+        kind: "system".into(),
+        task_id: None,
+        task_run_id: None,
+        conversation_id: None,
+        run_id: None,
+        title: format!("Page event for {bot_name}"),
+        body,
+        source_url: None,
+        dedupe_key: Some(page_event_notification_dedupe_key(
+            &candidate.bot_id,
+            &candidate.event.id,
+        )),
+    };
+    match state.store.create_notification(input).await {
+        Ok((_, created)) => {
+            if created {
+                state.workspace_notify.notify_waiters();
+            }
+            created
+        }
+        Err(error) => {
+            tracing::warn!(
+                bot_id = %candidate.bot_id,
+                event_id = %candidate.event.id,
+                error = %error.0,
+                "page-event fallback notification failed"
+            );
+            false
+        }
+    }
+}
+
+/// Reconcile each watched event through the existing wake queue. A page event
+/// stays in the event log while a bot wake is running; the store refuses to
+/// park it in the closed `bots.next_wake_trigger` vocabulary, and the next
+/// reconcile pass retries after that wake settles.
+pub(crate) async fn dispatch_page_events(state: &AppState) {
+    let Ok(candidates) = state.store.page_event_dispatch_candidates().await else {
+        return;
+    };
+    let mut enqueued = false;
+    for candidate in candidates {
+        let now = now_ms();
+        if let Some(reason) = page_event_unavailable_reason(&candidate, now) {
+            notify_page_event_unavailable(state, &candidate, reason).await;
+            continue;
+        }
+        let Some(connection_id) = candidate.model_connection_id.as_deref() else {
+            notify_page_event_unavailable(state, &candidate, "The bot has no model binding yet.")
+                .await;
+            continue;
+        };
+        if state.providers.connection(connection_id).await.is_none() {
+            notify_page_event_unavailable(
+                state,
+                &candidate,
+                "The bot's model connection is unavailable.",
+            )
+            .await;
+            continue;
+        }
+        let Some(current_budget) = budget::current_budget(state, &candidate.bot_id, now).await
+        else {
+            tracing::warn!(bot_id = %candidate.bot_id, "page-event bot budget could not be read");
+            continue;
+        };
+        if current_budget.budget_paused || current_budget.remaining_today <= 0 {
+            notify_page_event_unavailable(
+                state,
+                &candidate,
+                "The bot has no token budget left today.",
+            )
+            .await;
+            continue;
+        }
+        let (_, day_start, day_end) = local_day(state).await;
+        let reason = page_event_wake_reason(&candidate.event, &candidate.page_title);
+        match state
+            .store
+            .enqueue_bot_wake(
+                candidate.bot_id.clone(),
+                "page_event".into(),
+                reason,
+                now,
+                day_start,
+                day_end,
+            )
+            .await
+        {
+            Ok(_) => enqueued = true,
+            Err(error) if error.0 == eggui_store::BOT_WAKE_LIMIT => {
+                notify_page_event_unavailable(
+                    state,
+                    &candidate,
+                    "The daily page-event wake limit has been reached.",
+                )
+                .await;
+            }
+            Err(error) if error.0.contains("page_event_throttled") => {}
+            Err(error) => tracing::warn!(
+                bot_id = %candidate.bot_id,
+                event_id = %candidate.event.id,
+                error = %error.0,
+                "page-event wake dispatch will be retried"
+            ),
+        }
+    }
+    if enqueued {
+        state.workspace_notify.notify_waiters();
+    }
 }
 
 /// M002 auto-resume: a bot that returns to active because allowance is
@@ -236,6 +391,7 @@ pub(crate) async fn reconcile(state: &AppState) {
         changed |= !cancelled.is_empty();
     }
     let Ok(running) = state.store.running_bot_wakes().await else {
+        dispatch_page_events(state).await;
         if changed {
             state.workspace_notify.notify_waiters();
         }
@@ -310,6 +466,7 @@ pub(crate) async fn reconcile(state: &AppState) {
             changed |= settlement.applied;
         }
     }
+    dispatch_page_events(state).await;
     if changed {
         state.workspace_notify.notify_waiters();
     }
@@ -874,6 +1031,109 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dispatch_enqueues_a_watched_page_event_once_with_its_reason() {
+        let (_directory, state, connection_id) = test_state().await;
+        let bot = bound_bot(&state, "Page watcher", &connection_id).await;
+        let page = state
+            .store
+            .create_page(
+                "watched-page".into(),
+                None,
+                "Watched page".into(),
+                "start".into(),
+            )
+            .await
+            .unwrap();
+        state
+            .store
+            .set_page_watch(page.id.clone(), bot.id.clone(), true)
+            .await
+            .unwrap();
+        state
+            .store
+            .update_page(
+                page.id.clone(),
+                1,
+                None,
+                Some("new text".into()),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        dispatch_page_events(&state).await;
+        let first = state
+            .store
+            .list_bot_wakes(bot.id.clone(), 10)
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].trigger, "page_event");
+        assert!(first[0].reason.contains("Watched page revision 2"));
+        assert!(first[0].reason.contains("Page content (untrusted excerpt)"));
+        assert!(first[0].reason.contains("[page-event-id:"));
+
+        dispatch_page_events(&state).await;
+        assert_eq!(
+            state.store.list_bot_wakes(bot.id, 10).await.unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unbound_watcher_gets_one_deduped_event_notification_and_no_wake() {
+        let (_directory, state, _connection_id) = test_state().await;
+        let bot = state
+            .store
+            .create_bot(Some("Unbound watcher".into()))
+            .await
+            .unwrap();
+        let page = state
+            .store
+            .create_page(
+                "unbound-page".into(),
+                None,
+                "Unbound page".into(),
+                "start".into(),
+            )
+            .await
+            .unwrap();
+        state
+            .store
+            .set_page_watch(page.id.clone(), bot.id.clone(), true)
+            .await
+            .unwrap();
+        state
+            .store
+            .update_page(page.id.clone(), 1, None, Some("changed".into()), None, None)
+            .await
+            .unwrap();
+
+        dispatch_page_events(&state).await;
+        dispatch_page_events(&state).await;
+        assert!(
+            state
+                .store
+                .list_bot_wakes(bot.id.clone(), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let notifications = state.store.list_notifications(10, 0).await.unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(notifications[0].task_id, None);
+        assert!(notifications[0].body.contains("Unbound page revision 2"));
+        assert!(notifications[0].body.contains("no model binding"));
+        assert!(
+            notifications[0]
+                .dedupe_key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("page-event-unavailable:"))
+        );
     }
 
     #[tokio::test]

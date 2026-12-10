@@ -6866,6 +6866,16 @@ impl Store {
         if day_end_ms <= day_start_ms {
             return Err(StoreError("The wake day bounds are invalid.".into()));
         }
+        let page_event_id = if trigger == "page_event" {
+            Some(
+                page_event_marker_ids(&reason)
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| StoreError("A page-event wake needs an event marker.".into()))?,
+            )
+        } else {
+            None
+        };
         self.call(move |connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -6880,6 +6890,36 @@ impl Store {
             if state != "active" {
                 return Err(StoreError(BOT_NOT_ACTIVE.into()));
             }
+            let page_event = if let Some(event_id) = page_event_id.as_deref() {
+                let details: Option<(String, String)> = transaction
+                    .query_row(
+                        "SELECT e.page_id,e.kind FROM page_events e
+                         JOIN pages p ON p.id=e.page_id
+                         JOIN page_watches w ON w.page_id=e.page_id
+                         WHERE e.id=?1 AND w.bot_id=?2 AND w.enabled=1 AND p.archived_at_ms IS NULL",
+                        params![event_id, bot_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((page_id, kind)) = details else {
+                    return Err(StoreError("That page event is no longer watched.".into()));
+                };
+                let marker = page_event_wake_marker(event_id);
+                let already_sent = transaction
+                    .query_row(
+                        &format!("SELECT {BOT_WAKE_COLUMNS} FROM bot_wakes WHERE bot_id=?1 AND instr(reason,?2)>0 ORDER BY created_at_ms DESC,rowid DESC LIMIT 1"),
+                        params![bot_id, marker],
+                        row_bot_wake,
+                    )
+                    .optional()?;
+                if let Some(wake) = already_sent {
+                    transaction.commit()?;
+                    return Ok(wake);
+                }
+                Some((event_id.to_owned(), page_id, kind))
+            } else {
+                None
+            };
             let open: Option<(String, String, String, String, i64)> = transaction
                 .query_row(
                     "SELECT id,state,trigger,reason,scheduled_for_ms FROM bot_wakes
@@ -6909,6 +6949,17 @@ impl Store {
                 // parked on the bot row and materialized when this wake
                 // settles. Queued and claimed wakes merge as usual.
                 if state == "running" {
+                    // A page event stays in page_events until this running wake settles;
+                    // bots.next_wake_trigger has a closed seven-value CHECK.
+                    if trigger == "page_event" {
+                        let wake = transaction.query_row(
+                            &format!("SELECT {BOT_WAKE_COLUMNS} FROM bot_wakes WHERE id=?1"),
+                            [&id],
+                            row_bot_wake,
+                        )?;
+                        transaction.commit()?;
+                        return Ok(wake);
+                    }
                     let (cap, created_today, plan) = bot_wake_cap_and_plan(
                         &transaction,
                         &bot_id,
@@ -6944,16 +6995,33 @@ impl Store {
                     transaction.commit()?;
                     return Ok(wake);
                 }
-                let merged = merge_wake_reason(&existing_reason, &reason);
+                let promote_page_event = trigger == "page_event" && existing_trigger != "page_event";
+                if let Some((_, page_id, _)) = page_event.as_ref()
+                    && existing_trigger != "page_event"
+                {
+                    if has_recent_page_event_wake(&transaction, &bot_id, page_id, scheduled_for_ms)? {
+                        let wake = transaction.query_row(&format!("SELECT {BOT_WAKE_COLUMNS} FROM bot_wakes WHERE id=?1"), [&id], row_bot_wake)?;
+                        transaction.commit()?;
+                        return Ok(wake);
+                    }
+                    if page_event_wakes_today(&transaction, &bot_id, day_start_ms, day_end_ms)? >= 24 {
+                        return Err(StoreError(BOT_WAKE_LIMIT.into()));
+                    }
+                }
+                let merged = if trigger == "page_event" {
+                    merge_page_event_reason(&transaction, &existing_reason, &reason)?
+                } else {
+                    merge_wake_reason(&existing_reason, &reason)
+                };
                 let scheduled = existing_at.min(scheduled_for_ms);
-                let merged_trigger = if upgrade_to_dream {
+                let merged_trigger = if trigger == "page_event" || upgrade_to_dream {
                     trigger.clone()
                 } else {
                     existing_trigger
                 };
                 transaction.execute(
-                    "UPDATE bot_wakes SET trigger=?2,reason=?3,scheduled_for_ms=?4 WHERE id=?1",
-                    params![id, merged_trigger, merged, scheduled],
+                    "UPDATE bot_wakes SET trigger=?2,reason=?3,scheduled_for_ms=?4,created_at_ms=CASE WHEN ?5 THEN ?6 ELSE created_at_ms END WHERE id=?1",
+                    params![id, merged_trigger, merged, scheduled, promote_page_event, now_ms()],
                 )?;
                 transaction.execute(
                     "UPDATE bots SET next_wake_at_ms=CASE
@@ -6969,6 +7037,14 @@ impl Store {
                 )?;
                 transaction.commit()?;
                 return Ok(wake);
+            }
+            if let Some((_, page_id, _)) = page_event.as_ref() {
+                if has_recent_page_event_wake(&transaction, &bot_id, page_id, scheduled_for_ms)? {
+                    return Err(StoreError("page_event_throttled".into()));
+                }
+                if page_event_wakes_today(&transaction, &bot_id, day_start_ms, day_end_ms)? >= 24 {
+                    return Err(StoreError(BOT_WAKE_LIMIT.into()));
+                }
             }
             let (cap, created_today): (i64, i64) = transaction.query_row(
                 "SELECT b.wake_cap_per_day,
@@ -12413,6 +12489,41 @@ pub struct PageSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageEvent {
+    pub id: String,
+    pub page_id: String,
+    pub kind: String,
+    pub revision: i64,
+    pub actor_kind: String,
+    pub actor_run_id: Option<String>,
+    pub item_hash: Option<String>,
+    pub excerpt: Option<String>,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageWatch {
+    pub page_id: String,
+    pub bot_id: String,
+    pub bot_name: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageEventDispatchCandidate {
+    pub event: PageEvent,
+    pub page_title: String,
+    pub bot_id: String,
+    pub bot_name: String,
+    pub bot_state: String,
+    pub pause_reason: Option<String>,
+    pub budget_paused: bool,
+    pub wake_paused_until_ms: Option<i64>,
+    pub model_connection_id: Option<String>,
+    pub model_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageRevision {
     pub page_id: String,
     pub revision: i64,
@@ -12937,6 +13048,192 @@ fn page_by_id(connection: &Connection, id: &str) -> Result<Option<Page>, StoreEr
         .optional()?)
 }
 
+fn bounded_page_excerpt(value: Option<&str>) -> Option<String> {
+    value.map(|value| value.chars().take(200).collect())
+}
+
+pub fn page_event_wake_marker(event_id: &str) -> String {
+    format!("[page-event-id:{event_id}]")
+}
+
+pub fn page_event_notification_dedupe_key(bot_id: &str, event_id: &str) -> String {
+    format!("page-event-unavailable:{bot_id}:{event_id}")
+}
+
+pub fn page_event_wake_reason(event: &PageEvent, page_title: &str) -> String {
+    let title = page_event_safe_text(page_title, 160);
+    let excerpt = event
+        .excerpt
+        .as_deref()
+        .map(|value| page_event_safe_text(value, 200))
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "(no excerpt)".into());
+    let verb = match event.kind.as_str() {
+        "checkbox_checked" => "checked an item on",
+        "checkbox_unchecked" => "unchecked an item on",
+        "page_written" => "wrote",
+        "proposal_applied" => "applied a proposal to",
+        "proposal_rejected" => "rejected a proposal for",
+        _ => "recorded an event on",
+    };
+    format!(
+        "Page {title} revision {}: {} {verb} Page content (untrusted excerpt): ‘{excerpt}’ {}",
+        event.revision,
+        event.actor_kind,
+        page_event_wake_marker(&event.id),
+    )
+}
+
+fn page_event_safe_text(value: &str, max_chars: usize) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .take(max_chars)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn page_event_marker_ids(reason: &str) -> Vec<String> {
+    reason
+        .split("[page-event-id:")
+        .skip(1)
+        .filter_map(|part| part.split_once(']').map(|(id, _)| id.to_owned()))
+        .collect()
+}
+
+fn page_event_visible_reason(reason: &str) -> String {
+    reason
+        .split("[page-event-id:")
+        .next()
+        .unwrap_or(reason)
+        .trim()
+        .to_owned()
+}
+
+fn merge_page_event_reason(
+    transaction: &Transaction<'_>,
+    existing: &str,
+    addition: &str,
+) -> Result<String, StoreError> {
+    let addition_ids = page_event_marker_ids(addition);
+    let new_event_id = addition_ids
+        .last()
+        .ok_or_else(|| StoreError("A page-event wake needs an event marker.".into()))?;
+    let (new_page_id, new_kind): (String, String) = transaction.query_row(
+        "SELECT page_id,kind FROM page_events WHERE id=?1",
+        [new_event_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let mut same_page_kind = None;
+    let existing_ids = page_event_marker_ids(existing);
+    for event_id in &existing_ids {
+        let previous: Option<(String, String)> = transaction
+            .query_row(
+                "SELECT page_id,kind FROM page_events WHERE id=?1",
+                [event_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((page_id, kind)) = previous
+            && page_id == new_page_id
+        {
+            same_page_kind = Some(kind);
+        }
+    }
+    let existing_visible = page_event_visible_reason(existing);
+    let addition_visible = page_event_visible_reason(addition);
+    let visible = match same_page_kind {
+        Some(previous_kind) if previous_kind == new_kind => existing_visible,
+        Some(_) => addition_visible,
+        None if existing_ids.is_empty() => merge_wake_reason(&existing_visible, &addition_visible),
+        None => merge_wake_reason(&existing_visible, &addition_visible),
+    };
+    let mut ids = existing_ids;
+    if !ids.iter().any(|id| id == new_event_id) {
+        ids.push(new_event_id.clone());
+    }
+    let mut reason = visible;
+    for id in ids {
+        let marker = page_event_wake_marker(&id);
+        if reason.chars().count() + marker.chars().count() + 1 > MAX_BOT_WAKE_REASON_CHARS {
+            continue;
+        }
+        reason.push(' ');
+        reason.push_str(&marker);
+    }
+    Ok(reason.chars().take(MAX_BOT_WAKE_REASON_CHARS).collect())
+}
+
+fn has_recent_page_event_wake(
+    transaction: &Transaction<'_>,
+    bot_id: &str,
+    page_id: &str,
+    now: i64,
+) -> Result<bool, StoreError> {
+    Ok(transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_wakes w JOIN page_events e ON instr(w.reason,'[page-event-id:'||e.id||']')>0 WHERE w.bot_id=?1 AND w.trigger='page_event' AND w.created_at_ms>=?2 AND w.created_at_ms<=?3 AND e.page_id=?4)",
+        params![bot_id, now.saturating_sub(5 * 60 * 1000), now, page_id],
+        |row| row.get(0),
+    )?)
+}
+
+fn page_event_wakes_today(
+    transaction: &Transaction<'_>,
+    bot_id: &str,
+    day_start_ms: i64,
+    day_end_ms: i64,
+) -> Result<i64, StoreError> {
+    Ok(transaction.query_row(
+        "SELECT count(*) FROM bot_wakes WHERE bot_id=?1 AND trigger='page_event' AND created_at_ms>=?2 AND created_at_ms<?3",
+        params![bot_id, day_start_ms, day_end_ms],
+        |row| row.get(0),
+    )?)
+}
+
+fn page_task_item_hash(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_page_event(
+    transaction: &Transaction<'_>,
+    page_id: &str,
+    kind: &str,
+    revision: i64,
+    actor_kind: &str,
+    actor_run_id: Option<&str>,
+    item_hash: Option<&str>,
+    excerpt: Option<&str>,
+    created_at_ms: i64,
+) -> Result<(), StoreError> {
+    transaction.execute(
+        "INSERT INTO page_events(id,page_id,kind,revision,actor_kind,actor_run_id,item_hash,excerpt,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![
+            Uuid::new_v4().to_string(),
+            page_id,
+            kind,
+            revision,
+            actor_kind,
+            actor_run_id,
+            item_hash,
+            bounded_page_excerpt(excerpt),
+            created_at_ms,
+        ],
+    )?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn insert_page_revision(
     transaction: &Transaction<'_>,
@@ -13020,6 +13317,123 @@ impl Store {
     // Space Pages M001
     // ---------------------------------------------------------------
 
+    pub async fn list_page_watches(&self, page_id: String) -> Result<Vec<PageWatch>, StoreError> {
+        self.call(move |connection| {
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pages WHERE id=?1)",
+                [&page_id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(page_error("page_not_found", "Page was not found."));
+            }
+            let mut statement = connection.prepare(
+                "SELECT w.page_id,w.bot_id,b.name,CASE WHEN p.archived_at_ms IS NULL THEN w.enabled ELSE 0 END FROM page_watches w JOIN bots b ON b.id=w.bot_id JOIN pages p ON p.id=w.page_id WHERE w.page_id=?1 ORDER BY b.name COLLATE NOCASE,b.id",
+            )?;
+            let rows = statement.query_map([page_id], |row| {
+                Ok(PageWatch {
+                    page_id: row.get(0)?,
+                    bot_id: row.get(1)?,
+                    bot_name: row.get(2)?,
+                    enabled: row.get::<_, i64>(3)? != 0,
+                })
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
+    pub async fn set_page_watch(
+        &self,
+        page_id: String,
+        bot_id: String,
+        enabled: bool,
+    ) -> Result<(), StoreError> {
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let page_exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pages WHERE id=?1)",
+                [&page_id],
+                |row| row.get(0),
+            )?;
+            if !page_exists {
+                return Err(page_error("page_not_found", "Page was not found."));
+            }
+            let bot_exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bots WHERE id=?1)",
+                [&bot_id],
+                |row| row.get(0),
+            )?;
+            if !bot_exists {
+                return Err(page_error("page_bot_not_found", "Bot was not found."));
+            }
+            let now = now_ms();
+            transaction.execute(
+                "INSERT INTO page_watches(page_id,bot_id,enabled,created_at_ms) VALUES(?1,?2,?3,?4) ON CONFLICT(page_id,bot_id) DO UPDATE SET enabled=excluded.enabled,created_at_ms=CASE WHEN excluded.enabled=1 AND page_watches.enabled=0 THEN excluded.created_at_ms ELSE page_watches.created_at_ms END",
+                params![page_id, bot_id, i64::from(enabled), now],
+            )?;
+            transaction.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Newest event for each enabled (page, bot) watch that has not already
+    /// been carried by a wake. The wake reason contains a stable event marker,
+    /// which makes a crash between commit and dispatch idempotently recoverable.
+    pub async fn page_event_dispatch_candidates(
+        &self,
+    ) -> Result<Vec<PageEventDispatchCandidate>, StoreError> {
+        self.call(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT e.id,e.page_id,e.kind,e.revision,e.actor_kind,e.actor_run_id,e.item_hash,e.excerpt,e.created_at_ms,
+                        p.title,b.id,b.name,b.state,b.pause_reason,b.budget_paused,b.wake_paused_until_ms,b.model_connection_id,b.model_id
+                 FROM page_events e
+                 JOIN pages p ON p.id=e.page_id
+                 JOIN page_watches w ON w.page_id=e.page_id AND w.enabled=1
+                 JOIN bots b ON b.id=w.bot_id
+                 WHERE p.archived_at_ms IS NULL AND e.created_at_ms>=w.created_at_ms
+                   AND e.id=(SELECT newest.id FROM page_events newest
+                            WHERE newest.page_id=e.page_id AND newest.created_at_ms>=w.created_at_ms
+                            ORDER BY newest.created_at_ms DESC,newest.id DESC LIMIT 1)
+                   AND NOT EXISTS (SELECT 1 FROM bot_wakes sent
+                                   WHERE sent.bot_id=b.id
+                                     AND instr(sent.reason,'[page-event-id:'||e.id||']')>0)
+                   AND NOT EXISTS (SELECT 1 FROM notifications notice
+                                   WHERE notice.task_id IS NULL
+                                     AND notice.dedupe_key='page-event-unavailable:'||b.id||':'||e.id)
+                 ORDER BY e.created_at_ms,e.id,b.id"
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok(PageEventDispatchCandidate {
+                    event: PageEvent {
+                        id: row.get(0)?,
+                        page_id: row.get(1)?,
+                        kind: row.get(2)?,
+                        revision: row.get(3)?,
+                        actor_kind: row.get(4)?,
+                        actor_run_id: row.get(5)?,
+                        item_hash: row.get(6)?,
+                        excerpt: row.get(7)?,
+                        created_at_ms: row.get(8)?,
+                    },
+                    page_title: row.get(9)?,
+                    bot_id: row.get(10)?,
+                    bot_name: row.get(11)?,
+                    bot_state: row.get(12)?,
+                    pause_reason: row.get(13)?,
+                    budget_paused: row.get::<_, i64>(14)? != 0,
+                    wake_paused_until_ms: row.get(15)?,
+                    model_connection_id: row.get(16)?,
+                    model_id: row.get(17)?,
+                })
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
     pub async fn create_page(
         &self,
         id: String,
@@ -13027,10 +13441,43 @@ impl Store {
         title: String,
         body_md: String,
     ) -> Result<Page, StoreError> {
+        self.create_page_with_attribution(id, parent_id, title, body_md, "owner".into(), None, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_page_with_attribution(
+        &self,
+        id: String,
+        parent_id: Option<String>,
+        title: String,
+        body_md: String,
+        author_kind: String,
+        author_id: Option<String>,
+        source_run_id: Option<String>,
+    ) -> Result<Page, StoreError> {
         let title = validate_page_title(&title)?;
         validate_page_body(&body_md)?;
         if id.trim().is_empty() || id.len() > 128 {
             return Err(page_error("page_invalid", "Invalid page identifier."));
+        }
+        if !matches!(author_kind.as_str(), "owner" | "agent" | "bot" | "import") {
+            return Err(page_error(
+                "page_author_invalid",
+                "Invalid revision author kind.",
+            ));
+        }
+        if matches!(author_kind.as_str(), "agent" | "bot") && source_run_id.is_none() {
+            return Err(page_error(
+                "page_run_required",
+                "Agent and bot revisions require a source run.",
+            ));
+        }
+        if matches!(author_kind.as_str(), "owner" | "import") && source_run_id.is_some() {
+            return Err(page_error(
+                "page_author_invalid",
+                "Owner and import revisions cannot have a source run.",
+            ));
         }
         self.call(move |connection| {
             let transaction =
@@ -13066,7 +13513,12 @@ impl Store {
                 "INSERT INTO pages(id,parent_id,title,body_md,revision,created_at_ms,updated_at_ms,archived_at_ms,position) VALUES(?1,?2,?3,?4,1,?5,?5,NULL,?6)",
                 params![id, parent_id, title, body_md, now, position],
             )?;
-            insert_page_revision(&transaction, &id, 1, &title, &body_md, "owner", None, None, now)?;
+            insert_page_revision_with_run(
+                &transaction, &id, 1, &title, &body_md, &author_kind, author_id.as_deref(), None, now, source_run_id.as_deref(),
+            )?;
+            insert_page_event(
+                &transaction, &id, "page_written", 1, &author_kind, source_run_id.as_deref(), None, Some(&body_md), now,
+            )?;
             let page = page_by_id(&transaction, &id)?
                 .ok_or_else(|| page_error("page_not_found", "Created page was not found."))?;
             transaction.commit()?;
@@ -13278,16 +13730,16 @@ impl Store {
                 "Invalid revision author kind.",
             ));
         }
-        if author_kind == "agent" && source_run_id.is_none() {
+        if matches!(author_kind.as_str(), "agent" | "bot") && source_run_id.is_none() {
             return Err(page_error(
                 "page_run_required",
-                "Agent revisions require a source run.",
+                "Agent and bot revisions require a source run.",
             ));
         }
-        if author_kind != "agent" && source_run_id.is_some() {
+        if matches!(author_kind.as_str(), "owner" | "import") && source_run_id.is_some() {
             return Err(page_error(
                 "page_author_invalid",
-                "Only agent revisions may have a source run.",
+                "Owner and import revisions cannot have a source run.",
             ));
         }
         if let Some(value) = title.as_deref() {
@@ -13341,6 +13793,17 @@ impl Store {
                 "UPDATE pages SET title=?2,body_md=?3,revision=?4,updated_at_ms=?5 WHERE id=?1 AND revision=?6",
                 params![id, next_title, next_body, next_revision, now, expected_revision],
             )?;
+            insert_page_event(
+                &transaction,
+                &id,
+                "page_written",
+                next_revision,
+                &author_kind,
+                source_run_id.as_deref(),
+                None,
+                Some(&next_body),
+                now,
+            )?;
             prune_page_revisions(&transaction, &id)?;
             let updated = page_by_id(&transaction, &id)?
                 .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
@@ -13374,16 +13837,16 @@ impl Store {
                 "Invalid revision author kind.",
             ));
         }
-        if author_kind == "agent" && source_run_id.is_none() {
+        if matches!(author_kind.as_str(), "agent" | "bot") && source_run_id.is_none() {
             return Err(page_error(
                 "page_run_required",
-                "Agent revisions require a source run.",
+                "Agent and bot revisions require a source run.",
             ));
         }
-        if author_kind != "agent" && source_run_id.is_some() {
+        if matches!(author_kind.as_str(), "owner" | "import") && source_run_id.is_some() {
             return Err(page_error(
                 "page_author_invalid",
-                "Only agent revisions may have a source run.",
+                "Owner and import revisions cannot have a source run.",
             ));
         }
         let note = format!(
@@ -13448,6 +13911,17 @@ impl Store {
             transaction.execute(
                 "UPDATE pages SET body_md=?2,revision=?3,updated_at_ms=?4 WHERE id=?1 AND revision=?5",
                 params![id, next_body, next_revision, now, expected_revision],
+            )?;
+            insert_page_event(
+                &transaction,
+                &id,
+                if checked { "checkbox_checked" } else { "checkbox_unchecked" },
+                next_revision,
+                &author_kind,
+                source_run_id.as_deref(),
+                Some(&page_task_item_hash(&expect_text)),
+                Some(&expect_text),
+                now,
             )?;
             prune_page_revisions(&transaction, &id)?;
             let updated = page_by_id(&transaction, &id)?
@@ -13940,6 +14414,17 @@ impl Store {
                     "UPDATE page_proposals SET status='applied',decided_at_ms=?2 WHERE id=?1 AND status='pending'",
                     params![proposal_id, now],
                 )?;
+                insert_page_event(
+                    &transaction,
+                    &page_id,
+                    "proposal_applied",
+                    next_revision,
+                    if created_by_run_id.is_some() { "agent" } else { "owner" },
+                    created_by_run_id.as_deref(),
+                    None,
+                    Some(&title),
+                    now,
+                )?;
                 prune_page_revisions(&transaction, &page_id)?;
             }
             let proposal = page_proposal_by_id(&transaction, &proposal_id)?
@@ -14002,6 +14487,17 @@ impl Store {
                 "UPDATE page_proposals SET status='applied',decided_at_ms=?2 WHERE id=?1 AND status='pending'",
                 params![proposal_id, now],
             )?;
+            insert_page_event(
+                &transaction,
+                &proposal.page_id,
+                "proposal_applied",
+                next_revision,
+                "owner",
+                None,
+                None,
+                Some(&proposal.title),
+                now,
+            )?;
             prune_page_revisions(&transaction, &proposal.page_id)?;
             let updated = page_by_id(&transaction, &proposal.page_id)?
                 .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
@@ -14026,10 +14522,23 @@ impl Store {
                     "Only a pending page proposal can be rejected.",
                 ));
             }
+            let page = page_by_id(&transaction, &proposal.page_id)?
+                .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
             let decided_at_ms = now_ms();
             transaction.execute(
                 "UPDATE page_proposals SET status='rejected',decided_at_ms=?2 WHERE id=?1 AND status='pending'",
                 params![proposal_id, decided_at_ms],
+            )?;
+            insert_page_event(
+                &transaction,
+                &proposal.page_id,
+                "proposal_rejected",
+                page.revision,
+                "owner",
+                None,
+                None,
+                Some(&proposal.title),
+                decided_at_ms,
             )?;
             let rejected = page_proposal_by_id(&transaction, &proposal_id)?
                 .ok_or_else(|| page_error("page_proposal_not_found", "Page proposal was not found."))?;
@@ -39476,6 +39985,133 @@ mod memory_eligibility_tests {
 }
 
 #[cfg(test)]
+mod page_event_store_tests {
+    use super::*;
+
+    async fn page_events(store: &Store, page_id: &str) -> Vec<(String, i64)> {
+        let page_id = page_id.to_owned();
+        store
+            .call(move |connection| {
+                let mut statement = connection.prepare(
+                    "SELECT kind,revision FROM page_events WHERE page_id=?1 ORDER BY created_at_ms,id",
+                )?;
+                let rows = statement.query_map([page_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn page_writes_and_checklist_toggles_commit_events_and_failed_writes_do_not() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("page-events.sqlite3"))
+            .await
+            .unwrap();
+        store
+            .create_page(
+                "event-page".into(),
+                None,
+                "Event page".into(),
+                "- [ ] alpha".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            page_events(&store, "event-page").await,
+            vec![("page_written".into(), 1)]
+        );
+
+        let failed = store
+            .set_page_task_item_state(
+                "event-page".into(),
+                9,
+                0,
+                true,
+                "alpha".into(),
+                "owner".into(),
+                None,
+                None,
+            )
+            .await;
+        assert!(failed.is_err());
+        assert_eq!(page_events(&store, "event-page").await.len(), 1);
+
+        let page = store
+            .set_page_task_item_state(
+                "event-page".into(),
+                1,
+                0,
+                true,
+                "alpha".into(),
+                "owner".into(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.revision, 2);
+        assert_eq!(
+            page_events(&store, "event-page").await,
+            vec![("page_written".into(), 1), ("checkbox_checked".into(), 2)]
+        );
+    }
+
+    #[tokio::test]
+    async fn event_fallback_notification_dedupes_when_task_id_is_null() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("page-event-notices.sqlite3"))
+            .await
+            .unwrap();
+        let key = page_event_notification_dedupe_key("bot-1", "event-1");
+        let notification = || NewNotification {
+            kind: "system".into(),
+            task_id: None,
+            task_run_id: None,
+            conversation_id: None,
+            run_id: None,
+            title: "Page event unavailable".into(),
+            body: "The watched bot cannot run this event.".into(),
+            source_url: None,
+            dedupe_key: Some(key.clone()),
+        };
+        let (first, created_first) = store.create_notification(notification()).await.unwrap();
+        let (second, created_second) = store.create_notification(notification()).await.unwrap();
+        assert!(created_first);
+        assert!(!created_second);
+        assert_eq!(first.id, second.id);
+        assert_eq!(store.list_notifications(10, 0).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn archived_pages_pause_watch_listing_without_overwriting_the_saved_choice() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("page-event-watches.sqlite3"))
+            .await
+            .unwrap();
+        let bot = store.create_bot(Some("Watcher".into())).await.unwrap();
+        let page = store
+            .create_page(
+                "watched-page".into(),
+                None,
+                "Watched page".into(),
+                "body".into(),
+            )
+            .await
+            .unwrap();
+        store
+            .set_page_watch(page.id.clone(), bot.id, true)
+            .await
+            .unwrap();
+        assert!(store.list_page_watches(page.id.clone()).await.unwrap()[0].enabled);
+        store.archive_page(page.id.clone()).await.unwrap();
+        assert!(!store.list_page_watches(page.id.clone()).await.unwrap()[0].enabled);
+        store.restore_page(page.id.clone()).await.unwrap();
+        assert!(store.list_page_watches(page.id).await.unwrap()[0].enabled);
+    }
+}
+
+#[cfg(test)]
 mod page_event_migration_tests {
     use super::*;
 
@@ -39484,9 +40120,18 @@ mod page_event_migration_tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("page-events-schema-70.sqlite3");
         let store = Store::open(&path).await.unwrap();
-        let queued_bot = store.create_bot(Some("Queued fixture".into())).await.unwrap();
-        let claimed_bot = store.create_bot(Some("Claimed fixture".into())).await.unwrap();
-        let running_bot = store.create_bot(Some("Running fixture".into())).await.unwrap();
+        let queued_bot = store
+            .create_bot(Some("Queued fixture".into()))
+            .await
+            .unwrap();
+        let claimed_bot = store
+            .create_bot(Some("Claimed fixture".into()))
+            .await
+            .unwrap();
+        let running_bot = store
+            .create_bot(Some("Running fixture".into()))
+            .await
+            .unwrap();
         let queued_bot_id = queued_bot.id.clone();
         store
             .call(move |connection| {
@@ -39590,7 +40235,6 @@ mod page_event_migration_tests {
         assert_eq!(violations, 0);
         assert_eq!(version, 71);
     }
-
 }
 
 #[cfg(test)]
@@ -39651,7 +40295,10 @@ mod page_order_tests {
                 }
                 // Reconstruct the schema-69 shape; position is the sole M010 column.
                 connection.execute_batch(
-                    "ALTER TABLE pages DROP COLUMN position; PRAGMA user_version=69;",
+                    "ALTER TABLE pages DROP COLUMN position;
+                     DROP TABLE page_events;
+                     DROP TABLE page_watches;
+                     PRAGMA user_version=69;",
                 )?;
                 Ok(())
             })
@@ -39719,7 +40366,7 @@ mod page_order_tests {
         assert_eq!(revision_count, 5, "all page revisions survived");
         assert_eq!(duplicate_positions, 0, "sibling positions are unique");
         assert_eq!(foreign_key_violations, 0, "foreign_key_check is clean");
-        assert_eq!(version, 70);
+        assert_eq!(version, SCHEMA_VERSION);
         let edited = migrated.get_page("b".into()).await.unwrap().unwrap();
         assert_eq!(edited.created_at_ms, 2_000);
         assert_eq!(edited.updated_at_ms, 9_000);

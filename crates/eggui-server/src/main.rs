@@ -1718,6 +1718,8 @@ fn app(state: AppState) -> Router {
         .route("/api/v1/pages/{id}", get(get_page).patch(patch_page))
         .route("/api/v1/pages/{id}/order", post(reorder_page))
         .route("/api/v1/pages/{id}/checklist", patch(patch_page_checklist))
+        .route("/api/v1/pages/{id}/watches", get(list_page_watches))
+        .route("/api/v1/pages/{id}/watches/{bot_id}", put(set_page_watch))
         .route(
             "/api/v1/pages/{id}/sources",
             get(list_page_sources).post(add_page_source),
@@ -4283,6 +4285,14 @@ fn page_route_segment(id: &str) -> String {
     segment
 }
 
+fn page_tool_author_kind(tools: &ToolRunState) -> &'static str {
+    if tools.bot_id.is_some() {
+        "bot"
+    } else {
+        "agent"
+    }
+}
+
 async fn handle_page_tool_call(
     state: &AppState,
     run: &eggui_core::RunRecord,
@@ -4553,11 +4563,14 @@ async fn handle_page_tool_call(
             };
             match state
                 .store
-                .create_page(
+                .create_page_with_attribution(
                     page_id.clone(),
                     parent_id,
                     title.to_owned(),
                     body.to_owned(),
+                    page_tool_author_kind(tools).into(),
+                    tools.bot_id.clone(),
+                    Some(run.id.clone()),
                 )
                 .await
             {
@@ -4693,10 +4706,10 @@ async fn handle_page_tool_call(
                     expected_revision,
                     None,
                     Some(updated_body),
-                    "agent".into(),
-                    None,
+                    page_tool_author_kind(tools).into(),
+                    tools.bot_id.clone(),
                     Some(run.id.clone()),
-                    Some("Agent appended page content".into()),
+                    Some("Appended page content".into()),
                 )
                 .await
             {
@@ -4814,8 +4827,8 @@ async fn handle_page_tool_call(
                     matches[0].line,
                     checked,
                     item_text.to_owned(),
-                    "agent".into(),
-                    None,
+                    page_tool_author_kind(tools).into(),
+                    tools.bot_id.clone(),
                     Some(run.id.clone()),
                 )
                 .await
@@ -4961,10 +4974,10 @@ async fn handle_page_tool_call(
                     expected_revision,
                     None,
                     Some(updated_body),
-                    "agent".into(),
-                    None,
+                    page_tool_author_kind(tools).into(),
+                    tools.bot_id.clone(),
                     Some(run.id.clone()),
-                    Some("Agent replaced a page section".into()),
+                    Some("Replaced a page section".into()),
                 )
                 .await
             {
@@ -5660,7 +5673,8 @@ async fn page_store_error_response(
         | "page_asset_not_found"
         | "page_revision_not_found"
         | "page_source_not_found"
-        | "page_proposal_not_found" => StatusCode::NOT_FOUND,
+        | "page_proposal_not_found"
+        | "page_bot_not_found" => StatusCode::NOT_FOUND,
         "page_source_invalid" | "page_source_not_approved" | "page_proposal_invalid" => {
             StatusCode::BAD_REQUEST
         }
@@ -5693,6 +5707,36 @@ async fn list_pages(state: AppState, Query(params): Query<HashMap<String, String
             },
             Err(error) => page_store_error_response(&state, "", error).await,
         }
+    }
+}
+
+#[derive(Deserialize)]
+struct PageWatchInput {
+    enabled: bool,
+}
+
+async fn list_page_watches(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
+    match state.store.list_page_watches(id.clone()).await {
+        Ok(watches) => Json(watches).into_response(),
+        Err(error) => page_store_error_response(&state, &id, error).await,
+    }
+}
+
+async fn set_page_watch(
+    state: AppState,
+    AxumPath((id, bot_id)): AxumPath<(String, String)>,
+    Json(input): Json<PageWatchInput>,
+) -> Response {
+    match state
+        .store
+        .set_page_watch(id.clone(), bot_id, input.enabled)
+        .await
+    {
+        Ok(()) => {
+            state.workspace_notify.notify_waiters();
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(error) => page_store_error_response(&state, &id, error).await,
     }
 }
 
@@ -29141,7 +29185,7 @@ Body text.
     }
 
     #[test]
-    fn page_tools_resolve_on_the_chat_surface_only() {
+    fn page_tools_resolve_for_owner_and_bot_runs_only() {
         let chat = ToolSet::resolve(&ToolAvailability::default(), &ToolSettings::default());
         assert_eq!(
             chat.available_actions("page"),
@@ -29178,14 +29222,28 @@ Body text.
             },
         ] {
             let restricted = ToolSet::resolve(&availability, &ToolSettings::default());
-            // The four write tools are chat-only in this milestone. Space M003
-            // widens the two read tools to scheduled runs, so this assertion
-            // names the write actions rather than the whole wire.
+            // The page write tools are owner-or-bot only. Scheduled refreshes
+            // retain search/read; deep and agent runs cannot reach this wire.
             let actions = restricted.available_actions("page");
+            if availability.bot_identity {
+                assert_eq!(
+                    actions,
+                    vec![
+                        "search",
+                        "read",
+                        "create",
+                        "append",
+                        "replace_section",
+                        "attach",
+                        "check_item"
+                    ]
+                );
+                continue;
+            }
             assert!(
                 !actions.iter().any(|action| matches!(
                     *action,
-                    "create" | "append" | "replace_section" | "attach"
+                    "create" | "append" | "replace_section" | "attach" | "check_item"
                 )),
                 "a page write action reached a non-chat surface: {actions:?}"
             );
@@ -29774,6 +29832,77 @@ Body text.
             .await
             .unwrap();
         assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn page_watch_routes_list_and_toggle_a_bot_watch() {
+        let (_directory, state) = test_state().await;
+        let bot = state
+            .store
+            .create_bot(Some("Watch API bot".into()))
+            .await
+            .unwrap();
+        let page = state
+            .store
+            .create_page(
+                "watch-api-page".into(),
+                None,
+                "Watch API page".into(),
+                "body".into(),
+            )
+            .await
+            .unwrap();
+        let router = app(state.clone());
+        let empty = router
+            .clone()
+            .oneshot(library_request(
+                Method::GET,
+                "/api/v1/pages/watch-api-page/watches",
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(empty.status(), StatusCode::OK);
+        assert!(response_json(empty).await.as_array().unwrap().is_empty());
+
+        let updated = router
+            .clone()
+            .oneshot(library_request(
+                Method::PUT,
+                &format!("/api/v1/pages/{}/watches/{}", page.id, bot.id),
+                serde_json::json!({"enabled":true}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(updated.status(), StatusCode::NO_CONTENT);
+
+        let listed = router
+            .clone()
+            .oneshot(library_request(
+                Method::GET,
+                "/api/v1/pages/watch-api-page/watches",
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        let rows = response_json(listed).await;
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["bot_id"], bot.id);
+        assert_eq!(rows[0]["enabled"], true);
+
+        let missing_bot = router
+            .oneshot(library_request(
+                Method::PUT,
+                "/api/v1/pages/watch-api-page/watches/no-such-bot",
+                serde_json::json!({"enabled":true}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(missing_bot.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            response_json(missing_bot).await["code"],
+            "page_bot_not_found"
+        );
     }
 
     #[tokio::test]
@@ -30602,6 +30731,58 @@ Body text.
         assert_eq!(revisions[0].author_kind, "agent");
         assert_eq!(revisions[0].note.as_deref(), Some("Checked: beta"));
         assert_eq!(revisions[0].source_run_id.as_deref(), Some(run.id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn page_tool_check_and_append_are_attributed_to_the_bot() {
+        let (_directory, state) = test_state().await;
+        let bot = state
+            .store
+            .create_bot(Some("Page author".into()))
+            .await
+            .unwrap();
+        state
+            .store
+            .create_page(
+                "bot-page".into(),
+                None,
+                "Bot page".into(),
+                "- [ ] alpha".into(),
+            )
+            .await
+            .unwrap();
+        let run = m004_run(&state, vec![]).await;
+        let mut tools = page_tool_test_state();
+        tools.bot_id = Some(bot.id.clone());
+
+        let (_, checked) = call_page_tool(
+            &state,
+            &run,
+            &mut tools,
+            "page_check_item",
+            serde_json::json!({"page_id":"bot-page","expected_revision":1,"item_text":"alpha","checked":true}),
+        )
+        .await;
+        assert_eq!(checked["revision"], 2);
+        let (_, appended) = call_page_tool(
+            &state,
+            &run,
+            &mut tools,
+            "page_append",
+            serde_json::json!({"page_id":"bot-page","expected_revision":2,"body_md":"A bot note."}),
+        )
+        .await;
+        assert_eq!(appended["revision"], 3);
+        let revisions = state
+            .store
+            .list_page_revisions("bot-page".into(), 10)
+            .await
+            .unwrap();
+        for revision in revisions.iter().take(2) {
+            assert_eq!(revision.author_kind, "bot");
+            assert_eq!(revision.author_id.as_deref(), Some(bot.id.as_str()));
+            assert_eq!(revision.source_run_id.as_deref(), Some(run.id.as_str()));
+        }
     }
 
     #[tokio::test]

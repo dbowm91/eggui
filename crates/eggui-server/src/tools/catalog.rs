@@ -108,6 +108,8 @@ pub enum Requirement {
     MemoryPolicy,
     /// This is a direct owner chat, not a bot, agent, scheduled, or deep run.
     OwnerChat,
+    /// A direct owner chat or bot wake, but not an agent or scheduled run.
+    OwnerChatOrBot,
     /// This scheduled run is explicitly scoped to a page refresh task.
     PageRefresh,
     /// An ordinary or bot chat may create a scheduled task.
@@ -149,6 +151,7 @@ impl Requirement {
             Self::KnowledgeBriefReady => "knowledge_brief_unavailable",
             Self::MemoryPolicy => "memory_unavailable",
             Self::OwnerChat => "owner_chat_unavailable",
+            Self::OwnerChatOrBot => "owner_or_bot_unavailable",
             Self::PageRefresh => "page_refresh_unavailable",
             Self::ScheduleCreation => "schedule_unavailable",
             Self::Notifications => "notify_unavailable",
@@ -174,6 +177,9 @@ impl Requirement {
             }
             Self::MemoryPolicy => "Memory is not available for this chat.",
             Self::OwnerChat => "This action is available only in direct owner chats.",
+            Self::OwnerChatOrBot => {
+                "This action is available only in a direct owner chat or bot wake."
+            }
             Self::PageRefresh => "This action is available only in a page refresh run.",
             Self::ScheduleCreation => "This run cannot create a scheduled task.",
             Self::Notifications => "This run cannot notify you.",
@@ -206,6 +212,9 @@ impl Requirement {
                     && !facts.agent_identity
                     && !facts.scheduled
                     && !facts.deep_requested
+            }
+            Self::OwnerChatOrBot => {
+                !facts.agent_identity && !facts.scheduled && !facts.deep_requested
             }
             Self::PageRefresh => facts.scheduled && facts.page_refresh,
             Self::ScheduleCreation => facts.schedule_task_allowed,
@@ -747,7 +756,9 @@ pub const CATALOG: &[ToolSpec] = &[
         description: "Search page titles and bodies; return up to eight matching pages with paths and short excerpts.",
         category: ToolCategory::Documents,
         capability: CapabilityClass::Read,
-        surfaces: SurfaceMask::CHAT.union(SurfaceMask::SCHEDULED),
+        surfaces: SurfaceMask::CHAT
+            .union(SurfaceMask::SCHEDULED)
+            .union(SurfaceMask::BOT),
         default_enabled: true,
         requirements: &[],
         managed_by: None,
@@ -766,7 +777,9 @@ pub const CATALOG: &[ToolSpec] = &[
         description: "Read one page with its path and attached Library files; the body is capped at 32 KiB and any cut is disclosed.",
         category: ToolCategory::Documents,
         capability: CapabilityClass::Read,
-        surfaces: SurfaceMask::CHAT.union(SurfaceMask::SCHEDULED),
+        surfaces: SurfaceMask::CHAT
+            .union(SurfaceMask::SCHEDULED)
+            .union(SurfaceMask::BOT),
         default_enabled: true,
         requirements: &[],
         managed_by: None,
@@ -804,9 +817,9 @@ pub const CATALOG: &[ToolSpec] = &[
         description: "Create a page with a title, optional parent and up to 8 KiB of Markdown.",
         category: ToolCategory::Documents,
         capability: CapabilityClass::Write,
-        surfaces: SurfaceMask::CHAT,
+        surfaces: SurfaceMask::CHAT.union(SurfaceMask::BOT),
         default_enabled: true,
-        requirements: &[Requirement::OwnerChat],
+        requirements: &[Requirement::OwnerChatOrBot],
         managed_by: None,
         family_prefix: None,
         execution: ToolExecution::Exclusive,
@@ -823,9 +836,9 @@ pub const CATALOG: &[ToolSpec] = &[
         description: "Append up to 8 KiB of Markdown to a page using its expected revision.",
         category: ToolCategory::Documents,
         capability: CapabilityClass::Write,
-        surfaces: SurfaceMask::CHAT,
+        surfaces: SurfaceMask::CHAT.union(SurfaceMask::BOT),
         default_enabled: true,
-        requirements: &[Requirement::OwnerChat],
+        requirements: &[Requirement::OwnerChatOrBot],
         managed_by: None,
         family_prefix: None,
         execution: ToolExecution::Exclusive,
@@ -842,9 +855,9 @@ pub const CATALOG: &[ToolSpec] = &[
         description: "Replace exactly one matching Markdown heading section, outside fenced code, using its expected revision and up to 8 KiB of Markdown.",
         category: ToolCategory::Documents,
         capability: CapabilityClass::Write,
-        surfaces: SurfaceMask::CHAT,
+        surfaces: SurfaceMask::CHAT.union(SurfaceMask::BOT),
         default_enabled: true,
-        requirements: &[Requirement::OwnerChat],
+        requirements: &[Requirement::OwnerChatOrBot],
         managed_by: None,
         family_prefix: None,
         execution: ToolExecution::Exclusive,
@@ -861,9 +874,9 @@ pub const CATALOG: &[ToolSpec] = &[
         description: "Attach one existing Library file by reference. This is idempotent and does not create a page revision.",
         category: ToolCategory::Documents,
         capability: CapabilityClass::Write,
-        surfaces: SurfaceMask::CHAT,
+        surfaces: SurfaceMask::CHAT.union(SurfaceMask::BOT),
         default_enabled: true,
-        requirements: &[Requirement::OwnerChat],
+        requirements: &[Requirement::OwnerChatOrBot],
         managed_by: None,
         family_prefix: None,
         execution: ToolExecution::Exclusive,
@@ -880,9 +893,9 @@ pub const CATALOG: &[ToolSpec] = &[
         description: "Check or uncheck exactly one checklist item on a page by its exact item text. An ambiguous text is refused and names the match count.",
         category: ToolCategory::Documents,
         capability: CapabilityClass::Write,
-        surfaces: SurfaceMask::CHAT,
+        surfaces: SurfaceMask::CHAT.union(SurfaceMask::BOT),
         default_enabled: true,
-        requirements: &[Requirement::OwnerChat],
+        requirements: &[Requirement::OwnerChatOrBot],
         managed_by: None,
         family_prefix: None,
         execution: ToolExecution::Exclusive,
@@ -2013,10 +2026,10 @@ mod tests {
             const SURFACE_EXCEPTIONS: &[(&str, &str)] = &[
                 ("agent_lifecycle", "manage_subagent"),
                 ("agent_messages", "answer_agent"),
-                // Space M003: the `page` wire spans both surfaces, because the
-                // two read actions are widened to CHAT | SCHEDULED so a
+                // Space M009: the `page` wire spans owner, scheduled, and bot surfaces.
+                // read actions are widened to CHAT | SCHEDULED | BOT so a
                 // refresh run can read the page it refreshes. The write
-                // actions stay CHAT-only and the proposal action is
+                // writes allow CHAT | BOT and the proposal action is
                 // SCHEDULED-only, so each entry keeps its own mask and the
                 // wire advertises exactly the actions that surface allows.
                 ("page", "page_create"),
@@ -2194,6 +2207,46 @@ mod tests {
             ),
         ] {
             assert_eq!(spec.hard_refusal(&facts), Some(expected_refusal));
+        }
+    }
+
+    #[test]
+    fn page_tools_allow_bot_wakes_without_widening_owner_chat_requirements() {
+        let bot = ToolAvailability {
+            bot_identity: true,
+            memory_allowed: true,
+            ..Default::default()
+        };
+        for id in [
+            "page_search",
+            "page_read",
+            "page_create",
+            "page_append",
+            "page_replace_section",
+            "page_attach",
+            "page_check_item",
+        ] {
+            assert_eq!(entry(id).unwrap().hard_refusal(&bot), None, "{id}");
+            assert!(
+                ToolSet::resolve(&bot, &ToolSettings::default()).contains(id),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            entry("memory_manage").unwrap().hard_refusal(&bot),
+            Some("owner_chat_unavailable"),
+            "OwnerChat remains an identity restriction even when CHAT intersects the bot surface"
+        );
+        let agent = ToolAvailability {
+            agent_identity: true,
+            ..Default::default()
+        };
+        for id in ["page_read", "page_create", "page_check_item"] {
+            assert_eq!(
+                entry(id).unwrap().hard_refusal(&agent),
+                Some("surface_unavailable"),
+                "{id} stays unavailable to agents"
+            );
         }
     }
 
