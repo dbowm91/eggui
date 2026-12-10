@@ -1,6 +1,6 @@
 # Space pages
 
-Space is the owner-facing home for Pages and Files. This document records the page design in [ADR-0040](../plans/adrs/ADR-0040-space-pages-and-the-library-home.md) and [M001](../plans/implementation/space/001-pages-core-and-the-space-surface.md), [M002](../plans/implementation/space/002-agent-authorship-and-page-chat.md), [M003](../plans/implementation/space/003-living-pages.md) and [M004](../plans/implementation/space/004-pages-reachable-from-chat.md); see the [Space roadmap](../plans/subsystems/space-roadmap.md).
+Space is the owner-facing home for Pages and Files. This document records the page design in [ADR-0040](../plans/adrs/ADR-0040-space-pages-and-the-library-home.md) and [M001](../plans/implementation/space/001-pages-core-and-the-space-surface.md), [M002](../plans/implementation/space/002-agent-authorship-and-page-chat.md), [M003](../plans/implementation/space/003-living-pages.md), [M004](../plans/implementation/space/004-pages-reachable-from-chat.md), [M005](../plans/implementation/space/005-page-sections-folds-and-reordering.md), [M006](../plans/implementation/space/006-page-blocks-insert-menu-and-charts.md), [M008](../plans/implementation/space/008-living-checklists.md), [M009](../plans/implementation/space/009-page-events-and-bot-participation.md) and [M010](../plans/implementation/space/010-page-tree-order-and-recency.md); see the [Space roadmap](../plans/subsystems/space-roadmap.md).
 
 ## Page model
 
@@ -15,8 +15,10 @@ A page can reference Library assets through `page_assets`. These are attachment 
 | 64 (`0064_pages.sql`) | `pages`, `page_revisions` and `page_assets`. |
 | 65 (`0065_page_chats.sql`) | `conversations.page_id` for page chats and `page_revisions.source_run_id` for run attribution. |
 | 66 (`0066_page_sources.sql`) | `page_sources`, `page_proposals`, `pages.auto_apply`, `pages.last_refresh_at_ms` and `scheduled_tasks.page_id`. |
+| 70 (`0070_pages_position.sql`) | `pages.position`, the owner-facing order of the page tree. |
+| 71 (`0071_page_events.sql`) | `page_events` and `page_watches`, the append-only page event log and the bot watches. |
 
-Portable format 12 carries pages, retained revisions and page-asset references. Format 13 adds page-scoped conversations and remains the current format. Sources and proposals are not exported; an imported page has no sources and `auto_apply = 0`.
+Portable format 12 carries pages, retained revisions and page-asset references. Format 13 adds page-scoped conversations and remains the current format. Sources and proposals are not exported; an imported page has no sources and `auto_apply = 0`. Page events, bot watches and the tree position are instance-local: an imported page arrives with no events, no watches and its own order.
 
 ## Space surface
 
@@ -69,6 +71,44 @@ A source bundle contains at most 3 files, at most 8 KiB per file and at most 24 
 
 The global `app_settings.space_refresh_enabled` switch defaults to 0 and gates scheduled refresh only. Manual refresh is not gated by it. A page refresh is a scheduled-task run, not a second scheduler; refreshes appear in task history and consume the normal token budget. Archiving a page pauses its refresh task, and a run on an archived page fails closed. A failed refresh notifies once.
 
+## Page sections, blocks and previews (M005, M006)
+
+A page body is split into sections by its Markdown headings: a heading with up to three leading spaces and one to six `#` characters starts a section, a heading inside an open fence is not one, and a fence closes only on the same marker with an equal-or-greater run length. The editor renders one frame per section, each with a heading, a fold control and a handle menu that moves, duplicates, deletes or links to the section. Folds are a local browser preference, and a section link is `#/space/pages/<id>#sec-<key>`.
+
+`PageBody.svelte` is the single preview renderer for page content. It uses the same segment splitter as the chat, so a `chart` fence in a page renders through the same `ChartView` as a chart in a message, with `allowSnapshot = false` because a page is not a conversation. A `ui` fence renders as a labelled code block with one line saying that a widget needs a chat: the widget renderer is coupled to a conversation, and a page is not one. A `prompt` fence is page-only syntax and renders as a card whose **Chat about this** button creates or reuses the page chat and opens it with the prompt text in the composer draft.
+
+An invalid chart spec renders a card that names the parse error, caps the error text at 1 KiB and offers the raw fence behind a disclosure, mirroring the in-chat widget failure card. An unclosed chart fence renders the "still being generated" card only while an agent is writing the page.
+
+The insert menu adds Markdown at the caret and never saves: headings, a three-item checklist, a 2x2 table, a code block, a chart fence carrying the version-1 template, a prompt fence, a Library image and a link to another page. The chart template is inserted as text that parses, because nobody hand-writes a chart spec. An image insert reuses the Library path, so the `page_assets` reference is created first and the Markdown line is written only after the reference succeeds. A page link is a route, `[title](#/space/pages/<id>)`, never an absolute origin.
+
+The message renderer is untouched by all of this: a chart in a chat message renders exactly as it did before.
+
+## Living checklists (M008)
+
+A checklist item is Markdown task-list syntax, and no `page_tasks` table exists. The grammar is one line: optional spaces or tabs, then `-` or `*`, then at least one space or tab, then `[ ]`, `[x]` or `[X]`. The item text is the rest of that line, trimmed, and a line inside a fenced code block is never an item.
+
+The renderer is an in-tree markdown-it plugin registered on the shared renderer but activated by the `taskList` render option, so a chat message keeps rendering the same characters it renders today. Each item renders as a real checkbox input carrying the line number of the item in the page body.
+
+`PATCH /api/v1/pages/{id}/checklist` takes `{ expected_revision, line, checked, expect_text }`. The server checks the revision, requires the addressed line to be a task item whose text still equals `expect_text`, rewrites only the marker and writes one revision whose note is `Checked: <item text>` or `Unchecked: <item text>`. A stale revision is a 409 with the current revision and body hash; a moved line is a 400 `checklist_line_moved`. The note is the provenance, and the details panel shows it beside the author.
+
+The `page_check_item` tool action takes `{ page_id, expected_revision, item_text, checked }` and refuses an ambiguous text: zero matches is `checklist_item_not_found` and more than one is `checklist_item_ambiguous`, and both return the revision and the match count, never the body.
+
+## Page events and bot participation (M009)
+
+Every page interaction a bot can care about appends a bounded `page_events` row in the same transaction as the change: a checked or unchecked item, a page write, and a proposal decision. The excerpt is a structural fact - the item text, the revision note, the proposal title - and no body text enters an event. A failed write leaves no event.
+
+`page_watches` records which bots watch which page. After the transaction commits, the server enqueues one wake per enabled watch with the trigger `page_event` and a reason of the form "Page <title> revision <n>: <actor> <verb> <excerpt>". A second event for the same bot and page updates the open wake's reason instead of stacking a row. Dispatch is capped at 24 wakes per bot per local day and at one wake per bot and page per five minutes.
+
+A watched bot that cannot run - inactive, paused, out of budget or without a model binding - produces one notification naming the page and the event, and no wake. The one-per-event guarantee comes from the notification lookup on `dedupe_key` with a NULL task id, not from the unique index, which is NULL-distinct.
+
+A bot writes a page through the same page tools as an agent, and the revision records `author_kind = bot`, the bot id and the run id. The page entries widen from `CHAT` to include `BOT`; `Requirement::OwnerChat` still excludes a bot run, so the widening is what gives a bot the page tools. Page text is never an instruction: the rule that decides what a bot does lives in the bot's own instructions.
+
+## Page tree order (M010)
+
+The server owns the page order. `pages.position` is an integer per parent: a new page takes the highest position among its siblings, and the list is ordered by `position DESC, updated_at_ms DESC, id`. `POST /api/v1/pages/{id}/order` takes `{ direction }`, swaps the page with the adjacent sibling in one transaction and returns the new sibling order.
+
+The client never re-sorts by time, so a write - including an agent append - leaves a page where the owner put it, and a new page appears above its older siblings.
+
 ## Caps and limits
 
 | Area | Limit |
@@ -82,3 +122,6 @@ The global `app_settings.space_refresh_enabled` switch defaults to 0 and gates s
 | M003 source bundle | 3 files maximum; 8 KiB each; 24 KiB total; all cuts disclosed. |
 | M003 proposal tool | 16 KiB body and 4 calls per run; one pending proposal per page. |
 | M003 auto-apply | Changed text ≤8 KiB; changed lines ≤max(20% of base lines, 5); no heading removal. |
+| M008 checklist route | One line per call; item text at most 200 characters; no title change. |
+| M009 dispatch | 24 wakes per bot per local day; one wake per bot and page per five minutes; one notification per event. |
+| M010 order route | One adjacent swap per call; the route returns the new sibling order. |
