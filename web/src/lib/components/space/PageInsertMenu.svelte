@@ -226,16 +226,19 @@
   }
 
   $effect(() => {
-    const isVisible = visible;
-    if (!isVisible) {
+    // A dismissed menu reopens when the owner opens it again. The flag is
+    // cleared when the menu closes, so the next open starts from the item
+    // list instead of staying dismissed for the life of the page.
+    if (!open) {
+      dismissed = false;
       if (wasVisible) restoreTextareaFocus();
       wasVisible = false;
       return;
     }
+    dismissed = false;
 
     if (!wasVisible) {
       wasVisible = true;
-      dismissed = false;
       view = 'items';
       activeIndex = 0;
       imageError = '';

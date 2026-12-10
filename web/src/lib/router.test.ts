@@ -10,6 +10,16 @@ describe('hash router', () => {
     expect(parseHash('#/unknown')).toEqual({ name: 'chat', conversationId: null });
   });
 
+  it('keeps a section fragment out of the route and reads the page id', () => {
+    // Space M005: a copied section link is `#/space/pages/<id>#sec-<slug>`.
+    expect(parseHash('#/space/pages/page-42#sec-alpha-1')).toEqual({
+      name: 'space', view: 'pages', pageId: 'page-42', assetId: null, conversationId: null
+    });
+    expect(parseHash('#/space/pages/page-42?chat=chat-7#sec-alpha-1')).toEqual({
+      name: 'space', view: 'pages', pageId: 'page-42', assetId: null, conversationId: 'chat-7'
+    });
+  });
+
   it('parses chat, connections, and settings routes', () => {
     expect(parseHash('#/chat/abc-123')).toEqual({ name: 'chat', conversationId: 'abc-123' });
     expect(parseHash('#/connections')).toEqual({ name: 'connections' });

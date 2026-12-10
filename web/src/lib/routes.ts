@@ -22,7 +22,12 @@ function decodeSegment(raw: string): string {
 
 export function parseHash(hash: string): Route {
   const value = hash.replace(/^#/, '');
-  const path = value.startsWith('/') ? value : `/${value}`;
+  // Space M005: a section link carries a second fragment, as in
+  // `#/space/pages/<id>#sec-<slug>`. The route is the path; the fragment
+  // belongs to the surface that owns it and is read from the raw hash.
+  const fragmentStart = value.indexOf('#');
+  const withoutFragment = fragmentStart >= 0 ? value.slice(0, fragmentStart) : value;
+  const path = withoutFragment.startsWith('/') ? withoutFragment : `/${withoutFragment}`;
   const queryStart = path.indexOf('?');
   const pathname = queryStart >= 0 ? path.slice(0, queryStart) : path;
   const search = queryStart >= 0 ? path.slice(queryStart + 1) : '';

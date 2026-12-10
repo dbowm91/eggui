@@ -38,6 +38,7 @@
   } = $props();
 
   let triggerEl = $state<HTMLButtonElement | null>(null);
+  let pointerPress: { x: number; y: number } | null = null;
   let insertInputEl = $state<HTMLInputElement | null>(null);
   let insertOpen = $state(false);
   let headingDraft = $state('');
@@ -73,7 +74,24 @@
 
   function handleTriggerPointerDown(event: PointerEvent) {
     triggerEl = event.currentTarget as HTMLButtonElement;
+    pointerPress = { x: event.clientX, y: event.clientY };
+    if (event.pointerType === 'mouse') {
+      // The handle is also the drag handle. A menu that opens on the
+      // pointerdown would cover the page and swallow the drag, so the menu
+      // opens on the press instead, in `handleTriggerPointerUp`.
+      event.preventDefault();
+    }
     onHandlePointerDown?.(event);
+  }
+
+  function handleTriggerPointerUp(event: PointerEvent) {
+    const press = pointerPress;
+    pointerPress = null;
+    if (event.pointerType !== 'mouse' || !press) return;
+    const moved = Math.hypot(event.clientX - press.x, event.clientY - press.y) > 4;
+    // A press that did not move is a click, and a click opens the menu. A
+    // drag moves the section instead and leaves the menu closed.
+    if (!moved) menuOpenChange(true, false);
   }
 
   function beginInsert(event: Event) {
@@ -128,6 +146,7 @@
     disabled={disabled}
     onclick={handleTriggerClick}
     onpointerdown={handleTriggerPointerDown}
+    onpointerup={handleTriggerPointerUp}
     onkeydown={handleTriggerKeydown}
   >
     <MoreHorizontal size={16} aria-hidden="true" />
