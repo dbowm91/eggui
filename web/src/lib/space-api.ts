@@ -68,6 +68,13 @@ export type PageDetail = Page & {
   assets: PageAsset[];
 };
 
+export type PageWatch = {
+  page_id: string;
+  bot_id: string;
+  bot_name: string;
+  enabled: boolean;
+};
+
 export type PageSourceKind = 'library_asset' | 'mcp_tool' | 'url';
 
 export type PageSource = {
@@ -476,6 +483,20 @@ function pageSourceRows(value: PageSource[] | { sources?: PageSource[]; items?: 
 
 function pageProposalRows(value: PageProposal[] | { proposals?: PageProposal[]; items?: PageProposal[] }): PageProposal[] {
   return Array.isArray(value) ? value : value.proposals ?? value.items ?? [];
+}
+
+/** List the bots and enabled state watching this page. */
+export async function listPageWatches(id: string): Promise<PageWatch[]> {
+  return request<PageWatch[]>(pagePath(id) + '/watches');
+}
+
+/** Set whether a bot watches this page. */
+export async function setPageWatch(id: string, botId: string, enabled: boolean): Promise<void> {
+  await request<void>(pagePath(id) + '/watches/' + encodeURIComponent(botId), {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled })
+  });
 }
 
 export async function listPageSources(pageId: string): Promise<PageSource[]> {
