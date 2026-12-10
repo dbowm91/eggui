@@ -4,7 +4,7 @@ Status: **closed** (2026-12-10). Recommendation: **closed**.
 
 - Plan: [Space M007 - The agent beside the page](../../implementation/space/007-agent-beside-the-page.md)
 - ADRs: [ADR-0040](../../adrs/ADR-0040-space-pages-and-the-library-home.md) (pages and the page chat), [ADR-0038](../../adrs/ADR-0038-progressive-tool-exposure.md) (the merged page wire the pane's model discovers)
-- Repository baseline: `4576bf7` on `feat/reconcile-agent-web-memory-20261122`; schema 71, portable format 13.
+- Repository baseline: `4576bf7` on `feat/reconcile-agent-web-memory-20261122`; schema 71, portable format 13. Implementation commit: `2f2cf08`.
 - Source subsystem: [space-roadmap](../../subsystems/space-roadmap.md)
 
 ## Result
@@ -76,8 +76,11 @@ Gates on 2026-12-10:
 | `cargo test -p eggui-server page -- --test-threads=1` | 47 passed; 0 failed; 1 ignored |
 | `cargo build -p eggui-server --features test-fixtures` | exit 0 |
 | `cd web && npx playwright test space-agent-pane.spec.ts --reporter=list` | 6 passed (32.0 s) |
+| `cd web && npx playwright test space-phone-list.spec.ts --reporter=list` | 7 passed (17.3 s) |
+| `cargo test -p eggui-server` | 1299 passed; 3 failed; 10 ignored (508 s). The three failures are the load-sensitive set the M011 closure record names: `memory_eval::long_horizon::long_horizon_standard` (375 s against its 120 s limit), `deep_research::tests::a_read_timeout_keeps_the_timeout_wording` and `tests::a_plugin_run_advertises_namespaced_tools_only_when_opted_in`. Each asserts on wall-clock time or a 5-second wait that fires under the load of a 1,300-test suite; all three pass in isolation (40.28 s, 1.48 s, 1.01 s). |
+| `cargo test -p eggui-store` | 418 passed; 1 failed (236 s). The failure is `tests::retrieval_p95_stays_within_host_noise_bound_at_five_thousand_memories`, the host-noise p95 guard the Hosting H004 closure record already records as failing at its own baseline; it passes in isolation (6.49 s). |
 
-The full server and store suites were not re-run for M007; the M011/M012 run on 2026-12-10 is the last full-suite record and its load-sensitive failures are named in those closure records.
+The full server and store suites were run for M007 on 2026-12-10. The server's three failures and the store's one are the load-sensitive set the M011 closure record already names; each passes in isolation, so the tree carries no M007 failure.
 
 ## Deviations and interpretations
 
