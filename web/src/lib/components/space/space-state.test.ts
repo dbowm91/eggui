@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 
 vi.mock('../../space-api', async importOriginal => {
   const actual = await importOriginal<typeof import('../../space-api')>();
@@ -20,6 +20,7 @@ vi.mock('../../space-api', async importOriginal => {
 import * as api from '../../space-api';
 import { spaceState, buildPageTree } from '../../space-state.svelte';
 import PageEditor from './PageEditor.svelte';
+import PageTree from './PageTree.svelte';
 import type { PageDetail, PageSummary } from '../../space-api';
 
 const page: PageDetail = {
@@ -82,6 +83,59 @@ describe('Space page state', () => {
 
     expect(api.reorderPage).toHaveBeenCalledWith('first', 'down');
     expect(spaceState.pages.map(item => item.id)).toEqual(['second', 'first']);
+  });
+
+  it('opens the portalled row menu by keyboard and disables moves at the sibling edges', async () => {
+    const first: PageSummary = { ...page, id: 'first', title: 'First' };
+    const second: PageSummary = { ...page, id: 'second', title: 'Second' };
+    spaceState.pages = [first, second];
+    const { getByRole } = render(PageTree, { props: {
+      roots: buildPageTree(spaceState.pages), selectedId: 'first', onSelect: vi.fn()
+    } });
+    const trigger = getByRole('button', { name: 'Actions for First' });
+
+    trigger.focus();
+    await fireEvent.keyDown(trigger, { key: 'ArrowDown', code: 'ArrowDown' });
+    const menu = await screen.findByRole('menu');
+    expect(screen.getByRole('menuitem', { name: 'Move up' }).getAttribute('aria-disabled')).toBe('true');
+    expect(screen.getByRole('menuitem', { name: 'Move down' }).getAttribute('aria-disabled')).not.toBe('true');
+
+    await fireEvent.keyDown(menu, { key: 'Escape', code: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
+  });
+
+  it('keeps Restore in the archived row menu and disables archived reordering', async () => {
+    const archived: PageSummary = { ...page, id: 'archived', title: 'Archived', archived_at_ms: 5 };
+    const onRestore = vi.fn();
+    render(PageTree, { props: {
+      roots: buildPageTree([archived]), selectedId: null, showArchived: true, onSelect: vi.fn(), onRestore
+    } });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Actions for Archived' }));
+    await screen.findByRole('menu');
+    expect(screen.getByRole('menuitem', { name: 'Move up' }).getAttribute('aria-disabled')).toBe('true');
+    expect(screen.getByRole('menuitem', { name: 'Move down' }).getAttribute('aria-disabled')).toBe('true');
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Restore' }));
+    expect(onRestore).toHaveBeenCalledWith('archived');
+  });
+
+  it('calls the reorder API and keeps focus on the moved tree row', async () => {
+    const first: PageSummary = { ...page, id: 'first', title: 'First' };
+    const second: PageSummary = { ...page, id: 'second', title: 'Second' };
+    spaceState.pages = [first, second];
+    vi.mocked(api.reorderPage).mockResolvedValue([second, first]);
+    const props = { selectedId: 'first', onSelect: vi.fn() };
+    const view = render(PageTree, { props: { roots: spaceState.tree, ...props } });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Actions for First' }));
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Move down' }));
+    await waitFor(() => expect(api.reorderPage).toHaveBeenCalledWith('first', 'down'));
+    await waitFor(() => expect(spaceState.pages.map(item => item.id)).toEqual(['second', 'first']));
+    await view.rerender({ roots: spaceState.tree, ...props });
+
+    expect(screen.getAllByRole('treeitem').map(item => item.getAttribute('data-page-id'))).toEqual(['second', 'first']);
+    await waitFor(() => expect(document.activeElement?.getAttribute('data-page-id')).toBe('first'));
   });
 
   it.each([{ ctrlKey: true }, { metaKey: true }])('saves from the editor shortcut', async modifier => {

@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { DropdownMenu } from 'bits-ui';
+  import { MoreHorizontal } from '@lucide/svelte';
+  import { tick } from 'svelte';
   import { spaceState, type PageTreeNode } from '../../space-state.svelte';
 
   let {
@@ -18,6 +21,7 @@
   } = $props();
 
   let treeRoot = $state<HTMLDivElement | null>(null);
+  let openMenuId = $state<string | null>(null);
 
   function expanded(id: string): boolean {
     return spaceState.isExpanded(id);
@@ -30,6 +34,30 @@
   function focusId(id: string) {
     const buttons = Array.from(treeRoot?.querySelectorAll<HTMLButtonElement>('button[role="treeitem"]') ?? []);
     buttons.find(button => button.dataset.pageId === id)?.focus();
+  }
+
+  function focusMenuTrigger(id: string) {
+    const buttons = Array.from(treeRoot?.querySelectorAll<HTMLButtonElement>('[data-page-actions-id]') ?? []);
+    buttons.find(button => button.dataset.pageActionsId === id)?.focus();
+  }
+
+  function menuOpenChange(id: string, open: boolean) {
+    if (open) {
+      openMenuId = id;
+      return;
+    }
+    if (openMenuId !== id) return;
+    openMenuId = null;
+    // DropdownMenu is portalled, so restore focus to the row's trigger after
+    // the closing portal has left the document. A successful move then
+    // restores focus to the moved treeitem instead.
+    void tick().then(() => requestAnimationFrame(() => focusMenuTrigger(id)));
+  }
+
+  async function reorder(id: string, direction: 'up' | 'down') {
+    if (!(await spaceState.reorderPage(id, direction))) return;
+    await tick();
+    requestAnimationFrame(() => focusId(id));
   }
 
   function handleKeydown(event: KeyboardEvent) {
@@ -98,9 +126,31 @@
               <span class="space-tree-archived">Archived</span>
             {/if}
           </button>
-          {#if showArchived && node.page.archived_at_ms !== null && onRestore}
-            <button class="space-tree-restore" type="button" aria-label={'Restore ' + node.page.title} onclick={() => onRestore?.(node.page.id)}>Restore</button>
-          {/if}
+          <DropdownMenu.Root
+            open={openMenuId === node.page.id}
+            onOpenChange={open => menuOpenChange(node.page.id, open)}
+          >
+            <DropdownMenu.Trigger
+              class="space-tree-actions-trigger"
+              type="button"
+              aria-label={'Actions for ' + node.page.title}
+              aria-haspopup="menu"
+              aria-expanded={openMenuId === node.page.id}
+              data-page-actions-id={node.page.id}
+            >
+              <MoreHorizontal size={16} aria-hidden="true" />
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Portal>
+              <DropdownMenu.Content class="menu-content space-tree-menu-content" sideOffset={4} align="end" collisionPadding={10}>
+                <DropdownMenu.Item class="menu-item" disabled={index === 0 || node.page.archived_at_ms !== null} onSelect={() => void reorder(node.page.id, 'up')}>Move up</DropdownMenu.Item>
+                <DropdownMenu.Item class="menu-item" disabled={index === nodes.length - 1 || node.page.archived_at_ms !== null} onSelect={() => void reorder(node.page.id, 'down')}>Move down</DropdownMenu.Item>
+                {#if showArchived && node.page.archived_at_ms !== null && onRestore}
+                  <DropdownMenu.Separator class="menu-separator" />
+                  <DropdownMenu.Item class="menu-item" onSelect={() => onRestore?.(node.page.id)}>Restore</DropdownMenu.Item>
+                {/if}
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
+          </DropdownMenu.Root>
         </div>
         {#if node.children.length && expanded(node.page.id)}
           {@render renderNodes(node.children, level + 1)}
@@ -123,12 +173,18 @@
   .space-tree-list { list-style: none; margin: 0; padding: 0; }
   .space-tree-list[role="group"] { padding-left: 1rem; }
   .space-tree-row { display: flex; align-items: center; gap: .25rem; padding-left: calc(var(--tree-level) * .25rem); }
-  .space-tree-item { display: flex; align-items: center; gap: .45rem; min-width: 0; width: 100%; border: 0; border-radius: .4rem; padding: .42rem .5rem; color: inherit; background: transparent; text-align: left; cursor: pointer; }
+  .space-tree-item { display: flex; flex: 1 1 auto; align-items: center; gap: .45rem; min-width: 0; width: auto; border: 0; border-radius: .4rem; padding: .42rem .5rem; color: inherit; background: transparent; text-align: left; cursor: pointer; }
   .space-tree-item:hover, .space-tree-item[aria-current="page"] { background: var(--surface-hover, rgba(127,127,127,.14)); }
-  .space-tree-item:focus-visible, .space-tree-restore:focus-visible { outline: 2px solid var(--accent, #6c9fff); outline-offset: 1px; }
+  .space-tree-item:focus-visible { outline: 2px solid var(--accent, #6c9fff); outline-offset: 1px; }
+  :global(.space-tree-actions-trigger) { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; border: 1px solid transparent; border-radius: .35rem; color: var(--text-muted, #888); background: transparent; cursor: pointer; }
+  :global(.space-tree-actions-trigger:hover) { color: inherit; background: var(--surface-hover, rgba(127,127,127,.14)); }
+  :global(.space-tree-actions-trigger:focus-visible) { outline: 2px solid var(--accent, #6c9fff); outline-offset: 1px; }
+  :global(.space-tree-menu-content) { min-width: 160px; }
+  /* The phone inline list gets its own reorder control in the parent follow-up. */
+  :global(.space-inline-pages .space-tree-actions-trigger) { display: none; }
+  @media (max-width: 640px) { :global(.space-tree-actions-trigger) { width: 44px; height: 44px; } }
   .space-tree-chevron { flex: 0 0 1rem; text-align: center; color: var(--text-muted, #888); }
   .space-tree-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .space-tree-archived { margin-left: auto; color: var(--text-muted, #888); font-size: .72rem; }
-  .space-tree-restore { border: 0; border-radius: .35rem; padding: .28rem .4rem; color: inherit; background: transparent; cursor: pointer; }
   .space-empty-hint { padding: .75rem; color: var(--text-muted, #888); }
 </style>
