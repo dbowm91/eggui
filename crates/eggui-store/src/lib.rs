@@ -17505,7 +17505,17 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
             migrated = 69;
         }
         if migrated == 69 {
-            transaction.execute_batch(include_str!("../migrations/0070_pages_position.sql"))?;
+            // A restored database may have the column while its version marker is stale.
+            let page_position_exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pages') WHERE name='position')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !page_position_exists {
+                transaction.execute_batch(include_str!("../migrations/0070_pages_position.sql"))?;
+            } else {
+                transaction.pragma_update(None, "user_version", 70)?;
+            }
             migrated = 70;
         }
         if migrated == 70 {

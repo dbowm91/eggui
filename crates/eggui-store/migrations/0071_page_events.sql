@@ -1,4 +1,4 @@
-CREATE TABLE page_events (
+CREATE TABLE IF NOT EXISTS page_events (
   id TEXT PRIMARY KEY,
   page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
   kind TEXT NOT NULL CHECK(kind IN
@@ -10,9 +10,9 @@ CREATE TABLE page_events (
   excerpt TEXT CHECK(excerpt IS NULL OR length(excerpt) <= 200),
   created_at_ms INTEGER NOT NULL
 );
-CREATE INDEX page_events_page ON page_events(page_id, created_at_ms DESC);
+CREATE INDEX IF NOT EXISTS page_events_page ON page_events(page_id, created_at_ms DESC);
 
-CREATE TABLE page_watches (
+CREATE TABLE IF NOT EXISTS page_watches (
   page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
   bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
   enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
@@ -23,9 +23,11 @@ CREATE TABLE page_watches (
 -- Keep the check-run links while bot_wakes is rebuilt. Dropping the parent
 -- applies ON DELETE SET NULL, so restore those links after the replacement is
 -- installed.
+DROP TABLE IF EXISTS temp.m009_bot_check_run_wakes;
 CREATE TEMP TABLE m009_bot_check_run_wakes AS
   SELECT id,wake_id FROM bot_check_runs WHERE wake_id IS NOT NULL;
 
+DROP TABLE IF EXISTS bot_wakes_new;
 CREATE TABLE bot_wakes_new (
     id TEXT PRIMARY KEY,
     bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
@@ -59,11 +61,11 @@ SELECT
 FROM bot_wakes;
 DROP TABLE bot_wakes;
 ALTER TABLE bot_wakes_new RENAME TO bot_wakes;
-CREATE INDEX bot_wakes_due ON bot_wakes(state, scheduled_for_ms);
-CREATE UNIQUE INDEX bot_wakes_one_open ON bot_wakes(bot_id)
+CREATE INDEX IF NOT EXISTS bot_wakes_due ON bot_wakes(state, scheduled_for_ms);
+CREATE UNIQUE INDEX IF NOT EXISTS bot_wakes_one_open ON bot_wakes(bot_id)
     WHERE state IN ('queued','claimed','running');
-CREATE INDEX bot_wakes_bot_created ON bot_wakes(bot_id, created_at_ms);
-CREATE INDEX bot_wakes_lease ON bot_wakes(state, heartbeat_at_ms);
+CREATE INDEX IF NOT EXISTS bot_wakes_bot_created ON bot_wakes(bot_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS bot_wakes_lease ON bot_wakes(state, heartbeat_at_ms);
 UPDATE bot_check_runs
 SET wake_id=(SELECT wake_id FROM m009_bot_check_run_wakes WHERE id=bot_check_runs.id)
 WHERE id IN (SELECT id FROM m009_bot_check_run_wakes);
