@@ -1,0 +1,142 @@
+import type { LibraryAsset } from '../../api';
+import type { PageSummary } from '../../space-api';
+
+export type PageInsertItemId =
+  | 'heading-2'
+  | 'heading-3'
+  | 'checklist'
+  | 'table'
+  | 'code-block'
+  | 'chart'
+  | 'prompt'
+  | 'image-from-library'
+  | 'link-to-page';
+
+export type PageInsertItem = {
+  id: PageInsertItemId;
+  label: string;
+  kind: 'text' | 'image-picker' | 'page-picker';
+};
+
+export const PAGE_INSERT_ITEMS: readonly PageInsertItem[] = [
+  { id: 'heading-2', label: 'Heading 2', kind: 'text' },
+  { id: 'heading-3', label: 'Heading 3', kind: 'text' },
+  { id: 'checklist', label: 'Checklist', kind: 'text' },
+  { id: 'table', label: 'Table', kind: 'text' },
+  { id: 'code-block', label: 'Code block', kind: 'text' },
+  { id: 'chart', label: 'Chart', kind: 'text' },
+  { id: 'prompt', label: 'Prompt', kind: 'text' },
+  { id: 'image-from-library', label: 'Image from Library', kind: 'image-picker' },
+  { id: 'link-to-page', label: 'Link to page', kind: 'page-picker' }
+];
+
+/** The version-1 example from MODEL_UI_SYSTEM_PROMPT in the server. */
+export const CHART_SPEC_TEMPLATE = JSON.stringify({
+  version: 1,
+  type: 'bar',
+  title: 'Revenue by month',
+  data: {
+    values: [
+      { month: 'Jan', revenue: 12 },
+      { month: 'Feb', revenue: 18 }
+    ]
+  },
+  x: { key: 'month' },
+  series: [{ key: 'revenue', name: 'Revenue' }]
+}, null, 2);
+
+const FENCE = String.fromCharCode(96).repeat(3);
+
+/** Keep the field note outside the JSON payload so parseChartSpec stays warning-free. */
+export const CHART_INSERT_TEMPLATE =
+  '<!-- Chart fields to edit: type, title, data.values, x.key, series[].key, series[].name -->\n' +
+  FENCE + 'chart\n' + CHART_SPEC_TEMPLATE + '\n' + FENCE + '\n';
+
+const TEXT_INSERTS: Partial<Record<PageInsertItemId, string>> = {
+  'heading-2': '## Untitled heading\n',
+  'heading-3': '### Untitled subheading\n',
+  checklist: '- [ ] Task 1\n- [ ] Task 2\n- [ ] Task 3\n',
+  table: '| Column 1 | Column 2 |\n| --- | --- |\n|  |  |\n',
+  'code-block': FENCE + 'text\nYour code here\n' + FENCE + '\n',
+  chart: CHART_INSERT_TEMPLATE,
+  prompt: FENCE + 'prompt\nWrite your prompt here.\n' + FENCE + '\n'
+};
+
+export function pageInsertMarkdown(itemId: PageInsertItemId): string | null {
+  return TEXT_INSERTS[itemId] ?? null;
+}
+
+export type PageAssetReference = Pick<LibraryAsset, 'attachment_id' | 'name' | 'media_type'>;
+
+export function pageAssetReference(asset: PageAssetReference): PageAssetReference {
+  return {
+    attachment_id: asset.attachment_id,
+    name: asset.name,
+    media_type: asset.media_type
+  };
+}
+
+function escapeMarkdownLabel(value: string): string {
+  const slash = String.fromCharCode(92);
+  return value
+    .split(slash).join(slash + slash)
+    .split('[').join(slash + '[')
+    .split(']').join(slash + ']')
+    .split(String.fromCharCode(13)).join(' ')
+    .split(String.fromCharCode(10)).join(' ');
+}
+
+export function pageImageMarkdown(asset: Pick<LibraryAsset, 'attachment_id' | 'name'>): string {
+  return '![' + escapeMarkdownLabel(asset.name) + '](/api/v1/attachments/' + encodeURIComponent(asset.attachment_id) + ')\n';
+}
+
+export function pageLinkMarkdown(title: string, id: string): string {
+  return '[' + escapeMarkdownLabel(title) + '](#/space/pages/' + encodeURIComponent(id) + ')\n';
+}
+
+export type PageTextSelection = { start: number; end: number };
+
+export type PageInsertChoice =
+  | { id: Exclude<PageInsertItemId, 'image-from-library' | 'link-to-page'>; markdown: string; selection: PageTextSelection }
+  | { id: 'image-from-library'; markdown: string; selection: PageTextSelection; asset: LibraryAsset; reference: PageAssetReference }
+  | { id: 'link-to-page'; markdown: string; selection: PageTextSelection; page: PageSummary };
+export type PageTextEdit = {
+  value: string;
+  caret: number;
+  selectionStart: number;
+  selectionEnd: number;
+};
+
+function offset(value: string, candidate: number): number {
+  return Math.min(value.length, Math.max(0, Number.isFinite(candidate) ? Math.trunc(candidate) : 0));
+}
+
+export function insertReplacingSelection(
+  value: string,
+  insertedText: string,
+  selectionStart: number,
+  selectionEnd: number
+): PageTextEdit {
+  const first = offset(value, selectionStart);
+  const last = offset(value, selectionEnd);
+  const start = Math.min(first, last);
+  const end = Math.max(first, last);
+  const caret = start + insertedText.length;
+  return {
+    value: value.slice(0, start) + insertedText + value.slice(end),
+    caret,
+    selectionStart: caret,
+    selectionEnd: caret
+  };
+}
+
+export function insertAtCaret(value: string, insertedText: string, caret: number): PageTextEdit {
+  const position = offset(value, caret);
+  return insertReplacingSelection(value, insertedText, position, position);
+}
+
+export function insertAtLineStart(value: string, insertedText: string, caret: number): PageTextEdit {
+  const position = offset(value, caret);
+  const lineStart = value.lastIndexOf('\n', position - 1) + 1;
+  return insertAtCaret(value, insertedText, lineStart);
+}
