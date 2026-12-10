@@ -84,3 +84,40 @@ test('Space page rows reorder by keyboard and keep sibling order after reload', 
   await reloadAndExpectOrder(page, url, ids, initial);
   await page.screenshot({ path: resolve(evidence, 'space-m010-order-1440.png'), fullPage: true });
 });
+
+test('Space M010 offers the same reorder on the phone list and keeps its target size', async ({ page, request }) => {
+  await mkdir(evidence, { recursive: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  const run = Date.now().toString(36) + '-' + Math.random().toString(16).slice(2, 8);
+  const first = await createPage(request, 'M010 phone order A ' + run);
+  const second = await createPage(request, 'M010 phone order B ' + run);
+  const ids = [first.id, second.id];
+  const trackedOrder = (pages: PageSummary[]): string[] => pages.map(item => item.id).filter(id => ids.includes(id));
+
+  await page.goto('/#/space/pages');
+  const list = page.locator('.space-inline-pages');
+  await expect(list).toBeVisible();
+  await expect(list.locator('[role="tree"]')).toBeVisible();
+
+  const trigger = list.getByRole('button', { name: 'Actions for ' + first.title, exact: true });
+  await expect(trigger).toBeVisible();
+  const box = await trigger.boundingBox();
+  expect(box).not.toBeNull();
+  expect(box!.width, 'the phone list row menu target is at least 44 CSS pixels').toBeGreaterThanOrEqual(44);
+  expect(box!.height, 'the phone list row menu target is at least 44 CSS pixels').toBeGreaterThanOrEqual(44);
+
+  const order = page.waitForResponse(response =>
+    response.request().method() === 'POST' && response.url().endsWith('/api/v1/pages/' + encodeURIComponent(first.id) + '/order')
+  );
+  await trigger.click();
+  await page.getByRole('menuitem', { name: 'Move up' }).click();
+  const result = await order;
+  expect(result.status()).toBe(200);
+  expect(trackedOrder(await result.json() as PageSummary[])).toEqual([first.id, second.id]);
+  await expect.poll(() => list.locator('[role="treeitem"]').evaluateAll((items, tracked) =>
+    items.map(item => item.getAttribute('data-page-id')).filter((id): id is string => id !== null && tracked.includes(id)),
+    ids
+  )).toEqual([first.id, second.id]);
+
+  await page.screenshot({ path: resolve(evidence, 'space-m010-order-390.png'), fullPage: true });
+});

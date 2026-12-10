@@ -163,4 +163,20 @@
   .page-prompt-card-text :global(p:last-child) { margin-bottom: 0; }
   .page-ui-explanation { margin: .45rem 0 0; color: var(--text-muted, #888); font-size: .85rem; }
   .page-chart { min-width: 0; }
+  /* The checklist box is a target, so it keeps the house sizes: the 24 px
+     WCAG 2.5.8 minimum on the desktop and the 44 px phone target. */
+  :global(.page-body-text input.page-task-item) {
+    width: 24px;
+    height: 24px;
+    min-width: 24px;
+    margin: 0 .35rem 0 0;
+    vertical-align: middle;
+  }
+  @media (max-width: 639px) {
+    :global(.page-body-text input.page-task-item) {
+      width: 44px;
+      height: 44px;
+      min-width: 44px;
+    }
+  }
 </style>

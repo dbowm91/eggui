@@ -1,5 +1,6 @@
 import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
@@ -65,6 +66,24 @@ test('Space M008 checks a checklist item in the preview and keeps it as a revisi
   expect(await storedBody(request, id)).toBe(checklistBody);
 
   await page.screenshot({ path: resolve(evidence, 'space-m008-checklist-1440.png'), fullPage: true });
+});
+
+test('Space M008 keeps the checklist target large on a phone and passes the accessibility scan', async ({ page, request }) => {
+  await mkdir(evidence, { recursive: true });
+  const id = await seedPage(request, 'M008 checklist phone fixture', checklistBody);
+  await openPage(page, id, 390, 844);
+
+  const toggle = page.locator('input.page-task-item').first();
+  const box = await toggle.boundingBox();
+  expect(box).not.toBeNull();
+  expect(box!.width, 'the phone checklist target is at least 44 CSS pixels').toBeGreaterThanOrEqual(44);
+  expect(box!.height, 'the phone checklist target is at least 44 CSS pixels').toBeGreaterThanOrEqual(44);
+
+  const accessibility = await new AxeBuilder({ page }).include('.space-page').analyze();
+  const violations = accessibility.violations.flatMap(violation => violation.nodes.map(node => ({ id: violation.id, target: node.target, failure: node.failureSummary })));
+  expect(violations, JSON.stringify(violations)).toEqual([]);
+
+  await page.screenshot({ path: resolve(evidence, 'space-m008-checklist-390.png'), fullPage: true });
 });
 
 test('Space M008 keeps the draft when the page moved on under the owner', async ({ page, request }) => {

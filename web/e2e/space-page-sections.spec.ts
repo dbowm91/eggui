@@ -1,5 +1,6 @@
 import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type APIRequestContext } from '@playwright/test';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
@@ -114,4 +115,33 @@ test('Space M005 pointer moves whole sibling sections and Escape cancels a drag'
   await expect(page.getByRole('textbox', { name: 'Markdown editor' })).toHaveValue(moved);
   await expect(alphaHandle).toBeFocused();
   await page.screenshot({ path: resolve(evidence, 'space-m005-moved-1440.png'), fullPage: true });
+});
+
+test('Space M005 passes the accessibility scan at three widths and keeps the handle targets', async ({ page, request }) => {
+  await mkdir(evidence, { recursive: true });
+  const id = await seedPage(request, 'M005 section fixture accessibility', initialBody);
+
+  for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]] as [number, number][]) {
+    await openPage(page, id, width, height);
+
+    const handleBox = await page.getByRole('button', { name: 'Actions for section Alpha' }).boundingBox();
+    expect(handleBox).not.toBeNull();
+    expect(handleBox!.width, 'the section handle is at least 24 CSS pixels at ' + width).toBeGreaterThanOrEqual(24);
+    expect(handleBox!.height, 'the section handle is at least 24 CSS pixels at ' + width).toBeGreaterThanOrEqual(24);
+    if (width <= 639) {
+      expect(handleBox!.width, 'the phone section handle is at least 44 CSS pixels').toBeGreaterThanOrEqual(44);
+      expect(handleBox!.height, 'the phone section handle is at least 44 CSS pixels').toBeGreaterThanOrEqual(44);
+    }
+
+    const accessibility = await new AxeBuilder({ page }).include('.space-page').analyze();
+    const violations = accessibility.violations.flatMap(violation => violation.nodes.map(node => ({ id: violation.id, target: node.target, failure: node.failureSummary })));
+    expect(violations, 'no accessibility violation at ' + width + 'px: ' + JSON.stringify(violations)).toEqual([]);
+
+    if (width === 1440) {
+      await page.screenshot({ path: resolve(evidence, 'space-m005-accessibility-1440.png'), fullPage: true });
+    }
+    if (width === 390) {
+      await page.screenshot({ path: resolve(evidence, 'space-m005-accessibility-390.png'), fullPage: true });
+    }
+  }
 });
