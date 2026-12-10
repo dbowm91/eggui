@@ -2061,9 +2061,11 @@ mod tests {
             .values()
             .filter(|entries| entries.iter().any(|entry| entry.is_merged()))
             .count();
-        assert_eq!(merged_entries, 37);
+        // Space M008 added `page_check_item`, the eighth action of the page
+        // wire, so the merged count is one higher than the snapshot above.
+        assert_eq!(merged_entries, 38);
         assert_eq!(merged_wires, 8);
-        assert_eq!(merged_entries - merged_wires, 29);
+        assert_eq!(merged_entries - merged_wires, 30);
     }
 
     #[test]
