@@ -49,7 +49,7 @@ PRAGMA user_version = <next>;
 
 ### 5.2 The list query and the client
 
-The list orders by `position DESC, updated_at_ms DESC, id` - position first, recency only as a tie-break for rows that share a value. The client stops re-sorting by time and preserves the server order (`space-state.svelte.ts:55-59` becomes a stable tree build over the returned order). A separate `?sort=recent` view keeps the old order for an explicit recent list.
+The list orders by `position DESC, updated_at_ms DESC, id` - position first, recency only as a tie-break for rows that share a value. The client stops re-sorting by time and preserves the server order (`space-state.svelte.ts:55-59` becomes a stable tree build over the returned order). The separate `?sort=recent` view was **not shipped**: the owner decided on 2026-12-10 to record the descoping rather than build the view, so recency is available through search, whose SQL orders by `position DESC, updated_at_ms DESC, id` (`crates/eggui-store/src/lib.rs:13608-13620`).
 
 ### 5.3 Create and reorder
 
@@ -67,7 +67,7 @@ Each tree row gains a small menu (portalled, the Chat M015 precedent) with Move 
 
 **C - The client.** Stop re-sorting, build the tree over the returned order, the row menu, focus restoration, the phone list.
 
-**D - Recency view.** `?sort=recent` on the pages list, if the owner wants it kept; otherwise the plan records that recency is available through search only.
+**D - Recency view.** The `?sort=recent` view was **not shipped**. The owner decided on 2026-12-10 to record the descoping rather than build it, so recency is available through search only.
 
 **E - Evidence and docs.** Browser gate, the architecture note, the roadmap.
 
@@ -94,7 +94,7 @@ npx playwright test space-phone-order.spec.ts space-reading-order.spec.ts --repo
 
 ## 11. Docs
 
-`architecture/space.md`: sibling order is explicit; a write never reorders; recency is a view. The roadmap records the milestone.
+`architecture/space.md`: sibling order is explicit; a write never reorders. The recency view was not shipped, so nothing documents one. The roadmap records the milestone.
 
 ## 12. Acceptance
 

@@ -95,9 +95,9 @@ The `page_check_item` tool action takes `{ page_id, expected_revision, item_text
 
 ## Page events and bot participation (M009)
 
-Every page interaction a bot can care about appends a bounded `page_events` row in the same transaction as the change: a checked or unchecked item, a page write, and a proposal decision. The excerpt is a structural fact - the item text, the revision note, the proposal title - and no body text enters an event. A failed write leaves no event.
+Every page interaction a bot can care about appends a bounded `page_events` row in the same transaction as the change: a checked or unchecked item, a page write, and a proposal decision. The excerpt is a structural fact - the item text for a toggle, the revision note or the page title for a write, the proposal title for a decision - and no body text enters an event. A failed write leaves no event.
 
-`page_watches` records which bots watch which page. After the transaction commits, the server enqueues one wake per enabled watch with the trigger `page_event` and a reason of the form "Page <title> revision <n>: <actor> <verb> <excerpt>". A second event for the same bot and page updates the open wake's reason instead of stacking a row. Dispatch is capped at 24 wakes per bot per local day and at one wake per bot and page per five minutes.
+`page_watches` records which bots watch which page. After the transaction commits, the server enqueues one wake per enabled watch with the trigger `page_event` and a reason of the form "Page <title> revision <n>: <actor> <verb> <excerpt>". A second event for the same bot and page updates the open wake's reason instead of stacking a row. A reason that reaches the 2,000-character cap reserves room for the newest event's marker, so a coalesced wake always names the event it is about. Dispatch is capped at 24 wakes per bot per local day and at one wake per bot and page per five minutes.
 
 A watched bot that cannot run - inactive, paused, out of budget or without a model binding - produces one notification naming the page and the event, and no wake. The one-per-event guarantee comes from the notification lookup on `dedupe_key` with a NULL task id, not from the unique index, which is NULL-distinct.
 

@@ -1,6 +1,8 @@
 # Space M011 - Page event content and dispatch corrections
 
-Status: **ready** (2026-12-10), planning only; nothing here is implemented. No schema, no migration, no new route, no new tool and no ADR. Repository baseline `5fb90a6`, schema 71, portable format 13. Preserve all unrelated owner work.
+Status: **closed** (2026-12-10) - no schema, no migration, no new route, no new tool and no ADR, on top of [M009](009-page-events-and-bot-participation.md) and [M010](010-page-tree-order-and-recency.md), both closed, so the hard dependency held. The four defects of the 2026-12-10 audit are fixed: a page write stores a structural excerpt and never body text, a create checks that its source run exists, a coalesced wake reason always names the newest event, and the three bare store sentences are typed codes the server maps. Evidence and deviations: [closure record](../../closure/space/011-status.md).
+
+Repository baseline: `5fb90a6`, schema 71, portable format 13. Preserve all unrelated owner work.
 
 Corrective to: [Space M009 - Page events and bot participation](009-page-events-and-bot-participation.md) and [Space M010 - Page tree order and recency](010-page-tree-order-and-recency.md).
 Origin: the 2026-12-10 audit of the M005-M010 line, findings F1, F2, F3 and F4.
@@ -89,12 +91,12 @@ Four defects in the M009 page-event line, all in the store and the dispatcher.
 ### Code
 
 - `crates/eggui-store/src/lib.rs`:
-  - The create and update event writes stop passing body text. The create path passes the page title. The update path passes the revision note when the write has one and the page title otherwise; a write with neither stores no excerpt. A note is an author-supplied field that the M009 rule already allows, and it is bounded to 200 characters like any excerpt; the correction removes the automatic copy of the body, not the author's own words.
+  - The create and update event writes stop passing body text. The create path passes the page title. The update path passes the revision note when the write has one and the page title otherwise. A note is an author-supplied field that the M009 rule already allows, and it is bounded to 200 characters like any excerpt; the correction removes the automatic copy of the body, not the author's own words.
   - `create_page_with_attribution` checks that the source run exists, exactly as the update path does (`:13766-13775`), and returns `page_run_not_found`.
   - `merge_page_event_reason` reserves room for the newest marker: the visible reason is trimmed so the newest marker always fits inside `MAX_BOT_WAKE_REASON_CHARS`, and the newest marker is appended before the older ones. A coalesced wake then names the newest event.
   - The three bare sentences become `page_error` codes with a message. The throttle code keeps the literal `page_event_throttled` so the dispatcher's existing match keeps working on the day of the change.
 - `crates/eggui-server/src/main.rs`:
-  - `page_store_error_response` maps the page codes the store can produce on these paths: the run codes to `404`, the throttle to `409`, the missing-marker code to `400`, the no-longer-watched code to `409`.
+  - `page_store_error_response` maps the page codes the store can produce on these paths: the missing-run code to `404`, the missing-run-required code to `400`, the throttle to `409`, the missing-marker code to `400`, the no-longer-watched code to `409`.
 - `crates/eggui-server/src/bots/wakes.rs`:
   - The throttle arm matches the typed code instead of a substring.
 

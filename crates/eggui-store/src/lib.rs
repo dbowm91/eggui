@@ -150,6 +150,12 @@ impl std::fmt::Display for StoreError {
         f.write_str(&self.0)
     }
 }
+
+/// The code of a typed store error, when the message carries one. A typed
+/// error is `code: message`, so a caller maps the code and not the wording.
+pub fn store_error_code(message: &str) -> Option<&str> {
+    message.split_once(": ").map(|(code, _)| code)
+}
 impl std::error::Error for StoreError {}
 impl From<rusqlite::Error> for StoreError {
     fn from(_: rusqlite::Error) -> Self {
@@ -6871,7 +6877,12 @@ impl Store {
                 page_event_marker_ids(&reason)
                     .last()
                     .cloned()
-                    .ok_or_else(|| StoreError("A page-event wake needs an event marker.".into()))?,
+                    .ok_or_else(|| {
+                        page_error(
+                            "page_event_marker_missing",
+                            "A page-event wake needs an event marker.",
+                        )
+                    })?,
             )
         } else {
             None
@@ -6902,7 +6913,7 @@ impl Store {
                     )
                     .optional()?;
                 let Some((page_id, kind)) = details else {
-                    return Err(StoreError("That page event is no longer watched.".into()));
+                    return Err(page_error("page_event_not_watched", "That page event is no longer watched."));
                 };
                 let marker = page_event_wake_marker(event_id);
                 let already_sent = transaction
@@ -7040,7 +7051,7 @@ impl Store {
             }
             if let Some((_, page_id, _)) = page_event.as_ref() {
                 if has_recent_page_event_wake(&transaction, &bot_id, page_id, scheduled_for_ms)? {
-                    return Err(StoreError("page_event_throttled".into()));
+                    return Err(page_error("page_event_throttled", "The page event is throttled."));
                 }
                 if page_event_wakes_today(&transaction, &bot_id, day_start_ms, day_end_ms)? >= 24 {
                     return Err(StoreError(BOT_WAKE_LIMIT.into()));
@@ -13124,9 +13135,12 @@ fn merge_page_event_reason(
     addition: &str,
 ) -> Result<String, StoreError> {
     let addition_ids = page_event_marker_ids(addition);
-    let new_event_id = addition_ids
-        .last()
-        .ok_or_else(|| StoreError("A page-event wake needs an event marker.".into()))?;
+    let new_event_id = addition_ids.last().ok_or_else(|| {
+        page_error(
+            "page_event_marker_missing",
+            "A page-event wake needs an event marker.",
+        )
+    })?;
     let (new_page_id, new_kind): (String, String) = transaction.query_row(
         "SELECT page_id,kind FROM page_events WHERE id=?1",
         [new_event_id],
@@ -13156,19 +13170,25 @@ fn merge_page_event_reason(
         None if existing_ids.is_empty() => merge_wake_reason(&existing_visible, &addition_visible),
         None => merge_wake_reason(&existing_visible, &addition_visible),
     };
-    let mut ids = existing_ids;
-    if !ids.iter().any(|id| id == new_event_id) {
-        ids.push(new_event_id.clone());
-    }
-    let mut reason = visible;
-    for id in ids {
-        let marker = page_event_wake_marker(&id);
-        if reason.chars().count() + marker.chars().count() + 1 > MAX_BOT_WAKE_REASON_CHARS {
+    // The newest event must always be named, so its marker is reserved
+    // before the older ones are placed. A reason resolves to its last marker,
+    // so the newest marker stays last.
+    let newest_marker = page_event_wake_marker(new_event_id);
+    let older_budget = MAX_BOT_WAKE_REASON_CHARS.saturating_sub(newest_marker.chars().count() + 1);
+    let mut reason: String = visible.chars().take(older_budget).collect();
+    for id in &existing_ids {
+        if id == new_event_id {
+            continue;
+        }
+        let marker = page_event_wake_marker(id);
+        if reason.chars().count() + marker.chars().count() + 1 > older_budget {
             continue;
         }
         reason.push(' ');
         reason.push_str(&marker);
     }
+    reason.push(' ');
+    reason.push_str(&newest_marker);
     Ok(reason.chars().take(MAX_BOT_WAKE_REASON_CHARS).collect())
 }
 
@@ -13482,6 +13502,19 @@ impl Store {
         self.call(move |connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // An agent or bot revision names a run. The run must exist: the
+            // insert below would otherwise fail on the foreign key, and a raw
+            // SQLite error cannot be mapped to a page error by the server.
+            if let Some(run_id) = source_run_id.as_deref() {
+                let run_exists: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1)",
+                    [run_id],
+                    |row| row.get(0),
+                )?;
+                if !run_exists {
+                    return Err(page_error("page_run_not_found", "Source run was not found."));
+                }
+            }
             let count: i64 = transaction.query_row(
                 "SELECT count(*) FROM pages WHERE archived_at_ms IS NULL",
                 [],
@@ -13517,7 +13550,7 @@ impl Store {
                 &transaction, &id, 1, &title, &body_md, &author_kind, author_id.as_deref(), None, now, source_run_id.as_deref(),
             )?;
             insert_page_event(
-                &transaction, &id, "page_written", 1, &author_kind, source_run_id.as_deref(), None, Some(&body_md), now,
+                &transaction, &id, "page_written", 1, &author_kind, source_run_id.as_deref(), None, Some(&title), now,
             )?;
             let page = page_by_id(&transaction, &id)?
                 .ok_or_else(|| page_error("page_not_found", "Created page was not found."))?;
@@ -13793,6 +13826,13 @@ impl Store {
                 "UPDATE pages SET title=?2,body_md=?3,revision=?4,updated_at_ms=?5 WHERE id=?1 AND revision=?6",
                 params![id, next_title, next_body, next_revision, now, expected_revision],
             )?;
+            // The event carries a bounded structural fact, never page body
+            // text: the revision note when the write has one, otherwise the
+            // page title.
+            let event_excerpt = note
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or(next_title.as_str());
             insert_page_event(
                 &transaction,
                 &id,
@@ -13801,7 +13841,7 @@ impl Store {
                 &author_kind,
                 source_run_id.as_deref(),
                 None,
-                Some(&next_body),
+                Some(event_excerpt),
                 now,
             )?;
             prune_page_revisions(&transaction, &id)?;
@@ -40016,6 +40056,298 @@ mod page_event_store_tests {
             })
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn page_write_events_carry_a_structural_excerpt_and_never_body_text() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("page-event-excerpt.sqlite3"))
+            .await
+            .unwrap();
+        store
+            .create_page(
+                "excerpt-page".into(),
+                None,
+                "Excerpt page".into(),
+                "SECRET-BODY-TEXT alpha".into(),
+            )
+            .await
+            .unwrap();
+        let events = page_event_rows(&store, "excerpt-page").await;
+        let created = events.last().unwrap();
+        assert_eq!(created.excerpt.as_deref(), Some("Excerpt page"));
+        assert!(
+            !created
+                .excerpt
+                .as_deref()
+                .unwrap_or_default()
+                .contains("SECRET-BODY-TEXT")
+        );
+
+        // A write with a note stores the note, not the body.
+        store
+            .update_page_with_attribution(
+                "excerpt-page".into(),
+                1,
+                None,
+                Some("SECRET-BODY-TEXT beta".into()),
+                "owner".into(),
+                None,
+                None,
+                Some("Replaced the first line".into()),
+            )
+            .await
+            .unwrap();
+        let events = page_event_rows(&store, "excerpt-page").await;
+        let updated = events.last().unwrap();
+        assert_eq!(updated.excerpt.as_deref(), Some("Replaced the first line"));
+        assert!(
+            !updated
+                .excerpt
+                .as_deref()
+                .unwrap_or_default()
+                .contains("SECRET-BODY-TEXT")
+        );
+
+        // A write with no note stores the page title.
+        store
+            .update_page_with_attribution(
+                "excerpt-page".into(),
+                2,
+                None,
+                Some("SECRET-BODY-TEXT gamma".into()),
+                "owner".into(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let events = page_event_rows(&store, "excerpt-page").await;
+        let updated = events.last().unwrap();
+        assert_eq!(updated.excerpt.as_deref(), Some("Excerpt page"));
+        assert!(
+            !updated
+                .excerpt
+                .as_deref()
+                .unwrap_or_default()
+                .contains("SECRET-BODY-TEXT")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_page_create_with_a_missing_source_run_is_refused_and_writes_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("page-event-missing-run.sqlite3"))
+            .await
+            .unwrap();
+        let refused = store
+            .create_page_with_attribution(
+                "missing-run-page".into(),
+                None,
+                "Missing run page".into(),
+                "body".into(),
+                "agent".into(),
+                None,
+                Some("run-that-does-not-exist".into()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(store_error_code(&refused.0), Some("page_run_not_found"));
+        assert!(
+            store
+                .get_page("missing-run-page".into())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(page_event_rows(&store, "missing-run-page").await.len(), 0);
+        let revisions: i64 = store
+            .call({
+                let page_id = "missing-run-page".to_owned();
+                move |connection| {
+                    Ok(connection.query_row(
+                        "SELECT count(*) FROM page_revisions WHERE page_id=?1",
+                        [&page_id],
+                        |row| row.get(0),
+                    )?)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(revisions, 0, "no revision row is written");
+    }
+
+    #[tokio::test]
+    async fn a_coalesced_page_event_reason_always_names_the_newest_event() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("page-event-marker.sqlite3"))
+            .await
+            .unwrap();
+        let bot = store.create_bot(Some("Watcher".into())).await.unwrap();
+        let page = store
+            .create_page(
+                "marker-page".into(),
+                None,
+                "Marker page".into(),
+                "body".into(),
+            )
+            .await
+            .unwrap();
+        store
+            .set_page_watch(page.id.clone(), bot.id.clone(), true)
+            .await
+            .unwrap();
+        let now = now_ms();
+        let day_start = now - 12 * 60 * 60 * 1000;
+        let day_end = now + 12 * 60 * 60 * 1000;
+        let events = page_event_rows(&store, &page.id).await;
+        let first_event = events.last().unwrap().clone();
+
+        // A reason that is already at the cap: the newest marker must still
+        // survive the merge.
+        let padding =
+            MAX_BOT_WAKE_REASON_CHARS - page_event_wake_marker(&first_event.id).chars().count();
+        let padded = format!(
+            "{}{}",
+            "A".repeat(padding),
+            page_event_wake_marker(&first_event.id)
+        );
+        let wake = store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                "page_event".into(),
+                padded,
+                now,
+                day_start,
+                day_end,
+            )
+            .await
+            .unwrap();
+        assert_eq!(wake.reason.chars().count(), MAX_BOT_WAKE_REASON_CHARS);
+
+        let _ = write_page(&store, &page.id, page.revision, "body two").await;
+        let events = page_event_rows(&store, &page.id).await;
+        let second_event = events.last().unwrap().clone();
+        let merged = store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                "page_event".into(),
+                page_event_wake_reason(&second_event, "Marker page"),
+                now,
+                day_start,
+                day_end,
+            )
+            .await
+            .unwrap();
+        assert_eq!(merged.id, wake.id, "the open wake absorbs the event");
+        assert!(merged.reason.chars().count() <= MAX_BOT_WAKE_REASON_CHARS);
+        assert!(
+            merged
+                .reason
+                .contains(&page_event_wake_marker(&second_event.id))
+        );
+        let markers = page_event_marker_ids(&merged.reason);
+        assert_eq!(
+            markers.last().map(String::as_str),
+            Some(second_event.id.as_str()),
+            "the reason resolves to the newest event"
+        );
+    }
+
+    #[tokio::test]
+    async fn page_event_failures_carry_typed_codes() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("page-event-codes.sqlite3"))
+            .await
+            .unwrap();
+        let bot = store.create_bot(Some("Watcher".into())).await.unwrap();
+        let page = store
+            .create_page(
+                "coded-page".into(),
+                None,
+                "Coded page".into(),
+                "body".into(),
+            )
+            .await
+            .unwrap();
+        store
+            .set_page_watch(page.id.clone(), bot.id.clone(), true)
+            .await
+            .unwrap();
+        let now = now_ms();
+        let day_start = now - 12 * 60 * 60 * 1000;
+        let day_end = now + 12 * 60 * 60 * 1000;
+        let events = page_event_rows(&store, &page.id).await;
+        let event = events.last().unwrap().clone();
+
+        // A reason with no marker is refused with the typed code.
+        let refused = store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                "page_event".into(),
+                "Page Coded page revision 1: owner wrote".into(),
+                now,
+                day_start,
+                day_end,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            store_error_code(&refused.0),
+            Some("page_event_marker_missing")
+        );
+
+        // An archived page is no longer watched.
+        store.archive_page(page.id.clone()).await.unwrap();
+        let refused = store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                "page_event".into(),
+                page_event_wake_reason(&event, "Coded page"),
+                now,
+                day_start,
+                day_end,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(store_error_code(&refused.0), Some("page_event_not_watched"));
+        store.restore_page(page.id.clone()).await.unwrap();
+
+        // A second event inside the five-minute window is throttled.
+        let wake = store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                "page_event".into(),
+                page_event_wake_reason(&event, "Coded page"),
+                now,
+                day_start,
+                day_end,
+            )
+            .await
+            .unwrap();
+        close_and_backdate_wake(&store, &wake.id, now).await;
+        let current = store
+            .get_page(page.id.clone())
+            .await
+            .unwrap()
+            .expect("the page is still there");
+        let _ = write_page(&store, &page.id, current.revision, "body two").await;
+        let events = page_event_rows(&store, &page.id).await;
+        let second_event = events.last().unwrap().clone();
+        let refused = store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                "page_event".into(),
+                page_event_wake_reason(&second_event, "Coded page"),
+                now + 1,
+                day_start,
+                day_end,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(store_error_code(&refused.0), Some("page_event_throttled"));
+        assert!(refused.0.contains("page_event_throttled"));
     }
 
     #[tokio::test]

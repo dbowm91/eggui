@@ -4,7 +4,7 @@ Status: **closed** (2026-12-10) - no schema, no migration, no export change, on 
 
 Repository baseline: `ade97d4`, schema 69, portable format 13. Do not stage, rewrite or revert unrelated owner work.
 
-Source roadmap: [space-roadmap](../../subsystems/space-roadmap.md). Refs: [ADR-0040](../../adrs/ADR-0040-space-pages-and-the-library-home.md) decisions 2, 3 and 6, the parity review finding F2 and increment 3. This plan's own decision - a checklist item is Markdown task-list syntax, a toggle is a line-addressed and revision-checked write guarded by the item text, and no `page_tasks` table is added - is written down in [ADR-0044](../../adrs/ADR-0044-bot-page-authorship-and-page-events.md) decision 6 as a record of this choice. ADR-0044 is **proposed**, authorizes Space M009 only, and nothing in this plan depends on its acceptance.
+Source roadmap: [space-roadmap](../../subsystems/space-roadmap.md). Refs: [ADR-0040](../../adrs/ADR-0040-space-pages-and-the-library-home.md) decisions 2, 3 and 6, the parity review finding F2 and increment 3. This plan's own decision - a checklist item is Markdown task-list syntax, a toggle is a line-addressed and revision-checked write guarded by the item text, and no `page_tasks` table is added - is written down in [ADR-0044](../../adrs/ADR-0044-bot-page-authorship-and-page-events.md) decision 6 as a record of this choice. ADR-0044 was **accepted** on 2026-12-09 by owner direction, authorizes Space M009 only, and nothing in this plan depends on its acceptance.
 
 Primary class: capability (document interaction).
 

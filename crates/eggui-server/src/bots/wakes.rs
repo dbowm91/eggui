@@ -179,7 +179,8 @@ pub(crate) async fn dispatch_page_events(state: &AppState) {
                 )
                 .await;
             }
-            Err(error) if error.0.contains("page_event_throttled") => {}
+            Err(error)
+                if eggui_store::store_error_code(&error.0) == Some("page_event_throttled") => {}
             Err(error) => tracing::warn!(
                 bot_id = %candidate.bot_id,
                 event_id = %candidate.event.id,

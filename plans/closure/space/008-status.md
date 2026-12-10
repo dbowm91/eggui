@@ -20,7 +20,7 @@ M008 adds Markdown task-list checkboxes to the page preview and a guarded toggle
 | Owner toggle | `PATCH /api/v1/pages/{id}/checklist` is registered at `crates/eggui-server/src/main.rs:1720` and handled by `patch_page_checklist` (`main.rs:6233`). The store write is `set_page_task_item_state` (`crates/eggui-store/src/lib.rs:13817`). |
 | Tool and provenance | `page_check_item` is the `check_item` action on the `page` wire (`crates/eggui-server/src/tools/catalog.rs:889-902`). Owner and agent revisions carry the item note; `PageDetails` renders notes and author badges (`web/src/lib/components/space/PageDetails.svelte:162-168`). |
 | Client and target size | `PageEditor` handles the checkbox event and restores the prior state if the request is refused (`web/src/lib/components/space/PageEditor.svelte:136-156`). The dirty flag disables checklist controls (`PageEditor.svelte:697`; `PageBody.svelte:62`). The checkbox is 24 px on desktop and 44 px on phone (`PageBody.svelte:166-179`). |
-| Migration impact | None. The `page_task_items` table predates M008. M008 adds no column, table, migration, or schema-version change, as recorded in the plan’s migration section (`plans/implementation/space/008-living-checklists.md:90-92`). |
+| Migration impact | None. `page_task_items` is a function that parses a page’s task items out of its Markdown body (`crates/eggui-store/src/lib.rs:12923`), not a table, and it predates M008. M008 adds no column, table, migration, or schema-version change, as recorded in the plan’s migration section (`plans/implementation/space/008-living-checklists.md:83-86`). |
 
 ## Requirements-to-evidence matrix
 

@@ -1,6 +1,8 @@
 # Space M012 - Closure record and roadmap truth for the M005-M010 line
 
-Status: **ready** (2026-12-10), planning only; nothing here is implemented. Documentation only: no schema, no migration, no code, no server change, no route, no tool and no test. Repository baseline `5fb90a6`, schema 71, portable format 13. Preserve all unrelated owner work.
+Status: **closed** (2026-12-10) - documentation only: no schema, no migration, no code, no server change, no route, no tool and no test. The three statements that were not true of the tree are corrected: the M008 closure record names `page_task_items` as the function it is and cites the plan's migration section, the M008 plan records ADR-0044 as accepted, and the M010 plan, the Space roadmap and the registry record that the `?sort=recent` view was not shipped. The owner decided on 2026-12-10 to record the descoping and not to build the view. Evidence and deviations: [closure record](../../closure/space/012-status.md).
+
+Repository baseline: `5fb90a6`, schema 71, portable format 13. Preserve all unrelated owner work.
 
 Corrective to: [Space M008 - Living checklists](008-living-checklists.md) and [Space M010 - Page tree order and recency](010-page-tree-order-and-recency.md).
 Origin: the 2026-12-10 audit of the M005-M010 line, findings F5, F6 and F7.

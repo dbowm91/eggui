@@ -5665,16 +5665,20 @@ async fn page_store_error_response(
         | "page_cycle"
         | "page_limit"
         | "page_archived_parent"
-        | "page_parent_conflict" => StatusCode::CONFLICT,
+        | "page_parent_conflict"
+        | "page_event_not_watched"
+        | "page_event_throttled" => StatusCode::CONFLICT,
         "page_invalid" | "page_order_invalid" | "invalid_page_filter" => StatusCode::BAD_REQUEST,
         "checklist_invalid" | "checklist_line_moved" => StatusCode::BAD_REQUEST,
+        "page_run_required" | "page_event_marker_missing" => StatusCode::BAD_REQUEST,
         "page_body_too_large" | "page_export_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
         "page_not_found"
         | "page_asset_not_found"
         | "page_revision_not_found"
         | "page_source_not_found"
         | "page_proposal_not_found"
-        | "page_bot_not_found" => StatusCode::NOT_FOUND,
+        | "page_bot_not_found"
+        | "page_run_not_found" => StatusCode::NOT_FOUND,
         "page_source_invalid" | "page_source_not_approved" | "page_proposal_invalid" => {
             StatusCode::BAD_REQUEST
         }
@@ -30478,6 +30482,28 @@ Body text.
             "Page parent changed; reload before reordering."
         );
         assert!(conflict.get("current_revision").is_none());
+    }
+
+    #[tokio::test]
+    async fn page_store_errors_carry_a_typed_code_and_a_mapped_status() {
+        let (_directory, state) = test_state().await;
+        for (code, status) in [
+            ("page_run_not_found", StatusCode::NOT_FOUND),
+            ("page_run_required", StatusCode::BAD_REQUEST),
+            ("page_event_marker_missing", StatusCode::BAD_REQUEST),
+            ("page_event_not_watched", StatusCode::CONFLICT),
+            ("page_event_throttled", StatusCode::CONFLICT),
+        ] {
+            let response = page_store_error_response(
+                &state,
+                "",
+                eggui_store::StoreError(format!("{code}: a page error.")),
+            )
+            .await;
+            assert_eq!(response.status(), status, "code {code}");
+            let body = response_json(response).await;
+            assert_eq!(body["code"], code);
+        }
     }
 
     #[tokio::test]

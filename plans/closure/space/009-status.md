@@ -11,6 +11,8 @@ Status: **closed** (2026-12-10). Recommendation: **closed**.
 
 M009 adds page events and per-bot page watches, dispatches watched events through the existing bot wake queue, and attributes bot page revisions to the bot. Schema version is 71. The owner watch controls passed the Chromium browser gate. The server and store tests cover event writes, dispatch limits, bot attribution, unavailable-bot notification dedupe, archive pause/restore, and migration. The browser gate does not exercise an end-to-end bot wake.
 
+**Corrective pass.** A 2026-12-10 audit of the M005-M010 line found four defects in this milestone's code: a page write stored the first 200 characters of the page body as the event excerpt and the wake reason quoted it back, which the excerpt rule above forbids; a page create did not check that its source run exists; a coalesced wake reason could drop the newest event's marker at the 2,000-character cap; and three store errors carried a bare sentence instead of a code. The verdict above stands; [Space M011](../../implementation/space/011-page-event-content-and-dispatch-corrections.md) is the corrective and carries its own [closure record](011-status.md).
+
 ## What changed
 
 | Area | Change |
@@ -66,6 +68,8 @@ Results supplied from the parent run on 2026-12-10:
 | `cargo test -p eggui-store` | 414 passed; 1 failed (230 s). The failure is `tests::retrieval_p95_stays_within_host_noise_bound_at_five_thousand_memories`, the host-noise p95 guard the Hosting H004 closure record already records as failing at its own baseline; it passes in isolation (6.28 s). |
 
 ## Deviations and interpretations
+
+- The excerpt rule in this record held for the toggle and the proposal paths and did not hold for a page write, which stored body text until [Space M011](../../implementation/space/011-page-event-content-and-dispatch-corrections.md) changed it. The M009 verdict is unchanged; the defect and its corrective are recorded above and in that plan's closure record.
 
 - The browser gate covers the owner Notify bots panel and saved watch state. Bot page writes and the unbound-bot notification path are evidenced by Rust tests, not by a browser run.
 - The bot surface enables `page_read`, but the named bot-attribution test invokes check and append only; no full bot wake reading a page is shown by this evidence set.
