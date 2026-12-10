@@ -365,6 +365,45 @@ export async function updatePage(id: string, input: UpdatePageInput): Promise<Pa
   }));
 }
 
+export type PageChecklistToggleInput = {
+  expected_revision: number;
+  line: number;
+  checked: boolean;
+  expect_text: string;
+};
+
+/**
+ * Space M008: check or uncheck one checklist item.
+ *
+ * The write is line addressed and revision checked: a stale revision throws
+ * the 409 conflict shape and a moved line throws 400 checklist_line_moved.
+ */
+export async function togglePageChecklist(id: string, input: PageChecklistToggleInput): Promise<Page> {
+  return pageValue(await request<Page | { page: Page }>(pagePath(id) + '/checklist', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input)
+  }));
+}
+
+/**
+ * Space M010: move a page one slot up or down among its siblings.
+ *
+ * The server swaps the positions in one transaction and returns the new
+ * sibling order, so the client never has to recompute it.
+ */
+export async function reorderPage(id: string, direction: 'up' | 'down'): Promise<PageSummary[]> {
+  const result = await request<PageSummary[] | { pages?: PageSummary[]; items?: PageSummary[] }>(
+    pagePath(id) + '/order',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ direction })
+    }
+  );
+  return pageRows(result);
+}
+
 export async function archivePage(id: string): Promise<void> {
   await request(pagePath(id) + '/archive', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
 }
