@@ -79,7 +79,7 @@ pub use portable::{
 };
 pub use work_items::OwnerWorkItemRow;
 
-pub const SCHEMA_VERSION: i64 = 69;
+pub const SCHEMA_VERSION: i64 = 70;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -2585,6 +2585,72 @@ pub struct ExportBundle {
 pub enum ImportMode {
     Merge,
     Replace,
+}
+
+fn assign_imported_page_positions(
+    transaction: &Transaction<'_>,
+    pages: &[PortablePage],
+    page_map: &HashMap<String, String>,
+) -> Result<(), StoreError> {
+    if pages.is_empty() {
+        return Ok(());
+    }
+
+    let mut siblings: HashMap<Option<String>, Vec<(i64, String, String)>> = HashMap::new();
+    for page in pages {
+        let id = page_map
+            .get(&page.id)
+            .cloned()
+            .ok_or_else(|| StoreError("Imported page is missing its ID map entry.".into()))?;
+        let parent_id = page
+            .parent_id
+            .as_ref()
+            .map(|parent_id| {
+                page_map.get(parent_id).cloned().ok_or_else(|| {
+                    StoreError("Imported page parent is missing its ID map entry.".into())
+                })
+            })
+            .transpose()?;
+        // Exclude imported rows while finding the existing sibling range.
+        transaction.execute("UPDATE pages SET position=-1 WHERE id=?1", [&id])?;
+        siblings
+            .entry(parent_id)
+            .or_default()
+            .push((page.created_at_ms, page.id.clone(), id));
+    }
+
+    for (parent_id, pages) in &mut siblings {
+        // Source IDs keep ties stable even if local ID conflicts are remapped.
+        // Lowest positions are oldest-first; position DESC displays newest-first.
+        // The ascending sort hands the later slot the higher position, so a tie
+        // on created_at puts the smaller source id first, the same direction
+        // the 0070 backfill uses.
+        pages.sort_by(
+            |(left_time, left_source_id, _), (right_time, right_source_id, _)| {
+                left_time
+                    .cmp(right_time)
+                    .then_with(|| right_source_id.cmp(left_source_id))
+            },
+        );
+        let max_existing_position: i64 = transaction.query_row(
+            "SELECT COALESCE(MAX(position), -1) FROM pages WHERE COALESCE(parent_id,'')=COALESCE(?1,'') AND position>=0",
+            [parent_id.as_deref()],
+            |row| row.get(0),
+        )?;
+        for (offset, (_, _, id)) in pages.iter().enumerate() {
+            let position = max_existing_position
+                .checked_add(1)
+                .and_then(|base| base.checked_add(i64::try_from(offset).ok()?))
+                .ok_or_else(|| {
+                    StoreError("Imported page positions exceed the supported range.".into())
+                })?;
+            transaction.execute(
+                "UPDATE pages SET position=?2 WHERE id=?1",
+                params![id, position],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -11031,6 +11097,7 @@ impl Store {
                     &page_map,
                     &mut preview,
                 )?;
+                assign_imported_page_positions(&transaction, &data.pages, &page_map)?;
             }
             for snapshot in &data.widget_snapshots {
                 let Some(message_id) = message_map.get(&snapshot.message_id) else {
@@ -12692,6 +12759,81 @@ fn check_page_revision(page: &Page, expected: i64) -> Result<(), StoreError> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageTaskItem {
+    /// Zero-based source line index into the page body.
+    pub line: usize,
+    /// Text after the checkbox marker, trimmed.
+    pub text: String,
+    pub checked: bool,
+    marker_start: usize,
+}
+
+struct ParsedPageTaskItem<'a> {
+    marker_start: usize,
+    text: &'a str,
+    checked: bool,
+}
+
+// Outside fenced code: optional spaces/tabs, a '-' or '*' list marker, one or
+// more spaces/tabs, then [ ], [x] or [X]. Text may follow the closing bracket
+// immediately and is trimmed.
+fn parse_page_task_item_line(line: &str) -> Option<ParsedPageTaskItem<'_>> {
+    let bytes = line.as_bytes();
+    let mut cursor = line.len() - line.trim_start_matches([' ', '\t']).len();
+    if !matches!(bytes.get(cursor), Some(b'-' | b'*')) {
+        return None;
+    }
+    cursor += 1;
+    let separator_start = cursor;
+    while matches!(bytes.get(cursor), Some(b' ' | b'\t')) {
+        cursor += 1;
+    }
+    if cursor == separator_start {
+        return None;
+    }
+    let marker = bytes.get(cursor..cursor + 3)?;
+    let checked = match marker {
+        b"[ ]" => false,
+        b"[x]" | b"[X]" => true,
+        _ => return None,
+    };
+    let marker_start = cursor;
+    let text = line[cursor + 3..].trim();
+    Some(ParsedPageTaskItem {
+        marker_start,
+        text,
+        checked,
+    })
+}
+
+/// Returns task items using the page checklist grammar. Line indices are zero-based.
+pub fn page_task_items(body_md: &str) -> Vec<PageTaskItem> {
+    let mut items = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    for (line_number, line) in body_md.lines().enumerate() {
+        if let Some((marker, opening_length)) = fence {
+            if code_fence_close(line, marker, opening_length) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some((marker, opening_length, _)) = code_fence_open(line) {
+            fence = Some((marker, opening_length));
+            continue;
+        }
+        if let Some(item) = parse_page_task_item_line(line) {
+            items.push(PageTaskItem {
+                line: line_number,
+                text: item.text.to_owned(),
+                checked: item.checked,
+                marker_start: item.marker_start,
+            });
+        }
+    }
+    items
+}
+
 fn row_page(row: &rusqlite::Row<'_>) -> rusqlite::Result<Page> {
     Ok(Page {
         id: row.get(0)?,
@@ -12913,10 +13055,15 @@ impl Store {
                     return Err(page_error("page_depth_exceeded", "Page depth cannot exceed five."));
                 }
             }
+            let position: i64 = transaction.query_row(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM pages WHERE COALESCE(parent_id,'')=COALESCE(?1,'')",
+                [&parent_id],
+                |row| row.get(0),
+            )?;
             let now = now_ms();
             transaction.execute(
-                "INSERT INTO pages(id,parent_id,title,body_md,revision,created_at_ms,updated_at_ms,archived_at_ms) VALUES(?1,?2,?3,?4,1,?5,?5,NULL)",
-                params![id, parent_id, title, body_md, now],
+                "INSERT INTO pages(id,parent_id,title,body_md,revision,created_at_ms,updated_at_ms,archived_at_ms,position) VALUES(?1,?2,?3,?4,1,?5,?5,NULL,?6)",
+                params![id, parent_id, title, body_md, now, position],
             )?;
             insert_page_revision(&transaction, &id, 1, &title, &body_md, "owner", None, None, now)?;
             let page = page_by_id(&transaction, &id)?
@@ -12970,7 +13117,7 @@ impl Store {
                 "SELECT id,parent_id,title,revision,created_at_ms,updated_at_ms,archived_at_ms FROM pages \
                  WHERE (?1=0 OR (?1=1 AND parent_id IS NULL) OR (?1=2 AND parent_id=?2)) \
                    AND (?3 IS NULL OR (archived_at_ms IS NOT NULL)=?3) \
-                 ORDER BY updated_at_ms DESC,id LIMIT ?4 OFFSET ?5",
+                 ORDER BY position DESC,updated_at_ms DESC,id LIMIT ?4 OFFSET ?5",
             )?;
             let rows = statement.query_map(
                 params![parent_mode, parent_id, archived, limit, offset],
@@ -13011,13 +13158,81 @@ impl Store {
                  WHERE (?1=0 OR (?1=1 AND parent_id IS NULL) OR (?1=2 AND parent_id=?2)) \
                    AND (?3 IS NULL OR (archived_at_ms IS NOT NULL)=?3) \
                    AND (instr(lower(title),lower(?4))>0 OR instr(lower(body_md),lower(?4))>0) \
-                 ORDER BY updated_at_ms DESC,id LIMIT ?5 OFFSET ?6",
+                 ORDER BY position DESC,updated_at_ms DESC,id LIMIT ?5 OFFSET ?6",
             )?;
             let rows = statement.query_map(
                 params![parent_mode, parent_id, archived, query, limit, offset],
                 row_page_summary,
             )?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
+    pub async fn reorder_page(
+        &self,
+        id: String,
+        direction: String,
+        expected_parent_id: Option<String>,
+    ) -> Result<Vec<PageSummary>, StoreError> {
+        if !matches!(direction.as_str(), "up" | "down") {
+            return Err(page_error(
+                "page_order_invalid",
+                "Direction must be up or down.",
+            ));
+        }
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let page = page_by_id(&transaction, &id)?
+                .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
+            if page.archived_at_ms.is_some() {
+                return Err(page_error(
+                    "page_archived",
+                    "An archived page cannot be reordered.",
+                ));
+            }
+            if page.parent_id != expected_parent_id {
+                return Err(page_error(
+                    "page_parent_conflict",
+                    "Page parent changed; reload before reordering.",
+                ));
+            }
+            let siblings = {
+                let mut statement = transaction.prepare(
+                    "SELECT id,position FROM pages WHERE COALESCE(parent_id,'')=COALESCE(?1,'') AND archived_at_ms IS NULL ORDER BY position DESC,updated_at_ms DESC,id",
+                )?;
+                let rows = statement.query_map([page.parent_id.as_deref()], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            let index = siblings
+                .iter()
+                .position(|(sibling_id, _)| sibling_id == &id)
+                .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
+            let adjacent_index = match direction.as_str() {
+                "up" => index.checked_sub(1),
+                "down" if index + 1 < siblings.len() => Some(index + 1),
+                _ => None,
+            };
+            if let Some(adjacent_index) = adjacent_index {
+                let (adjacent_id, adjacent_position) = &siblings[adjacent_index];
+                let (_, position) = &siblings[index];
+                transaction.execute(
+                    "UPDATE pages SET position=CASE id WHEN ?1 THEN ?3 WHEN ?2 THEN ?4 END WHERE id IN (?1,?2)",
+                    params![id, adjacent_id, adjacent_position, position],
+                )?;
+            }
+            let ordered = {
+                let mut statement = transaction.prepare(
+                    "SELECT id,parent_id,title,revision,created_at_ms,updated_at_ms,archived_at_ms FROM pages WHERE COALESCE(parent_id,'')=COALESCE(?1,'') AND archived_at_ms IS NULL ORDER BY position DESC,updated_at_ms DESC,id",
+                )?;
+                let rows = statement.query_map([page.parent_id.as_deref()], row_page_summary)?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            transaction.commit()?;
+            Ok(ordered)
         })
         .await
     }
@@ -13134,6 +13349,114 @@ impl Store {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_page_task_item_state(
+        &self,
+        id: String,
+        expected_revision: i64,
+        line: usize,
+        checked: bool,
+        expect_text: String,
+        author_kind: String,
+        author_id: Option<String>,
+        source_run_id: Option<String>,
+    ) -> Result<Page, StoreError> {
+        if expect_text.chars().count() > 200 {
+            return Err(page_error(
+                "checklist_invalid",
+                "Checklist item text exceeds 200 characters.",
+            ));
+        }
+        if !matches!(author_kind.as_str(), "owner" | "agent" | "bot" | "import") {
+            return Err(page_error(
+                "page_author_invalid",
+                "Invalid revision author kind.",
+            ));
+        }
+        if author_kind == "agent" && source_run_id.is_none() {
+            return Err(page_error(
+                "page_run_required",
+                "Agent revisions require a source run.",
+            ));
+        }
+        if author_kind != "agent" && source_run_id.is_some() {
+            return Err(page_error(
+                "page_author_invalid",
+                "Only agent revisions may have a source run.",
+            ));
+        }
+        let note = format!(
+            "{}: {}",
+            if checked { "Checked" } else { "Unchecked" },
+            expect_text
+        );
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let page = page_by_id(&transaction, &id)?
+                .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
+            check_page_revision(&page, expected_revision)?;
+            if let Some(run_id) = source_run_id.as_deref() {
+                let run_exists: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1)",
+                    [run_id],
+                    |row| row.get(0),
+                )?;
+                if !run_exists {
+                    return Err(page_error("page_run_not_found", "Source run was not found."));
+                }
+            }
+            let item = page_task_items(&page.body_md)
+                .into_iter()
+                .find(|item| item.line == line)
+                .filter(|item| item.text == expect_text)
+                .ok_or_else(|| {
+                    page_error(
+                        "checklist_line_moved",
+                        "The addressed line is no longer the expected checklist item.",
+                    )
+                })?;
+            if item.checked == checked {
+                transaction.commit()?;
+                return Ok(page);
+            }
+            let line_start = page
+                .body_md
+                .split_inclusive('\n')
+                .take(line)
+                .map(str::len)
+                .sum::<usize>();
+            let mut next_body = page.body_md.clone();
+            let marker_start = line_start + item.marker_start;
+            next_body.replace_range(marker_start..marker_start + 3, if checked { "[x]" } else { "[ ]" });
+            validate_page_body(&next_body)?;
+            let next_revision = page.revision + 1;
+            let now = now_ms();
+            insert_page_revision_with_run(
+                &transaction,
+                &id,
+                next_revision,
+                &page.title,
+                &next_body,
+                &author_kind,
+                author_id.as_deref(),
+                Some(&note),
+                now,
+                source_run_id.as_deref(),
+            )?;
+            transaction.execute(
+                "UPDATE pages SET body_md=?2,revision=?3,updated_at_ms=?4 WHERE id=?1 AND revision=?5",
+                params![id, next_body, next_revision, now, expected_revision],
+            )?;
+            prune_page_revisions(&transaction, &id)?;
+            let updated = page_by_id(&transaction, &id)?
+                .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
+            transaction.commit()?;
+            Ok(updated)
+        })
+        .await
+    }
+
     pub async fn move_page(
         &self,
         id: String,
@@ -13170,6 +13493,11 @@ impl Store {
             if parent_depth + subtree_height > PAGE_MAX_DEPTH as i64 {
                 return Err(page_error("page_depth_exceeded", "Page depth cannot exceed five."));
             }
+            let position: i64 = transaction.query_row(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM pages WHERE COALESCE(parent_id,'')=COALESCE(?1,'') AND id<>?2",
+                params![new_parent_id, id],
+                |row| row.get(0),
+            )?;
             let next_revision = page.revision + 1;
             let now = now_ms();
             insert_page_revision(
@@ -13184,8 +13512,8 @@ impl Store {
                 now,
             )?;
             transaction.execute(
-                "UPDATE pages SET parent_id=?2,revision=?3,updated_at_ms=?4 WHERE id=?1 AND revision=?5",
-                params![id, new_parent_id, next_revision, now, expected_revision],
+                "UPDATE pages SET parent_id=?2,position=?3,revision=?4,updated_at_ms=?5 WHERE id=?1 AND revision=?6",
+                params![id, new_parent_id, position, next_revision, now, expected_revision],
             )?;
             prune_page_revisions(&transaction, &id)?;
             let moved = page_by_id(&transaction, &id)?
@@ -16665,6 +16993,10 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
             transaction
                 .execute_batch(include_str!("../migrations/0069_global_provider_usage.sql"))?;
             migrated = 69;
+        }
+        if migrated == 69 {
+            transaction.execute_batch(include_str!("../migrations/0070_pages_position.sql"))?;
+            migrated = 70;
         }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
@@ -39125,5 +39457,633 @@ mod memory_eligibility_tests {
         let manager = store.list_memories(MemoryQuery::default()).await.unwrap();
         assert!(manager.iter().all(|item| item.status == "active"));
         assert_eq!(manager.len(), 4, "nothing was deleted or superseded");
+    }
+}
+
+#[cfg(test)]
+mod page_order_tests {
+    use super::*;
+
+    fn root_filter() -> PageFilter {
+        PageFilter {
+            parent_id: Some(None),
+            archived: Some(false),
+            ..PageFilter::default()
+        }
+    }
+
+    async fn add_page(store: &Store, id: &str, parent_id: Option<&str>) -> Page {
+        store
+            .create_page(
+                id.to_owned(),
+                parent_id.map(str::to_owned),
+                format!("Page {id}"),
+                "fixture-token".into(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn root_ids(store: &Store) -> Vec<String> {
+        store
+            .list_pages(root_filter())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|page| page.id)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn schema_69_page_position_migration_preserves_rows_and_backfills_creation_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pages-schema-69.sqlite3");
+        let store = Store::open(&path).await.unwrap();
+        for id in ["a", "b", "c", "d", "z"] {
+            add_page(&store, id, None).await;
+        }
+        store
+            .call(|connection| {
+                for (id, created_at_ms, updated_at_ms) in [
+                    ("a", 1_000_i64, 1_000_i64),
+                    ("b", 2_000, 9_000),
+                    ("c", 3_000, 3_000),
+                    ("d", 3_000, 3_000),
+                    ("z", 4_000, 4_000),
+                ] {
+                    connection.execute(
+                        "UPDATE pages SET created_at_ms=?2,updated_at_ms=?3 WHERE id=?1",
+                        params![id, created_at_ms, updated_at_ms],
+                    )?;
+                }
+                // Reconstruct the schema-69 shape; position is the sole M010 column.
+                connection.execute_batch(
+                    "ALTER TABLE pages DROP COLUMN position; PRAGMA user_version=69;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(store);
+
+        // Opening this schema-69 database runs the production 0070 migration.
+        let migrated = Store::open(&path).await.unwrap();
+        let expected_order = vec![
+            "z".to_owned(),
+            "c".to_owned(),
+            "d".to_owned(),
+            "b".to_owned(),
+            "a".to_owned(),
+        ];
+        assert_eq!(root_ids(&migrated).await, expected_order);
+        let search_order = migrated
+            .search_pages("fixture-token".into(), root_filter())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|page| page.id)
+            .collect::<Vec<_>>();
+        assert_eq!(search_order, expected_order);
+
+        let (positions, row_count, revision_count, duplicate_positions, foreign_key_violations, version) = migrated
+            .call(|connection| {
+                let positions = {
+                    let mut statement = connection.prepare(
+                        "SELECT id,position FROM pages WHERE parent_id IS NULL ORDER BY position DESC,updated_at_ms DESC,id",
+                    )?;
+                    statement
+                        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                let row_count = connection.query_row("SELECT count(*) FROM pages", [], |row| row.get::<_, i64>(0))?;
+                let revision_count = connection.query_row("SELECT count(*) FROM page_revisions", [], |row| row.get::<_, i64>(0))?;
+                let duplicate_positions = connection.query_row(
+                    "SELECT count(*) FROM (SELECT COALESCE(parent_id,'') AS parent_key,position FROM pages GROUP BY parent_key,position HAVING count(*)>1)",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                let foreign_key_violations = connection.query_row(
+                    "SELECT count(*) FROM pragma_foreign_key_check",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                let version = connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+                Ok((positions, row_count, revision_count, duplicate_positions, foreign_key_violations, version))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            positions,
+            vec![
+                ("z".into(), 4),
+                ("c".into(), 3),
+                ("d".into(), 2),
+                ("b".into(), 1),
+                ("a".into(), 0),
+            ]
+        );
+        assert_eq!(row_count, 5, "all schema-69 pages survived");
+        assert_eq!(revision_count, 5, "all page revisions survived");
+        assert_eq!(duplicate_positions, 0, "sibling positions are unique");
+        assert_eq!(foreign_key_violations, 0, "foreign_key_check is clean");
+        assert_eq!(version, 70);
+        let edited = migrated.get_page("b".into()).await.unwrap().unwrap();
+        assert_eq!(edited.created_at_ms, 2_000);
+        assert_eq!(edited.updated_at_ms, 9_000);
+        assert_eq!(
+            positions[3].0, "b",
+            "editing does not affect its creation slot"
+        );
+        assert_eq!(
+            positions[0].1, 4,
+            "the newest-created sibling has the highest position"
+        );
+    }
+
+    #[tokio::test]
+    async fn page_create_stays_at_top_and_content_write_keeps_the_sibling_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("pages.sqlite3"))
+            .await
+            .unwrap();
+        add_page(&store, "older", None).await;
+        add_page(&store, "middle", None).await;
+        add_page(&store, "newest", None).await;
+        let original = vec!["newest".to_owned(), "middle".to_owned(), "older".to_owned()];
+        assert_eq!(root_ids(&store).await, original);
+
+        store
+            .update_page(
+                "older".into(),
+                1,
+                None,
+                Some("fixture-token updated after creation".into()),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(root_ids(&store).await, original);
+
+        add_page(&store, "created-later", None).await;
+        assert_eq!(
+            root_ids(&store).await,
+            vec![
+                "created-later".to_owned(),
+                "newest".to_owned(),
+                "middle".to_owned(),
+                "older".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn page_reorder_swaps_neighbors_noops_at_edges_and_refuses_archived_or_changed_parent() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("pages.sqlite3"))
+            .await
+            .unwrap();
+        for id in ["a", "b", "c", "d"] {
+            add_page(&store, id, None).await;
+        }
+        let original = vec![
+            "d".to_owned(),
+            "c".to_owned(),
+            "b".to_owned(),
+            "a".to_owned(),
+        ];
+        assert_eq!(root_ids(&store).await, original);
+
+        let moved_up = store
+            .reorder_page("b".into(), "up".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            moved_up.into_iter().map(|page| page.id).collect::<Vec<_>>(),
+            vec![
+                "d".to_owned(),
+                "b".to_owned(),
+                "c".to_owned(),
+                "a".to_owned()
+            ]
+        );
+        let moved_down = store
+            .reorder_page("b".into(), "down".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            moved_down
+                .into_iter()
+                .map(|page| page.id)
+                .collect::<Vec<_>>(),
+            original
+        );
+        assert_eq!(
+            store
+                .reorder_page("d".into(), "up".into(), None)
+                .await
+                .unwrap()
+                .iter()
+                .map(|page| page.id.clone())
+                .collect::<Vec<_>>(),
+            original,
+            "the top edge is a no-op"
+        );
+        assert_eq!(
+            store
+                .reorder_page("a".into(), "down".into(), None)
+                .await
+                .unwrap()
+                .iter()
+                .map(|page| page.id.clone())
+                .collect::<Vec<_>>(),
+            original,
+            "the bottom edge is a no-op"
+        );
+        store.archive_page("c".into()).await.unwrap();
+        let archived = store
+            .reorder_page("c".into(), "up".into(), None)
+            .await
+            .unwrap_err();
+        assert!(archived.0.starts_with("page_archived:"));
+        let changed_parent = store
+            .reorder_page("b".into(), "up".into(), Some("different-parent".into()))
+            .await
+            .unwrap_err();
+        assert!(changed_parent.0.starts_with("page_parent_conflict:"));
+        let invalid_direction = store
+            .reorder_page("b".into(), "sideways".into(), None)
+            .await
+            .unwrap_err();
+        assert!(invalid_direction.0.starts_with("page_order_invalid:"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_page_reorders_serialize_as_complete_swaps() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pages-concurrent.sqlite3");
+        let first_store = Store::open(&path).await.unwrap();
+        let second_store = Store::open(&path).await.unwrap();
+        for id in ["a", "b", "c", "d"] {
+            add_page(&first_store, id, None).await;
+        }
+
+        let first = first_store.reorder_page("c".into(), "up".into(), None);
+        let second = second_store.reorder_page("b".into(), "up".into(), None);
+        let (first, second) = tokio::join!(first, second);
+        first.unwrap();
+        second.unwrap();
+
+        let order = root_ids(&first_store).await;
+        assert!(
+            order == vec!["c", "b", "d", "a"] || order == vec!["d", "c", "b", "a"],
+            "serialized order was {order:?}"
+        );
+        let positions = first_store
+            .call(|connection| {
+                let mut statement = connection.prepare(
+                    "SELECT position FROM pages WHERE parent_id IS NULL AND archived_at_ms IS NULL",
+                )?;
+                Ok(statement
+                    .query_map([], |row| row.get::<_, i64>(0))?
+                    .collect::<Result<Vec<_>, _>>()?)
+            })
+            .await
+            .unwrap();
+        let distinct = positions.iter().copied().collect::<HashSet<_>>();
+        assert_eq!(
+            distinct.len(),
+            positions.len(),
+            "no partial or duplicate positions"
+        );
+    }
+
+    #[tokio::test]
+    async fn imported_page_positions_follow_creation_order_within_each_parent() {
+        let source_directory = tempfile::tempdir().unwrap();
+        let source = Store::open(source_directory.path().join("source.sqlite3"))
+            .await
+            .unwrap();
+        add_page(&source, "parent", None).await;
+        add_page(&source, "newest", None).await;
+        add_page(&source, "tie-a", None).await;
+        add_page(&source, "tie-b", None).await;
+        add_page(&source, "oldest", None).await;
+        add_page(&source, "child-newest", Some("parent")).await;
+        add_page(&source, "child-oldest", Some("parent")).await;
+        source
+            .call(|connection| {
+                for (id, created_at_ms, updated_at_ms) in [
+                    ("oldest", 10_i64, 90_i64),
+                    ("parent", 20, 80),
+                    ("tie-a", 30, 70),
+                    ("tie-b", 30, 60),
+                    ("newest", 50, 50),
+                    ("child-oldest", 60, 40),
+                    ("child-newest", 70, 30),
+                ] {
+                    connection.execute(
+                        "UPDATE pages SET created_at_ms=?2,updated_at_ms=?3 WHERE id=?1",
+                        params![id, created_at_ms, updated_at_ms],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let bundle = source.export_bundle().await.unwrap();
+        assert_eq!(bundle.format_version, 12);
+
+        let target_directory = tempfile::tempdir().unwrap();
+        let target = Store::open(target_directory.path().join("target.sqlite3"))
+            .await
+            .unwrap();
+        add_page(&target, "tie-a", None).await;
+        target
+            .import_bundle(bundle, ImportMode::Merge, false)
+            .await
+            .unwrap();
+
+        let root_pages = target.list_pages(root_filter()).await.unwrap();
+        let root_titles = root_pages
+            .iter()
+            .map(|page| page.title.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            root_titles,
+            vec![
+                "Page newest",
+                "Page tie-a",
+                "Page tie-b",
+                "Page parent",
+                "Page oldest",
+                "Page tie-a",
+            ]
+        );
+        assert_eq!(root_pages.last().unwrap().id, "tie-a");
+        let children = target
+            .list_pages(PageFilter {
+                parent_id: Some(Some("parent".into())),
+                archived: Some(false),
+                ..PageFilter::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|page| page.id)
+            .collect::<Vec<_>>();
+        assert_eq!(children, vec!["child-newest", "child-oldest"]);
+        let duplicate_positions = target
+            .call(|connection| {
+                Ok(connection.query_row(
+                    "SELECT count(*) FROM (SELECT COALESCE(parent_id,'') AS parent_key,position FROM pages WHERE archived_at_ms IS NULL GROUP BY parent_key,position HAVING count(*)>1)",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(duplicate_positions, 0);
+    }
+}
+
+#[cfg(test)]
+mod page_checklist_tests {
+    use super::*;
+
+    async fn new_store() -> (tempfile::TempDir, Store) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("pages.sqlite3"))
+            .await
+            .unwrap();
+        (directory, store)
+    }
+
+    async fn create_page(store: &Store, body: &str) -> Page {
+        store
+            .create_page(
+                "checklist-page".into(),
+                None,
+                "Checklist title".into(),
+                body.into(),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn task_item_write_changes_only_the_marker_and_records_one_owner_revision() {
+        let (_directory, store) = new_store().await;
+        let page = create_page(
+            &store,
+            "# Tasks
+  - [ ]  Write report  
+keep me
+",
+        )
+        .await;
+        let updated = store
+            .set_page_task_item_state(
+                page.id.clone(),
+                page.revision,
+                1,
+                true,
+                "Write report".into(),
+                "owner".into(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.title, "Checklist title");
+        assert_eq!(
+            updated.body_md,
+            "# Tasks
+  - [x]  Write report  
+keep me
+"
+        );
+        assert_eq!(updated.revision, page.revision + 1);
+        let revisions = store.list_page_revisions(page.id, 50).await.unwrap();
+        assert_eq!(revisions.len(), 2, "one write adds exactly one revision");
+        assert_eq!(revisions[0].note.as_deref(), Some("Checked: Write report"));
+        assert_eq!(revisions[0].author_kind, "owner");
+    }
+
+    #[tokio::test]
+    async fn stale_revision_uses_the_page_conflict_error_without_body_text() {
+        let (_directory, store) = new_store().await;
+        let page = create_page(
+            &store,
+            "- [ ] Write report
+",
+        )
+        .await;
+        store
+            .update_page(
+                page.id.clone(),
+                page.revision,
+                None,
+                Some(
+                    "- [ ] Current report
+"
+                    .into(),
+                ),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let error = store
+            .set_page_task_item_state(
+                page.id,
+                1,
+                0,
+                true,
+                "Write report".into(),
+                "owner".into(),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.0.starts_with("page_revision_conflict:"));
+        assert!(!error.0.contains("Current report"));
+    }
+
+    #[tokio::test]
+    async fn moved_text_and_non_task_lines_are_refused() {
+        let (_directory, store) = new_store().await;
+        let page = create_page(
+            &store,
+            "- [ ] Old wording
+plain text
+",
+        )
+        .await;
+        store
+            .update_page(
+                page.id.clone(),
+                page.revision,
+                None,
+                Some(
+                    "- [ ] New wording
+plain text
+"
+                    .into(),
+                ),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let moved = store
+            .set_page_task_item_state(
+                page.id.clone(),
+                2,
+                0,
+                true,
+                "Old wording".into(),
+                "owner".into(),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(moved.0.starts_with("checklist_line_moved:"));
+        let not_task = store
+            .set_page_task_item_state(
+                page.id,
+                2,
+                1,
+                true,
+                "plain text".into(),
+                "owner".into(),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(not_task.0.starts_with("checklist_line_moved:"));
+    }
+
+    #[tokio::test]
+    async fn already_requested_state_is_idempotent_and_duplicate_text_is_reportable() {
+        let (_directory, store) = new_store().await;
+        let page = create_page(
+            &store,
+            "- [X] Repeat
+* [ ] Repeat
+",
+        )
+        .await;
+        assert_eq!(
+            page_task_items(&page.body_md)
+                .iter()
+                .filter(|item| item.text == "Repeat")
+                .count(),
+            2,
+            "duplicate task text is intentionally observable as ambiguous"
+        );
+        let unchanged = store
+            .set_page_task_item_state(
+                page.id.clone(),
+                page.revision,
+                0,
+                true,
+                "Repeat".into(),
+                "owner".into(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(unchanged.revision, page.revision);
+        assert_eq!(
+            store.list_page_revisions(page.id, 50).await.unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn overlong_item_text_is_rejected_and_parser_accepts_no_space_after_bracket() {
+        let (_directory, store) = new_store().await;
+        let page = create_page(
+            &store, "- [ ]x
+",
+        )
+        .await;
+        let items = page_task_items(&page.body_md);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, "x");
+        let error = store
+            .set_page_task_item_state(
+                page.id,
+                1,
+                0,
+                true,
+                "x".repeat(201),
+                "owner".into(),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.0.starts_with("checklist_invalid:"));
+    }
+
+    #[test]
+    fn task_items_inside_fenced_code_are_not_checklist_items() {
+        let items = page_task_items(
+            "- [ ] outside
+\x60\x60\x60md
+- [ ] inside
+\x60\x60\x60
+* [x] done
+",
+        );
+        assert_eq!(items.len(), 2);
+        assert_eq!((items[0].line, items[0].text.as_str()), (0, "outside"));
+        assert_eq!((items[1].line, items[1].text.as_str()), (4, "done"));
     }
 }

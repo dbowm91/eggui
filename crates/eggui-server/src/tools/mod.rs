@@ -488,6 +488,7 @@ mod tests {
                 "page_append",
                 "page_replace_section",
                 "page_attach",
+                "page_check_item",
                 "write_document",
                 "edit_document",
                 "build_software",

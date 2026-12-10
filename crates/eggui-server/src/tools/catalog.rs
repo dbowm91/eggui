@@ -873,6 +873,25 @@ pub const CATALOG: &[ToolSpec] = &[
         core_on: SurfaceMask::NONE,
     },
     ToolSpec {
+        id: "page_check_item",
+        wire: "page",
+        action: Some("check_item"),
+        name: "Check a page checklist item",
+        description: "Check or uncheck exactly one checklist item on a page by its exact item text. An ambiguous text is refused and names the match count.",
+        category: ToolCategory::Documents,
+        capability: CapabilityClass::Write,
+        surfaces: SurfaceMask::CHAT,
+        default_enabled: true,
+        requirements: &[Requirement::OwnerChat],
+        managed_by: None,
+        family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::None,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
+    },
+    ToolSpec {
         id: "write_document",
         wire: "write_document",
         action: None,
@@ -2004,6 +2023,7 @@ mod tests {
                 ("page", "page_append"),
                 ("page", "page_replace_section"),
                 ("page", "page_attach"),
+                ("page", "page_check_item"),
                 ("page", "page_propose_revision"),
             ];
             let surfaces = entries[0].surfaces;

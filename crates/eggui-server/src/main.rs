@@ -1716,6 +1716,8 @@ fn app(state: AppState) -> Router {
         )
         .route("/api/v1/pages", get(list_pages).post(create_page))
         .route("/api/v1/pages/{id}", get(get_page).patch(patch_page))
+        .route("/api/v1/pages/{id}/order", post(reorder_page))
+        .route("/api/v1/pages/{id}/checklist", patch(patch_page_checklist))
         .route(
             "/api/v1/pages/{id}/sources",
             get(list_page_sources).post(add_page_source),
@@ -4709,6 +4711,138 @@ async fn handle_page_tool_call(
                 Err(error) => page_tool_store_failure(state, run, call, page_id, error).await,
             }
         }
+        "page_check_item" => {
+            let (Some(page_id), Some(item_text), Some(checked)) = (
+                arguments.get("page_id").and_then(serde_json::Value::as_str),
+                arguments
+                    .get("item_text")
+                    .and_then(serde_json::Value::as_str),
+                arguments
+                    .get("checked")
+                    .and_then(serde_json::Value::as_bool),
+            ) else {
+                return page_tool_failure(
+                    state,
+                    run,
+                    call,
+                    "argument_invalid",
+                    "page_id, item_text, and checked are required.",
+                )
+                .await;
+            };
+            let Some(expected_revision) = arguments
+                .get("expected_revision")
+                .and_then(serde_json::Value::as_i64)
+                .filter(|value| *value > 0)
+            else {
+                return page_tool_failure(
+                    state,
+                    run,
+                    call,
+                    "argument_invalid",
+                    "expected_revision must be a positive integer.",
+                )
+                .await;
+            };
+            let item_text = item_text.trim();
+            if item_text.is_empty() || item_text.chars().count() > 200 {
+                return page_tool_failure(
+                    state,
+                    run,
+                    call,
+                    "argument_invalid",
+                    "item_text must be 1 to 200 characters.",
+                )
+                .await;
+            }
+            let page = match state.store.get_page(page_id.to_owned()).await {
+                Ok(Some(page)) => page,
+                Ok(None) => {
+                    return page_tool_failure(
+                        state,
+                        run,
+                        call,
+                        "page_not_found",
+                        "Page was not found.",
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    return page_tool_store_failure(state, run, call, page_id, error).await;
+                }
+            };
+            // Space M008: the item text is the only handle a checklist item has
+            // across revisions, so a text that matches more than one item is
+            // refused with its count instead of guessing which one was meant.
+            let matches: Vec<eggui_store::PageTaskItem> =
+                eggui_store::page_task_items(&page.body_md)
+                    .into_iter()
+                    .filter(|item| item.text == item_text)
+                    .collect();
+            if matches.is_empty() {
+                return page_tool_failure(
+                    state,
+                    run,
+                    call,
+                    "checklist_item_not_found",
+                    "No checklist item on this page has that exact text.",
+                )
+                .await;
+            }
+            if matches.len() > 1 {
+                let payload = serde_json::json!({
+                    "untrusted": true,
+                    "tool": call.name,
+                    "error": "checklist_item_ambiguous",
+                    "code": "checklist_item_ambiguous",
+                    "message": format!(
+                        "That text matches {} checklist items on this page.",
+                        matches.len()
+                    ),
+                    "current_revision": page.revision,
+                    "match_count": matches.len(),
+                    "instruction": "Use item text that matches exactly one checklist item."
+                });
+                return page_tool_result(state, run, call, payload, "checklist_item_ambiguous")
+                    .await;
+            }
+            match state
+                .store
+                .set_page_task_item_state(
+                    page_id.to_owned(),
+                    expected_revision,
+                    matches[0].line,
+                    checked,
+                    item_text.to_owned(),
+                    "agent".into(),
+                    None,
+                    Some(run.id.clone()),
+                )
+                .await
+            {
+                Ok(page) => {
+                    let payload = serde_json::json!({
+                        "untrusted": true,
+                        "page_id": page.id,
+                        "revision": page.revision,
+                        "item_text": item_text,
+                        "checked": checked,
+                        "note": format!(
+                            "{}: {}",
+                            if checked { "Checked" } else { "Unchecked" },
+                            item_text
+                        )
+                    });
+                    let summary = format!(
+                        "checklist item {} at revision {}",
+                        if checked { "checked" } else { "unchecked" },
+                        page.revision
+                    );
+                    page_tool_result(state, run, call, payload, &summary).await
+                }
+                Err(error) => page_tool_store_failure(state, run, call, page_id, error).await,
+            }
+        }
         "page_replace_section" => {
             let (Some(page_id), Some(heading), Some(replacement)) = (
                 arguments.get("page_id").and_then(serde_json::Value::as_str),
@@ -5514,10 +5648,13 @@ async fn page_store_error_response(
             .into_response();
     }
     let status = match code {
-        "page_depth_exceeded" | "page_cycle" | "page_limit" | "page_archived_parent" => {
-            StatusCode::CONFLICT
-        }
-        "page_invalid" | "invalid_page_filter" => StatusCode::BAD_REQUEST,
+        "page_depth_exceeded"
+        | "page_cycle"
+        | "page_limit"
+        | "page_archived_parent"
+        | "page_parent_conflict" => StatusCode::CONFLICT,
+        "page_invalid" | "page_order_invalid" | "invalid_page_filter" => StatusCode::BAD_REQUEST,
+        "checklist_invalid" | "checklist_line_moved" => StatusCode::BAD_REQUEST,
         "page_body_too_large" | "page_export_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
         "page_not_found"
         | "page_asset_not_found"
@@ -5991,6 +6128,117 @@ async fn patch_page(
                 Json(page_to_dto(page)).into_response()
             }
         }
+        Err(error) => page_store_error_response(&state, &id, error).await,
+    }
+}
+
+#[derive(Deserialize)]
+struct PageOrderInput {
+    direction: String,
+}
+
+async fn reorder_page(
+    state: AppState,
+    AxumPath(id): AxumPath<String>,
+    Json(input): Json<PageOrderInput>,
+) -> Response {
+    if !matches!(input.direction.as_str(), "up" | "down") {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "page_order_invalid",
+            "Direction must be up or down.",
+        );
+    }
+    let page = match state.store.get_page(id.clone()).await {
+        Ok(Some(page)) => page,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "page_not_found",
+                "Page was not found.",
+            );
+        }
+        Err(error) => return page_store_error_response(&state, &id, error).await,
+    };
+    match state
+        .store
+        .reorder_page(id.clone(), input.direction, page.parent_id)
+        .await
+    {
+        Ok(pages) => match page_summaries_to_dto(&state, pages).await {
+            Ok(pages) => Json(pages).into_response(),
+            Err(error) => page_store_error_response(&state, &id, error).await,
+        },
+        Err(error) => page_store_error_response(&state, &id, error).await,
+    }
+}
+
+#[derive(Deserialize)]
+struct PageChecklistInput {
+    expected_revision: i64,
+    line: usize,
+    checked: bool,
+    expect_text: String,
+}
+
+/// Space M008: check or uncheck one checklist item.
+///
+/// The write is line addressed and revision checked: the addressed line must
+/// still be a task item and must still carry the text the client read, so a
+/// concurrent append can never make the toggle rewrite the wrong line.
+async fn patch_page_checklist(
+    state: AppState,
+    AxumPath(id): AxumPath<String>,
+    Json(input): Json<PageChecklistInput>,
+) -> Response {
+    if input.expected_revision <= 0 {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "checklist_invalid",
+            "expected_revision must be a positive integer.",
+        );
+    }
+    let expect_text = input.expect_text.trim().to_owned();
+    if expect_text.is_empty() || expect_text.chars().count() > 200 {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "checklist_invalid",
+            "The checklist item text must be 1 to 200 characters.",
+        );
+    }
+    let current = match state.store.get_page(id.clone()).await {
+        Ok(Some(page)) => page,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "page_not_found",
+                "Page was not found.",
+            );
+        }
+        Err(error) => return page_store_error_response(&state, &id, error).await,
+    };
+    if input.line >= current.body_md.lines().count() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "checklist_line_moved",
+            "The addressed line is not a checklist item.",
+        );
+    }
+    match state
+        .store
+        .set_page_task_item_state(
+            id.clone(),
+            input.expected_revision,
+            input.line,
+            input.checked,
+            expect_text,
+            "owner".into(),
+            None,
+            None,
+        )
+        .await
+    {
+        Ok(page) => Json(page_to_dto(page)).into_response(),
         Err(error) => page_store_error_response(&state, &id, error).await,
     }
 }
@@ -9772,6 +10020,16 @@ fn page_tool_definition(id: &str) -> ToolDefinition {
             }),
             serde_json::json!(["page_id", "attachment_id"]),
         ),
+        "page_check_item" => (
+            "Check or uncheck exactly one checklist item on a page by its exact item text. The text must match exactly one task item; an ambiguous text is refused and names the match count. Stale revisions return the current revision and body hash, never the body.",
+            serde_json::json!({
+                "page_id": { "type": "string" },
+                "expected_revision": { "type": "integer", "minimum": 1 },
+                "item_text": { "type": "string", "minLength": 1, "maxLength": 200, "description": "Exact text of the checklist item, without the checkbox marker." },
+                "checked": { "type": "boolean" }
+            }),
+            serde_json::json!(["page_id", "expected_revision", "item_text", "checked"]),
+        ),
         "page_propose_revision" => (
             "Submit a complete candidate page revision for owner review. This action creates a proposal and never writes the page head. The body is limited to 16 KiB; at most four proposals per run.",
             serde_json::json!({
@@ -9835,6 +10093,7 @@ fn tool_definition_candidates(id: &str) -> Vec<ToolDefinition> {
         | "page_append"
         | "page_replace_section"
         | "page_attach"
+        | "page_check_item"
         | "page_propose_revision" => vec![page_tool_definition(id)],
         "write_document" => vec![write_document_definition()],
         "edit_document" => vec![edit_document_definition()],
@@ -17784,6 +18043,7 @@ const TOOL_HANDLER_REGISTRY: &[(&str, ToolHandler)] = &[
     ("page_append", ToolHandler::Pages),
     ("page_replace_section", ToolHandler::Pages),
     ("page_attach", ToolHandler::Pages),
+    ("page_check_item", ToolHandler::Pages),
     ("page_propose_revision", ToolHandler::Pages),
     ("write_document", ToolHandler::Documents),
     ("edit_document", ToolHandler::Documents),
@@ -28891,7 +29151,8 @@ Body text.
                 "create",
                 "append",
                 "replace_section",
-                "attach"
+                "attach",
+                "check_item"
             ]
         );
         let resolved = resolve_tool_call(&wire_call("page", r#"{"action":"read","page_id":"p"}"#))
@@ -29989,6 +30250,361 @@ Body text.
     }
 
     #[tokio::test]
+    async fn page_order_route_swaps_and_returns_contract_errors() {
+        let (_directory, state) = test_state().await;
+        for id in ["order-a", "order-b", "order-c"] {
+            state
+                .store
+                .create_page(id.into(), None, id.to_owned(), "body".into())
+                .await
+                .unwrap();
+        }
+        let router = app(state.clone());
+        let moved = router
+            .clone()
+            .oneshot(library_request(
+                Method::POST,
+                "/api/v1/pages/order-b/order",
+                serde_json::json!({ "direction": "up" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(moved.status(), StatusCode::OK);
+        let moved = response_json(moved).await;
+        let moved_ids = moved
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|page| page["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(moved_ids, vec!["order-b", "order-c", "order-a"]);
+
+        let edge = router
+            .clone()
+            .oneshot(library_request(
+                Method::POST,
+                "/api/v1/pages/order-b/order",
+                serde_json::json!({ "direction": "up" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(edge.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(edge).await[0]["id"],
+            "order-b",
+            "moving the top sibling up returns the unchanged order"
+        );
+
+        let invalid = router
+            .clone()
+            .oneshot(library_request(
+                Method::POST,
+                "/api/v1/pages/order-b/order",
+                serde_json::json!({ "direction": "sideways" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response_json(invalid).await["code"], "page_order_invalid");
+
+        let missing = router
+            .clone()
+            .oneshot(library_request(
+                Method::POST,
+                "/api/v1/pages/no-such-page/order",
+                serde_json::json!({ "direction": "up" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response_json(missing).await["code"], "page_not_found");
+
+        state.store.archive_page("order-c".into()).await.unwrap();
+        let archived = router
+            .clone()
+            .oneshot(library_request(
+                Method::POST,
+                "/api/v1/pages/order-c/order",
+                serde_json::json!({ "direction": "up" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(archived.status(), StatusCode::CONFLICT);
+        assert_eq!(response_json(archived).await["code"], "page_archived");
+
+        let conflict = page_store_error_response(
+            &state,
+            "order-b",
+            eggui_store::StoreError(
+                "page_parent_conflict: Page parent changed; reload before reordering.".into(),
+            ),
+        )
+        .await;
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        let conflict = response_json(conflict).await;
+        assert_eq!(conflict["version"], API_VERSION);
+        assert_eq!(conflict["code"], "page_parent_conflict");
+        assert_eq!(
+            conflict["message"],
+            "Page parent changed; reload before reordering."
+        );
+        assert!(conflict.get("current_revision").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_checklist_route_checks_one_item_and_refuses_a_moved_line() {
+        let (_directory, state) = test_state().await;
+        let router = app(state.clone());
+        let created = router
+            .clone()
+            .oneshot(library_request(
+                Method::POST,
+                "/api/v1/pages",
+                serde_json::json!({
+                    "title": "Checklist page",
+                    "body_md": "- [ ] alpha\nplain line\n- [x] beta\n- [ ] gamma"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created = response_json(created).await;
+        let page_id = created["id"].as_str().unwrap().to_owned();
+
+        let checked = router
+            .clone()
+            .oneshot(library_request(
+                Method::PATCH,
+                &format!("/api/v1/pages/{page_id}/checklist"),
+                serde_json::json!({
+                    "expected_revision": 1,
+                    "line": 0,
+                    "checked": true,
+                    "expect_text": "alpha"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(checked.status(), StatusCode::OK);
+        let checked = response_json(checked).await;
+        assert_eq!(checked["revision"], 2);
+        assert_eq!(
+            checked["body_md"],
+            "- [x] alpha\nplain line\n- [x] beta\n- [ ] gamma"
+        );
+
+        // The revision note is the provenance of the toggle.
+        let revisions = router
+            .clone()
+            .oneshot(library_request(
+                Method::GET,
+                &format!("/api/v1/pages/{page_id}/revisions"),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        let revisions = response_json(revisions).await;
+        assert_eq!(revisions[0]["note"], "Checked: alpha");
+        assert_eq!(revisions[0]["author_kind"], "owner");
+
+        // A stale revision is refused with the existing conflict shape.
+        let stale = router
+            .clone()
+            .oneshot(library_request(
+                Method::PATCH,
+                &format!("/api/v1/pages/{page_id}/checklist"),
+                serde_json::json!({
+                    "expected_revision": 1,
+                    "line": 3,
+                    "checked": true,
+                    "expect_text": "gamma"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        let stale = response_json(stale).await;
+        assert_eq!(stale["code"], "page_revision_conflict");
+        assert!(stale.get("body_md").is_none());
+
+        // The addressed line no longer carries the expected item.
+        let moved = router
+            .clone()
+            .oneshot(library_request(
+                Method::PATCH,
+                &format!("/api/v1/pages/{page_id}/checklist"),
+                serde_json::json!({
+                    "expected_revision": 2,
+                    "line": 0,
+                    "checked": false,
+                    "expect_text": "beta"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(moved.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response_json(moved).await["code"], "checklist_line_moved");
+
+        // A line that is not a task item is refused the same way.
+        let not_task = router
+            .clone()
+            .oneshot(library_request(
+                Method::PATCH,
+                &format!("/api/v1/pages/{page_id}/checklist"),
+                serde_json::json!({
+                    "expected_revision": 2,
+                    "line": 1,
+                    "checked": false,
+                    "expect_text": "plain line"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(not_task.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response_json(not_task).await["code"],
+            "checklist_line_moved"
+        );
+
+        // A line outside the body is refused.
+        let outside = router
+            .clone()
+            .oneshot(library_request(
+                Method::PATCH,
+                &format!("/api/v1/pages/{page_id}/checklist"),
+                serde_json::json!({
+                    "expected_revision": 2,
+                    "line": 99,
+                    "checked": true,
+                    "expect_text": "gamma"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(outside.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response_json(outside).await["code"], "checklist_line_moved");
+
+        // An item that already carries the requested state writes no revision.
+        let idempotent = router
+            .clone()
+            .oneshot(library_request(
+                Method::PATCH,
+                &format!("/api/v1/pages/{page_id}/checklist"),
+                serde_json::json!({
+                    "expected_revision": 2,
+                    "line": 2,
+                    "checked": true,
+                    "expect_text": "beta"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(idempotent.status(), StatusCode::OK);
+        assert_eq!(response_json(idempotent).await["revision"], 2);
+
+        // An unknown page is refused.
+        let missing = router
+            .clone()
+            .oneshot(library_request(
+                Method::PATCH,
+                "/api/v1/pages/no-such-page/checklist",
+                serde_json::json!({
+                    "expected_revision": 1,
+                    "line": 0,
+                    "checked": true,
+                    "expect_text": "alpha"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response_json(missing).await["code"], "page_not_found");
+    }
+
+    #[tokio::test]
+    async fn the_page_check_item_tool_checks_one_item_and_refuses_an_ambiguous_text() {
+        let (_directory, state) = test_state().await;
+        state
+            .store
+            .create_page(
+                "checklist-tool-page".into(),
+                None,
+                "Checklist tool page".into(),
+                "- [ ] alpha\n- [ ] beta\n- [ ] alpha".into(),
+            )
+            .await
+            .unwrap();
+        let run = m004_run(&state, vec![]).await;
+        let mut tools = page_tool_test_state();
+
+        // An ambiguous text is refused with the match count, never the body.
+        let (_, payload) = call_page_tool(
+            &state,
+            &run,
+            &mut tools,
+            "page_check_item",
+            serde_json::json!({
+                "page_id": "checklist-tool-page",
+                "expected_revision": 1,
+                "item_text": "alpha",
+                "checked": true
+            }),
+        )
+        .await;
+        assert_eq!(payload["error"], "checklist_item_ambiguous");
+        assert_eq!(payload["match_count"], 2);
+        assert!(payload.get("body_md").is_none());
+
+        // A text that matches no item is refused.
+        let (_, payload) = call_page_tool(
+            &state,
+            &run,
+            &mut tools,
+            "page_check_item",
+            serde_json::json!({
+                "page_id": "checklist-tool-page",
+                "expected_revision": 1,
+                "item_text": "gamma",
+                "checked": true
+            }),
+        )
+        .await;
+        assert_eq!(payload["error"], "checklist_item_not_found");
+
+        // A unique text is checked and the write is attributed to the run.
+        let (_, payload) = call_page_tool(
+            &state,
+            &run,
+            &mut tools,
+            "page_check_item",
+            serde_json::json!({
+                "page_id": "checklist-tool-page",
+                "expected_revision": 1,
+                "item_text": "beta",
+                "checked": true
+            }),
+        )
+        .await;
+        assert_eq!(payload["revision"], 2);
+        assert_eq!(payload["checked"], true);
+        let page = state
+            .store
+            .get_page("checklist-tool-page".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.body_md, "- [ ] alpha\n- [x] beta\n- [ ] alpha");
+        let revisions = state
+            .store
+            .list_page_revisions("checklist-tool-page".into(), 50)
+            .await
+            .unwrap();
+        assert_eq!(revisions[0].author_kind, "agent");
+        assert_eq!(revisions[0].note.as_deref(), Some("Checked: beta"));
+        assert_eq!(revisions[0].source_run_id.as_deref(), Some(run.id.as_str()));
+    }
+
+    #[tokio::test]
     async fn concurrent_page_patches_have_one_winner_and_a_hashed_conflict() {
         let (_directory, state) = test_state().await;
         state
@@ -30071,6 +30687,9 @@ Body text.
             ("page_cycle", StatusCode::CONFLICT),
             ("page_limit", StatusCode::CONFLICT),
             ("page_archived_parent", StatusCode::CONFLICT),
+            ("page_parent_conflict", StatusCode::CONFLICT),
+            ("page_archived", StatusCode::CONFLICT),
+            ("page_order_invalid", StatusCode::BAD_REQUEST),
             ("page_invalid", StatusCode::BAD_REQUEST),
             ("invalid_page_filter", StatusCode::BAD_REQUEST),
             ("page_body_too_large", StatusCode::PAYLOAD_TOO_LARGE),
