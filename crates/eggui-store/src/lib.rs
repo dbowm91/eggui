@@ -36378,6 +36378,9 @@ mod tests {
                      ALTER TABLE bots DROP COLUMN wake_notice_at_ms;
                      ALTER TABLE runs DROP COLUMN provider_id;
                      ALTER TABLE runs DROP COLUMN provider_origin;
+                     ALTER TABLE pages DROP COLUMN position;
+                     DROP TABLE page_events;
+                     DROP TABLE page_watches;
                      PRAGMA user_version=59;",
                 )?;
                 Ok(())
@@ -36437,6 +36440,9 @@ mod tests {
                      DROP TABLE memory_episode_fts;
                      ALTER TABLE runs DROP COLUMN provider_id;
                      ALTER TABLE runs DROP COLUMN provider_origin;
+                     ALTER TABLE pages DROP COLUMN position;
+                     DROP TABLE page_events;
+                     DROP TABLE page_watches;
                      PRAGMA user_version=60;",
                 )?;
                 Ok(())
