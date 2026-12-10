@@ -65,4 +65,16 @@ describe('page details', () => {
     expect(screen.getByText('agent')).toBeTruthy();
     expect(screen.getByText('Run run-42')).toBeTruthy();
   });
+
+  it('shows the revision note as the provenance of a change', () => {
+    render(PageDetails, { props: props({ revisions: [revision(2, 'updated', { note: 'Checked: alpha' })] }) });
+    expect(screen.getByText('Checked: alpha')).toBeTruthy();
+  });
+
+  it('marks a bot revision with the bot id', () => {
+    render(PageDetails, { props: props({ revisions: [revision(2, 'updated', { author_kind: 'bot', author_id: 'bot-7', source_run_id: 'run-9' })] }) });
+    expect(screen.getByText('bot')).toBeTruthy();
+    expect(screen.getByText('Bot bot-7')).toBeTruthy();
+    expect(screen.getByText('Run run-9')).toBeTruthy();
+  });
 });

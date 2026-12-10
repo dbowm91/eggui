@@ -160,7 +160,10 @@
                 <span>Revision {revision.revision}{#if revision.revision === page.revision} <span class="space-muted">Current</span>{/if}</span>
                 <small>{new Date(revision.created_at_ms).toLocaleString()}</small>
                 {#if revision.author_kind === 'agent'}<span class="badge space-agent-badge">agent</span>{/if}
+                {#if revision.author_kind === 'bot'}<span class="badge space-bot-badge">bot</span>{/if}
+                {#if revision.author_kind === 'bot' && revision.author_id}<code class="space-run-id">Bot {revision.author_id}</code>{/if}
                 {#if revision.source_run_id}<code class="space-run-id">Run {revision.source_run_id}</code>{/if}
+                {#if revision.note}<small class="space-revision-note">{revision.note}</small>{/if}
               </div>
               <div class="space-revision-actions">
                 <button class="space-diff-select" type="button" aria-pressed={selectedRevisionNumber === revision.revision} aria-label={'Show diff for revision ' + revision.revision} onclick={() => (selectedRevisionNumber = revision.revision)}>Diff</button>
@@ -229,7 +232,9 @@
   .space-revision-list li { display: flex; justify-content: space-between; gap: .4rem; align-items: center; font-size: .78rem; }
   .space-revision-copy { display: flex; flex-wrap: wrap; align-items: center; gap: .2rem .35rem; min-width: 0; }
   .space-revision-copy small { width: 100%; color: var(--text-muted, #888); }
+  .space-revision-copy .space-revision-note { color: var(--text, inherit); }
   .space-agent-badge { font-size: .68rem; }
+  .space-bot-badge { font-size: .68rem; }
   .space-run-id { max-width: 100%; overflow-wrap: anywhere; font-size: .67rem; }
   .space-revision-actions { display: flex; align-items: center; gap: .25rem; }
   .space-diff-select { border: 1px solid var(--border, rgba(127,127,127,.3)); border-radius: .35rem; padding: .25rem .4rem; color: inherit; background: transparent; cursor: pointer; }
