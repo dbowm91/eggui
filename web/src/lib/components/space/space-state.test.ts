@@ -9,6 +9,7 @@ vi.mock('../../space-api', async importOriginal => {
     attachPageAsset: vi.fn(),
     getPage: vi.fn(),
     listPageRevisions: vi.fn(),
+    listPageWatches: vi.fn(),
     listPages: vi.fn(),
     reorderPage: vi.fn(),
     restorePage: vi.fn(),
@@ -47,6 +48,7 @@ beforeEach(() => {
   vi.mocked(api.attachPageAsset).mockReset();
   vi.mocked(api.getPage).mockReset().mockResolvedValue({ ...page });
   vi.mocked(api.listPageRevisions).mockReset().mockResolvedValue([]);
+  vi.mocked(api.listPageWatches).mockReset().mockResolvedValue([]);
   vi.mocked(api.listPages).mockReset().mockResolvedValue([page, child, grandchild]);
   vi.mocked(api.reorderPage).mockReset().mockResolvedValue([]);
   vi.mocked(api.restorePage).mockReset().mockResolvedValue(undefined);
@@ -217,5 +219,72 @@ describe('Space page state', () => {
     expect(api.attachPageAsset).toHaveBeenCalledWith('p1', { attachment_id: attachmentId, caption: null });
     expect(spaceState.draftBody).toContain('![diagram.png](/api/v1/attachments/' + attachmentId + ')');
     expect(spaceState.current?.assets[0].attachment_id).toBe(attachmentId);
+  });
+});
+
+describe('Space M007 live head', () => {
+  const agentRevision = {
+    page_id: 'p1', revision: 2, title: 'Page one', body_md: 'Original\n\nAdded by the agent.',
+    author_kind: 'agent' as const, author_id: null, note: null, source_run_id: null, created_at_ms: 2
+  };
+
+  beforeEach(() => {
+    spaceState.draftBaseBody = page.body_md;
+    spaceState.headNotice = '';
+  });
+
+  it('reloads a clean page and names the writer', async () => {
+    spaceState.draftTitle = page.title;
+    spaceState.draftBody = page.body_md;
+    vi.mocked(api.getPage).mockResolvedValue({ ...page, revision: 2, body_md: agentRevision.body_md });
+    vi.mocked(api.listPageRevisions).mockResolvedValue([agentRevision]);
+
+    expect(await spaceState.pollHead()).toBe('reloaded');
+    expect(spaceState.current?.revision).toBe(2);
+    expect(spaceState.draftBody).toBe(agentRevision.body_md);
+    expect(spaceState.headNotice).toContain('The agent');
+    expect(spaceState.headNotice).toContain('revision 2');
+  });
+
+  it('folds an append-only write into a dirty draft', async () => {
+    spaceState.draftBody = 'Original\nOwner edit.';
+    vi.mocked(api.getPage).mockResolvedValue({ ...page, revision: 2, body_md: 'Original\n\nAdded by the agent.' });
+    vi.mocked(api.listPageRevisions).mockResolvedValue([agentRevision]);
+
+    expect(await spaceState.pollHead()).toBe('merged');
+    expect(spaceState.draftBody).toBe('Original\nOwner edit.\n\nAdded by the agent.');
+    expect(spaceState.current?.revision).toBe(2);
+    expect(spaceState.headNotice).toContain('appended to your draft');
+  });
+
+  it('leaves a dirty draft alone and shows the conflict when the write is not an append', async () => {
+    spaceState.draftBody = 'Original\nOwner edit.';
+    vi.mocked(api.getPage).mockResolvedValue({ ...page, revision: 2, body_md: 'Rewritten from the top.' });
+    vi.mocked(api.listPageRevisions).mockResolvedValue([agentRevision]);
+
+    expect(await spaceState.pollHead()).toBe('conflict');
+    expect(spaceState.draftBody).toBe('Original\nOwner edit.');
+    expect(spaceState.conflict?.currentRevision).toBe(2);
+  });
+
+  it('records nothing when the head cannot be read', async () => {
+    spaceState.draftBody = 'Original\nOwner edit.';
+    vi.mocked(api.getPage).mockRejectedValue(new Error('offline'));
+
+    expect(await spaceState.pollHead()).toBe('unchanged');
+    expect(spaceState.draftBody).toBe('Original\nOwner edit.');
+    expect(spaceState.headNotice).toBe('');
+    expect(spaceState.conflict).toBe(null);
+  });
+
+  it('names a bot by the page watch list', async () => {
+    spaceState.draftTitle = page.title;
+    spaceState.draftBody = page.body_md;
+    vi.mocked(api.getPage).mockResolvedValue({ ...page, revision: 2, body_md: agentRevision.body_md });
+    vi.mocked(api.listPageRevisions).mockResolvedValue([{ ...agentRevision, author_kind: 'bot', author_id: 'bot-7' }]);
+    vi.mocked(api.listPageWatches).mockResolvedValue([{ page_id: 'p1', bot_id: 'bot-7', bot_name: 'Scribe', enabled: true }]);
+
+    expect(await spaceState.pollHead()).toBe('reloaded');
+    expect(spaceState.headNotice).toContain('Scribe');
   });
 });

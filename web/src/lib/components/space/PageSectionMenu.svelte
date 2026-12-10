@@ -16,6 +16,7 @@
     onDuplicate,
     onCopyLink,
     onDelete,
+    onAskForChange,
     onHandleClick,
     onHandlePointerDown,
     onHandleKeydown
@@ -32,6 +33,8 @@
     onDuplicate: (key: string) => void;
     onCopyLink: (key: string) => void;
     onDelete: (key: string) => void;
+    /** Space M007: ask the agent for a change to this section. */
+    onAskForChange?: (key: string, heading: string, trigger?: HTMLElement | null) => void;
     onHandleClick?: () => boolean;
     onHandlePointerDown?: (event: PointerEvent) => void;
     onHandleKeydown?: (event: KeyboardEvent) => void;
@@ -180,6 +183,9 @@
         <DropdownMenu.Item class="menu-item" disabled={disabled || !canMoveDown} onSelect={() => onMove(headingKey, 1)}>Move down</DropdownMenu.Item>
         <DropdownMenu.Item class="menu-item" disabled={disabled} onSelect={() => onDuplicate(headingKey)}>Duplicate</DropdownMenu.Item>
         <DropdownMenu.Item class="menu-item" onSelect={() => onCopyLink(headingKey)}>Copy link</DropdownMenu.Item>
+        {#if onAskForChange}
+          <DropdownMenu.Item class="menu-item" disabled={disabled} onSelect={() => onAskForChange(headingKey, headingText, triggerEl)}>Ask for change</DropdownMenu.Item>
+        {/if}
         <DropdownMenu.Separator class="menu-separator" />
         <DropdownMenu.Item class="menu-item menu-item--danger" disabled={disabled} onSelect={() => onDelete(headingKey)}>Delete</DropdownMenu.Item>
       {/if}

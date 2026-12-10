@@ -41,7 +41,8 @@
     onCopyDraft,
     onChatAboutPrompt,
     onCreateAssetReference,
-    onToggleChecklist
+    onToggleChecklist,
+    onAskForChange
   }: {
     page: PageDetail | null;
     title: string;
@@ -72,6 +73,8 @@
     onCreateAssetReference?: (reference: PageAssetReference) => boolean | Promise<boolean>;
     /** Check or uncheck one checklist item of the saved page. */
     onToggleChecklist?: (line: number, checked: boolean, expectText: string) => boolean | Promise<boolean>;
+    /** Space M007: ask the agent for a change to one section. */
+    onAskForChange?: (heading: string, trigger?: HTMLElement | null) => void;
   } = $props();
 
   let editorTextarea = $state<HTMLTextAreaElement | null>(null);
@@ -88,6 +91,58 @@
   let anchorTimer: number | null = null;
   let dragState: { key: string; pointerId: number; targetKey: string | null; originalBody: string; moved: boolean } | null = null;
   let suppressNextHandleClick = false;
+
+  /**
+   * Space M007: the caret and the scroll of the editor, kept across a change
+   * that did not come from the owner's own typing.
+   *
+   * The editor is a controlled textarea, so the browser moves the caret to the
+   * end of the text whenever the draft changes underneath the owner. A merged
+   * agent write puts text into the draft under the owner's cursor, and the
+   * owner would lose their place.
+   */
+  let pendingCaret: number | null = null;
+  let pendingScroll = 0;
+  /** The body the owner typed, so their own typing is not treated as a change. */
+  let typedValue: string | null = null;
+  /** The body the editor last showed, so a change can be recognised. */
+  let lastBody = '';
+
+  /**
+   * The place the owner left in the editor: the caret and the scroll.
+   *
+   * The editor is a controlled textarea, so the browser moves the caret to the
+   * end of the text whenever the draft changes underneath the owner. A merged
+   * agent write puts text into the draft under the owner's cursor, and the
+   * owner would lose their place. The place is remembered as the owner works
+   * and put back after a change that did not come from their typing.
+   */
+  function rememberEditorPlace(): void {
+    const element = editorTextarea;
+    if (!element) return;
+    pendingCaret = element.selectionStart;
+    pendingScroll = element.scrollTop;
+  }
+
+  // The effect runs after the new body reached the textarea, so it puts the
+  // caret and the scroll back where the owner left them.
+  $effect(() => {
+    const next = body;
+    const typed = typedValue;
+    typedValue = null;
+    if (next === lastBody) return;
+    lastBody = next;
+    // The owner's own typing keeps the caret the browser gave it.
+    if (typed !== null && typed === next) return;
+    const position = Math.min(pendingCaret ?? 0, next.length);
+    const scroll = pendingScroll;
+    void tick().then(() => {
+      const element = editorTextarea;
+      if (!element) return;
+      element.setSelectionRange(position, position);
+      element.scrollTop = scroll;
+    });
+  });
 
   const sections = $derived(splitPageSections(body));
 
@@ -116,6 +171,8 @@
   /** The slash stays in the draft until an item is chosen; the menu replaces it. */
   function handleEditorInput(event: Event): void {
     const target = event.currentTarget as HTMLTextAreaElement;
+    rememberEditorPlace();
+    typedValue = target.value;
     onBodyChange(target.value);
     const caret = target.selectionStart;
     const before = target.value.slice(0, caret);
@@ -557,7 +614,7 @@
       </div>
     </header>
     {#if pendingProposalCount > 0}
-      <p class="space-proposal-notice" role="status">{pendingProposalCount} pending refresh {pendingProposalCount === 1 ? 'proposal' : 'proposals'} need review. Your editor has not been reloaded.</p>
+      <p class="space-proposal-notice" role="status">{pendingProposalCount} pending {pendingProposalCount === 1 ? 'proposal needs' : 'proposals need'} review. Your editor has not been reloaded.</p>
     {/if}
     {#if appliedProposalRevision !== null}
       <div class="space-applied-notice" role="status">
@@ -588,6 +645,11 @@
           value={body}
           disabled={disabled}
           oninput={handleEditorInput}
+          onclick={rememberEditorPlace}
+          onkeyup={rememberEditorPlace}
+          onselect={rememberEditorPlace}
+          onfocus={rememberEditorPlace}
+          onscroll={rememberEditorPlace}
           onkeydown={handleEditorKeydown}
         ></textarea>
       </label>
@@ -667,6 +729,7 @@
         onDuplicate={handleDuplicate}
         onCopyLink={handleCopyLink}
         onDelete={handleDelete}
+        onAskForChange={onAskForChange ? (key, heading, trigger) => onAskForChange?.(heading, trigger) : undefined}
         onHandleClick={handleHandleClick}
         onHandlePointerDown={event => handlePointerDown(key, event)}
         onHandleKeydown={event => handleHandleKeydown(key, event)}

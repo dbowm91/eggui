@@ -1,6 +1,6 @@
 # Space pages
 
-Space is the owner-facing home for Pages and Files. This document records the page design in [ADR-0040](../plans/adrs/ADR-0040-space-pages-and-the-library-home.md) and [M001](../plans/implementation/space/001-pages-core-and-the-space-surface.md), [M002](../plans/implementation/space/002-agent-authorship-and-page-chat.md), [M003](../plans/implementation/space/003-living-pages.md), [M004](../plans/implementation/space/004-pages-reachable-from-chat.md), [M005](../plans/implementation/space/005-page-sections-folds-and-reordering.md), [M006](../plans/implementation/space/006-page-blocks-insert-menu-and-charts.md), [M008](../plans/implementation/space/008-living-checklists.md), [M009](../plans/implementation/space/009-page-events-and-bot-participation.md) and [M010](../plans/implementation/space/010-page-tree-order-and-recency.md); see the [Space roadmap](../plans/subsystems/space-roadmap.md).
+Space is the owner-facing home for Pages and Files. This document records the page design in [ADR-0040](../plans/adrs/ADR-0040-space-pages-and-the-library-home.md) and [M001](../plans/implementation/space/001-pages-core-and-the-space-surface.md), [M002](../plans/implementation/space/002-agent-authorship-and-page-chat.md), [M003](../plans/implementation/space/003-living-pages.md), [M004](../plans/implementation/space/004-pages-reachable-from-chat.md), [M005](../plans/implementation/space/005-page-sections-folds-and-reordering.md), [M006](../plans/implementation/space/006-page-blocks-insert-menu-and-charts.md), [M007](../plans/implementation/space/007-agent-beside-the-page.md), [M008](../plans/implementation/space/008-living-checklists.md), [M009](../plans/implementation/space/009-page-events-and-bot-participation.md) and [M010](../plans/implementation/space/010-page-tree-order-and-recency.md); see the [Space roadmap](../plans/subsystems/space-roadmap.md).
 
 ## Page model
 
@@ -30,7 +30,7 @@ The legacy `#/library?asset=<id>` URL opens Space Files with that asset focused.
 
 ## Agent tools and page chat (M002)
 
-Seven catalog entries share one provider-facing `page` wire. In M002 six of them are available on `CHAT`, not `SCHEDULED`; M003 adds the seventh, `page_propose_revision`, which is `SCHEDULED`-only:
+Seven catalog entries share one provider-facing `page` wire. In M002 six of them are available on `CHAT`, not `SCHEDULED`; M003 adds the seventh, `page_propose_revision`, which is `SCHEDULED`-only; M007 widens it to a page-scoped chat:
 
 | Action | Per-call limit and behavior |
 |---|---|
@@ -41,7 +41,7 @@ Seven catalog entries share one provider-facing `page` wire. In M002 six of them
 | `page_replace_section` | Replacement at most 8 KiB; requires exactly one matching heading and ignores headings inside fenced code blocks. |
 | `page_attach` | One existing attachment; idempotent and does not bump the revision. |
 
-Per run, the page family is limited to 12 calls, 96 KiB read, 32 KiB written and 6 attachments. `page_search` and `page_read` are also available on the `SCHEDULED` surface for M003 refresh; the four head-writing/reference actions remain `CHAT`-only. M003's `page_propose_revision` is a separate scheduled-surface tool.
+Per run, the page family is limited to 12 calls, 96 KiB read, 32 KiB written and 6 attachments. `page_search` and `page_read` are also available on the `SCHEDULED` surface for M003 refresh; the four head-writing/reference actions remain `CHAT`-only. M003's `page_propose_revision` is a separate scheduled-surface tool; M007 adds the page-chat path for it and changes nothing else.
 
 A stale tool write returns a JSON error with `error`, `current_revision`, `current_body_sha256` and an instruction to re-read; it never includes the current body. The web editor keeps the user's draft and shows a conflict banner.
 
@@ -109,6 +109,20 @@ The server owns the page order. `pages.position` is an integer per parent: a new
 
 The client never re-sorts by time, so a write - including an agent append - leaves a page where the owner put it, and a new page appears above its older siblings.
 
+## The agent beside the page (M007)
+
+The page is the primary surface and the agent sits beside it. The pane is a fourth column of the Space content grid at 1200 pixels and wider, shares the row with the editor between 1000 and 1200 pixels, and is a full-height sheet from the Pages bar at 640 pixels and below. The pane never navigates the route: the owner stays on `#/space/pages/<id>` while the agent works, and the page's own **Open page chat** link still opens the full chat.
+
+A pane owns the app-state conversation selection for as long as it is open. It creates the page chat on first use, selects it, and gives the selection back when it closes: the conversation that was selected before, or none. The Space route names no conversation, so the route sync would take the selection away; a lease in the app state holds it. The lease also holds the chat composer's draft aside while the leased conversation is selected, so a load cannot re-attribute the owner's words to the page chat. A route that names a conversation owns the selection, and an app that is unloading releases the lease without touching it.
+
+The pane composer keeps its own text and sends through `sendText`, a shared send path that `sendMessage` also uses. A pane send never reads, writes or clears the chat composer's draft, so a message typed beside the page is never lost and never leaks into the chat.
+
+Every run that settles is a review moment. The pane reads the page head after the run and shows a receipt: the author kind and name, the new revision, a bounded line diff against the head the run started from, and an undo that restores the previous revision through `POST /api/v1/pages/{id}/revisions/{n}/restore`. A run that answered without writing says so. The diff is the same 2,000-changed-line diff the proposal inbox uses, so a receipt and a proposal read alike.
+
+While the page is visible, the client polls `GET /api/v1/pages/{id}` every four seconds and on `visibilitychange`. A clean draft reloads the page and shows a one-line notice naming the author and the revision. A dirty draft whose base the new head extends takes the remainder as an append: the draft keeps the owner's text, the caret and the scroll position, and the notice says the write was appended to the draft. The merge is the pure function `mergeAppendedDraft(base, head, draft)` and is refused when the head is not an append of the base, when the head adds nothing, or when the draft is already the head. Any other shape leaves the draft exactly as it is and fills the existing conflict notice with Reload and Copy draft. A poll that fails clears nothing and records nothing.
+
+A section's handle menu gains **Ask for change**. It prefills the composer with an instruction that names the section, and the page chat's own instructions say that a change request produces a proposal, not a write. To make that possible the catalog gains a `page_chat` availability fact: the run's conversation carries a `page_id`. `page_propose_revision` resolves on `CHAT` for a page-scoped chat and keeps its scheduled path for refresh. The proposal lands in the existing inbox and applies through the existing flow, with no new UI. A model that writes the page directly instead of proposing is a direct write, and the receipt and the undo are the recorded review moment.
+
 ## Caps and limits
 
 | Area | Limit |
@@ -125,3 +139,6 @@ The client never re-sorts by time, so a write - including an agent append - leav
 | M008 checklist route | One line per call; item text at most 200 characters; no title change. |
 | M009 dispatch | 24 wakes per bot per local day; one wake per bot and page per five minutes; one notification per event. |
 | M010 order route | One adjacent swap per call; the route returns the new sibling order. |
+| M007 head poll | One read every 4 seconds while the page is visible, plus one on `visibilitychange`. |
+| M007 merge | Only an append of the base the draft was built from; the remainder is the only text added. |
+| M007 receipt diff | 2,000 changed lines, as in the proposal inbox. |

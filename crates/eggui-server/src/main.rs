@@ -5126,47 +5126,60 @@ async fn handle_page_proposal_tool_call(
         .await;
     }
     tools.documents.page_proposal_calls += 1;
-    let Some(task_run) = state
-        .store
-        .scheduled_task_run_for_run(run.id.clone())
-        .await
-        .ok()
-        .flatten()
-    else {
-        return page_tool_failure(
-            state,
-            run,
-            call,
-            "page_refresh_scope_required",
-            "A page refresh task is required to propose a revision.",
-        )
-        .await;
+    let scheduled_task_run = match state.store.scheduled_task_run_for_run(run.id.clone()).await {
+        Ok(task_run) => task_run,
+        Err(_) => {
+            return page_tool_failure(
+                state,
+                run,
+                call,
+                "page_proposal_scope_required",
+                "A page refresh run or a chat about a page is required to propose a revision.",
+            )
+            .await;
+        }
     };
-    let Some(task) = state
-        .store
-        .get_scheduled_task(task_run.task_id)
-        .await
-        .ok()
-        .flatten()
-    else {
-        return page_tool_failure(
-            state,
-            run,
-            call,
-            "page_refresh_scope_required",
-            "A page refresh task is required to propose a revision.",
-        )
-        .await;
-    };
-    let Some(page_id) = task.page_id else {
-        return page_tool_failure(
-            state,
-            run,
-            call,
-            "page_refresh_scope_required",
-            "A page refresh task is required to propose a revision.",
-        )
-        .await;
+    let (page_id, page_refresh_scope) = match scheduled_task_run {
+        Some(task_run) => {
+            let page_id = state
+                .store
+                .get_scheduled_task(task_run.task_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|task| task.page_id);
+            let Some(page_id) = page_id else {
+                return page_tool_failure(
+                    state,
+                    run,
+                    call,
+                    "page_proposal_scope_required",
+                    "A page refresh run or a chat about a page is required to propose a revision.",
+                )
+                .await;
+            };
+            (page_id, true)
+        }
+        None => {
+            let page_id = state
+                .store
+                .get_conversation(run.conversation_id.clone())
+                .await
+                .ok()
+                .flatten()
+                .and_then(|detail| detail.conversation.page_id);
+            let Some(page_id) = page_id else {
+                return page_tool_failure(
+                    state,
+                    run,
+                    call,
+                    "page_proposal_scope_required",
+                    "A page refresh run or a chat about a page is required to propose a revision.",
+                )
+                .await;
+            };
+            (page_id, false)
+        }
     };
     let Some(base_revision) = arguments
         .get("base_revision")
@@ -5250,40 +5263,47 @@ async fn handle_page_proposal_tool_call(
             run,
             call,
             "page_archived",
-            "An archived page cannot receive a refresh proposal.",
+            "An archived page cannot receive a proposal.",
         )
         .await;
     }
     // Identical content only updates refresh metadata; it does not grow page storage.
     if page.body_md == body_md {
-        let refreshed_at = now_ms();
-        if state
-            .store
-            .set_page_last_refresh_at(page_id.clone(), refreshed_at)
-            .await
-            .is_err()
-        {
-            return page_tool_failure(
-                state,
-                run,
-                call,
-                "page_store_error",
-                "The refresh outcome could not be stored.",
-            )
-            .await;
-        }
+        let refreshed_at = if page_refresh_scope {
+            let refreshed_at = now_ms();
+            if state
+                .store
+                .set_page_last_refresh_at(page_id.clone(), refreshed_at)
+                .await
+                .is_err()
+            {
+                return page_tool_failure(
+                    state,
+                    run,
+                    call,
+                    "page_store_error",
+                    "The refresh outcome could not be stored.",
+                )
+                .await;
+            }
+            Some(refreshed_at)
+        } else {
+            None
+        };
         let payload = serde_json::json!({
             "untrusted": true, "tool": call.name, "status": "no_change",
             "proposal": null, "last_refresh_at_ms": refreshed_at
         });
-        return page_tool_result(state, run, call, payload, "refresh found no change").await;
+        return page_tool_result(state, run, call, payload, "page proposal found no change").await;
     }
     let rationale = page_refresh_rationale(rationale, &tools.documents.page_refresh_source_gaps);
     let mut additional = vec![title, body_md];
     if let Some(rationale) = rationale.as_deref() {
         additional.push(rationale);
     }
-    if page.auto_apply && page.revision == base_revision {
+    let refresh_auto_apply =
+        page_refresh_scope && page.auto_apply && page.revision == base_revision;
+    if refresh_auto_apply {
         // Auto-apply stores a second copy as the new page revision.
         additional.push(title);
         additional.push(body_md);
@@ -5296,7 +5316,29 @@ async fn handle_page_proposal_tool_call(
             return page_tool_failure(state, run, call, refusal.code(), refusal.message()).await;
         }
     };
-    let proposal = match state
+    // The store's proposal API honors the page-level auto-apply setting for
+    // every caller. Page chats must stay in the owner inbox, so temporarily
+    // suppress auto-apply under the serialized storage guard and restore the
+    // original setting before releasing it.
+    let suppress_chat_auto_apply =
+        !page_refresh_scope && page.auto_apply && page.revision == base_revision;
+    if suppress_chat_auto_apply
+        && state
+            .store
+            .set_page_auto_apply(page_id.clone(), false)
+            .await
+            .is_err()
+    {
+        return page_tool_failure(
+            state,
+            run,
+            call,
+            "page_store_error",
+            "The page proposal could not be kept pending.",
+        )
+        .await;
+    }
+    let proposal_result = state
         .store
         .create_page_proposal(
             page_id.clone(),
@@ -5306,16 +5348,33 @@ async fn handle_page_proposal_tool_call(
             rationale,
             Some(run.id.clone()),
         )
-        .await
+        .await;
+    if suppress_chat_auto_apply
+        && state
+            .store
+            .set_page_auto_apply(page_id.clone(), page.auto_apply)
+            .await
+            .is_err()
     {
+        return page_tool_failure(
+            state,
+            run,
+            call,
+            "page_store_error",
+            "The page auto-apply setting could not be restored after proposing a revision.",
+        )
+        .await;
+    }
+    let proposal = match proposal_result {
         Ok(proposal) => proposal,
         Err(error) => return page_tool_store_failure(state, run, call, &page_id, error).await,
     };
-    if state
-        .store
-        .set_page_last_refresh_at(page_id.clone(), proposal.created_at_ms)
-        .await
-        .is_err()
+    if page_refresh_scope
+        && state
+            .store
+            .set_page_last_refresh_at(page_id.clone(), proposal.created_at_ms)
+            .await
+            .is_err()
     {
         return page_tool_failure(
             state,
@@ -21119,6 +21178,7 @@ async fn dispatch_run(state: AppState, mut run: eggui_core::RunRecord) -> Result
         page_refresh: scheduled_task
             .as_ref()
             .is_some_and(|task| task.page_id.is_some()),
+        page_chat: direct_owner_chat && conversation.conversation.page_id.is_some(),
         plugins_allowed: model_plugins,
         mcp_allowed: mcp_active,
         browser_ready,
@@ -29394,6 +29454,173 @@ Body text.
     }
 
     #[tokio::test]
+    async fn a_page_chat_proposal_stays_pending_when_auto_apply_is_enabled() {
+        let (_directory, state) = test_state().await;
+        let body = (0..10)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let page = state
+            .store
+            .create_page(
+                "page-chat-proposal-page".into(),
+                None,
+                "Page chat proposal".into(),
+                body.clone(),
+            )
+            .await
+            .unwrap();
+        state
+            .store
+            .set_page_auto_apply(page.id.clone(), true)
+            .await
+            .unwrap();
+        let chat = state.store.create_page_chat(page.id.clone()).await.unwrap();
+        let run = state
+            .store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: chat.id,
+                user_content: "Update the page.".into(),
+                tool: None,
+                attachments: vec![],
+                evidence_ids: vec![],
+                model_connection_id: "connection".into(),
+                model_id: "model".into(),
+            })
+            .await
+            .unwrap()
+            .run;
+
+        let availability = ToolAvailability {
+            page_chat: true,
+            ..ToolAvailability::default()
+        };
+        let tool_set = ToolSet::resolve(&availability, &ToolSettings::default());
+        assert!(
+            tool_set
+                .available_actions("page")
+                .contains(&"propose_revision")
+        );
+        let mut tools = page_tool_test_state();
+        tools.tool_set = tool_set;
+        let args = serde_json::json!({
+            "base_revision": page.revision,
+            "title": page.title,
+            "body_md": body.replacen("line 0", "updated line 0", 1)
+        });
+        let call = tool_call("page_propose_revision", args.clone());
+        let message = handle_page_proposal_tool_call(
+            &state,
+            &run,
+            &call,
+            args.as_object().unwrap(),
+            &mut tools,
+        )
+        .await;
+        let payload: serde_json::Value =
+            serde_json::from_str(message.content.as_str().unwrap()).unwrap();
+        assert_eq!(payload["status"], "pending");
+        let proposal_id = payload["proposal"]["id"].as_str().unwrap();
+        let pending = state
+            .store
+            .list_page_proposals(page.id.clone(), Some("pending".into()), 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, proposal_id);
+
+        let stored = state.store.get_page(page.id).await.unwrap().unwrap();
+        assert_eq!(stored.revision, 1);
+        assert_eq!(stored.body_md, body);
+        assert!(stored.auto_apply, "the owner's setting is restored");
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_chat_cannot_propose_a_page_revision() {
+        let (_directory, state) = test_state().await;
+        let run = m004_run(&state, vec![]).await;
+        let args = serde_json::json!({
+            "base_revision": 1,
+            "title": "No page scope",
+            "body_md": "Candidate body"
+        });
+        let call = tool_call("page_propose_revision", args.clone());
+        let mut tools = page_tool_test_state();
+        let message = handle_page_proposal_tool_call(
+            &state,
+            &run,
+            &call,
+            args.as_object().unwrap(),
+            &mut tools,
+        )
+        .await;
+        let payload: serde_json::Value =
+            serde_json::from_str(message.content.as_str().unwrap()).unwrap();
+        assert_eq!(payload["error"], "page_proposal_scope_required");
+    }
+
+    #[tokio::test]
+    async fn a_refresh_proposal_still_auto_applies_when_enabled() {
+        let (_directory, state, connection_id) = scheduled_test_state().await;
+        let body = (0..10)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let page = state
+            .store
+            .create_page(
+                "refresh-auto-apply-page".into(),
+                None,
+                "Refresh auto-apply".into(),
+                body.clone(),
+            )
+            .await
+            .unwrap();
+        state
+            .store
+            .set_page_auto_apply(page.id.clone(), true)
+            .await
+            .unwrap();
+        let (_task, run) = page_refresh_run_fixture(&state, &connection_id, &page.id).await;
+        let args = serde_json::json!({
+            "base_revision": page.revision,
+            "title": page.title,
+            "body_md": body.replacen("line 0", "updated line 0", 1)
+        });
+        let call = tool_call("page_propose_revision", args.clone());
+        let mut tools = scheduled_tool_state();
+        let message = handle_page_proposal_tool_call(
+            &state,
+            &run,
+            &call,
+            args.as_object().unwrap(),
+            &mut tools,
+        )
+        .await;
+        let payload: serde_json::Value =
+            serde_json::from_str(message.content.as_str().unwrap()).unwrap();
+        assert_eq!(payload["status"], "applied");
+        assert_eq!(payload["proposal"]["status"], "applied");
+
+        let stored = state
+            .store
+            .get_page(page.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.revision, page.revision + 1);
+        assert_eq!(stored.body_md, body.replacen("line 0", "updated line 0", 1));
+        assert!(stored.auto_apply);
+        let applied = state
+            .store
+            .list_page_proposals(page.id, Some("applied".into()), 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(applied.len(), 1);
+    }
+
+    #[tokio::test]
     async fn a_refresh_with_no_change_records_no_proposal() {
         let (_directory, state, connection_id) = scheduled_test_state().await;
         let page = state
@@ -37555,6 +37782,7 @@ Body text.
             bot_identity: false,
             scheduled: false,
             page_refresh: false,
+            page_chat: false,
             plugins_allowed: false,
             mcp_allowed: false,
             agent_identity: false,
@@ -41600,6 +41828,7 @@ Body text.
                 bot_identity: false,
                 scheduled: false,
                 page_refresh: false,
+                page_chat: false,
                 plugins_allowed: false,
                 mcp_allowed: false,
                 agent_identity: false,
@@ -41643,6 +41872,7 @@ Body text.
             bot_identity: false,
             scheduled: false,
             page_refresh: false,
+            page_chat: false,
             plugins_allowed: false,
             mcp_allowed: false,
             agent_identity: false,
@@ -48759,6 +48989,7 @@ Body text.
             bot_identity: true,
             scheduled: false,
             page_refresh: false,
+            page_chat: false,
             plugins_allowed: true,
             mcp_allowed: true,
             browser_ready: true,

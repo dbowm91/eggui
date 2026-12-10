@@ -439,6 +439,15 @@ class AppState {
   sidebarSections = $state<SidebarSectionState>(readSidebarSections(browserStorage()));
 
   selectedConversationId = $state('');
+  /**
+   * Space M007: a conversation held by a surface that is not the chat route.
+   *
+   * The Space page pane opens a page chat beside the page, so the route stays
+   * on the page and the route sync would clear the selection the pane owns.
+   * The lease names the conversation that surface holds, and the clear path
+   * leaves it alone until the surface releases it.
+   */
+  conversationLease = $state('');
   conversationDetail = $state<ConversationDetail | null>(null);
   effectiveContext = $state<ConversationContextView | null>(null);
   loadingConversationId = $state('');
@@ -678,6 +687,11 @@ class AppState {
   private workspaceSubscription: (() => void) | null = null;
   private focusReturn: HTMLElement | null = null;
   private documentViewerFocusReturn: HTMLElement | null = null;
+  /**
+   * Space M007: the chat composer's text and its owner, held aside while a
+   * surface outside the chat route owns the selection.
+   */
+  private leasedDraft: { content: string; ownerId: string } | null = null;
 
   get isGenerating(): boolean {
     return Boolean(this.activeRun && !terminalStatuses.includes(this.activeRun.status));
@@ -2691,7 +2705,57 @@ class AppState {
     }
   }
 
+  /**
+   * Space M007: hold a conversation for a surface outside the chat route.
+   *
+   * The chat composer's text belongs to the chat it was typed in, so it is
+   * held aside while the leased conversation is selected: a load would
+   * otherwise store it under the leased conversation and leave the chat with
+   * a copy of words that were never typed there.
+   */
+  async leaseConversation(id: string): Promise<void> {
+    if (!id) return;
+    const held = { content: this.messageDraft, ownerId: this.draftOwnerId };
+    this.leasedDraft = held;
+    this.conversationLease = id;
+    this.messageDraft = '';
+    try {
+      await this.selectConversation(id);
+    } finally {
+      this.messageDraft = held.content;
+      this.draftOwnerId = held.ownerId;
+    }
+  }
+
+  /**
+   * Space M007: give the selection back.
+   *
+   * `previousId` is the conversation that was selected before the lease. An
+   * empty id means there was none, so the selection is cleared. A null id
+   * means the surface is leaving without owning the selection any more: the
+   * lease goes and the selection stays with whoever has it. The lease is
+   * released first, so the clear path is not blocked by it.
+   */
+  async releaseConversationLease(previousId: string | null): Promise<void> {
+    this.conversationLease = '';
+    const held = this.leasedDraft;
+    this.leasedDraft = null;
+    try {
+      if (previousId === null) return;
+      if (previousId) await this.selectConversation(previousId);
+      else this.clearConversation();
+    } finally {
+      if (held) {
+        this.messageDraft = held.content;
+        this.draftOwnerId = held.ownerId;
+      }
+    }
+  }
+
   clearConversation() {
+    // Space M007: a surface outside the chat route can hold the selection,
+    // and the route sync must not take it away.
+    if (this.conversationLease && this.conversationLease === this.selectedConversationId) return;
     for (const controller of this.monitorControllers.values()) controller.abort();
     this.monitorControllers.clear();
     this.selectedConversationId = '';
@@ -3542,19 +3606,46 @@ class AppState {
   async sendMessage(event?: SubmitEvent) {
     event?.preventDefault();
     if (!this.canSend) return;
+    // The chat composer owns the draft, so it clears it after the send. A
+    // surface that keeps its own text (Space M007) calls `sendText` and the
+    // chat draft stays where it is.
+    const sent = await this.sendText(this.messageDraft);
+    if (!sent) return;
+    this.messageDraft = '';
+    this.draftOwnerId = '';
+  }
+
+  /**
+   * Space M007: send a string into the selected conversation.
+   *
+   * The chat composer reads the owner draft and calls this. The Space page
+   * pane keeps its own draft string and calls this too, so a pane send never
+   * reads, writes or clears the chat composer's text.
+   */
+  async sendText(text: string): Promise<boolean> {
+    const directive = splitDeepResearchMention(text);
+    if (!directive.content.trim() && !this.pendingAttachments.length) return false;
+    if (this.isGenerating) return false;
+    if (!this.selectedConnectionId || !this.selectedModelId) {
+      this.runError = 'Choose a model before sending a message.';
+      return false;
+    }
+    if (this.maxMessageBytes > 0 && new TextEncoder().encode(directive.content).byteLength > this.maxMessageBytes) {
+      this.runError = 'That message is longer than the limit.';
+      return false;
+    }
     this.runError = '';
     if (this.pendingAttachments.length) {
       await this.validatePendingAttachments();
-      if (!this.pendingAttachments.length && !splitDeepResearchMention(this.messageDraft).content.trim()) {
+      if (!this.pendingAttachments.length && !directive.content.trim()) {
         this.runError = 'The attached file is no longer available. Choose another file or type a message.';
-        return;
+        return false;
       }
     }
-    const directive = splitDeepResearchMention(this.messageDraft);
     const pending = [...this.pendingAttachments];
     try {
       if (!this.selectedConversationId) {
-        const draft = this.messageDraft;
+        const draft = text;
         // Chat M021: the route is the authority on which conversation the
         // owner is sending into. If it names one that the app has not bound
         // yet, bind it instead of making a second conversation for itself.
@@ -3619,16 +3710,16 @@ class AppState {
       this.runFinishedAt = null;
       this.usage = { input: null, output: null };
       this.setConversationGenerating(run.conversation_id, true);
-      this.messageDraft = '';
-      this.draftOwnerId = '';
       this.pendingAttachments = [];
       this.showJumpToLatest = false;
       await this.refreshCurrentConversation();
       await tick();
       this.scrollToLatest();
       void this.monitorRun(run);
+      return true;
     } catch (cause) {
       this.runError = this.message(cause);
+      return false;
     }
   }
 

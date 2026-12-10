@@ -1,6 +1,6 @@
 # Space M007 - The agent beside the page
 
-Status: **ready** (2026-12-09). No schema, no migration, no export change. Hard: Space M005 closed (sections, so a change can be scoped to one). This is the milestone the owner's "small window for asking an agent to add something" names: the page stays and the conversation sits beside it, instead of the page becoming a card inside the chat.
+Status: **closed** (2026-12-10) - no schema, no migration, no export change, no new route and no new tool entry. Hard dependency held: [Space M005](005-page-sections-folds-and-reordering.md) is closed, so a change can be scoped to one section. The page chat became a pane beside the page: the owner never leaves the page to ask for a change, the pane owns the app-state conversation selection and gives it back on close, `sendText` gives the pane a composer of its own, every agent write ends in a receipt with the author, the revision, a capped line diff and an undo, a four-second head poll picks up a concurrent write, a dirty draft takes only a provable append-only merge, and Ask for change reaches `page_propose_revision` through the new `page_chat` availability fact. Evidence and deviations: [closure record](../../closure/space/007-status.md); the browser gate named in that record passed on 2026-12-10 (all six cases green on Chromium).
 
 Repository baseline: `ade97d4`, schema 69, portable format 13. Do not stage, rewrite or revert unrelated owner work.
 

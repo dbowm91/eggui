@@ -17,6 +17,7 @@
   import PageProposalInbox from './PageProposalInbox.svelte';
   import PageRefreshControls from './PageRefreshControls.svelte';
   import PageListDialog from './PageListDialog.svelte';
+  import PageAgentPane from './PageAgentPane.svelte';
 
   let {
     view = 'pages',
@@ -33,6 +34,10 @@
   let creatingPageChat = $state(false);
   let creatingPage = $state(false);
   let pageListOpen = $state(false);
+  // Space M007: the agent pane beside the page.
+  let paneOpen = $state(false);
+  let paneInstruction = $state('');
+  let agentTrigger = $state<HTMLButtonElement | null>(null);
 
   onMount(() => {
     void spaceState.loadPages();
@@ -67,6 +72,73 @@
       });
     }
   });
+
+  // Space M007: the page watches its own head while it is visible.
+  //
+  // A write that lands beside the page is picked up within one interval, and
+  // a dirty draft takes an append-only write as a merge. A poll that fails
+  // clears nothing and records nothing.
+  const watchedPageId = $derived(spaceState.current?.id ?? null);
+
+  $effect(() => {
+    const id = watchedPageId;
+    if (view !== 'pages' || !id) return;
+    let cancelled = false;
+    const read = async () => {
+      if (cancelled || document.hidden) return;
+      await spaceState.pollHead();
+    };
+    const timer = setInterval(() => void read(), 4000);
+    const onVisibility = () => {
+      if (!document.hidden) void read();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  });
+
+  /** Space M007: open the pane and remember the control that opened it. */
+  function openPane(trigger: HTMLButtonElement | null): void {
+    if (!spaceState.current) return;
+    agentTrigger = trigger;
+    paneInstruction = '';
+    paneOpen = true;
+  }
+
+  /** Space M007: close the pane and give the focus back to its trigger. */
+  function closePane(): void {
+    paneOpen = false;
+    void tick().then(() => {
+      if (agentTrigger?.isConnected) agentTrigger.focus();
+    });
+  }
+
+  /** Space M007: open the pane when it is closed, close it when it is open. */
+  function togglePane(trigger: HTMLButtonElement | null): void {
+    if (paneOpen) {
+      closePane();
+      return;
+    }
+    openPane(trigger);
+  }
+
+  /**
+   * Space M007: ask for a change to one section.
+   *
+   * The instruction names the section and asks for a proposal, so the run
+   * lands in the proposal inbox instead of writing the page head.
+   */
+  function askForChange(section: string, trigger?: HTMLElement | null): void {
+    if (!spaceState.current) return;
+    // The section handle is the control that opened the pane, so it gets the
+    // focus back when the pane closes.
+    agentTrigger = (trigger as HTMLButtonElement | null) ?? null;
+    paneOpen = true;
+    paneInstruction = 'Ask for a change to the section "' + section + '". Propose the revised section and do not write the page head.';
+  }
 
   async function confirmDiscard(): Promise<boolean> {
     if (!spaceState.confirmLeave()) return false;
@@ -359,6 +431,9 @@
       <Button variant="secondary" size="sm" disabled={!spaceState.current} onclick={() => void spaceState.loadRevisions()}>Revisions</Button>
       <button class="btn btn--secondary btn--sm" type="button" disabled={!spaceState.current} aria-expanded={filePickerOpen} onclick={() => void openFilePicker()}>Insert file</button>
       <Button variant="secondary" size="sm" disabled={!spaceState.current} onclick={() => void exportPage()}>Export</Button>
+      <button class="btn btn--secondary btn--sm" type="button" disabled={!spaceState.current} aria-expanded={paneOpen} bind:this={agentTrigger} onclick={(event) => togglePane(event.currentTarget)}>
+        {paneOpen ? 'Hide agent' : 'Agent'}
+      </button>
       {#if conversationId}
         <a class="btn btn--secondary btn--sm space-page-chat-link" href={'#/chat/' + encodeURIComponent(conversationId)}>Open page chat</a>
       {/if}
@@ -400,6 +475,7 @@
       </section>
     {/if}
 
+    {#if spaceState.headNotice}<p class="space-head-notice" role="status">{spaceState.headNotice}</p>{/if}
     {#if actionError}<p class="space-action-message" role="status">{actionError}</p>{/if}
     {#if spaceState.error && !spaceState.conflict}<p class="space-action-message" role="alert">{spaceState.error}</p>{/if}
 
@@ -415,6 +491,11 @@
         <span class="space-pages-count">{spaceState.pages.length}</span>
       </button>
       <span class="space-pages-current">{spaceState.current?.title ?? 'No page open'}</span>
+      {#if spaceState.current}
+        <button class="space-agent-trigger" type="button" aria-expanded={paneOpen} onclick={(event) => togglePane(event.currentTarget)}>
+          {paneOpen ? 'Hide agent' : 'Agent'}
+        </button>
+      {/if}
     </div>
 
     <PageListDialog
@@ -427,7 +508,7 @@
       onRestore={id => void spaceState.restore(id)}
     />
 
-    <div class="space-content">
+    <div class="space-content" class:space-content--pane={paneOpen}>
       <!-- M028: on a phone the page list is the page. With no page open the
            space used to be an empty editor canvas that asked the owner to
            find the new button, so the list stands there instead. -->
@@ -482,6 +563,7 @@
         onChatAboutPrompt={chatAboutPrompt}
         onCreateAssetReference={createAssetReference}
         onToggleChecklist={toggleChecklist}
+        onAskForChange={askForChange}
       />
       <PageDetails
         page={spaceState.current}
@@ -499,6 +581,14 @@
         onRestoreRevision={revision => void restoreRevision(revision)}
         onRemoveAsset={id => void spaceState.removeAsset(id)}
       />
+      {#if paneOpen && spaceState.current}
+        <PageAgentPane
+          pageId={spaceState.current.id}
+          instruction={paneInstruction}
+          onInstructionHandled={() => (paneInstruction = '')}
+          onClose={closePane}
+        />
+      {/if}
     </div>
 
     {#if spaceState.current}
@@ -566,6 +656,16 @@
   .space-pages-trigger:focus-visible { outline: 2px solid var(--accent, #6c9fff); outline-offset: 1px; }
   .space-pages-count { padding: .05rem .4rem; border-radius: 999px; background: var(--surface-hover, rgba(127,127,127,.15)); font-size: .75rem; }
   .space-pages-current { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted, #888); font-size: .8rem; }
+  .space-head-notice { margin: 0; padding: .35rem .6rem; color: var(--text, inherit); background: color-mix(in srgb, var(--accent) 10%, transparent); border: 1px solid var(--border, rgba(127,127,127,.22)); border-radius: .5rem; font-size: .82rem; }
+  .space-agent-trigger { display: inline-flex; align-items: center; min-height: 44px; margin-left: auto; padding: 0 .7rem; border: 1px solid var(--border, rgba(127,127,127,.24)); border-radius: .5rem; background: var(--surface, transparent); color: inherit; font: inherit; font-size: .85rem; cursor: pointer; }
+  .space-agent-trigger:focus-visible { outline: 2px solid var(--accent, #6c9fff); outline-offset: 1px; }
+  /* Space M007: the pane is a fourth column beside the page. Below 1200px the
+     details column steps aside, and below 1000px the pane shares the row with
+     the editor. On a phone it is a full-height sheet over the page. */
+  .space-content--pane { grid-template-columns: minmax(12rem, 15rem) minmax(0, 1fr) minmax(12rem, 16rem) minmax(17rem, 21rem); }
+  @media (max-width: 1200px) { .space-content--pane { grid-template-columns: minmax(12rem, 15rem) minmax(0, 1fr) minmax(16rem, 20rem); } .space-content--pane > :global(.space-details) { display: none; } }
+  @media (max-width: 1000px) { .space-content--pane { grid-template-columns: minmax(10rem, 12rem) minmax(0, 1fr); } .space-content--pane > :global(.page-agent-pane) { grid-column: 1 / -1; } }
+  @media (max-width: 640px) { .space-content--pane > :global(.page-agent-pane) { position: fixed; inset: 0; z-index: 60; border-left: 0; background: var(--surface, #fff); } }
   @media (max-width: 640px) { .space-page { padding: .6rem; } .space-content { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); height: calc(100dvh - 11rem); min-height: 24rem; } .space-tree-panel { display: none; } .space-pages-bar { display: flex; } .space-toolbar { gap: .25rem; } .space-toolbar :global(.btn) { padding-inline: .45rem; font-size: .75rem; } .space-archived-toggle { margin-left: 0; } .space-move-form { align-items: flex-start; flex-direction: column; } }
 
   /* M028: on a phone the page list is the page. With no page open the

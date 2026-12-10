@@ -110,8 +110,9 @@ pub enum Requirement {
     OwnerChat,
     /// A direct owner chat or bot wake, but not an agent or scheduled run.
     OwnerChatOrBot,
-    /// This scheduled run is explicitly scoped to a page refresh task.
-    PageRefresh,
+    /// This run may propose a revision: a scheduled page refresh, or a direct
+    /// owner chat whose conversation carries a page id (Space M007).
+    PageProposalScope,
     /// An ordinary or bot chat may create a scheduled task.
     ScheduleCreation,
     /// A scheduled or bot run with notifications on.
@@ -152,7 +153,7 @@ impl Requirement {
             Self::MemoryPolicy => "memory_unavailable",
             Self::OwnerChat => "owner_chat_unavailable",
             Self::OwnerChatOrBot => "owner_or_bot_unavailable",
-            Self::PageRefresh => "page_refresh_unavailable",
+            Self::PageProposalScope => "page_proposal_unavailable",
             Self::ScheduleCreation => "schedule_unavailable",
             Self::Notifications => "notify_unavailable",
             Self::AttachmentsListable | Self::AttachmentsReadable => "file_tools_unavailable",
@@ -180,7 +181,9 @@ impl Requirement {
             Self::OwnerChatOrBot => {
                 "This action is available only in a direct owner chat or bot wake."
             }
-            Self::PageRefresh => "This action is available only in a page refresh run.",
+            Self::PageProposalScope => {
+                "This action is available only in a page refresh run or a page chat about a page."
+            }
             Self::ScheduleCreation => "This run cannot create a scheduled task.",
             Self::Notifications => "This run cannot notify you.",
             Self::AttachmentsListable => "This conversation branch has no readable attachment.",
@@ -216,7 +219,7 @@ impl Requirement {
             Self::OwnerChatOrBot => {
                 !facts.agent_identity && !facts.scheduled && !facts.deep_requested
             }
-            Self::PageRefresh => facts.scheduled && facts.page_refresh,
+            Self::PageProposalScope => (facts.scheduled && facts.page_refresh) || facts.page_chat,
             Self::ScheduleCreation => facts.schedule_task_allowed,
             Self::Notifications => facts.notify_owner_allowed,
             Self::AttachmentsListable => facts.attachments_listable,
@@ -259,6 +262,9 @@ pub struct ToolAvailability {
     pub scheduled: bool,
     /// The scheduled task belongs to a page refresh.
     pub page_refresh: bool,
+    /// Space M007: this run is a direct owner chat whose conversation carries
+    /// a page id, so it may propose a revision of that page.
+    pub page_chat: bool,
     pub plugins_allowed: bool,
     /// Integration M015: the MCP host is attached, the kill switch is on and at
     /// least one tool is approved. Per-conversation consent and bot grants are
@@ -798,9 +804,9 @@ pub const CATALOG: &[ToolSpec] = &[
         description: "Submit a complete candidate page revision for owner review; this never writes the page head. The body is limited to 16 KiB.",
         category: ToolCategory::Documents,
         capability: CapabilityClass::Write,
-        surfaces: SurfaceMask::SCHEDULED,
+        surfaces: SurfaceMask::CHAT.union(SurfaceMask::SCHEDULED),
         default_enabled: true,
-        requirements: &[Requirement::PageRefresh],
+        requirements: &[Requirement::PageProposalScope],
         managed_by: None,
         family_prefix: None,
         execution: ToolExecution::Exclusive,
@@ -2030,7 +2036,7 @@ mod tests {
                 // read actions are widened to CHAT | SCHEDULED | BOT so a
                 // refresh run can read the page it refreshes. The write
                 // writes allow CHAT | BOT and the proposal action is
-                // SCHEDULED-only, so each entry keeps its own mask and the
+                // CHAT | SCHEDULED, so each entry keeps its own mask and the
                 // wire advertises exactly the actions that surface allows.
                 ("page", "page_create"),
                 ("page", "page_append"),
@@ -2209,6 +2215,60 @@ mod tests {
             ),
         ] {
             assert_eq!(spec.hard_refusal(&facts), Some(expected_refusal));
+        }
+    }
+
+    #[test]
+    fn page_proposals_are_scoped_to_page_chats_and_refresh_runs() {
+        let proposal = entry("page_propose_revision").unwrap();
+        assert_eq!(proposal.surfaces.names(), vec!["chat", "scheduled"]);
+
+        let owner_chat = ToolAvailability::default();
+        assert!(
+            !ToolSet::resolve(&owner_chat, &ToolSettings::default())
+                .contains("page_propose_revision")
+        );
+
+        let page_chat = ToolAvailability {
+            page_chat: true,
+            ..ToolAvailability::default()
+        };
+        assert!(
+            ToolSet::resolve(&page_chat, &ToolSettings::default())
+                .contains("page_propose_revision")
+        );
+
+        let refresh = ToolAvailability {
+            scheduled: true,
+            page_refresh: true,
+            ..ToolAvailability::default()
+        };
+        assert!(
+            ToolSet::resolve(&refresh, &ToolSettings::default()).contains("page_propose_revision")
+        );
+
+        let ordinary_scheduled = ToolAvailability {
+            scheduled: true,
+            ..ToolAvailability::default()
+        };
+        assert!(
+            !ToolSet::resolve(&ordinary_scheduled, &ToolSettings::default())
+                .contains("page_propose_revision")
+        );
+
+        for facts in [
+            ToolAvailability {
+                agent_identity: true,
+                page_chat: true,
+                ..ToolAvailability::default()
+            },
+            ToolAvailability {
+                deep_requested: true,
+                page_chat: true,
+                ..ToolAvailability::default()
+            },
+        ] {
+            assert_eq!(proposal.hard_refusal(&facts), Some("surface_unavailable"));
         }
     }
 

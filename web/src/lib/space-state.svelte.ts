@@ -11,6 +11,7 @@ import {
   listPageProposals,
   listPageRevisions,
   listPageSources,
+  listPageWatches,
   listPages,
   pageSourceValidationError,
   rejectPageProposal as rejectPageProposalApi,
@@ -32,6 +33,7 @@ import {
   type PageSourceValidationContext,
   type PageSummary
 } from './space-api';
+import { appendedDraftNotice, mergeAppendedDraft } from './components/space/page-merge';
 
 export type PageTreeNode = { page: PageSummary; children: PageTreeNode[] };
 
@@ -43,6 +45,14 @@ export type PageTreeNode = { page: PageSummary; children: PageTreeNode[] };
  * declined discard, and only then may the caller fall back.
  */
 export type OpenPageResult = 'opened' | 'superseded' | 'failed';
+
+/**
+ * The outcome of a live head read (Space M007).
+ *
+ * `reloaded` is a clean page taking a write, `merged` is an append-only
+ * write folded into the owner's draft, and `conflict` is anything else.
+ */
+export type HeadOutcome = 'unchanged' | 'reloaded' | 'merged' | 'conflict';
 
 export function buildPageTree(pages: PageSummary[]): PageTreeNode[] {
   const nodes = new Map<string, PageTreeNode>();
@@ -101,6 +111,15 @@ class SpaceState {
   current = $state<PageDetail | null>(null);
   draftTitle = $state('');
   draftBody = $state('');
+  /**
+   * Space M007: the body the draft was built from.
+   *
+   * The merge rule needs the base the owner's text started from: a head that
+   * extends it is an append, and anything else is a conflict.
+   */
+  draftBaseBody = $state('');
+  /** Space M007: the notice naming the write that landed beside the page. */
+  headNotice = $state('');
   revisions = $state<PageRevision[]>([]);
   sources = $state<PageSource[]>([]);
   proposals = $state<PageProposal[]>([]);
@@ -242,6 +261,8 @@ class SpaceState {
       this.current = null;
       this.draftTitle = '';
       this.draftBody = '';
+      this.draftBaseBody = '';
+      this.headNotice = '';
       this.livingPageId = null;
       this.sources = [];
       this.proposals = [];
@@ -261,6 +282,8 @@ class SpaceState {
       this.current = page;
       this.draftTitle = page.title;
       this.draftBody = page.body_md;
+      this.draftBaseBody = page.body_md;
+      this.headNotice = '';
       this.appliedProposalRevision = null;
       void this.loadPageChats(id);
       void this.loadLivingData(id);
@@ -323,6 +346,8 @@ class SpaceState {
       this.current = { ...page, ...saved };
       this.draftTitle = saved.title;
       this.draftBody = saved.body_md;
+      this.draftBaseBody = saved.body_md;
+      this.headNotice = '';
       await this.loadPages();
       return true;
     } catch (cause) {
@@ -364,6 +389,7 @@ class SpaceState {
       this.current = { ...page, ...saved };
       this.draftTitle = saved.title;
       this.draftBody = saved.body_md;
+      this.draftBaseBody = saved.body_md;
       await this.loadPages();
       this.checklistNotice =
         (checked ? 'Checked' : 'Unchecked') + ' “' + expectText + '”. Revision ' + saved.revision + '.';
@@ -386,6 +412,94 @@ class SpaceState {
   async reloadCurrent(): Promise<void> {
     const id = this.current?.id;
     if (id) await this.openPage(id, false, true);
+  }
+
+  /**
+   * Space M007: take a page the server just wrote.
+   *
+   * The undo restores a revision, and a write the owner did not make never
+   * replaces the owner's draft: a dirty draft is left exactly as it is.
+   */
+  async adoptHead(head: Page): Promise<void> {
+    const page = this.current;
+    if (!page) return;
+    const wasDirty = this.dirty;
+    this.current = { ...page, ...head };
+    if (!wasDirty) {
+      this.draftTitle = head.title;
+      this.draftBody = head.body_md;
+      this.draftBaseBody = head.body_md;
+    }
+    await this.loadPages();
+  }
+
+  /**
+   * Space M007: read the page head and settle what the owner sees.
+   *
+   * Three outcomes, and only one of them touches the owner's text: a clean
+   * draft reloads the page, a draft built on the same base takes an append,
+   * and anything else leaves the draft alone and fills the conflict shape the
+   * editor already shows. A poll that fails clears nothing and records
+   * nothing.
+   */
+  async pollHead(): Promise<HeadOutcome> {
+    const page = this.current;
+    if (!page) return 'unchanged';
+    let head: PageDetail;
+    try {
+      head = await getPage(page.id);
+    } catch {
+      return 'unchanged';
+    }
+    // The owner moved on while the head was in flight.
+    if (this.current?.id !== page.id) return 'unchanged';
+    if (head.revision === page.revision) return 'unchanged';
+    const author = await this.describeHeadAuthor(page.id);
+    if (!this.dirty) {
+      this.current = head;
+      this.draftTitle = head.title;
+      this.draftBody = head.body_md;
+      this.draftBaseBody = head.body_md;
+      this.headNotice = author + ' wrote revision ' + head.revision + '.';
+      return 'reloaded';
+    }
+    const merge = mergeAppendedDraft(this.draftBaseBody, head.body_md, this.draftBody);
+    if (merge.ok) {
+      // The head moves to the new revision, so the next save is guarded by
+      // it. The base stays, so a second append can still be merged.
+      this.current = { ...this.current, ...head };
+      this.draftBody = merge.merged;
+      this.headNotice = appendedDraftNotice(author, head.revision);
+      return 'merged';
+    }
+    // Anything else keeps the draft exactly as it is.
+    this.conflict = { currentRevision: head.revision, currentBodySha256: '', sourceRunId: null };
+    this.error = 'This page changed elsewhere. Your draft is still here.';
+    return 'conflict';
+  }
+
+  /**
+   * Space M007: who wrote the newest revision of a page, in words.
+   *
+   * A bot is named by the page's watch list, an agent is the agent, and the
+   * owner is the owner. An unreadable history falls back to the agent.
+   */
+  async describeHeadAuthor(pageId: string): Promise<string> {
+    try {
+      const revisions = await listPageRevisions(pageId, 1);
+      const newest = [...revisions].sort((left, right) => right.revision - left.revision)[0];
+      if (!newest) return 'The agent';
+      if (newest.author_kind === 'bot' && newest.author_id) {
+        const watches = await listPageWatches(pageId);
+        const watch = watches.find(item => item.bot_id === newest.author_id);
+        return watch?.bot_name || 'A bot';
+      }
+      if (newest.author_kind === 'agent') return 'The agent';
+      if (newest.author_kind === 'owner') return 'You';
+      return newest.author_kind;
+    } catch {
+      return 'The agent';
+    }
   }
 
   async move(id: string, parentId: string | null, expectedRevision?: number): Promise<boolean> {

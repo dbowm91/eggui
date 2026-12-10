@@ -34,7 +34,7 @@ describe('page editor proposal notices and preview', () => {
       pendingProposalCount: 2, appliedProposalRevision: 4, onReload
     }) });
 
-    expect(screen.getByText('2 pending refresh proposals need review. Your editor has not been reloaded.')).toBeTruthy();
+    expect(screen.getByText('2 pending proposals need review. Your editor has not been reloaded.')).toBeTruthy();
     expect(screen.getByText('A proposal was applied as revision 4. Your open editor and draft were not reloaded.')).toBeTruthy();
     expect(screen.getByRole('heading', { name: 'First' })).toBeTruthy();
     expect(screen.getByRole('heading', { name: 'Nested' })).toBeTruthy();

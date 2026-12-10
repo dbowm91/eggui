@@ -89,3 +89,71 @@ describe('space refresh switch', () => {
     expect(app.scheduledSettingsBusy).toBe('');
   });
 });
+
+describe('Space M007 conversation lease', () => {
+  function stubSelection(): ReturnType<typeof vi.spyOn> {
+    return vi.spyOn(app, 'selectConversation').mockImplementation(async (id: string) => {
+      app.selectedConversationId = id;
+    });
+  }
+
+  beforeEach(() => {
+    app.conversationLease = '';
+    app.messageDraft = '';
+    app.draftOwnerId = '';
+    app.selectedConversationId = '';
+    app.selectedConnectionId = '';
+    app.selectedModelId = '';
+  });
+
+  it('holds the selection against the route sync and gives it back on release', async () => {
+    const select = stubSelection();
+    app.selectedConversationId = 'chat-1';
+
+    await app.leaseConversation('page-chat');
+    expect(app.conversationLease).toBe('page-chat');
+    // The Space route names no conversation, so the route sync clears the
+    // selection. The lease keeps it.
+    app.clearConversation();
+    expect(app.selectedConversationId).toBe('page-chat');
+
+    await app.releaseConversationLease('chat-1');
+    expect(app.conversationLease).toBe('');
+    expect(select).toHaveBeenCalledWith('page-chat');
+    expect(select).toHaveBeenCalledWith('chat-1');
+  });
+
+  it('keeps the chat composer draft out of the leased conversation', async () => {
+    stubSelection();
+    app.messageDraft = 'the owner is writing';
+    app.draftOwnerId = 'chat-1';
+
+    await app.leaseConversation('page-chat');
+    expect(app.messageDraft).toBe('the owner is writing');
+    expect(app.draftOwnerId).toBe('chat-1');
+
+    await app.releaseConversationLease('chat-1');
+    expect(app.messageDraft).toBe('the owner is writing');
+    expect(app.draftOwnerId).toBe('chat-1');
+  });
+
+  it('releases the lease without touching the selection when the surface leaves', async () => {
+    stubSelection();
+    await app.leaseConversation('page-chat');
+
+    await app.releaseConversationLease(null);
+    expect(app.conversationLease).toBe('');
+    expect(app.selectedConversationId).toBe('page-chat');
+  });
+
+  it('refuses an empty pane message without touching the chat draft', async () => {
+    app.messageDraft = 'the owner is writing';
+    expect(await app.sendText('   ')).toBe(false);
+    expect(app.messageDraft).toBe('the owner is writing');
+  });
+
+  it('asks for a model before a pane send', async () => {
+    expect(await app.sendText('hello')).toBe(false);
+    expect(app.runError).toContain('model');
+  });
+});
