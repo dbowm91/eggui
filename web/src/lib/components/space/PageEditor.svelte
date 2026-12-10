@@ -11,7 +11,13 @@
   import PageSectionMenu from './PageSectionMenu.svelte';
   import PageBody from './PageBody.svelte';
   import PageInsertMenu from './PageInsertMenu.svelte';
-  import { insertReplacingSelection, type PageAssetReference, type PageInsertChoice } from './page-insert-content';
+  import {
+    insertBlockOverSelection,
+    insertReplacingSelection,
+    isBlockInsertItem,
+    type PageAssetReference,
+    type PageInsertChoice
+  } from './page-insert-content';
 
   let {
     page,
@@ -120,7 +126,9 @@
   }
 
   function applyInsertChoice(choice: PageInsertChoice): number {
-    const edit = insertReplacingSelection(body, choice.markdown, choice.selection.start, choice.selection.end);
+    const edit = isBlockInsertItem(choice.id)
+      ? insertBlockOverSelection(body, choice.markdown, choice.selection.start, choice.selection.end)
+      : insertReplacingSelection(body, choice.markdown, choice.selection.start, choice.selection.end);
     onBodyChange(edit.value);
     return edit.caret;
   }

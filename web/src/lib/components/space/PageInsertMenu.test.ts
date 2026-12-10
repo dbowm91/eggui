@@ -11,7 +11,9 @@ import {
   PAGE_INSERT_ITEMS,
   insertAtCaret,
   insertAtLineStart,
+  insertBlockOverSelection,
   insertReplacingSelection,
+  isBlockInsertItem,
   pageAssetReference,
   pageImageMarkdown,
   pageInsertMarkdown,
@@ -146,6 +148,28 @@ describe('page insert content', () => {
       value: '01multi\nline789', caret: 12, selectionStart: 12, selectionEnd: 12
     });
   });
+
+  it('gives a block insert a line of its own so it never lands inside a line', () => {
+    expect(isBlockInsertItem('heading-2')).toBe(true);
+    expect(isBlockInsertItem('chart')).toBe(true);
+    expect(isBlockInsertItem('image-from-library')).toBe(false);
+    // A caret at the end of a fence close: the block starts on the next line.
+    expect(insertBlockOverSelection('```', '## Untitled heading\n', 3, 3)).toEqual({
+      value: '```\n## Untitled heading\n', caret: 24, selectionStart: 24, selectionEnd: 24
+    });
+    // A caret that already sits at a line start keeps the exact Markdown.
+    expect(insertBlockOverSelection('Text\n', '## Untitled heading\n', 5, 5)).toEqual({
+      value: 'Text\n## Untitled heading\n', caret: 25, selectionStart: 25, selectionEnd: 25
+    });
+    // A caret in the middle of a line breaks that line first.
+    expect(insertBlockOverSelection('a\nb\n', '## Untitled heading\n', 2, 2)).toEqual({
+      value: 'a\n## Untitled heading\nb\n', caret: 22, selectionStart: 22, selectionEnd: 22
+    });
+    // A selection is replaced, and the break follows the selection.
+    expect(insertBlockOverSelection('Text\n', '## Untitled heading\n', 0, 4)).toEqual({
+      value: '## Untitled heading\n\n', caret: 20, selectionStart: 20, selectionEnd: 20
+    });
+  });
 });
 
 describe('PageInsertMenu', () => {
@@ -161,6 +185,21 @@ describe('PageInsertMenu', () => {
     await waitFor(() => expect(document.activeElement).toBe(textarea));
     expect(textarea.selectionStart).toBe(3);
     expect(textarea.selectionEnd).toBe(3);
+  });
+
+  it('opens again after a choice closed it', async () => {
+    const onChoose = vi.fn((choice: PageInsertChoice) => undefined);
+    const { props, rerender } = renderMenu({ onChoose });
+    await screen.findByRole('menu', { name: 'Insert page content' });
+
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Heading 2' }));
+    expect(onChoose).toHaveBeenCalledOnce();
+    expect(props.onOpenChange).toHaveBeenCalledWith(false);
+
+    await rerender({ ...props, open: false });
+    await rerender({ ...props, open: true });
+    expect(screen.getByRole('menu', { name: 'Insert page content' })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: 'Chart' })).toBeTruthy();
   });
 
   it('navigates with arrow keys and chooses the focused item with Enter', async () => {

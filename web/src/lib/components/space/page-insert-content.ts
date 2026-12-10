@@ -156,3 +156,45 @@ export function insertAtLineStart(value: string, insertedText: string, caret: nu
   const lineStart = value.lastIndexOf('\n', position - 1) + 1;
   return insertAtCaret(value, insertedText, lineStart);
 }
+
+/**
+ * The items that need a line of their own.
+ *
+ * A heading, a table or a fence is a block: it cannot share a line with
+ * other text without changing what the page means.
+ */
+const BLOCK_INSERT_ITEMS: ReadonlySet<PageInsertItemId> = new Set<PageInsertItemId>([
+  'heading-2',
+  'heading-3',
+  'checklist',
+  'table',
+  'code-block',
+  'chart',
+  'prompt'
+]);
+
+/** Whether an insert item is a block that needs a line of its own. */
+export function isBlockInsertItem(itemId: PageInsertItemId): boolean {
+  return BLOCK_INSERT_ITEMS.has(itemId);
+}
+
+/**
+ * Insert a block over the current selection.
+ *
+ * The block starts on a line of its own: when the selection begins in the
+ * middle of a line the insert breaks that line first, so a heading never
+ * lands inside a paragraph or a fence close.
+ */
+export function insertBlockOverSelection(
+  value: string,
+  insertedText: string,
+  selectionStart: number,
+  selectionEnd: number
+): PageTextEdit {
+  const first = offset(value, selectionStart);
+  const last = offset(value, selectionEnd);
+  const start = Math.min(first, last);
+  const end = Math.max(first, last);
+  const text = start > 0 && value[start - 1] !== '\n' ? '\n' + insertedText : insertedText;
+  return insertReplacingSelection(value, text, start, end);
+}
