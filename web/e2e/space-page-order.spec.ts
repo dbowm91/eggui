@@ -1,8 +1,11 @@
+import { mkdir } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = 'http://127.0.0.1:' + port;
 const headers = { Origin: origin, 'Content-Type': 'application/json' };
+const evidence = resolve(process.cwd(), '../plans/closure/space/010/screenshots');
 
 type PageSummary = { id: string; title: string };
 
@@ -29,6 +32,7 @@ async function reloadAndExpectOrder(page: Page, url: string, ids: string[], expe
 }
 
 test('Space page rows reorder by keyboard and keep sibling order after reload', async ({ page, request }) => {
+  await mkdir(evidence, { recursive: true });
   await page.setViewportSize({ width: 1440, height: 900 });
   const run = Date.now().toString(36) + '-' + Math.random().toString(16).slice(2, 8);
   const first = await createPage(request, 'M010 page order A ' + run);
@@ -38,6 +42,8 @@ test('Space page rows reorder by keyboard and keep sibling order after reload', 
   const initial = [third.id, second.id, first.id];
   const movedDown = [second.id, third.id, first.id];
   const url = '/#/space/pages/' + encodeURIComponent(third.id);
+  // The server answers with every root page, so only the tracked ones are compared.
+  const trackedOrder = (pages: PageSummary[]): string[] => pages.map(item => item.id).filter(id => ids.includes(id));
 
   await page.goto(url);
   const tree = page.locator('.space-tree-panel [role="tree"]');
@@ -58,7 +64,7 @@ test('Space page rows reorder by keyboard and keep sibling order after reload', 
   await page.getByRole('menuitem', { name: 'Move down' }).press('Enter');
   const downResult = await downResponse;
   expect(downResult.status()).toBe(200);
-  expect((await downResult.json() as PageSummary[]).map(item => item.id)).toEqual(movedDown);
+  expect(trackedOrder(await downResult.json() as PageSummary[])).toEqual(movedDown);
   await expect.poll(() => visiblePageIds(page, ids)).toEqual(movedDown);
   await expect(tree.getByRole('treeitem', { name: third.title, exact: true })).toBeFocused();
   await reloadAndExpectOrder(page, url, ids, movedDown);
@@ -73,7 +79,8 @@ test('Space page rows reorder by keyboard and keep sibling order after reload', 
   await page.getByRole('menuitem', { name: 'Move up' }).press('Enter');
   const upResult = await upResponse;
   expect(upResult.status()).toBe(200);
-  expect((await upResult.json() as PageSummary[]).map(item => item.id)).toEqual(initial);
+  expect(trackedOrder(await upResult.json() as PageSummary[])).toEqual(initial);
   await expect.poll(() => visiblePageIds(page, ids)).toEqual(initial);
   await reloadAndExpectOrder(page, url, ids, initial);
+  await page.screenshot({ path: resolve(evidence, 'space-m010-order-1440.png'), fullPage: true });
 });

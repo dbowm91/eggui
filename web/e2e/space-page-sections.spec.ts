@@ -47,7 +47,7 @@ test('Space M005 folds locally, reorders a whole draft section, saves explicitly
   expect(handleBox!.height, 'the phone section handle is at least 44 CSS pixels').toBeGreaterThanOrEqual(44);
   await alphaFold.click();
   await expect(alphaFold).toHaveAttribute('aria-expanded', 'false');
-  await expect(page.locator('.page-section-preview[data-section-key*="alpha"] .page-section-body')).toBeHidden();
+  await expect(page.locator('#sec-alpha-1 > .page-section-body')).toBeHidden();
   await page.reload();
   await expect(page.getByRole('button', { name: 'Unfold section Alpha' })).toHaveAttribute('aria-expanded', 'false');
   expect(await getStoredBody(request, id), 'folding never writes to the page').toBe(initialBody);
@@ -87,7 +87,7 @@ test('Space M005 pointer moves whole sibling sections and Escape cancels a drag'
   await openPage(page, id, 1440, 900);
 
   const gamma = page.getByRole('button', { name: 'Actions for section Gamma' });
-  const alphaHeading = page.locator('.page-section-preview').filter({ has: page.getByRole('heading', { name: 'Alpha' }) }).first().locator('.page-section-heading-row');
+  const alphaHeading = page.locator('#sec-alpha-1 > .page-section-heading-row');
   const from = await gamma.boundingBox();
   const to = await alphaHeading.boundingBox();
   expect(from).not.toBeNull();
