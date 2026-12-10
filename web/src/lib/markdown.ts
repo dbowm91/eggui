@@ -12,6 +12,7 @@ import 'highlight.js/styles/github-dark.css';
 import 'katex/dist/katex.min.css';
 import 'markdown-it-texmath/css/texmath.css';
 import type { WebEvidence } from './api';
+import { taskListPlugin } from './markdown-task-list';
 import { faviconUrl, remoteImageUrl, sourceLabel } from './sources';
 
 hljs.registerLanguage('javascript', javascript);
@@ -24,6 +25,8 @@ hljs.registerLanguage('typescript', typescript);
 type CitationEnv = {
   evidence: WebEvidence[];
   document?: boolean;
+  taskList?: boolean;
+  lineOffset?: number;
 };
 
 type CitationMeta = {
@@ -41,7 +44,8 @@ const markdown = new MarkdownIt({
   highlight: (code, language) => language && hljs.getLanguage(language)
     ? hljs.highlight(code, { language, ignoreIllegals: true }).value
     : hljs.highlightAuto(code).value
-}).use(texmath, { engine: katex, delimiters: 'dollars', katexOptions: { trust: false, throwOnError: false, output: 'mathml' } });
+}).use(texmath, { engine: katex, delimiters: 'dollars', katexOptions: { trust: false, throwOnError: false, output: 'mathml' } })
+  .use(taskListPlugin);
 
 markdown.renderer.rules.eggui_source = (tokens, index) => {
   const meta = tokens[index].meta as CitationMeta | undefined;
@@ -124,9 +128,14 @@ markdown.renderer.rules.link_open = (tokens, index, options, env, self) => {
 export function renderMarkdown(
   source: string,
   evidence: WebEvidence[] = [],
-  options: { document?: boolean } = {}
+  options: { document?: boolean; taskList?: boolean; lineOffset?: number } = {}
 ): string {
-  const env: CitationEnv = { evidence, document: options.document };
+  const env: CitationEnv = {
+    evidence,
+    document: options.document,
+    taskList: options.taskList,
+    lineOffset: options.lineOffset
+  };
   return DOMPurify.sanitize(markdown.render(source, env), {
     USE_PROFILES: { html: true, mathMl: true },
     ADD_ATTR: options.document ? ['target'] : []
