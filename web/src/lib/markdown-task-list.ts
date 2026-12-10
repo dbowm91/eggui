@@ -20,6 +20,10 @@ type MarkdownToken = {
 
 const TASK_MARKER = /^\[([ xX])\]/;
 
+/** The markdown-it token that opens a list item. It is a renderer token, not a
+ * content part, so it never reaches the shared content-part model. */
+const LIST_ITEM_OPEN = 'list_item_open';
+
 function escapeAttribute(value: string): string {
   return value
     .replace(/&/g, '&amp;')
@@ -51,8 +55,8 @@ export function taskListPlugin(md: MarkdownItInstance): void {
     if (!env?.taskList) return;
     const tokens = state.tokens as unknown as MarkdownToken[];
     for (let index = 0; index < tokens.length; index += 1) {
-      const item = tokens[index];
-      if (item.type !== 'list_item_open') continue;
+      const entry = tokens[index];
+      if (entry.type !== LIST_ITEM_OPEN) continue;
       const inline = inlineAfter(tokens, index);
       if (!inline) continue;
       const match = TASK_MARKER.exec(inline.content);
@@ -67,7 +71,7 @@ export function taskListPlugin(md: MarkdownItInstance): void {
         const childRest = children[0].content.slice(markerText.length);
         children[0].content = childRest.startsWith(' ') ? childRest.slice(1) : childRest;
       }
-      const line = (item.map ? item.map[0] : 0) + (env.lineOffset ?? 0);
+      const line = (entry.map ? entry.map[0] : 0) + (env.lineOffset ?? 0);
       const label = trimmedRest.split('\n')[0].trim().slice(0, 200);
       const html =
         '<input type="checkbox" class="page-task-item" data-task-line="' +
