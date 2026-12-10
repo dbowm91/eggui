@@ -79,7 +79,7 @@ pub use portable::{
 };
 pub use work_items::OwnerWorkItemRow;
 
-pub const SCHEMA_VERSION: i64 = 70;
+pub const SCHEMA_VERSION: i64 = 71;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -1841,7 +1841,7 @@ pub const MAX_NON_RETIRED_BOTS: i64 = 3;
 
 // Bots M003 wakes. The trigger list is the schema CHECK; the state list is the
 // complete lifecycle. A wake is open while it is queued, claimed or running.
-pub const BOT_WAKE_TRIGGERS: [&str; 7] = [
+pub const BOT_WAKE_TRIGGERS: [&str; 8] = [
     "timer",
     "standing",
     "task",
@@ -1849,6 +1849,7 @@ pub const BOT_WAKE_TRIGGERS: [&str; 7] = [
     "owner",
     "manual",
     "dream",
+    "page_event",
 ];
 pub const BOT_WAKE_OPEN_STATES: [&str; 3] = ["queued", "claimed", "running"];
 pub const BOT_WAKE_TERMINAL_STATES: [&str; 4] = ["completed", "failed", "cancelled", "skipped"];
@@ -16997,6 +16998,20 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
         if migrated == 69 {
             transaction.execute_batch(include_str!("../migrations/0070_pages_position.sql"))?;
             migrated = 70;
+        }
+        if migrated == 70 {
+            transaction.execute_batch(include_str!("../migrations/0071_page_events.sql"))?;
+            let foreign_key_violations: i64 = transaction.query_row(
+                "SELECT count(*) FROM pragma_foreign_key_check",
+                [],
+                |row| row.get(0),
+            )?;
+            if foreign_key_violations != 0 {
+                return Err(StoreError(
+                    "Page events migration left foreign key violations.".into(),
+                ));
+            }
+            migrated = 71;
         }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
@@ -39458,6 +39473,124 @@ mod memory_eligibility_tests {
         assert!(manager.iter().all(|item| item.status == "active"));
         assert_eq!(manager.len(), 4, "nothing was deleted or superseded");
     }
+}
+
+#[cfg(test)]
+mod page_event_migration_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn schema_70_page_event_migration_preserves_open_wakes_and_rebuilds_trigger_check() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("page-events-schema-70.sqlite3");
+        let store = Store::open(&path).await.unwrap();
+        let queued_bot = store.create_bot(Some("Queued fixture".into())).await.unwrap();
+        let claimed_bot = store.create_bot(Some("Claimed fixture".into())).await.unwrap();
+        let running_bot = store.create_bot(Some("Running fixture".into())).await.unwrap();
+        let queued_bot_id = queued_bot.id.clone();
+        store
+            .call(move |connection| {
+                for (id, bot_id, state) in [
+                    ("wake-queued", queued_bot.id.as_str(), "queued"),
+                    ("wake-claimed", claimed_bot.id.as_str(), "claimed"),
+                    ("wake-running", running_bot.id.as_str(), "running"),
+                ] {
+                    connection.execute(
+                        "INSERT INTO bot_wakes(id,bot_id,trigger,reason,state,scheduled_for_ms,claimed_at_ms,started_at_ms,created_at_ms) VALUES(?1,?2,'timer','migration fixture',?3,10,20,30,1)",
+                        params![id, bot_id, state],
+                    )?;
+                }
+                connection.execute_batch(
+                    "DROP TABLE page_watches;
+                     DROP TABLE page_events;
+                     CREATE TABLE bot_wakes_legacy (
+                         id TEXT PRIMARY KEY,
+                         bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+                         trigger TEXT NOT NULL CHECK(trigger IN ('timer','standing','task','notification','owner','manual','dream')),
+                         reason TEXT NOT NULL CHECK(length(reason) BETWEEN 1 AND 2000),
+                         state TEXT NOT NULL CHECK(state IN ('queued','claimed','running','completed','failed','cancelled','skipped')),
+                         scheduled_for_ms INTEGER NOT NULL,
+                         claimed_at_ms INTEGER,
+                         started_at_ms INTEGER,
+                         finished_at_ms INTEGER,
+                         attempts INTEGER NOT NULL DEFAULT 0,
+                         run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
+                         error_code TEXT,
+                         error_message TEXT,
+                         created_at_ms INTEGER NOT NULL,
+                         heartbeat_at_ms INTEGER,
+                         lease_token INTEGER NOT NULL DEFAULT 0 CHECK(lease_token >= 0),
+                         productive INTEGER NOT NULL DEFAULT 0 CHECK(productive IN (0,1))
+                     );
+                     INSERT INTO bot_wakes_legacy(
+                         id,bot_id,trigger,reason,state,scheduled_for_ms,claimed_at_ms,started_at_ms,
+                         finished_at_ms,attempts,run_id,error_code,error_message,created_at_ms,
+                         heartbeat_at_ms,lease_token,productive
+                     ) SELECT
+                         id,bot_id,trigger,reason,state,scheduled_for_ms,claimed_at_ms,started_at_ms,
+                         finished_at_ms,attempts,run_id,error_code,error_message,created_at_ms,
+                         heartbeat_at_ms,lease_token,productive
+                     FROM bot_wakes;
+                     DROP TABLE bot_wakes;
+                     ALTER TABLE bot_wakes_legacy RENAME TO bot_wakes;
+                     CREATE INDEX bot_wakes_due ON bot_wakes(state, scheduled_for_ms);
+                     CREATE UNIQUE INDEX bot_wakes_one_open ON bot_wakes(bot_id)
+                         WHERE state IN ('queued','claimed','running');
+                     CREATE INDEX bot_wakes_bot_created ON bot_wakes(bot_id, created_at_ms);
+                     CREATE INDEX bot_wakes_lease ON bot_wakes(state, heartbeat_at_ms);
+                     PRAGMA user_version=70;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(store);
+
+        let migrated = Store::open(&path).await.unwrap();
+        let (wakes, violations, version, trigger_checks) = migrated
+            .call(move |connection| {
+                let wakes = {
+                    let mut statement = connection.prepare(
+                        "SELECT id,state FROM bot_wakes WHERE id LIKE 'wake-%' ORDER BY id",
+                    )?;
+                    statement
+                        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                let violations = connection.query_row(
+                    "SELECT count(*) FROM pragma_foreign_key_check",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                let version = connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+                let trigger_checks = {
+                    let accepts_page_event = connection.execute(
+                        "INSERT INTO bot_wakes(id,bot_id,trigger,reason,state,scheduled_for_ms,created_at_ms) VALUES('wake-page-event',?1,'page_event','fixture','completed',1,1)",
+                        [queued_bot_id.as_str()],
+                    ).is_ok();
+                    let rejects_bogus = connection.execute(
+                        "INSERT INTO bot_wakes(id,bot_id,trigger,reason,state,scheduled_for_ms,created_at_ms) VALUES('wake-bogus',?1,'bogus','fixture','completed',1,1)",
+                        [queued_bot_id.as_str()],
+                    ).is_err();
+                    (accepts_page_event, rejects_bogus)
+                };
+                Ok((wakes, violations, version, trigger_checks))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            wakes,
+            vec![
+                ("wake-claimed".into(), "claimed".into()),
+                ("wake-queued".into(), "queued".into()),
+                ("wake-running".into(), "running".into()),
+            ]
+        );
+        assert_eq!(trigger_checks, (true, true));
+        assert_eq!(violations, 0);
+        assert_eq!(version, 71);
+    }
+
 }
 
 #[cfg(test)]
