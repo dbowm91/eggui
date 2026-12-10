@@ -1,28 +1,132 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import PageEditor from './PageEditor.svelte';
 import type { PageDetail } from '../../space-api';
-
-afterEach(cleanup);
 
 const page: PageDetail = {
   id: 'page-1', parent_id: null, title: 'Living page', body_md: 'Unsaved draft', revision: 3,
   created_at_ms: 1, updated_at_ms: 2, archived_at_ms: null, auto_apply: false, last_refresh_at_ms: null, path: [], assets: []
 };
 
-describe('page editor proposal notices', () => {
-  it('shows pending and applied proposal notices without replacing the editor draft', async () => {
+function props(overrides: Record<string, unknown> = {}) {
+  return {
+    page, title: page.title, body: 'Unsaved draft', saving: false, dirty: true, error: '', conflict: null,
+    onTitleChange: vi.fn(), onBodyChange: vi.fn(), onSave: vi.fn(), onReload: vi.fn(), onCopyDraft: vi.fn(),
+    ...overrides
+  };
+}
+
+beforeEach(() => {
+  window.localStorage.clear();
+  vi.spyOn(window, 'confirm').mockReturnValue(true);
+});
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+describe('page editor proposal notices and preview', () => {
+  it('keeps proposal notices and the editor draft while rendering Markdown by section', async () => {
     const onReload = vi.fn();
-    render(PageEditor, { props: {
-      page, title: page.title, body: 'Unsaved draft', saving: false, dirty: true, error: '', conflict: null,
-      pendingProposalCount: 2, appliedProposalRevision: 4, onTitleChange: vi.fn(), onBodyChange: vi.fn(),
-      onSave: vi.fn(), onReload, onCopyDraft: vi.fn()
-    } });
+    render(PageEditor, { props: props({
+      body: '# First\nFirst body\n## Nested\nNested body\n# Second\nSecond body',
+      pendingProposalCount: 2, appliedProposalRevision: 4, onReload
+    }) });
 
     expect(screen.getByText('2 pending refresh proposals need review. Your editor has not been reloaded.')).toBeTruthy();
     expect(screen.getByText('A proposal was applied as revision 4. Your open editor and draft were not reloaded.')).toBeTruthy();
-    expect((screen.getByRole('textbox', { name: 'Markdown editor' }) as HTMLTextAreaElement).value).toBe('Unsaved draft');
+    expect(screen.getByRole('heading', { name: 'First' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Nested' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Second' })).toBeTruthy();
+    expect(screen.getByText('First body')).toBeTruthy();
+    expect(screen.getByText('Nested body')).toBeTruthy();
+    expect((screen.getByRole('textbox', { name: 'Markdown editor' }) as HTMLTextAreaElement).value).toContain('# First');
     await fireEvent.click(screen.getByRole('button', { name: 'Reload current page' }));
     expect(onReload).toHaveBeenCalledOnce();
+  });
+});
+
+describe('page section folds and actions', () => {
+  it('folds locally, persists by page, and does not send a body or save operation', async () => {
+    const onBodyChange = vi.fn();
+    const onSave = vi.fn();
+    const body = '# One\nBody one\n# Two\nBody two\n';
+    const firstRender = render(PageEditor, { props: props({ body, onBodyChange, onSave }) });
+    const fold = screen.getByRole('button', { name: 'Fold section One' });
+    expect(fold.getAttribute('aria-controls')).toContain('page-section-body-');
+    expect(fold.getAttribute('aria-expanded')).toBe('true');
+    await fireEvent.click(fold);
+    expect(fold.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.getByText('Body one').closest('[hidden]')).not.toBeNull();
+    expect(screen.getByRole('heading', { name: 'One' })).toBeTruthy();
+    expect(onBodyChange).not.toHaveBeenCalled();
+    expect(onSave).not.toHaveBeenCalled();
+    expect(JSON.parse(window.localStorage.getItem('eggui.pageFolds.page-1') ?? '[]')).toHaveLength(1);
+    firstRender.unmount();
+    render(PageEditor, { props: props({ body }) });
+    expect(screen.getByRole('button', { name: 'Unfold section One' }).getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('prunes unknown fold keys when the current body no longer has those headings', async () => {
+    window.localStorage.setItem('eggui.pageFolds.page-1', JSON.stringify(['2|gone|1']));
+    render(PageEditor, { props: props({ body: '# Here\nVisible' }) });
+    await waitFor(() => expect(window.localStorage.getItem('eggui.pageFolds.page-1')).toBe('[]'));
+  });
+
+  it('keeps section mutations in the draft and preserves a stale-save conflict', async () => {
+    const onBodyChange = vi.fn();
+    const onSave = vi.fn();
+    const body = '# One\none\n# Two\ntwo\n';
+    render(PageEditor, { props: props({
+      body, dirty: true, onBodyChange, onSave,
+      conflict: { currentRevision: 4, currentBodySha256: 'current' }
+    }) });
+    await fireEvent.click(screen.getByRole('button', { name: 'Actions for section Two' }));
+    const menu = await screen.findByRole('menu');
+    expect(menu).toBeTruthy();
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Move up' }));
+    expect(onBodyChange).toHaveBeenCalledWith('# Two\ntwo\n# One\none\n');
+    expect(onBodyChange).not.toHaveBeenCalledWith(expect.stringContaining('saved'));
+    expect(screen.getByRole('alert').textContent).toContain('Your draft remains unchanged.');
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false);
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('asks once before deleting and names the selected section', async () => {
+    const onBodyChange = vi.fn();
+    render(PageEditor, { props: props({ body: '# Keep\na\n# Remove me\nb\n', onBodyChange }) });
+    await fireEvent.click(screen.getByRole('button', { name: 'Actions for section Remove me' }));
+    await fireEvent.click(await screen.findByRole('menuitem', { name: 'Delete' }));
+    expect(window.confirm).toHaveBeenCalledOnce();
+    expect(window.confirm).toHaveBeenCalledWith('Delete the “Remove me” section?');
+    expect(onBodyChange).toHaveBeenCalledWith('# Keep\na\n');
+  });
+
+  it('restores focus to the handle on Escape and returns the editor caret after insertion', async () => {
+    const body = '# One\none\n# Two\ntwo\n';
+    const onBodyChange = vi.fn();
+    render(PageEditor, { props: props({ body, onBodyChange }) });
+    const trigger = screen.getByRole('button', { name: 'Actions for section One' });
+    await fireEvent.click(trigger);
+    const menu = await screen.findByRole('menu');
+    await fireEvent.keyDown(menu, { key: 'Escape' });
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
+
+    await fireEvent.click(trigger);
+    await fireEvent.click(await screen.findByRole('menuitem', { name: 'Insert below' }));
+    const input = await screen.findByRole('textbox', { name: 'New heading' });
+    await fireEvent.input(input, { target: { value: 'New part' } });
+    await fireEvent.submit(input.closest('form')!);
+    expect(onBodyChange).toHaveBeenCalledWith('# One\none\n# New part\n# Two\ntwo\n');
+    const editor = screen.getByRole('textbox', { name: 'Markdown editor' });
+    await waitFor(() => expect(document.activeElement).toBe(editor));
+  });
+
+  it('leaves a read-only page without content mutation controls enabled', () => {
+    render(PageEditor, { props: props({ body: '# Locked\nText', disabled: true }) });
+    expect((screen.getByRole('button', { name: 'Actions for section Locked' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('textbox', { name: 'Markdown editor' }) as HTMLTextAreaElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
   });
 });

@@ -27,6 +27,7 @@ type CitationEnv = {
   document?: boolean;
   taskList?: boolean;
   lineOffset?: number;
+  taskListDisabled?: boolean;
 };
 
 type CitationMeta = {
@@ -128,13 +129,14 @@ markdown.renderer.rules.link_open = (tokens, index, options, env, self) => {
 export function renderMarkdown(
   source: string,
   evidence: WebEvidence[] = [],
-  options: { document?: boolean; taskList?: boolean; lineOffset?: number } = {}
+  options: { document?: boolean; taskList?: boolean; lineOffset?: number; taskListDisabled?: boolean } = {}
 ): string {
   const env: CitationEnv = {
     evidence,
     document: options.document,
     taskList: options.taskList,
-    lineOffset: options.lineOffset
+    lineOffset: options.lineOffset,
+    taskListDisabled: options.taskListDisabled
   };
   return DOMPurify.sanitize(markdown.render(source, env), {
     USE_PROFILES: { html: true, mathMl: true },

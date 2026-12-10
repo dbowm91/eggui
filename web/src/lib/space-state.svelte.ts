@@ -19,6 +19,7 @@ import {
   restorePage as restorePageApi,
   restorePageRevision,
   SpaceApiError,
+  togglePageChecklist,
   updatePage,
   type CreatePageSourceInput,
   type Page,
@@ -125,6 +126,7 @@ class SpaceState {
   saving = $state(false);
   error = $state('');
   conflict = $state<{ currentRevision: number; currentBodySha256: string; sourceRunId?: string | null } | null>(null);
+  checklistNotice = $state('');
   showArchived = $state(false);
   // Which branches of the tree are open. The state belongs to Space and not
   // to the tree component, so the tree keeps its shape while the owner looks
@@ -340,6 +342,47 @@ class SpaceState {
     }
   }
 
+  /**
+   * Space M008: check or uncheck one checklist item.
+   *
+   * The write is line addressed and revision checked. A stale revision leaves
+   * the draft alone and fills the conflict shape the editor already shows.
+   */
+  async toggleChecklist(line: number, checked: boolean, expectText: string): Promise<boolean> {
+    const page = this.current;
+    if (!page) return false;
+    this.error = '';
+    this.conflict = null;
+    this.checklistNotice = '';
+    try {
+      const saved = await togglePageChecklist(page.id, {
+        expected_revision: page.revision,
+        line,
+        checked,
+        expect_text: expectText
+      });
+      this.current = { ...page, ...saved };
+      this.draftTitle = saved.title;
+      this.draftBody = saved.body_md;
+      await this.loadPages();
+      this.checklistNotice =
+        (checked ? 'Checked' : 'Unchecked') + ' “' + expectText + '”. Revision ' + saved.revision + '.';
+      return true;
+    } catch (cause) {
+      if (cause instanceof SpaceApiError && cause.status === 409 && cause.code === 'page_revision_conflict') {
+        this.conflict = {
+          currentRevision: cause.currentRevision ?? page.revision,
+          currentBodySha256: cause.currentBodySha256 ?? '',
+          sourceRunId: cause.sourceRunId ?? null
+        };
+        this.error = 'This page changed elsewhere. Your draft is still here.';
+      } else {
+        this.error = messageOf(cause, 'The checklist item could not be changed.');
+      }
+      return false;
+    }
+  }
+
   async reloadCurrent(): Promise<void> {
     const id = this.current?.id;
     if (id) await this.openPage(id, false, true);
@@ -435,6 +478,34 @@ class SpaceState {
     }
   }
 
+  /**
+   * Space M006: create the server-side page_assets reference only.
+   *
+   * The reference lands before any Markdown line points at it, so a failed
+   * reference never leaves an image line pointing at nothing.
+   */
+  async createAssetReference(asset: { attachment_id: string; name: string; media_type: string; caption?: string | null }): Promise<PageAsset | null> {
+    const page = this.current;
+    if (!page) return null;
+    const href = pageAttachmentUrl(asset.attachment_id);
+    if (!href) {
+      this.error = 'This file has an invalid attachment id and cannot be inserted.';
+      return null;
+    }
+    try {
+      const row = await attachPageAsset(page.id, { attachment_id: asset.attachment_id, caption: asset.caption ?? null });
+      const savedRow: PageAsset = { ...row, name: asset.name, media_type: asset.media_type };
+      if (!page.assets.some(item => item.attachment_id === savedRow.attachment_id)) {
+        this.current = { ...page, assets: [...page.assets, savedRow] };
+      }
+      this.error = '';
+      return savedRow;
+    } catch (cause) {
+      this.error = messageOf(cause, 'The file could not be inserted.');
+      return null;
+    }
+  }
+
   async addAssetReference(asset: { attachment_id: string; name: string; media_type: string; caption?: string | null }): Promise<boolean> {
     const page = this.current;
     if (!page) return false;
@@ -443,23 +514,14 @@ class SpaceState {
       this.error = 'This file has an invalid attachment id and cannot be inserted.';
       return false;
     }
-    try {
-      const row = await attachPageAsset(page.id, { attachment_id: asset.attachment_id, caption: asset.caption ?? null });
-      const label = markdownLabel(asset.name || 'file');
-      const isRaster = /^image\/(?:png|jpeg|gif|webp|avif)$/i.test(asset.media_type);
-      const reference = (isRaster ? '![' + label + '](' + href + ')' : '[' + label + '](' + href + ')');
-      const separator = this.draftBody.trim() ? '\n\n' : '';
-      this.draftBody += separator + reference;
-      const savedRow: PageAsset = { ...row, name: asset.name, media_type: asset.media_type };
-      if (!page.assets.some(item => item.attachment_id === savedRow.attachment_id)) {
-        this.current = { ...page, assets: [...page.assets, savedRow] };
-      }
-      this.error = '';
-      return true;
-    } catch (cause) {
-      this.error = messageOf(cause, 'The file could not be inserted.');
-      return false;
-    }
+    const savedRow = await this.createAssetReference(asset);
+    if (!savedRow) return false;
+    const label = markdownLabel(asset.name || 'file');
+    const isRaster = /^image\/(?:png|jpeg|gif|webp|avif)$/i.test(asset.media_type);
+    const reference = (isRaster ? '![' + label + '](' + href + ')' : '[' + label + '](' + href + ')');
+    const separator = this.draftBody.trim() ? '\n\n' : '';
+    this.draftBody += separator + reference;
+    return true;
   }
 
   async removeAsset(attachmentId: string): Promise<void> {

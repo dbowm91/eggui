@@ -102,7 +102,8 @@ describe('page insert content', () => {
     const fence = String.fromCharCode(96).repeat(3);
     expect(pageInsertMarkdown('code-block')).toBe(fence + 'text\nYour code here\n' + fence + '\n');
     expect(pageInsertMarkdown('chart')).toBe(CHART_INSERT_TEMPLATE);
-    expect(CHART_INSERT_TEMPLATE).toContain('Chart fields to edit: type, title, data.values, x.key, series[].key, series[].name');
+    expect(CHART_INSERT_TEMPLATE).toContain('Chart fields to edit: type, title, subtitle, data.values, x.key, series[].key, series[].name');
+    expect(CHART_INSERT_TEMPLATE).not.toContain('<!--');
     expect(pageInsertMarkdown('prompt')).toBe(fence + 'prompt\nWrite your prompt here.\n' + fence + '\n');
     expect(pageInsertMarkdown('image-from-library')).toBeNull();
     expect(pageInsertMarkdown('link-to-page')).toBeNull();
@@ -120,10 +121,18 @@ describe('page insert content', () => {
     const start = markdown!.indexOf(fence + 'chart\n') + fence.length + 'chart\n'.length;
     const end = markdown!.indexOf('\n' + fence, start);
     const exactInsertedPayload = markdown!.slice(start, end);
-    expect(exactInsertedPayload).toBe(CHART_SPEC_TEMPLATE);
     const result = parseChartSpec(exactInsertedPayload);
     expect(result.ok).toBe(true);
-    if (result.ok) expect(result.warnings).toEqual([]);
+    if (result.ok) {
+      expect(result.warnings).toEqual([]);
+      expect(result.spec.title).toBe('Revenue by month');
+      expect(result.spec.subtitle).toContain('Chart fields to edit');
+    }
+    const parsedPayload = JSON.parse(exactInsertedPayload);
+    expect(parsedPayload.version).toBe(1);
+    expect(parsedPayload.series).toEqual([{ key: 'revenue', name: 'Revenue' }]);
+    expect(CHART_SPEC_TEMPLATE).toContain('"version": 1');
+    expect(CHART_SPEC_TEMPLATE).not.toContain('subtitle');
   });
 
   it('inserts at a caret, at a line start, and over a selection with the caret at the end', () => {

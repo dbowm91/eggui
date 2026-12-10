@@ -7,6 +7,8 @@ export type TaskListEnv = {
   taskList?: boolean;
   /** Lines before the rendered slice in the whole page body, for line addressing. */
   lineOffset?: number;
+  /** Render the checkboxes disabled, so the control cannot be used. */
+  taskListDisabled?: boolean;
 };
 
 type MarkdownToken = {
@@ -72,6 +74,7 @@ export function taskListPlugin(md: MarkdownItInstance): void {
         line +
         '"' +
         (checked ? ' checked' : '') +
+        (env.taskListDisabled ? ' disabled' : '') +
         ' aria-label="' +
         escapeAttribute(label || 'Checklist item') +
         '">';

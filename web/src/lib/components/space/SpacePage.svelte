@@ -5,7 +5,9 @@
   import { router } from '../../router.svelte';
   import { libraryState } from '../../library-state.svelte';
   import { spaceState, pageAttachmentUrl } from '../../space-state.svelte';
-  import { createPageChat, refreshOutcomeLabel, type PageSummary } from '../../space-api';
+  import { createPageChat, listPageChats, refreshOutcomeLabel, type PageSummary } from '../../space-api';
+  import { app } from '../../app-state.svelte';
+  import type { PageAssetReference } from './page-insert-content';
   import LibraryPage from '../library/LibraryPage.svelte';
   import Button from '../ui/Button.svelte';
   import PageTree from './PageTree.svelte';
@@ -38,6 +40,13 @@
     // owner was elsewhere, so the head is re-read unless the owner still has
     // unsaved changes that would be lost with it.
     if (view === 'pages' && pageId) void spaceState.openPage(pageId, false, !spaceState.dirty);
+  });
+
+  $effect(() => {
+    // The insert menu offers the Library assets, so the list is loaded once a
+    // page is open.
+    if (!spaceState.current || libraryState.assets.length || libraryState.loading) return;
+    void libraryState.load();
   });
 
   $effect(() => {
@@ -228,6 +237,46 @@
     } finally {
       creatingPageChat = false;
     }
+  }
+
+  /**
+   * Space M006: a prompt card opens the page chat with the prompt text.
+   *
+   * The draft is owned by the chat before the conversation loads, or the load
+   * would replace it with an empty draft.
+   */
+  async function chatAboutPrompt(promptText: string): Promise<void> {
+    const page = spaceState.current;
+    if (!page || creatingPageChat) return;
+    creatingPageChat = true;
+    actionError = '';
+    try {
+      const chats = await listPageChats(page.id);
+      const chat = chats.length ? chats[0] : await createPageChat(page.id);
+      app.draftOwnerId = chat.id;
+      app.messageDraft = promptText;
+      await app.selectConversation(chat.id);
+      router.navigate('/chat/' + encodeURIComponent(chat.id));
+    } catch (cause) {
+      actionError = cause instanceof Error ? cause.message : 'A chat for this page could not be opened.';
+    } finally {
+      creatingPageChat = false;
+    }
+  }
+
+  /** Space M006: the reference lands before any Markdown line points at it. */
+  async function createAssetReference(reference: PageAssetReference): Promise<boolean> {
+    const created = await spaceState.createAssetReference({
+      attachment_id: reference.attachment_id,
+      name: reference.name,
+      media_type: reference.media_type
+    });
+    return created !== null;
+  }
+
+  /** Space M008: check or uncheck one checklist item of the saved page. */
+  async function toggleChecklist(line: number, checked: boolean, expectText: string): Promise<boolean> {
+    return spaceState.toggleChecklist(line, checked, expectText);
   }
 
   function openPageChat(conversationId: string) {
@@ -422,11 +471,17 @@
         conflict={spaceState.conflict}
         pendingProposalCount={spaceState.proposals.filter(proposal => proposal.page_id === spaceState.current?.id && proposal.status === 'pending').length}
         appliedProposalRevision={spaceState.appliedProposalRevision}
+        libraryAssets={libraryState.assets}
+        pageTree={spaceState.tree}
+        notice={spaceState.checklistNotice}
         onTitleChange={value => (spaceState.draftTitle = value)}
         onBodyChange={value => (spaceState.draftBody = value)}
         onSave={() => void spaceState.save()}
         onReload={() => void reloadAppliedProposal()}
         onCopyDraft={() => void copyDraft()}
+        onChatAboutPrompt={chatAboutPrompt}
+        onCreateAssetReference={createAssetReference}
+        onToggleChecklist={toggleChecklist}
       />
       <PageDetails
         page={spaceState.current}

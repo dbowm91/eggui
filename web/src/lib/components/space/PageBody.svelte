@@ -11,7 +11,9 @@
     sectionKey,
     agentWriting,
     onChatAboutPrompt,
-    attachments = []
+    attachments = [],
+    lineOffset = 0,
+    readOnlyChecks = false
   }: {
     body: string;
     pageId: string;
@@ -19,6 +21,10 @@
     agentWriting: boolean;
     onChatAboutPrompt: (promptText: string) => void;
     attachments?: ChartAttachment[];
+    /** Lines before this slice in the page body, so a checkbox addresses the right line. */
+    lineOffset?: number;
+    /** The draft differs from the saved page, so the checkboxes are read-only. */
+    readOnlyChecks?: boolean;
   } = $props();
 
   const sections = $derived(splitPageBodySegments(body));
@@ -53,7 +59,7 @@
   {#each sections as segment, position (position)}
     {#if segment.kind === 'text'}
       {#if segment.markdown.trim()}
-        <div class="page-body-text markdown" dir="auto">{@html renderMarkdown(segment.markdown)}</div>
+        <div class="page-body-text markdown" dir="auto">{@html renderMarkdown(segment.markdown, [], { taskList: true, lineOffset: lineOffset + segment.startLine, taskListDisabled: readOnlyChecks })}</div>
       {/if}
     {:else if segment.kind === 'prompt'}
       <aside class="page-prompt-card" aria-label="Prompt card">

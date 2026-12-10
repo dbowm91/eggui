@@ -30,8 +30,10 @@ export const PAGE_INSERT_ITEMS: readonly PageInsertItem[] = [
   { id: 'link-to-page', label: 'Link to page', kind: 'page-picker' }
 ];
 
-/** The version-1 example from MODEL_UI_SYSTEM_PROMPT in the server. */
-export const CHART_SPEC_TEMPLATE = JSON.stringify({
+const FENCE = String.fromCharCode(96).repeat(3);
+
+/** The version-1 example the chart specification documents. */
+const CHART_EXAMPLE = {
   version: 1,
   type: 'bar',
   title: 'Revenue by month',
@@ -43,14 +45,28 @@ export const CHART_SPEC_TEMPLATE = JSON.stringify({
   },
   x: { key: 'month' },
   series: [{ key: 'revenue', name: 'Revenue' }]
-}, null, 2);
+};
 
-const FENCE = String.fromCharCode(96).repeat(3);
+/** The documented version-1 chart spec. */
+export const CHART_SPEC_TEMPLATE = JSON.stringify(CHART_EXAMPLE, null, 2);
 
-/** Keep the field note outside the JSON payload so parseChartSpec stays warning-free. */
+/**
+ * The chart a new page starts with.
+ *
+ * The field note rides in the chart's own subtitle: the preview shows it on
+ * the chart, the page keeps no stray comment line, and the spec still parses
+ * without a warning.
+ */
 export const CHART_INSERT_TEMPLATE =
-  '<!-- Chart fields to edit: type, title, data.values, x.key, series[].key, series[].name -->\n' +
-  FENCE + 'chart\n' + CHART_SPEC_TEMPLATE + '\n' + FENCE + '\n';
+  FENCE + 'chart\n' + JSON.stringify({
+    version: CHART_EXAMPLE.version,
+    type: CHART_EXAMPLE.type,
+    title: CHART_EXAMPLE.title,
+    subtitle: 'Chart fields to edit: type, title, subtitle, data.values, x.key, series[].key, series[].name.',
+    data: CHART_EXAMPLE.data,
+    x: CHART_EXAMPLE.x,
+    series: CHART_EXAMPLE.series
+  }, null, 2) + '\n' + FENCE + '\n';
 
 const TEXT_INSERTS: Partial<Record<PageInsertItemId, string>> = {
   'heading-2': '## Untitled heading\n',

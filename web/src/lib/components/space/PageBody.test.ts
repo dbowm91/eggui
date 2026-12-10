@@ -82,6 +82,15 @@ describe('PageBody', () => {
     expect(onChatAboutPrompt).toHaveBeenCalledWith(promptText);
   });
 
+  it('addresses a checklist item after a chart fence by its line in the page body', () => {
+    const body = ['# Title', '', fence('chart', chart), '', '- [ ] Task after the chart'].join('\n');
+    const { container } = render(PageBody, { props: props({ body, lineOffset: 10 }) });
+    const input = container.querySelector('input.page-task-item');
+
+    expect(input?.getAttribute('data-task-line')).toBe('16');
+    expect(input?.getAttribute('aria-label')).toBe('Task after the chart');
+  });
+
   it('keeps a chart fence nested inside another fence as ordinary text', () => {
     const nested = ['~~~~markdown', '\x60\x60\x60chart', chart, '\x60\x60\x60', '~~~~'].join('\n');
     const segments = splitPageBodySegments(nested);
