@@ -10,6 +10,7 @@ vi.mock('../../space-api', async importOriginal => {
     getPage: vi.fn(),
     listPageRevisions: vi.fn(),
     listPages: vi.fn(),
+    reorderPage: vi.fn(),
     restorePage: vi.fn(),
     restorePageRevision: vi.fn(),
     updatePage: vi.fn()
@@ -46,6 +47,7 @@ beforeEach(() => {
   vi.mocked(api.getPage).mockReset().mockResolvedValue({ ...page });
   vi.mocked(api.listPageRevisions).mockReset().mockResolvedValue([]);
   vi.mocked(api.listPages).mockReset().mockResolvedValue([page, child, grandchild]);
+  vi.mocked(api.reorderPage).mockReset().mockResolvedValue([]);
   vi.mocked(api.restorePage).mockReset().mockResolvedValue(undefined);
   vi.mocked(api.restorePageRevision).mockReset();
   vi.mocked(api.updatePage).mockReset().mockResolvedValue({ ...page, revision: 2, body_md: 'My draft' });
@@ -57,6 +59,31 @@ afterEach(() => {
 });
 
 describe('Space page state', () => {
+  it('preserves the server sibling order instead of sorting by recency', () => {
+    const firstRoot: PageSummary = { ...page, id: 'root-first', title: 'First root', updated_at_ms: 1 };
+    const secondRoot: PageSummary = { ...page, id: 'root-second', title: 'Second root', updated_at_ms: 20 };
+    const parent: PageSummary = { ...page, id: 'parent', title: 'Parent', updated_at_ms: 50 };
+    const firstChild: PageSummary = { ...child, id: 'child-first', parent_id: 'parent', title: 'First child', updated_at_ms: 2 };
+    const secondChild: PageSummary = { ...child, id: 'child-second', parent_id: 'parent', title: 'Second child', updated_at_ms: 30 };
+
+    const tree = buildPageTree([firstRoot, secondRoot, parent, firstChild, secondChild]);
+
+    expect(tree.map(node => node.page.id)).toEqual(['root-first', 'root-second', 'parent']);
+    expect(tree[2].children.map(node => node.page.id)).toEqual(['child-first', 'child-second']);
+  });
+
+  it('applies the new sibling order returned by the reorder API', async () => {
+    const first: PageSummary = { ...page, id: 'first', title: 'First' };
+    const second: PageSummary = { ...page, id: 'second', title: 'Second' };
+    spaceState.pages = [first, second];
+    vi.mocked(api.reorderPage).mockResolvedValue([second, first]);
+
+    await expect(spaceState.reorderPage('first', 'down')).resolves.toBe(true);
+
+    expect(api.reorderPage).toHaveBeenCalledWith('first', 'down');
+    expect(spaceState.pages.map(item => item.id)).toEqual(['second', 'first']);
+  });
+
   it.each([{ ctrlKey: true }, { metaKey: true }])('saves from the editor shortcut', async modifier => {
     spaceState.draftBody = 'My draft';
     const onSave = vi.fn(() => { void spaceState.save(); });

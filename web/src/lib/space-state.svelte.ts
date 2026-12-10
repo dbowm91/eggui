@@ -15,6 +15,7 @@ import {
   pageSourceValidationError,
   rejectPageProposal as rejectPageProposalApi,
   removePageSource as removePageSourceApi,
+  reorderPage as reorderPageApi,
   restorePage as restorePageApi,
   restorePageRevision,
   SpaceApiError,
@@ -52,11 +53,8 @@ export function buildPageTree(pages: PageSummary[]): PageTreeNode[] {
     if (parent) parent.children.push(node);
     else roots.push(node);
   }
-  const sort = (items: PageTreeNode[]) => {
-    items.sort((left, right) => right.page.updated_at_ms - left.page.updated_at_ms);
-    for (const item of items) sort(item.children);
-  };
-  sort(roots);
+  // Walking the server's list order preserves the owner's sibling order while
+  // grouping children under their parent.
   return roots;
 }
 
@@ -187,6 +185,26 @@ class SpaceState {
       if (token === this.loadToken) this.error = messageOf(cause, 'Pages could not be loaded.');
     } finally {
       if (token === this.loadToken) this.loading = false;
+    }
+  }
+
+  async reorderPage(id: string, direction: 'up' | 'down'): Promise<boolean> {
+    const page = this.pages.find(item => item.id === id);
+    if (!page || page.archived_at_ms !== null) return false;
+    this.error = '';
+    try {
+      const siblingOrder = await reorderPageApi(id, direction);
+      const currentById = new Map(this.pages.map(item => [item.id, item]));
+      const visibleOrder = siblingOrder
+        .filter(item => currentById.has(item.id))
+        .map(item => currentById.get(item.id)!);
+      const siblingIds = new Set(visibleOrder.map(item => item.id));
+      let nextSibling = 0;
+      this.pages = this.pages.map(item => siblingIds.has(item.id) ? visibleOrder[nextSibling++] : item);
+      return true;
+    } catch (cause) {
+      this.error = messageOf(cause, 'The page order could not be changed.');
+      return false;
     }
   }
 
