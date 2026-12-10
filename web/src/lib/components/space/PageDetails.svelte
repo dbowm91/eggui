@@ -3,6 +3,7 @@
   import { pageLineDiff, type PageChatSummary, type PageDetail, type PageRevision } from '../../space-api';
   import { pageAttachmentUrl } from '../../space-state.svelte';
   import Button from '../ui/Button.svelte';
+  import PageWatches from './PageWatches.svelte';
 
   let {
     page,
@@ -145,6 +146,7 @@
         <p class="space-muted">No files referenced.</p>
       {/if}
     </section>
+    <PageWatches pageId={page.id} />
     <section aria-labelledby="space-revisions-title">
       <div class="space-detail-heading">
         <h2 id="space-revisions-title">Revisions</h2>
