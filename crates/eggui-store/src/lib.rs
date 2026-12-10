@@ -40125,6 +40125,237 @@ mod page_event_store_tests {
         store.restore_page(page.id.clone()).await.unwrap();
         assert!(store.list_page_watches(page.id).await.unwrap()[0].enabled);
     }
+
+    async fn page_event_rows(store: &Store, page_id: &str) -> Vec<PageEvent> {
+        let page_id = page_id.to_owned();
+        store
+            .call(move |connection| {
+                let mut statement = connection.prepare(
+                    "SELECT id,page_id,kind,revision,actor_kind,actor_run_id,item_hash,excerpt,created_at_ms FROM page_events WHERE page_id=?1 ORDER BY created_at_ms,id",
+                )?;
+                let rows = statement.query_map([page_id], |row| {
+                    Ok(PageEvent {
+                        id: row.get(0)?,
+                        page_id: row.get(1)?,
+                        kind: row.get(2)?,
+                        revision: row.get(3)?,
+                        actor_kind: row.get(4)?,
+                        actor_run_id: row.get(5)?,
+                        item_hash: row.get(6)?,
+                        excerpt: row.get(7)?,
+                        created_at_ms: row.get(8)?,
+                    })
+                })?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn page_event_wake_count(store: &Store, bot_id: &str) -> i64 {
+        let bot_id = bot_id.to_owned();
+        store
+            .call(move |connection| {
+                Ok(connection.query_row(
+                    "SELECT count(*) FROM bot_wakes WHERE bot_id=?1 AND trigger='page_event'",
+                    [&bot_id],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap()
+    }
+
+    /// Close the open wake and backdate it beyond the five-minute window so
+    /// the next page event may open a fresh wake.
+    async fn close_and_backdate_wake(store: &Store, wake_id: &str, created_at_ms: i64) {
+        let wake_id = wake_id.to_owned();
+        store
+            .call(move |connection| {
+                connection.execute(
+                    "UPDATE bot_wakes SET state='completed',finished_at_ms=?2,created_at_ms=?3 WHERE id=?1",
+                    params![wake_id, created_at_ms, created_at_ms],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn write_page(store: &Store, page_id: &str, revision: i64, body: &str) -> Page {
+        store
+            .update_page(
+                page_id.to_owned(),
+                revision,
+                None,
+                Some(body.to_owned()),
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn page_event_wakes_coalesce_inside_the_window_and_the_daily_cap_holds() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("page-event-dispatch.sqlite3"))
+            .await
+            .unwrap();
+        let bot = store.create_bot(Some("Watcher".into())).await.unwrap();
+        let bot_id = bot.id.clone();
+        store
+            .call(move |connection| {
+                connection.execute(
+                    "UPDATE bots SET wake_cap_per_day=200 WHERE id=?1",
+                    [&bot_id],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let page = store
+            .create_page(
+                "dispatch-page".into(),
+                None,
+                "Dispatch page".into(),
+                "body".into(),
+            )
+            .await
+            .unwrap();
+        store
+            .set_page_watch(page.id.clone(), bot.id.clone(), true)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let now = now_ms();
+        let day_start = now - 12 * 60 * 60 * 1000;
+        let day_end = now + 12 * 60 * 60 * 1000;
+
+        let first_page = write_page(&store, &page.id, page.revision, "body two").await;
+        let events = page_event_rows(&store, &page.id).await;
+        let first_event = events.last().unwrap().clone();
+        let first_wake = store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                "page_event".into(),
+                page_event_wake_reason(&first_event, "Dispatch page"),
+                now,
+                day_start,
+                day_end,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first_wake.trigger, "page_event");
+
+        // A second event inside the five-minute window coalesces into the open
+        // wake instead of stacking a second row.
+        let second_page = write_page(&store, &page.id, first_page.revision, "body three").await;
+        let events = page_event_rows(&store, &page.id).await;
+        let second_event = events.last().unwrap().clone();
+        let merged = store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                "page_event".into(),
+                page_event_wake_reason(&second_event, "Dispatch page"),
+                now + 1,
+                day_start,
+                day_end,
+            )
+            .await
+            .unwrap();
+        assert_eq!(merged.id, first_wake.id, "the open wake absorbs the event");
+        assert_eq!(page_event_wake_count(&store, &bot.id).await, 1);
+        assert!(
+            merged
+                .reason
+                .contains(&page_event_wake_marker(&second_event.id))
+        );
+
+        // The daily cap: twenty-four page-event wakes per bot per local day.
+        close_and_backdate_wake(&store, &first_wake.id, now - 10 * 60 * 1000).await;
+        let mut revision = second_page.revision;
+        for index in 0..23 {
+            let written = write_page(&store, &page.id, revision, &format!("burst {index}")).await;
+            revision = written.revision;
+            let events = page_event_rows(&store, &page.id).await;
+            let event = events.last().unwrap().clone();
+            let wake = store
+                .enqueue_bot_wake(
+                    bot.id.clone(),
+                    "page_event".into(),
+                    page_event_wake_reason(&event, "Dispatch page"),
+                    now + 100 + index,
+                    day_start,
+                    day_end,
+                )
+                .await
+                .unwrap();
+            close_and_backdate_wake(&store, &wake.id, now - 10 * 60 * 1000).await;
+        }
+        assert_eq!(page_event_wake_count(&store, &bot.id).await, 24);
+
+        let written = write_page(&store, &page.id, revision, "burst over the cap").await;
+        let events = page_event_rows(&store, &written.id).await;
+        let event = events.last().unwrap().clone();
+        let refused = store
+            .enqueue_bot_wake(
+                bot.id.clone(),
+                "page_event".into(),
+                page_event_wake_reason(&event, "Dispatch page"),
+                now + 200,
+                day_start,
+                day_end,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.0, BOT_WAKE_LIMIT);
+        assert_eq!(page_event_wake_count(&store, &bot.id).await, 24);
+    }
+
+    #[tokio::test]
+    async fn an_archived_page_stops_page_event_dispatch_and_a_restore_resumes_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("page-event-archive.sqlite3"))
+            .await
+            .unwrap();
+        let bot = store.create_bot(Some("Watcher".into())).await.unwrap();
+        let page = store
+            .create_page(
+                "archived-dispatch".into(),
+                None,
+                "Archived page".into(),
+                "body".into(),
+            )
+            .await
+            .unwrap();
+        store
+            .set_page_watch(page.id.clone(), bot.id.clone(), true)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        write_page(&store, &page.id, page.revision, "body two").await;
+        let events = page_event_rows(&store, &page.id).await;
+        let event_id = events.last().unwrap().id.clone();
+        let candidates = store.page_event_dispatch_candidates().await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].event.id, event_id);
+        assert_eq!(candidates[0].bot_id, bot.id);
+
+        store.archive_page(page.id.clone()).await.unwrap();
+        assert!(
+            store
+                .page_event_dispatch_candidates()
+                .await
+                .unwrap()
+                .is_empty(),
+            "an archived page dispatches nothing"
+        );
+        store.restore_page(page.id.clone()).await.unwrap();
+        let candidates = store.page_event_dispatch_candidates().await.unwrap();
+        assert_eq!(candidates.len(), 1, "the restore resumes the dispatch");
+        assert_eq!(candidates[0].event.id, event_id);
+    }
 }
 
 #[cfg(test)]
