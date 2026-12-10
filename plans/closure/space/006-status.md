@@ -54,7 +54,7 @@ Screenshots in `plans/closure/space/006/screenshots/`:
 
 Only Chromium was run. Firefox and WebKit were NOT run.
 
-The same gate was re-run on 2026-12-10 on the rebuilt bundle after the final contract commit `23f3d58` (ports 4293-4296, fresh config and data dirs): 12 passed (21.1 s).
+The same gate was re-run on 2026-12-10 on the rebuilt bundle after the final contract commit `23f3d58` (ports 4293-4296, fresh config and data dirs): 12 passed (21.1 s). The screenshots in this directory are from that run, so the evidence matches the committed bundle.
 
 ## Commands and results
 
@@ -69,6 +69,8 @@ Parent-run gates on 2026-12-10:
 | `cargo clippy -p eggui-store -p eggui-server --all-targets -- -D warnings` | exit 0 |
 | `cargo test -p eggui-store page -- --test-threads=1` | 42 passed; 0 failed |
 | `cargo test -p eggui-server page -- --test-threads=1` | 43 passed; 0 failed; 1 ignored |
+| `cargo test -p eggui-server` | 1293 passed; 4 failed; 10 ignored (531 s). The four failures are the load-sensitive set the M004 closure record already names: `memory_eval::long_horizon::long_horizon_standard` (393 s against its 120 s limit), `deep_research::tests::a_stop_during_the_fanout_does_not_enter_the_legacy_fallback`, `tests::a_call_before_its_discovery_is_refused_and_runs_no_handler` and `tests::a_plugin_run_advertises_namespaced_tools_only_when_opted_in`. Each asserts on wall-clock time or a 5-second wait that fires under the load of a 1,307-test suite; all four pass in isolation (42.70 s, 0.48 s, 0.61 s, 1.10 s) and the failing set changes between runs. |
+| `cargo test -p eggui-store` | 414 passed; 1 failed (230 s). The failure is `tests::retrieval_p95_stays_within_host_noise_bound_at_five_thousand_memories`, the host-noise p95 guard the Hosting H004 closure record already records as failing at its own baseline; it passes in isolation (6.28 s). |
 
 ## Deviations and interpretations
 
