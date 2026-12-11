@@ -3,6 +3,16 @@
 Status: **closed** (2026-12-11). Recommendation: **closed**, with the limits at the end of this
 record kept visible rather than dropped.
 
+**Owner acceptance.** After the delivery, on 2026-12-11, the owner reviewed the reading
+scale and answered:
+
+> Scale is right
+
+The scale is therefore accepted as it stands: the eleven ramp steps in `app.css` are the
+scale, and if the owner asks for it to move again it moves from there - one place, not
+519. The owner gave no further direction on the other two asks in this pass (the one-row
+Space phone bar and the one-line button rule); they stand as delivered.
+
 - Plan: [Space M016 - A type scale that fits, and a Space bar that fits with it](../../implementation/space/016-type-scale-and-space-bar.md)
 - Corrective to: [Space M015 - The phone reads like a page, and the page reads like the reference](../../implementation/space/015-phone-cleanup-and-reference-look.md), which stays **closed** with its own limits.
 - ADR: [ADR-0040](../../adrs/ADR-0040-space-pages-and-the-library-home.md) decision 6 (the Space surface is the owner's working surface)
@@ -115,8 +125,10 @@ room to spare.
   the same race and it is still open.
 - **The reading scale is a judgement, not a measurement.** The owner said the
   text was "way too large"; the ramp is now one step smaller on the phone and
-  one step smaller on the desktop. If it still reads large, the ramp moves
-  again - one place, not 519.
+  one step smaller on the desktop, and the owner accepted the result on
+  2026-12-11 ("Scale is right"). It is closed as a judgement, not as a
+  measurement: if the owner asks for it to move again, the ramp moves again -
+  one place, not 519.
 - **The phone's bar is tight by design.** Seven controls fit 288 pixels of
   the 294 the phone gives the bar, with 6 pixels of room for a four-digit page
   count. An eighth control does not fit and would have to go into the More menu
