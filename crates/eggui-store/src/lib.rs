@@ -19,6 +19,8 @@ use sha2::{Digest, Sha256};
 use tokio::task;
 use uuid::Uuid;
 
+pub mod pool;
+
 mod agent_delegation_events;
 mod agent_grants;
 mod agent_memory;
@@ -2738,13 +2740,21 @@ impl McpToolMetadataRow {
     }
 }
 
-#[derive(Clone)]
-pub struct Store {
+/// The state one database file needs, shared by every clone of its `Store`.
+struct StoreInner {
     path: PathBuf,
-    coding_workspace_quota: Arc<Mutex<Option<i64>>>,
+    /// H007: a bounded set of connections opened once and reused. The pool is
+    /// built only after `initialize` has migrated the file.
+    pool: pool::ConnectionPool,
+    coding_workspace_quota: Mutex<Option<i64>>,
     /// H006: the process-wide metric registry. A clone shares the window, so
     /// every operation on one account records into the same counters.
     metrics: &'static eggui_core::metrics::Metrics,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    inner: Arc<StoreInner>,
 }
 
 /// The path is the only identifying state worth printing; the metric registry
@@ -2753,7 +2763,7 @@ impl std::fmt::Debug for Store {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("Store")
-            .field("path", &self.path)
+            .field("path", &self.inner.path)
             .finish_non_exhaustive()
     }
 }
@@ -2774,10 +2784,16 @@ impl Store {
             .map_err(|_| StoreError("Store initialization task failed.".into()))??;
         set_private_file(&path)
             .map_err(|_| StoreError("Cannot secure conversation database.".into()))?;
+        // H007: the pool is built after the migration above, so no pooled
+        // connection can observe a half-built schema.
+        let pool = pool::ConnectionPool::open(&path, pool::configured_pool_size())?;
         let store = Self {
-            path,
-            coding_workspace_quota: Arc::new(Mutex::new(None)),
-            metrics: eggui_core::metrics::global(),
+            inner: Arc::new(StoreInner {
+                path,
+                pool,
+                coding_workspace_quota: Mutex::new(None),
+                metrics: eggui_core::metrics::global(),
+            }),
         };
         store.recover_incomplete_runs().await?;
         // Bots M011: a check run row outlives a crash, so startup turns every
@@ -2789,13 +2805,20 @@ impl Store {
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.inner.path
+    }
+
+    /// H007: how many connections this store holds open. `doctor` uses it in
+    /// the descriptor footprint, and a test uses it to prove reuse.
+    pub fn pool_size(&self) -> usize {
+        self.inner.pool.size()
     }
 
     /// The account's active workspace limit. The server refreshes this from
     /// its control store before workspace creation; clones share the setting.
     pub fn coding_workspace_quota(&self) -> Option<i64> {
         *self
+            .inner
             .coding_workspace_quota
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2803,13 +2826,16 @@ impl Store {
 
     pub fn set_coding_workspace_quota(&self, limit: Option<i64>) {
         *self
+            .inner
             .coding_workspace_quota
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = limit;
     }
 
     pub async fn integrity_check(&self) -> Result<bool, StoreError> {
-        self.call(|connection| {
+        // H007: a whole-database verification needs sole ownership, so it
+        // drains the pool rather than reading beside a live connection.
+        self.call_exclusive(|connection| {
             let result: String =
                 connection.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
             Ok(result == "ok")
@@ -17001,7 +17027,29 @@ impl Store {
         self.call_op(StoreOp::Other, operation).await
     }
 
-    /// Run one operation on a fresh connection and record it under its own
+    /// Run one operation with every pooled connection drained. Used by the
+    /// statements that need sole ownership of the file.
+    async fn call_exclusive<T, F>(&self, operation: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
+    {
+        let inner = self.inner.clone();
+        task::spawn_blocking(move || {
+            let started = std::time::Instant::now();
+            let outcome = inner.pool.with_exclusive(operation);
+            inner.metrics.store_ops_total.inc(StoreOp::Other);
+            inner
+                .metrics
+                .store_op_duration_ms
+                .observe_ms(StoreOp::Other, started.elapsed().as_secs_f64() * 1000.0);
+            outcome
+        })
+        .await
+        .map_err(|_| StoreError("Store worker task failed.".into()))?
+    }
+
+    /// Run one operation on a pooled connection and record it under its own
     /// metric label.
     ///
     /// The hot methods name themselves; everything else stays `StoreOp::Other`.
@@ -17011,17 +17059,15 @@ impl Store {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
     {
-        let path = self.path.clone();
-        let metrics = self.metrics;
+        let inner = self.inner.clone();
         task::spawn_blocking(move || {
             let started = std::time::Instant::now();
-            let mut connection = open_connection(&path)?;
-            metrics.store_conn_opens_total.inc();
-            metrics.store_pool_inflight.inc();
-            let outcome = operation(&mut connection);
-            metrics.store_pool_inflight.dec();
-            metrics.store_ops_total.inc(op);
-            metrics
+            // H007: a pooled connection, not a fresh one per operation. The
+            // pool replaces a handle that can no longer read the schema.
+            let outcome = inner.pool.with(operation);
+            inner.metrics.store_ops_total.inc(op);
+            inner
+                .metrics
                 .store_op_duration_ms
                 .observe_ms(op, started.elapsed().as_secs_f64() * 1000.0);
             outcome
@@ -17778,11 +17824,29 @@ fn commit_timed(transaction: Transaction<'_>) -> Result<(), rusqlite::Error> {
     result
 }
 
+/// The one place a connection is configured. A connection cannot be opened
+/// half-configured, because every caller goes through here.
+///
+/// `journal_mode=WAL` is asserted, never downgraded: the mode lives in the file
+/// header, so a connection that reported `delete` would mean the file was
+/// replaced. `synchronous=FULL` is set explicitly because it is a per-connection
+/// setting and SQLite's default is not this project's contract.
+/// Test-only: build a migrated database at `path` so a pool test can open it.
+#[cfg(test)]
+pub(crate) fn initialize_for_test(path: &Path) -> Result<(), StoreError> {
+    initialize(path)
+}
+
 fn open_connection(path: &Path) -> Result<Connection, StoreError> {
     let connection = Connection::open(path)?;
     connection.busy_timeout(std::time::Duration::from_secs(5))?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
     connection.pragma_update(None, "secure_delete", "ON")?;
+    connection.pragma_update(None, "synchronous", "FULL")?;
+    // 8 MiB of page cache per connection, and temporary tables in memory.
+    // Both are bounded so a 32-account host keeps a predictable footprint.
+    connection.pragma_update(None, "cache_size", -8192)?;
+    connection.pragma_update(None, "temp_store", "MEMORY")?;
     // Widget fences carry JSON that must never become search terms. The
     // migration and insert triggers call this deterministic function, so it
     // has to exist on every connection that can write messages.

@@ -416,9 +416,11 @@ fn doctor_control_accounts(data_dir: &Path, failures: &mut Vec<String>, reports:
     // descriptors; it reports the host limit and the worst-case footprint
     // of the bound instead.
     if let Some(limit) = descriptor_limit() {
-        let footprint = u64::try_from(bound).unwrap_or(u64::MAX) * DESCRIPTORS_PER_RUNTIME;
+        let per_runtime = descriptors_per_runtime();
+        let footprint = u64::try_from(bound).unwrap_or(u64::MAX) * per_runtime;
         let report = format!(
-            "open descriptor limit: {limit}; worst-case footprint at the runtime bound: {footprint} descriptors (an estimate of {DESCRIPTORS_PER_RUNTIME} per open runtime)"
+            "open descriptor limit: {limit}; worst-case footprint at the runtime bound: {footprint} descriptors (an estimate of {per_runtime} per open runtime: {DESCRIPTORS_PER_RUNTIME_BASE} files plus {pool} content-database connections)",
+            pool = store_pool_size()
         );
         println!("ok  {report}");
         reports.push(report);
@@ -507,10 +509,20 @@ fn require_real_directory(path: &Path, label: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The descriptor cost of one open account runtime, estimated. A runtime
-/// holds a content database, a provider file, an MCP configuration and the
-/// attachment, coding and library directories.
-const DESCRIPTORS_PER_RUNTIME: u64 = 16;
+/// The descriptor cost of one open account runtime, excluding its pooled
+/// database connections. A runtime holds a provider file, an MCP
+/// configuration and the attachment, coding and library directories.
+const DESCRIPTORS_PER_RUNTIME_BASE: u64 = 16;
+
+/// H007: how many content-database connections one open runtime holds.
+fn store_pool_size() -> u64 {
+    u64::try_from(eggui_store::pool::configured_pool_size()).unwrap_or(1)
+}
+
+/// The descriptor cost of one open account runtime, estimated.
+fn descriptors_per_runtime() -> u64 {
+    DESCRIPTORS_PER_RUNTIME_BASE + store_pool_size()
+}
 
 /// The host's open-descriptor limit, when the platform reports one.
 /// The cast is needed where `rlim_t` is narrower than `u64`; it is redundant
@@ -3133,7 +3145,12 @@ api_key = "sk-backup-secret"
         doctor(&data, &config, true).expect("a healthy install passes the doctor");
         let bound = crate::accounts::registry::MAX_OPEN_ACCOUNTS as u64;
         assert_eq!(bound, 32);
-        assert_eq!(bound * DESCRIPTORS_PER_RUNTIME, 512);
+        // H007: the base footprint plus the content-database pool.
+        assert_eq!(
+            bound * descriptors_per_runtime(),
+            32 * (16 + store_pool_size())
+        );
+        assert!(store_pool_size() >= 1);
         #[cfg(unix)]
         {
             let limit = descriptor_limit().expect("unix reports a descriptor limit");

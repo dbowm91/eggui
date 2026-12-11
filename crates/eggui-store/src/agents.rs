@@ -4071,8 +4071,10 @@ mod tests {
             )
             .await
             .unwrap();
+        // H007: a journal-mode change needs sole ownership of the file, so
+        // this drains the pool instead of running beside a live connection.
         store
-            .call(|connection| {
+            .call_exclusive(|connection| {
                 connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
                 connection.pragma_update(None, "journal_mode", "DELETE")?;
                 Ok(())
