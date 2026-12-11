@@ -281,7 +281,7 @@
   .bot-wake-next,
   .bot-wake-count {
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
   }
 
   .bot-wake-next {
@@ -327,7 +327,7 @@
   .bot-wake-heading {
     margin: 0;
     color: var(--muted);
-    font-size: 11px;
+    font-size: var(--fs-sm);
     font-weight: 650;
     letter-spacing: 0.04em;
     text-transform: uppercase;
@@ -362,7 +362,7 @@
   .bot-wake-time,
   .bot-wake-trigger {
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
     white-space: nowrap;
   }
 
@@ -373,7 +373,7 @@
   /* Bots M009: elapsed time is measured from the latest heartbeat. */
   .bot-wake-running {
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
     white-space: nowrap;
   }
 
@@ -381,19 +381,19 @@
     flex: 1 1 140px;
     min-width: 0;
     overflow: hidden;
-    font-size: 12px;
+    font-size: var(--fs-md);
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
   .bot-wake-error-code {
     color: var(--warning);
-    font-size: 12px;
+    font-size: var(--fs-md);
   }
 
   .bot-wake-error {
     flex-basis: 100%;
     color: var(--warning);
-    font-size: 12px;
+    font-size: var(--fs-md);
   }
 </style>

@@ -410,7 +410,7 @@
   .page-block:focus-within .page-block-controls { opacity: 1; }
   /* The text element belongs to PageEditableText, so its classes are global
      to this component and stay contained inside the block surface. */
-  .page-blocks { font-size: 1rem; line-height: 1.7; }
+  .page-blocks { font-size: var(--fs-lg); line-height: 1.7; }
   .page-blocks :global(.page-block-text) { margin: 0 0 .7rem; min-width: 0; overflow-wrap: anywhere; }
   .page-blocks :global(.page-block-quote) { margin: .2rem 0 .7rem; padding-left: .8rem; border-left: 3px solid var(--border, rgba(127,127,127,.28)); color: var(--text-muted, inherit); }
   .page-block-row { display: flex; align-items: baseline; gap: .4rem; min-width: 0; }

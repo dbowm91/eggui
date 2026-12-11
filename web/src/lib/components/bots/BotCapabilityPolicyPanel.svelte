@@ -112,20 +112,20 @@
   .capability-policy { display: grid; gap: 10px; border: 1px solid var(--border); border-radius: var(--radius-md); padding: 10px 12px; }
   header, .policy-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
   h4, p { margin: 0; }
-  h4 { font-size: 14px; }
-  header p, .status, .metadata, .row-info p { color: var(--muted); font-size: 12px; }
+  h4 { font-size: var(--fs-lg); }
+  header p, .status, .metadata, .row-info p { color: var(--muted); font-size: var(--fs-md); }
   header p { margin-top: 4px; }
   ul { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
   .policy-row { border-top: 1px solid var(--border); padding-top: 10px; }
   .row-info { display: grid; gap: 4px; min-width: 0; }
-  .row-info strong { overflow-wrap: anywhere; font-size: 13px; }
+  .row-info strong { overflow-wrap: anywhere; font-size: var(--fs-base); }
   .allow-reason { color: var(--warning, #875e00); }
   .segments { display: inline-flex; flex: 0 0 auto; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-sm); }
-  .segments button, .refresh { border: 0; padding: 5px 8px; background: transparent; color: var(--text); font: inherit; font-size: 12px; cursor: pointer; }
+  .segments button, .refresh { border: 0; padding: 5px 8px; background: transparent; color: var(--text); font: inherit; font-size: var(--fs-md); cursor: pointer; }
   .segments button + button { border-left: 1px solid var(--border); }
   .segments button.active { background: var(--surface); font-weight: 700; }
   .segments button:disabled { cursor: not-allowed; opacity: .55; }
   .refresh { border: 1px solid var(--border); border-radius: var(--radius-sm); }
-  .error { color: var(--danger, #a32d2d); font-size: 12px; }
+  .error { color: var(--danger, #a32d2d); font-size: var(--fs-md); }
   @media (max-width: 600px) { .policy-row { flex-direction: column; } }
 </style>

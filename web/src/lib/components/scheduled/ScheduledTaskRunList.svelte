@@ -100,12 +100,12 @@
   }
 
   .run-row-time {
-    font-size: 12px;
+    font-size: var(--fs-md);
     color: var(--text-muted);
   }
 
   .run-row-meta {
-    font-size: 12px;
+    font-size: var(--fs-md);
     color: var(--text-muted);
   }
 
@@ -123,12 +123,12 @@
 
   .run-open {
     padding: 4px 8px;
-    font-size: 12px;
+    font-size: var(--fs-md);
   }
 
   .run-row-code {
     font-family: var(--font-mono, monospace);
-    font-size: 11px;
+    font-size: var(--fs-sm);
     color: var(--text-muted);
   }
 

@@ -185,7 +185,7 @@
 
   .tools-extension-summary {
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
     font-weight: 500;
     text-align: right;
   }

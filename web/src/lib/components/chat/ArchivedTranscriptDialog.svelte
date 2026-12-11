@@ -99,6 +99,6 @@
   .archived-transcript-body { max-height: min(70vh, 42rem); overflow: auto; }
   .archived-transcript-list { display: grid; gap: .75rem; margin: 0; padding: 0; list-style: none; }
   .archived-transcript-message { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: .75rem; }
-  .archived-transcript-message h3 { margin: 0 0 .4rem; font-size: .82rem; text-transform: capitalize; }
+  .archived-transcript-message h3 { margin: 0 0 .4rem; font-size: var(--fs-base); text-transform: capitalize; }
   .archived-transcript-message p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>

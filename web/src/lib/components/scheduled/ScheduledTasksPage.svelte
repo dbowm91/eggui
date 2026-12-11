@@ -352,7 +352,7 @@
 
   .scheduled-header h1 {
     margin: 0 0 4px;
-    font-size: 24px;
+    font-size: var(--fs-3xl);
   }
 
   .scheduled-subtitle {
@@ -442,16 +442,16 @@
   }
 
   .scheduled-row-meta {
-    font-size: 12px;
+    font-size: var(--fs-md);
     color: var(--text-muted);
   }
 
   .scheduled-row-next {
-    font-size: 12px;
+    font-size: var(--fs-md);
   }
 
   .scheduled-row-warning {
-    font-size: 12px;
+    font-size: var(--fs-md);
     color: var(--danger, #8a1c1c);
   }
 
@@ -519,7 +519,7 @@
 
   .scheduled-detail-head h2 {
     margin: 0 0 3px;
-    font-size: 18px;
+    font-size: var(--fs-2xl);
   }
 
   .scheduled-detail-actions {
@@ -542,7 +542,7 @@
 
   .scheduled-detail h3 {
     margin: 0 0 6px;
-    font-size: 14px;
+    font-size: var(--fs-lg);
   }
 
   .scheduled-instructions {
@@ -561,7 +561,7 @@
     display: flex;
     justify-content: space-between;
     gap: 12px;
-    font-size: 13px;
+    font-size: var(--fs-base);
   }
 
   .scheduled-facts dt {

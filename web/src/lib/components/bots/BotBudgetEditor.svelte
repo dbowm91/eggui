@@ -234,7 +234,7 @@
   .bot-budget-unmetered {
     margin: 0;
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
     line-height: 1.5;
   }
 
@@ -251,6 +251,6 @@
   .bot-budget-form .input {
     min-height: 36px;
     padding: 6px 9px;
-    font-size: 14px;
+    font-size: var(--fs-lg);
   }
 </style>

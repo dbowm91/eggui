@@ -215,7 +215,7 @@
   :global(.page-section-handle:disabled) { cursor: not-allowed; opacity: .55; }
   :global(.page-section-menu-content) { min-width: 180px; }
   :global(.page-section-insert-form) { display: grid; gap: 6px; padding: 5px; }
-  :global(.page-section-insert-form label) { color: var(--muted); font-size: .78rem; }
+  :global(.page-section-insert-form label) { color: var(--muted); font-size: var(--fs-md); }
   :global(.page-section-insert-input) { width: 100%; box-sizing: border-box; }
   :global(.page-section-insert-submit) { justify-content: center; }
   @media (max-width: 639px) {

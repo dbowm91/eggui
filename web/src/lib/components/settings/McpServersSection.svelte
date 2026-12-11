@@ -351,14 +351,14 @@
 
   .mcp-head h3 {
     margin: 0 0 4px;
-    font-size: 14px;
+    font-size: var(--fs-lg);
   }
 
   .mcp-head p {
     margin: 0;
     max-width: 78ch;
     color: var(--muted);
-    font-size: 13px;
+    font-size: var(--fs-base);
     line-height: 1.5;
   }
 
@@ -404,13 +404,13 @@
   }
 
   .mcp-server-name {
-    font-size: 14px;
+    font-size: var(--fs-lg);
     font-weight: 600;
   }
 
   .mcp-server-title code {
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
   }
 
   .mcp-target {
@@ -418,7 +418,7 @@
     max-width: 100%;
     overflow-wrap: anywhere;
     color: var(--text);
-    font-size: 12px;
+    font-size: var(--fs-md);
   }
 
   .mcp-last-error {
@@ -458,7 +458,7 @@
   .mcp-tool-description {
     margin: 6px 0 0;
     color: var(--muted);
-    font-size: 13px;
+    font-size: var(--fs-base);
     line-height: 1.5;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
@@ -487,7 +487,7 @@
 
   .mcp-form h4 {
     margin: 0;
-    font-size: 14px;
+    font-size: var(--fs-lg);
   }
 
   .mcp-form-grid {
@@ -506,7 +506,7 @@
     border: 0;
     background: none;
     color: var(--accent-text);
-    font-size: 13px;
+    font-size: var(--fs-base);
     font-weight: 600;
     cursor: pointer;
   }

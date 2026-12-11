@@ -238,7 +238,7 @@
   .bot-checks-heading {
     margin: 0;
     color: var(--muted);
-    font-size: 11px;
+    font-size: var(--fs-sm);
     font-weight: 650;
     letter-spacing: 0.04em;
     text-transform: uppercase;
@@ -288,7 +288,7 @@
 
   .bot-check-schedule {
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
   }
 
   .bot-check-meta {
@@ -298,7 +298,7 @@
     gap: 2px 12px;
     min-width: 0;
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
   }
 
   .bot-check-run {
@@ -307,13 +307,13 @@
 
   .bot-check-digest {
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: var(--fs-sm);
   }
 
   .bot-check-error {
     margin: 0;
     color: var(--warning);
-    font-size: 12px;
+    font-size: var(--fs-md);
   }
 
   .bot-check-excerpt,
@@ -324,7 +324,7 @@
     border-radius: var(--radius-sm);
     background: var(--surface);
     padding: 6px 8px;
-    font: 11px/1.5 var(--font-mono);
+    font: var(--fs-sm)/1.5 var(--font-mono);
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
@@ -341,7 +341,7 @@
 
   .bot-check-script > summary {
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
     cursor: pointer;
   }
 

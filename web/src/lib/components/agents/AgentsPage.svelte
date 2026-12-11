@@ -322,18 +322,18 @@
   .team-card-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
   .team-card-heading h2, .team-subsection h3 { margin: 0; }
   .team-card-heading p { margin: .35rem 0 0; color: var(--muted); }
-  .autonomy-badge, .activity-kind { display: inline-block; padding: .15rem .5rem; border: 1px solid currentColor; border-radius: 999px; font-size: .8rem; text-transform: capitalize; }
+  .autonomy-badge, .activity-kind { display: inline-block; padding: .15rem .5rem; border: 1px solid currentColor; border-radius: 999px; font-size: var(--fs-base); text-transform: capitalize; }
   .autonomy-badge[data-autonomous='true'] { color: var(--success, #26734d); }
   .autonomy-badge[data-autonomous='false'] { color: var(--muted); }
   .team-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: .65rem 1rem; margin: 0; }
-  .team-metrics dt { color: var(--muted); font-size: .8rem; }
+  .team-metrics dt { color: var(--muted); font-size: var(--fs-base); }
   .team-metrics dd { margin: .15rem 0 0; }
   .team-subsection { padding-top: .75rem; border-top: 1px solid var(--border, #d5d5d5); }
   .team-subsection > ul { display: grid; gap: .5rem; margin: .65rem 0 0; padding: 0; list-style: none; }
   .team-subsection > ul > li { display: grid; gap: .15rem; padding: .55rem .65rem; border: 1px solid var(--border, #d5d5d5); border-radius: .5rem; }
   .team-subsection span, .team-subsection small { color: var(--muted); }
   .team-group-heading { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
-  .team-group-heading .agent-state { font-size: .75rem; }
+  .team-group-heading .agent-state { font-size: var(--fs-md); }
   .team-subsection p { margin: .25rem 0; }
   .agent-picker { display: grid; gap: .4rem; max-width: 34rem; margin: 1rem 0; }
   .agent-picker label { font-weight: 600; }
@@ -350,11 +350,11 @@
   .agent-group-list { margin: 0; padding: 0; list-style: none; }
   .agent-group-card { margin-top: .75rem; padding: .8rem; border: 1px solid var(--border, #d5d5d5); border-radius: .6rem; }
   .agent-group-heading { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
-  .agent-group-heading .agent-state { display: inline-block; padding: .15rem .5rem; border: 1px solid currentColor; border-radius: 999px; font-size: .8rem; text-transform: capitalize; }
+  .agent-group-heading .agent-state { display: inline-block; padding: .15rem .5rem; border: 1px solid currentColor; border-radius: 999px; font-size: var(--fs-base); text-transform: capitalize; }
   .agent-group-card p { margin: .5rem 0 0; color: var(--muted); }
   .agent-task-items { margin: .75rem 0 0; padding-left: 1.25rem; }
   .agent-task-items li { display: flex; justify-content: space-between; align-items: center; gap: .75rem; padding: .35rem 0; }
-  .verification-badge, .queue-kind { display: inline-block; padding: .15rem .5rem; border: 1px solid currentColor; border-radius: 999px; font-size: .8rem; text-transform: capitalize; }
+  .verification-badge, .queue-kind { display: inline-block; padding: .15rem .5rem; border: 1px solid currentColor; border-radius: 999px; font-size: var(--fs-base); text-transform: capitalize; }
   .owner-queue { margin: 1rem 0; padding: 1rem; border: 1px solid var(--border, #d5d5d5); border-radius: .75rem; }
   .retired-agents { margin: 1rem 0; padding: 1rem; border: 1px solid var(--border, #d5d5d5); border-radius: .75rem; }
   .retired-agents .agents-muted { margin: 0 0 .75rem; }
@@ -362,7 +362,7 @@
   .retired-agent-row { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .85rem 0; border-top: 1px solid var(--border, #d5d5d5); }
   .retired-agent-copy { min-width: 0; }
   .retired-agent-copy small { display: inline-block; margin-top: .35rem; color: var(--muted); }
-  .agent-state { display: inline-block; padding: .15rem .5rem; border: 1px solid currentColor; border-radius: 999px; font-size: .8rem; text-transform: capitalize; }
+  .agent-state { display: inline-block; padding: .15rem .5rem; border: 1px solid currentColor; border-radius: 999px; font-size: var(--fs-base); text-transform: capitalize; }
   .agent-state[data-state='archived'], .agent-state[data-state='retired'] { color: var(--muted); }
   .owner-queue-title { display: flex; justify-content: space-between; align-items: center; gap: .75rem; flex-wrap: wrap; }
   .owner-queue-title h2 { margin: 0 0 .75rem; }

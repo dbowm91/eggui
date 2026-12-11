@@ -250,7 +250,7 @@
 
   .bot-settings-meta {
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
   }
 
   .bot-settings-actions {

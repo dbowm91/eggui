@@ -153,17 +153,17 @@
 <style>
   .page-refresh { min-width: 0; padding: .75rem; border: 1px solid var(--border, rgba(127,127,127,.24)); border-radius: .55rem; }
   .page-refresh-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: .75rem; }
-  .page-refresh h2 { margin: 0 0 .3rem; font-size: .9rem; }
-  .page-refresh-heading p, .page-refresh-meta, .page-refresh-note { margin: .15rem 0; color: var(--text-muted, #888); font-size: .76rem; }
+  .page-refresh h2 { margin: 0 0 .3rem; font-size: var(--fs-lg); }
+  .page-refresh-heading p, .page-refresh-meta, .page-refresh-note { margin: .15rem 0; color: var(--text-muted, #888); font-size: var(--fs-md); }
   .page-refresh-actions { display: flex; gap: .35rem; flex-wrap: wrap; justify-content: flex-end; }
-  .page-refresh button { border: 1px solid var(--border, rgba(127,127,127,.3)); border-radius: .35rem; padding: .35rem .5rem; color: inherit; background: var(--surface-hover, transparent); cursor: pointer; font-size: .76rem; }
+  .page-refresh button { border: 1px solid var(--border, rgba(127,127,127,.3)); border-radius: .35rem; padding: .35rem .5rem; color: inherit; background: var(--surface-hover, transparent); cursor: pointer; font-size: var(--fs-md); }
   .page-refresh button:disabled { opacity: .55; cursor: not-allowed; }
-  .page-refresh-message, .page-refresh-error { margin: .45rem 0; font-size: .78rem; }
+  .page-refresh-message, .page-refresh-error { margin: .45rem 0; font-size: var(--fs-md); }
   .page-refresh-error { color: var(--danger, #b33); }
   .page-refresh-message a { margin-left: .3rem; color: inherit; }
-  .page-auto-apply { display: flex; align-items: flex-start; gap: .45rem; margin-top: .55rem; font-size: .78rem; }
+  .page-auto-apply { display: flex; align-items: flex-start; gap: .45rem; margin-top: .55rem; font-size: var(--fs-md); }
   .page-auto-apply span { display: grid; gap: .15rem; }
   .page-auto-apply small { color: var(--text-muted, #888); }
   .page-refresh-note { margin-top: .45rem; }
-  .page-refresh-switch-off { margin: .35rem 0 0; color: var(--text-muted, #888); font-size: .76rem; }
+  .page-refresh-switch-off { margin: .35rem 0 0; color: var(--text-muted, #888); font-size: var(--fs-md); }
 </style>

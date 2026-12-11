@@ -136,7 +136,7 @@
     padding: 4px 6px;
     border-radius: 8px;
     font: inherit;
-    font-size: 12px;
+    font-size: var(--fs-md);
     color: var(--accent);
     cursor: pointer;
   }
@@ -154,7 +154,7 @@
     margin: 0;
     padding: 10px 6px;
     color: var(--text-muted);
-    font-size: 13px;
+    font-size: var(--fs-base);
   }
 
   .bell-list {
@@ -205,7 +205,7 @@
 
   .bell-item-title {
     font-weight: 600;
-    font-size: 13px;
+    font-size: var(--fs-base);
     flex: 1;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -213,13 +213,13 @@
   }
 
   .bell-item-time {
-    font-size: 11px;
+    font-size: var(--fs-sm);
     color: var(--text-muted);
     flex: 0 0 auto;
   }
 
   .bell-item-body {
-    font-size: 12px;
+    font-size: var(--fs-md);
     color: var(--text-muted);
     display: -webkit-box;
     -webkit-line-clamp: 3;
@@ -235,7 +235,7 @@
   }
 
   .bell-item-task {
-    font-size: 11px;
+    font-size: var(--fs-sm);
     color: var(--text-muted);
   }
 </style>

@@ -153,7 +153,7 @@
   .page-prompt-card-label {
     margin: 0;
     color: var(--text-muted, #888);
-    font-size: .75rem;
+    font-size: var(--fs-md);
     font-weight: 650;
     letter-spacing: .04em;
     text-transform: uppercase;
@@ -161,7 +161,7 @@
   .page-prompt-card-text { min-width: 0; overflow-wrap: anywhere; }
   .page-prompt-card-text :global(p:first-child) { margin-top: 0; }
   .page-prompt-card-text :global(p:last-child) { margin-bottom: 0; }
-  .page-ui-explanation { margin: .45rem 0 0; color: var(--text-muted, #888); font-size: .85rem; }
+  .page-ui-explanation { margin: .45rem 0 0; color: var(--text-muted, #888); font-size: var(--fs-base); }
   .page-chart { min-width: 0; }
   /* Space M015: the checklist target keeps the house sizes in the shared
      .page-task rules: the 24 px WCAG 2.5.8 minimum on the desktop and the

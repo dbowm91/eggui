@@ -131,7 +131,7 @@
     align-items: center;
     gap: 5px;
     color: var(--accent-text);
-    font-size: 11px;
+    font-size: var(--fs-sm);
     font-weight: 650;
     letter-spacing: 0.02em;
     text-transform: uppercase;
@@ -139,20 +139,20 @@
 
   .coding-result-title h3 {
     margin: 0;
-    font-size: 14px;
+    font-size: var(--fs-lg);
     overflow-wrap: anywhere;
   }
 
   .coding-result-meta {
     color: var(--faint);
-    font: 11px/1.5 var(--font-mono);
+    font: var(--fs-sm)/1.5 var(--font-mono);
     white-space: nowrap;
   }
 
   .coding-result-summary {
     margin: 0;
     color: var(--text);
-    font-size: 13px;
+    font-size: var(--fs-base);
     line-height: 1.5;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
@@ -179,7 +179,7 @@
     gap: 5px;
     margin: 0 0 4px;
     color: var(--muted);
-    font-size: 11px;
+    font-size: var(--fs-sm);
     font-weight: 650;
     letter-spacing: 0.02em;
     text-transform: uppercase;
@@ -194,14 +194,14 @@
   }
 
   .coding-result-files code {
-    font-size: 11.5px;
+    font-size: var(--fs-sm);
     overflow-wrap: anywhere;
   }
 
   .coding-result-note {
     margin: 4px 0 0;
     color: var(--faint);
-    font-size: 11.5px;
+    font-size: var(--fs-sm);
     line-height: 1.45;
   }
 
@@ -220,7 +220,7 @@
     margin: 0;
     padding-left: 17px;
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
     line-height: 1.45;
   }
 

@@ -259,13 +259,13 @@
 
   .tools-summary strong {
     display: block;
-    font-size: 14px;
+    font-size: var(--fs-lg);
   }
 
   .tools-summary p {
     margin: 3px 0 0;
     color: var(--muted);
-    font-size: 13px;
+    font-size: var(--fs-base);
     line-height: 1.5;
   }
 
@@ -279,7 +279,7 @@
 
   .tools-groups-title {
     margin: 0 0 2px;
-    font-size: 13px;
+    font-size: var(--fs-base);
     letter-spacing: 0.02em;
     text-transform: uppercase;
     color: var(--muted);
@@ -288,7 +288,7 @@
   .tools-groups-hint {
     margin: 0 0 10px;
     color: var(--muted);
-    font-size: 13px;
+    font-size: var(--fs-base);
     line-height: 1.5;
   }
 
@@ -317,7 +317,7 @@
 
   .tools-group-count {
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
     font-weight: 500;
   }
 
@@ -340,12 +340,12 @@
     flex-wrap: wrap;
     padding-top: 4px;
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
   }
 
   .tools-wire code {
     color: var(--text);
-    font-size: 13px;
+    font-size: var(--fs-base);
     font-weight: 600;
   }
 
@@ -355,7 +355,7 @@
 
   .tools-group h3 {
     margin: 0 0 8px;
-    font-size: 13px;
+    font-size: var(--fs-base);
     letter-spacing: 0.02em;
     text-transform: uppercase;
     color: var(--muted);
@@ -396,7 +396,7 @@
   .tools-row-text p {
     margin: 0;
     color: var(--muted);
-    font-size: 13px;
+    font-size: var(--fs-base);
     line-height: 1.5;
   }
 
@@ -409,13 +409,13 @@
 
   .tools-name {
     color: var(--text);
-    font-size: 14px;
+    font-size: var(--fs-lg);
     font-weight: 600;
   }
 
   .tools-row-title code {
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
   }
 
   .tools-badges {
@@ -436,7 +436,7 @@
   .tools-managed {
     flex-shrink: 0;
     color: var(--accent-text);
-    font-size: 13px;
+    font-size: var(--fs-base);
     font-weight: 600;
     text-underline-offset: 2px;
   }

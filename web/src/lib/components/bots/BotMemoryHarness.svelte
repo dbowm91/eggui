@@ -232,19 +232,19 @@
 
 <style>
   .harness { display: grid; gap: 8px; border-top: 1px solid var(--border); padding-top: 8px; }
-  .harness h5 { margin: 0; font-size: 12px; }
+  .harness h5 { margin: 0; font-size: var(--fs-md); }
   .switches, .profile-actions { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
   .profile-actions label { display: grid; gap: 3px; min-width: 180px; }
-  .harness dl { display: grid; gap: 3px; margin: 0; font-size: 12px; }
+  .harness dl { display: grid; gap: 3px; margin: 0; font-size: var(--fs-md); }
   .harness dl div { display: flex; gap: 8px; }
   .harness dt { color: var(--muted); min-width: 90px; }
   .harness dd { margin: 0; overflow-wrap: anywhere; }
-  .decisions h6 { margin: 0 0 4px; font-size: 12px; }
+  .decisions h6 { margin: 0 0 4px; font-size: var(--fs-md); }
   .decisions ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
-  .decisions li { display: grid; gap: 2px; font-size: 12px; }
+  .decisions li { display: grid; gap: 2px; font-size: var(--fs-md); }
   .editor form { display: grid; gap: 8px; padding-top: 8px; }
   .weight-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 6px; }
   .budget-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 6px; }
-  .field { display: grid; gap: 3px; font-size: 12px; }
-  .hint { margin: 0; color: var(--muted); font-size: 12px; }
+  .field { display: grid; gap: 3px; font-size: var(--fs-md); }
+  .hint { margin: 0; color: var(--muted); font-size: var(--fs-md); }
 </style>

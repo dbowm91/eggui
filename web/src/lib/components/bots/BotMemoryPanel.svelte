@@ -508,7 +508,7 @@
 
   .bot-memory-title {
     margin: 0;
-    font-size: 12px;
+    font-size: var(--fs-md);
     font-weight: 650;
   }
 
@@ -539,7 +539,7 @@
   .bot-memory-note-head h5 {
     margin: 0;
     color: var(--muted);
-    font-size: 11px;
+    font-size: var(--fs-sm);
     font-weight: 650;
     letter-spacing: 0.04em;
     text-transform: uppercase;
@@ -548,7 +548,7 @@
   /* Version and last-dreamed time are plain text, never colour-only. */
   .bot-memory-note-meta {
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
   }
 
   /* The note is read-only; a bounded block keeps a long note from pushing the
@@ -556,7 +556,7 @@
   .bot-memory-refusals {
     margin: 6px 0 0;
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
   }
 
   .bot-memory-previous {
@@ -568,7 +568,7 @@
   .bot-memory-previous summary {
     cursor: pointer;
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
   }
 
   .bot-memory-note-text {
@@ -579,7 +579,7 @@
     border-radius: var(--radius-sm);
     padding: 6px 8px;
     background: color-mix(in srgb, var(--surface-raised) 60%, transparent);
-    font-size: 12px;
+    font-size: var(--fs-md);
     line-height: 1.45;
     overflow-wrap: anywhere;
     white-space: pre-wrap;
@@ -594,11 +594,11 @@
   }
 
   .bot-memory-retention { display: grid; gap: 6px; border-top: 1px solid var(--border); padding-top: 8px; }
-  .bot-memory-retention h5 { margin: 0; font-size: 12px; }
+  .bot-memory-retention h5 { margin: 0; font-size: var(--fs-md); }
   .bot-memory-episodes { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
-  .bot-memory-episodes li { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; font-size: 12px; }
+  .bot-memory-episodes li { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; font-size: var(--fs-md); }
   .bot-memory-last-run { display: grid; gap: 4px; }
-  .bot-memory-last-run h5, .bot-memory-policy-form h5 { margin: 0; font-size: 12px; }
+  .bot-memory-last-run h5, .bot-memory-policy-form h5 { margin: 0; font-size: var(--fs-md); }
   .bot-memory-policy-form { display: grid; gap: 6px; }
   .bot-memory-policy-fields {
     display: grid;
@@ -634,7 +634,7 @@
   .bot-memory-summary {
     margin: 0;
     color: var(--muted);
-    font-size: 11px;
+    font-size: var(--fs-sm);
   }
 
   .bot-memory-summary-note {

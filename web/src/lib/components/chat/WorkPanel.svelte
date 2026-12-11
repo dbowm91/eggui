@@ -185,14 +185,14 @@
 
   .work-aspect-label {
     color: var(--text);
-    font-size: 11.5px;
+    font-size: var(--fs-sm);
     font-weight: 650;
     overflow-wrap: anywhere;
   }
 
   .work-aspect-meta {
     color: var(--faint);
-    font: 10.5px/1.4 var(--font-mono);
+    font: var(--fs-xs)/1.4 var(--font-mono);
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
@@ -207,7 +207,7 @@
     border-radius: 999px;
     padding: 0 6px;
     color: var(--accent-text);
-    font-size: 10px;
+    font-size: var(--fs-xs);
     font-weight: 650;
     letter-spacing: 0.02em;
     line-height: 1.6;
@@ -226,7 +226,7 @@
   .work-subsection-label {
     margin: 0;
     color: var(--muted);
-    font-size: 11px;
+    font-size: var(--fs-sm);
     font-weight: 650;
   }
 
@@ -236,7 +236,7 @@
     margin: 0;
     padding-left: 16px;
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
     line-height: 1.45;
   }
 

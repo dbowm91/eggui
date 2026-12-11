@@ -261,16 +261,16 @@
   .page-agent-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; border-left: 1px solid var(--border, rgba(127,127,127,.22)); background: var(--surface, transparent); }
   .page-agent-pane-head { display: flex; align-items: flex-start; justify-content: space-between; gap: .5rem; padding: .6rem .6rem .4rem; }
   .page-agent-pane-title { min-width: 0; }
-  .page-agent-pane-title h2 { margin: 0; font-size: .9rem; }
-  .page-agent-pane-rule { margin: .15rem 0 0; color: var(--muted, #a1a1aa); font-size: .72rem; }
-  .page-agent-pane-status { margin: 0; padding: .6rem; color: var(--muted, #a1a1aa); font-size: .82rem; }
+  .page-agent-pane-title h2 { margin: 0; font-size: var(--fs-lg); }
+  .page-agent-pane-rule { margin: .15rem 0 0; color: var(--muted, #a1a1aa); font-size: var(--fs-md); }
+  .page-agent-pane-status { margin: 0; padding: .6rem; color: var(--muted, #a1a1aa); font-size: var(--fs-base); }
   .page-agent-pane-turns { flex: 1; min-height: 0; overflow: auto; padding: 0 .6rem; }
-  .page-agent-pane-error { margin: 0; padding: .35rem .6rem; color: var(--danger, #b33); font-size: .8rem; }
+  .page-agent-pane-error { margin: 0; padding: .35rem .6rem; color: var(--danger, #b33); font-size: var(--fs-base); }
   .page-agent-receipt { display: grid; gap: .35rem; padding: .5rem .6rem; border-top: 1px solid var(--border, rgba(127,127,127,.22)); background: color-mix(in srgb, var(--accent) 7%, transparent); }
-  .page-agent-receipt h3 { margin: 0; font-size: .8rem; }
-  .page-agent-receipt-meta { margin: 0; color: var(--muted, #a1a1aa); font-size: .76rem; }
-  .page-agent-receipt-cut { margin: 0; color: var(--muted, #a1a1aa); font-size: .72rem; }
-  .page-agent-diff { display: grid; gap: .15rem; max-height: 12rem; margin: 0; padding: 0; overflow: auto; list-style: none; font-size: .74rem; }
+  .page-agent-receipt h3 { margin: 0; font-size: var(--fs-base); }
+  .page-agent-receipt-meta { margin: 0; color: var(--muted, #a1a1aa); font-size: var(--fs-md); }
+  .page-agent-receipt-cut { margin: 0; color: var(--muted, #a1a1aa); font-size: var(--fs-md); }
+  .page-agent-diff { display: grid; gap: .15rem; max-height: 12rem; margin: 0; padding: 0; overflow: auto; list-style: none; font-size: var(--fs-md); }
   .page-agent-diff-line { display: grid; grid-template-columns: 4.2rem minmax(0, 1fr); gap: .35rem; }
   .page-agent-diff-line span { color: var(--text-muted, #888); }
   .page-agent-diff-line code { overflow-wrap: anywhere; white-space: pre-wrap; }

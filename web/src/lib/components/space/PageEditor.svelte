@@ -915,7 +915,7 @@
      phone, so the head of the editor stays one row on a narrow screen. */
   .space-editor-details { display: inline-flex; align-items: center; gap: .3rem; }
   :global(.space-editor-details-icon) { display: none; }
-  .space-save-status { color: var(--text-muted, #888); font-size: .78rem; white-space: nowrap; }
+  .space-save-status { color: var(--text-muted, #888); font-size: var(--fs-md); white-space: nowrap; }
   /* The inline padding is the block gutter: the block controls sit outside the
      text, so the column reads as a page rather than as a list of fields. */
   .space-document { flex: 1; min-height: 0; overflow: auto; padding: .4rem 4rem 4rem; }
@@ -933,7 +933,7 @@
     color: inherit;
     background: transparent;
     font: inherit;
-    font-size: 2.25rem;
+    font-size: var(--fs-4xl);
     font-weight: 700;
     letter-spacing: -.024em;
     line-height: 1.15;
@@ -945,9 +945,9 @@
   .space-document :global(.page-section-heading) { margin: 1.4rem 0 .3rem; }
   /* Space M015: the reference scale — the title is the page, a section
      heading is a step below it, and the body is one step below that. */
-  .space-document :global(h1.page-section-heading) { font-size: 1.5rem; font-weight: 700; letter-spacing: -.018em; line-height: 1.25; }
-  .space-document :global(h2.page-section-heading) { font-size: 1.25rem; font-weight: 650; letter-spacing: -.01em; line-height: 1.3; }
-  .space-document :global(h3.page-section-heading) { font-size: 1.05rem; font-weight: 650; line-height: 1.35; }
+  .space-document :global(h1.page-section-heading) { font-size: var(--fs-3xl); font-weight: 700; letter-spacing: -.018em; line-height: 1.25; }
+  .space-document :global(h2.page-section-heading) { font-size: var(--fs-2xl); font-weight: 650; letter-spacing: -.01em; line-height: 1.3; }
+  .space-document :global(h3.page-section-heading) { font-size: var(--fs-xl); font-weight: 650; line-height: 1.35; }
   /* The section controls stay out of the reading until the owner is in the
      section, so the page carries the document and nothing else. */
   .page-section-tools { display: flex; flex: 0 0 auto; align-items: center; gap: .05rem; opacity: 0; transition: opacity .12s ease; }
@@ -957,18 +957,18 @@
   .page-section-fold:hover { background: var(--surface-raised, rgba(127,127,127,.12)); color: inherit; }
   .page-section-fold:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .page-section-body[hidden] { display: none; }
-  .page-section-action-message { flex: 0 0 auto; margin: 0; padding: .35rem .9rem; color: var(--text, inherit); border-top: 1px solid var(--border, rgba(127,127,127,.16)); font-size: .82rem; }
+  .page-section-action-message { flex: 0 0 auto; margin: 0; padding: .35rem .9rem; color: var(--text, inherit); border-top: 1px solid var(--border, rgba(127,127,127,.16)); font-size: var(--fs-base); }
   .page-section-preview.is-anchor-highlight { border-radius: .35rem; background: color-mix(in srgb, var(--accent) 14%, transparent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 55%, transparent); }
-  .space-proposal-notice { display: flex; align-items: center; gap: .6rem; margin: 0; padding: .45rem .9rem; color: var(--text, inherit); background: color-mix(in srgb, #d9872e 12%, transparent); border-bottom: 1px solid var(--border, rgba(127,127,127,.22)); font-size: .82rem; }
+  .space-proposal-notice { display: flex; align-items: center; gap: .6rem; margin: 0; padding: .45rem .9rem; color: var(--text, inherit); background: color-mix(in srgb, #d9872e 12%, transparent); border-bottom: 1px solid var(--border, rgba(127,127,127,.22)); font-size: var(--fs-base); }
   .space-proposal-notice p { flex: 1; margin: 0; }
-  .space-applied-notice { display: flex; justify-content: space-between; align-items: center; gap: .6rem; padding: .45rem .9rem; color: var(--text, inherit); background: color-mix(in srgb, #268b48 10%, transparent); border-bottom: 1px solid var(--border, rgba(127,127,127,.22)); font-size: .82rem; }
+  .space-applied-notice { display: flex; justify-content: space-between; align-items: center; gap: .6rem; padding: .45rem .9rem; color: var(--text, inherit); background: color-mix(in srgb, #268b48 10%, transparent); border-bottom: 1px solid var(--border, rgba(127,127,127,.22)); font-size: var(--fs-base); }
   .space-conflict { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: .75rem 1rem; color: var(--text, inherit); background: color-mix(in srgb, #d9872e 13%, transparent); border-bottom: 1px solid var(--border, rgba(127,127,127,.22)); }
-  .space-conflict p { margin: .2rem 0 0; font-size: .85rem; }
+  .space-conflict p { margin: .2rem 0 0; font-size: var(--fs-base); }
   .space-conflict-actions { display: flex; gap: .5rem; flex-wrap: wrap; }
   .space-editor-error { padding: 0 1rem; color: var(--danger, #b33); }
   .space-editor-empty { margin: auto; color: var(--text-muted, #888); text-align: center; }
-  .space-editor-empty h1 { margin: 0 0 .3rem; font-size: 1.05rem; }
-  .space-editor-empty p { margin: 0; font-size: .8rem; }
+  .space-editor-empty h1 { margin: 0 0 .3rem; font-size: var(--fs-xl); }
+  .space-editor-empty p { margin: 0; font-size: var(--fs-base); }
   /* The mirror is the storage, not a surface: it keeps the body one string
      with one writer and stays out of the owner's way. */
   .space-editor-mirror {
@@ -992,15 +992,15 @@
     /* Space M015: the gutter on the left is where the block controls live on
        a phone, so a block no longer carries an empty row for them. */
     .space-document { padding: .2rem 1rem 3rem 2.7rem; }
-    .space-document-title { margin-top: .5rem; font-size: 1.7rem; }
-    .space-document :global(h1.page-section-heading) { font-size: 1.4rem; }
-    .space-document :global(h2.page-section-heading) { font-size: 1.2rem; }
+    /* The type ramp steps down on a phone, so the document's own sizes
+       need no phone rule of their own. */
+    .space-document-title { margin-top: .5rem; }
     /* The head is one row on a phone: the formatting controls and the
        actions the owner cannot do without share it, and the details control
        is a glyph so the row still fits. */
     .space-editor-head { flex-wrap: wrap; gap: .35rem; padding: .35rem .5rem .1rem; }
     .space-editor-save { gap: .35rem; }
-    .space-save-status { font-size: .74rem; }
+    .space-save-status { font-size: var(--fs-md); }
     .space-editor-details-text { display: none; }
     :global(.space-editor-details-icon) { display: block; }
   }

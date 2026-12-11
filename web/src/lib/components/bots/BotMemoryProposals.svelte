@@ -167,7 +167,7 @@
 
   .bot-proposals-head h5 {
     margin: 0;
-    font-size: 12px;
+    font-size: var(--fs-md);
     letter-spacing: 0.06em;
     text-transform: uppercase;
     color: var(--muted);
@@ -204,7 +204,7 @@
   }
 
   .bot-proposal-action {
-    font-size: 12px;
+    font-size: var(--fs-md);
     font-weight: 600;
   }
 
@@ -227,7 +227,7 @@
   }
 
   .bot-proposal-target-title {
-    font-size: 13px;
+    font-size: var(--fs-base);
     overflow-wrap: anywhere;
   }
 
@@ -236,7 +236,7 @@
     border-left: 2px solid var(--accent);
     padding-left: 8px;
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
     overflow-wrap: anywhere;
   }
 </style>

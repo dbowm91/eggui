@@ -102,7 +102,7 @@
 
   .document-kicker {
     color: var(--text-muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
     letter-spacing: 0.02em;
     text-transform: uppercase;
   }
@@ -115,7 +115,7 @@
 
   .document-name {
     color: var(--text-muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
   }
 
   .document-actions {
@@ -133,7 +133,7 @@
     padding: 0;
     list-style: none;
     color: var(--text-muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
   }
 
   .document-warnings li {

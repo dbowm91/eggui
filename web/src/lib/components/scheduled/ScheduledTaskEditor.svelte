@@ -393,7 +393,7 @@
 
   .task-editor-group legend {
     padding: 0 6px;
-    font-size: 12px;
+    font-size: var(--fs-md);
     font-weight: 650;
     color: var(--text-muted);
     text-transform: uppercase;

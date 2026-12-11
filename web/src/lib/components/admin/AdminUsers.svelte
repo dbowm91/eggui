@@ -328,13 +328,13 @@
   .admin-users-table-scroll { min-width: 0; overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; text-align: left; }
   th, td { padding: .65rem .75rem; border-top: 1px solid var(--border); vertical-align: top; }
-  thead th { border-top: 0; color: var(--muted); font-size: .8rem; font-weight: 600; }
+  thead th { border-top: 0; color: var(--muted); font-size: var(--fs-base); font-weight: 600; }
   tbody th { font-weight: 600; }
   tbody th small { display: block; color: var(--muted); font-weight: 400; }
   .admin-users-row-actions { display: grid; min-width: 17rem; gap: .6rem; }
   .admin-users-action-group { display: grid; grid-template-columns: minmax(8rem, 1fr) auto; align-items: end; gap: .35rem .5rem; }
-  .admin-users-action-group label { grid-column: 1 / -1; color: var(--muted); font-size: .75rem; }
-  .admin-users-action-group .input { min-width: 0; min-height: 2rem; padding: .35rem .5rem; font-size: .85rem; }
+  .admin-users-action-group label { grid-column: 1 / -1; color: var(--muted); font-size: var(--fs-md); }
+  .admin-users-action-group .input { min-width: 0; min-height: 2rem; padding: .35rem .5rem; font-size: var(--fs-base); }
   .admin-users-empty { display: grid; gap: .5rem; }
   .admin-users-empty p, .admin-users-error-card p { margin: 0; }
   @media (max-width: 640px) { .admin-users-error-card { align-items: flex-start; flex-direction: column; } }

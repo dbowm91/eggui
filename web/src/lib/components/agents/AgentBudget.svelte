@@ -90,7 +90,7 @@
   .agent-budget { margin: .75rem 0; }
   .agent-budget h3 { margin-bottom: .35rem; }
   .agent-budget dl { display: flex; flex-wrap: wrap; gap: .75rem 1.5rem; }
-  .agent-budget dt { color: var(--muted); font-size: .8rem; }
+  .agent-budget dt { color: var(--muted); font-size: var(--fs-base); }
   .agent-budget dd { margin: .1rem 0 0; }
   .budget-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .4rem; }
   .budget-actions input { width: 8rem; }

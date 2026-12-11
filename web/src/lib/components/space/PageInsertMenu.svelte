@@ -344,11 +344,11 @@
     color: var(--text, #222);
     box-shadow: 0 10px 28px rgba(0, 0, 0, .2);
   }
-  .page-insert-menu-heading { margin: .25rem .5rem .4rem; color: var(--text-muted, #777); font-size: .78rem; font-weight: 600; }
+  .page-insert-menu-heading { margin: .25rem .5rem .4rem; color: var(--text-muted, #777); font-size: var(--fs-md); font-weight: 600; }
   .page-insert-menu-item { display: flex; align-items: center; min-height: 2.25rem; width: 100%; border: 0; border-radius: .35rem; padding: .4rem .55rem; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
   .page-insert-menu-item:hover, .page-insert-menu-item:focus-visible { outline: none; background: var(--surface-hover, rgba(127,127,127,.14)); }
   .page-insert-menu-back { color: var(--text-muted, #777); }
-  .page-insert-menu-empty, .page-insert-menu-error { margin: .35rem .5rem; font-size: .82rem; }
+  .page-insert-menu-empty, .page-insert-menu-error { margin: .35rem .5rem; font-size: var(--fs-base); }
   .page-insert-menu-error { color: var(--danger, #b33); }
   @media (max-width: 639px) {
     .page-insert-menu-item { min-height: 2.75rem; }

@@ -149,7 +149,7 @@
   .admin-audit-table-scroll { min-width: 0; overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; text-align: left; }
   th, td { padding: .65rem .75rem; border-top: 1px solid var(--border); vertical-align: top; }
-  thead th { border-top: 0; color: var(--muted); font-size: .8rem; font-weight: 600; }
+  thead th { border-top: 0; color: var(--muted); font-size: var(--fs-base); font-weight: 600; }
   .admin-audit-results { display: grid; gap: .75rem; }
   .admin-audit-results header p { white-space: nowrap; }
   .admin-audit-error-card { display: flex; align-items: center; justify-content: space-between; gap: 1rem; color: var(--danger, #a32d2d); }

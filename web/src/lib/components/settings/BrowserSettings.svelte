@@ -183,7 +183,7 @@
     width: 100%;
     resize: vertical;
     font-family: var(--mono, monospace);
-    font-size: 13px;
+    font-size: var(--fs-base);
   }
 
   .hint-error {

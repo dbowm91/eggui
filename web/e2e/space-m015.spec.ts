@@ -186,7 +186,9 @@ test('Space M015 sets the document in the reference scale', async ({ page, reque
   const title = await page.locator('.space-document-title').evaluate(
     element => parseFloat(getComputedStyle(element).fontSize)
   );
-  expect(title, 'the document title is the biggest thing on the page').toBeGreaterThanOrEqual(34);
+  // Space M016 owns the reading scale: the title is a title, and the
+  // relation between the title, the heading and the body still holds.
+  expect(title, 'the document title is a title').toBeGreaterThanOrEqual(24);
 
   // A section heading is a step below the title and the body is a step
   // below that.

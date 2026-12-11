@@ -575,7 +575,7 @@
     gap: 10px;
     flex-wrap: wrap;
     color: var(--muted);
-    font-size: 13px;
+    font-size: var(--fs-base);
   }
 
   .workspace-summary strong {
@@ -584,7 +584,7 @@
 
   .workspace-show-deleted {
     white-space: nowrap;
-    font-size: 13px;
+    font-size: var(--fs-base);
   }
 
   .workspace-body {
@@ -599,7 +599,7 @@
     border-radius: 10px;
     display: grid;
     gap: 4px;
-    font-size: 13px;
+    font-size: var(--fs-base);
     line-height: 1.5;
   }
 
@@ -650,7 +650,7 @@
 
   .workspace-row-title h3 {
     margin: 0;
-    font-size: 14px;
+    font-size: var(--fs-lg);
     overflow-wrap: anywhere;
   }
 
@@ -668,7 +668,7 @@
     gap: 8px;
     flex-wrap: wrap;
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
   }
 
   .workspace-link {
@@ -680,7 +680,7 @@
     padding: 0;
     color: var(--accent-text);
     font: inherit;
-    font-size: 12px;
+    font-size: var(--fs-md);
     cursor: pointer;
     text-decoration: underline;
   }
@@ -697,14 +697,14 @@
   .workspace-note {
     margin: 0;
     color: var(--warning);
-    font-size: 12px;
+    font-size: var(--fs-md);
     line-height: 1.5;
   }
 
   .workspace-row-error {
     margin: 0;
     color: var(--danger);
-    font-size: 12px;
+    font-size: var(--fs-md);
     line-height: 1.5;
     overflow-wrap: anywhere;
   }
@@ -720,7 +720,7 @@
 
   .workspace-confirm p {
     margin: 0;
-    font-size: 13px;
+    font-size: var(--fs-base);
     line-height: 1.5;
   }
 
@@ -771,7 +771,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    font-size: 12px;
+    font-size: var(--fs-md);
   }
 
   .workspace-file-name {
@@ -788,7 +788,7 @@
     margin: 0;
     padding-left: 18px;
     color: var(--danger);
-    font-size: 12px;
+    font-size: var(--fs-md);
     display: grid;
     gap: 2px;
   }
@@ -803,13 +803,13 @@
 
   .workspace-empty h3 {
     margin: 0;
-    font-size: 15px;
+    font-size: var(--fs-lg);
   }
 
   .workspace-empty p {
     margin: 0;
     color: var(--muted);
-    font-size: 13px;
+    font-size: var(--fs-base);
     line-height: 1.5;
     max-width: 460px;
   }
@@ -840,6 +840,6 @@
   .workspace-refreshing {
     flex: 1;
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
   }
 </style>

@@ -1029,7 +1029,7 @@
 
   .coding-advanced summary {
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
     font-weight: 650;
     cursor: pointer;
   }
@@ -1056,7 +1056,7 @@
 
   .coding-image-row h4 {
     margin: 0;
-    font-size: 13px;
+    font-size: var(--fs-base);
   }
 
   .coding-delegation-actions {

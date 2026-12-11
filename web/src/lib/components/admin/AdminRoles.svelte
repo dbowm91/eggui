@@ -245,9 +245,9 @@
   .permission-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: .5rem .75rem; }
   .permission-option { display: flex; align-items: flex-start; gap: .5rem; }
   .permission-option input { margin-top: .2rem; }
-  .admin-role-kind { font-size: .8rem; text-transform: uppercase; letter-spacing: .04em; }
+  .admin-role-kind { font-size: var(--fs-base); text-transform: uppercase; letter-spacing: .04em; }
   .admin-role-actions { display: flex; gap: .5rem; flex-wrap: wrap; }
-  .admin-role-immutable { color: var(--muted); font-size: .9rem; }
+  .admin-role-immutable { color: var(--muted); font-size: var(--fs-lg); }
   .admin-role-name-field { max-width: 28rem; }
   .admin-roles-error, .admin-role-delete-note { margin: 0; }
   .admin-roles-error, .admin-roles-error-card { color: var(--danger, #a32d2d); }

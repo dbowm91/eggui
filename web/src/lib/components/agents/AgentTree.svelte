@@ -74,9 +74,9 @@
   .agent-tree-node + .agent-tree-node { margin-top: .75rem; }
   .agent-card { padding: .9rem; border: 1px solid var(--border, #d5d5d5); border-radius: .65rem; background: var(--surface, transparent); }
   .agent-card-heading { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem; }
-  .agent-link { font-size: 1.05rem; }
+  .agent-link { font-size: var(--fs-xl); }
   .agent-kind { color: var(--muted); text-transform: capitalize; }
-  .agent-state { display: inline-block; padding: .15rem .5rem; border: 1px solid currentColor; border-radius: 999px; font-size: .8rem; text-transform: capitalize; }
+  .agent-state { display: inline-block; padding: .15rem .5rem; border: 1px solid currentColor; border-radius: 999px; font-size: var(--fs-base); text-transform: capitalize; }
   .agent-state[data-state='active'] { color: var(--success, #26734d); }
   .agent-state[data-state='paused'] { color: var(--warning, #765200); }
   .agent-state[data-state='archived'], .agent-state[data-state='retired'], .agent-state[data-state='superseded'] { color: var(--muted); }
@@ -84,7 +84,7 @@
   .agent-disclosure:focus-visible { outline: 2px solid var(--focus, #2663eb); outline-offset: 2px; }
   .agent-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: .65rem 1rem; margin: .85rem 0 0; }
   .agent-metrics div { min-width: 0; }
-  .agent-metrics dt { color: var(--muted); font-size: .8rem; }
+  .agent-metrics dt { color: var(--muted); font-size: var(--fs-base); }
   .agent-metrics dd { margin: .15rem 0 0; overflow-wrap: anywhere; }
   .agent-children { margin: .65rem 0 0 1.25rem; padding-left: .9rem; border-left: 2px solid var(--border, #d5d5d5); }
   .agents-muted { color: var(--muted); }

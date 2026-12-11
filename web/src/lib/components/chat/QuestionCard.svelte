@@ -214,11 +214,11 @@
   }
 
   .question-head-copy strong {
-    font-size: 13px;
+    font-size: var(--fs-base);
   }
 
   .question-progress {
-    font-size: 11px;
+    font-size: var(--fs-sm);
     color: var(--text-muted);
   }
 
@@ -229,7 +229,7 @@
 
   .question-prompt {
     margin: 0;
-    font-size: 14px;
+    font-size: var(--fs-lg);
     line-height: 1.45;
     overflow-wrap: anywhere;
   }
@@ -246,7 +246,7 @@
     background: var(--surface-raised);
     color: inherit;
     font: inherit;
-    font-size: 12px;
+    font-size: var(--fs-md);
     padding: 6px 12px;
     cursor: pointer;
   }
@@ -272,14 +272,14 @@
   }
 
   .question-freeform-label {
-    font-size: 11px;
+    font-size: var(--fs-sm);
     color: var(--text-muted);
   }
 
   .question-input {
     resize: vertical;
     font: inherit;
-    font-size: 13px;
+    font-size: var(--fs-base);
   }
 
   .question-actions {
@@ -303,7 +303,7 @@
     background: none;
     padding: 2px 4px;
     font: inherit;
-    font-size: 12px;
+    font-size: var(--fs-md);
     color: var(--text-muted);
     cursor: pointer;
     text-decoration: underline;

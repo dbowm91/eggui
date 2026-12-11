@@ -106,7 +106,7 @@
   }
 
   .capture-head h4 {
-    font-size: 12px;
+    font-size: var(--fs-md);
     font-weight: 650;
   }
 
@@ -116,7 +116,7 @@
   }
 
   .capture-outcome {
-    font-size: 12px;
+    font-size: var(--fs-md);
     font-weight: 650;
     overflow-wrap: anywhere;
   }
@@ -127,6 +127,6 @@
     margin: 4px 0 0;
     padding-left: 18px;
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
   }
 </style>

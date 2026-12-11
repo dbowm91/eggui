@@ -215,7 +215,7 @@
 
   .bot-model-title {
     margin: 0;
-    font-size: 12px;
+    font-size: var(--fs-md);
     font-weight: 650;
   }
 
@@ -229,7 +229,7 @@
     align-items: baseline;
     gap: 2px 6px;
     margin: 0;
-    font-size: 12px;
+    font-size: var(--fs-md);
   }
 
   .bot-model-connection {
@@ -245,13 +245,13 @@
 
   .bot-model-id {
     overflow-wrap: anywhere;
-    font-size: 12px;
+    font-size: var(--fs-md);
   }
 
   .bot-model-empty {
     margin: 0;
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
   }
 
   .bot-model-form {

@@ -69,8 +69,8 @@
 
 <style>
   .page-composer { display: grid; gap: .35rem; padding: .6rem; border-top: 1px solid var(--border, rgba(127,127,127,.22)); }
-  .page-composer-label { color: var(--muted, #a1a1aa); font-size: .72rem; }
-  .page-composer-input { width: 100%; box-sizing: border-box; min-height: 4.5rem; padding: .5rem; border: 1px solid var(--border, rgba(127,127,127,.24)); border-radius: .5rem; color: inherit; background: var(--surface, transparent); font: inherit; font-size: .85rem; resize: vertical; }
+  .page-composer-label { color: var(--muted, #a1a1aa); font-size: var(--fs-md); }
+  .page-composer-input { width: 100%; box-sizing: border-box; min-height: 4.5rem; padding: .5rem; border: 1px solid var(--border, rgba(127,127,127,.24)); border-radius: .5rem; color: inherit; background: var(--surface, transparent); font: inherit; font-size: var(--fs-base); resize: vertical; }
   .page-composer-input:focus-visible { outline: 2px solid var(--accent, #6c9fff); outline-offset: 1px; }
   .page-composer-actions { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
 </style>

@@ -325,7 +325,7 @@
     gap: 6px;
     margin: 0;
     color: var(--text);
-    font-size: 13px;
+    font-size: var(--fs-base);
     font-weight: 600;
   }
 
@@ -338,7 +338,7 @@
   .message-notice-text {
     margin: 0;
     color: var(--muted);
-    font-size: 13px;
+    font-size: var(--fs-base);
     line-height: 1.5;
     overflow-wrap: anywhere;
   }
@@ -346,7 +346,7 @@
   .message-notice-code {
     margin: 0;
     color: var(--faint);
-    font: 11px/1.4 var(--font-mono);
+    font: var(--fs-sm)/1.4 var(--font-mono);
     overflow-wrap: anywhere;
   }
 </style>

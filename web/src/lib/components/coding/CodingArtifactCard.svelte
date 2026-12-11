@@ -310,7 +310,7 @@
     align-items: center;
     gap: 5px;
     color: var(--accent-text);
-    font-size: 11px;
+    font-size: var(--fs-sm);
     font-weight: 650;
     letter-spacing: 0.02em;
     text-transform: uppercase;
@@ -318,20 +318,20 @@
 
   .coding-artifact-title h3 {
     margin: 0;
-    font-size: 14px;
+    font-size: var(--fs-lg);
     overflow-wrap: anywhere;
   }
 
   .coding-artifact-workspace {
     margin: 0;
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-md);
     overflow-wrap: anywhere;
   }
 
   .coding-artifact-size {
     color: var(--faint);
-    font: 11px/1.5 var(--font-mono);
+    font: var(--fs-sm)/1.5 var(--font-mono);
     white-space: nowrap;
   }
 
@@ -356,7 +356,7 @@
     gap: 5px;
     margin: 0;
     color: var(--faint);
-    font-size: 11.5px;
+    font-size: var(--fs-sm);
     line-height: 1.45;
   }
 

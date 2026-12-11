@@ -157,17 +157,17 @@
 <style>
   .page-sources { min-width: 0; padding: .75rem; border: 1px solid var(--border, rgba(127,127,127,.24)); border-radius: .55rem; }
   .page-sources-heading { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
-  .page-sources h2 { margin: 0; font-size: .9rem; }
-  .page-sources-heading span, .page-sources-muted { color: var(--text-muted, #888); font-size: .78rem; }
+  .page-sources h2 { margin: 0; font-size: var(--fs-lg); }
+  .page-sources-heading span, .page-sources-muted { color: var(--text-muted, #888); font-size: var(--fs-md); }
   .page-source-list { display: grid; gap: .45rem; margin: .55rem 0; padding: 0; list-style: none; }
-  .page-source-list li { display: flex; justify-content: space-between; align-items: center; gap: .5rem; min-width: 0; font-size: .78rem; }
+  .page-source-list li { display: flex; justify-content: space-between; align-items: center; gap: .5rem; min-width: 0; font-size: var(--fs-md); }
   .page-source-copy { display: grid; min-width: 0; gap: .15rem; }
   .page-source-copy code { overflow-wrap: anywhere; }
   .page-source-list button { flex: 0 0 auto; border: 0; padding: .3rem; color: var(--text-muted, #888); background: transparent; cursor: pointer; }
   .page-source-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: .4rem; margin-top: .6rem; }
-  .page-source-form > label:not(.sr-only) { grid-column: 1 / -1; font-size: .78rem; font-weight: 650; }
+  .page-source-form > label:not(.sr-only) { grid-column: 1 / -1; font-size: var(--fs-md); font-weight: 650; }
   .page-source-form input, .page-source-form select { min-width: 0; border: 1px solid var(--border, rgba(127,127,127,.3)); border-radius: .35rem; padding: .35rem .45rem; color: inherit; background: var(--surface, transparent); }
   .page-source-form button[type="submit"] { grid-column: 1 / -1; justify-self: start; border: 1px solid var(--border, rgba(127,127,127,.3)); border-radius: .35rem; padding: .35rem .6rem; color: inherit; background: var(--surface-hover, transparent); cursor: pointer; }
   .page-source-form button:disabled { opacity: .55; cursor: not-allowed; }
-  .page-source-error { grid-column: 1 / -1; margin: 0; color: var(--danger, #b33); font-size: .78rem; }
+  .page-source-error { grid-column: 1 / -1; margin: 0; color: var(--danger, #b33); font-size: var(--fs-md); }
 </style>

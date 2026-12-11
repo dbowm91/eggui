@@ -114,7 +114,7 @@
   }
 
   .auth-heading h1 {
-    font-size: 22px;
+    font-size: var(--fs-3xl);
   }
 
   .auth-heading p {

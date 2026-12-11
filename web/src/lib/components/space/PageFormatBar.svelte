@@ -77,7 +77,7 @@
     background: transparent;
     color: var(--text-muted, #888);
     font: inherit;
-    font-size: .82rem;
+    font-size: var(--fs-base);
     line-height: 1;
     cursor: pointer;
   }
@@ -86,11 +86,11 @@
   .page-format-button:disabled { opacity: .45; cursor: default; }
   .page-format-bold { font-weight: 750; }
   .page-format-italic { font-family: Georgia, 'Times New Roman', serif; font-style: italic; }
-  .page-format-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .74rem; }
-  .page-format-link { padding: 0 .45rem; font-size: .76rem; }
+  .page-format-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--fs-md); }
+  .page-format-link { padding: 0 .45rem; font-size: var(--fs-md); }
   @media (max-width: 639px) {
     /* Space M015: the phone head is one row, so the controls are compact. */
     .page-format-button { min-width: 30px; height: 30px; }
-    .page-format-link { padding: 0 .35rem; font-size: .72rem; }
+    .page-format-link { padding: 0 .35rem; font-size: var(--fs-md); }
   }
 </style>

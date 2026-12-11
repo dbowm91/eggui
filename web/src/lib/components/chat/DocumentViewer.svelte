@@ -172,13 +172,13 @@
   .document-viewer-close { flex: 0 0 32px; min-width: 32px; min-height: 32px; }
   .document-viewer-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 1rem 1.25rem; }
   .document-viewer-body--pdf { display: flex; flex-direction: column; gap: .5rem; overflow: hidden; padding: .75rem 1.25rem 1.25rem; }
-  .document-viewer-hint { flex: 0 0 auto; margin: 0; color: var(--muted); font-size: .85rem; }
+  .document-viewer-hint { flex: 0 0 auto; margin: 0; color: var(--muted); font-size: var(--fs-base); }
   .document-viewer-frame { display: block; flex: 1 1 auto; width: 100%; min-height: 0; border: 0; background: var(--surface); }
   .document-viewer-markdown { min-width: 0; overflow-wrap: anywhere; }
   .document-viewer-state { margin: 0; color: var(--muted); }
   .document-viewer-footer { display: flex; flex: 0 0 auto; align-items: center; gap: .75rem; padding: .75rem 1.25rem; border-top: 1px solid var(--border); }
   .document-viewer-filename { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .document-viewer-size { flex: 0 0 auto; color: var(--muted); font-size: .85rem; }
+  .document-viewer-size { flex: 0 0 auto; color: var(--muted); font-size: var(--fs-base); }
   .document-viewer-download { flex: 0 0 auto; min-height: 24px; }
   @media (max-width: 38rem) {
     .document-viewer-footer { flex-wrap: wrap; }

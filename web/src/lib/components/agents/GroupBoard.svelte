@@ -95,12 +95,12 @@
   .group-board section { margin: 1rem 0; padding: 1rem; border: 1px solid var(--border, #d5d5d5); border-radius: .75rem; }
   .group-board section h2 { margin-top: 0; }
   .group-board dl { display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; }
-  .group-board dt { color: var(--muted); font-size: .8rem; }
+  .group-board dt { color: var(--muted); font-size: var(--fs-base); }
   .group-board dd { margin: .1rem 0; }
   .group-items { display: grid; gap: .75rem; padding-left: 1.2rem; }
   .group-items article { padding: .8rem; border: 1px solid var(--border, #d5d5d5); border-radius: .6rem; }
   .item-head { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
-  .status-badge { padding: .1rem .45rem; border: 1px solid currentColor; border-radius: 99px; font-size: .8rem; }
+  .status-badge { padding: .1rem .45rem; border: 1px solid currentColor; border-radius: 99px; font-size: var(--fs-base); }
   .blocked-reason { color: var(--warning, #765200); }
   .group-items pre { max-width: 100%; overflow: auto; white-space: pre-wrap; }
   .group-events { display: grid; gap: .5rem; padding-left: 1.4rem; }
