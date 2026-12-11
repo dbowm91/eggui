@@ -8,6 +8,16 @@ async function openPageAction(page: Page, name: string): Promise<void> {
   await page.getByRole('menuitem', { name, exact: true }).click();
 }
 
+async function openDetails(page: Page): Promise<void> {
+  if (await page.locator('.space-details').count() > 0) return;
+  await page.getByRole('button', { name: 'Details', exact: true }).click();
+  await expect(page.locator('.space-details')).toBeVisible();
+}
+
+async function closeDetails(page: Page): Promise<void> {
+  await page.getByRole('button', { name: 'Close', exact: true }).click();
+}
+
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = 'http://127.0.0.1:' + port;
@@ -206,10 +216,11 @@ for (const viewport of [
     expect(await editor.inputValue()).toContain('](/api/v1/attachments/');
     await page.keyboard.press(saveShortcut);
     await expect(page.getByText('Saved', { exact: true })).toBeVisible();
+    await openDetails(page);
     const assetPanel = page.locator('aside.space-details');
     await expect(assetPanel).toContainText(imageName);
-    if (viewport.width === 1440) await expect(assetPanel).toBeVisible();
-    else await expect(assetPanel).not.toBeVisible();
+    await expect(assetPanel).toBeVisible();
+    await closeDetails(page);
 
     // Export the parent with subpages and verify the actual Markdown download.
     await openTree();
@@ -262,17 +273,19 @@ for (const viewport of [
     await expect(titleField).toHaveValue(childTitle);
     await page.screenshot({ path: resolve(evidence, 'space-m001-' + viewport.name + '-pages.png'), fullPage: true });
 
-    // The rendered preview must reject a raw script, an event handler and a javascript: link.
-    // A benign heading renders first, so the negative assertions cannot pass vacuously.
-    const previewRegion = page.getByRole('region', { name: 'Rendered preview' });
-    await expect(previewRegion).toBeVisible();
+    // The document must reject a raw script, an event handler and a
+    // javascript: link. The preview pane became the document in Space M014, so
+    // the document is the surface that renders the body. A benign heading
+    // renders first, so the negative assertions cannot pass vacuously.
+    const documentPane = page.locator('.space-document');
+    await expect(documentPane).toBeVisible();
     await editor.fill('# Preview heading ' + run);
-    await expect(previewRegion.locator('h1')).toHaveText('Preview heading ' + run);
+    await expect(documentPane.locator('h1')).toHaveText('Preview heading ' + run);
     await editor.fill('<script>alert(1)</script>\n\n<img src=x onerror=alert(1)>\n\n[bad](javascript:alert(1))');
-    await expect(previewRegion.locator('script')).toHaveCount(0);
-    await expect(previewRegion.locator('img[onerror]')).toHaveCount(0);
-    await expect(previewRegion.locator('a[href^="javascript:"]')).toHaveCount(0);
-    await expect(previewRegion.locator('h1')).toHaveCount(0);
+    await expect(documentPane.locator('script')).toHaveCount(0);
+    await expect(documentPane.locator('img[onerror]')).toHaveCount(0);
+    await expect(documentPane.locator('a[href^="javascript:"]')).toHaveCount(0);
+    await expect(documentPane.locator('h1')).toHaveCount(0);
     await editor.fill('# Child body ' + run);
     await page.keyboard.press(saveShortcut);
     await expect(page.getByText('Saved', { exact: true })).toBeVisible();

@@ -103,7 +103,7 @@ describe('page section folds and actions', () => {
     expect(onBodyChange).toHaveBeenCalledWith('# Keep\na\n');
   });
 
-  it('restores focus to the handle on Escape and returns the editor caret after insertion', async () => {
+  it('restores focus to the handle on Escape and never returns the caret to the Markdown', async () => {
     const body = '# One\none\n# Two\ntwo\n';
     const onBodyChange = vi.fn();
     render(PageEditor, { props: props({ body, onBodyChange }) });
@@ -119,8 +119,9 @@ describe('page section folds and actions', () => {
     await fireEvent.input(input, { target: { value: 'New part' } });
     await fireEvent.submit(input.closest('form')!);
     expect(onBodyChange).toHaveBeenCalledWith('# One\none\n# New part\n# Two\ntwo\n');
+    // The mirror is storage, not a surface: the owner writes in the document.
     const editor = screen.getByRole('textbox', { name: 'Markdown editor' });
-    await waitFor(() => expect(document.activeElement).toBe(editor));
+    expect(document.activeElement).not.toBe(editor);
   });
 
   it('leaves a read-only page without content mutation controls enabled', () => {

@@ -17,6 +17,14 @@ const page: PageDetail = {
   created_at_ms: 1, updated_at_ms: 1, archived_at_ms: null, auto_apply: false, last_refresh_at_ms: null, path: [], assets: []
 };
 
+/** Space M014: the page details are a drawer the owner opens on demand. */
+async function openDetails(): Promise<void> {
+  if (!document.querySelector('.space-details')) {
+    await fireEvent.click(screen.getByRole('button', { name: /^Details$/ }));
+  }
+  expect(document.querySelector('.space-details')).not.toBeNull();
+}
+
 beforeEach(() => {
   spaceState.pages = [page];
   spaceState.current = { ...page };
@@ -70,6 +78,7 @@ describe('Space page chats', () => {
     spaceState.draftBody = 'Unsaved editor draft';
     render(SpacePage, { props: { view: 'pages', pageId: page.id, assetId: null } });
 
+    await openDetails();
     await fireEvent.click(screen.getByRole('button', { name: 'Ask about this page' }));
 
     expect(api.createPageChat).toHaveBeenCalledWith(page.id);
@@ -91,6 +100,7 @@ describe('Space page chats', () => {
     vi.mocked(api.listPageChats).mockResolvedValue([chat]);
     render(SpacePage, { props: { view: 'pages', pageId: page.id, assetId: null } });
 
+    await openDetails();
     await fireEvent.click(await screen.findByRole('button', { name: 'Existing page chat' }));
 
     expect(router.navigate).toHaveBeenCalledWith('/chat/listed-chat');

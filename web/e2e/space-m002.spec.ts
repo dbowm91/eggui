@@ -8,6 +8,12 @@ async function openPageAction(page: Page, name: string): Promise<void> {
   await page.getByRole('menuitem', { name, exact: true }).click();
 }
 
+async function openDetails(page: Page): Promise<void> {
+  if (await page.locator('.space-details').count() > 0) return;
+  await page.getByRole('button', { name: 'Details', exact: true }).click();
+  await expect(page.locator('.space-details')).toBeVisible();
+}
+
 import { mockProviderUrl } from './test-config';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
@@ -83,6 +89,7 @@ test('Space M002 page chat authors a revision and links back to Space', async ({
   const initialPage = await pageResponse.json() as { revision: number };
 
   // The page action creates an ordinary page-scoped chat; its chip links back to Space.
+  await openDetails(page);
   await page.getByRole('button', { name: 'Ask about this page', exact: true }).click();
   await expect(page).toHaveURL(/#\/chat\/[^/?]+$/);
   const chatId = decodeURIComponent(page.url().split('#/chat/')[1]?.split(/[?#]/, 1)[0] ?? '');
@@ -134,6 +141,7 @@ test('Space M002 page chat authors a revision and links back to Space', async ({
 
   // Revision conflicts are covered by the server-side stale-revision test, not forced here.
   await openPageAction(page, 'Revisions');
+  await openDetails(page);
   const revisions = page.locator('.space-revision-list');
   await expect(revisions).toBeVisible();
   const agentRevision = revisions.locator('li').filter({ hasText: 'agent' });
@@ -205,6 +213,7 @@ test('Space M002 page tools read, append, attach and report a stale-write confli
   const initialPage = await getPage();
   expect(initialPage.body_md).toBe(initialBody);
 
+  await openDetails(page);
   await page.getByRole('button', { name: 'Ask about this page', exact: true }).click();
   await expect(page).toHaveURL(/#\/chat\/[^/?]+$/);
   const chatId = decodeURIComponent(page.url().split('#/chat/')[1]?.split(/[?#]/, 1)[0] ?? '');
@@ -251,6 +260,7 @@ test('Space M002 page tools read, append, attach and report a stale-write confli
   await expect(page).toHaveURL(/#\/space\/pages\//);
   await expect(editor).toHaveValue(appendedBody);
   await openPageAction(page, 'Revisions');
+  await openDetails(page);
   const revisions = page.locator('.space-revision-list');
   await expect(revisions).toBeVisible();
   const agentRevision = revisions.locator('li').filter({ hasText: 'agent' });
@@ -269,6 +279,7 @@ test('Space M002 page tools read, append, attach and report a stale-write confli
   expect(afterAttach.body_md).toBe(appendedBody);
   await pageChip().click();
   await expect(page).toHaveURL(/#\/space\/pages\//);
+  await openDetails(page);
   await expect(page.getByRole('heading', { name: 'Files (1)', exact: true })).toBeVisible();
   await expect(page.locator('.space-asset-list').getByText(fileName, { exact: true })).toBeVisible();
   await page.screenshot({ path: resolve(evidence, 'space-m002-flow-attached-library-file-' + run + '.png'), fullPage: true });

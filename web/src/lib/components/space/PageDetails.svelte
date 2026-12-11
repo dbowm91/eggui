@@ -84,7 +84,7 @@
 
 </script>
 
-<aside class="space-details" aria-label="Page details">
+<div class="space-details-sections">
   {#if page}
     <section aria-labelledby="space-page-info-title">
       <h2 id="space-page-info-title">Details</h2>
@@ -207,16 +207,16 @@
   {:else}
     <p class="space-muted">Select a page to see its details.</p>
   {/if}
-</aside>
+</div>
 
 <style>
-  .space-details { min-width: 0; min-height: 0; overflow: auto; padding: .9rem; border-left: 1px solid var(--border, rgba(127,127,127,.22)); }
-  .space-details section + section { margin-top: 1.25rem; padding-top: 1rem; border-top: 1px solid var(--border, rgba(127,127,127,.22)); }
-  .space-details h2 { margin: 0 0 .5rem; font-size: .8rem; }
-  .space-details h3 { margin: .6rem 0 .35rem; font-size: .76rem; }
-  .space-details dl { display: grid; grid-template-columns: 1fr auto; gap: .3rem .6rem; font-size: .75rem; }
-  .space-details dt, .space-muted { color: var(--text-muted, #888); }
-  .space-details dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
+  .space-details-sections { min-width: 0; min-height: 0; }
+  .space-details-sections section + section { margin-top: 1.25rem; padding-top: 1rem; border-top: 1px solid var(--border, rgba(127,127,127,.22)); }
+  .space-details-sections h2 { margin: 0 0 .5rem; font-size: .8rem; }
+  .space-details-sections h3 { margin: .6rem 0 .35rem; font-size: .76rem; }
+  .space-details-sections dl { display: grid; grid-template-columns: 1fr auto; gap: .3rem .6rem; font-size: .75rem; }
+  .space-details-sections dt, .space-muted { color: var(--text-muted, #888); }
+  .space-details-sections dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
   .space-asset-list, .space-revision-list, .space-chat-list { display: grid; gap: .55rem; margin: .5rem 0 0; padding: 0; list-style: none; }
   .space-asset-row { display: flex; align-items: center; gap: .5rem; min-width: 0; }
   .space-asset-row img, .space-asset-icon { width: 2.5rem; height: 2.5rem; object-fit: cover; border-radius: .35rem; background: var(--surface-hover, rgba(127,127,127,.12)); }

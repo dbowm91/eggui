@@ -1,7 +1,10 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { ChevronDown, ChevronRight } from '@lucide/svelte';
-  import { renderMarkdown } from '../../markdown';
+  import { renderInlineMarkdown } from '../../markdown';
+  import { applyInlineLink, editableFromSelection, toggleInlineFormat, type InlineFormat } from '../../inline-format';
+  import { parsePageBlocks, pageBlockSource, type PageBlock } from '../../page-blocks';
+  import type { PageBlockType } from '../../page-block-types';
   import { pageTaskItemText } from '../../page-task-items';
   import type { LibraryAsset } from '../../api';
   import type { PageDetail } from '../../space-api';
@@ -9,7 +12,10 @@
   import { deleteSection, duplicateSection, moveSection, sectionAnchor, splitPageSections, type PageSection } from '../../page-sections';
   import Button from '../ui/Button.svelte';
   import PageSectionMenu from './PageSectionMenu.svelte';
-  import PageBody from './PageBody.svelte';
+  import PageBlockEditor from './PageBlockEditor.svelte';
+  import PageBlockTypeMenu from './PageBlockTypeMenu.svelte';
+  import PageEditableText from './PageEditableText.svelte';
+  import PageFormatBar from './PageFormatBar.svelte';
   import PageInsertMenu from './PageInsertMenu.svelte';
   import {
     insertBlockOverSelection,
@@ -19,6 +25,13 @@
     type PageInsertChoice
   } from './page-insert-content';
 
+  /**
+   * Space M014: the page is a document.
+   *
+   * The owner reads the page and writes into the same surface. The Markdown
+   * stays the stored format, but it lives behind the scenes in a mirror that
+   * the owner never sees, so the body keeps one string with one writer.
+   */
   let {
     page,
     title,
@@ -34,6 +47,7 @@
     libraryAssets = [],
     pageTree = [],
     agentWriting = false,
+    detailsOpen = false,
     onTitleChange,
     onBodyChange,
     onSave,
@@ -42,7 +56,8 @@
     onChatAboutPrompt,
     onCreateAssetReference,
     onToggleChecklist,
-    onAskForChange
+    onAskForChange,
+    onToggleDetails
   }: {
     page: PageDetail | null;
     title: string;
@@ -56,6 +71,8 @@
     /** A short confirmation of the last checklist change. */
     notice?: string;
     disabled?: boolean;
+    /** The page details drawer is open. */
+    detailsOpen?: boolean;
     onTitleChange: (value: string) => void;
     onBodyChange: (value: string) => void;
     onSave: () => void;
@@ -67,7 +84,7 @@
     pageTree?: PageTreeNode[];
     /** An agent is writing the page, so an open chart fence is still being generated. */
     agentWriting?: boolean;
-    /** A prompt card in the preview was activated. */
+    /** A prompt card in the page was activated. */
     onChatAboutPrompt?: (promptText: string) => void;
     /** Create the page_assets reference for an inserted image; false refuses the insert. */
     onCreateAssetReference?: (reference: PageAssetReference) => boolean | Promise<boolean>;
@@ -75,10 +92,12 @@
     onToggleChecklist?: (line: number, checked: boolean, expectText: string) => boolean | Promise<boolean>;
     /** Space M007: ask the agent for a change to one section. */
     onAskForChange?: (heading: string, trigger?: HTMLElement | null) => void;
+    /** Space M014: open or close the page details drawer. */
+    onToggleDetails?: () => void;
   } = $props();
 
   let editorTextarea = $state<HTMLTextAreaElement | null>(null);
-  let previewPane = $state<HTMLElement | null>(null);
+  let documentPane = $state<HTMLElement | null>(null);
   let insertOpen = $state(false);
   let insertAnchor = $state<HTMLElement | null>(null);
   let insertSelection = $state<{ start: number; end: number } | undefined>(undefined);
@@ -91,75 +110,102 @@
   let anchorTimer: number | null = null;
   let dragState: { key: string; pointerId: number; targetKey: string | null; originalBody: string; moved: boolean } | null = null;
   let suppressNextHandleClick = false;
-
-  /**
-   * Space M007: the caret and the scroll of the editor, kept across a change
-   * that did not come from the owner's own typing.
-   *
-   * The editor is a controlled textarea, so the browser moves the caret to the
-   * end of the text whenever the draft changes underneath the owner. A merged
-   * agent write puts text into the draft under the owner's cursor, and the
-   * owner would lose their place.
-   */
-  let pendingCaret: number | null = null;
-  let pendingScroll = 0;
-  /** The body the owner typed, so their own typing is not treated as a change. */
-  let typedValue: string | null = null;
-  /** The body the editor last showed, so a change can be recognised. */
-  let lastBody = '';
-
-  /**
-   * The place the owner left in the editor: the caret and the scroll.
-   *
-   * The editor is a controlled textarea, so the browser moves the caret to the
-   * end of the text whenever the draft changes underneath the owner. A merged
-   * agent write puts text into the draft under the owner's cursor, and the
-   * owner would lose their place. The place is remembered as the owner works
-   * and put back after a change that did not come from their typing.
-   */
-  function rememberEditorPlace(): void {
-    const element = editorTextarea;
-    if (!element) return;
-    pendingCaret = element.selectionStart;
-    pendingScroll = element.scrollTop;
-  }
-
-  // The effect runs after the new body reached the textarea, so it puts the
-  // caret and the scroll back where the owner left them.
-  $effect(() => {
-    const next = body;
-    const typed = typedValue;
-    typedValue = null;
-    if (next === lastBody) return;
-    lastBody = next;
-    // The owner's own typing keeps the caret the browser gave it.
-    if (typed !== null && typed === next) return;
-    const position = Math.min(pendingCaret ?? 0, next.length);
-    const scroll = pendingScroll;
-    void tick().then(() => {
-      const element = editorTextarea;
-      if (!element) return;
-      element.setSelectionRange(position, position);
-      element.scrollTop = scroll;
-    });
-  });
+  /** The block the owner is writing in, so an insert lands where they are. */
+  let editingBlock = $state<PageBlock | null>(null);
 
   const sections = $derived(splitPageSections(body));
+  const blocks = $derived(parsePageBlocks(body));
 
-  /** Lines before a character offset, so a checklist checkbox addresses its line in the whole body. */
-  function lineOffsetAt(offset: number): number {
-    let count = 0;
-    const limit = Math.min(offset, body.length);
-    for (let index = 0; index < limit; index += 1) {
-      if (body.charCodeAt(index) === 10) count += 1;
+  /**
+   * The section that owns a block.
+   *
+   * A block belongs to the smallest section that holds it, so a heading and
+   * the text under it stay in one section and a nested section keeps its own.
+   */
+  const sectionOfBlock = $derived.by(() => {
+    const map = new Map<number, PageSection>();
+    for (const block of blocks) {
+      let owner: PageSection | null = null;
+      for (const section of sections) {
+        if (block.startOffset < section.startOffset || block.startOffset >= section.endOffset) continue;
+        if (!owner || section.endOffset - section.startOffset < owner.endOffset - owner.startOffset) owner = section;
+      }
+      if (owner) map.set(block.index, owner);
     }
-    return count;
+    return map;
+  });
+
+  function headingBlock(section: PageSection): PageBlock | null {
+    if (section.headingKey === null) return null;
+    return blocks.find(block => block.kind === 'heading' && block.startOffset === section.startOffset) ?? null;
+  }
+
+  const TYPE_TARGETS: Record<PageBlockType, { kind: 'paragraph' | 'heading' | 'bulleted' | 'numbered' | 'checklist' | 'quote'; level?: number; checked?: boolean }> = {
+    text: { kind: 'paragraph' },
+    heading1: { kind: 'heading', level: 1 },
+    heading2: { kind: 'heading', level: 2 },
+    heading3: { kind: 'heading', level: 3 },
+    bulleted: { kind: 'bulleted' },
+    numbered: { kind: 'numbered' },
+    checklist: { kind: 'checklist', checked: false },
+    quote: { kind: 'quote' }
+  };
+
+  function headingType(section: PageSection): PageBlockType {
+    if (section.level === 1) return 'heading1';
+    if (section.level === 2) return 'heading2';
+    if (section.level === 3) return 'heading3';
+    return 'text';
+  }
+
+  function headingHtml(section: PageSection): string {
+    return renderInlineMarkdown(section.headingText ?? '');
+  }
+
+  /** Replace the heading of a section, keeping the line break it ends with. */
+  function replaceHeading(section: PageSection, content: string): void {
+    const current = body.slice(section.startOffset, section.bodyStart);
+    const newline = current.includes('\r\n') ? '\r\n' : '\n';
+    const tail = current.endsWith('\n') ? newline : '';
+    onBodyChange(body.slice(0, section.startOffset) + content + tail + body.slice(section.bodyStart));
+  }
+
+  function commitHeading(section: PageSection, inline: string): void {
+    if (disabled) return;
+    const heading = '#'.repeat(section.level ?? 1) + ' ' + inline;
+    const current = body.slice(section.startOffset, section.bodyStart).replace(/\r?\n$/, '');
+    // Leaving a heading unchanged must not rewrite the page: a rewrite would
+    // redraw the document under the owner and take the focus with it.
+    if (current === heading) return;
+    replaceHeading(section, heading);
+  }
+
+  function changeHeadingType(section: PageSection, type: PageBlockType): void {
+    if (disabled) return;
+    const target = TYPE_TARGETS[type];
+    const inline = section.headingText ?? '';
+    if (target.kind === 'heading') {
+      replaceHeading(section, '#'.repeat(target.level ?? 1) + ' ' + inline);
+      return;
+    }
+    replaceHeading(section, pageBlockSource(target.kind, inline, { checked: target.checked, marker: null }));
+  }
+
+  /** The owner pressed Enter in a heading: the heading keeps the text before the caret. */
+  function splitHeading(section: PageSection, before: string, after: string): void {
+    if (disabled) return;
+    const heading = '#'.repeat(section.level ?? 1) + ' ' + before;
+    const tail = after ? after + '\n' : '';
+    onBodyChange(body.slice(0, section.startOffset) + heading + '\n' + tail + body.slice(section.bodyStart));
   }
 
   function openInsertMenu(event?: Event): void {
     const target = event?.currentTarget;
     if (target instanceof HTMLElement) insertAnchor = target;
-    insertSelection = undefined;
+    // The insert lands where the owner is writing, or at the end of the page.
+    insertSelection = editingBlock
+      ? { start: editingBlock.endOffset, end: editingBlock.endOffset }
+      : undefined;
     insertOpen = true;
   }
 
@@ -168,25 +214,110 @@
     insertSelection = undefined;
   }
 
-  /** The slash stays in the draft until an item is chosen; the menu replaces it. */
-  function handleEditorInput(event: Event): void {
+  function handleMirrorInput(event: Event): void {
     const target = event.currentTarget as HTMLTextAreaElement;
-    rememberEditorPlace();
-    typedValue = target.value;
     onBodyChange(target.value);
-    const caret = target.selectionStart;
-    const before = target.value.slice(0, caret);
-    const lineStart = before.lastIndexOf('\n') + 1;
-    if (before.slice(lineStart) !== '/') return;
-    insertSelection = { start: caret - 1, end: caret };
-    insertOpen = true;
+  }
+
+  /**
+   * The text a section owns.
+   *
+   * A section draws only its own text: a nested heading starts a section of its
+   * own, so the slice ends where the first child begins. That keeps a block in
+   * one place on the page instead of drawing the page once per section.
+   */
+  function sectionSlice(section: PageSection): { start: number; end: number; value: string } {
+    if (section.headingKey === null) {
+      const first = sections.find(candidate => candidate.headingKey !== null);
+      const end = first ? first.startOffset : body.length;
+      return { start: 0, end, value: body.slice(0, end) };
+    }
+    const children = childSections(section.headingKey);
+    const end = children.length ? children[0].startOffset : section.endOffset;
+    return { start: section.bodyStart, end, value: body.slice(section.bodyStart, end) };
+  }
+
+  /** The lines above a slice, so a checklist item addresses its line in the page. */
+  function sectionLineOffset(start: number): number {
+    let lines = 0;
+    for (let index = 0; index < start && index < body.length; index += 1) {
+      if (body[index] === '\n') lines += 1;
+    }
+    return lines;
+  }
+
+  /** Write a section's own text back into the page, leaving the rest untouched. */
+  function changeSectionBody(section: PageSection, next: string): void {
+    const { start, end } = sectionSlice(section);
+    if (next === body.slice(start, end)) return;
+    onBodyChange(body.slice(0, start) + next + body.slice(end));
+  }
+
+  /** Format the selected words, so the owner never types Markdown for bold or italic. */
+  function applyFormat(format: InlineFormat): void {
+    if (disabled) return;
+    const root = editableFromSelection();
+    if (!root) return;
+    if (!toggleInlineFormat(format)) return;
+    // The DOM changed under the owner, so the block commits the formatting the
+    // same way it commits a keystroke.
+    root.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
+  /** Link the selected words. The owner types an address, never Markdown. */
+  function applyLink(): void {
+    if (disabled) return;
+    const root = editableFromSelection();
+    if (!root) return;
+    const address = window.prompt('Link address');
+    if (!address) return;
+    if (!applyInlineLink(address)) return;
+    root.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
+  function handleEditorKeydown(event: KeyboardEvent) {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
+      event.preventDefault();
+      event.stopPropagation();
+      onSave();
+    }
+  }
+
+  /**
+   * Put the caret in the block that starts at the given offset.
+   *
+   * The insert menu writes into the body, so the owner keeps writing in the
+   * document instead of in the mirror behind it.
+   */
+  function focusBlockAt(offset: number, source: string): void {
+    const live = parsePageBlocks(source);
+    let target: PageBlock | null = null;
+    for (const block of live) {
+      if (block.startOffset <= offset && (!target || block.startOffset > target.startOffset)) target = block;
+    }
+    if (!target) return;
+    void tick().then(() => {
+      const element = document.querySelector<HTMLElement>(
+        '[data-block-start="' + target.startOffset + '"] [contenteditable="true"]'
+      );
+      if (!element) return;
+      element.focus();
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      range.collapse(false);
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+    });
   }
 
   function applyInsertChoice(choice: PageInsertChoice): number {
+    const selection = choice.selection;
     const edit = isBlockInsertItem(choice.id)
-      ? insertBlockOverSelection(body, choice.markdown, choice.selection.start, choice.selection.end)
-      : insertReplacingSelection(body, choice.markdown, choice.selection.start, choice.selection.end);
+      ? insertBlockOverSelection(body, choice.markdown, selection.start, selection.end)
+      : insertReplacingSelection(body, choice.markdown, selection.start, selection.end);
     onBodyChange(edit.value);
+    focusBlockAt(selection.start, edit.value);
     return edit.caret;
   }
 
@@ -198,7 +329,7 @@
     const target = event.target;
     if (!(target instanceof HTMLInputElement)) return;
     if (!target.matches('input.page-task-item')) return;
-    if (!previewPane?.contains(target)) return;
+    if (!documentPane?.contains(target)) return;
     const line = Number(target.dataset.taskLine);
     if (!Number.isInteger(line) || line < 0) return;
     const expectText = pageTaskItemText(body, line);
@@ -211,33 +342,6 @@
     }
     const applied = await onToggleChecklist(line, checked, expectText);
     if (!applied) target.checked = previous;
-  }
-
-  /**
-   * Insert text at the caret of the editor.
-   *
-   * The Space page surface uses this to place a picked image or a page link
-   * exactly where the owner was typing. It edits the draft and never saves.
-   */
-  export function insertAtCaret(text: string): number {
-    const target = editorTextarea;
-    const start = target?.selectionStart ?? body.length;
-    const end = target?.selectionEnd ?? start;
-    const edit = insertReplacingSelection(body, text, start, end);
-    onBodyChange(edit.value);
-    void tick().then(() => {
-      target?.focus();
-      target?.setSelectionRange(edit.caret, edit.caret);
-    });
-    return edit.caret;
-  }
-
-  function handleEditorKeydown(event: KeyboardEvent) {
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
-      event.preventDefault();
-      event.stopPropagation();
-      onSave();
-    }
   }
 
   function sectionForKey(source: string, key: string): PageSection | undefined {
@@ -306,19 +410,16 @@
   });
 
   function toggleFold(key: string) {
-    const previewScroll = previewPane?.scrollTop ?? 0;
-    const sourceScroll = editorTextarea?.scrollTop ?? 0;
+    const scroll = documentPane?.scrollTop ?? 0;
     foldedKeys = foldedKeys.includes(key) ? foldedKeys.filter(value => value !== key) : [...foldedKeys, key];
     void tick().then(() => {
-      if (previewPane) previewPane.scrollTop = previewScroll;
-      if (editorTextarea) editorTextarea.scrollTop = sourceScroll;
+      if (documentPane) documentPane.scrollTop = scroll;
     });
   }
 
   function missingSection(): void {
     actionMessage = 'That section is no longer in the draft.';
   }
-
 
   function focusHandle(key: string): void {
     void tick().then(() => requestAnimationFrame(() => {
@@ -402,13 +503,10 @@
     const headingPrefix = '#'.repeat(current.level) + ' ';
     const insertion = prefix + headingPrefix + titleText + newline;
     const insertionAt = current.endOffset;
-    onBodyChange(body.slice(0, insertionAt) + insertion + body.slice(insertionAt));
+    const nextBody = body.slice(0, insertionAt) + insertion + body.slice(insertionAt);
+    onBodyChange(nextBody);
     actionMessage = 'Inserted “' + titleText + '”.';
-    const caret = insertionAt + prefix.length + headingPrefix.length + titleText.length;
-    void tick().then(() => requestAnimationFrame(() => {
-      editorTextarea?.focus();
-      editorTextarea?.setSelectionRange(caret, caret);
-    }));
+    focusBlockAt(insertionAt + prefix.length, nextBody);
   }
 
   async function handleCopyLink(key: string): Promise<void> {
@@ -540,7 +638,7 @@
     const target = splitPageSections(body).find(section => section.headingKey && sectionAnchor(section.headingKey) === fragment);
     if (!target?.headingKey) {
       actionMessage = 'Section link not found. Showing the top of the page.';
-      previewPane?.scrollTo?.({ top: 0, left: 0, behavior: 'auto' });
+      documentPane?.scrollTo?.({ top: 0, left: 0, behavior: 'auto' });
       return;
     }
     const ancestors: string[] = [];
@@ -554,7 +652,7 @@
     const element = document.getElementById(sectionAnchor(target.headingKey));
     if (!element) {
       actionMessage = 'Section link not found. Showing the top of the page.';
-      previewPane?.scrollTo?.({ top: 0, left: 0, behavior: 'auto' });
+      documentPane?.scrollTo?.({ top: 0, left: 0, behavior: 'auto' });
       return;
     }
     element.scrollIntoView?.({ block: 'start' });
@@ -590,16 +688,7 @@
 <section class="space-editor" aria-label="Page editor">
   {#if page}
     <header class="space-editor-head">
-      <label class="sr-only" for="space-page-title">Page title</label>
-      <input
-        id="space-page-title"
-        class="space-editor-title"
-        value={title}
-        maxlength="160"
-        aria-label="Page title"
-        disabled={disabled}
-        oninput={event => onTitleChange(event.currentTarget.value)}
-      />
+      <PageFormatBar {disabled} onFormat={applyFormat} onLink={applyLink} />
       <div class="space-editor-save">
         <button
           type="button"
@@ -609,6 +698,14 @@
           disabled={disabled}
           onclick={openInsertMenu}
         >Insert</button>
+        {#if onToggleDetails}
+          <button
+            type="button"
+            class="btn btn--secondary btn--sm space-editor-details"
+            aria-expanded={detailsOpen}
+            onclick={() => onToggleDetails()}
+          >{detailsOpen ? 'Hide details' : 'Details'}</button>
+        {/if}
         <span class="space-save-status" role="status">{dirty ? 'Unsaved changes' : 'Saved'}</span>
         <Button variant="primary" size="sm" disabled={disabled || !dirty || saving} onclick={onSave}>{saving ? 'Saving…' : 'Save'}</Button>
       </div>
@@ -635,39 +732,27 @@
       </div>
     {/if}
     {#if error && !conflict}<p class="space-editor-error" role="alert">{error}</p>{/if}
-    <div class="space-editor-panes">
-      <label class="space-editor-source">
-        <span>Markdown</span>
-        <textarea
-          bind:this={editorTextarea}
-          aria-label="Markdown editor"
-          spellcheck="false"
-          value={body}
-          disabled={disabled}
-          oninput={handleEditorInput}
-          onclick={rememberEditorPlace}
-          onkeyup={rememberEditorPlace}
-          onselect={rememberEditorPlace}
-          onfocus={rememberEditorPlace}
-          onscroll={rememberEditorPlace}
-          onkeydown={handleEditorKeydown}
-        ></textarea>
-      </label>
-      <section class="space-editor-preview" aria-label="Rendered preview">
-        <h2>Preview</h2>
-        <div class="space-preview markdown" bind:this={previewPane}>
-          {#if sections.some(section => section.headingKey !== null)}
-            {#if sections[0]?.headingKey === null}
-              {@render renderBody(sections[0].startOffset, sections[0].endOffset, 'preamble')}
-            {/if}
-            {#each sections.filter(section => section.headingKey !== null && section.parentHeadingKey === null) as section (section.headingKey)}
-              {@render renderSection(section)}
-            {/each}
-          {:else}
-            {@render renderBody(0, body.length, 'page')}
-          {/if}
-        </div>
-      </section>
+    <div class="space-document" bind:this={documentPane}>
+      <label class="sr-only" for="space-page-title">Page title</label>
+      <input
+        id="space-page-title"
+        class="space-document-title"
+        value={title}
+        maxlength="160"
+        aria-label="Page title"
+        disabled={disabled}
+        oninput={event => onTitleChange(event.currentTarget.value)}
+      />
+      {#if sections.some(section => section.headingKey !== null)}
+        {#if sections[0]?.headingKey === null}
+          {@render renderBody(sections[0])}
+        {/if}
+        {#each sections.filter(section => section.headingKey !== null && section.parentHeadingKey === null) as section, index (index)}
+          {@render renderSection(section)}
+        {/each}
+      {:else}
+        {@render renderBody(sections[0])}
+      {/if}
     </div>
     {#if actionMessage}<p class="page-section-action-message" role="status" aria-live="polite">{actionMessage}</p>{/if}
     {#if notice}<p class="page-section-action-message page-checklist-notice" role="status" aria-live="polite">{notice}</p>{/if}
@@ -678,10 +763,25 @@
       pageTree={pageTree}
       textarea={editorTextarea}
       insertionSelection={insertSelection}
+      restoreFocus={false}
       onOpenChange={open => { insertOpen = open; if (!open) insertSelection = undefined; }}
       onChoose={applyInsertChoice}
       onCreateImageReference={reference => (onCreateAssetReference ? onCreateAssetReference(reference) : false)}
     />
+    <!-- Space M014: the Markdown stays the stored format, but the owner never
+         sees it. The mirror keeps the body one string with one writer, and the
+         gates that address the editor still find it. -->
+    <textarea
+      class="space-editor-mirror"
+      bind:this={editorTextarea}
+      aria-label="Markdown editor"
+      tabindex="-1"
+      spellcheck="false"
+      value={body}
+      disabled={disabled}
+      oninput={handleMirrorInput}
+      onkeydown={handleEditorKeydown}
+    ></textarea>
   {:else}
     <div class="space-editor-empty">
       <h1>Pages</h1>
@@ -693,8 +793,6 @@
 {#snippet renderSection(section: PageSection)}
   {@const key = section.headingKey!}
   {@const children = childSections(key)}
-  {@const firstChildOffset = children[0]?.startOffset ?? section.endOffset}
-  {@const lastChildEnd = children[children.length - 1]?.endOffset ?? section.bodyStart}
   {@const folded = foldedKeys.includes(key)}
   <article
     class="page-section-preview"
@@ -704,8 +802,24 @@
   >
     <header class="page-section-heading-row">
       <div class="page-section-heading-copy">
-        {@html renderMarkdown(body.slice(section.startOffset, section.bodyStart))}
+        <PageEditableText
+          tag={'h' + (section.level ?? 1)}
+          class="page-section-heading"
+          html={headingHtml(section)}
+          editable={!disabled}
+          label={sectionTitle(section)}
+          oncommit={inline => commitHeading(section, inline)}
+          onsplit={(before, after) => splitHeading(section, before, after)}
+          onremove={() => handleDelete(key)}
+        />
       </div>
+      <div class="page-section-tools">
+      <PageBlockTypeMenu
+        kind={headingType(section)}
+        disabled={disabled}
+        label={'Change the type of ' + sectionTitle(section)}
+        onChoose={type => changeHeadingType(section, type)}
+      />
       <button
         class="page-section-fold"
         type="button"
@@ -723,7 +837,12 @@
         disabled={disabled}
         canMoveUp={canMove(key, -1)}
         canMoveDown={canMove(key, 1)}
-        onOpenChange={open => { openMenuKey = open ? key : openMenuKey === key ? null : openMenuKey; }}
+        onOpenChange={open => {
+          // A press that moved a section is a drag, not a click: its release
+          // must not open a menu over the page it just moved.
+          if (open && suppressNextHandleClick) return;
+          openMenuKey = open ? key : openMenuKey === key ? null : openMenuKey;
+        }}
         onInsert={handleInsert}
         onMove={handleMove}
         onDuplicate={handleDuplicate}
@@ -734,51 +853,80 @@
         onHandlePointerDown={event => handlePointerDown(key, event)}
         onHandleKeydown={event => handleHandleKeydown(key, event)}
       />
+      </div>
     </header>
     <div class="page-section-body" id={'page-section-body-' + sectionAnchor(key)} hidden={folded}>
       {#if children.length}
-        {@render renderBody(section.bodyStart, firstChildOffset, key)}
-        {#each children as child (child.headingKey)}
+        {@render renderBody(section)}
+        {#each children as child, index (index)}
           {@render renderSection(child)}
         {/each}
-        {@render renderBody(lastChildEnd, section.endOffset, key + '-tail')}
       {:else}
-        {@render renderBody(section.bodyStart, section.endOffset, key)}
+        {@render renderBody(section)}
       {/if}
     </div>
   </article>
 {/snippet}
 
-{#snippet renderBody(from: number, to: number, key: string)}
-  <PageBody
-    body={body.slice(from, to)}
-    pageId={page?.id ?? ''}
-    sectionKey={key}
-    {agentWriting}
-    onChatAboutPrompt={prompt => onChatAboutPrompt?.(prompt)}
-    lineOffset={lineOffsetAt(from)}
+{#snippet renderBody(section: PageSection)}
+  {@const slice = sectionSlice(section)}
+  <PageBlockEditor
+    body={slice.value}
+    {disabled}
     readOnlyChecks={dirty}
+    pageId={page?.id ?? ''}
+    lineOffset={sectionLineOffset(slice.start)}
+    {agentWriting}
+    onBodyChange={next => changeSectionBody(section, next)}
+    onChatAboutPrompt={prompt => onChatAboutPrompt?.(prompt)}
+    onEditingChange={block => (editingBlock = block ? { ...block, endOffset: slice.start + block.endOffset } : null)}
   />
 {/snippet}
 
 <style>
-  .space-editor { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; }
-  .space-editor-head { display: flex; align-items: center; gap: 1rem; padding: .65rem .9rem; border-bottom: 1px solid var(--border, rgba(127,127,127,.22)); }
-  .space-editor-title { flex: 1; min-width: 0; border: 1px solid transparent; border-radius: .4rem; padding: .4rem .5rem; color: inherit; background: transparent; font: inherit; font-size: 1rem; font-weight: 650; }
-  .space-editor-title:focus { border-color: var(--border, rgba(127,127,127,.4)); outline: none; }
-  .space-editor-save { display: flex; align-items: center; gap: .6rem; }
+  /* The document shares the page surface: a tinted panel would box the page
+     inside the page, which is the clutter the owner asked to lose. */
+  .space-editor { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; }
+  /* The head is a quiet row of controls, not a second title bar: the page
+     title is the first line of the document. */
+  .space-editor-head { display: flex; align-items: center; gap: .6rem; padding: .4rem .9rem .1rem; }
+  .space-editor-save { display: flex; align-items: center; gap: .5rem; margin-left: auto; }
   .space-save-status { color: var(--text-muted, #888); font-size: .78rem; white-space: nowrap; }
-  .space-editor-panes { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: minmax(16rem, 1fr); gap: 1rem; flex: 1; min-height: 0; padding: .8rem; overflow: auto; }
-  .space-editor-source, .space-editor-preview { display: flex; flex-direction: column; box-sizing: border-box; height: 100%; min-height: 16rem; min-width: 0; }
-  .space-editor-source > span, .space-editor-preview h2 { flex: 0 0 auto; margin: 0 0 .5rem; color: var(--text-muted, #888); font-size: .78rem; font-weight: 600; }
-  .space-editor-source textarea { flex: 1; min-height: 0; width: 100%; resize: vertical; box-sizing: border-box; border: 1px solid var(--border, rgba(127,127,127,.24)); border-radius: .5rem; padding: .75rem; color: inherit; background: var(--surface, transparent); font: .88rem/1.55 var(--font-mono, monospace); }
-  .space-editor-preview { overflow: auto; }
-  .space-preview { flex: 1; min-height: 0; overflow-wrap: anywhere; }
-  .page-section-preview { min-width: 0; border-bottom: 1px solid var(--border, rgba(127,127,127,.16)); scroll-margin-top: .75rem; }
-  .page-section-preview .page-section-preview { margin-left: .7rem; }
-  .page-section-heading-row { display: flex; align-items: center; gap: .35rem; min-width: 0; }
+  /* The inline padding is the block gutter: the block controls sit outside the
+     text, so the column reads as a page rather than as a list of fields. */
+  .space-document { flex: 1; min-height: 0; overflow: auto; padding: .4rem 4rem 4rem; }
+  .space-document > .page-section-preview,
+  .space-document-title { width: min(100%, 42rem); margin-inline: auto; }
+  /* The title is the document's own first line, in the reference's scale:
+     the title, then a section heading, then the body. */
+  .space-document-title {
+    display: block;
+    margin-top: .9rem;
+    margin-bottom: .1rem;
+    padding: 0 0 .1rem;
+    border: 0;
+    border-bottom: 1px solid transparent;
+    color: inherit;
+    background: transparent;
+    font: inherit;
+    font-size: 1.9rem;
+    font-weight: 700;
+    letter-spacing: -.022em;
+    line-height: 1.2;
+  }
+  .space-document-title:focus { border-bottom-color: var(--border, rgba(127,127,127,.3)); outline: none; }
+  .page-section-preview { position: relative; min-width: 0; }
+  .page-section-heading-row { display: flex; align-items: flex-start; gap: .3rem; min-width: 0; }
   .page-section-heading-copy { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-  .page-section-heading-copy :global(h1), .page-section-heading-copy :global(h2), .page-section-heading-copy :global(h3), .page-section-heading-copy :global(h4), .page-section-heading-copy :global(h5), .page-section-heading-copy :global(h6) { margin: .8rem 0 .35rem; }
+  .space-document :global(.page-section-heading) { margin: 1.4rem 0 .3rem; }
+  .space-document :global(h1.page-section-heading) { font-size: 1.6rem; font-weight: 700; letter-spacing: -.02em; line-height: 1.25; }
+  .space-document :global(h2.page-section-heading) { font-size: 1.28rem; font-weight: 650; letter-spacing: -.01em; line-height: 1.3; }
+  .space-document :global(h3.page-section-heading) { font-size: 1.06rem; font-weight: 650; line-height: 1.35; }
+  /* The section controls stay out of the reading until the owner is in the
+     section, so the page carries the document and nothing else. */
+  .page-section-tools { display: flex; flex: 0 0 auto; align-items: center; gap: .05rem; opacity: 0; transition: opacity .12s ease; }
+  .page-section-preview:hover .page-section-tools,
+  .page-section-preview:focus-within .page-section-tools { opacity: 1; }
   .page-section-fold { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; border: 1px solid transparent; border-radius: .35rem; background: transparent; color: var(--muted, #888); cursor: pointer; }
   .page-section-fold:hover { background: var(--surface-raised, rgba(127,127,127,.12)); color: inherit; }
   .page-section-fold:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -794,8 +942,33 @@
   .space-editor-empty { margin: auto; color: var(--text-muted, #888); text-align: center; }
   .space-editor-empty h1 { margin: 0 0 .3rem; font-size: 1.05rem; }
   .space-editor-empty p { margin: 0; font-size: .8rem; }
+  /* The mirror is the storage, not a surface: it keeps the body one string
+     with one writer and stays out of the owner's way. */
+  .space-editor-mirror {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 240px;
+    height: 80px;
+    padding: 0;
+    border: 0;
+    opacity: 0;
+    pointer-events: none;
+    resize: none;
+    color: transparent;
+    background: transparent;
+  }
   @media (max-width: 800px) {
-    .space-editor-panes { grid-template-columns: 1fr; grid-template-rows: minmax(16rem, 1fr) minmax(16rem, 1fr); }
     .space-conflict { align-items: flex-start; flex-direction: column; }
+  }
+  @media (max-width: 639px) {
+    .space-document { padding: .2rem 1rem 3rem; }
+    .space-document-title { margin-top: .5rem; font-size: 1.55rem; }
+    .space-document :global(h1.page-section-heading) { font-size: 1.4rem; }
+    .space-document :global(h2.page-section-heading) { font-size: 1.2rem; }
+    /* The controls wrap instead of clipping the save control, which is the
+       one control the owner cannot do without. */
+    .space-editor-head { flex-wrap: wrap; row-gap: .3rem; }
+    .space-editor-save { width: 100%; margin-left: 0; }
   }
 </style>

@@ -8,6 +8,12 @@ async function openPageAction(page: Page, name: string): Promise<void> {
   await page.getByRole('menuitem', { name, exact: true }).click();
 }
 
+async function openDetails(page: Page): Promise<void> {
+  if (await page.locator('.space-details').count() > 0) return;
+  await page.getByRole('button', { name: 'Details', exact: true }).click();
+  await expect(page.locator('.space-details')).toBeVisible();
+}
+
 import { mockProviderUrl } from './test-config';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
@@ -205,11 +211,13 @@ test('Space M003 declares sources, refreshes and applies a proposal, suppresses 
     expect([200, 201]).toContain(savedAsset.status());
 
     pageId = await createPage(page, pageTitle, initialBody);
-    await page.getByRole('button', { name: 'Ask about this page', exact: true }).click();
+    await openDetails(page);
+  await page.getByRole('button', { name: 'Ask about this page', exact: true }).click();
     await expect(page).toHaveURL(/#\/chat\/[^/?]+$/);
     await chooseModel(page, connection.name, 'page-refresh-model');
     await page.getByRole('link', { name: /^Page .*revision \d+$/ }).click();
     await expect(page).toHaveURL(/#\/space\/pages\//);
+    await openDetails(page);
 
     const sources = page.locator('.page-sources');
     await expect(sources).toBeVisible();
@@ -250,6 +258,7 @@ test('Space M003 declares sources, refreshes and applies a proposal, suppresses 
     ]));
     await page.screenshot({ path: resolve(evidence, 'space-m003-three-declared-sources-' + run + '.png'), fullPage: true });
 
+    await openDetails(page);
     await enqueueRefresh(page, request);
     await expect.poll(async () => (await getProposals(request, pageId!, 'pending')).length, {
       timeout: 45_000,
@@ -261,6 +270,7 @@ test('Space M003 declares sources, refreshes and applies a proposal, suppresses 
     expect(firstProposal.body_md).toBe(appliedBody);
     expect(firstProposal.rationale).toBeTruthy();
     await page.reload();
+    await openDetails(page);
     const inbox = page.locator('.page-proposals');
     const firstCard = inbox.getByRole('article', { name: 'Proposal: ' + firstProposal.title });
     await expect(firstCard).toBeVisible();
@@ -286,6 +296,7 @@ test('Space M003 declares sources, refreshes and applies a proposal, suppresses 
     await page.reload();
     await expect(page.getByRole('textbox', { name: 'Markdown editor' })).toHaveValue(appliedBody);
     await openPageAction(page, 'Revisions');
+    await openDetails(page);
     const revisionList = page.locator('.space-revision-list');
     await expect(revisionList).toBeVisible();
     const agentRevision = revisionList.locator('li').filter({ hasText: 'agent' });
@@ -296,6 +307,7 @@ test('Space M003 declares sources, refreshes and applies a proposal, suppresses 
 
     const firstRefreshAt = afterApply.last_refresh_at_ms;
     expect(firstRefreshAt).not.toBeNull();
+    await openDetails(page);
     await enqueueRefresh(page, request);
     await expect.poll(async () => (await getPage(request, pageId!)).last_refresh_at_ms, {
       timeout: 45_000,
@@ -307,11 +319,13 @@ test('Space M003 declares sources, refreshes and applies a proposal, suppresses 
     expect(await getProposals(request, pageId, 'pending')).toHaveLength(0);
     expect(await getRevisions(request, pageId)).toHaveLength(revisionsAfterApply.length);
     await page.reload();
+    await openDetails(page);
     const refreshedSummary = page.locator('.space-refresh-summary');
     await expect(refreshedSummary).toContainText(new Date(afterNoChange.last_refresh_at_ms!).toLocaleString());
     await expect(page.locator('.page-proposals').getByText('No pending proposals.', { exact: true })).toBeVisible();
     await page.screenshot({ path: resolve(evidence, 'space-m003-no-change-refresh-' + run + '.png'), fullPage: true });
 
+    await openDetails(page);
     await enqueueRefresh(page, request);
     await expect.poll(async () => (await getProposals(request, pageId!, 'pending')).length, {
       timeout: 45_000,
@@ -321,6 +335,7 @@ test('Space M003 declares sources, refreshes and applies a proposal, suppresses 
     expect(staleProposal.body_md).toBe(staleProposalBody);
     expect(staleProposal.base_revision).toBe(afterNoChange.revision);
     await page.reload();
+    await openDetails(page);
     const staleCard = page.locator('.page-proposals').getByRole('article', { name: 'Proposal: ' + staleProposal.title });
     await expect(staleCard).toBeVisible();
     await page.screenshot({ path: resolve(evidence, 'space-m003-proposal-before-owner-edit-' + run + '.png'), fullPage: true });
@@ -398,11 +413,13 @@ test('Space M003 schedule control displays the created task', async ({ page, req
   // lives in the chat composer, so the owner picks it on the page chat and
   // comes back to the page.
   const connection = await createConnection(request, 'M003 schedule mock ' + run);
+  await openDetails(page);
   await page.getByRole('button', { name: 'Ask about this page', exact: true }).click();
   await expect(page).toHaveURL(/#\/chat\/[^/?]+$/);
   await chooseModel(page, connection.name, 'fixture-model');
   await page.getByRole('link', { name: /^Page .*revision \d+$/ }).click();
   await expect(page).toHaveURL(/#\/space\/pages\//);
+  await openDetails(page);
 
   const sources = page.locator('.page-sources');
   await sources.getByRole('combobox', { name: 'Source kind' }).selectOption('url');
@@ -440,11 +457,13 @@ test('Space M003 global switch is browser-visible and leaves explicit Refresh no
   // The refresh needs a model. The picker lives in the chat composer, so the
   // owner picks it on the page chat and comes back to the page.
   const connection = await createConnection(request, 'M003 switch mock ' + run);
+  await openDetails(page);
   await page.getByRole('button', { name: 'Ask about this page', exact: true }).click();
   await expect(page).toHaveURL(/#\/chat\/[^/?]+$/);
   await chooseModel(page, connection.name, 'page-refresh-model');
   await page.getByRole('link', { name: /^Page .*revision \d+$/ }).click();
   await expect(page).toHaveURL(/#\/space\/pages\//);
+  await openDetails(page);
 
   const sources = page.locator('.page-sources');
   await sources.getByRole('combobox', { name: 'Source kind' }).selectOption('url');
@@ -469,6 +488,7 @@ test('Space M003 global switch is browser-visible and leaves explicit Refresh no
   await expect(toggle).toBeChecked({ timeout: 15_000 });
 
   await page.goto('/#/space/pages/' + encodeURIComponent(pageId));
+  await openDetails(page);
   // Anchor on a positive state first, so the negative assertion cannot pass vacuously.
   const refreshed = page.locator('.page-refresh');
   await expect(refreshed.getByRole('button', { name: 'Refresh now', exact: true })).toBeVisible();

@@ -25,6 +25,7 @@
     pageTree,
     textarea = null,
     insertionSelection,
+    restoreFocus = true,
     onOpenChange,
     onChoose,
     onCreateImageReference
@@ -35,6 +36,8 @@
     pageTree: PageTreeNode[];
     textarea?: HTMLTextAreaElement | null;
     insertionSelection?: PageTextSelection;
+    /** Give the focus back to the editor when the menu closes. */
+    restoreFocus?: boolean;
     onOpenChange: (open: boolean) => void;
     onChoose: (choice: PageInsertChoice) => void | number | Promise<void | number>;
     onCreateImageReference: (reference: PageAssetReference) => boolean | Promise<boolean>;

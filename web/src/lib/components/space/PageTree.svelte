@@ -200,7 +200,14 @@
      trigger keeps the 44-pixel phone target. */
   @media (max-width: 640px) { :global(.space-tree-actions-trigger) { width: 44px; height: 44px; } }
   .space-tree-chevron { flex: 0 0 1rem; text-align: center; color: var(--text-muted, #888); }
-  .space-tree-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .82rem; }
+  /* Space M014: a page title reads on two lines instead of losing its words
+     to an ellipsis, so the list stays readable at the rail's width. */
+  .space-tree-title { display: -webkit-box; flex: 1 1 auto; min-width: 0; overflow: hidden; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; font-size: .82rem; line-height: 1.3; }
+  /* The row menu stays out of the list until the owner is on the row. */
+  .space-tree-item :global(.space-tree-actions-trigger) { opacity: 0; transition: opacity .12s ease; }
+  .space-tree-item:hover :global(.space-tree-actions-trigger),
+  .space-tree-item:focus-within :global(.space-tree-actions-trigger) { opacity: 1; }
+  @media (max-width: 640px) { .space-tree-item :global(.space-tree-actions-trigger) { opacity: 1; } }
   .space-tree-archived { margin-left: auto; color: var(--text-muted, #888); font-size: .68rem; }
   .space-empty-hint { padding: .75rem; color: var(--text-muted, #888); }
 </style>

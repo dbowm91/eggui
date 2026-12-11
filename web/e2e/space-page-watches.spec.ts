@@ -10,6 +10,12 @@ const evidence = resolve(process.cwd(), '../plans/closure/space/009/screenshots'
 type Bot = { id: string; name: string };
 type PageWatch = { page_id: string; bot_id: string; bot_name: string; enabled: boolean };
 
+async function openDetails(page: Page): Promise<void> {
+  if (await page.locator('.space-details').count() > 0) return;
+  await page.getByRole('button', { name: 'Details', exact: true }).click();
+  await expect(page.locator('.space-details')).toBeVisible();
+}
+
 async function seedPage(request: APIRequestContext, title: string, body: string): Promise<string> {
   const response = await request.post('/api/v1/pages', { headers, data: { title, body_md: body } });
   expect([200, 201], await response.text()).toContain(response.status());
@@ -37,6 +43,7 @@ test('Space M009 turns a bot watch on and off from the page details', async ({ p
   try {
     const id = await seedPage(request, 'M009 watch fixture', '# Watched\nBody.\n');
     await openPage(page, id, 1440, 900);
+    await openDetails(page);
 
     const panel = page.getByRole('region', { name: 'Notify bots' });
     await expect(panel).toBeVisible();

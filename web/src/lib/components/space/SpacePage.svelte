@@ -39,6 +39,8 @@
   let paneOpen = $state(false);
   // The page actions live in one menu, so the toolbar stays a toolbar.
   let moreOpen = $state(false);
+  // Space M014: the page details are closed until the owner asks for them.
+  let detailsOpen = $state(false);
   let paneInstruction = $state('');
   let agentTrigger = $state<HTMLButtonElement | null>(null);
 
@@ -173,6 +175,13 @@
         }
         tree.tabIndex = -1;
         tree.focus();
+        return;
+      }
+      // The list is drawn asynchronously after an archive, so a focus that
+      // arrived before the list keeps looking for it instead of landing on a
+      // surface the owner no longer sees.
+      if (Date.now() < deadline) {
+        requestAnimationFrame(attempt);
         return;
       }
       // M027: on a phone the tree is not on the page, so the focus belongs
@@ -576,22 +585,8 @@
         onCreateAssetReference={createAssetReference}
         onToggleChecklist={toggleChecklist}
         onAskForChange={askForChange}
-      />
-      <PageDetails
-        page={spaceState.current}
-        revisions={spaceState.revisions}
-        chats={spaceState.pageChats}
-        libraryAssets={libraryState.assets}
-        loadingRevisions={spaceState.loadingRevisions}
-        loadingChats={spaceState.loadingPageChats}
-        chatsError={spaceState.pageChatsError}
-        creatingChat={creatingPageChat}
-        onLoadRevisions={() => void spaceState.loadRevisions()}
-        onLoadChats={() => void spaceState.loadPageChats()}
-        onCreateChat={() => void askAboutPage()}
-        onOpenChat={openPageChat}
-        onRestoreRevision={revision => void restoreRevision(revision)}
-        onRemoveAsset={id => void spaceState.removeAsset(id)}
+        detailsOpen={detailsOpen}
+        onToggleDetails={() => (detailsOpen = !detailsOpen)}
       />
       {#if paneOpen && spaceState.current}
         <PageAgentPane
@@ -603,31 +598,53 @@
       {/if}
     </div>
 
-    {#if spaceState.current}
-      <div class="page-living-grid">
-        <PageRefreshControls page={spaceState.current} autoApplyBusy={spaceState.autoApplyBusy} onAutoApply={enabled => spaceState.setAutoApply(enabled)} />
-        <PageSources
-          pageId={spaceState.current.id}
-          sources={spaceState.sources}
-          loading={spaceState.loadingSources}
-          adding={spaceState.addingSource}
-          error={spaceState.sourcesError}
-          onAdd={(input, context) => spaceState.addPageSource(input, context)}
-          onRemove={source => spaceState.removePageSource(source)}
-        />
-        <PageProposalInbox
+    {#if detailsOpen && spaceState.current}
+      <aside class="space-details" aria-label="Page details">
+        <header class="space-details-head">
+          <h2>Page details</h2>
+          <Button variant="secondary" size="sm" onclick={() => (detailsOpen = false)}>Close</Button>
+        </header>
+        <PageDetails
           page={spaceState.current}
-          proposals={spaceState.proposals}
-          baseRevisions={spaceState.proposalBaseRevisions}
-          loading={spaceState.loadingProposals}
-          applyingId={spaceState.applyingProposalId}
-          rejectingId={spaceState.rejectingProposalId}
-          error={spaceState.proposalsError}
-          onReload={() => void spaceState.loadPageProposals()}
-          onApply={proposalId => spaceState.applyPageProposal(proposalId)}
-          onReject={proposalId => spaceState.rejectPageProposal(proposalId)}
+          revisions={spaceState.revisions}
+          chats={spaceState.pageChats}
+          libraryAssets={libraryState.assets}
+          loadingRevisions={spaceState.loadingRevisions}
+          loadingChats={spaceState.loadingPageChats}
+          chatsError={spaceState.pageChatsError}
+          creatingChat={creatingPageChat}
+          onLoadRevisions={() => void spaceState.loadRevisions()}
+          onLoadChats={() => void spaceState.loadPageChats()}
+          onCreateChat={() => void askAboutPage()}
+          onOpenChat={openPageChat}
+          onRestoreRevision={revision => void restoreRevision(revision)}
+          onRemoveAsset={id => void spaceState.removeAsset(id)}
         />
-      </div>
+        <div class="page-living-grid">
+          <PageRefreshControls page={spaceState.current} autoApplyBusy={spaceState.autoApplyBusy} onAutoApply={enabled => spaceState.setAutoApply(enabled)} />
+          <PageSources
+            pageId={spaceState.current.id}
+            sources={spaceState.sources}
+            loading={spaceState.loadingSources}
+            adding={spaceState.addingSource}
+            error={spaceState.sourcesError}
+            onAdd={(input, context) => spaceState.addPageSource(input, context)}
+            onRemove={source => spaceState.removePageSource(source)}
+          />
+          <PageProposalInbox
+            page={spaceState.current}
+            proposals={spaceState.proposals}
+            baseRevisions={spaceState.proposalBaseRevisions}
+            loading={spaceState.loadingProposals}
+            applyingId={spaceState.applyingProposalId}
+            rejectingId={spaceState.rejectingProposalId}
+            error={spaceState.proposalsError}
+            onReload={() => void spaceState.loadPageProposals()}
+            onApply={proposalId => spaceState.applyPageProposal(proposalId)}
+            onReject={proposalId => spaceState.rejectPageProposal(proposalId)}
+          />
+        </div>
+      </aside>
     {/if}
   {/if}
 </section>
@@ -637,7 +654,13 @@
   .space-page-header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
   .space-page-header h1 { margin: 0; font-size: 1.15rem; }
   .space-refresh-summary { margin: .15rem 0 0; color: var(--text-muted, #888); font-size: .7rem; }
-  .page-living-grid { display: grid; grid-template-columns: minmax(14rem, 1fr) minmax(14rem, 1fr) minmax(18rem, 1.35fr); align-items: start; gap: .6rem; }
+  /* Space M014: the page details are a drawer that stays closed until the
+     owner opens it, so the document is the page. */
+  .space-details { position: fixed; top: 0; right: 0; bottom: 0; z-index: 50; width: min(25rem, 94vw); overflow: auto; padding: .9rem; background: var(--surface, #fff); border-left: 1px solid var(--border, rgba(127,127,127,.22)); box-shadow: -10px 0 30px rgba(0,0,0,.16); }
+  .space-details-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; margin-bottom: .7rem; }
+  .space-details-head h2 { margin: 0; font-size: .8rem; }
+  .space-details :global(h2) { font-size: .8rem; }
+  .page-living-grid { display: grid; gap: .8rem; margin-top: 1rem; padding-top: .9rem; border-top: 1px solid var(--border, rgba(127,127,127,.22)); }
   .space-eyebrow { margin: 0 0 .1rem; color: var(--text-muted, #888); font-size: .7rem; }
   .space-view-switch { display: inline-flex; padding: .2rem; gap: .15rem; border: 1px solid var(--border, rgba(127,127,127,.24)); border-radius: .6rem; }
   .space-view-switch button { border: 0; border-radius: .4rem; padding: .3rem .65rem; color: inherit; background: transparent; font-size: .8rem; cursor: pointer; }
@@ -654,15 +677,15 @@
   .space-library-picker li > span:not(.space-asset-icon) { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .space-library-picker img { width: 2.25rem; height: 2.25rem; object-fit: cover; border-radius: .35rem; }
   .space-action-message { margin: 0; padding: .35rem .6rem; color: var(--danger, #b33); font-size: .85rem; }
-  .space-content { display: grid; grid-template-columns: minmax(9rem, 11rem) minmax(0, 1fr) minmax(10rem, 12rem); min-height: 30rem; height: calc(100dvh - 12rem); border: 1px solid var(--border, rgba(127,127,127,.22)); border-radius: .6rem; overflow: hidden; }
-  .space-tree-panel { min-width: 0; min-height: 0; overflow: hidden; padding: .55rem; border-right: 1px solid var(--border, rgba(127,127,127,.22)); }
+  /* Space M014: the page is the surface. The frame that used to box the list
+     and the document is gone, so the document sits on the page itself. */
+  .space-content { display: grid; grid-template-columns: minmax(13rem, 15rem) minmax(0, 1fr); min-height: 30rem; height: calc(100dvh - 12rem); overflow: hidden; }
+  .space-tree-panel { min-width: 0; min-height: 0; overflow: hidden; padding: .35rem .6rem .55rem 0; }
   .space-panel-heading { display: flex; align-items: center; gap: .4rem; padding: 0 .25rem .4rem; }
   .space-panel-heading h2 { margin: 0; font-size: .8rem; }
   .space-panel-heading span { color: var(--text-muted, #888); font-size: .7rem; }
   .space-asset-icon { display: grid; place-items: center; flex: 0 0 2.25rem; width: 2.25rem; height: 2.25rem; border-radius: .35rem; color: var(--text-muted, #888); background: var(--surface-hover, rgba(127,127,127,.12)); font-size: .58rem; }
-  @media (max-width: 1200px) { .page-living-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .page-living-grid > :global(.page-proposals) { grid-column: 1 / -1; } }
-  @media (max-width: 1000px) { .space-content { grid-template-columns: minmax(10rem, 12rem) minmax(0, 1fr); } .space-content > :global(.space-details) { display: none; } }
-  @media (max-width: 700px) { .page-living-grid { grid-template-columns: 1fr; } .page-living-grid > :global(.page-proposals) { grid-column: auto; } }
+  @media (max-width: 1000px) { .space-content { grid-template-columns: minmax(10rem, 12rem) minmax(0, 1fr); } }
   .space-pages-bar { display: none; align-items: center; gap: .5rem; }
   .space-pages-trigger { display: inline-flex; align-items: center; gap: .4rem; min-height: 44px; padding: 0 .7rem; border: 1px solid var(--border, rgba(127,127,127,.24)); border-radius: .5rem; background: var(--surface, transparent); color: inherit; font: inherit; font-size: .85rem; cursor: pointer; }
   .space-pages-trigger:focus-visible { outline: 2px solid var(--accent, #6c9fff); outline-offset: 1px; }
@@ -673,7 +696,7 @@
      details column steps aside, and below 1000px the pane shares the row with
      the editor. On a phone it is a full-height sheet over the page. */
   .space-content--pane { grid-template-columns: minmax(12rem, 15rem) minmax(0, 1fr) minmax(12rem, 16rem) minmax(17rem, 21rem); }
-  @media (max-width: 1200px) { .space-content--pane { grid-template-columns: minmax(12rem, 15rem) minmax(0, 1fr) minmax(16rem, 20rem); } .space-content--pane > :global(.space-details) { display: none; } }
+  @media (max-width: 1200px) { .space-content--pane { grid-template-columns: minmax(12rem, 15rem) minmax(0, 1fr) minmax(16rem, 20rem); } }
   @media (max-width: 1000px) { .space-content--pane { grid-template-columns: minmax(10rem, 12rem) minmax(0, 1fr); } .space-content--pane > :global(.page-agent-pane) { grid-column: 1 / -1; } }
   @media (max-width: 640px) { .space-content--pane > :global(.page-agent-pane) { position: fixed; inset: 0; z-index: 60; border-left: 0; background: var(--surface, #fff); } }
   @media (max-width: 640px) { .space-page { padding: .6rem; } .space-content { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); height: calc(100dvh - 11rem); min-height: 24rem; } .space-tree-panel { display: none; } .space-pages-bar { display: flex; } .space-toolbar { gap: .25rem; } .space-toolbar :global(.btn) { padding-inline: .45rem; font-size: .75rem; } .space-archived-toggle { margin-left: 0; } .space-move-form { align-items: flex-start; flex-direction: column; } }
@@ -705,7 +728,7 @@
      show, so the page list takes the whole row instead of leaving two empty
      columns beside it. */
   .space-content--list { grid-template-columns: minmax(0, 1fr); }
-  .space-content--list > :global(.space-editor), .space-content--list > :global(.space-details) { display: none; }
+  .space-content--list > :global(.space-editor) { display: none; }
   .space-archived-toggle--phone { display: none; }
   @media (max-width: 640px) { .space-archived-toggle--phone { display: inline-flex; } }
   :global(.space-page-menu) { min-width: 11rem; }

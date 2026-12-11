@@ -144,6 +144,87 @@ export function renderMarkdown(
   });
 }
 
+/**
+ * Render one block of inline Markdown: emphasis, links, code and math.
+ *
+ * The block editor renders a block as the formatted text the owner reads,
+ * without a paragraph wrapper, so the element around it stays in charge of
+ * the block's own typography.
+ */
+export function renderInlineMarkdown(source: string): string {
+  const env: CitationEnv = { evidence: [] };
+  return DOMPurify.sanitize(markdown.renderInline(source, env), {
+    USE_PROFILES: { html: true, mathMl: true }
+  });
+}
+
+const INLINE_MARKERS = /[\\`*[\]]/g;
+
+/** The Markdown characters a typed character has to escape to stay literal. */
+function escapeInlineMarkdown(value: string): string {
+  return value.replace(INLINE_MARKERS, character => '\\' + character);
+}
+
+/**
+ * Turn the inline HTML of an edited block back into inline Markdown.
+ *
+ * The block editor lets the owner type into formatted text, so the browser
+ * hands back HTML. The HTML becomes Markdown again, so the stored body stays
+ * the format the page is saved, exported and sent in.
+ */
+export function inlineMarkdownFromHtml(html: string): string {
+  if (!html) return '';
+  const parsed = new DOMParser().parseFromString('<div>' + html + '</div>', 'text/html');
+  const root = parsed.body.firstElementChild;
+  if (!root) return '';
+  return inlineMarkdownFromNode(root)
+    .replace(/\u00a0/g, ' ')
+    .replace(/\n{2,}/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .trim();
+}
+
+function inlineMarkdownFromNode(node: Node): string {
+  if (node.nodeType === 3) return escapeInlineMarkdown(node.nodeValue ?? '');
+  if (node.nodeType !== 1) return '';
+  const element = node as Element;
+  const tag = element.tagName.toLowerCase();
+  if (tag === 'br') return '\n';
+  const inner = Array.from(element.childNodes).map(inlineMarkdownFromNode).join('');
+  switch (tag) {
+    case 'strong':
+    case 'b':
+      return inner.trim() ? '**' + inner + '**' : inner;
+    case 'em':
+    case 'i':
+      return inner.trim() ? '*' + inner + '*' : inner;
+    case 'del':
+    case 's':
+    case 'strike':
+      return inner.trim() ? '~~' + inner + '~~' : inner;
+    case 'code':
+      return inner.trim() ? '`' + inner + '`' : inner;
+    case 'a': {
+      const href = element.getAttribute('href') ?? '';
+      if (!href) return inner;
+      return '[' + inner + '](' + href.replace(/[()]/g, character => '\\' + character) + ')';
+    }
+    case 'li': {
+      const parent = element.parentElement?.tagName.toLowerCase();
+      const marker = parent === 'ol' ? '1. ' : '- ';
+      return marker + inner.replace(/\n$/, '');
+    }
+    case 'p':
+    case 'div':
+    case 'ul':
+    case 'ol':
+    case 'blockquote':
+      return inner.replace(/\n+$/, '') + '\n';
+    default:
+      return inner;
+  }
+}
+
 export function renderMarkdownDocument(source: string): string {
   return renderMarkdown(source, [], { document: true });
 }
