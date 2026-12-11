@@ -786,9 +786,77 @@ fn control_failure(error: &eggui_control::ControlError) -> Response {
     api_error(status, code, message)
 }
 
+/// H006: the process-local metric scrape in Prometheus text format.
+///
+/// Every family has a closed label set, so this reads atomics only: it opens
+/// no database, reads no account content and names no tenant. A viewer needs
+/// the operator permission that already guards the Server tab.
+pub async fn get_metrics(Extension(context): Extension<auth::AccountContext>) -> Response {
+    if let Some(r) = refuse_permission(&context, "server.read") {
+        return r;
+    }
+    let body = eggui_core::metrics::global().render();
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn context_with(permissions: &[&str]) -> auth::AccountContext {
+        auth::AccountContext {
+            account_id: "account-1".into(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            role: "user".into(),
+            must_change_password: false,
+            session_id: "session-1".into(),
+            session_expires_at_ms: i64::MAX,
+            permissions: permissions.iter().map(|p| (*p).to_owned()).collect(),
+            runtime: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn metrics_scrape_needs_the_operator_permission() {
+        // A content-only account holds no operator permission, so the scrape
+        // is refused before any metric is read.
+        let refused = get_metrics(Extension(context_with(&["chat.use"]))).await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let allowed = get_metrics(Extension(context_with(&["server.read"]))).await;
+        assert_eq!(allowed.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn metrics_scrape_is_prometheus_text_and_opens_no_database() {
+        let response = get_metrics(Extension(context_with(&["server.read"]))).await;
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/plain; version=0.0.4; charset=utf-8")
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("the scrape body is readable");
+        let text = String::from_utf8(body.to_vec()).expect("the scrape is UTF-8");
+        assert!(text.contains("# TYPE eggui_store_ops_total counter"));
+        assert!(text.contains("eggui_runs_active"));
+        // The route answers from atomics only, so no series can name a tenant,
+        // a run, a conversation or a model.
+        for forbidden in ["account-1", "session-1", "alice"] {
+            assert!(!text.contains(forbidden), "the scrape leaked {forbidden}");
+        }
+    }
 
     #[test]
     fn admin_account_and_session_projections_hide_authentication_storage() {

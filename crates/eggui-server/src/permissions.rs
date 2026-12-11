@@ -228,6 +228,11 @@ const ROUTE_POLICY_TABLE: &[RouteRule] = &[
     },
     RouteRule {
         method: Some("GET"),
+        prefix: "/api/v1/admin/metrics",
+        policy: need(Permission::ServerRead),
+    },
+    RouteRule {
+        method: Some("GET"),
         prefix: "/api/v1/admin/server",
         policy: need(Permission::ServerRead),
     },

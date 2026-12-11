@@ -116,7 +116,15 @@ impl AccountRegistry {
             return Ok(runtime);
         }
         let paths = self.paths(account_id)?;
+        let started = std::time::Instant::now();
         let runtime = Arc::new(AccountRuntime::open(account_id, paths).await?);
+        // H006: an open is the expensive event in this registry, because the
+        // content store migrates and the provider file and MCP config load.
+        let metrics = eggui_core::metrics::global();
+        metrics
+            .account_runtime_open_duration_ms
+            .observe_ms(started.elapsed().as_secs_f64() * 1000.0);
+        metrics.account_runtime_opens_total.inc();
         let mut state = self
             .inner
             .state
@@ -137,6 +145,9 @@ impl AccountRegistry {
         );
         state.order.push(account_id.to_owned());
         evict_over_limit(&mut state, self.inner.limit);
+        eggui_core::metrics::global()
+            .account_runtime_open
+            .set(state.entries.len() as i64);
         Ok(runtime)
     }
 
@@ -154,6 +165,9 @@ impl AccountRegistry {
         }
         state.entries.remove(account_id);
         state.order.retain(|id| id != account_id);
+        eggui_core::metrics::global()
+            .account_runtime_open
+            .set(state.entries.len() as i64);
         Ok(())
     }
 

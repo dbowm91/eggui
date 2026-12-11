@@ -1865,6 +1865,9 @@ fn app(state: AppState) -> Router {
         .route("/api/v1/admin/sessions", get(admin::list_sessions))
         .route("/api/v1/admin/sessions/{id}", delete(admin::revoke_session))
         .route("/api/v1/admin/audit", get(admin::list_audit))
+        // H006: the Prometheus scrape. It answers from the process-local atomic
+        // registry and never opens a database.
+        .route("/api/v1/admin/metrics", get(admin::get_metrics))
         .route(
             "/api/v1/admin/server",
             get(admin::get_server).patch(admin::patch_server),
