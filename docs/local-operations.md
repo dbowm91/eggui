@@ -150,6 +150,8 @@ eggui doctor
 
 The doctor checks directory permissions, embedded web assets, SQLite integrity, attachment files, provider configuration, required environment variables, memory index consistency, and the Eggsearch endpoint configuration. It does not make network requests or modify data. A new installation with no database or provider connection is healthy.
 
+Each open account holds a bounded connection pool, so the descriptor estimate the doctor prints is 16 files plus `EGGUI_STORE_POOL` connections per open runtime, multiplied by the 32-runtime bound. The pool defaults to 4 and is clamped to 1-16; lowering it reduces the worst-case descriptor footprint at the cost of more waiting under concurrent load. The pragma profile is fixed: WAL, `synchronous=FULL`, an 8 MiB page cache per connection and a memory temp store.
+
 
 ## Supervised hosting and remote-access status
 
@@ -157,4 +159,4 @@ EggUI acquires an exclusive lock for each data directory before opening its stor
 
 Forwarded headers are honored only from the configured trusted peer (loopback by default). Host/Origin validation, HTTPS Secure cookies and HSTS are enabled for hosted requests. The Server tab controls the account and source-address request budgets and the per-account SSE cap; request counters are in memory and reset on restart. Embedded Vite assets under `/assets/` are cached as immutable for one year; the HTML shell and extensionless SPA routes revalidate with `no-cache` and a weak ETag. Eligible text assets may be gzip encoded, so a reverse proxy in front of EggUI must preserve `Vary: Accept-Encoding` and must not remove the conditional-request headers.
 
-GET /api/v1/healthz is the minimal liveness endpoint. Public GET /api/v1/readyz reports control schema, account count, and migration state without account data. `eggui doctor` reports exposure settings, password state, control schema/account count, data-directory permissions, lock availability, disk headroom, and the open-runtime/descriptor bound, with remedies. The service and proxy examples remain unverified: no systemd or launchd boot, real TLS proxy host, or public-URL browser test was run.
+GET /api/v1/healthz is the minimal liveness endpoint. Public GET /api/v1/readyz reports control schema, account count, and migration state without account data. `eggui doctor` reports exposure settings, password state, control schema/account count, data-directory permissions, lock availability, disk headroom, and the open-runtime/descriptor bound, with remedies. The committed systemd unit booted in a Linux guest and was still active after a real reboot, and the public-URL browser gate passed over real HTTPS through an ephemeral tunnel in front of a local proxy. The committed launchd unit was never booted, because this host cannot create the account the plist requires; treat the launchd example as unverified.

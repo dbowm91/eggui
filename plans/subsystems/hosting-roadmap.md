@@ -18,7 +18,8 @@ than claimed as green.
 
 A scale line H006–H015 was planned on 2026-12-11 from the
 [capacity review](../research/2026-12-11-multi-tenant-capacity-and-scaling.md):
-H006–H010 are **ready** and cover measurement and the single-node hot paths;
+H006–H010 cover measurement and the single-node hot paths. H006, H007 and H010 are
+**conditionally closed** (2026-12-11) with closure records; H008 and H009 are **ready**;
 H011–H015 are **blocked** on the ADRs named in their plans (control storage,
 placement, object storage and content-plane HA). All four are now **drafted and
 proposed**, not accepted: [ADR-0045](../adrs/ADR-0045-account-placement-routing-and-node-lifecycle.md),
@@ -144,10 +145,16 @@ No schema, no external dependency. See
 [H006](../implementation/hosting/006-capacity-instrumentation-and-load-harness.md).
 
 **H007 — Store connection lifecycle and pragma profile** (storage performance;
-**ready**). A bounded per-account connection pool, one explicit pragma profile, a
-replaced corrupt connection, and the descriptor footprint in `doctor`. SQL text,
-transactions and durability are unchanged. No schema. See
-[H007](../implementation/hosting/007-store-connection-lifecycle-and-pragma-profile.md).
+**conditionally closed**, 2026-12-11). Delivered a bounded per-account connection pool
+(`EGGUI_STORE_POOL`, default 4, clamped 1–16), one pragma profile per connection
+(`synchronous=FULL`, 8 MiB page cache, memory temp store), an exclusive path for
+whole-database operations, and the descriptor footprint in `doctor`. SQL text,
+transactions and durability are unchanged. No schema. Connection reuse is proven by a
+test, but the plan's three measurement items — opens per operation, p95 on `crud` and
+`stream`, and a busy count under `stream-50` — were **not measured**, so no later plan
+may quote them. Corruption handling is best effort and documented as such. See
+[H007](../implementation/hosting/007-store-connection-lifecycle-and-pragma-profile.md)
+and the [closure record](../closure/hosting/007-status.md).
 
 **H008 — Event journal coalescing and batched replay** (streaming performance;
 **ready**). Adjacent text deltas coalesce into one event per 100 ms or 8 KiB window, and
@@ -161,10 +168,15 @@ costs the work that is due rather than the number of accounts; per-account conte
 visibility in `readyz`, `doctor` and a migration sweeper. See
 [H009](../implementation/hosting/009-due-work-scheduling-and-account-schema-inventory.md).
 
-**H010 — Static asset delivery** (web delivery; **ready**). Immutable caching for hashed
-assets, revalidation for the entry document, gzip with a bounded in-memory cache, and an
-8 MB dist budget enforced in CI. No new dependency. See
-[H010](../implementation/hosting/010-static-asset-delivery.md).
+**H010 — Static asset delivery** (web delivery; **conditionally closed**, 2026-12-11).
+Delivered immutable caching for hashed assets, revalidation for the entry document, gzip
+with a bounded in-memory cache, and a dist byte-budget script. No new dependency. **The
+budget fails and is not wired into CI**: the tree is 19.01 MB across 89 files against an
+8 MB limit, and six referenced assets exceed the 2 MB single-asset limit, so meeting it
+needs either a visual change or a raised budget — an **owner decision that is still open**.
+The browser gate for a deep route and a cold cache was not run. See
+[H010](../implementation/hosting/010-static-asset-delivery.md) and the
+[closure record](../closure/hosting/010-status.md).
 
 **H011 — Shared control plane and distributed limits** (control-plane storage;
 **blocked on a control-storage ADR, ADR-0046 (drafted, proposed)**). A Postgres control store behind the
