@@ -16,6 +16,18 @@ failures had exposed, and the suite now runs **248 tests: 247 passed, 1 skipped,
 line; the store suite's p95 guard does, so it is recorded as a known limit rather
 than claimed as green.
 
+A scale line H006–H015 was planned on 2026-12-11 from the
+[capacity review](../research/2026-12-11-multi-tenant-capacity-and-scaling.md):
+H006–H010 are **ready** and cover measurement and the single-node hot paths;
+H011–H015 are **blocked** on the ADRs named in their plans (control storage,
+placement, object storage and content-plane HA). All four are now **drafted and
+proposed**, not accepted: [ADR-0045](../adrs/ADR-0045-account-placement-routing-and-node-lifecycle.md),
+[ADR-0046](../adrs/ADR-0046-control-plane-storage.md),
+[ADR-0047](../adrs/ADR-0047-attachment-object-storage.md) and
+[ADR-0048](../adrs/ADR-0048-content-plane-high-availability-criteria.md). A plan
+stays blocked until the owner accepts its ADR. No capacity figure in that review
+is measured; H006 exists to replace it.
+
 Baseline `7c58094` plus the uncommitted Integration M019 working tree.
 
 ## Owner / invariants
@@ -36,7 +48,8 @@ accounts, without abandoning the current single-owner experience.
   screenshot or another account's file.
 - Per-account isolation is a directory boundary, not a predicate that every
   query must remember.
-- One process owns one data directory. The scheduler never runs twice.
+- One process owns one data directory, and from H012 one node owns an account's
+  content at a time. The scheduler never runs twice for an account.
 - Existing single-owner data is adopted by copy, verified, and left intact as a
   rollback until the owner deletes it.
 - A public deployment is HTTPS-only, and TLS terminates upstream: a reverse
@@ -45,6 +58,20 @@ accounts, without abandoning the current single-owner experience.
 - Limits protect the administrator's own keys, not the user's choice: a quota
   applies only to a granted global provider. A BYO provider is never counted or
   refused.
+
+### Scale-line invariants (H006–H015)
+
+- A capacity claim requires a measured baseline from H006; no modelled envelope is
+  quoted as fact.
+- One node owns an account's content at a time; an account directory is never writable
+  from two nodes or from shared storage.
+- The control plane is the only shared state; content is never shared between nodes.
+- Sharding is by account, never by request.
+- A move is quiesced, hashed and generation-checked; a failed move leaves the account
+  where it was.
+- Sessions, rate limits and quotas are enforced once at the control plane after H011;
+  before it, one node is the whole installation.
+- The content store changes last; H015 decides on evidence, not preference.
 
 ## Milestones
 
@@ -109,6 +136,67 @@ Hard: H001 and H002 closed. See
 [H005](../implementation/hosting/005-hosted-daemon-and-remote-access.md) and the
 [closure record](../closure/hosting/005-status.md).
 
+**H006 — Capacity instrumentation and the load harness** (observability; **ready**,
+2026-12-11). A bounded metric registry with a closed label set and an administrator-only
+Prometheus text route; a load harness with an embedded mock provider and four scenarios
+(idle, stream, replay, CRUD); and the baseline report every later plan is judged against.
+No schema, no external dependency. See
+[H006](../implementation/hosting/006-capacity-instrumentation-and-load-harness.md).
+
+**H007 — Store connection lifecycle and pragma profile** (storage performance;
+**ready**). A bounded per-account connection pool, one explicit pragma profile, a
+replaced corrupt connection, and the descriptor footprint in `doctor`. SQL text,
+transactions and durability are unchanged. No schema. See
+[H007](../implementation/hosting/007-store-connection-lifecycle-and-pragma-profile.md).
+
+**H008 — Event journal coalescing and batched replay** (streaming performance;
+**ready**). Adjacent text deltas coalesce into one event per 100 ms or 8 KiB window, and
+replay emits the batch it already fetched. Event JSON, version, sequence contiguity and
+`synchronous=FULL` are unchanged. No schema. See
+[H008](../implementation/hosting/008-event-journal-coalescing-and-batched-replay.md).
+
+**H009 — Due-work scheduling and account schema inventory** (scheduling and upgrades;
+**ready**). Control schema 5: an `account_schedule` index with leases, so a worker tick
+costs the work that is due rather than the number of accounts; per-account content-schema
+visibility in `readyz`, `doctor` and a migration sweeper. See
+[H009](../implementation/hosting/009-due-work-scheduling-and-account-schema-inventory.md).
+
+**H010 — Static asset delivery** (web delivery; **ready**). Immutable caching for hashed
+assets, revalidation for the entry document, gzip with a bounded in-memory cache, and an
+8 MB dist budget enforced in CI. No new dependency. See
+[H010](../implementation/hosting/010-static-asset-delivery.md).
+
+**H011 — Shared control plane and distributed limits** (control-plane storage;
+**blocked on a control-storage ADR, ADR-0046 (drafted, proposed)**). A Postgres control store behind the
+existing contract, a session cache with a 30-second revocation bound, shared token
+buckets and SSE leases. Control schema 6. The SQLite single-host backend remains. See
+[H011](../implementation/hosting/011-shared-control-plane-and-distributed-limits.md).
+
+**H012 — Account placement, routing and node lifecycle** (topology; **blocked on a
+placement ADR, ADR-0045, and H011; the ADR is drafted and proposed**). A node registry, account placement with
+generations, a stateless router that proxies by account, a node-side ownership check,
+quiesced account moves with hash verification, and per-account backups. Control schema
+7. Automatic failover is not delivered; a lost node is restored. See
+[H012](../implementation/hosting/012-account-placement-routing-and-node-lifecycle.md).
+
+**H013 — Background worker fleet** (process topology; **blocked on H009, H011 and
+H012**). A durable work queue partitioned by placement node, per-account leases, drain,
+backoff and an admin view; web nodes run no background work when `--no-workers` is set.
+Control schema 8. See
+[H013](../implementation/hosting/013-background-worker-fleet.md).
+
+**H014 — Attachment object storage** (blob storage; **blocked on an object-storage ADR,
+ADR-0047, and H011; the ADR is drafted and proposed**). A `BlobStore` with a local and an S3 backend, content-addressed
+keys, authenticated proxy reads, a resumable migration, and backups that stop carrying
+bytes. Control schema 9. See
+[H014](../implementation/hosting/014-attachment-object-storage.md).
+
+**H015 — Content-plane HA: a decision spike** (storage architecture; **blocked on a
+content-storage ADR, ADR-0048, and H011; the ADR is drafted and proposed**). Measures per-tenant SQLite with WAL shipping,
+a Postgres content store, and cells with backup/restore only; produces a research note
+and a draft ADR. It changes no product code. See
+[H015](../implementation/hosting/015-content-plane-ha-spike.md).
+
 ## The close-first items outside this subsystem
 
 The 2026-12-07 competitive review raised five gaps. Three are planned outside
@@ -143,8 +231,11 @@ process.
 Billing and metering in currency; email delivery and self-service password
 reset; OIDC/SSO; built-in TLS and ACME; open self-registration and verification;
 team or organisation accounts; admin impersonation or cross-account content search; a Telegram, Lark
-or Feishu messaging bridge; Windows service units; a Postgres backend. Each is a
-new ADR when it is wanted.
+or Feishu messaging bridge; Windows service units. Each is a new ADR when it is wanted.
+A Postgres control plane, multi-node placement, attachment object storage and
+content-plane HA are no longer deferred: they are H011, H012, H014 and H015, with
+H013 moving background work onto a worker fleet; each is blocked on the ADR its plan
+names.
 
 ## Acceptance and risks
 
@@ -157,3 +248,11 @@ state (caches, notifies, browser profiles, preview grants), SQLite file-descript
 and lock pressure at 32 open databases, lazy migrations across many accounts, and
 proxy trust mistakes. Each plan carries its own gate; no gate is satisfied by a
 unit test alone for a boundary that a browser can reach.
+
+The scale line adds its own risk register: a modelled envelope that the H006 benchmark
+contradicts; a connection pool that increases lock contention instead of reducing it; a
+coalescing window that loses the last words of an answer on a crash; a control plane
+that becomes a single point of failure without an HA Postgres; an account move that
+strands bytes on a failed node; and a Postgres content-store estimate that understates a
+41k-line rewrite. Every plan carries a stop condition, and every closure record must
+state which numbers were measured and which were not.
