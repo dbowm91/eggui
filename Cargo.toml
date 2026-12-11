@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/eggui-control", "crates/eggui-core", "crates/eggui-integrations", "crates/eggui-server", "crates/eggui-store"]
+members = ["crates/eggui-bench", "crates/eggui-control", "crates/eggui-core", "crates/eggui-integrations", "crates/eggui-server", "crates/eggui-store"]
 resolver = "2"
 
 [workspace.package]
