@@ -393,7 +393,10 @@ pub(crate) async fn capture_generated_asset_with_row_reserved(
 /// idempotent, so a repeated start is a no-op.
 pub(crate) async fn startup(state: &AppState) {
     // H002: every account repairs its own library.
-    for account in state.account_states().await {
+    for account in state
+        .account_states_timed(eggui_core::metrics::ScheduleLoop::Library)
+        .await
+    {
         if let Ok(inserted) = account.store.ensure_library_message_backfill().await
             && inserted > 0
         {
@@ -437,7 +440,10 @@ pub(crate) fn spawn(state: AppState) {
         loop {
             tokio::time::sleep(MAINTENANCE_TICK).await;
             // H002: the tick visits every account that may serve content.
-            for account in state.account_states().await {
+            for account in state
+                .account_states_timed(eggui_core::metrics::ScheduleLoop::Library)
+                .await
+            {
                 purge_expired(&account).await;
                 if let Ok(inserted) = account.store.ensure_library_message_backfill().await
                     && inserted > 0

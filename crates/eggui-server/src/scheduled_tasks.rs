@@ -61,7 +61,10 @@ pub(crate) fn spawn(state: AppState) {
                 tokio::time::sleep(TICK).await;
             }
             first = false;
-            for account in state.account_states().await {
+            for account in state
+                .account_states_timed(eggui_core::metrics::ScheduleLoop::Tasks)
+                .await
+            {
                 if !recovered.contains(&account.account_id) {
                     recovered.push(account.account_id.clone());
                     if let Err(error) = recover(&account).await {

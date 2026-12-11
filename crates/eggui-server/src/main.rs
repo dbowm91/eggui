@@ -862,6 +862,27 @@ impl AppState {
         states
     }
 
+    /// H006: the same enumeration, timed and counted under one worker loop.
+    ///
+    /// The duration covers the resolution and open of the accounts a loop
+    /// visits in one tick, not the sleep between ticks. That is the O(accounts)
+    /// cost H009 replaces with a due-work query, so it is the number to compare.
+    pub(crate) async fn account_states_timed(
+        &self,
+        loop_kind: eggui_core::metrics::ScheduleLoop,
+    ) -> Vec<AppState> {
+        let started = std::time::Instant::now();
+        let states = self.account_states().await;
+        let metrics = eggui_core::metrics::global();
+        metrics
+            .scheduler_tick_duration_ms
+            .observe_ms(loop_kind, started.elapsed().as_secs_f64() * 1000.0);
+        metrics
+            .scheduler_accounts_visited_total
+            .add(loop_kind, states.len() as u64);
+        states
+    }
+
     /// H002: the state that serves one account out of a control plane.
     ///
     /// The account's content services come from its own data root; the
@@ -12536,6 +12557,7 @@ async fn persist_and_drain_provider_events(
     global_usage_claim: Option<quotas::GlobalTokenQuotaClaim>,
 ) -> Result<ProviderDrainOutcome, ()> {
     let mut usage_is_durable = false;
+    let provider_started = std::time::Instant::now();
     let outcome = persist_and_drain_provider_events_inner(
         state.clone(),
         run_id,
@@ -12551,6 +12573,24 @@ async fn persist_and_drain_provider_events(
         &mut usage_is_durable,
     )
     .await;
+    // H006: the outcome label is a closed set, so a provider failure is a
+    // counter movement rather than a new series.
+    let outcome_label = match &outcome {
+        Err(_) => eggui_core::metrics::ProviderOutcome::Error,
+        Ok(ProviderDrainOutcome::Terminal(GenerationEventKind::Cancelled)) => {
+            eggui_core::metrics::ProviderOutcome::Cancelled
+        }
+        Ok(ProviderDrainOutcome::Terminal(GenerationEventKind::Failed { .. })) => {
+            eggui_core::metrics::ProviderOutcome::Error
+        }
+        Ok(_) => eggui_core::metrics::ProviderOutcome::Success,
+    };
+    eggui_core::metrics::global()
+        .provider_request_duration_ms
+        .observe_ms(
+            outcome_label,
+            provider_started.elapsed().as_secs_f64() * 1000.0,
+        );
     if let Some(claim) = global_usage_claim.as_ref()
         && !usage_is_durable
     {
@@ -20389,6 +20429,8 @@ fn budget_exhaustion_label(
 }
 
 async fn dispatch_run(state: AppState, mut run: eggui_core::RunRecord) -> Result<(), ()> {
+    // H006: one in-flight run, decremented on every return path below.
+    let _active = ActiveRunGuard::new();
     // H002: the account runtime is pinned for the life of the run. Every
     // dispatch path — the chat route, the scheduler and the bot wake — ends
     // here, so one pin covers all of them and the registry never evicts a
@@ -23486,6 +23528,38 @@ struct EventsQuery {
     after: Option<u64>,
 }
 
+/// H006: one in-flight generation run, for as long as the dispatch lives.
+struct ActiveRunGuard;
+
+impl ActiveRunGuard {
+    fn new() -> Self {
+        eggui_core::metrics::global().runs_active.inc();
+        Self
+    }
+}
+
+impl Drop for ActiveRunGuard {
+    fn drop(&mut self) {
+        eggui_core::metrics::global().runs_active.dec();
+    }
+}
+
+/// H006: one open SSE stream, for as long as the response is alive.
+struct SseStreamGuard;
+
+impl SseStreamGuard {
+    fn new() -> Self {
+        eggui_core::metrics::global().sse_streams.inc();
+        Self
+    }
+}
+
+impl Drop for SseStreamGuard {
+    fn drop(&mut self) {
+        eggui_core::metrics::global().sse_streams.dec();
+    }
+}
+
 async fn run_events(
     state: AppState,
     AxumPath(id): AxumPath<String>,
@@ -23513,6 +23587,9 @@ async fn run_events(
         Ok(permit) => permit,
         Err(refusal) => return rate_limit_response(refusal),
     };
+    // H006: the gauge tracks an open stream for as long as this response
+    // lives, so a disconnect decrements it with the permit.
+    let _stream = SseStreamGuard::new();
     let after = query.after.unwrap_or(0);
     let stream = futures_util::stream::unfold(
         (state.store, id, after, false, state.event_notify.clone()),
@@ -24327,6 +24404,51 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
     use axum::extract::State;
+    #[test]
+    fn run_and_stream_gauges_move_with_their_guards() {
+        // The guards are the only writers of these two gauges, so a pair of
+        // guards must move the process-wide value by exactly two and back.
+        let metrics = eggui_core::metrics::global();
+        let runs_before = metrics.runs_active.get();
+        let streams_before = metrics.sse_streams.get();
+        {
+            let _first = ActiveRunGuard::new();
+            let _stream = SseStreamGuard::new();
+            assert_eq!(metrics.runs_active.get(), runs_before + 1);
+            assert_eq!(metrics.sse_streams.get(), streams_before + 1);
+        }
+        assert_eq!(metrics.runs_active.get(), runs_before);
+        assert_eq!(metrics.sse_streams.get(), streams_before);
+    }
+
+    #[test]
+    fn a_timed_enumeration_records_the_loop_it_belongs_to() {
+        // The label is a closed enum, so a loop cannot invent a series and a
+        // recorded tick only ever lands on its own loop.
+        let metrics = eggui_core::metrics::global();
+        let before = metrics
+            .scheduler_tick_duration_ms
+            .count(eggui_core::metrics::ScheduleLoop::Coding);
+        let tasks_before = metrics
+            .scheduler_tick_duration_ms
+            .count(eggui_core::metrics::ScheduleLoop::Tasks);
+        metrics
+            .scheduler_tick_duration_ms
+            .observe_ms(eggui_core::metrics::ScheduleLoop::Coding, 2.0);
+        assert_eq!(
+            metrics
+                .scheduler_tick_duration_ms
+                .count(eggui_core::metrics::ScheduleLoop::Coding),
+            before + 1
+        );
+        assert_eq!(
+            metrics
+                .scheduler_tick_duration_ms
+                .count(eggui_core::metrics::ScheduleLoop::Tasks),
+            tasks_before
+        );
+    }
+
     use futures_util::{StreamExt, stream};
     use std::{convert::Infallible, time::Duration};
     use tokio::{

@@ -50,7 +50,10 @@ pub(crate) fn spawn(state: AppState) {
         let running = Arc::new(AtomicUsize::new(0));
         let mut recovered: Vec<String> = Vec::new();
         loop {
-            for account in state.account_states().await {
+            for account in state
+                .account_states_timed(eggui_core::metrics::ScheduleLoop::Memory)
+                .await
+            {
                 if running.load(Ordering::Relaxed) >= MAX_CONCURRENT_JOBS {
                     break;
                 }
@@ -108,7 +111,10 @@ pub(crate) fn spawn_maintenance(state: AppState) {
             if sweep {
                 next_sweep = std::time::Instant::now() + MAINTENANCE_SWEEP;
             }
-            for account in state.account_states().await {
+            for account in state
+                .account_states_timed(eggui_core::metrics::ScheduleLoop::Memory)
+                .await
+            {
                 if !recovered.contains(&account.account_id) {
                     recovered.push(account.account_id.clone());
                     if account

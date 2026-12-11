@@ -22,7 +22,10 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// Startup reconciliation. It runs once before the server accepts requests.
 pub async fn startup(state: &AppState) {
     // H002: every account reconciles its own coding workspaces.
-    for account in state.account_states().await {
+    for account in state
+        .account_states_timed(eggui_core::metrics::ScheduleLoop::Coding)
+        .await
+    {
         if let Err(error) = account.coding_workspaces.reconcile().await {
             tracing::warn!(
                 account_id = %account.account_id,
@@ -60,7 +63,10 @@ pub(crate) fn spawn(state: AppState) {
                 tokio::time::sleep(TICK).await;
             }
             first = false;
-            for account in state.account_states().await {
+            for account in state
+                .account_states_timed(eggui_core::metrics::ScheduleLoop::Coding)
+                .await
+            {
                 account.coding_workspaces.reap_exited_helpers().await;
                 run_idle(&account).await;
                 let last = last_ttl
