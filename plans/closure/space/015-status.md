@@ -102,7 +102,7 @@ This is why M015 is a numbered plan and not a rewrite of M014.
 - **Red before green:** the four `space-m015` tests fail against the M014 build at `875192e` (the same server, `web/dist` built from that revision): the painted mark does not exist, the phone's block controls are `static` and not `absolute`, the editor head is 76.8 pixels and not at most 48, and the document title is 30.4 pixels and not at least 34. The same four pass against this change.
 - **Accessibility:** `space-m015` scans `.space-page` with `@axe-core/playwright` and reports no violations; `space-page-checklist` and `space-agent-pane` keep their own scans.
 - **Measured at 390 by 844, before and after:** the document's top **321 to 229**; the editor head **77 (two rows) to 39 (one row)**; the block controls **static and 26 pixels reserved to absolute and 32 by 32 in a 43.2-pixel gutter**; the checklist target **44 by 44 with a native tick to 44 by 44 with an 18 by 18 painted mark**; the editor's bottom **834 of 844**.
-- Screenshots in `plans/closure/space/015/screenshots/`: `m015-checklist-390.png`, `m015-blocks-390.png`, `m015-document-390.png`, `m015-document-1440.png`.
+- Screenshots in `plans/closure/space/015/screenshots/`: `m015-checklist-390.png`, `m015-blocks-390.png`, `m015-document-390.png`, `m015-document-1440.png`. The desktop evidence waits for the tree's own list request, because a screenshot taken before it lands catches the panel empty beside an open page. The M014 closure evidence has the same artefact; a probe confirmed the tree does show the page once the list arrives (one treeitem, the count reading 1).
 
 ## What is not closed
 

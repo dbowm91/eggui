@@ -206,5 +206,8 @@ test('Space M015 sets the document in the reference scale', async ({ page, reque
   expect(column, 'the document column').toBeLessThanOrEqual(42 * 16);
   expect(column, 'the document column').toBeGreaterThan(30 * 16);
 
+  // The tree settles after its own list request, so the evidence waits for
+  // it rather than catching the panel empty beside an open page.
+  await expect(page.locator('.space-tree-panel [role="treeitem"]').first()).toBeVisible();
   await page.screenshot({ path: resolve(evidence, 'm015-document-1440.png'), fullPage: false });
 });
