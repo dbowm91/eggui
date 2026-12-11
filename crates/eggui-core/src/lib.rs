@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub mod client_api;
 pub mod client_api_dtos;
 pub mod client_api_inline_dtos;
+pub mod metrics;
 
 pub const API_VERSION: u32 = 1;
 pub const GENERATION_EVENT_VERSION: u32 = 1;
