@@ -89,6 +89,8 @@
   .page-format-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .74rem; }
   .page-format-link { padding: 0 .45rem; font-size: .76rem; }
   @media (max-width: 639px) {
-    .page-format-button { min-width: 32px; height: 32px; }
+    /* Space M015: the phone head is one row, so the controls are compact. */
+    .page-format-button { min-width: 30px; height: 30px; }
+    .page-format-link { padding: 0 .35rem; font-size: .72rem; }
   }
 </style>

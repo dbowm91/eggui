@@ -135,11 +135,16 @@ test('the editor takes the room the page strip used to take', async ({ page, req
   await expect(page.getByText('Saved', { exact: true })).toBeVisible();
 
   const editor = await page.locator('.space-editor').boundingBox();
-  const panels = await page.locator('.page-living-grid').boundingBox();
   expect(editor, 'the page editor must be laid out').not.toBeNull();
-  expect(panels, 'the per-page panels must be laid out').not.toBeNull();
-  expect(editor!.y, 'the editor must come before the per-page panels on a phone').toBeLessThan(panels!.y);
+  // Space M015: the per-page panels live in the details drawer, so the editor
+  // takes the room the panels used to take and nothing stands between the
+  // owner and the page they just opened.
   expect(editor!.y + editor!.height, 'the editor must start within the first viewport on a phone').toBeLessThanOrEqual(844);
+
+  await page.getByRole('button', { name: 'Details', exact: true }).click();
+  await expect(page.locator('.page-living-grid')).toBeVisible();
+  const panels = await page.locator('.page-living-grid').boundingBox();
+  expect(panels, 'the per-page panels must be laid out').not.toBeNull();
 });
 
 test('the desktop keeps the tree in its column', async ({ page, request }) => {

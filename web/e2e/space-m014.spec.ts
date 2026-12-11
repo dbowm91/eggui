@@ -138,7 +138,7 @@ test('Space M014 writes into the document and stores Markdown behind it', async 
   await paragraph.click();
   await page.keyboard.press('End');
   await page.keyboard.type(' More words.');
-  await page.getByRole('button', { name: 'Save' }).click();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
   await expect
     .poll(() => readBody(request, id), { timeout: 20_000 })
     .toContain('A paragraph. More words.');
@@ -149,7 +149,7 @@ test('Space M014 writes into the document and stores Markdown behind it', async 
   await page.keyboard.press('End');
   await page.keyboard.press('Enter');
   await page.keyboard.type('A second paragraph.');
-  await page.getByRole('button', { name: 'Save' }).click();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
   await expect
     .poll(() => readBody(request, id), { timeout: 20_000 })
     .toContain('A paragraph. More words.\n\nA second paragraph.');
@@ -158,7 +158,7 @@ test('Space M014 writes into the document and stores Markdown behind it', async 
   await page.getByRole('button', { name: 'Change the type of A second paragraph.' }).click();
   await page.getByRole('menuitem', { name: 'Heading 2', exact: true }).click();
   await expect(page.locator('.space-document h2.page-section-heading')).toHaveText('A second paragraph.');
-  await page.getByRole('button', { name: 'Save' }).click();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
   await expect
     .poll(() => readBody(request, id), { timeout: 20_000 })
     .toContain('## A second paragraph.');
@@ -168,7 +168,7 @@ test('Space M014 writes into the document and stores Markdown behind it', async 
   // stored body keeps its Markdown task markers.
   await page.getByRole('button', { name: 'Insert', exact: true }).click();
   await page.getByRole('menuitem', { name: 'Checklist', exact: true }).click();
-  await page.getByRole('button', { name: 'Save' }).click();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
   await expect
     .poll(() => readBody(request, id), { timeout: 20_000 })
     .toContain('- [ ]');
@@ -205,7 +205,7 @@ test('Space M014 draws a block once and formats the words the owner selects', as
   await page.keyboard.press('Shift+End');
   await page.getByRole('button', { name: 'Bold', exact: true }).click();
   await expect(page.locator('.space-document strong').first()).toHaveText('A paragraph.');
-  await page.getByRole('button', { name: 'Save' }).click();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
   await expect
     .poll(() => readBody(request, id), { timeout: 20_000 })
     .toContain('**A paragraph.**');

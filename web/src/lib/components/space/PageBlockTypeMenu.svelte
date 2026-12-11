@@ -86,6 +86,11 @@
   :global(.page-block-control:hover) { background: var(--surface-raised, rgba(127,127,127,.12)); color: inherit; }
   :global(.page-block-control:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
   :global(.page-block-control:disabled) { cursor: not-allowed; opacity: .55; }
+  @media (max-width: 639px) {
+    /* Space M015: the phone gutter holds the block controls, so they are a
+       thumb-sized glyph rather than a desktop-sized one. */
+    :global(.page-block-control) { width: 32px; height: 32px; }
+  }
   :global(.page-block-type-menu) { min-width: 11rem; }
   :global(.page-block-type-item) { display: flex; align-items: center; gap: .5rem; }
   :global(.page-block-type-item[aria-current="true"]) { font-weight: 650; }

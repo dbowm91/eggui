@@ -292,14 +292,20 @@
       </div>
       {#if block.kind === 'checklist'}
         <div class="page-block-checklist">
-          <input
-            type="checkbox"
-            class="page-task-item"
-            data-task-line={block.line + lineOffset}
-            checked={block.checked === true}
-            disabled={disabled || readOnlyChecks}
-            aria-label={blockLabel(block)}
-          />
+          <!-- Space M015: the input is the target and the mark beside it is
+               painted, so a phone shows a small box in a 44 pixel target
+               rather than a native 44 pixel tick. -->
+          <span class="page-task">
+            <input
+              type="checkbox"
+              class="page-task-item"
+              data-task-line={block.line + lineOffset}
+              checked={block.checked === true}
+              disabled={disabled || readOnlyChecks}
+              aria-label={blockLabel(block)}
+            />
+            <span class="page-task-mark" aria-hidden="true"></span>
+          </span>
           <PageEditableText
             tag="span"
             class="page-block-text page-block-checklist-text"
@@ -411,18 +417,20 @@
   .page-block-row :global(.page-block-text) { flex: 1; min-width: 0; }
   .page-block-marker { flex: 0 0 auto; min-width: 1.15rem; color: var(--text-muted, #888); font-variant-numeric: tabular-nums; text-align: right; }
   .page-block-checklist { display: flex; align-items: flex-start; gap: .45rem; margin: 0 0 .45rem; min-width: 0; }
-  /* The checklist box is a target, so it keeps the house sizes: the 24 pixel
-     WCAG 2.5.8 minimum on the desktop and the 44 pixel phone target. */
-  .page-block-checklist :global(input.page-task-item) { width: 24px; height: 24px; min-width: 24px; margin: 0 .35rem 0 0; }
-  @media (max-width: 639px) {
-    .page-block-checklist :global(input.page-task-item) { width: 44px; height: 44px; min-width: 44px; }
-  }
+  /* Space M015: the checklist target keeps the house sizes in the shared
+     .page-task rules: the 24 pixel WCAG 2.5.8 minimum on the desktop and
+     the 44 pixel phone target, with the mark painted small inside it. The
+     mark sits on the first line of the task rather than in the middle of
+     the target, so it reads as the box of that line. */
+  .page-block-checklist :global(.page-task) { margin-right: 0; }
   .page-blocks :global(.page-block-checklist-text) { flex: 1; margin: 0; }
   .page-block-divider { margin: 1rem 0; border: 0; border-top: 1px solid var(--border, rgba(127,127,127,.22)); }
   .page-block-plain { margin: 0 0 .7rem; overflow-wrap: anywhere; }
   @media (max-width: 639px) {
-    /* On a phone there is no hover, so the controls lie above the block and
-       appear when the owner is in it rather than on every block at once. */
-    .page-block-controls { position: static; margin-bottom: .2rem; }
+    /* Space M015: on a phone there is no hover, so the controls appear when
+       the owner is in the block rather than on every block at once. They
+       keep the gutter beside the text, so a block no longer carries an
+       empty row for controls nobody can see. */
+    .page-block-controls { flex-direction: column; align-items: center; gap: .1rem; }
   }
 </style>

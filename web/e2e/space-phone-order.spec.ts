@@ -30,25 +30,22 @@ test('the page the owner opened stays above the fold on a phone', async ({ page 
   await page.getByRole('textbox', { name: 'Page title' }).fill('M024 phone page');
   await page.locator('.space-editor-save').getByRole('button', { name: 'Save', exact: true }).click();
   await expect(page.getByText('Saved', { exact: true })).toBeVisible();
-  await expect(page.locator('.page-living-grid')).toBeVisible();
 
   const editor = await page.locator('.space-editor').boundingBox();
-  const panels = await page.locator('.page-living-grid').boundingBox();
   expect(editor, 'the page editor must be laid out').not.toBeNull();
-  expect(panels, 'the per-page panels must be laid out').not.toBeNull();
 
-  // The editor comes before the panels, so the page the owner
-  // opened is reachable without scrolling past the panels.
-  expect(
-    editor!.y,
-    'the editor must come before the per-page panels on a phone'
-  ).toBeLessThan(panels!.y);
-
-  // And the editor itself starts inside the first viewport.
+  // Space M015: the per-page panels live in the details drawer, so nothing
+  // stands between the owner and the page they just opened.
   expect(
     editor!.y + editor!.height,
     'the editor must start within the first viewport on a phone'
   ).toBeLessThanOrEqual(844);
 
   await page.screenshot({ path: resolve(evidence, 'space-open-390.png'), fullPage: false });
+
+  // The panels are still reachable: the drawer holds them.
+  await page.getByRole('button', { name: 'Details', exact: true }).click();
+  await expect(page.locator('.page-living-grid')).toBeVisible();
+  const panels = await page.locator('.page-living-grid').boundingBox();
+  expect(panels, 'the per-page panels must be laid out').not.toBeNull();
 });

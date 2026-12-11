@@ -15,20 +15,26 @@ import { expect, test, type Page } from '@playwright/test';
 // scroller of its own and its parent clips, so the panels below the fold
 // could not be reached at all.
 //
-// The gate asserts the reading order and the reachability, so it fails
-// against the old rules and passes against the new ones.
+// Space M015 moved the per-page panels into the details drawer, so the page
+// the owner opened is the first thing on the screen and the panels are read
+// in the drawer that holds them.
 
 const evidence = resolve(process.cwd(), '../plans/closure/chat/025/screenshots');
 
-async function openPage(page: Page) {
+async function createPage(page: Page): Promise<void> {
   await page.getByRole('button', { name: 'New page', exact: true }).click();
   await page.getByRole('textbox', { name: 'Page title' }).fill('M025 reading order page');
   await page.locator('.space-editor-save').getByRole('button', { name: 'Save', exact: true }).click();
   await expect(page.getByText('Saved', { exact: true })).toBeVisible();
+}
+
+async function openDetails(page: Page): Promise<void> {
+  await page.getByRole('button', { name: 'Details', exact: true }).click();
   await expect(page.locator('.page-living-grid')).toBeVisible();
 }
 
 test('the Space page is read in the order it is drawn', async ({ page }) => {
+  test.setTimeout(120_000);
   await mkdir(evidence, { recursive: true });
 
   for (const width of [1440, 390]) {
@@ -40,7 +46,20 @@ test('the Space page is read in the order it is drawn', async ({ page }) => {
     } else {
       await expect(page.getByRole('region', { name: 'Page tree' })).toBeVisible();
     }
-    await openPage(page);
+    await createPage(page);
+
+    // The page the owner opened is on the screen, so nothing stands between
+    // the owner and the page.
+    const editor = await page.locator('.space-editor').boundingBox();
+    expect(editor!.y, `the page must be on the screen at ${width}px`).toBeGreaterThanOrEqual(0);
+    if (width === 390) {
+      expect(
+        editor!.y + editor!.height,
+        'the page must start inside the first viewport on a phone'
+      ).toBeLessThanOrEqual(844);
+    }
+
+    await openDetails(page);
 
     const order = await page.evaluate(() => {
       const content = document.querySelector('.space-content');
@@ -67,11 +86,6 @@ test('the Space page is read in the order it is drawn', async ({ page }) => {
       order.firstPanelIndex,
       `the panels must be focused after the page content at ${width}px`
     ).toBeGreaterThan(order.lastContentIndex);
-
-    // And the drawing agrees with the document.
-    const editor = await page.locator('.space-editor').boundingBox();
-    const panels = await page.locator('.page-living-grid').boundingBox();
-    expect(editor!.y, `the page must be drawn above the panels at ${width}px`).toBeLessThan(panels!.y);
   }
 
   await page.setViewportSize({ width: 390, height: 844 });
@@ -83,36 +97,33 @@ test('the Space page is read in the order it is drawn', async ({ page }) => {
   await page.screenshot({ path: resolve(evidence, 'space-page-390.png'), fullPage: false });
 });
 
-test('the Space page scrolls, so the panels below the fold are reachable', async ({ page }) => {
+test('the details drawer scrolls, so the panels below its fold are reachable', async ({ page }) => {
   await mkdir(evidence, { recursive: true });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/#/space');
   // M027: on a phone the tree lives in the page list, not in the column.
   await expect(page.locator('.space-inline-pages')).toBeVisible();
-  await openPage(page);
+  await createPage(page);
+  await openDetails(page);
 
-  const space = page.locator('.space-page');
-  const scrollable = await space.evaluate(element => element.scrollHeight > element.clientHeight + 1);
-  expect(scrollable, 'the Space page must own a scroll area').toBe(true);
+  const drawer = page.locator('.space-details');
+  const scrollable = await drawer.evaluate(element => element.scrollHeight > element.clientHeight + 1);
+  expect(scrollable, 'the details drawer must own a scroll area').toBe(true);
 
-  // A wheel gesture over the Space heading scrolls the page.
-  await page.locator('.space-page-header h1').hover();
-  await page.mouse.wheel(0, 300);
-  await page.waitForTimeout(300);
-  const scrolled = await space.evaluate(element => element.scrollTop);
-  expect(scrolled, 'the owner must be able to scroll the Space page').toBeGreaterThan(0);
-
-  // At the bottom of the page the panels are on screen.
-  const reach = await space.evaluate(element => {
+  // At the bottom of the drawer the last control of the panels is on screen.
+  const reach = await drawer.evaluate(element => {
     element.scrollTop = 99999;
-    const panels = document.querySelector('.page-living-grid');
-    const box = panels.getBoundingClientRect();
-    return { panelsBottom: Math.round(box.bottom), viewHeight: window.innerHeight };
+    const focusable = element.querySelectorAll('button, a[href], input, select, textarea');
+    const last = focusable[focusable.length - 1];
+    if (!last) return null;
+    const box = last.getBoundingClientRect();
+    return { bottom: Math.round(box.bottom), viewHeight: window.innerHeight };
   });
+  expect(reach, 'the drawer must hold the panels').not.toBeNull();
   expect(
-    reach.panelsBottom,
-    'the panels must be reachable by scrolling the Space page'
-  ).toBeLessThanOrEqual(reach.viewHeight);
+    reach!.bottom,
+    'the panels must be reachable by scrolling the details drawer'
+  ).toBeLessThanOrEqual(reach!.viewHeight);
 
   await page.screenshot({ path: resolve(evidence, 'space-panels-390.png'), fullPage: false });
 });

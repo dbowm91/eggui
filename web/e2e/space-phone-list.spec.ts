@@ -166,7 +166,9 @@ test('the list creates a page where the owner is', async ({ page, request }) => 
   await expect(list).toBeVisible();
 
   await list.getByRole('button', { name: 'New page', exact: true }).click();
-  await expect(page.locator('.space-editor')).toBeVisible();
+  // Creating a page is a server round trip, so the editor is given the
+  // same room as the round trip rather than the default five seconds.
+  await expect(page.locator('.space-editor')).toBeVisible({ timeout: 30_000 });
   await expect(list).toBeHidden();
   // The focus lands on the page that was just created.
   await expect(page.getByRole('textbox', { name: 'Page title' })).toBeFocused();

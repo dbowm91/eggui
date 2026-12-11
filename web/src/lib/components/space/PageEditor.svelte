@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
-  import { ChevronDown, ChevronRight } from '@lucide/svelte';
+  import { ChevronDown, ChevronRight, PanelRight } from '@lucide/svelte';
   import { renderInlineMarkdown } from '../../markdown';
   import { applyInlineLink, editableFromSelection, toggleInlineFormat, type InlineFormat } from '../../inline-format';
   import { parsePageBlocks, pageBlockSource, type PageBlock } from '../../page-blocks';
@@ -214,6 +214,13 @@
     insertSelection = undefined;
   }
 
+  /**
+   * Space M014: the mirror is the storage, not a surface.
+   *
+   * It holds the body the page saves, exports and sends, so the body stays
+   * one string with one writer. The owner's caret lives in the document,
+   * where they write, so the mirror has no place of its own to keep.
+   */
   function handleMirrorInput(event: Event): void {
     const target = event.currentTarget as HTMLTextAreaElement;
     onBodyChange(target.value);
@@ -702,16 +709,29 @@
           <button
             type="button"
             class="btn btn--secondary btn--sm space-editor-details"
+            aria-label={detailsOpen ? 'Hide details' : 'Details'}
             aria-expanded={detailsOpen}
             onclick={() => onToggleDetails()}
-          >{detailsOpen ? 'Hide details' : 'Details'}</button>
+          >
+            <!-- Space M015: on a phone the control is a glyph, so the head
+                 stays one row and the words stay for the desktop. -->
+            <PanelRight size={14} aria-hidden="true" class="space-editor-details-icon" />
+            <span class="space-editor-details-text">{detailsOpen ? 'Hide details' : 'Details'}</span>
+          </button>
         {/if}
         <span class="space-save-status" role="status">{dirty ? 'Unsaved changes' : 'Saved'}</span>
         <Button variant="primary" size="sm" disabled={disabled || !dirty || saving} onclick={onSave}>{saving ? 'Saving…' : 'Save'}</Button>
       </div>
     </header>
     {#if pendingProposalCount > 0}
-      <p class="space-proposal-notice" role="status">{pendingProposalCount} pending {pendingProposalCount === 1 ? 'proposal needs' : 'proposals need'} review. Your editor has not been reloaded.</p>
+      <!-- Space M015: the page says that a proposal is waiting and opens the
+           drawer that holds it, so the inbox is reachable without hunting. -->
+      <div class="space-proposal-notice">
+        <p role="status">{pendingProposalCount} pending {pendingProposalCount === 1 ? 'proposal needs' : 'proposals need'} review. Your editor has not been reloaded.</p>
+        {#if onToggleDetails}
+          <Button variant="secondary" size="sm" onclick={() => onToggleDetails()}>Review</Button>
+        {/if}
+      </div>
     {/if}
     {#if appliedProposalRevision !== null}
       <div class="space-applied-notice" role="status">
@@ -891,6 +911,10 @@
      title is the first line of the document. */
   .space-editor-head { display: flex; align-items: center; gap: .6rem; padding: .4rem .9rem .1rem; }
   .space-editor-save { display: flex; align-items: center; gap: .5rem; margin-left: auto; }
+  /* Space M015: the details control is words on the desktop and a glyph on a
+     phone, so the head of the editor stays one row on a narrow screen. */
+  .space-editor-details { display: inline-flex; align-items: center; gap: .3rem; }
+  :global(.space-editor-details-icon) { display: none; }
   .space-save-status { color: var(--text-muted, #888); font-size: .78rem; white-space: nowrap; }
   /* The inline padding is the block gutter: the block controls sit outside the
      text, so the column reads as a page rather than as a list of fields. */
@@ -909,19 +933,21 @@
     color: inherit;
     background: transparent;
     font: inherit;
-    font-size: 1.9rem;
+    font-size: 2.25rem;
     font-weight: 700;
-    letter-spacing: -.022em;
-    line-height: 1.2;
+    letter-spacing: -.024em;
+    line-height: 1.15;
   }
   .space-document-title:focus { border-bottom-color: var(--border, rgba(127,127,127,.3)); outline: none; }
   .page-section-preview { position: relative; min-width: 0; }
   .page-section-heading-row { display: flex; align-items: flex-start; gap: .3rem; min-width: 0; }
   .page-section-heading-copy { flex: 1; min-width: 0; overflow-wrap: anywhere; }
   .space-document :global(.page-section-heading) { margin: 1.4rem 0 .3rem; }
-  .space-document :global(h1.page-section-heading) { font-size: 1.6rem; font-weight: 700; letter-spacing: -.02em; line-height: 1.25; }
-  .space-document :global(h2.page-section-heading) { font-size: 1.28rem; font-weight: 650; letter-spacing: -.01em; line-height: 1.3; }
-  .space-document :global(h3.page-section-heading) { font-size: 1.06rem; font-weight: 650; line-height: 1.35; }
+  /* Space M015: the reference scale — the title is the page, a section
+     heading is a step below it, and the body is one step below that. */
+  .space-document :global(h1.page-section-heading) { font-size: 1.5rem; font-weight: 700; letter-spacing: -.018em; line-height: 1.25; }
+  .space-document :global(h2.page-section-heading) { font-size: 1.25rem; font-weight: 650; letter-spacing: -.01em; line-height: 1.3; }
+  .space-document :global(h3.page-section-heading) { font-size: 1.05rem; font-weight: 650; line-height: 1.35; }
   /* The section controls stay out of the reading until the owner is in the
      section, so the page carries the document and nothing else. */
   .page-section-tools { display: flex; flex: 0 0 auto; align-items: center; gap: .05rem; opacity: 0; transition: opacity .12s ease; }
@@ -933,7 +959,8 @@
   .page-section-body[hidden] { display: none; }
   .page-section-action-message { flex: 0 0 auto; margin: 0; padding: .35rem .9rem; color: var(--text, inherit); border-top: 1px solid var(--border, rgba(127,127,127,.16)); font-size: .82rem; }
   .page-section-preview.is-anchor-highlight { border-radius: .35rem; background: color-mix(in srgb, var(--accent) 14%, transparent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 55%, transparent); }
-  .space-proposal-notice { margin: 0; padding: .45rem .9rem; color: var(--text, inherit); background: color-mix(in srgb, #d9872e 12%, transparent); border-bottom: 1px solid var(--border, rgba(127,127,127,.22)); font-size: .82rem; }
+  .space-proposal-notice { display: flex; align-items: center; gap: .6rem; margin: 0; padding: .45rem .9rem; color: var(--text, inherit); background: color-mix(in srgb, #d9872e 12%, transparent); border-bottom: 1px solid var(--border, rgba(127,127,127,.22)); font-size: .82rem; }
+  .space-proposal-notice p { flex: 1; margin: 0; }
   .space-applied-notice { display: flex; justify-content: space-between; align-items: center; gap: .6rem; padding: .45rem .9rem; color: var(--text, inherit); background: color-mix(in srgb, #268b48 10%, transparent); border-bottom: 1px solid var(--border, rgba(127,127,127,.22)); font-size: .82rem; }
   .space-conflict { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: .75rem 1rem; color: var(--text, inherit); background: color-mix(in srgb, #d9872e 13%, transparent); border-bottom: 1px solid var(--border, rgba(127,127,127,.22)); }
   .space-conflict p { margin: .2rem 0 0; font-size: .85rem; }
@@ -962,13 +989,19 @@
     .space-conflict { align-items: flex-start; flex-direction: column; }
   }
   @media (max-width: 639px) {
-    .space-document { padding: .2rem 1rem 3rem; }
-    .space-document-title { margin-top: .5rem; font-size: 1.55rem; }
+    /* Space M015: the gutter on the left is where the block controls live on
+       a phone, so a block no longer carries an empty row for them. */
+    .space-document { padding: .2rem 1rem 3rem 2.7rem; }
+    .space-document-title { margin-top: .5rem; font-size: 1.7rem; }
     .space-document :global(h1.page-section-heading) { font-size: 1.4rem; }
     .space-document :global(h2.page-section-heading) { font-size: 1.2rem; }
-    /* The controls wrap instead of clipping the save control, which is the
-       one control the owner cannot do without. */
-    .space-editor-head { flex-wrap: wrap; row-gap: .3rem; }
-    .space-editor-save { width: 100%; margin-left: 0; }
+    /* The head is one row on a phone: the formatting controls and the
+       actions the owner cannot do without share it, and the details control
+       is a glyph so the row still fits. */
+    .space-editor-head { flex-wrap: wrap; gap: .35rem; padding: .35rem .5rem .1rem; }
+    .space-editor-save { gap: .35rem; }
+    .space-save-status { font-size: .74rem; }
+    .space-editor-details-text { display: none; }
+    :global(.space-editor-details-icon) { display: block; }
   }
 </style>

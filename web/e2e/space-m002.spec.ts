@@ -1,11 +1,22 @@
 import { readFileSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import { expect, test, type APIRequestContext, type Locator, type Page } from '@playwright/test';
 /** The page actions live in one menu, so a spec opens it first. */
 async function openPageAction(page: Page, name: string): Promise<void> {
   await page.getByRole('button', { name: 'More page actions' }).click();
   await page.getByRole('menuitem', { name, exact: true }).click();
+}
+
+/**
+ * The chat's work panel closes itself when the conversation reloads after a
+ * run, so the gate opens it again before it reads what is inside it.
+ */
+async function openWorkPanel(panel: Locator): Promise<void> {
+  if (!(await panel.evaluate(element => element.hasAttribute('open')))) {
+    await panel.locator('summary').click();
+  }
+  await expect(panel.getByRole('region', { name: 'Steps' })).toBeVisible();
 }
 
 async function openDetails(page: Page): Promise<void> {
@@ -289,6 +300,11 @@ test('Space M002 page tools read, append, attach and report a stale-write confli
   // The owner advances the revision between the model's read/append and its next write.
   await pageChip().click();
   await expect(page).toHaveURL(/#\/space\/pages\//);
+  // The page reloads when the owner comes back to it, so the gate waits for
+  // the loaded body before it types. Without the wait the load can land
+  // after the fill and wipe the owner's edit, which is a race in the gate,
+  // not the owner's edit failing.
+  await expect(editor).toHaveValue(appendedBody);
   await editor.fill(manualBody);
   await page.keyboard.press(saveShortcut);
   await expect(page.getByText('Saved', { exact: true })).toBeVisible();
@@ -302,8 +318,12 @@ test('Space M002 page tools read, append, attach and report a stale-write confli
 
   const staleTurn = await sendFlowTurn('stale-write', afterAppend.revision);
   const conflictEvent = staleTurn.events.filter({ hasText: /conflict/i }).last();
+  await openWorkPanel(staleTurn.workPanel);
   await expect(conflictEvent).toBeVisible();
-  const conflictText = await conflictEvent.innerText();
+  // The content of the event, not its rendered text. The chat's work panel
+  // closes itself when the conversation reloads after a run, and the rendered
+  // text of a closed panel is empty while the content is still there.
+  const conflictText = (await conflictEvent.textContent()) ?? '';
   expect(conflictText.toLowerCase()).toContain('conflict');
   // The event names the revision the page is at. The body hash and the
   // instruction belong to the tool result, which the server test covers.

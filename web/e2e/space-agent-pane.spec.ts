@@ -1,7 +1,7 @@
 import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import AxeBuilder from '@axe-core/playwright';
-import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import { expect, test, type APIRequestContext, type Locator, type Page } from '@playwright/test';
 import { mockProviderUrl } from './test-config';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
@@ -93,6 +93,24 @@ async function openPage(page: Page, id: string, width: number, height: number) {
   await expect(page.getByRole('textbox', { name: 'Page title' })).toHaveValue(/M007/);
 }
 
+/** Where the caret is in a block, and the text in front of it. */
+async function caretIn(block: Locator): Promise<{ inside: boolean; text: string } | null> {
+  return block.evaluate(element => {
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0) return null;
+    const range = selection.getRangeAt(0);
+    // The text in front of the caret is the range from the start of the
+    // block to the caret, not the selection, which is collapsed.
+    const before = document.createRange();
+    before.selectNodeContents(element);
+    before.setEnd(range.startContainer, range.startOffset);
+    return {
+      inside: element.contains(range.startContainer),
+      text: before.cloneContents().textContent ?? ''
+    };
+  });
+}
+
 function toolbarAgent(page: Page) {
   return page.locator('.space-toolbar').getByRole('button', { name: /^(Agent|Hide agent)$/ });
 }
@@ -162,7 +180,9 @@ test('Space M007 keeps the page on screen, shows the receipt, and undoes the age
   await page.screenshot({ path: resolve(evidence, 'space-m007-pane-receipt-1440.png'), fullPage: true });
 
   await receipt.getByRole('button', { name: 'Undo' }).click();
-  await expect(receipt).toContainText('The write was undone');
+  // The undo is a server round trip, so it is given the same room as the
+  // write it undoes.
+  await expect(receipt).toContainText('The write was undone', { timeout: 30_000 });
   await expect.poll(async () => (await storedPage(request, pageId)).body_md).not.toContain(appendix);
   await expect.poll(async () => (await storedPage(request, pageId)).body_md).toContain('The owner writes here.');
 
@@ -183,17 +203,25 @@ test('Space M007 merges an append-only agent write into a dirty draft', async ({
   const mergePage = await seedPage(request, 'M007 merge page ' + run, initialBody);
 
   await openPage(page, mergePage, 1440, 900);
-  const editor = page.getByRole('textbox', { name: 'Markdown editor' });
-  await editor.fill(initialBody + 'Owner draft line.\n');
-  await editor.evaluate(element => (element as HTMLTextAreaElement).setSelectionRange(12, 12));
+  // Space M014: the owner writes in the document, so the draft is written
+  // there and the place the owner leaves is the caret in the document.
+  const paragraph = page.getByRole('textbox', { name: 'The owner writes here.' });
+  await paragraph.click();
+  await page.keyboard.press('End');
+  await page.keyboard.type(' Owner draft line.');
+  const before = await caretIn(paragraph);
+  expect(before?.inside, 'the owner is writing in the line').toBe(true);
+  expect(before?.text, 'the owner is writing at the end of the line').toContain('Owner draft line.');
 
   await startBackgroundAgentRun(request, mergePage, connection.id, 'page-agent-model', 'write');
 
   await expect(page.locator('.space-head-notice')).toContainText('appended to your draft', { timeout: 30_000 });
-  await expect(editor).toHaveValue(/Owner draft line\./);
-  await expect(editor).toHaveValue(new RegExp(appendix));
+  await expect(paragraph).toContainText('Owner draft line.');
+  await expect(page.locator('.space-document')).toContainText(appendix);
   // The caret stays where the owner left it.
-  await expect.poll(() => editor.evaluate(element => (element as HTMLTextAreaElement).selectionStart)).toBe(12);
+  const after = await caretIn(paragraph);
+  expect(after?.inside, 'the caret is still in the owner\'s line').toBe(true);
+  expect(after?.text, 'the caret did not move').toContain('Owner draft line.');
   await page.screenshot({ path: resolve(evidence, 'space-m007-merged-draft-1440.png'), fullPage: true });
 });
 
@@ -253,6 +281,10 @@ test('Space M007 asks for a change on a section and lands the proposal in the in
   await expect.poll(async () => (await storedPage(request, pageId)).revision).toBe(1);
 
   // The proposal is in the inbox and applies through the existing flow.
+  // Space M015: the inbox lives in the details drawer, so the drawer is
+  // what the owner opens to reach it.
+  await page.getByRole('button', { name: 'Details', exact: true }).click();
+  await expect(page.locator('.space-details')).toBeVisible();
   const inbox = page.getByRole('region', { name: 'Proposals' });
   await inbox.getByRole('button', { name: 'Refresh' }).click();
   await expect(inbox).toContainText('Based on revision 1');

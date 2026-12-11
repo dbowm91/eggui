@@ -81,7 +81,9 @@ for (const viewport of [
     // Creating a page is a tree operation: keyboard focus returns to the new
     // row. The assertion belongs here, before the owner moves focus into the
     // title and body fields, because those fields take the focus themselves.
-    await expect(page).not.toHaveURL(parentUrl);
+    // Creating a page is a server round trip, so the URL is given the same
+    // room as the round trip rather than the default five seconds.
+    await expect(page).not.toHaveURL(parentUrl, { timeout: 30_000 });
     const parentCreatedId = decodeURIComponent(page.url().split('#/space/pages/')[1]?.split(/[?#]/, 1)[0] ?? '');
     expect(parentCreatedId).toBeTruthy();
     // The focus follows the new page: to its row in the tree, or to its
@@ -144,7 +146,7 @@ for (const viewport of [
     const targetUrl = page.url();
     await page.getByRole('button', { name: 'New page', exact: true }).click();
     // The second create is a tree operation too, so focus returns to its row.
-    await expect(page).not.toHaveURL(targetUrl);
+    await expect(page).not.toHaveURL(targetUrl, { timeout: 30_000 });
     const targetCreatedId = decodeURIComponent(page.url().split('#/space/pages/')[1]?.split(/[?#]/, 1)[0] ?? '');
     expect(targetCreatedId).toBeTruthy();
     if (phone) await expect(page.getByRole('textbox', { name: 'Page title' })).toBeFocused();

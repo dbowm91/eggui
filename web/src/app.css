@@ -3238,6 +3238,72 @@ body.sidebar-resizing::after {
   margin-left: -8px;
 }
 
+/* Space M015: the checklist mark is small, the target is big.
+   A native checkbox drawn at the house phone target paints a 44 pixel tick,
+   which is far too much ink on a phone. The mark is painted instead: a small
+   box centred inside a target that still meets the 44 pixel rule. The input
+   stays the control, so the click, the label and the line address are
+   unchanged. */
+.page-task {
+  position: relative;
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: flex-start;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin: 0 .35rem 0 0;
+  vertical-align: middle;
+}
+input.page-task-item {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.page-task-mark {
+  position: relative;
+  display: block;
+  width: 18px;
+  height: 18px;
+  /* The mark sits on the first line of the task rather than in the middle of
+     the target, so it reads as the box of that line. */
+  margin-top: .29rem;
+  border: 1.5px solid var(--border-strong, #9fb8c8);
+  border-radius: 5px;
+  background: transparent;
+  pointer-events: none;
+}
+input.page-task-item:checked + .page-task-mark {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+input.page-task-item:checked + .page-task-mark::after {
+  content: '';
+  position: absolute;
+  left: 4px;
+  top: 1px;
+  width: 7px;
+  height: 12px;
+  border: solid var(--accent-ink, #0b0614);
+  border-width: 0 2px 2px 0;
+  transform: rotate(42deg);
+}
+input.page-task-item:focus-visible + .page-task-mark {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+input.page-task-item:disabled + .page-task-mark { opacity: .5; }
+@media (max-width: 639px) {
+  .page-task { width: 44px; height: 44px; margin: 0 .1rem 0 0; }
+}
+
 /* Markdown */
 .markdown {
   min-width: 0;

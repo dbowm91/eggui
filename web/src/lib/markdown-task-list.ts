@@ -73,7 +73,11 @@ export function taskListPlugin(md: MarkdownItInstance): void {
       }
       const line = (entry.map ? entry.map[0] : 0) + (env.lineOffset ?? 0);
       const label = trimmedRest.split('\n')[0].trim().slice(0, 200);
+      // Space M015: the input is the target and the mark is painted, so a
+      // phone shows a small box in a 44 pixel target rather than a native
+      // 44 pixel tick.
       const html =
+        '<span class="page-task">' +
         '<input type="checkbox" class="page-task-item" data-task-line="' +
         line +
         '"' +
@@ -81,7 +85,9 @@ export function taskListPlugin(md: MarkdownItInstance): void {
         (env.taskListDisabled ? ' disabled' : '') +
         ' aria-label="' +
         escapeAttribute(label || 'Checklist item') +
-        '">';
+        '">' +
+        '<span class="page-task-mark" aria-hidden="true"></span>' +
+        '</span>';
       const token = new state.Token('html_inline', '', 0);
       token.content = html;
       if (inline.children) inline.children.unshift(token as unknown as MarkdownToken);

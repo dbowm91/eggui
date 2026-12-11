@@ -41,6 +41,8 @@
   let moreOpen = $state(false);
   // Space M014: the page details are closed until the owner asks for them.
   let detailsOpen = $state(false);
+  /** The page the drawer holds, so it closes when the owner opens another. */
+  let detailsPageId = '';
   let paneInstruction = $state('');
   let agentTrigger = $state<HTMLButtonElement | null>(null);
 
@@ -57,6 +59,16 @@
     // page is open.
     if (!spaceState.current || libraryState.assets.length || libraryState.loading) return;
     void libraryState.load();
+  });
+
+  // Space M015: the drawer holds the details of the page that is open, so it
+  // closes when the owner opens another page. A drawer left open over the
+  // next page would cover it and show the wrong page.
+  $effect(() => {
+    const id = pageId ?? '';
+    if (id === detailsPageId) return;
+    detailsPageId = id;
+    detailsOpen = false;
   });
 
   $effect(() => {
@@ -699,7 +711,12 @@
   @media (max-width: 1200px) { .space-content--pane { grid-template-columns: minmax(12rem, 15rem) minmax(0, 1fr) minmax(16rem, 20rem); } }
   @media (max-width: 1000px) { .space-content--pane { grid-template-columns: minmax(10rem, 12rem) minmax(0, 1fr); } .space-content--pane > :global(.page-agent-pane) { grid-column: 1 / -1; } }
   @media (max-width: 640px) { .space-content--pane > :global(.page-agent-pane) { position: fixed; inset: 0; z-index: 60; border-left: 0; background: var(--surface, #fff); } }
-  @media (max-width: 640px) { .space-page { padding: .6rem; } .space-content { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); height: calc(100dvh - 11rem); min-height: 24rem; } .space-tree-panel { display: none; } .space-pages-bar { display: flex; } .space-toolbar { gap: .25rem; } .space-toolbar :global(.btn) { padding-inline: .45rem; font-size: .75rem; } .space-archived-toggle { margin-left: 0; } .space-move-form { align-items: flex-start; flex-direction: column; } }
+  @media (max-width: 640px) {
+    /* Space M015: the phone shows the page, not the workspace. The eyebrow
+       and the refresh summary belong to the workspace, and the open page
+       has its title in the document, so they step aside on a phone. */
+    .space-eyebrow, .space-refresh-summary, .space-pages-current { display: none; }
+    .space-page { gap: .4rem; padding: .6rem; } .space-content { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); height: calc(100dvh - 11rem); min-height: 24rem; } .space-tree-panel { display: none; } .space-pages-bar { display: flex; } .space-toolbar { gap: .25rem; } .space-toolbar :global(.btn) { padding-inline: .45rem; font-size: .75rem; } .space-archived-toggle { margin-left: 0; } .space-move-form { align-items: flex-start; flex-direction: column; } }
 
   /* M028: on a phone the page list is the page. With no page open the
      editor's empty canvas is replaced by the list, and the toolbar and the
