@@ -170,11 +170,12 @@ visibility in `readyz`, `doctor` and a migration sweeper. See
 
 **H010 — Static asset delivery** (web delivery; **conditionally closed**, 2026-12-11).
 Delivered immutable caching for hashed assets, revalidation for the entry document, gzip
-with a bounded in-memory cache, and a dist byte-budget script. No new dependency. **The
-budget fails and is not wired into CI**: the tree is 19.01 MB across 89 files against an
-8 MB limit, and six referenced assets exceed the 2 MB single-asset limit, so meeting it
-needs either a visual change or a raised budget — an **owner decision that is still open**.
-The browser gate for a deep route and a cold cache was not run. See
+with a bounded in-memory cache, and a dist byte budget now enforced in CI. No new
+dependency. The owner raised the budget on 2026-12-11 to **20 MB total and 4 MB per
+asset** rather than shrink the five referenced pet PNGs, which would have been a visual
+change: the tree stays at 19.01 MB and the gate passes with about 1 MB of headroom, so
+**no byte was cut**. The browser gate for a deep route and a cold cache is written and
+typechecks but was **not run**. See
 [H010](../implementation/hosting/010-static-asset-delivery.md) and the
 [closure record](../closure/hosting/010-status.md).
 

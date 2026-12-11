@@ -38,6 +38,7 @@ jobs:
           npm --prefix web run check
           npm --prefix web run test
           npm --prefix web run build
+          npm --prefix web run asset-budget
       - name: Rust format, lint, and tests
         run: |
           cargo +1.89.0 fmt --all -- --check

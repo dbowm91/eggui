@@ -5,7 +5,10 @@ import { fileURLToPath } from 'node:url';
 const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const distRoot = join(webRoot, 'dist');
 const MB = 1_000_000;
-const budgets = { total: 8 * MB, javascript: 3 * MB, singleAsset: 2 * MB };
+// H010: the owner raised the limits on 2026-12-11 rather than shrink the
+// referenced pet images, so these are ceilings that stop silent growth, not
+// headroom. The tree sat at 19.01 MB when they were raised.
+const budgets = { total: 20 * MB, javascript: 3 * MB, singleAsset: 4 * MB };
 
 async function listFiles(directory) {
   const entries = await readdir(directory, { withFileTypes: true });
