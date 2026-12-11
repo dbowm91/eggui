@@ -18,8 +18,8 @@ than claimed as green.
 
 A scale line H006–H015 was planned on 2026-12-11 from the
 [capacity review](../research/2026-12-11-multi-tenant-capacity-and-scaling.md):
-H006–H010 cover measurement and the single-node hot paths. H006, H007 and H010 are
-**conditionally closed** (2026-12-11) with closure records; H008 and H009 are **ready**;
+H006–H010 cover measurement and the single-node hot paths. H006, H007, H008 and H010 are
+**conditionally closed** (2026-12-11) with closure records; H009 is **ready**;
 H011–H015 are **blocked** on the ADRs named in their plans (control storage,
 placement, object storage and content-plane HA). All four are now **drafted and
 proposed**, not accepted: [ADR-0045](../adrs/ADR-0045-account-placement-routing-and-node-lifecycle.md),
@@ -157,10 +157,16 @@ may quote them. Corruption handling is best effort and documented as such. See
 and the [closure record](../closure/hosting/007-status.md).
 
 **H008 — Event journal coalescing and batched replay** (streaming performance;
-**ready**). Adjacent text deltas coalesce into one event per 100 ms or 8 KiB window, and
-replay emits the batch it already fetched. Event JSON, version, sequence contiguity and
-`synchronous=FULL` are unchanged. No schema. See
-[H008](../implementation/hosting/008-event-journal-coalescing-and-batched-replay.md).
+**conditionally closed**, 2026-12-11). Text deltas coalesce into one event per 100 ms or
+8 KiB window, the persisted sequence is renumbered once per emitted event, replay serves
+the batch it fetched with one query for up to 500 events and a one-second keep-alive, and
+a cancel flushes buffered text before the terminal event. Event JSON, version,
+`synchronous=FULL` and the client contract are unchanged. No schema. Five of six
+acceptance items are met; p95 first-event latency is **not measured**, because H006 left
+no baseline. **Two of the three metric families the plan names do not exist** and were not
+added, so append and flush cost stay unobservable, and the capacity runs were not made.
+See [H008](../implementation/hosting/008-event-journal-coalescing-and-batched-replay.md)
+and the [closure record](../closure/hosting/008-status.md).
 
 **H009 — Due-work scheduling and account schema inventory** (scheduling and upgrades;
 **ready**). Control schema 5: an `account_schedule` index with leases, so a worker tick
