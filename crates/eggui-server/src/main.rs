@@ -12496,6 +12496,63 @@ enum ProviderDrainOutcome {
     ToolCallsReady(Vec<ToolCallReady>),
 }
 
+const PROVIDER_DELTA_FLUSH_BYTES: usize = 8 * 1024;
+const PROVIDER_DELTA_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Default)]
+struct DeltaBuffer {
+    text: String,
+    started_at: Option<Instant>,
+}
+
+impl DeltaBuffer {
+    fn push(&mut self, text: &str, now: Instant) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        if self.text.is_empty() {
+            self.started_at = Some(now);
+        }
+        self.text.push_str(text);
+        self.text.len() >= PROVIDER_DELTA_FLUSH_BYTES
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.started_at
+            .map(|started_at| started_at + PROVIDER_DELTA_FLUSH_INTERVAL)
+    }
+
+    fn take(&mut self) -> Option<String> {
+        if self.text.is_empty() {
+            self.started_at = None;
+            return None;
+        }
+        self.started_at = None;
+        Some(std::mem::take(&mut self.text))
+    }
+}
+
+async fn flush_provider_delta_buffer(
+    state: &AppState,
+    run_id: &str,
+    buffer: &mut DeltaBuffer,
+) -> Result<(), ()> {
+    let Some(text) = buffer.take() else {
+        return Ok(());
+    };
+    let sequence = next_event_sequence(state, run_id).await?;
+    append_run_event(
+        state,
+        GenerationEvent {
+            version: eggui_core::GENERATION_EVENT_VERSION,
+            run_id: run_id.to_owned(),
+            sequence,
+            event: GenerationEventKind::TextDelta { text },
+        },
+    )
+    .await
+}
+
 async fn next_event_sequence(state: &AppState, run_id: &str) -> Result<u64, ()> {
     if CONCURRENT_TOOL_CONTEXT.try_with(|_| ()).is_ok() {
         return Ok(0);
@@ -12547,6 +12604,7 @@ async fn persist_and_drain_provider_events(
     state: AppState,
     run_id: String,
     events: tokio::sync::mpsc::Receiver<GenerationEvent>,
+    delta_buffer: &mut DeltaBuffer,
     cancelled: tokio::sync::watch::Receiver<bool>,
     removal: RunCancelRemoval,
     report_context: Option<ResearchReportContext>,
@@ -12562,6 +12620,7 @@ async fn persist_and_drain_provider_events(
         state.clone(),
         run_id,
         events,
+        delta_buffer,
         cancelled,
         removal,
         report_context,
@@ -12609,6 +12668,7 @@ async fn persist_and_drain_provider_events_inner(
     state: AppState,
     run_id: String,
     mut events: tokio::sync::mpsc::Receiver<GenerationEvent>,
+    delta_buffer: &mut DeltaBuffer,
     mut cancelled: tokio::sync::watch::Receiver<bool>,
     _removal: RunCancelRemoval,
     report_context: Option<ResearchReportContext>,
@@ -12624,13 +12684,25 @@ async fn persist_and_drain_provider_events_inner(
         let event = tokio::select! {
             changed = cancelled.changed() => {
                 if changed.is_err() || *cancelled.borrow() {
+                    flush_provider_delta_buffer(&state, &run_id, delta_buffer).await?;
                     return Ok(ProviderDrainOutcome::Terminal(GenerationEventKind::Cancelled));
                 }
                 continue;
             }
+            _ = async {
+                if let Some(deadline) = delta_buffer.deadline() {
+                    tokio::time::sleep_until(deadline.into()).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                flush_provider_delta_buffer(&state, &run_id, delta_buffer).await?;
+                continue;
+            },
             event = events.recv() => match event {
                 Some(event) => event,
                 None => {
+                    flush_provider_delta_buffer(&state, &run_id, delta_buffer).await?;
                     if *cancelled.borrow() {
                         return Ok(ProviderDrainOutcome::Terminal(GenerationEventKind::Cancelled));
                     }
@@ -12656,7 +12728,12 @@ async fn persist_and_drain_provider_events_inner(
         let kind = event.event.clone();
         if let GenerationEventKind::TextDelta { text } = &kind {
             round_text.push_str(text);
+            if delta_buffer.push(text, Instant::now()) {
+                flush_provider_delta_buffer(&state, &run_id, delta_buffer).await?;
+            }
+            continue;
         }
+        flush_provider_delta_buffer(&state, &run_id, delta_buffer).await?;
         let tool_ready = matches!(&kind, GenerationEventKind::ToolCallsReady { .. });
         let terminal = is_generation_terminal(&kind);
         if fail_on_completed && matches!(&kind, GenerationEventKind::Completed { .. }) {
@@ -12666,12 +12743,13 @@ async fn persist_and_drain_provider_events_inner(
                 code: "search_provider_failed".into(),
                 message: "All web search providers failed for this run.".into(),
             };
+            let sequence = next_event_sequence(&state, &run_id).await?;
             append_run_event(
                 &state,
                 GenerationEvent {
                     version: event.version,
-                    run_id: event.run_id,
-                    sequence: event.sequence,
+                    run_id: run_id.clone(),
+                    sequence,
                     event: failed.clone(),
                 },
             )
@@ -12693,10 +12771,11 @@ async fn persist_and_drain_provider_events_inner(
             .await;
         }
         let kind = finalize_round_event(kind, &round_text, gaps.clone());
+        let sequence = next_event_sequence(&state, &run_id).await?;
         let persisted_event = GenerationEvent {
             version: event.version,
-            run_id: event.run_id,
-            sequence: event.sequence,
+            run_id: run_id.clone(),
+            sequence,
             event: kind.clone(),
         };
         if matches!(&kind, GenerationEventKind::Usage { .. })
@@ -12721,7 +12800,7 @@ async fn persist_and_drain_provider_events_inner(
                 &context.bot_id,
                 context.zone,
                 &run_id,
-                event.sequence,
+                sequence,
                 eggui_store::BotUsageCharge::reported(*input_tokens, *output_tokens, None),
             )
             .await;
@@ -12733,12 +12812,7 @@ async fn persist_and_drain_provider_events_inner(
         {
             let _ = state
                 .store
-                .charge_agent_usage(
-                    run_id.clone(),
-                    event.sequence,
-                    *input_tokens,
-                    *output_tokens,
-                )
+                .charge_agent_usage(run_id.clone(), sequence, *input_tokens, *output_tokens)
                 .await;
         }
         if tool_ready {
@@ -22207,10 +22281,12 @@ async fn dispatch_run(state: AppState, mut run: eggui_core::RunRecord) -> Result
         // If every search attempt failed and the resolver found nothing, a
         // later Completed answer must not mask the provider failure.
         let fail_on_completed = !deep_requested && search_provider_failed(&tool_state);
+        let mut delta_buffer = DeltaBuffer::default();
         let drain = persist_and_drain_provider_events(
             state.clone(),
             run.id.clone(),
             receiver,
+            &mut delta_buffer,
             cancel_rx.clone(),
             RunCancelRemoval {
                 map: state.cancellations.clone(),
@@ -22232,6 +22308,7 @@ async fn dispatch_run(state: AppState, mut run: eggui_core::RunRecord) -> Result
         let outcome = match tokio::time::timeout(remaining, drain).await {
             Ok(outcome) => outcome,
             Err(_) => {
+                flush_provider_delta_buffer(&state, &run.id, &mut delta_buffer).await?;
                 // A deep run cut at the writing boundary commits its partial
                 // draft and marks it unverified.
                 let writing_cut = deep_requested
@@ -23592,68 +23669,83 @@ async fn run_events(
     let _stream = SseStreamGuard::new();
     let after = query.after.unwrap_or(0);
     let stream = futures_util::stream::unfold(
-        (state.store, id, after, false, state.event_notify.clone()),
-        |(store, id, cursor, done, notify)| async move {
+        (
+            state.store,
+            id,
+            after,
+            false,
+            state.event_notify.clone(),
+            VecDeque::<GenerationEvent>::new(),
+        ),
+        |(store, id, cursor, done, notify, mut pending)| async move {
             if done {
                 return None;
             }
-            let mut events = match store.events_after(id.clone(), cursor, 500).await {
-                Ok(events) => events,
-                Err(_) => {
+            loop {
+                if let Some(event) = pending.pop_front() {
+                    let data = serde_json::to_string(&event).unwrap_or_default();
+                    let bytes =
+                        bytes::Bytes::from(format!("id: {}\ndata: {}\n\n", event.sequence, data));
+                    let terminal = is_generation_terminal(&event.event);
                     return Some((
-                        Err(std::io::Error::other("event store unavailable")),
-                        (store, id, cursor, true, notify),
+                        Ok::<_, std::io::Error>(bytes),
+                        (store, id, event.sequence, terminal, notify, pending),
                     ));
                 }
-            };
-            if events.is_empty() {
+
+                // Register before reading so an append between the read and
+                // wait cannot be lost with Notify::notify_waiters.
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let events = match store.events_after(id.clone(), cursor, 500).await {
+                    Ok(events) => events,
+                    Err(_) => {
+                        return Some((
+                            Err(std::io::Error::other("event store unavailable")),
+                            (store, id, cursor, true, notify.clone(), pending),
+                        ));
+                    }
+                };
+                if !events.is_empty() {
+                    eggui_core::metrics::global().sse_replay_batches_total.inc();
+                    pending.extend(events);
+                    continue;
+                }
                 match store.get_run(id.clone()).await {
                     Ok(Some(run)) if run.status.is_terminal() => {
                         // A terminal event can land between the empty read and the
                         // status check. Re-read once before closing the stream so
                         // the client always receives the specific terminal event.
                         match store.events_after(id.clone(), cursor, 500).await {
-                            Ok(more) => events = more,
+                            Ok(more) if !more.is_empty() => {
+                                eggui_core::metrics::global().sse_replay_batches_total.inc();
+                                pending.extend(more);
+                                continue;
+                            }
+                            Ok(_) => return None,
                             Err(_) => {
                                 return Some((
                                     Err(std::io::Error::other("event store unavailable")),
-                                    (store, id, cursor, true, notify),
+                                    (store, id, cursor, true, notify.clone(), pending),
                                 ));
                             }
                         }
-                        if events.is_empty() {
-                            return None;
-                        }
                     }
                     Ok(Some(_)) => {
-                        // Wake immediately when a new event lands; the 150 ms
-                        // sleep is the keepalive/backstop for long runs.
                         tokio::select! {
-                            _ = tokio::time::sleep(std::time::Duration::from_millis(150)) => {}
-                            _ = notify.notified() => {}
+                            _ = &mut notified => continue,
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                                return Some((
+                                    Ok(bytes::Bytes::from_static(b": keep-alive\n\n")),
+                                    (store, id, cursor, false, notify.clone(), pending),
+                                ));
+                            }
                         }
-                        return Some((Ok(bytes::Bytes::new()), (store, id, cursor, false, notify)));
                     }
                     _ => return None,
                 }
             }
-            if let Some(event) = events.into_iter().next() {
-                let data = serde_json::to_string(&event).unwrap_or_default();
-                let bytes =
-                    bytes::Bytes::from(format!("id: {}\ndata: {}\n\n", event.sequence, data));
-                let terminal = matches!(
-                    event.event,
-                    eggui_core::GenerationEventKind::Completed { .. }
-                        | eggui_core::GenerationEventKind::Cancelled
-                        | eggui_core::GenerationEventKind::Failed { .. }
-                        | eggui_core::GenerationEventKind::Interrupted
-                );
-                return Some((
-                    Ok::<_, std::io::Error>(bytes),
-                    (store, id, event.sequence, terminal, notify),
-                ));
-            }
-            None
         },
     )
     .inspect(move |_| {
@@ -23668,16 +23760,31 @@ async fn run_events(
 }
 
 async fn cancel_run(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
-    match state.store.cancel_run(id.clone()).await {
-        Ok(run) => {
-            if let Some(cancel) = state
+    let active_cancel = state
+        .cancellations
+        .lock()
+        .expect("cancel map poisoned")
+        .get(&id)
+        .cloned();
+    if let Some(cancel) = active_cancel {
+        let _ = cancel.send(true);
+        // The drain owns any pending delta bytes. Let it observe cancellation
+        // and flush before the store appends the terminal event.
+        loop {
+            let dispatch_active = state
                 .cancellations
                 .lock()
                 .expect("cancel map poisoned")
-                .get(&id)
-            {
-                let _ = cancel.send(true);
+                .contains_key(&id);
+            if !dispatch_active {
+                break;
             }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    match state.store.cancel_run(id.clone()).await {
+        Ok(run) => {
+            state.event_notify.notify_waiters();
             // Questions M001: a stopped run releases the question it was
             // waiting on, so the card does not outlive the run.
             state.questions.cancel_run(&id);
@@ -24767,6 +24874,386 @@ mod tests {
             .unwrap();
         let state = AppState::new("127.0.0.1:1", providers, store);
         (directory, state)
+    }
+
+    async fn begin_event_test_run(state: &AppState) -> String {
+        let conversation = state.store.create_conversation().await.unwrap();
+        state
+            .store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: conversation.id,
+                user_content: "event journal test".into(),
+                tool: None,
+                attachments: Vec::new(),
+                evidence_ids: Vec::new(),
+                model_connection_id: "fixture".into(),
+                model_id: "fixture".into(),
+            })
+            .await
+            .unwrap()
+            .run
+            .id
+    }
+
+    fn provider_test_event(
+        run_id: &str,
+        sequence: u64,
+        event: GenerationEventKind,
+    ) -> GenerationEvent {
+        GenerationEvent {
+            version: eggui_core::GENERATION_EVENT_VERSION,
+            run_id: run_id.to_owned(),
+            sequence,
+            event,
+        }
+    }
+
+    async fn drain_test_provider_events(
+        state: &AppState,
+        run_id: &str,
+        events: Vec<GenerationEvent>,
+        cancelled: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<ProviderDrainOutcome, ()> {
+        let (sender, receiver) = mpsc::channel(events.len().max(1));
+        for event in events {
+            sender.send(event).await.unwrap();
+        }
+        drop(sender);
+        let mut delta_buffer = DeltaBuffer::default();
+        persist_and_drain_provider_events(
+            state.clone(),
+            run_id.to_owned(),
+            receiver,
+            &mut delta_buffer,
+            cancelled,
+            RunCancelRemoval {
+                map: state.cancellations.clone(),
+                run_id: String::new(),
+            },
+            None,
+            Vec::new(),
+            false,
+            None,
+            bots::budget::BotUsageSink::disabled(),
+            None,
+        )
+        .await
+    }
+
+    #[test]
+    fn provider_delta_buffer_tracks_size_and_first_delta_deadline() {
+        let start = Instant::now();
+        let mut buffer = DeltaBuffer::default();
+        let first = "x".repeat(PROVIDER_DELTA_FLUSH_BYTES - 1);
+        assert!(!buffer.push(&first, start));
+        assert_eq!(
+            buffer.deadline(),
+            Some(start + PROVIDER_DELTA_FLUSH_INTERVAL)
+        );
+        assert!(buffer.push("y", start + Duration::from_millis(50)));
+        assert_eq!(buffer.take().unwrap().len(), PROVIDER_DELTA_FLUSH_BYTES);
+        assert_eq!(buffer.deadline(), None);
+    }
+
+    #[tokio::test]
+    async fn provider_drain_coalesces_thousand_deltas_without_changing_assistant_text() {
+        let (_directory, state) = test_state().await;
+        let run_id = begin_event_test_run(&state).await;
+        let expected = "x".repeat(1_000);
+        let mut events = (0..1_000)
+            .map(|index| {
+                provider_test_event(
+                    &run_id,
+                    index + 100,
+                    GenerationEventKind::TextDelta { text: "x".into() },
+                )
+            })
+            .collect::<Vec<_>>();
+        events.push(provider_test_event(
+            &run_id,
+            9_999,
+            GenerationEventKind::Completed {
+                finish_reason: Some("stop".into()),
+                final_text: None,
+                research_paper: None,
+                gaps: Vec::new(),
+            },
+        ));
+        let (_cancel_sender, cancelled) = tokio::sync::watch::channel(false);
+        let outcome = drain_test_provider_events(&state, &run_id, events, cancelled).await;
+        match outcome {
+            Ok(ProviderDrainOutcome::Terminal(GenerationEventKind::Completed { .. })) => {}
+            Ok(ProviderDrainOutcome::Terminal(other)) => {
+                panic!("unexpected terminal outcome: {other:?}")
+            }
+            Ok(ProviderDrainOutcome::ToolCallsReady(calls)) => {
+                panic!("unexpected tool outcome with {} calls", calls.len())
+            }
+            Err(()) => panic!("provider drain failed"),
+        }
+
+        let stored = state
+            .store
+            .events_after(run_id.clone(), 0, 500)
+            .await
+            .unwrap();
+        assert!(stored.len() <= 200, "{} durable events", stored.len());
+        let streamed_text = stored
+            .iter()
+            .filter_map(|event| match &event.event {
+                GenerationEventKind::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(streamed_text, expected);
+        let completed_text = stored.iter().find_map(|event| match &event.event {
+            GenerationEventKind::Completed { final_text, .. } => final_text.as_deref(),
+            _ => None,
+        });
+        assert_eq!(completed_text, Some(expected.as_str()));
+        assert_eq!(
+            state
+                .store
+                .get_run(run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .partial_text,
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_drain_keeps_sequences_contiguous_around_tool_events() {
+        let (_directory, state) = test_state().await;
+        let run_id = begin_event_test_run(&state).await;
+        let events = vec![
+            provider_test_event(
+                &run_id,
+                70,
+                GenerationEventKind::TextDelta {
+                    text: "first".into(),
+                },
+            ),
+            provider_test_event(
+                &run_id,
+                71,
+                GenerationEventKind::ToolActivity {
+                    phase: "tool".into(),
+                    label: "started".into(),
+                    evidence_id: None,
+                    aspect_id: None,
+                    memory_id: None,
+                    source_message_id: None,
+                },
+            ),
+            provider_test_event(
+                &run_id,
+                72,
+                GenerationEventKind::TextDelta {
+                    text: "second".into(),
+                },
+            ),
+            provider_test_event(
+                &run_id,
+                73,
+                GenerationEventKind::Completed {
+                    finish_reason: Some("stop".into()),
+                    final_text: None,
+                    research_paper: None,
+                    gaps: Vec::new(),
+                },
+            ),
+        ];
+        let (_cancel_sender, cancelled) = tokio::sync::watch::channel(false);
+        drain_test_provider_events(&state, &run_id, events, cancelled)
+            .await
+            .unwrap();
+        let stored = state.store.events_after(run_id, 0, 500).await.unwrap();
+        assert_eq!(
+            stored
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        assert!(matches!(
+            stored[0].event,
+            GenerationEventKind::TextDelta { .. }
+        ));
+        assert!(matches!(
+            stored[1].event,
+            GenerationEventKind::ToolActivity { .. }
+        ));
+        assert!(matches!(
+            stored[2].event,
+            GenerationEventKind::TextDelta { .. }
+        ));
+        assert!(matches!(
+            stored[3].event,
+            GenerationEventKind::Completed { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn active_cancel_flushes_pending_text_before_terminal_event() {
+        let (_directory, state) = test_state().await;
+        let run_id = begin_event_test_run(&state).await;
+        let (cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
+        state
+            .cancellations
+            .lock()
+            .unwrap()
+            .insert(run_id.clone(), cancel_sender);
+        let (_event_sender, event_receiver) = mpsc::channel(1);
+        let mut delta_buffer = DeltaBuffer::default();
+        assert!(!delta_buffer.push("partial", Instant::now()));
+        let drain_state = state.clone();
+        let drain_run_id = run_id.clone();
+        let drain = tokio::spawn(async move {
+            persist_and_drain_provider_events(
+                drain_state.clone(),
+                drain_run_id.clone(),
+                event_receiver,
+                &mut delta_buffer,
+                cancel_receiver,
+                RunCancelRemoval {
+                    map: drain_state.cancellations.clone(),
+                    run_id: drain_run_id,
+                },
+                None,
+                Vec::new(),
+                false,
+                None,
+                bots::budget::BotUsageSink::disabled(),
+                None,
+            )
+            .await
+        });
+        let response = cancel_run(state.clone(), AxumPath(run_id.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cancelled: eggui_core::RunRecord = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cancelled.status, eggui_core::RunStatus::Cancelled);
+        assert_eq!(cancelled.partial_text, "partial");
+        assert!(matches!(
+            drain.await.unwrap().unwrap(),
+            ProviderDrainOutcome::Terminal(GenerationEventKind::Cancelled)
+        ));
+        let stored = state.store.events_after(run_id, 0, 10).await.unwrap();
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].sequence, 1);
+        assert!(matches!(
+            stored[0].event,
+            GenerationEventKind::TextDelta { .. }
+        ));
+        assert_eq!(stored[1].sequence, 2);
+        assert!(matches!(stored[1].event, GenerationEventKind::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn run_events_replays_a_batch_and_preserves_the_after_cursor() {
+        let (_directory, state) = test_state().await;
+        let run_id = begin_event_test_run(&state).await;
+        for sequence in 1..=200 {
+            let event = if sequence == 200 {
+                GenerationEventKind::Completed {
+                    finish_reason: Some("stop".into()),
+                    final_text: Some("answer".into()),
+                    research_paper: None,
+                    gaps: Vec::new(),
+                }
+            } else {
+                GenerationEventKind::TextDelta { text: "x".into() }
+            };
+            state
+                .store
+                .append_event(provider_test_event(&run_id, sequence, event))
+                .await
+                .unwrap();
+        }
+        let metrics = eggui_core::metrics::global();
+        let queries_before = metrics
+            .store_ops_total
+            .get(eggui_core::metrics::StoreOp::EventsAfter);
+        let batches_before = metrics.sse_replay_batches_total.value();
+        let response = run_events(
+            state.clone(),
+            AxumPath(run_id.clone()),
+            Query(EventsQuery { after: Some(0) }),
+        )
+        .await;
+        let replay = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let ids = replay
+            .lines()
+            .filter_map(|line| line.strip_prefix("id: "))
+            .collect::<Vec<_>>();
+        assert_eq!(ids.len(), 200);
+        assert_eq!(ids.first(), Some(&"1"));
+        assert_eq!(ids.last(), Some(&"200"));
+        assert_eq!(replay.matches("data: ").count(), 200);
+        let query_count = metrics
+            .store_ops_total
+            .get(eggui_core::metrics::StoreOp::EventsAfter)
+            - queries_before;
+        assert!(
+            query_count <= 5,
+            "replay used {query_count} events_after queries"
+        );
+        assert!(metrics.sse_replay_batches_total.value() > batches_before);
+
+        let response = run_events(
+            state,
+            AxumPath(run_id),
+            Query(EventsQuery { after: Some(199) }),
+        )
+        .await;
+        let resumed = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 16 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(
+            resumed
+                .lines()
+                .filter(|line| line.starts_with("id: "))
+                .collect::<Vec<_>>(),
+            vec!["id: 200"]
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_sse_keepalive_waits_about_one_second() {
+        let (_directory, state) = test_state().await;
+        let run_id = begin_event_test_run(&state).await;
+        let response = run_events(
+            state,
+            AxumPath(run_id),
+            Query(EventsQuery { after: Some(0) }),
+        )
+        .await;
+        let mut stream = response.into_body().into_data_stream();
+        let started = Instant::now();
+        let heartbeat = tokio::time::timeout(Duration::from_millis(1_500), stream.next())
+            .await
+            .expect("one-second keepalive")
+            .expect("SSE body remains open")
+            .unwrap();
+        assert_eq!(heartbeat.as_ref(), b": keep-alive\n\n");
+        assert!(started.elapsed() >= Duration::from_millis(900));
     }
 
     async fn set_test_storage_quota(state: &AppState, storage_bytes: i64) {
