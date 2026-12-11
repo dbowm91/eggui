@@ -1,12 +1,11 @@
 # Hosting H010 — Static asset delivery: closure record
 
 Status: **conditionally closed** (2026-12-11). Caching, revalidation and gzip are
-implemented and covered by passing tests. Acceptance item 3 is met by **owner
-decision, not by cutting bytes**: on 2026-12-11 the owner raised the limits to
-**20 MB total and 4 MB per asset**, so the 19.01 MB tree passes and the gate now
-runs **in CI**. Item 4 is **not verified**: the browser gate is written and
-typechecks, but it has never been run, because the end-to-end harness builds a
-server crate another milestone held.
+implemented and covered by passing tests, and the browser gate now passes **3 of 3**.
+Acceptance item 3 is met by **owner decision, not by cutting bytes**: on 2026-12-11
+the owner raised the limits to **20 MB total and 4 MB per asset**, so the 19.01 MB
+tree passes and the gate now runs **in CI**. The browser gate corrected two naive
+readings of item 4, stated in the browser-gate section.
 
 Plan: [010](../../implementation/hosting/010-static-asset-delivery.md).
 Source roadmap: [hosting roadmap](../../subsystems/hosting-roadmap.md).
@@ -36,7 +35,7 @@ dependency (`flate2` was already a server dependency), no API and no schema chan
 | 10.1 `/assets/*` immutable, shell `no-cache` with an ETag that yields 304 | **met** — `static_hashed_assets_are_immutable_and_missing_extensions_are_404` and `static_index_and_spa_fallback_are_no_cache_with_a_stable_weak_etag`; `static_index_honors_if_none_match_with_304` covers the revalidation. |
 | 10.2 a gzip client gets the compressed body and identical bytes after decompression | **met** — `static_gzip_negotiation_preserves_content_type_and_original_bytes`. |
 | 10.3 dist within the byte budget, nothing above the single-asset limit | **met by owner decision** — the limits were raised to 20 MB and 4 MB on 2026-12-11 rather than shrinking six referenced assets, and `npm run asset-budget` now exits 0 in CI. No byte was cut. |
-| 10.4 the app boots from a deep route and from a cold cache in the browser gate | **not verified** — `web/e2e/static-assets-m010.spec.ts` is written and typechecks under `tsc --strict`, but it has **never been run**. The five Rust header tests prove the response contract; they do not prove that a browser honours it or that the app boots from it. |
+| 10.4 the app boots from a deep route and from a cold cache in the browser gate | **met** — `web/e2e/static-assets-m010.spec.ts` passes **3 of 3** against a real server: a cold load caches every `/assets/*` response immutably and negotiates gzip on a script, a reload transfers **zero bytes** for a hashed asset and re-fetches the shell, and a deep `#/agents` route boots. Two claims were corrected by running it — see below. |
 | 10.5 no CSP, path-guard or SPA-fallback test changes | **met** — the only deletions in `main.rs` are the old `static_response` signature and its inline header insertion; the security-header wrapper, the path guard and the SPA rule are intact and their tests pass unmodified. |
 
 ## The byte budget: what the owner decided, and what the gate now says
@@ -100,20 +99,42 @@ The five Rust tests are `static_hashed_assets_are_immutable_and_missing_extensio
 `static_gzip_negotiation_preserves_content_type_and_original_bytes` and
 `static_compression_cache_never_exceeds_its_byte_bound`.
 
-## The browser gate that is written but not yet run
+## The browser gate: three passes, and three things it corrected
 
-`web/e2e/static-assets-m010.spec.ts` has three tests:
+`web/e2e/static-assets-m010.spec.ts` runs three tests against a real server and
+they pass **3 of 3** in 5.5 s:
 
 1. A cold load serves every `/assets/*` response with `immutable` and
    `max-age=31536000`, negotiates gzip on a script with `Vary: Accept-Encoding`,
    never compresses a PNG, and serves the shell with `no-cache` and an ETag.
-2. A reload re-downloads no hashed asset (no `/assets/*` response with status 200)
-   and sends the stored validator on the shell request.
+2. A reload transfers **zero bytes** for every hashed asset, and fetches the shell
+   again rather than serving it from cache.
 3. A deep client route (`/#/agents`) boots from the shell with the same policy.
 
-It asserts the **conditional request** rather than a hard 304: a browser is free to
-treat a reload as a revalidation, and a gate that depends on that choice is flaky.
-The deterministic 304 stays in the Rust test.
+Running it corrected three readings that the unit tests could not expose:
+
+- **A response event is not a re-download.** The first version asserted that no
+  `/assets/*` response had status 200 after a reload, and it failed on the
+  JavaScript, the stylesheet and the Latin font. The server had sent `immutable` on
+  all three: Chromium reported the **cached** response through the same event, with
+  the same status and the same headers. The gate now asserts
+  `PerformanceResourceTiming.transferSize === 0`, which is the actual claim. With
+  that measure it passes: those three are re-requested but **no byte crosses the
+  network**.
+- **The first load keeps fetching after the sidebar mounts**, so attaching the
+  recorder at that point counts late first-load fetches (a pet image, a font, a CSS
+  chunk) as reload re-fetches. The gate waits for `networkidle` first.
+- **Chromium's reload does not send `If-None-Match` for the document**, so a gate
+  that asserts a conditional request on reload is asserting a browser choice rather
+  than the product. The gate now asserts the shell is fetched again (`no-cache`,
+  status 200) and proves the 304 path through an explicit `If-None-Match` over HTTP
+  in the same harness. The Rust test keeps the deterministic assertion.
+
+**The measured finding:** `immutable` saves **bytes**, not **requests**, on a
+reload. The JavaScript, the stylesheet and the Latin font are requested again on
+every reload and answered from cache; the pet images are not requested at all. A
+fronting proxy therefore sees reload requests for the entry's render-blocking
+assets, and cannot count on `immutable` to remove them.
 
 ## Divergences from the plan
 

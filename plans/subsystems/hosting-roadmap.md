@@ -174,8 +174,11 @@ with a bounded in-memory cache, and a dist byte budget now enforced in CI. No ne
 dependency. The owner raised the budget on 2026-12-11 to **20 MB total and 4 MB per
 asset** rather than shrink the five referenced pet PNGs, which would have been a visual
 change: the tree stays at 19.01 MB and the gate passes with about 1 MB of headroom, so
-**no byte was cut**. The browser gate for a deep route and a cold cache is written and
-typechecks but was **not run**. See
+**no byte was cut**. The browser gate now passes **3 of 3** against a real server,
+and running it corrected three readings of item 4: a response event is not a
+re-download (`immutable` saves bytes, not requests, on a reload), the first load keeps
+fetching after the sidebar mounts, and Chromium's reload sends no `If-None-Match`.
+See
 [H010](../implementation/hosting/010-static-asset-delivery.md) and the
 [closure record](../closure/hosting/010-status.md).
 
