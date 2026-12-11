@@ -41,7 +41,6 @@ pub trait Label: Copy + 'static {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StoreOp {
     EventAppend,
-    EventRead,
     EventsAfter,
     RunRead,
     ConversationList,
@@ -51,9 +50,8 @@ pub enum StoreOp {
 }
 
 impl StoreOp {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::EventAppend,
-        Self::EventRead,
         Self::EventsAfter,
         Self::RunRead,
         Self::ConversationList,
@@ -68,19 +66,17 @@ impl Label for StoreOp {
     fn index(self) -> usize {
         match self {
             Self::EventAppend => 0,
-            Self::EventRead => 1,
-            Self::EventsAfter => 2,
-            Self::RunRead => 3,
-            Self::ConversationList => 4,
-            Self::MessageInsert => 5,
-            Self::AttachmentMetadata => 6,
-            Self::Other => 7,
+            Self::EventsAfter => 1,
+            Self::RunRead => 2,
+            Self::ConversationList => 3,
+            Self::MessageInsert => 4,
+            Self::AttachmentMetadata => 5,
+            Self::Other => 6,
         }
     }
     fn label(self) -> &'static str {
         match self {
             Self::EventAppend => "event_append",
-            Self::EventRead => "event_read",
             Self::EventsAfter => "events_after",
             Self::RunRead => "run_read",
             Self::ConversationList => "conversation_list",

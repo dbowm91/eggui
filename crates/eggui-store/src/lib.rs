@@ -9,7 +9,7 @@ use std::{
 
 use eggui_core::{
     ConversationSummary, GENERATION_EVENT_VERSION, GenerationEvent, GenerationEventKind,
-    MessageRecord, ResearchBundle, ResearchPaperArtifact, RunRecord, RunStatus,
+    MessageRecord, ResearchBundle, ResearchPaperArtifact, RunRecord, RunStatus, metrics::StoreOp,
 };
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -2738,10 +2738,24 @@ impl McpToolMetadataRow {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Store {
     path: PathBuf,
     coding_workspace_quota: Arc<Mutex<Option<i64>>>,
+    /// H006: the process-wide metric registry. A clone shares the window, so
+    /// every operation on one account records into the same counters.
+    metrics: &'static eggui_core::metrics::Metrics,
+}
+
+/// The path is the only identifying state worth printing; the metric registry
+/// is process-wide and shared, so it is left out rather than dumped.
+impl std::fmt::Debug for Store {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Store")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Store {
@@ -2763,6 +2777,7 @@ impl Store {
         let store = Self {
             path,
             coding_workspace_quota: Arc::new(Mutex::new(None)),
+            metrics: eggui_core::metrics::global(),
         };
         store.recover_incomplete_runs().await?;
         // Bots M011: a check run row outlives a crash, so startup turns every
@@ -3146,7 +3161,7 @@ impl Store {
                 }
             }
             let workspace = insert_coding_workspace_row(&transaction, &input, kind, "creating")?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(workspace)
         })
         .await
@@ -3243,7 +3258,7 @@ impl Store {
                 [&id],
                 row_coding_workspace,
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(workspace)
         })
         .await
@@ -3483,7 +3498,7 @@ impl Store {
                 )
                 .optional()?
                 .ok_or_else(|| StoreError("The coding artifact could not be read.".into()))?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok((row, inserted))
         })
         .await
@@ -3634,10 +3649,10 @@ impl Store {
                     "UPDATE messages SET content_json=?2 WHERE id=?1",
                     params![message_id, serde_json::Value::Array(filtered).to_string()],
                 )?;
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(true);
             }
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(false)
         })
         .await
@@ -3947,7 +3962,7 @@ impl Store {
             if let Some(folder_id) = folder_id.as_deref() {
                 transaction.execute("INSERT INTO conversation_folders(conversation_id,folder_id) VALUES(?1,?2)", params![conversation_id, folder_id])?;
             }
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(ConversationSummary { id: conversation_id, title: "New conversation".into(), created_at_ms: now, updated_at_ms: now, selected_branch_id: branch_id, archived: false, pinned: false, folder_id, folder_name, instructions:None, model_web_search:true, memory_enabled:true, model_ui:true, model_plugins:true, page_id: None })
         }).await
     }
@@ -3977,7 +3992,7 @@ impl Store {
                 "INSERT INTO branches(id,conversation_id,name,tip_message_id,created_at_ms) VALUES(?1,?2,'Main',NULL,?3)",
                 params![branch_id, conversation_id, now],
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(ConversationSummary {
                 id: conversation_id,
                 title: "New conversation".into(),
@@ -4039,7 +4054,7 @@ impl Store {
     ) -> Result<Vec<ConversationSummary>, StoreError> {
         let limit = limit.clamp(1, 100) as i64;
         let offset = offset.min(1_000_000) as i64;
-        self.call(move |connection| {
+        self.call_op(StoreOp::ConversationList, move |connection| {
             let mut statement = connection.prepare("SELECT id,title,created_at_ms,updated_at_ms,selected_branch_id,archived,pinned,(SELECT folder_id FROM conversation_folders WHERE conversation_id=conversations.id),(SELECT f.name FROM conversation_folders cf JOIN folders f ON f.id=cf.folder_id WHERE cf.conversation_id=conversations.id),instructions,model_web_search,memory_enabled,model_ui,model_plugins,page_id FROM conversations WHERE (?1 OR archived=0) AND page_id IS NULL AND NOT EXISTS(SELECT 1 FROM agents a LEFT JOIN bots ab ON ab.id=a.bot_id WHERE a.conversation_id=conversations.id OR ab.conversation_id=conversations.id) ORDER BY pinned DESC,updated_at_ms DESC LIMIT ?2 OFFSET ?3")?;
             let rows = statement.query_map(params![include_archived,limit,offset], row_conversation)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -4090,7 +4105,7 @@ impl Store {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             transaction.execute("DELETE FROM message_fts", [])?;
             transaction.execute("INSERT INTO message_fts(message_id,conversation_id,branch_id,role,title,content) SELECT m.id,m.conversation_id,m.branch_id,m.role,CASE WHEN m.id=(SELECT first_message.id FROM messages first_message WHERE first_message.conversation_id=m.conversation_id ORDER BY first_message.created_at_ms,first_message.id LIMIT 1) THEN c.title ELSE '' END,coalesce((SELECT group_concat(strip_widget_fences(json_extract(j.value,'$.text')),' ') FROM json_each(m.content_json) j),'') FROM messages m JOIN conversations c ON c.id=m.conversation_id", [])?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(())
         }).await
     }
@@ -4227,7 +4242,7 @@ impl Store {
             insert_memory_entities(&transaction, &id, &entities)?;
             let item = load_memory_tx(&transaction, &id)?
                 .ok_or_else(|| StoreError("Stored memory disappeared.".into()))?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(item)
         })
         .await
@@ -4281,7 +4296,7 @@ impl Store {
         self.call(move |connection| {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let Some(existing) = load_memory_tx(&transaction, &id)? else {
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(None);
             };
             let kind = patch.kind.unwrap_or(existing.kind);
@@ -4332,7 +4347,7 @@ impl Store {
             }
             let item = load_memory_tx(&transaction, &id)?
                 .ok_or_else(|| StoreError("Stored memory disappeared.".into()))?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(Some(item))
         })
         .await
@@ -4363,11 +4378,11 @@ impl Store {
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let deleted = transaction.execute("DELETE FROM memories WHERE id=?1", [&id])? == 1;
             if !deleted {
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(false);
             }
             append_memory_deletion_event_tx(&transaction, &id, &event)?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(true)
         })
         .await
@@ -4823,7 +4838,7 @@ impl Store {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             rebuild_memory_indexes(&transaction)?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(())
         })
         .await
@@ -4962,7 +4977,7 @@ impl Store {
                     row_folder,
                 )
                 .optional()?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(folder)
         })
         .await
@@ -5004,7 +5019,7 @@ impl Store {
                 params![id, PROJECT_DELETED, now_ms()],
             )?;
             transaction.execute("DELETE FROM folders WHERE id=?1", [&id])?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(true)
         })
         .await
@@ -5233,7 +5248,7 @@ impl Store {
                 [&bot_id],
                 row_bot,
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(bot)
         })
         .await
@@ -5431,7 +5446,7 @@ impl Store {
             let bot = transaction
                 .query_row(&bot_select("WHERE b.id=?1", ""), [&id], row_bot)
                 .optional()?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(bot)
         })
         .await
@@ -5474,7 +5489,7 @@ impl Store {
                 params![id, reason, now_ms()],
             )?;
             let bot = transaction.query_row(&bot_select("WHERE b.id=?1", ""), [&id], row_bot)?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(bot)
         })
         .await
@@ -5500,7 +5515,7 @@ impl Store {
                 params![id, now_ms()],
             )?;
             let bot = transaction.query_row(&bot_select("WHERE b.id=?1", ""), [&id], row_bot)?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(bot)
         })
         .await
@@ -5523,7 +5538,7 @@ impl Store {
             if state == "retired" {
                 let bot =
                     transaction.query_row(&bot_select("WHERE b.id=?1", ""), [&id], row_bot)?;
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(bot);
             }
             let now = now_ms();
@@ -5532,7 +5547,7 @@ impl Store {
                 params![id, now],
             )?;
             let bot = transaction.query_row(&bot_select("WHERE b.id=?1", ""), [&id], row_bot)?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(bot)
         })
         .await
@@ -5588,7 +5603,7 @@ impl Store {
                 params![id, now_ms()],
             )?;
             let bot = transaction.query_row(&bot_select("WHERE b.id=?1", ""), [&id], row_bot)?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(bot)
         })
         .await
@@ -5632,7 +5647,7 @@ impl Store {
             transaction.execute("DELETE FROM folders WHERE id=?1", [&folder_id])?;
             transaction.execute("DELETE FROM bots WHERE id=?1", [&id])?;
             transaction.execute("DELETE FROM conversations WHERE id=?1", [&conversation_id])?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(true)
         })
         .await
@@ -5757,7 +5772,7 @@ impl Store {
                 [&bot_id],
                 row_bot,
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(bot)
         })
         .await
@@ -5883,7 +5898,7 @@ impl Store {
                 ],
             )?;
             if inserted == 0 {
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(false);
             }
             transaction.execute(
@@ -5904,7 +5919,7 @@ impl Store {
                     now_ms()
                 ],
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(true)
         })
         .await
@@ -6085,7 +6100,7 @@ impl Store {
             let bot = transaction
                 .query_row(&bot_select("WHERE b.id=?1", ""), [&id], row_bot)
                 .optional()?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(bot)
         })
         .await
@@ -6119,7 +6134,7 @@ impl Store {
                 params![id, extra, until_ms, now_ms()],
             )?;
             let bot = transaction.query_row(&bot_select("WHERE b.id=?1", ""), [&id], row_bot)?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(bot)
         })
         .await
@@ -6205,7 +6220,7 @@ impl Store {
                 )
                 .optional()?;
             let Some((current_note, _version)) = current else {
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(None);
             };
             let previous_bytes = current_note.as_deref().map(str::len).unwrap_or(0);
@@ -6219,7 +6234,7 @@ impl Store {
                     "UPDATE bots SET continuity_refusals=continuity_refusals+1,updated_at_ms=?2 WHERE id=?1",
                     params![id, now_ms()],
                 )?;
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Err(StoreError(format!(
                     "{BOT_CONTINUITY_SHRINK_REFUSED} previous_bytes={previous_bytes} proposed_bytes={}",
                     text.len()
@@ -6236,7 +6251,7 @@ impl Store {
                 [&id],
                 row_bot_memory_state,
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(Some(state))
         })
         .await
@@ -6324,7 +6339,7 @@ impl Store {
             if let Some(existing) = existing {
                 let proposal = load_memory_proposal(&transaction, &existing)?
                     .ok_or_else(|| StoreError("Stored memory proposal disappeared.".into()))?;
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(proposal);
             }
             let pending: i64 = transaction.query_row(
@@ -6404,7 +6419,7 @@ impl Store {
             )?;
             let proposal = load_memory_proposal(&transaction, &id)?
                 .ok_or_else(|| StoreError("Stored memory proposal disappeared.".into()))?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(proposal)
         })
         .await
@@ -6496,7 +6511,7 @@ impl Store {
                     "UPDATE memory_proposals SET status='expired',resolved_at_ms=?2,resolution_note='expired',stale_reason='The proposal expired before owner review.' WHERE id=?1 AND status='pending'",
                     params![id, now],
                 )?;
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Err(StoreError(MEMORY_PROPOSAL_EXPIRED.into()));
             }
             if proposal.target_memory_id.is_none()
@@ -6507,7 +6522,7 @@ impl Store {
                     &id,
                     "The target memory no longer exists.",
                 )?;
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Err(StoreError(MEMORY_PROPOSAL_TARGET_MISSING.into()));
             }
             if proposal.requires_owner && !confirm_protected {
@@ -6529,7 +6544,7 @@ impl Store {
                         &id,
                         "The target memory no longer exists.",
                     )?;
-                    transaction.commit()?;
+                    commit_timed(transaction)?;
                     return Err(StoreError(MEMORY_PROPOSAL_TARGET_MISSING.into()));
                 };
                 if status != "active" {
@@ -6538,7 +6553,7 @@ impl Store {
                         &id,
                         "The target memory is no longer active.",
                     )?;
-                    transaction.commit()?;
+                    commit_timed(transaction)?;
                     return Err(StoreError(MEMORY_PROPOSAL_TARGET_SUPERSEDED.into()));
                 }
                 if scope != "project" || folder_id.as_deref() != Some(proposal.folder_id.as_str()) {
@@ -6547,7 +6562,7 @@ impl Store {
                         &id,
                         "The target memory is outside this proposal's folder.",
                     )?;
-                    transaction.commit()?;
+                    commit_timed(transaction)?;
                     return Err(StoreError(MEMORY_PROPOSAL_TARGET_OUT_OF_SCOPE.into()));
                 }
                 let expected_target_hash: Option<String> = transaction.query_row(
@@ -6563,7 +6578,7 @@ impl Store {
                         &id,
                         "The target memory changed after this proposal was created.",
                     )?;
-                    transaction.commit()?;
+                    commit_timed(transaction)?;
                     return Err(StoreError(MEMORY_PROPOSAL_TARGET_CHANGED.into()));
                 }
                 // Assistant-derived evidence never displaces owner evidence,
@@ -6624,7 +6639,7 @@ impl Store {
                 "UPDATE memory_proposals SET status='applied',resolved_at_ms=?2,resolution_note=?3,stale_reason=NULL WHERE id=?1",
                 params![id, now, format!("applied as memory {new_id}")],
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(new_id)
         })
         .await
@@ -6672,7 +6687,7 @@ impl Store {
                 "UPDATE memory_proposals SET status='rejected',resolved_at_ms=?2,resolution_note=?3 WHERE id=?1",
                 params![id, now_ms(), note],
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(())
         })
         .await
@@ -6924,7 +6939,7 @@ impl Store {
                     )
                     .optional()?;
                 if let Some(wake) = already_sent {
-                    transaction.commit()?;
+                    commit_timed(transaction)?;
                     return Ok(wake);
                 }
                 Some((event_id.to_owned(), page_id, kind))
@@ -6968,7 +6983,7 @@ impl Store {
                             [&id],
                             row_bot_wake,
                         )?;
-                        transaction.commit()?;
+                        commit_timed(transaction)?;
                         return Ok(wake);
                     }
                     let (cap, created_today, plan) = bot_wake_cap_and_plan(
@@ -7003,7 +7018,7 @@ impl Store {
                         [&id],
                         row_bot_wake,
                     )?;
-                    transaction.commit()?;
+                    commit_timed(transaction)?;
                     return Ok(wake);
                 }
                 let promote_page_event = trigger == "page_event" && existing_trigger != "page_event";
@@ -7012,7 +7027,7 @@ impl Store {
                 {
                     if has_recent_page_event_wake(&transaction, &bot_id, page_id, scheduled_for_ms)? {
                         let wake = transaction.query_row(&format!("SELECT {BOT_WAKE_COLUMNS} FROM bot_wakes WHERE id=?1"), [&id], row_bot_wake)?;
-                        transaction.commit()?;
+                        commit_timed(transaction)?;
                         return Ok(wake);
                     }
                     if page_event_wakes_today(&transaction, &bot_id, day_start_ms, day_end_ms)? >= 24 {
@@ -7046,7 +7061,7 @@ impl Store {
                     [&id],
                     row_bot_wake,
                 )?;
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(wake);
             }
             if let Some((_, page_id, _)) = page_event.as_ref() {
@@ -7086,7 +7101,7 @@ impl Store {
                 [&id],
                 row_bot_wake,
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(wake)
         })
         .await
@@ -7108,7 +7123,7 @@ impl Store {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if !budget_available {
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(None);
             }
             let bot: Option<(String,i64,i64,Option<i64>,i64)> = transaction
@@ -7121,7 +7136,7 @@ impl Store {
                 )
                 .optional()?;
             let Some((state,budget_paused,failures,paused_until,cap)) = bot else {
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(None);
             };
             if state != "active"
@@ -7129,7 +7144,7 @@ impl Store {
                 || failures > BOT_WAKE_MAX_AUTOMATIC_RETRIES
                 || paused_until.is_some_and(|until| until > now)
             {
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(None);
             }
             let live_work: bool = transaction.query_row(
@@ -7148,7 +7163,7 @@ impl Store {
                 |row| row.get::<_,i64>(0).map(|value|value!=0),
             )?;
             if !live_work {
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(None);
             }
             let open: bool = transaction.query_row(
@@ -7158,7 +7173,7 @@ impl Store {
                 |row| row.get::<_,i64>(0).map(|value|value!=0),
             )?;
             if open {
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(None);
             }
             let created_today: i64 = transaction.query_row(
@@ -7168,7 +7183,7 @@ impl Store {
                 |row| row.get(0),
             )?;
             if created_today >= cap {
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(None);
             }
             let last_stall: Option<i64> = transaction.query_row(
@@ -7201,7 +7216,7 @@ impl Store {
                     |row| row.get::<_,i64>(0).map(|value|value!=0),
                 )?;
                 if !moved {
-                    transaction.commit()?;
+                    commit_timed(transaction)?;
                     return Ok(None);
                 }
             }
@@ -7222,7 +7237,7 @@ impl Store {
                 [&id],
                 row_bot_wake,
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(Some(wake))
         })
         .await
@@ -7529,7 +7544,7 @@ impl Store {
                 )
                 .optional()?;
             let Some(id) = id else {
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(None);
             };
             let claimed = transaction.execute(
@@ -7539,7 +7554,7 @@ impl Store {
                 params![id, now_ms],
             )?;
             if claimed != 1 {
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(None);
             }
             let wake = transaction.query_row(
@@ -7547,7 +7562,7 @@ impl Store {
                 [&id],
                 row_bot_wake,
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(Some(wake))
         })
         .await
@@ -7591,7 +7606,7 @@ impl Store {
                     )?);
                 }
             }
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(settled)
         })
         .await
@@ -7642,7 +7657,7 @@ impl Store {
                     )?);
                 }
             }
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(settled)
         })
         .await
@@ -7695,7 +7710,7 @@ impl Store {
                     row_bot_wake,
                 )?);
             }
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(settled)
         })
         .await
@@ -7735,7 +7750,7 @@ impl Store {
                     )?);
                 }
             }
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(settled)
         })
         .await
@@ -7834,7 +7849,7 @@ impl Store {
                 [&wake_id],
                 row_bot_wake,
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(wake)
         })
         .await
@@ -7957,7 +7972,7 @@ impl Store {
                 && wake
                     .as_ref()
                     .is_some_and(|wake| wake.lease_token != lease_token);
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(WakeSettlement {
                 wake,
                 applied: updated == 1,
@@ -7988,7 +8003,7 @@ impl Store {
                 )
                 .optional()?;
             let Some((wake_id, bot_id, trigger, reason, scheduled_for_ms)) = queued else {
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(0);
             };
             let now = now_ms();
@@ -8033,7 +8048,7 @@ impl Store {
                     )?;
                 }
             }
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(updated as i64)
         })
         .await
@@ -8099,7 +8114,7 @@ impl Store {
                 [&input.id],
                 row_bot_check,
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(check)
         })
         .await
@@ -8222,7 +8237,7 @@ impl Store {
                 [&id],
                 row_bot_check,
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(check)
         })
         .await
@@ -8286,7 +8301,7 @@ impl Store {
                 params![id, now_ms, next_run_at_ms],
             )?;
             if claimed != 1 {
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(None);
             }
             let check = transaction.query_row(
@@ -8294,7 +8309,7 @@ impl Store {
                 [&id],
                 row_bot_check,
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(Some(check))
         })
         .await
@@ -8339,7 +8354,7 @@ impl Store {
                 [&id],
                 row_bot_check_run,
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(run)
         })
         .await
@@ -8384,7 +8399,7 @@ impl Store {
                     [&run_id],
                     row_bot_check_run,
                 )?;
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(run);
             }
             transaction.execute(
@@ -8427,7 +8442,7 @@ impl Store {
                 [&run_id],
                 row_bot_check_run,
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(run)
         })
         .await
@@ -8522,7 +8537,7 @@ impl Store {
                 [&input.id],
                 row_bot_program_call,
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(call)
         })
         .await
@@ -8562,7 +8577,7 @@ impl Store {
                 "UPDATE bot_program_calls SET state=?3,result_json=?4,result_digest=?5,error_code=?6,finished_at_ms=?7 WHERE run_id=?1 AND seq=?2 AND state='pending'",
                 params![run_id, seq, state, result_json, result_digest, error_code, finished_at_ms],
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(())
         })
         .await
@@ -8604,7 +8619,7 @@ impl Store {
                     [finished_at_ms],
                 )?;
             }
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(pending)
         })
         .await
@@ -8690,7 +8705,7 @@ impl Store {
                 [&workspace_id],
                 row_coding_workspace,
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(BotCheckWorkspace {
                 bot_id,
                 workspace,
@@ -8985,11 +9000,11 @@ impl Store {
                 // the cadence rule, so a claimed branch always reports the
                 // skip it made.
                 if writer == SummaryWriter::Seed && existing.through_message_id.is_some() {
-                    transaction.commit()?;
+                    commit_timed(transaction)?;
                     return Ok(SummaryUpdate::Claimed);
                 }
                 if produced_memories == 0 && new_messages < 6 {
-                    transaction.commit()?;
+                    commit_timed(transaction)?;
                     return Ok(SummaryUpdate::Skipped);
                 }
                 let (scope, folder_id) =
@@ -9008,7 +9023,7 @@ impl Store {
                         "UPDATE conversation_summaries SET rejected_updates=rejected_updates+1 WHERE conversation_id=?1 AND branch_id=?2",
                         params![conversation_id, branch_id],
                     )?;
-                    transaction.commit()?;
+                    commit_timed(transaction)?;
                     return Ok(SummaryUpdate::Rejected { tokens: dropped });
                 }
                 let now = now_ms();
@@ -9072,7 +9087,7 @@ impl Store {
                 &transaction, &conversation_id, &branch_id, record.through_message_id.as_deref(),
                 "Conversation summary", &record.summary, record.updated_at_ms,
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(SummaryUpdate::Written(record))
         })
         .await
@@ -9134,7 +9149,7 @@ impl Store {
                 &through_message_id,
                 now_ms(),
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(archived as i64)
         })
         .await
@@ -9196,7 +9211,7 @@ impl Store {
                 )
                 .optional()?;
             let Some(existing) = existing else {
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(0);
             };
             if archive_through.is_none() {
@@ -9234,7 +9249,7 @@ impl Store {
                 existing.summary.as_str(),
                 now_ms(),
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(archived as i64)
         })
         .await
@@ -9450,7 +9465,7 @@ impl Store {
                 [&folder_id],
                 row_project_summary,
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(record)
         })
         .await
@@ -9491,7 +9506,7 @@ impl Store {
                 .optional()?;
             if let Some(existing) = existing {
                 if produced_memories == 0 && new_messages < 6 {
-                    transaction.commit()?;
+                    commit_timed(transaction)?;
                     return Ok(SummaryUpdate::Skipped);
                 }
                 let dropped = dropped_known_summary_tokens(
@@ -9506,7 +9521,7 @@ impl Store {
                         "UPDATE project_summaries SET rejected_updates=rejected_updates+1 WHERE folder_id=?1",
                         [&folder_id],
                     )?;
-                    transaction.commit()?;
+                    commit_timed(transaction)?;
                     return Ok(SummaryUpdate::Rejected { tokens: dropped });
                 }
                 let now = now_ms();
@@ -9529,7 +9544,7 @@ impl Store {
             agent_memory::upsert_project_node(
                 &transaction, &folder_id, &record.summary, record.updated_at_ms,
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(SummaryUpdate::Written(record))
         })
         .await
@@ -9985,7 +10000,7 @@ impl Store {
             {
                 let job = load_memory_job(&transaction, &existing)?
                     .ok_or_else(|| StoreError("Memory job disappeared.".into()))?;
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(job);
             }
             let now = now_ms();
@@ -10010,7 +10025,7 @@ impl Store {
                 )?;
                 let job = load_memory_job(&transaction, &existing)?
                     .ok_or_else(|| StoreError("Memory job disappeared.".into()))?;
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(job);
             }
             transaction.execute(
@@ -10034,7 +10049,7 @@ impl Store {
             )?;
             let job = load_memory_job(&transaction, &id)?
                 .ok_or_else(|| StoreError("Memory job disappeared.".into()))?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(job)
         })
         .await
@@ -10064,7 +10079,7 @@ impl Store {
             } else {
                 None
             };
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(job)
         })
         .await
@@ -10280,7 +10295,7 @@ impl Store {
                     outcome.created.push(item);
                 }
             }
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(outcome)
         })
         .await
@@ -10340,7 +10355,7 @@ impl Store {
             if let Some(existing) = live {
                 let job = load_memory_maintenance_job(&transaction, &existing)?
                     .ok_or_else(|| StoreError("Memory maintenance job disappeared.".into()))?;
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(job);
             }
             let now = now_ms();
@@ -10351,7 +10366,7 @@ impl Store {
             )?;
             let job = load_memory_maintenance_job(&transaction, &id)?
                 .ok_or_else(|| StoreError("Memory maintenance job disappeared.".into()))?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(job)
         })
         .await
@@ -10456,7 +10471,7 @@ impl Store {
             } else {
                 None
             };
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(job)
         })
         .await
@@ -10617,7 +10632,7 @@ impl Store {
                     |row| row.get(0),
                 )?;
                 if !canonical_active {
-                    transaction.commit()?;
+                    commit_timed(transaction)?;
                     continue;
                 }
                 let now = now_ms();
@@ -10633,7 +10648,7 @@ impl Store {
                         committed += 1;
                     }
                 }
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 if committed > 0 {
                     outcome.groups += 1;
                 }
@@ -10761,7 +10776,7 @@ impl Store {
                     transaction.execute("INSERT INTO conversation_folders(conversation_id,folder_id) VALUES(?1,?2)", params![id,folder_id]).map_err(|_| StoreError("Folder was not found.".into()))?;
                 }
             }
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(true)
         }).await
     }
@@ -10892,7 +10907,7 @@ impl Store {
                 .query_map([], row_widget_snapshot)?
                 .collect::<Result<Vec<_>, _>>()?;
             drop(snapshots_stmt);
-            transaction.commit()?;
+            commit_timed(transaction)?;
             // 5 is the Tier 3 format: `widget_ready` events and `widget` parts
             // travel in the existing event/message records, so the version is
             // the only envelope change. Older exports stay at 3/4.
@@ -11204,7 +11219,7 @@ impl Store {
                 )?;
             }
             rebuild_memory_indexes(&transaction)?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(preview)
         }).await
     }
@@ -11556,7 +11571,7 @@ impl Store {
             transaction.execute("INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES(?1,?2,?3,?4,'user',?5,?6)", params![new_message_id,conversation_id,branch_id,parent_id,content_json,now])?;
             transaction.execute("UPDATE branches SET tip_message_id=?2 WHERE id=?1", params![branch_id,new_message_id])?;
             transaction.execute("UPDATE conversations SET selected_branch_id=?2,updated_at_ms=?3 WHERE id=?1", params![conversation_id,branch_id,now])?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(BranchRecord { id:branch_id,conversation_id,name,tip_message_id:Some(new_message_id),created_at_ms:now,parent_branch_id:Some(source_branch),fork_message_id:Some(message_id) })
         }).await
     }
@@ -11660,7 +11675,7 @@ impl Store {
                 "INSERT INTO web_evidence(id,conversation_id,title,url,snippet,trust,content_snapshot,snapshot_sha256,created_at_ms,fetched_at_ms) SELECT id,?2,title,url,snippet,trust,content_snapshot,snapshot_sha256,created_at_ms,fetched_at_ms FROM web_evidence WHERE conversation_id=?1",
                 params![source_conversation_id, conversation_id],
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(ConversationSummary {
                 id: conversation_id,
                 title,
@@ -11712,7 +11727,7 @@ impl Store {
                 instruction_snapshots(&transaction, &conversation_id)?;
             transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,project_instructions_snapshot,thinking_level,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?9,?10,?10)", params![run_id,conversation_id,branch_id,prompt_id,model_connection_id,model_id,instructions_snapshot,project_instructions_snapshot,thinking_level,now])?;
             transaction.execute("UPDATE conversations SET selected_branch_id=?2,updated_at_ms=?3 WHERE id=?1", params![conversation_id,branch_id,now])?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id:Some(prompt_id),model_connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,project_instructions_snapshot,memory_snapshot:None,page_context_snapshot:None,thinking_level,created_at_ms:now,updated_at_ms:now })
         }).await
     }
@@ -11737,7 +11752,7 @@ impl Store {
             let (instructions_snapshot, project_instructions_snapshot) =
                 instruction_snapshots(&transaction, &conversation_id)?;
             transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,project_instructions_snapshot,thinking_level,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?9,?10,?10)", params![run_id,conversation_id,branch_id,message_id,model_connection_id,model_id,instructions_snapshot,project_instructions_snapshot,thinking_level,now])?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id:Some(message_id),model_connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,project_instructions_snapshot,memory_snapshot:None,page_context_snapshot:None,thinking_level,created_at_ms:now,updated_at_ms:now })
         }).await
     }
@@ -11762,7 +11777,7 @@ impl Store {
                 |row| row.get(0),
             )?;
             if !exists {
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(false);
             }
             Self::pause_task_for_conversation(&transaction, &id, "conversation_deleted")?;
@@ -11778,7 +11793,7 @@ impl Store {
                 )?;
             }
             transaction.execute("DELETE FROM conversations WHERE id=?1", [&id])?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(true)
         })
         .await
@@ -11987,7 +12002,7 @@ impl Store {
             }
             drop(insert_chunk);
             drop(insert_fts);
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(())
         })
         .await
@@ -12371,7 +12386,7 @@ impl Store {
             for id in &ids {
                 transaction.execute("DELETE FROM attachments WHERE id=?1", [id])?;
             }
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(ids)
         })
         .await
@@ -12401,7 +12416,7 @@ impl Store {
                     removed.push(id);
                 }
             }
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(removed)
         })
         .await
@@ -12464,7 +12479,7 @@ impl Store {
                 ));
             }
             let removed = tx.execute("DELETE FROM attachments WHERE id=?1", [&id])? == 1;
-            tx.commit()?;
+            commit_timed(tx)?;
             Ok(removed)
         })
         .await
@@ -13393,7 +13408,7 @@ impl Store {
                 "INSERT INTO page_watches(page_id,bot_id,enabled,created_at_ms) VALUES(?1,?2,?3,?4) ON CONFLICT(page_id,bot_id) DO UPDATE SET enabled=excluded.enabled,created_at_ms=CASE WHEN excluded.enabled=1 AND page_watches.enabled=0 THEN excluded.created_at_ms ELSE page_watches.created_at_ms END",
                 params![page_id, bot_id, i64::from(enabled), now],
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(())
         })
         .await
@@ -13554,7 +13569,7 @@ impl Store {
             )?;
             let page = page_by_id(&transaction, &id)?
                 .ok_or_else(|| page_error("page_not_found", "Created page was not found."))?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(page)
         })
         .await
@@ -13717,7 +13732,7 @@ impl Store {
                 let rows = statement.query_map([page.parent_id.as_deref()], row_page_summary)?;
                 rows.collect::<Result<Vec<_>, _>>()?
             };
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(ordered)
         })
         .await
@@ -13847,7 +13862,7 @@ impl Store {
             prune_page_revisions(&transaction, &id)?;
             let updated = page_by_id(&transaction, &id)?
                 .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(updated)
         })
         .await
@@ -13921,7 +13936,7 @@ impl Store {
                     )
                 })?;
             if item.checked == checked {
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(page);
             }
             let line_start = page
@@ -13966,7 +13981,7 @@ impl Store {
             prune_page_revisions(&transaction, &id)?;
             let updated = page_by_id(&transaction, &id)?
                 .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(updated)
         })
         .await
@@ -13985,7 +14000,7 @@ impl Store {
                 .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
             check_page_revision(&page, expected_revision)?;
             if page.parent_id == new_parent_id {
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(page);
             }
             let descendants = page_descendants(&transaction, &id)?;
@@ -14033,7 +14048,7 @@ impl Store {
             prune_page_revisions(&transaction, &id)?;
             let moved = page_by_id(&transaction, &id)?
                 .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(moved)
         })
         .await
@@ -14102,7 +14117,7 @@ impl Store {
                 prune_page_revisions(&transaction, &page_id)?;
                 changed = true;
             }
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(changed)
         })
         .await
@@ -14173,7 +14188,7 @@ impl Store {
             prune_page_revisions(&transaction, &id)?;
             let restored = page_by_id(&transaction, &id)?
                 .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(restored)
         })
         .await
@@ -14219,7 +14234,7 @@ impl Store {
                 params![page_id, attachment_id],
                 row_page_asset,
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(asset)
         })
         .await
@@ -14240,7 +14255,7 @@ impl Store {
                 "DELETE FROM page_assets WHERE page_id=?1 AND attachment_id=?2",
                 params![page_id, attachment_id],
             )? == 1;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(removed)
         })
         .await
@@ -14323,7 +14338,7 @@ impl Store {
                 params![page_id, kind, reference],
                 row_page_source,
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(source)
         })
         .await
@@ -14346,7 +14361,7 @@ impl Store {
                 "DELETE FROM page_sources WHERE page_id=?1 AND kind=?2 AND ref=?3",
                 params![page_id, kind, reference],
             )? == 1;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(removed)
         })
         .await
@@ -14469,7 +14484,7 @@ impl Store {
             }
             let proposal = page_proposal_by_id(&transaction, &proposal_id)?
                 .ok_or_else(|| page_error("page_proposal_not_found", "Page proposal was not found."))?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(proposal)
         })
         .await
@@ -14498,7 +14513,7 @@ impl Store {
                     "UPDATE page_proposals SET status='superseded',decided_at_ms=?2 WHERE id=?1 AND status='pending'",
                     params![proposal_id, now_ms()],
                 )?;
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Err(page_error(
                     "page_proposal_stale",
                     "The page changed after this proposal was created.",
@@ -14541,7 +14556,7 @@ impl Store {
             prune_page_revisions(&transaction, &proposal.page_id)?;
             let updated = page_by_id(&transaction, &proposal.page_id)?
                 .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(updated)
         })
         .await
@@ -14582,7 +14597,7 @@ impl Store {
             )?;
             let rejected = page_proposal_by_id(&transaction, &proposal_id)?
                 .ok_or_else(|| page_error("page_proposal_not_found", "Page proposal was not found."))?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(rejected)
         })
         .await
@@ -14648,7 +14663,7 @@ impl Store {
             }
             let page = page_by_id(&transaction, &page_id)?
                 .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(page)
         })
         .await
@@ -14671,7 +14686,7 @@ impl Store {
             }
             let page = page_by_id(&transaction, &page_id)?
                 .ok_or_else(|| page_error("page_not_found", "Page was not found."))?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(page)
         })
         .await
@@ -14759,7 +14774,7 @@ impl Store {
                     ));
                 }
             }
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(markdown)
         })
         .await
@@ -14820,7 +14835,7 @@ impl Store {
             )? == 1;
             let asset = library_asset_by_attachment_tx(&transaction, &input.attachment_id)?
                 .ok_or_else(|| StoreError("Library asset could not be read.".into()))?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok((asset, created))
         })
         .await
@@ -15014,7 +15029,7 @@ impl Store {
                 return Ok(None);
             };
             if deleted_at_ms.is_none() {
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(Some(PurgeLibraryOutcome::NotTrashed));
             }
             let page_reference: bool = transaction.query_row(
@@ -15040,7 +15055,7 @@ impl Store {
             } else {
                 None
             };
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(Some(PurgeLibraryOutcome::Purged(PurgedLibraryAsset {
                 attachment_id: removed,
                 freed_bytes: bytes as u64,
@@ -15106,7 +15121,7 @@ impl Store {
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let uploaded = transaction.execute(LIBRARY_BACKFILL_UPLOADED, [])?;
             let generated = transaction.execute(LIBRARY_BACKFILL_GENERATED, [])?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok((uploaded + generated) as u64)
         })
         .await
@@ -15119,7 +15134,7 @@ impl Store {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let uploaded = transaction.execute(LIBRARY_BACKFILL_UPLOADED, [])?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(uploaded as u64)
         })
         .await
@@ -15131,7 +15146,7 @@ impl Store {
             for item in items {
                 tx.execute("INSERT INTO web_evidence(id,conversation_id,title,url,snippet,trust,created_at_ms) VALUES(?1,?2,?3,?4,?5,'external_untrusted',?6) ON CONFLICT(conversation_id,id) DO UPDATE SET title=excluded.title,url=excluded.url,snippet=excluded.snippet", params![item.id,item.conversation_id,item.title,item.url,item.snippet,item.created_at_ms])?;
             }
-            tx.commit()?;
+            commit_timed(tx)?;
             Ok(())
         }).await
     }
@@ -15498,7 +15513,7 @@ impl Store {
                 Self::link_task_run(&transaction, task_run_id, &run_id, &request.conversation_id)?;
             }
             transaction.execute("UPDATE conversations SET updated_at_ms=?2 WHERE id=?1", params![request.conversation_id, now])?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             let user_message = MessageRecord { id: message_id, conversation_id: request.conversation_id.clone(), branch_id: branch_id.clone(), parent_id: parent_message_id, role: "user".into(), content_json, created_at_ms: now };
             let run = RunRecord { id: run_id, conversation_id: request.conversation_id, branch_id, parent_message_id: Some(user_message.id.clone()), model_connection_id: request.model_connection_id, model_id: request.model_id, status: RunStatus::Queued, last_sequence: 0, partial_text: String::new(), partial_reasoning: String::new(), instructions_snapshot, project_instructions_snapshot, memory_snapshot: None, page_context_snapshot: None, thinking_level, created_at_ms: now, updated_at_ms: now };
             Ok(StartedRun { user_message, run })
@@ -15526,8 +15541,10 @@ impl Store {
                 "Unsupported or invalid generation event.".into(),
             ));
         }
-        self.call(move |connection| append_event_tx(connection, event, &parts, None))
-            .await
+        self.call_op(StoreOp::EventAppend, move |connection| {
+            append_event_tx(connection, event, &parts, None)
+        })
+        .await
     }
 
     /// Reserve a global-provider call before dispatch. A pending claim remains
@@ -15562,7 +15579,7 @@ impl Store {
                 "INSERT INTO global_provider_usage_claims(id,run_id,provider_id,started_at_ms,status) VALUES(?1,?2,?3,?4,'pending')",
                 params![id, run_id, provider_id, started_at_ms],
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(())
         }).await
     }
@@ -15582,7 +15599,7 @@ impl Store {
             if deleted != 1 {
                 return Err(StoreError("Global provider usage claim was not pending.".into()));
             }
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(())
         }).await
     }
@@ -15652,7 +15669,7 @@ impl Store {
             ).optional()?;
             match status.as_deref() {
                 Some("unknown") | Some("reported") => {
-                    transaction.commit()?;
+                    commit_timed(transaction)?;
                     Ok(())
                 }
                 _ => Err(StoreError("Global provider usage claim was not found.".into())),
@@ -15725,13 +15742,18 @@ impl Store {
             }
             let run = load_run_tx(&transaction, &id)?
                 .ok_or_else(|| StoreError("Generation run was not found.".into()))?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(run)
         }).await
     }
 
     pub async fn get_run(&self, id: String) -> Result<Option<RunRecord>, StoreError> {
-        self.call(move |connection| load_run(connection, &id)).await
+        // H006: replay and the drain loop read a run far more often than they
+        // write one, so this read carries its own metric label.
+        self.call_op(StoreOp::RunRead, move |connection| {
+            load_run(connection, &id)
+        })
+        .await
     }
 
     pub async fn active_conversation_ids(&self) -> Result<HashSet<String>, StoreError> {
@@ -15836,7 +15858,7 @@ impl Store {
                 .unwrap_or((None, None));
             transaction.execute("INSERT INTO runs(id,conversation_id,branch_id,parent_message_id,model_connection_id,model_id,status,last_sequence,partial_text,partial_reasoning,checkpoint_sequence,instructions_snapshot,project_instructions_snapshot,thinking_level,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'queued',0,'','',0,?7,?8,?9,?10,?10)", params![run_id,conversation_id,branch_id,parent_message_id,connection_id,model_id,instructions_snapshot,project_instructions_snapshot,thinking_level,now])?;
             transaction.execute("UPDATE conversations SET updated_at_ms=?2 WHERE id=?1", params![conversation_id,now])?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(RunRecord { id:run_id,conversation_id,branch_id,parent_message_id,model_connection_id:connection_id,model_id,status:RunStatus::Queued,last_sequence:0,partial_text:String::new(),partial_reasoning:String::new(),instructions_snapshot,project_instructions_snapshot,memory_snapshot:None,page_context_snapshot:None,thinking_level,created_at_ms:now,updated_at_ms:now })
         }).await
     }
@@ -15849,7 +15871,7 @@ impl Store {
     ) -> Result<Vec<GenerationEvent>, StoreError> {
         let after = after.min(i64::MAX as u64) as i64;
         let limit = limit.clamp(1, MAX_EVENT_REPLAY) as i64;
-        self.call(move |connection| {
+        self.call_op(StoreOp::EventsAfter, move |connection| {
             let mut statement = connection.prepare("SELECT event_json FROM run_events WHERE run_id=?1 AND sequence>?2 ORDER BY sequence LIMIT ?3")?;
             let rows = statement.query_map(params![id, after, limit], |row| row.get::<_, String>(0))?;
             rows.map(|row| serde_json::from_str(&row?).map_err(|_| rusqlite::Error::InvalidQuery)).collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -15869,7 +15891,7 @@ impl Store {
                 let (partial_text, partial_reasoning) = content_since_checkpoint(&transaction, &id)?;
                 transaction.execute("UPDATE runs SET status='interrupted',last_sequence=?2,partial_text=?3,partial_reasoning=?4,checkpoint_sequence=?2,updated_at_ms=?5 WHERE id=?1", params![id, next, partial_text, partial_reasoning, now_ms()])?;
             }
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(())
         }).await
     }
@@ -15965,7 +15987,7 @@ impl Store {
                     [&id],
                     row_scheduled_task,
                 )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(task)
         })
         .await
@@ -16106,7 +16128,7 @@ impl Store {
                 [&id],
                 row_scheduled_task,
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(task)
         })
         .await
@@ -16255,7 +16277,7 @@ impl Store {
                 [&run_id],
                 row_scheduled_task_run,
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(Some(run))
         })
         .await
@@ -16321,7 +16343,7 @@ impl Store {
                 row_scheduled_task,
             )?;
             if run.status != "running" {
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok((run, task));
             }
             transaction.execute(
@@ -16386,7 +16408,7 @@ impl Store {
                 [&run.task_id],
                 row_scheduled_task,
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok((run, task))
         })
         .await
@@ -16624,7 +16646,7 @@ impl Store {
                 )
                 .optional()?
             else {
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(false);
             };
             let mut parts = match serde_json::from_str::<serde_json::Value>(&content_json) {
@@ -16635,7 +16657,7 @@ impl Store {
             // artifact; a repeated flush is a no-op. The artifact identity is
             // its row id; the result identity is the M003 signature.
             if !push_unique_part(&mut parts, part) {
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(false);
             }
             let updated = serde_json::Value::Array(parts).to_string();
@@ -16643,7 +16665,7 @@ impl Store {
                 "UPDATE messages SET content_json=?2 WHERE id=(SELECT tip_message_id FROM branches WHERE id=?1)",
                 params![branch_id, updated],
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(true)
         })
         .await
@@ -16681,7 +16703,7 @@ impl Store {
                 )
                 .optional()?
             else {
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(false);
             };
             let mut parts = match serde_json::from_str::<serde_json::Value>(&content_json) {
@@ -16690,7 +16712,7 @@ impl Store {
             };
             // The identity is the attachment id, so a repeated flush is a no-op.
             if !push_unique_part(&mut parts, part) {
-                transaction.commit()?;
+                commit_timed(transaction)?;
                 return Ok(false);
             }
             let updated = serde_json::Value::Array(parts).to_string();
@@ -16698,7 +16720,7 @@ impl Store {
                 "UPDATE messages SET content_json=?2 WHERE id=(SELECT tip_message_id FROM branches WHERE id=?1)",
                 params![branch_id, updated],
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok(true)
         })
         .await
@@ -16846,7 +16868,7 @@ impl Store {
                         [seq],
                         row_notification,
                     )?;
-                    transaction.commit()?;
+                    commit_timed(transaction)?;
                     return Ok((record, false));
                 }
             }
@@ -16872,7 +16894,7 @@ impl Store {
                 [&id],
                 row_notification,
             )?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             Ok((record, true))
         })
         .await
@@ -16976,10 +16998,33 @@ impl Store {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
     {
+        self.call_op(StoreOp::Other, operation).await
+    }
+
+    /// Run one operation on a fresh connection and record it under its own
+    /// metric label.
+    ///
+    /// The hot methods name themselves; everything else stays `StoreOp::Other`.
+    /// The label is a closed enum, so a new call site cannot invent a series.
+    async fn call_op<T, F>(&self, op: StoreOp, operation: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
+    {
         let path = self.path.clone();
+        let metrics = self.metrics;
         task::spawn_blocking(move || {
+            let started = std::time::Instant::now();
             let mut connection = open_connection(&path)?;
-            operation(&mut connection)
+            metrics.store_conn_opens_total.inc();
+            metrics.store_pool_inflight.inc();
+            let outcome = operation(&mut connection);
+            metrics.store_pool_inflight.dec();
+            metrics.store_ops_total.inc(op);
+            metrics
+                .store_op_duration_ms
+                .observe_ms(op, started.elapsed().as_secs_f64() * 1000.0);
+            outcome
         })
         .await
         .map_err(|_| StoreError("Store worker task failed.".into()))?
@@ -17577,7 +17622,7 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
                 "No migration path exists for this database schema.".into(),
             ));
         }
-        transaction.commit()?;
+        commit_timed(transaction)?;
     }
     Ok(())
 }
@@ -17717,6 +17762,20 @@ fn strip_widget_fences(text: &str) -> String {
         output.push('\n');
     }
     output
+}
+
+/// Commit one write transaction and record how long it took.
+///
+/// `synchronous=FULL` makes the commit the fsync point, so this histogram is
+/// the durability cost of a single write. H008 uses it to show that fewer
+/// events per answer means fewer fsyncs, not a weaker guarantee.
+fn commit_timed(transaction: Transaction<'_>) -> Result<(), rusqlite::Error> {
+    let started = Instant::now();
+    let result = transaction.commit();
+    eggui_core::metrics::global()
+        .store_commit_duration_ms
+        .observe_ms(started.elapsed().as_secs_f64() * 1000.0);
+    result
 }
 
 fn open_connection(path: &Path) -> Result<Connection, StoreError> {
@@ -17880,7 +17939,7 @@ fn append_event_tx(
             let (partial_text, partial_reasoning) =
                 content_since_checkpoint(&transaction, &event.run_id)?;
             transaction.execute("UPDATE runs SET status='failed',last_sequence=?2,partial_text=?3,partial_reasoning=?4,checkpoint_sequence=?2,updated_at_ms=?5 WHERE id=?1", params![event.run_id, event.sequence as i64, partial_text, partial_reasoning, now_ms()])?;
-            transaction.commit()?;
+            commit_timed(transaction)?;
             let run = load_run(connection, &event.run_id)?
                 .ok_or_else(|| StoreError("Generation run was not found.".into()))?;
             return Ok(AppendResult {
@@ -17970,7 +18029,7 @@ fn append_event_tx(
     if terminal && matches!(&event.event, GenerationEventKind::Completed { .. }) {
         let _ = agent_memory::insert_chat_episode(&transaction, &event.run_id, now_ms())?;
     }
-    transaction.commit()?;
+    commit_timed(transaction)?;
     let run = load_run(connection, &event.run_id)?
         .ok_or_else(|| StoreError("Generation run was not found.".into()))?;
     Ok(AppendResult {
